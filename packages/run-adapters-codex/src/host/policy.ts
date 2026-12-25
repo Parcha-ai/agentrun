@@ -34,6 +34,7 @@
 // one it billed is bounded by that bill and the bytes it appends, when that is lower (`responsesInputAfter`).
 import type { IncomingHttpHeaders } from "node:http";
 import { catalogParameters } from "../schema.js";
+import { lostScript } from "../scripts.js";
 import { isCatalogWire, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
 import { addResponsesNote, fitResponsesBody, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, type ModelProxyOptions, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
@@ -262,18 +263,9 @@ function cutEnd(text: string): string | undefined {
   return last === undefined || last.startsWith("data:") ? undefined : last;
 }
 
-/**
- * The value of `key` in the response an answer ends with: a stream's `response.completed` (or `response.incomplete`),
- * each `data:` line parsed on its own, or a whole JSON body's. The proxy keeps only the first and last 64 KiB of a long
- * answer, and the completed event carries the whole response (its tools and encrypted reasoning), so its line can be cut
- * at the window's start: then the last `"<key>": {` in the text, whatever its spacing (the kernel's `lastObjectOf`: the
- * response's, which a JSON string cannot contain unescaped), is read as one JSON object. The usage is looked for in all the text kept; `tool_usage` only in the cut end
- * of the last event (`cutEnd`), since the events before the terminal one carry a `tool_usage` of their own (a count of
- * 0 as the response starts). No completed event, or no `key` in it, is undefined.
- */
-function endValue(text: string, key: "usage" | "tool_usage"): unknown {
-  let found: unknown;
-  let ended = false;
+/** The last `response.completed` (or `response.incomplete`) event among the text's whole `data:` lines, or undefined. */
+function paidEnd(text: string): Record<string, unknown> | undefined {
+  let end: Record<string, unknown> | undefined;
   for (const line of text.split("\n")) {
     if (!line.startsWith("data:")) continue;
     const data = line.slice(5).trim();
@@ -284,12 +276,31 @@ function endValue(text: string, key: "usage" | "tool_usage"): unknown {
     } catch {
       continue; // a line the window cut
     }
-    if (isPlain(event) && typeof event.type === "string" && PAID_END.has(event.type)) {
-      ended = true;
-      found = isPlain(event.response) ? event.response[key] : undefined;
-    }
+    if (isPlain(event) && typeof event.type === "string" && PAID_END.has(event.type)) end = event;
   }
-  if (ended) return found;
+  return end;
+}
+
+/** Whether a stream's text holds the event that ends it: read whole, or, for one the window cut, by the usage in its own
+ *  cut end, which no other event carries. */
+export function ended(text: string): boolean {
+  if (paidEnd(text)) return true;
+  const cut = cutEnd(text);
+  return cut !== undefined && lastObjectOf(cut, "usage") !== undefined;
+}
+
+/**
+ * The value of `key` in the response an answer ends with: a stream's `response.completed` (or `response.incomplete`),
+ * each `data:` line parsed on its own, or a whole JSON body's. The proxy keeps only the first and last 64 KiB of a long
+ * answer, and the completed event carries the whole response (its tools and encrypted reasoning), so its line can be cut
+ * at the window's start: then the last `"<key>": {` in the text, whatever its spacing (the kernel's `lastObjectOf`: the
+ * response's, which a JSON string cannot contain unescaped), is read as one JSON object. The usage is looked for in all the text kept; `tool_usage` only in the cut end
+ * of the last event (`cutEnd`), since the events before the terminal one carry a `tool_usage` of their own (a count of
+ * 0 as the response starts). No completed event, or no `key` in it, is undefined.
+ */
+function endValue(text: string, key: "usage" | "tool_usage"): unknown {
+  const end = paidEnd(text);
+  if (end) return isPlain(end.response) ? end.response[key] : undefined;
   const whole = text.trimStart();
   if (whole.startsWith("{")) {
     try {
@@ -362,6 +373,20 @@ function cellRunning(input: readonly unknown[]): boolean {
     } else if (item.type === "function_call_output" && waits.has(item.call_id) && !running) cells.delete(waits.get(item.call_id)!);
   }
   return cells.size > 0;
+}
+
+/** The request's input with the answers of Codex's that lost a script (scripts.ts lostScript: its runtime ended while it ran) in
+ *  words the model can act on. An exec's answer or a wait's alone: never what a script notified (it carries a name) or another
+ *  tool's output. The same answer reads the same in every request, so the history a provider caches stays as it was. */
+function lostScriptsTold(input: readonly unknown[]): unknown[] {
+  const waits = new Set(input.flatMap((item) => (isPlain(item) && item.type === "function_call" && item.name === "wait" && typeof item.call_id === "string" ? [item.call_id] : [])));
+  return input.map((item) => {
+    if (!isPlain(item) || item.name !== undefined) return item;
+    if (item.type !== "custom_tool_call_output" && !(item.type === "function_call_output" && typeof item.call_id === "string" && waits.has(item.call_id))) return item;
+    const said = statusText(item);
+    const words = lostScript(said);
+    return words === undefined || words === said ? item : { ...item, output: words };
+  });
 }
 
 /** The code-mode runtime a request may carry: Codex's `exec` (a custom tool) and `wait` (a function), in the `functions`
@@ -565,6 +590,7 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       const usage = tokensOf(text, body);
       return usage && { ...usage, billing: "plan" as const };
     } : tokensOf,
+    ended,
     ...(plan ? { finalError: planLimitOf } : {}),
     filtered,
     cut,
@@ -646,6 +672,7 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       out.input = out.input.map((item) => isPlain(item) && item.type === "tool_search_output" && Array.isArray(item.tools)
         ? { ...item, tools: item.tools.map(catalogOffer) } : item);
     }
+    if (Array.isArray(out.input)) out.input = lostScriptsTold(out.input);
     if (Array.isArray(out.input) && out.input.some((item) => isPlain(item) && item.type === "additional_tools")) {
       // While a script that yielded still runs, the model is offered `wait` and not `exec`: one script is live at a time.
       const offerExec = !cellRunning(out.input);

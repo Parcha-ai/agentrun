@@ -52,7 +52,7 @@ export async function startGrokLeader({ runId, path, model, settledMs = SETTLED_
   let turn; // the turn on screen: { promptId, request? }, `request` the TUI's own waiting one
   let running = false;
   let own = []; // the TUI's prompts no turn has shown yet: { request, promptId, text, taken }
-  let calls = new Set(); // the calls on screen that have no result
+  let calls = new Map(); // the calls on screen that have no result, by their id: their titles
   let said = false; // the last thing drawn was text of the agent's: a new message starts a paragraph
   let tasks = "";
   let timer;
@@ -105,15 +105,18 @@ export async function startGrokLeader({ runId, path, model, settledMs = SETTLED_
 
   const callStart = (toolCallId, name, args, status) => {
     if (calls.has(toolCallId)) return update({ sessionUpdate: "tool_call_update", toolCallId, status });
-    calls.add(toolCallId);
+    const call = callOf(String(name), args);
+    calls.set(toolCallId, call.title);
     said = false;
-    update({ sessionUpdate: "tool_call", toolCallId, status, ...callOf(String(name), args) });
+    update({ sessionUpdate: "tool_call", toolCallId, status, ...call });
   };
   const callEnd = (toolCallId, name, content, isError) => {
     if (!calls.has(toolCallId)) callStart(toolCallId, name, {}, "in_progress");
+    // Grok says "Ran" over any command, one refused and never run too: a call that failed gets words of its own.
+    const failed = isError ? { kind: "other", title: `Failed: ${calls.get(toolCallId)}` } : {};
     calls.delete(toolCallId);
     // Its row changes in place, above what was said since it began: the next text still starts a paragraph.
-    update({ sessionUpdate: "tool_call_update", toolCallId, status: isError ? "failed" : "completed", content: [{ type: "content", content: textBlock(textOf(content)) }] });
+    update({ sessionUpdate: "tool_call_update", toolCallId, status: isError ? "failed" : "completed", ...failed, content: [{ type: "content", content: textBlock(textOf(content)) }] });
   };
   /** One message of the conversation, drawn; `live`: a person's starts a turn, else it is a line of the past. */
   const draw = (message, live) => {
@@ -195,7 +198,7 @@ export async function startGrokLeader({ runId, path, model, settledMs = SETTLED_
   const open = (id) => {
     endTurn();
     ready = false;
-    calls = new Set();
+    calls = new Map();
     said = false;
     const messages = shown.splice(0);
     if (cut) agentText("agentrun: only the latest part of this run's conversation is shown");

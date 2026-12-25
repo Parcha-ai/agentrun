@@ -316,3 +316,35 @@ test('the tools are our namespace under the start\'s server name, holding only t
   assert.equal(museRefusedWords({ status: 400, message: MUSE_SIDE_REFUSED }), undefined);
   assert.throws(() => applyMuse(step.body, { model: MODEL, tools: ['echo'] }, {}), (e) => e.status === 403);
 });
+
+test("a step stopped before its answer ends counts what the answer before it reported cached at the cache-read rate, on Muse's own bodies", async (t) => {
+  const stoppedAfter = async (details) => {
+    const begun = answerEvents('002', { text: 'BEGUN' }).slice(0, 3);
+    const { proxy, key, post, writer } = await started(t, {
+      cap: 50, usage: { input_tokens: 1100, output_tokens: 100, input_tokens_details: details },
+      // The second answer ends without its terminal event: cut by its client below, once its text began.
+      step: (_body, n) => (n === 1 ? { text: 'First.' } : { events: begun, open: true }),
+    });
+    assert.equal((await post(recorded('mainFirst'))).status, 200);
+    const next = recorded('mainAfterTool');
+    const leave = new AbortController();
+    const response = await fetch(`${proxy.baseUrl}/responses`, { method: 'POST', headers: { ...next.headers, authorization: `Bearer ${key}` }, body: JSON.stringify(next.body), signal: leave.signal });
+    let read = '';
+    try {
+      for await (const piece of response.body) if ((read += Buffer.from(piece).toString()).includes('BEGUN')) leave.abort();
+    } catch { /* left */ }
+    const turns = async () => (await writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data);
+    for (let waited = 0; (await turns()).length < 2; waited += 5) {
+      if (waited > 5000) throw new Error('the stop was never booked');
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    return (await turns())[1];
+  };
+  const cold = await stoppedAfter({ cached_tokens: 0 });
+  assert.deepEqual([cold.rule, cold.stoppedCachedTokens], ['stopped', undefined]);
+  const read = await stoppedAfter({ cached_tokens: 600 });
+  assert.deepEqual([read.rule, read.stoppedCachedTokens], ['stopped', 600], 'no written figure: 0 written');
+  assert.ok(Math.abs(cold.bookedUsd - read.bookedUsd - 600 * (RATES.input - RATES.cacheRead) / 1e6) < 1e-9, `${cold.bookedUsd} against ${read.bookedUsd}`);
+  const written = await stoppedAfter({ cached_tokens: 600, cache_write_tokens: 300 });
+  assert.equal(written.stoppedCachedTokens, 900, 'read and written');
+});

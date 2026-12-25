@@ -29,6 +29,9 @@ import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, t
 import { backgroundWatched, exitCodeOf } from "@parcha/agentrun-kernel/kernel";
 import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
+import { CLI_UNCONFINED, strictProcesses } from "../process-confinement.js";
+import { servesOthers } from "../serves-others.js";
+import { scriptJailOf } from "./script-jail.js";
 import { codexStandIn, confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
 import { CLAUDE_CLI, followsRecord, runAttachCliOf } from "../attach-clis.js";
 import { type PiAttachHub, piAttachHub } from "./adapters/pi-attach.js";
@@ -123,6 +126,8 @@ import { githubAppAccess } from "./github-app.js";
 import { type Checkout, checkoutWhereNoExec, prCheckoutForClaim } from "./pr-checkout.js";
 import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
+import { runnerPolicy } from "../sandbox-policy.js";
+import { commandGrantsAllowed } from "./run-env.js";
 import { bashPolicyOf } from "../bash-read-only.js";
 import { bindDirectWeb } from "../web-run.js";
 import { recoverDirectCuts, flushDirect, directFor } from "../direct-tools.js";
@@ -563,6 +568,7 @@ export function cliRunSpecFromLaunch(launch: RunLaunch, run: AdapterRun, deps: C
 }
 
 async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, claim: Claim, holds: SpecHolds): Promise<AdapterRunSpec> {
+  if (strictProcesses(deps.env)) throw new Error(CLI_UNCONFINED);
   mustHold(run.redact, "A CLI run's spec");
   const context = BACKGROUND_CONTEXT;
   // The spec's log lines carry error text (a release, a computer, a workspace's end): cut of every secret the runner's env
@@ -746,8 +752,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   holds.hold({ passed: mcp });
   // The pull request's checkout, when the revision asks for one, as the pi spec makes it (pr-checkout.ts): on an Archil
   // region with no serverless exec, in the run's computer once it mounts the folder (below, checkoutWhereNoExec).
-  // A run told it can push its branch: one its operator hands a GitHub token (github: operator), with no bash policy.
-  const pushing = { ...launch, push: launch.github === GITHUB_OPERATOR && bashPolicyOf(body.toolSettings) === undefined };
+  // Advertise a push only when the shell can receive the operator token.
+  const bashPolicy = bashPolicyOf(body.toolSettings);
+  const commandGrants = deps.commandGrants ?? commandGrantsAllowed(deps.env, bashPolicy);
+  const pushing = { ...launch, push: launch.github === GITHUB_OPERATOR && commandGrants };
   let checkout = body.checkout && noExec === undefined ? await prCheckoutForClaim(deps, claim.runId, ws.workspace, pushing, cut, run.stopped ?? run.signal, (part) => holds.hold({ checkout: part }), body.checkout) : undefined;
   holds.hold({ checkout });
   // A run's own process copies nothing: its runner placed them before the process started (run-child-host.ts).
@@ -811,7 +819,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // row names the disk that credential is on (mountDisk). Its screen's recording (computer.record) goes in the run's
     // recordings folder, as the pi spec's does. A sandbox starts at the run's first call of it, as the pi spec's does,
     // unless the run's hold or its checkout needs it at the claim (startNow); its making is the journal's (onMade).
-    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}), onConnected: (said) => {
+    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) } : {}), ...(run.sandbox ? { onSandbox: run.sandbox } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}), onConnected: (said) => {
       run.phase?.(computerReadyWords(said));
       if (!said.kept && !said.replaced) return;
       computerLine.say(computerReadyWords(said));
@@ -832,18 +840,17 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   else await mkdir(dir, { recursive: true, mode: 0o700 });
   // The run's shell is its computer's (600 s) where one mounts its folder; with none, Archil's serverless exec in Mode 2
   // (295 s), and in Mode 1 none at all: no bash family, its folder being one of this server's own (run-tools.ts).
-  // Under the agent's bash policy, its shell's environment is the policy's too (bash-read-only.ts policyEnv), as the pi spec does.
-  const bashPolicy = bashPolicyOf(body.toolSettings);
   // A computer that replaced an earlier claim's holds its acts to what it showed, as the pi spec's does. Its read answers a
   // path under .agents/skills/ from the claim's skills, as the pi spec's does.
-  // A run whose operator gives its GitHub token (launch.github), handed to each shell command as the pi spec's are.
+  // Hold the claim's credentials independently of whether a command may receive them.
   const github = launch.github === GITHUB_OPERATOR && !agentless ? runOperatorGithub(deps, { runId: claim.runId, agentId: runRow.agentId, labels: runRow.labels }, (token) => { cut.hold([token]); run.redact.carry(claim.runId, [token]); }) : undefined;
   holds.hold({ github });
-  // And its own 1Password token as the claim started (onepasswordAtClaim), held as GitHub's tokens are before any command
-  // gets it.
   const onepassword = await onepasswordAtClaim;
-  const commandEnv = withRunToken(github?.commandEnv, onepassword);
+  const commandEnv = commandGrants ? withRunToken(github?.commandEnv, onepassword) : undefined;
   const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, ...(commandEnv ? { commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), aliases: [scratch], ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  run.sandbox?.(runnerPolicy(deps.childIsolation, tools.shell, bashPolicy, !!commandEnv, {
+    granted: github?.commandEnv !== undefined || onepassword !== undefined, computer: tools.computer, computerImages: tools.computerImages,
+  }));
   filedIn = tools.filed;
   // Taking a kept computer back copies its synced folder over the disk, its own copy of each skill with it: lay them
   // again, through the computer (the run's tools' own Workspace shuts .agents/), so both hold the revision's. A case
@@ -978,10 +985,11 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // In a run's own process, the seed of Codex's state databases its runner holds is asked for over its channel (codexOf
   // asks; the runner answers a Codex claim alone). The harness's own log lines are cut by the run's redactor and the
   // runner's own, as everything a client of its front is sent (openFront): in the runner they go to its stderr.
+  const codeModeHostJail = scriptJailOf(deps.env, await servesOthers(deps.serverFacts?.() ?? KNOWS_NOTHING));
   // Its own sub-agents, where the operator lets this harness run them and the run's setting says so: never on
   // a login its host supplies (model-access.ts).
   const children = launch.modelAccess === undefined && harnessSubagents(deps.env, name, entry.facts) ? claimSubagents(launch, (body as { subagents?: unknown }).subagents, deps.env) : undefined;
-  const built = await entry.adapter(env, { zone, ...(children?.enabled ? { subagents: { maxThreads: children.maxThreads, maxDepth: children.maxDepth } } : {}), redact: (text: string) => run.redact(cut(text)), model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
+  const built = await entry.adapter(env, { codeModeHostJail, zone, ...(children?.enabled ? { subagents: { maxThreads: children.maxThreads, maxDepth: children.maxDepth } } : {}), redact: (text: string) => run.redact(cut(text)), model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
   mark("spec.adapter", adapterAt);
   // The harness's own session options, its private directory and its working directory (SessionIO's dir and cwd, which
   // every CLI adapter reads), set on its open here, so the loop lends the session nothing of its own. A turn that ends on
@@ -1329,7 +1337,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // redactor, as pi's do. Listed in the order the agent grants them, as main lists a CLI run's tools.
   const sessionTools = inGrantOrder([...tools.hostTools(withKindTools(granted, tools), { results, writes: gate.writes(), opsRefused: gate.opsRefused() }),...[...webTools, ...browserTools, ...(askTool ? [askTool] : []), ...(learnedTool ? [learnedTool] : [])].map((tool) => answersCut(tool, held))], granted);
   // A bash policy hands its commands no token (workspace/run-tools.ts), so its agent is told nothing of one.
-  const instructions = withRunTokenNote(withFalVoice(baseInstructions, written, sessionTools, keyed && gate.permissions.policy("fal") !== "deny"), bashPolicy === undefined ? onepassword : undefined);
+  const instructions = withRunTokenNote(withFalVoice(baseInstructions, written, sessionTools, keyed && gate.permissions.policy("fal") !== "deny"), commandGrants ? onepassword : undefined);
   // The browser's section, pi's own text, where the session's tools hold the browser's: no CLI harness renders an
   // extension's section, so the system prompt carries it, once.
   const browserSection = browserText(sessionTools.map((tool) => tool.name));

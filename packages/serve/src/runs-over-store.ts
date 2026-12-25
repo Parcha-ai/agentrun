@@ -12,6 +12,7 @@ import { requireSavedProject } from "./source-sync/checkpoint-gate.js";
 import type { SourceIOReceipt } from "./source-sync/io.js";
 import { NATIVE_RUN_OVERRIDES_UNSUPPORTED, nativeOf, nativeRunOverrides } from "./native/binding.js";
 import { launchNative } from "./native/connection.js";
+import { CLI_UNCONFINED, strictProcesses } from "./process-confinement.js";
 // The write half of the run's server cut (design 2.1, "the runner takes every run"): the functions the v2 routes call to
 // start a run and to act on one (message, stop, raise, approve, archive), over the one store (A). The old per-run-process
 // model (runs.ts: a child process, an HTTP door, serve.json, carry-back) is gone; the server only writes rows. A start is an
@@ -1730,6 +1731,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
       : "This model and harness only support default reasoning. Omit effort." }]));
   }
   const effort = selectedEffort && advertised && !advertised.includes(selectedEffort) ? undefined : selectedEffort;
+  if (native && !native.remote && strictProcesses(deps.planeEnv())) throw new ApiError("agent_not_runnable", CLI_UNCONFINED);
   const nativeLaunch = native?.remote ? native : native ? await launchNative(native) : undefined;
   // The repository a person's run reaches (run-repo.ts): the one the body names when the agent is bound to it, else the
   // agent's one repository when the first message names none. A trigger's run takes its repository from its event.

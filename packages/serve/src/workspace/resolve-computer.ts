@@ -44,7 +44,6 @@ import { within } from "./computer-reconnect.js";
 import { emptyMeta, FINAL_SYNC_MS, finalSyncWords, type FolderStore, finalGuarded, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordMetaOnDisk, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
-import { restartWith } from "../start-switches.js";
 import { stderrLog } from "./computer-intervals.js";
 import { isOwnWords, providerFailed, type ProviderTell } from "./provider-error-words.js";
 import { openStep } from "../open-steps.js";
@@ -350,10 +349,15 @@ export const needsNetwork = (network: readonly string[] | undefined): boolean =>
  *  sound). `start`: at a sentence's start, "A"/"An". */
 export const aLabel = (label: string, start = false): string => `${start ? "A" : "a"}${/^[AEIOU]/i.test(label) ? "n" : ""} ${label}`;
 
-/** Why a computer that needs a network is refused where this server's AGENTRUN_BOX_ALLOW is none, in words that name the
- *  fix: the operator said no network at all, and the computer can't run without one. */
-export const noNetworkRefusal = (label: string, kind: string): string =>
-  `This agent's computer is ${aLabel(label)} ${kind}, which needs a network (the vendor's own, or public addresses from this machine), and this server's AGENTRUN_BOX_ALLOW is none (no network): pick a computer that runs with no network in ${SETTINGS}, or ${restartWith("AGENTRUN_BOX_ALLOW set to a host list")}.`;
+/** An open-only provider cannot enforce an operator list, even when it equals the default list. */
+export function networkConflict(forms: readonly string[] | undefined, allow: readonly string[] | "none", explicit: boolean): boolean {
+  return allow === "none" ? needsNetwork(forms) : explicit && vendorNetworkOnly(forms);
+}
+
+export const networkRefusal = (label: string, kind: string, allow: readonly string[] | "none"): string =>
+  allow === "none"
+    ? `This agent's computer is ${aLabel(label)} ${kind}, which needs a network (the vendor's own, or public addresses from this machine), and this server's AGENTRUN_BOX_ALLOW is none (no network): pick a computer that runs with no network in ${SETTINGS}.`
+    : `${label} cannot enforce the AGENTRUN_BOX_ALLOW host list on its open network. Pick a computer that supports a host list or no network in ${SETTINGS}.`;
 
 /** Whether an agent's computer `setting` can be had in `mode` now, by the answers the claim gives (resolveComputer: the
  *  kind, the provider and what it serves, the mode's mount, the provider's keys by `keyOf`): ok, or its refusal in words
@@ -365,8 +369,7 @@ export const noNetworkRefusal = (label: string, kind: string): string =>
  *  Computers and the claim say (noDockerWords), another reason in its own words. Asked here, not in resolveComputer: the
  *  claim launches it, and asks only once its launch fails (ClaimSide.daemon). Absent: not asked.
  *
- *  `boxAllow`: this server's allow setting (box-settings.ts boxAllowOf). Under "none", a computer whose provider makes no
- *  "none" is refused (noNetworkRefusal), as the claim refuses it. Absent: not asked.
+ *  `boxAllow`: this server's allow setting. `explicitNetwork` distinguishes the operator's list from the default.
  *
  *  `hostWhy`: why this machine cannot run a provider's computers, in words that say how to fix it (computers.ts
  *  hostCommandRefusals, read at the server's start: the phone's adb not on PATH), or undefined. Absent: not asked.
@@ -375,7 +378,7 @@ export const noNetworkRefusal = (label: string, kind: string): string =>
  *  given them. Absent: none named.
  *
  *  `noFolder`: resolveComputer's, a computer held with no agent. */
-export async function computerReadiness(setting: ComputerSetting, mode: 1 | 2, given: KindRegistry, keyOf: (name: string) => Promise<string | undefined>, answers?: (provider: string) => DockerDaemon | Promise<DockerDaemon>, boxAllow?: readonly string[] | "none", hostWhy?: (provider: string) => string | undefined, settings?: ProviderSettings, { noFolder = false }: { readonly noFolder?: boolean } = {}): Promise<{ readonly ok: true } | { readonly refused: string; readonly box?: string }> {
+export async function computerReadiness(setting: ComputerSetting, mode: 1 | 2, given: KindRegistry, keyOf: (name: string) => Promise<string | undefined>, answers?: (provider: string) => DockerDaemon | Promise<DockerDaemon>, boxAllow?: readonly string[] | "none", hostWhy?: (provider: string) => string | undefined, settings?: ProviderSettings, { noFolder = false, explicitNetwork = false }: { readonly noFolder?: boolean; readonly explicitNetwork?: boolean } = {}): Promise<{ readonly ok: true } | { readonly refused: string; readonly box?: string }> {
   // Each provider as this server has it: the mounts its keys turn on, and whether the operator names its image.
   const registry = await registryHere(given, keyOf);
   const resolved = await resolveComputer(setting, mode, registry, {
@@ -395,7 +398,7 @@ export async function computerReadiness(setting: ComputerSetting, mode: 1 | 2, g
   }
   const host = entry ? hostWhy?.(entry.id) : undefined;
   if (host) return { refused: `This agent's computer is a ${entry!.label} ${resolved.kind}, and this server cannot run it: ${host.replace(/[.!?]+$/, "")}.` };
-  if (boxAllow === "none" && entry && needsNetwork(entry.network)) return { refused: noNetworkRefusal(entry.label, resolved.kind) };
+  if (entry && boxAllow !== undefined && networkConflict(entry.network, boxAllow, explicitNetwork)) return { refused: networkRefusal(entry.label, resolved.kind, boxAllow) };
   return { ok: true };
 }
 
@@ -743,7 +746,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         if (store) {
           try {
             const storedAt = stepNow();
-            stored = await storedFolder(store, (listing) => mark("computer.stored", storedAt, listing));
+            stored = await storedFolder(store, (listing) => mark("computer.stored", storedAt, listing), signal);
           } catch (error) {
             // A folder over a cap is serve's own words (synced-folder.ts storedFolder), as is a key no synced folder takes;
             // the disk's listing or sync.json read failing is said on the disk's side already (archil.ts syncStore), and

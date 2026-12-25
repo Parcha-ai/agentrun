@@ -145,14 +145,13 @@ callers, then removes the old one ([deploy/README.md](../../deploy/README.md#rot
 
 ### Code nodes run in a WebAssembly engine
 
-Every server runs a workflow's `code` nodes, and none runs in the server's or the runner's process. Each node gets a
-fresh JavaScript engine compiled to WebAssembly (QuickJS), in a worker thread of the runner; there is nothing to set and
-nothing to rent, on a self-hosted (Mode 1) or a hosted (Mode 2) server alike. The engine is the boundary, so it is given
-nothing of the host: no host function, no module loader, no file, network, environment, timer or output. The node's
+Each workflow `code` node gets a fresh QuickJS engine compiled to WebAssembly. A shared runner starts a separate
+`agentrun-jail exec` child for each node. A private runner uses a worker thread unless it requires the jail too.
+The engine receives no host function, module loader, file, network, environment, timer or output. The node's
 state and context go in as one JSON string, its function runs with the same shadowed names the DSL's own executor gives
 it, and its value comes back as one JSON string. A value JSON can't carry (a `BigInt`, a function) fails the node.
 
-- Limits: 30 s of time (a loop is interrupted at its next instruction, and its thread ended a second later if not), a
+- Limits: 30 s of time (a loop is interrupted at its next instruction, and its worker killed a second later if needed), a
   256 MiB heap, the engine's largest stack, and 8 MiB of JSON in and out. A node over any of them fails its run as
   `code_node_failed`, in words that name the node and the limit; the next node starts in an engine of its own.
 - The same on a replay: the engine's clock is fixed (`Date.now()` is 2000-01-01T00:00:00Z), and `Math.random` draws
@@ -1479,6 +1478,28 @@ where `bash`'s setting came from:
   then `KILL` after 3 s, and marks each with `ended` beside its log, which stays in the run's files; the server's log says
   `background_ended` with how many. A follow-up's box starts with none running, and its ids go on from the last.
 
+### Process confinement
+
+Set `AGENTRUN_PROCESS_CONFINEMENT=strict` on the server and each runner to require the Linux jail for scripts,
+workflow code and interactive panes, even on a private machine. Unknown nonempty values also select strict mode.
+Install the matching `agentrun-jail` with the runner. An unavailable jail fails the affected operation. Other tools
+and runs can still start.
+
+A runner serving others always requires these jails, even with `AGENTRUN_SCRIPT_JAIL=off`. This includes a
+standalone runner that cannot verify an owner-only server. Serve checks the server's callers at claim time,
+including on resume, and checks them again for each new terminal. The MCP endpoint checks on each script call.
+Confined Codex panes use the CLI's own model catalog without an extra unjailed lookup. Trusted binary
+installation and verification remain runner setup. To offer media programs or the remote script API,
+explicitly set `AGENTRUN_SCRIPT_JAIL=required` as well. Strict confinement alone does not enable those APIs.
+
+Strict mode also refuses ordinary CLI harness and recipe runs at claim time, before opening the run's keys,
+and refuses recipe checks. Their current launch interface cannot restrict descendants to the invocation's
+endpoints. Use pi or a supported jailed pane. A media program runs in the script jail on each claim, including
+after a job wakes it, even when its agent normally uses a CLI. With `AGENTRUN_PROCESS_CONFINEMENT` unset or `local`, ordinary
+CLI runs retain their existing access even on shared runners. Linux `no_new_privs` limits privilege changes.
+Proxy variables configure cooperative clients and leave direct network access possible. Treat CLI installation
+and sign-in as separate trusted operator actions. This setting does not change computer or host tool egress.
+
 ### A pane's jail
 
 EXPERIMENTAL (`AGENTRUN_EXPERIMENTAL_CODEX_TUI=1`, a run started with `pane: "codex"`). A pane's agent loop (Codex's
@@ -1545,9 +1566,11 @@ of Cursor holds the owner's `CURSOR_API_KEY`, and anyone who can start or messag
 in `AGENTRUN_SERVE_HARNESSES` on a server that serves others only when everyone who reaches it may hold that key. Make a
 separate key for the server, so it can be revoked in Cursor without touching the owner's other uses.
 
-The network rule leaves one reach even inside the jail: the CLI can connect to any address on its allowed ports, and to
-nothing below 1024. A cloud's metadata service on port 80 is out of reach, but a service of the host's own on one of
-those ports is not.
+The tier and network rule are logged separately. Shared and strict panes require `network: loopback`.
+The jail checks the socket listener on the version probe and on every launch, including retries. If the
+listener fails, the CLI cannot start under the weaker rule. On a private runner outside strict mode,
+`network: port` means TCP to **any address** on the allowed ports (all at least 1024). `network: unknown`
+means the helper did not report its network rule. Upgrade the helper before sharing that runner.
 
 ### The box's image
 
@@ -2408,7 +2431,9 @@ A desktop, a phone and a browser run in either mode. The run's folder is at
   Docker gets the file tools and no shell.
 - With no computer that mounts it in **Mode 2**, `bash` runs on Archil's serverless exec: a fresh container that holds
   the run's folder alone, never a process of this server. Only `bash`: the background tools answer that background
-  programs need a computer. `bash` is held to its own setting, as on a computer. Archil's limits hold for it: a command
+  programs need a computer. With a bash policy, every shell command requires Archil to deny network access.
+  If Archil refuses that policy, the command fails with `REFUSED`. Serve never retries it with an open network.
+  Server operations such as fetching a checkout keep their own network access. A command
   runs at most 295 s (Archil cuts a call at 300 s, and a longer timeout is refused, not cut); once sent it can't be
   stopped, so a cancel answers at once while the command runs on to its own deadline, holding the folder (later writes
   and commands wait for it); and its output comes back whole when it ends, not as it runs. Through Archil's file API a
@@ -2444,9 +2469,50 @@ Daytona, Modal, E2B or Agent37 sandbox reaches the same list through an egress p
 programs' network. An Orgo desktop has no network of its own (loopback only). A desktop (Docker's, Agent37's, E2B's) and
 Local Chrome are open to the public internet, through their egress proxy, unless this server sets `AGENTRUN_BOX_ALLOW`;
 then only those hosts (the default list, a sandbox's package registries, is no browsing policy). Either way the proxy
-refuses private, link-local and metadata addresses. A phone and a hosted browser are on their vendor's own network,
-whatever the list says. Under
-`AGENTRUN_BOX_ALLOW=none`, each of these is refused at the run's start, in words that name the setting.
+refuses private, link-local and metadata addresses. Phones and hosted browser computers use their vendor's network.
+Paired computers use the paired machine's network. These computers are available by default. When you set
+`AGENTRUN_BOX_ALLOW` to a host list, even the default hosts written out, Serve excludes computers that support
+only an open network. Choose a provider that enforces the list or runs offline. With `AGENTRUN_BOX_ALLOW=none`,
+Serve also refuses Local Chrome and any other provider that needs a network.
+
+Serve checks open-only providers at discovery, run start and claim, including before it reattaches a computer.
+An explicit restriction in either the saved launch or the current runner settings rules out these providers,
+even for a run with `egress: "open"`. This setting covers the run's computer. Tools running on the server
+have their own network access.
+
+**Reading sandbox reports.** On `GET /v2/capabilities`, `sandbox.reporting` is true while at least one runner can
+claim and every such live runner advertises adapter-run reports. Its `user` is `separate` only if all report separate
+users. One shared user makes it `shared`. Missing evidence otherwise gives `unknown`. The `script_jail` setting is
+`unknown` for a mixed or incomplete answer. A requirement alone proves no jail started. The earliest runner heartbeat
+expiry bounds this snapshot. A new claim can see different runners and policy.
+
+On `GET /v2/runs/{id}/timeline`, look for `phase` rows with `sandbox`. The reporting rules are versioned as
+`policy_version: "sandbox/1"`. This identifies the interpretation of the fields. It does not identify an immutable grant.
+Launch evidence accompanies the opening runner row when it is still queued. If setup already published that row,
+the report gets its own phase. Share bundles omit sandbox reports and retain the anonymized runner row.
+
+- A runner's launch reports the child process and user separation when known. `filesystem: "run_folder"` describes
+  the run's file tools only. The run-folder shell runs on a computer, on serverless exec (`local`), or is absent
+  (`none`). A computer can still expose its own commands without a run-folder shell.
+  `command_credentials` describes the GitHub and 1Password environment grants configured for either kind of command.
+  A configured grant can go unused. A bash policy withholds these grants. A serverless `deny_requested` records
+  the request alone.
+- For a computer, `requested` is the saved network request, `selected` the provider spec, and `enforced` the mode
+  reported on an existing provider attach read-back, otherwise `unknown`. For example, a list can select
+  `open` with `managed_by: "vendor"`. Only server-managed open uses the public-address rules above. A lazy sandbox
+  can have a selection without ever starting. A read-back describes a point in time. It cannot certify every
+  connection or the contents of a list. `expires_at` is the provider deadline when reported. Host tools and model
+  requests have separate policies. The model's reach note describes the configured limit without naming hosts.
+- A decision includes an opaque operation ID, layer, reason and phase. `dispatch: "not_sent"` means this operation
+  stopped at the runner before dispatch. Request only the access it needs. A denied replay can still have
+  `dispatch: "unknown"` because the first attempt may have run. Check the result before trying again. A recorded
+  computer protocol refusal or lost answer is an `observation` with unknown dispatch, never proof of non-execution.
+
+Reports omit command text, arguments, destinations, provider errors and credentials. Existing tool rows retain their
+own previews. A claim keeps up to eight distinct snapshots, twelve unsent decisions, four uncertain decisions and
+four observations, with at most one report per reason and phase every five seconds. Reports are best effort.
+Missing rows give no assurance. This covers the adapter loop, including CLI adapters. It does not establish
+confinement of a CLI's own descendants, interactive panes, workflow code or external services.
 
 **One run's open egress.** A run started with `egress: "open"` reaches the public internet in place of the list, where
 its computer's provider makes an open network through its egress proxy; a provider that makes none keeps the list, and
@@ -2465,7 +2531,7 @@ the default refusal. While its launch can't be read, an answer with a note is a 
 (whose feedback round would reopen the run for a turn on it) is the server token's alone on such a run: any other
 caller gets 409 (`not_continuable`, reason `open_egress`) and nothing is written, or a retryable 503 while the launch
 can't be read; a grade without one goes through. A learning replay of such a run that the server starts (a claim's check) carries its egress, on its own
-run's list; one the owner asks for runs on that list without it. A replay reserved before this version runs without open egress. A pane with open egress is told the workspace disk's `desk/AGENTS.md` and agent `AGENTS.md` as its start read them at every later claim (a wake, a move), so a file written there after its start doesn't reach it. Its first claim keeps them whole or not at all: when one can't be read in time, the claim starts no CLI and a later claim reads them again, up to four claims, after which the run fails saying its instruction layers could not be read. The same goes when a key granted to the agent in 1Password can't be read in time to cut it from them, and the run then fails saying the keys could not be read. A folder with no AGENTS.md is no layer, and a pane that starts on no workspace disk keeps none, so a disk made later isn't read for it. It is told them as kept, cut of what the run carries, as a wake is. An open Codex pane reads no project doc (AGENTS.md, AGENTS.override.md or a nested or fallback one) and loads no `.codex/config.toml` from its working folder, at its start or after a wake: its folder is untrusted and `project_doc_max_bytes` is 0, as Claude Code, pi and agy panes read none there. A listed Codex pane is unchanged. A `message_run` trigger, whose firings are its own, targets no such run. A launch that does not read just now, or does not read as one, is a
+run's list; one the owner asks for runs on that list without it. A replay reserved before this version runs without open egress. A pane with open egress is told the workspace disk's `desk/AGENTS.md` and agent `AGENTS.md` as its start read them at every later claim (a wake, a move), so a file written there after its start doesn't reach it. Its first claim keeps them whole or not at all: when one can't be read in time, the claim starts no CLI and a later claim reads them again, up to four claims, after which the run fails saying its instruction layers could not be read. The same goes when a key granted to the agent in 1Password can't be read in time to cut it from them, and the run then fails saying the keys could not be read. A folder with no AGENTS.md is no layer, and a pane that starts on no workspace disk keeps none, so a disk made later isn't read for it. It is told them as kept, cut of what the run carries, as a wake is. Codex panes on every network treat the working folder as untrusted on start and wake. They skip `.codex/config.toml` and set `project_doc_max_bytes` to zero to skip project instructions, including nested and fallback files. A `message_run` trigger, whose firings are its own, targets no such run. A launch that does not read just now, or does not read as one, is a
 retryable 503 for such a caller, never taken for a launch without egress. A run whose computer resolves to none (and a native job or workflow run) is refused the field,
 422. `capabilities.features.egress_open` is true only where the list is not `none` and a provider set up here, with no
 run refused it, makes an open network through its proxy for a computer the list would not leave open already (a sandbox
@@ -3518,7 +3584,7 @@ them. None of them goes around the run's tool settings:
   deadline and the kill stay in the run's process, and only the model-written script runs in the jailed child; the run's
   process answers each tool call the script makes. One idle child of the last script's language waits for the next. A
   runner whose jail can't start (no binary, or a kernel without Landlock) answers that it can't jail scripts and runs
-  none. Unset or `off` (the default) runs scripts in the run's process, as before, except on a run on its host's model
+  none. On an owner-only server outside strict mode, unset or `off` runs scripts locally, except on a run on its host's model
   login (`model_access`), which then runs none.
   The same setting jails Codex's own code-mode host (`codex-code-mode-host`), where a Codex code-mode model's scripts
   run. The server's install of Codex puts a wrapper where Codex looks for its host. The wrapper runs the host under
@@ -4382,10 +4448,20 @@ changes the list. An agent's own grant of a name wins over one to every agent.
 
 On a workspace with its own disk (EXPERIMENTAL, `POST /v2/workspace/disk`), a pane's computer holds its agent's
 workspace at `/workspace` and reads the disk's `desk/` and `repos/` at `/ws`, read-only, and no other folder: no other
-agent's workspace and no run's files. It writes `desk/` and its agent's own `AGENTS.md` through `desk_write`, nothing
-else. Every pane reads `desk/`, so such a pane cuts every granted value, whichever agent's, from what it shows; its
+agent's workspace and no run's files. It can share notes through `desk_write`. To propose a change
+to pane instructions, save a note such as `desk/proposal.md`. A workspace editor can review it and update
+`desk/AGENTS.md` or `agents/<agent>/AGENTS.md` through the workspace disk files API. The tool also reserves
+the `CLAUDE.md` fallback in both folders. Review existing instruction files before reusing a disk from an earlier
+version. Every pane reads `desk/`, so such a pane cuts every granted value, whichever agent's, from what it shows; its
 commands are still given only its own agent's names. A computer made before the server was upgraded to this keeps the
 whole disk at `/ws` until it is released.
+
+On each computer acquisition the Codex pane starts its installer and execution server with a new home and
+temporary directory outside `/workspace`. A person's `!` command runs under `bash -c` without login scripts.
+The runner supplies the pane's own configuration and MCP servers. Files in the computer remain editable, including
+project instructions and startup files. Commands run **inside** the sandbox can still read or execute those files.
+Treat the whole folder and any exported Git history as untrusted until reviewed. See
+[project checkpoints](../../docs/source-sync.md#project-changes-and-sync-conflicts) for what a new managed run receives.
 
 In a pane (pi, Claude Code, agy, Codex), a command asks for granted names:
 
@@ -4435,13 +4511,13 @@ its workspace's token instead: `onepassword_token` on `POST /agents/{agent_id}/r
 (`capabilities.features.run_onepassword`). It is a launch secret, as `model_key` is: taken off the body before anything
 reads it, sealed with the run's launch, erased when the run ends, and never in the run's saved body, its timeline, its
 view, a log or an Idempotency-Key's fingerprint. Each claim of the run opens it and carries it into the run's redactor
-before any command runs, so the token, its base64 and its hex are cut from what the run writes. Then every shell
+before any command runs, so the token, its base64 and its hex are cut from what the run writes. By default every shell
 command of the run (bash, a background command, a computer's shell, a pane's commands) gets it as
 `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, and the box image's `op` (the 1Password CLI's shim) signs
 in with it: `op read op://Vault/Item/field` and `op run -- cmd` work as they do on a laptop. Nothing writes it to a file,
-the image or the run's folder. A shell under a bash policy is handed none. The run's 1Password references (an MCP
-header, a pane's grants) are read with the run's token too, never the server's own: a server that sets
-`OP_SERVICE_ACCOUNT_TOKEN` where it starts serves its own runs with it, and a run that brings its own reads with that.
+the image or the run's folder. A bash policy or [strict command grants](#strict-command-grants) withholds the token
+from commands. The runner uses the run's token for 1Password references such as MCP headers and pane grants.
+If a run supplies its own token, it takes precedence over the server's `OP_SERVICE_ACCOUNT_TOKEN`.
 An API-only server (`AGENTRUN_API_ONLY=1`), which hosts many workspaces, never reads with its own token: a run there
 that brings none reads no 1Password, and its commands get no `OP_SERVICE_ACCOUNT_TOKEN`. Its runners learn it from the
 store, where the server holds it at start. A self-hosted server keeps its own token for runs that bring none.
@@ -5464,6 +5540,14 @@ turns none on. `DELETE /v2/integrations/github` disconnects the App and turns ev
 answering `{disconnected: true, triggers_off, note}`, the note "Delete the App itself on GitHub: <its settings URL>":
 the App's credentials leave this server only, and it stays on GitHub until deleted there. Turned off, a trigger is kept:
 an agent keeps its triggers, and each goes on again once turned on with GitHub connected.
+
+To restrict the GitHub App's MCP tools to one revision, set `AGENTRUN_MCP_REPOSITORY_READ=owner/repo@<40-hex-commit>`
+on **every runner** and restart them. Use the hosted `/mcp/` endpoint. The runner requests only contents read
+permission for the matching run repository. Grant `get_file_contents` and supply exactly `owner`, `repo`, `sha`
+(as configured) and a relative `path`. Other tools, writes, extra fields and expired credentials are refused even with
+an approval. An empty or invalid setting, or a different run repository, prevents token minting for these calls.
+The setting covers `github_app` MCP tool calls only. Checkouts, operator tokens, other credentials, shell traffic and
+tool listings have separate policies. Leave it unset for the default behavior below.
 
 An MCP server saved with `auth: {type: "github_app", headers?}` (`PUT /v2/settings/mcp-servers/{name}`) uses the
 connected App's tokens and keeps none of its own: only its static headers (such as `X-MCP-Tools`), sealed as written,
@@ -6691,11 +6775,33 @@ retried. A refused call is never sent and frees its slot under `most`. A call wh
 is refused unchecked. Calls made at once are checked at once. A workflow run's node can't wait on the
 host, so its call of a checked tool is refused, as for any quota.
 
+#### Strict command grants
+
+For a hosted deployment, set `AGENTRUN_COMMAND_GRANTS=strict` on **every runner**, including the server if it runs
+claims itself. Restart the runners and drain earlier claims before relying on this setting. A process already running
+can keep anything it received. A start, message or agent definition cannot override this runner setting.
+
+With strict grants, the runner adds neither the operator's GitHub installation token nor the run's 1Password service
+account token to bash, background processes, computer shell operations or pane commands. Commands alone never trigger
+a GitHub token request. They get no automatic git credential helper or App identity. Shell commands that rely on
+`gh`, authenticated git or `op` need a different source of access.
+
+The runner can still use the operator token for trusted workspace repository operations, including a pane's checkout.
+It still attempts to revoke each token at claim release. It uses the [run's 1Password token](#a-runs-own-token) to
+resolve MCP references and named pane grants. An explicit `agentrun-secret exec` grant discloses the requested
+value to the command, even for a name such as `GH_TOKEN`. Grant only values that the program may read and copy.
+This setting leaves credentials provided by an image or stored in a workspace untouched.
+
+Unset `AGENTRUN_COMMAND_GRANTS` or set it to `legacy` to restore the default command behavior described below.
+Any other value withholds both automatic grants. A bash policy still withholds both in either mode.
+The `github_operator` and `run_onepassword` capabilities describe which launch fields the server accepts.
+The runner that takes the claim determines whether commands receive the tokens.
+
 #### A run's GitHub token from its operator
 
-A hosting operator that holds its users' GitHub App connections can give a run a GitHub installation token for its
-shell, so `git push` and `gh` work in the agent's own commands. The operator mints the token; this server holds no App
-key for it and hands the operator no compute provider key.
+With the default [command grants](#strict-command-grants), a hosting operator that holds its users' GitHub App
+connections can give a run a GitHub installation token for its shell, so `git push` and `gh` work in the agent's own
+commands. The operator mints the token. This server holds no App key for it and hands the operator no compute provider key.
 
 1. **Capability.** `GET /v2/capabilities` answers `features.github_operator: true` on a server with a launch hook
    (`AGENTRUN_LAUNCH_HOOK_URL` and a usable `AGENTRUN_LAUNCH_HOOK_SECRET`), and `false` on one without.
@@ -6755,7 +6861,7 @@ key for it and hands the operator no compute provider key.
    workspace is never given: the App is the server operator's, not a workspace's. A workspace's pane run started with
    `github: "operator"` uses its operator token for them instead, on the server's side alone. The clone's and the push's
    git read it from their stdin, the pull request sends it in its `Authorization` header, and nothing of it goes to the
-   pane's CLI process, argv, a file or the workspace. Any pane whose commands run through the pane's tool bridge (today
+   pane's CLI process, argv, a file or the workspace. With default grants, a pane using the tool bridge (today
    pi, Claude Code and agy) has each command handed the token in its own environment, as a headless run's commands are
    (items 1 to 6). A Codex pane's commands don't run through the bridge: each is handed the token on its way to Codex's
    exec server instead, and Codex's own process holds none. Where the region runs
@@ -6777,8 +6883,8 @@ key for it and hands the operator no compute provider key.
    only in a workspace whose members may read it. A workspace's pane run without `github: "operator"`, or one whose hook
    gives no token, clones only a public repository, and its pushes and pull requests are refused in words that say why.
 
-**Security model.** The agent's own commands can read `$GH_TOKEN`: that is the point of the opt-in, and a command that
-prints it has its output cut of it. On a computer mounted with `hidepid=2`, another user's processes cannot read a
+**Security model.** With default grants the agent's own commands can read `$GH_TOKEN`. The runner cuts it from their
+output. On a computer mounted with `hidepid=2`, another user's processes cannot read a
 command's environment. AgentRun writes the token nowhere, and every token is revoked at the claim's release. A command
 that prints its environment (`env`) puts the token in its output: that output reaches the model, the timeline and the
 journal cut of it, but a copy the output leaves on a disk (Archil's exec spills a command's output to files it deletes
@@ -6796,8 +6902,8 @@ once read; a background process's log) is not cut, and holds a token that stops 
   revoked by AgentRun; it lapses at its expiry.
 - A run under a bash policy (`tool_settings.bash.policy`, today only `read-only`) is handed no token: the read-only
   policy turns git's network transports off, and a policy is never loosened.
-- A Codex pane's command that names a 1Password key `GH_TOKEN` with `agentrun-secret` gets the operator's token in that
-  variable instead, as a pi or Claude Code pane's does.
+- With default grants, a Codex pane's command that names a 1Password key `GH_TOKEN` with `agentrun-secret` gets
+  the operator's token in that variable instead, as a pi or Claude Code pane's does.
 
 #### A run's model login from its host
 

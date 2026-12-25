@@ -61,7 +61,7 @@ test("a run's conversation opens as a session another process hosts: its past, t
   const history = [user("first"), called("c0", "bash", { command: "false" }), { role: "toolResult", toolCallId: "c0", content: [{ type: "text", text: "no" }], isError: true }, said("done\u001b]0;x\u0007"), user("second"), called("c1", "read", { path: "a.txt\u001b[2J" })];
   const { host, muse, opened, sockets: [run], data } = await hosted(t, { history, open: true, truncated: true, model: "m-1" });
   const { state } = opened.history.snapshot;
-  assert.deepEqual(state.items.map(muse.itemWords), ["agentMessage agentrun: only the latest part of this run's conversation is shown", "userMessage first", "toolCall bash failed: no", "agentMessage done]0;x", "userMessage second", "toolCall read waits"]);
+  assert.deepEqual(state.items.map(muse.itemWords), ["agentMessage agentrun: only the latest part of this run's conversation is shown", "userMessage first", "toolCall command failed: no", "agentMessage done]0;x", "userMessage second", "toolCall read waits"]);
   assert.deepEqual([state.items.at(-1).displayLabel.done, opened.session.modelId, opened.session.status, state.activeTurn.turnId], ["read a.txt[2J", "m-1", "active", state.items.at(-1).turnId]);
   const { result } = await muse.ask("initialize");
   assert.deepEqual([result.serverInfo.version, result.schema.fingerprint], [MUSE_SPEAKS.version, MUSE_SPEAKS.fingerprint]);
@@ -76,6 +76,21 @@ test("a run's conversation opens as a session another process hosts: its past, t
   await once(second, "close");
   host.close();
   await host.gone;
+});
+
+test("a command that failed, one refused before it ran too, never stands under Muse's own \"Ran\": its line says Failed, in the past and live", async (t) => {
+  const refused = { content: [{ type: "text", text: "Permission denied: it was not run" }], isError: true };
+  const { muse, opened, sockets: [run] } = await hosted(t, { history: [user("one"), called("c0", "bash", { command: "echo a" }), { role: "toolResult", toolCallId: "c0", ...refused }], open: true, model: "m-1" });
+  const row = ({ tool, status, displayLabel }) => [tool, status, displayLabel?.done];
+  assert.deepEqual(row(opened.history.snapshot.state.items.at(-1)), ["command", "failed", "Failed: echo a"]);
+  const calls = [["c1", "bash", { command: "echo b" }, refused], ["c2", "read", { path: "b.txt" }, refused], ["c3", "bash", { command: "ls" }, { content: [{ type: "text", text: "b.txt" }], isError: false }]];
+  for (const [toolCallId, toolName, args, { content, isError }] of calls) {
+    run.event({ type: "message_end", message: called(toolCallId, toolName, args) });
+    run.event({ type: "tool_execution_end", toolCallId, toolName, result: { content }, isError });
+  }
+  const ended = () => muse.seen.filter(({ method }) => method === "item/completed").map(({ params }) => row(params.item));
+  await until(() => ended().length === 3, "three rows");
+  assert.deepEqual(ended(), [["command", "failed", "Failed: echo b"], ["read", "failed", "Failed: read b.txt"], ["bash", "completed", undefined]]);
 });
 
 test("the TUI's own message, one that waits behind it, and one sent from elsewhere: each a turn of its own, ended once", async (t) => {
@@ -97,6 +112,19 @@ test("the TUI's own message, one that waits behind it, and one sent from elsewhe
     "turn/started one", "userMessage one", "agentMessage a", "turn/completed completed", "turn/started two", "userMessage two", "agentMessage b", "turn/completed cancelled",
     foreign, "userMessage from elsewhere", "agentMessage c", "turn/completed completed",
   ]);
+});
+
+test("words said before a call and the answer after it, in one turn: neither is the turn's one final answer, of which Muse draws only the first", async (t) => {
+  const turn = [user("one"), said("I'll run it."), called("c", "bash", { command: "ls" }), { role: "toolResult", toolCallId: "c", content: [{ type: "text", text: "a" }], isError: false }, said("done")];
+  const { muse, sockets: [run], opened } = await hosted(t, { history: turn, open: false, model: "m-1" });
+  run.event({ type: "agent_start" });
+  for (const message of turn) run.event(message.role === "toolResult" ? { type: "tool_execution_end", toolCallId: "c", toolName: "bash", result: { content: message.content }, isError: false } : { type: "message_end", message });
+  run.event({ type: "agent_settled" });
+  await until(() => muse.seen.some(({ method }) => method === "turn/completed"), "the turn's end");
+  const phases = (items) => items.filter((item) => item?.kind === "agentMessage").map(({ text, messagePhase }) => [text, messagePhase]);
+  const both = [["I'll run it.", "commentary"], ["done", "commentary"]];
+  assert.deepEqual(phases(muse.seen.map(({ params }) => params?.item)), both, "live");
+  assert.deepEqual(phases(opened.history.snapshot.state.items), both, "and in the past it opens with");
 });
 
 test("what a terminal can't do is refused in words, and the run hears none of it; a message the run refuses is refused with its words", async (t) => {

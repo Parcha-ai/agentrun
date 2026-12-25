@@ -159,7 +159,8 @@ const firstWords = (content) => {
   const words = [...printable(textOf(content))];
   return words.length > 60 ? `${words.slice(0, 60).join("").trimEnd()}...` : words.join("");
 };
-const toolOutput = (message) => Array.isArray(message.message?.content) && message.message.content.some((block) => block?.type === "tool_result");
+const blocksOf = (message, type) => (Array.isArray(message.message?.content) ? message.message.content.filter((block) => block?.type === type) : []);
+const toolOutput = (message) => blocksOf(message, "tool_result").length > 0;
 
 /** `message` as the TUI draws it. A host tool call (`mcp__hands__<tool>`) becomes its native call (NATIVE_TOOLS); one
  *  with no native tool becomes a line of text, `tool(key: value, ...)`, the one way the TUI shows it at all (its result
@@ -186,6 +187,10 @@ export function shownAs(message, tools) {
 }
 
 // --- The shim. ---
+
+/** Claude Code's own words for a call that a stop cut. 2.1.355 draws a result as interrupted by these words and the mark
+ *  `non_execution_kind` together: one without the other is drawn as an error. */
+const CUT = "[Request interrupted by user for tool use]";
 
 /** The startup answers the TUI waits on, each the least that lets it go on. */
 const PROFILE = {
@@ -236,6 +241,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const typed = new Map();
   const told = new Set();
   const tools = new Map();
+  const waiting = new Set(); // the calls drawn with no result yet, by id
+  let answer; // the model's answer they are part of
   const streams = new Set();
   const acks = new Map();
   let socket;
@@ -290,6 +297,15 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // What `/bashes` lists, read from the live stream alone too: each one said takes the place of the last.
   const background = () => push({ type: "system", subtype: "background_tasks_changed", tasks, uuid: randomUUID() });
   const idle = () => push({ type: "result", subtype: "success", is_error: false, duration_ms: 0, duration_api_ms: 0, num_turns: 0, result: "", total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, uuid: randomUUID() });
+  // The run reads idle, between turns. A stopped turn (Esc, here or in another terminal) sends no result for the calls it
+  // cut, and the TUI would draw them as running for good: each is given one that says it was interrupted. Never at the
+  // turn's end alone, nor for a history with no turn open: a call that waited for an approval looks the same there, and it runs.
+  const rested = () => {
+    if (last !== "result" || !waiting.size) return;
+    for (const id of waiting) push({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, is_error: true, content: CUT }] }, tool_result_meta: [{ id, non_execution_kind: "cancelled" }], parent_tool_use_id: null, uuid: randomUUID() });
+    waiting.clear();
+    idle();
+  };
   // One of the run's messages, once: a uuid already served is dropped (a reconnect's history repeats them).
   const serve = (message) => {
     if (!isObject(message) || typeof message.type !== "string" || message.type === "stream_event") return;
@@ -309,6 +325,13 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       model = shown.message.model;
       nameModel();
     }
+    if (shown.type === "assistant") {
+      // The model's next answer: the calls before it are done, those whose result was never sent here too.
+      if (shown.message?.id !== answer) waiting.clear();
+      answer = shown.message?.id;
+      for (const block of blocksOf(shown, "tool_use")) waiting.add(block.id);
+    }
+    if (shown.type === "user") for (const block of blocksOf(shown, "tool_result")) waiting.delete(block.tool_use_id);
     push(shown, shown.type === "user" && !toolOutput(shown) ? "client" : "worker");
   };
 
@@ -633,7 +656,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const proxyUrl = new URL(`http://127.0.0.1:${port}`);
   proxyUrl.username = "agentrun";
   proxyUrl.password = secret;
-  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused; }, woken: () => wake?.(false), refusedHere, note };
+  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused; }, woken: () => wake?.(false), rested, refusedHere, note };
 }
 
 /** The TUI's dummy login: valid at the shim alone, which never checks it. In the env, not a credentials file: on macOS

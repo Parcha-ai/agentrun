@@ -16,7 +16,7 @@ const { heldRedactor, keepText } = await import("../../dist/runner/redact.js");
 const { runKey } = await import("../../dist/workspace/paths.js");
 const { saveArchilSettings, storeAgentDisk } = await import("../../dist/archil-settings.js");
 const { ARCHIL_API_KEY_ROW } = await import("../../dist/workspace/index.js");
-const { sealColumn, sealedAt } = await import("../../dist/store/seal.js");
+const { sealColumn, sealedAt, sealRunLaunch } = await import("../../dist/store/seal.js");
 const { OPENCODE_STANDIN_ENV } = await import("../../dist/adapters.js");
 const { computerForClaim, serverIdOf } = await import("../../dist/workspace/index.js");
 const { putSealedKey } = await import("../../dist/server-keys.js");
@@ -99,13 +99,14 @@ function sandboxOverArchil(disk, scratch, mounts, computer, providerAttach, sync
  *  pinned `pin`, its own tool settings `toolSettings`, `before(server)` registering the server, `deps` added to the claim's. `computer: false`: a revision with
  *  no computer, so nothing mounts the run's folder. `region`: the server's Archil region (aws-us-east-1 by default).
  *  `body`: more of the revision's body (its `checkout`); `launch`: more of the run's launch (its input, inputOrigin or
- *  repo); `deps`: more of the claim's deps (githubWeb). `processes`: the computer's process calls run for real in its
- *  folder (realProcesses), as a sandbox's own exec runs them. `revision`: more of the revision's row (its monidPin); `env`:
+ *  repo); `handed`: the launch secrets sealed for the claim. `deps`: more of the claim's deps (githubWeb).
+ *  `processes`: the computer's process calls run for real in its folder (realProcesses), as a sandbox's own exec runs them.
+ *  `revision`: more of the revision's row (its monidPin); `env`:
  *  more of the runner's environment (a monid key). `providerAttach(ref, context, found)`: what the provider's read of a
  *  machine answers in place of `found` (a read that never answers). `synced`: the computer takes no mount (Daytona's), so
  *  the run's folder is synced into it and `mounts` records each computer made and its release. `uploads`: the run's
  *  uploaded files, each name's text. */
-export async function mode2Run(t, { harness, disk, learns = false, mcp, computer = true, region = ARCHIL_SETTINGS.region, body = {}, launch: given = {}, deps: more = {}, processes = false, revision = {}, env: moreEnv = {}, providerAttach, synced = false, uploads }) {
+export async function mode2Run(t, { harness, disk, learns = false, mcp, computer = true, region = ARCHIL_SETTINGS.region, body = {}, launch: given = {}, handed, deps: more = {}, processes = false, revision = {}, env: moreEnv = {}, providerAttach, synced = false, uploads }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-mode2-skills-"));
   // The store's clock, `skewMs` ahead of the wall clock: a test moves it past a claim's lease.
   const time = { skewMs: 0 };
@@ -141,7 +142,7 @@ export async function mode2Run(t, { harness, disk, learns = false, mcp, computer
     await held.hold(RUN, ids);
     launch.files = ids;
   }
-  await server.runs.create({ id: RUN, agentId: AGENT, revisionId: "rev-1" }, { body: launch });
+  await server.runs.create({ id: RUN, agentId: AGENT, revisionId: "rev-1" }, { body: launch, ...(handed ? { sealed: sealRunLaunch(SEAL_KEY, RUN, handed) } : {}) });
   await saveArchilSettings(server, region === ARCHIL_SETTINGS.region ? ARCHIL_SETTINGS : { ...ARCHIL_SETTINGS, region, s3Url: regionS3Url(region) });
   await storeAgentDisk(server, AGENT, { diskId: ARCHIL_SETTINGS.diskId });
   await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));

@@ -56,13 +56,14 @@
 // A persistent setting (the agent's own computer, agent-computer.ts) is made once under the agent's owner (this server's
 // id and the agent's), found again by its owner at each later claim and attached under the new claim, and detached, not
 // deleted, at the run's end. A run that finds it held by another run still going is refused, naming that run.
+import { denial, type ComputerPolicy, type SandboxReport } from "../sandbox-policy.js";
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { isObject } from "../validate.js";
 import { takeChoice } from "../computer-availability.js";
 import type { ArchilTakeOver, BrowserComputerProvider, BrowserSpec, CallerImage, CapacityChoice, ComputerClient, ComputerConnection, ComputerError, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, ImageSpec, MountKind, MountReadBack, PortOpen, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
 import { accountOf, dropPin, keepStartedImage, type PinnedImage, pinImage, pinnedImage } from "../image-builds.js";
-import { EPOCH_LABEL, epochOf, gpuStartingImage, isBrowserProvider, ownerFilter, ownerOf, releaseOlder, releaseUnheld, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
+import { PROVIDERS, EPOCH_LABEL, epochOf, gpuStartingImage, isBrowserProvider, ownerFilter, ownerOf, releaseOlder, releaseUnheld, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
@@ -91,7 +92,8 @@ import { bounded, capKeepKeyOf, capKeepOf, deleteKept, dropKept, endKept, finish
 import { expiryResult, keeperResult, type KeptResult, noKeptReason, provesReplacement, replacementOf, restoredResult } from "./kept-result.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
-import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type ComputerSize, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, pushUnanswered, registryHere, resolveComputer, runShellOf, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
+import { NetworkRefused } from "../computer-network.js";
+import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type ComputerSize, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, pushUnanswered, registryHere, resolveComputer, runShellOf, vendorNetworkOnly, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
 import { computerDenied } from "../tool-gate.js";
 import { type RunToolSettings, withRunToolSettings } from "../run-tool-settings.js";
 import { ClaimRelease, type Reservation } from "./claim-release.js";
@@ -154,6 +156,7 @@ export interface ComputerRun {
   readonly boxAllow?: readonly string[] | "none";
   readonly boxAllowSet?: true;
   readonly egress?: RunEgress;
+  readonly networkRequired?: () => void;
   readonly networks?: readonly ("none" | "open" | "allow")[];
   readonly maxLifetimeMs?: number;
 }
@@ -258,6 +261,7 @@ export interface ComputerForClaimDeps {
    *  a host that lacks it, or a named image pulled); never when the host has it. The run's caller says it on the run's
    *  timeline. Absent: nothing is said. */
   readonly onImageWait?: ImageWait;
+  readonly onSandbox?: SandboxReport;
   /** Told once a computer the claim made through its provider is connected, with what it says it is (its hello's OS,
    *  the OS's version and its architecture): the run's caller says it on the run's timeline. A browser session, made
    *  by the run's tool, is never told. Absent: nothing is said. */
@@ -959,7 +963,7 @@ function providerComputer(provider: ComputerProvider, ref: { readonly id: string
     async readBack(options: ReadBackOptions = {}): Promise<Result<MountReadBack>> {
       const said = attaches?.(options.caller);
       const attached = await provider.attach({ id: ref.id }, options.signal ? { signal: options.signal } : {});
-      said?.();
+      said?.(attached.ok ? attached.value.spec : undefined);
       if (!attached.ok) return attached;
       if (attached.value.spec.mount) line.readAs(attached.value.spec.mount);
       return attached.value.spec.mount ? { ok: true, value: attached.value.spec.mount } : { ok: false, error: { code: "not_found", message: "nothing is mounted in this computer" } };
@@ -986,17 +990,27 @@ export const NO_NETWORK_PORT_WORDS =
 /** Port `port` of the computer `keeps` holds, through its provider's tunnel (ClaimComputer.port): refused unsupported in
  *  words while there is none yet (a sandbox made at the run's first call of it, not made) and for a provider that opens
  *  no port; refused denied, before its provider is asked, for a computer made with no network (`reach` none). */
-async function portOf(keeps: { readonly provider: ComputerProvider; readonly entry: string; readonly computer: { readonly ref: ComputerRef } } | undefined, reach: Reach | undefined, port: number, signal?: AbortSignal): Promise<Result<PortOpen>> {
+async function portOf(keeps: { readonly provider: ComputerProvider; readonly entry: string; readonly computer: { readonly ref: ComputerRef } } | undefined, reach: Reach | undefined, port: number, signal?: AbortSignal, report?: SandboxReport): Promise<Result<PortOpen>> {
   if (!keeps) return { ok: false, error: { code: "unsupported", message: "The run's sandbox is not made yet: it starts at the run's first call of it, and its ports open once it is." } };
-  if (reach === "none") return { ok: false, error: { code: "denied", message: NO_NETWORK_PORT_WORDS } };
+  if (reach === "none") {
+    report?.(denial("network_disabled"));
+    return { ok: false, error: { code: "denied", message: NO_NETWORK_PORT_WORDS } };
+  }
   if (typeof keeps.provider.port !== "function") return { ok: false, error: { code: "unsupported", message: `A computer of ${keeps.entry} opens no port: the provider has no tunnel this server uses (computers_providers shows ports: null for it).` } };
   return keeps.provider.port(keeps.computer.ref, port, signal ? { signal } : {});
 }
 
+type NetworkRead = { network: ComputerInfo["network"]; deadline?: Date };
+
 /** A claim's marks of each read of its machine by its provider (provider.attach under a read-back, step-marks.ts
  *  computer.provider_attach): one begun takes the claim's next ordinal, and is said with it and its caller (AttachCaller,
  *  none where its caller named none) once the provider answered. */
-type AttachMarks = (caller: AttachCaller | undefined) => () => void;
+type AttachMarks = (caller: AttachCaller | undefined) => (read?: NetworkRead) => void;
+
+function networkMode(network: ComputerInfo["network"]): ComputerPolicy["enforced"] {
+  if (network === "none" || network === "open") return network;
+  return network && typeof network === "object" && "allow" in network && Array.isArray(network.allow) ? "allow" : "unknown";
+}
 
 /** Run `runId`'s AttachMarks on `log`, numbered from 1. */
 function attachMarks(runId: string, log: (line: string) => void): AttachMarks {
@@ -2089,11 +2103,23 @@ export async function computerForClaim(
   /** Where a provider's failure this claim says in serve's words leaves the provider's own: one runner log line each. */
   const tell: ProviderTell = { runId: launch.runId, log: deps.log ?? stderrLog };
   /** Each read of the claim's machine by its provider, numbered in the claim (AttachMarks), whichever computer it reads. */
-  const attaches = attachMarks(launch.runId, tell.log);
+  const markAttach = attachMarks(launch.runId, tell.log);
+  let policy: ComputerPolicy | undefined;
+  const attaches: AttachMarks = (caller) => {
+    const mark = markAttach(caller);
+    const snapshot = policy;
+    return (read) => {
+      mark();
+      if (!read || !snapshot) return;
+      const deadline = read.deadline;
+      deps.onSandbox?.({ ...snapshot, phase: "attach", evidence: "provider_readback",
+        enforced: networkMode(read.network), expires_at: deadline instanceof Date && Number.isFinite(deadline.getTime()) ? deadline.toISOString() : null });
+    };
+  };
   /** The synced folder's listing on the disk (storedFolder), marked with its pages and entries (computer.stored). */
   const storedMarked = (store: FolderStore): Promise<StoredFolder> => {
     const at = stepNow();
-    return storedFolder(store, (listing) => stepMarks(launch.runId, tell.log)("computer.stored", at, listing));
+    return storedFolder(store, (listing) => stepMarks(launch.runId, tell.log)("computer.stored", at, listing), deps.signal);
   };
   /** The store's clock (the deadlines': the database's on Postgres), the one a kept computer's `until` is stamped and
    *  judged by everywhere (computer-kept.ts Kept.until), never this runner's own. */
@@ -2184,12 +2210,34 @@ export async function computerForClaim(
       ...(typeof maxLifetimeMs === "number" ? { maxLifetimeMs } : {}),
     };
   };
+  // A lazy or resumed computer has a selection before (or without) a provider read-back.
+  // Only public registry ids may leave the runner. A paired machine owns its network.
+  const selection = (entry: ProviderEntry, run: ComputerRun, network?: ComputerSpec["network"]) => {
+    if (!deps.onSandbox) return;
+    const personal = paired.some(row => row.id === entry.id);
+    const provider = personal ? "paired" : PROVIDERS.find(one => one.id === entry.id)?.id ?? "unknown";
+    policy = {
+      surface: "computer", phase: "claim", provider, layer: "computer", evidence: "spec",
+      requested: run.egress === "open" ? "open" : run.boxAllow === "none" ? "none" : run.boxAllow ? "allow" : "unknown",
+      selected: personal || !network ? "unknown" : networkMode(network), enforced: "unknown", expires_at: null,
+      managed_by: personal || !network || !run.networks?.length ? "unknown" : vendorNetworkOnly(run.networks) ? "vendor" : "server",
+    };
+    deps.onSandbox(policy);
+  };
   /** Where a computer of `kind` from `provider` made under this launch reaches (ClaimComputer.reach): the spec's network,
-   *  read without its image. A spec this server refuses now says nothing. */
+   *  checked before attach can wake a machine. Other spec errors (such as an unavailable image) concern creation. */
   const reachSpec = (entry: ProviderEntry, provider: ComputerProvider, kind: MadeKind, configuration: KindCapabilities): Reach | undefined => {
+    const run = runOf(provider);
     try {
-      return reachOf(deps.spec(entry, kind, runOf(provider), configuration.image).network);
-    } catch {
+      const { network } = deps.spec(entry, kind, run, configuration.image);
+      selection(entry, run, network);
+      return reachOf(network);
+    } catch (error) {
+      if (error instanceof NetworkRefused) {
+        selection(entry, run);
+        deps.onSandbox?.(denial("network_required"));
+        throw error;
+      }
       return undefined;
     }
   };
@@ -2255,7 +2303,15 @@ export async function computerForClaim(
     // registry, so a run of it unbuilt would be refused. The spec comes first, so a setting it refuses builds nothing. A
     // configuration that names its image starts from it, else the kind's default. A sandbox's own image (`image`,
     // kinds.ts imageChoice) is in place of all of it: a name as it is, a spec as its pinned build (builtImage).
-    const asked = deps.spec(entry, kind as Exclude<ComputerSettingKind, "none">, runOf(provider), typeof image === "string" ? image : configuration.image);
+    const run = runOf(provider);
+    const networkRequired = () => {
+      selection(entry, run);
+      deps.onSandbox?.(denial("network_required"));
+    };
+    const asked = deps.spec(entry, kind as Exclude<ComputerSettingKind, "none">,
+      deps.onSandbox ? { ...run, networkRequired } : run,
+      typeof image === "string" ? image : configuration.image);
+    selection(entry, run, asked.network);
     // A GPU computer whose caller names no image, where its provider makes GPU computers from some images alone and the
     // one it would start from is not among them, starts from the provider's own GPU image (gpuStartingImage: Daytona's
     // GPU snapshot), as the router judged it; the operator's image (its box snapshot) is neither prepared nor sent.
@@ -2478,6 +2534,7 @@ export async function computerForClaim(
     try {
       if (back.daemon !== undefined) daemons.set(back.id, back.daemon);
       const provider = recordedDaemon(await vendorProvider(entry, keys, configuration), back.id, back.daemon);
+      const reach = reachSpec(entry, provider, back.kind, configuration);
       const taken = await keptLaunch(provider, back, signal, (confirm) => writes.ended(entry.id, back.id, confirm), attaches);
       if (!taken || "refused" in taken) {
         if (taken) (deps.log ?? stderrLog)(`run ${launch.runId}'s ${back.kind} ${back.name}, left by this runner's lost claim, could not be taken back, so the claim goes on on a new one: ${taken.refused}`);
@@ -2489,15 +2546,16 @@ export async function computerForClaim(
       deps.inheritMount?.();
       const again = waitedFor(back.kind, taken) ? lostAware(taken, renewalOf(provider, entry, keys, () => specOf(entry, provider, kind, configuration, deps.signal, { gpu, size, image, keys, volumes }), folder, back.kind)) : taken;
       keepable = { provider, entry: entry.id, kind: back.kind, computer: again, pinned: pinnedHere(entry, configuration), epoch: back.epoch, disk: back.disk };
-      outcome = launchResult({ source: "left", kind: back.kind, reach: reachSpec(entry, provider, back.kind, configuration) });
+      outcome = launchResult({ source: "left", kind: back.kind, reach });
       const screen = back.kind === "sandbox" ? undefined : back.kind;
       made = { id: again.id, machine: again.machine, ...(again.watch && screen ? { watch: again.watch, gone: goneOf(provider, again.id, claimLabels(launch, back.epoch), screen) } : {}) };
       madeBy = entry;
       const { os, osVersion, arch } = again.hello;
       deps.onConnected?.({ provider: entry.label, kind: back.kind, hello: { os, ...(osVersion ? { osVersion } : {}), arch } });
       return { ...again, epoch: back.epoch };
-    } catch {
+    } catch (error) {
       await back.drop().catch(() => undefined);
+      if (error instanceof NetworkRefused) throw error;
       return undefined;
     }
   };
@@ -2590,6 +2648,7 @@ export async function computerForClaim(
         if (recorded !== undefined) daemons.set(record.id, recorded);
         const provider = recordedDaemon(await vendorProvider(entry, keys, configuration), record.id, recorded);
         vendor = provider;
+        const reach = reachSpec(entry, provider, record.kind, configuration);
         const taken = await keptLaunch(provider, record, signal, (confirm) => writes.ended(entry.id, record.id, confirm), attaches, () => deps.onComputerNote?.(returningWords(record.kind)));
         if (!taken) signal?.throwIfAborted();
         if (!taken || "refused" in taken) {
@@ -2620,7 +2679,7 @@ export async function computerForClaim(
         const again = waitedFor(record.kind, taken) ? lostAware(taken, renewalOf(provider, entry, keys, () => specOf(entry, provider, kind, configuration, deps.signal, { gpu, size, image, keys, volumes }), folder, record.kind)) : taken;
         keepable = { provider, entry: entry.id, kind: record.kind, computer: again, pinned: pinnedHere(entry, configuration), epoch: record.epoch, disk: record.disk };
         // Use this claim's requested network even though the parked computer carries its earlier epoch.
-        outcome = launchResult({ source: "kept", kind: record.kind, reach: reachSpec(entry, provider, record.kind, configuration) });
+        outcome = launchResult({ source: "kept", kind: record.kind, reach });
         const screen = record.kind === "sandbox" ? undefined : record.kind;
         made = { id: again.id, machine: again.machine, ...(again.watch && screen ? { watch: again.watch, gone: goneOf(provider, again.id, claimLabels(launch, record.epoch), screen) } : {}) };
         madeBy = entry;
@@ -2648,6 +2707,7 @@ export async function computerForClaim(
         // back while that runner is there, said so. Never taken (its clock read or its take threw): who is there was never
         // read, so the new one says neither.
         const there = await giveBack().catch(() => undefined);
+        if (error instanceof NetworkRefused) throw error;
         keptResult = keeperResult(keptResult, there);
         return undefined;
       }
@@ -2839,6 +2899,7 @@ export async function computerForClaim(
   // nothing is rented or checked, and the run goes on without it, its timeline saying why.
   const denied = setting && (await deniedKind(launch, setting, store, runShellOf(setting, deps.mode, kinds, deps.noExec)));
   if (denied) {
+    deps.onSandbox?.(denial("computer_denied"));
     deps.onComputerNote?.(computerDeniedWords(denied));
     await endKeptNow();
     return { computer: undefined, off: true, release: noop };
@@ -3024,7 +3085,7 @@ export async function computerForClaim(
     }, ending: () => meter.ending() } : {}),
     // A computer this claim made, or took back, through its provider (keepable, once a lazy sandbox is made): that
     // provider's tunnel to its port. A browser, a paired computer and --faux's open none.
-    ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, outcome.reach, port, signal) } : {}),
+    ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, outcome.reach, port, signal, deps.onSandbox) } : {}),
     release,
     ...(started.final && resolved.provider ? { finalSync: finalSyncOf({ final: started.final, copy: started.copy, copyLeft: started.copyLeft, moves: started.moves, lostAtKeep: () => lostAtKeep }, resolved.provider, closing, (taken) => void (finalTaken = taken)) } : {}),
     async syncProject(signal) {

@@ -1434,3 +1434,13 @@ test("known lines leave out only the unpriced call: the retry and the operator d
   assert.equal((await paidForCost(store, runId, all, undefined, { leaving: "cut_unpriced" })).absorbed_usd, 0.375);
   assert.equal((await paidForCost(store, runId, all)).absorbed_usd, null, "the unpriced call has no figure");
 });
+
+test("the stopped requests' cached tokens are summed on their line, a count alone, and absent when none was counted", () => {
+  const stop = (turn, extra = {}) => [e(7, "runner.request", { turn, model: "m" }), e(7, "runner.turn", { turn, usd: null, bookedUsd: 0.02, rule: "stopped", streamed: true, ...extra })];
+  const of = (...entries) => line(usageLinesOf([...keys(), ...entries.flat()]).lines, "tokens", "m");
+  const counted = of(reported(7, 1, "m", 0.01, usage(10, 1, 500)), stop(2, { stoppedCachedTokens: 4_000 }), stop(3), stop(4, { stoppedCachedTokens: 96 }));
+  assert.deepEqual([counted.stopped_requests, counted.stopped_cached_tokens, micro(counted.stopped_usd)], [3, 4_096, micro(0.06)]);
+  assert.equal(counted.tokens.cache_read, 500, "never among the tokens the provider reported");
+  assert.ok(!("stopped_cached_tokens" in of(stop(1))), "none counted: absent");
+  assert.ok(!("stopped_cached_tokens" in of(stop(1, { stoppedCachedTokens: "4000" }))), "no count: absent");
+});

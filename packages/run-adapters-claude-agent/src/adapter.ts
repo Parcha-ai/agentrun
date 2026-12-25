@@ -626,6 +626,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         }
         // The model's message ended inside the turn (the CLI resumes a cut answer itself): what it said so far is one message.
         if (e?.type === "text_end") io.onEvent({ type: "text_end", ...whose });
+        if (e?.type === "notice" && typeof (e as { text?: unknown }).text === "string") io.onEvent({ type: "notice", text: (e as { text: string }).text, ...((e as { error?: unknown }).error === true ? { error: true as const } : {}), ...whose });
         // The CLI took these submissions (its transcript holds the message that carried them): a steer reached the model.
         if (e?.type === "message_taken" && Array.isArray(e.ids)) io.onEvent({ type: "message_taken", ids: e.ids.filter((id): id is string => typeof id === "string") });
         // The harness handed these submissions to the CLI: a steer() waiting on one returns. Not the host's to hear.

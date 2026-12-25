@@ -244,3 +244,45 @@ test("a closed session's run is read again only while it was closed as ended and
   const slowly = (signal) => sleep(1_900, going, { signal }).catch(() => undefined);
   for (const took of await Promise.all([lasted(async () => going), lasted(slowly)])) assert.ok(took >= 4_700 && took < 5_500, `${took} ms`);
 });
+
+/** A server that refuses each attach 403 with `body` (none: no words), and answers `reads` by path, any other 403. */
+async function refusing(t, reads, body = "") {
+  const asked = [];
+  const server = createServer((req, res) => {
+    asked.push(`${req.method} ${req.url}`);
+    const found = reads[req.url];
+    res.writeHead(found ? 200 : 403, { "content-type": "application/json" }).end(JSON.stringify(found ?? { error: { code: "forbidden", message: "Not yours." } }));
+  });
+  server.on("upgrade", (_req, socket) => socket.end(`HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  return { base: `http://127.0.0.1:${server.address().port}/v2`, asked };
+}
+const runWith = (more) => ({ "/v2/runs/run-9": { run_id: "run-9", status: "running", agent_id: "helper", revision: "rev-1", ...more } });
+const RUN = runWith({ computer: { kind: "sandbox", provider: "docker", state: "ready" } });
+const agentOn = (harness, run = RUN, revision = "rev-1") => ({ ...run, "/v2/agents/helper": { agent_id: "helper", revision, definition: { ...(harness ? { harness } : {}) } } });
+const PLAIN = "Attaching a terminal to this run was refused (403).";
+
+for (const [what, reads, body, expected] of [
+  ["a Claude Code run", agentOn("claude-agent"), "", "This run is on Claude Code, which `agentrun codex` can't open. Use `agentrun claude --run run-9`."],
+  ["a run of an agent that names no harness (pi's)", agentOn(), "", "This run is on pi, which `agentrun codex` can't open. Use `agentrun pi --run run-9`."],
+  ["a Codex run refused for another cause", agentOn("codex"), "", PLAIN],
+  ["a pi run on no sandbox, which takes no terminal", agentOn("pi", runWith({})), "", PLAIN],
+  ["a run whose agent was changed after it started", agentOn("claude-agent", RUN, "rev-2"), "", PLAIN],
+  ["a Codex pane of a Claude Code agent", agentOn("claude-agent", runWith({ pane: "codex" })), "", PLAIN],
+  ["a saved pi pane, which no command opens", agentOn("pi", runWith({ pane: "pi", computer: { kind: "sandbox" } })), "", PLAIN],
+  ["a harness with no terminal", agentOn("constructor"), "", PLAIN],
+  ["a run the key may not read", {}, "", PLAIN],
+  ["an agent the key may not read", RUN, "", PLAIN],
+  ["a refusal with the server's own words", agentOn("claude-agent"), JSON.stringify({ error: { code: "forbidden", message: "Only its owner may attach." } }), "Only its owner may attach."],
+]) {
+  test(`\`agentrun codex\` refused 403 at ${what} says: ${expected}`, { timeout: 30_000 }, async (t) => {
+    const { env } = scratch("pane-up-refused");
+    const said = [];
+    const io = { stdout: { write: () => true }, stderr: { write: (text) => (said.push(String(text)), true) } };
+    const { base, asked } = await refusing(t, reads, body);
+    assert.equal(await runLocal(wait(false), ["wait", "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, io), 1);
+    assert.equal(said.join("").trim(), expected);
+    if (body) assert.deepEqual(asked, [], "the server's words are said as they are, with nothing read");
+  });
+}

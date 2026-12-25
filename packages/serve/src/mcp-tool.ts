@@ -28,7 +28,7 @@ export const MCP_TIMING: McpTiming = { answerMs: 55_000, startMs: 50_000, stepMs
  *  endpoint's (MCP_TIMING when absent); `signal`: aborted once the endpoint answered the call past its answer time, so a
  *  tool begins no more work for an answer no one reads. `schema`: the hash of the endpoint's tools/list (mcp.ts
  *  schemaOf), which whoami says. */
-export type Context = { call: (call: Call, limit?: number) => Promise<Answered>; tool: (name: string, args: Json) => Promise<Json>; client: Json; origin: string; version: string; requestId: string; timing?: McpTiming; signal?: AbortSignal; schema?: string };
+export type Context = { shared?: () => Promise<boolean>; call: (call: Call, limit?: number) => Promise<Answered>; tool: (name: string, args: Json) => Promise<Json>; client: Json; origin: string; version: string; requestId: string; timing?: McpTiming; signal?: AbortSignal; schema?: string };
 /** A tool. `keyed`: its route takes an Idempotency-Key, which it sends from its idempotency_key argument; the endpoint
  *  makes one (withKey) before it runs when none was given, and the words are what a call again under that key does (it
  *  answers the first call's work, done once). `late`: what to read to learn what it did, said when it did not answer in

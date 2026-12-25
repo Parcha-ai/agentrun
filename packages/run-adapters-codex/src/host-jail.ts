@@ -40,15 +40,18 @@ export function codeModeHostJailOf(env: NodeJS.ProcessEnv = process.env): CodeMo
  *    jail then runs it only with no controlling terminal, its filter refusing TIOCSTI and TIOCLINUX;
  *  - --unix-pairs: the host opens one AF_UNIX socketpair as it starts (its runtime's signal driver); every socket
  *    stays refused;
- *  - --memory 2 TiB, --data 4 GiB: V8's sandbox reserves about 1.35 TiB it never touches (VmPeak 1452344928 kB, measured
- *    on 0.174.0), which RLIMIT_DATA does not count; its writable memory is about 0.51 GiB (VmData 539448 kB);
+ *  - --memory 2 TiB, --data 1.5 GiB: V8's sandbox reserves about 1.35 TiB it never touches (VmPeak 1452344928 kB, measured
+ *    on 0.174.0), which RLIMIT_DATA does not count; its writable memory is about 0.51 GiB (VmData 539448 kB) with
+ *    no script, so its scripts have about 1 GiB of it (scripts.ts LOST_SCRIPT says so to the model);
  *  - --cpu 86400: the host lives as long as Codex's app-server, every script of the session in it;
  *  - --threads 8192, --threads-hard-ok: RLIMIT_NPROC counts every task of the uid, and the host, which lives as long as
  *    Codex does, starts threads as it needs them (21 at rest): 256, a script's headroom, failed its next thread once the
  *    uid's other tasks grew past it (a yielded cell ended "code-mode host transport failed"). Its filter refuses a clone
  *    that is no thread, so this bounds only its threads; each is a task whose kernel stack RLIMIT_DATA does not count,
- *    about 160 MiB at 8192. Where the hard RLIMIT_NPROC in force is lower, the host gets that hard limit. */
-export const HOST_JAIL_FLAGS: readonly string[] = Object.freeze(["--group-leader-ok", "--unix-pairs", "--threads-hard-ok", "--memory", "2199023255552", "--data", "4294967296", "--cpu", "86400", "--threads", "8192"]);
+ *    about 160 MiB at 8192. Where the hard RLIMIT_NPROC in force is lower, the host gets that hard limit;
+ *  - --hold-stops: a platform that stops a machine may signal every process in it. Codex blocks those signals for itself
+ *    (host/machine.ts HOLD_STOPS) and clears that for its host, which one ended with its script, failing the run. */
+export const HOST_JAIL_FLAGS: readonly string[] = Object.freeze(["--group-leader-ok", "--unix-pairs", "--threads-hard-ok", "--memory", "2199023255552", "--data", "1610612736", "--cpu", "86400", "--threads", "8192", "--hold-stops"]);
 
 const HOST = "codex-code-mode-host";
 

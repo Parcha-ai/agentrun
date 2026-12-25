@@ -474,8 +474,10 @@
         "RunResult.artifact",
         "RunError.details",
         "RunError.limit",
+        "TimelineRow.sandbox",
         "TimelineRow.paused",
         "TimelineRow.refused",
+        "TimelineRow.turn_error",
         "TimelineRow.origin",
         "TimelineRow.source",
         "TimelineRow.trigger",
@@ -537,6 +539,7 @@
         "Capabilities.links",
         "Capabilities.home",
         "Capabilities.secrets",
+        "Capabilities.sandbox",
         "Capabilities.run_isolation",
         "Capabilities.runner_refused",
         "Capabilities.switches",
@@ -8076,6 +8079,11 @@
                             "minimum": 0,
                             "description": "On `tokens`: the sum of the `stopped_requests`' figures, in `usd`."
                           },
+                          "stopped_cached_tokens": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "On `tokens`: of the `stopped_requests`' input, the tokens counted as read from the provider's cache: what an answer reported before its stop, else what the provider was expected to read (what the answer before it in the same conversation, on the same model, left in the cache under 4 minutes earlier). A count, not a price, for a host that bills from its own meter. Absent with none."
+                          },
                           "not_metered_calls": {
                             "type": "integer",
                             "minimum": 1,
@@ -10929,7 +10937,7 @@
                               "string",
                               "null"
                             ],
-                            "description": "On a server whose runner runs in a process of its own (`--no-runner`; the image's default `server-and-runner`), why no run here can use a paired computer, and the fix: give the runner AGENTRUN_PUBLIC_URL (this server's public address), so the server relays a paired computer's socket to the runner whose run holds it, or start the image with the server options alone, without `server-and-runner`. Said only while no runner relays; null once one does. A computer still pairs and attaches. Null where this server's runs can use it."
+                            "description": "Why runs cannot use this paired computer even when it is online. Its own network cannot enforce an explicit AGENTRUN_BOX_ALLOW host list or none. A separate runner also needs a relay to reach its socket. Null when neither restriction applies."
                           },
                           "os": {
                             "type": "string",
@@ -11432,7 +11440,7 @@
                                 },
                                 "network": {
                                   "type": "string",
-                                  "description": "What this server's allow-list (AGENTRUN_BOX_ALLOW) means for the provider's computer of this kind, where it does not apply as it is, in words: one with no network has none (\"no network, so this server's allow-list isn't offered\"); one on an open network is open (\"an open network (the vendor's own, or public addresses from this machine); this server's allow-list doesn't apply\"), except where AGENTRUN_BOX_ALLOW is none and the computer needs a network, which this server refuses (\"needs a network, which this server refuses: its AGENTRUN_BOX_ALLOW is none\"; the provider is then not ready, and its runs are refused). A desktop whose provider makes open and an allowlist (Docker's, Agent37's, E2B's), and Local Chrome, reach the public web under the default list, through their egress proxy (\"open unless this server sets AGENTRUN_BOX_ALLOW; then only those hosts\"). Absent where the allow-list applies as it is (a sandbox), or where it depends on the image a provider's configurations name."
+                                  "description": "What this server's allow-list (AGENTRUN_BOX_ALLOW) means for the provider's computer of this kind, where it does not apply as it is, in words: one with no network has none (\"no network, so this server's allow-list isn't offered\"); one on an open network is open (\"an open network (the vendor's own, or public addresses from this machine); this server's allow-list doesn't apply\"), except that a provider offering only open networking is refused under an explicit host list (\"open network, cannot enforce AGENTRUN_BOX_ALLOW\") or when AGENTRUN_BOX_ALLOW is none and the computer needs a network (\"needs a network, which this server refuses: its AGENTRUN_BOX_ALLOW is none\"; the provider is then not ready, and its runs are refused). A desktop whose provider makes open and an allowlist (Docker's, Agent37's, E2B's), and Local Chrome, reach the public web under the default list, through their egress proxy (\"open unless this server sets AGENTRUN_BOX_ALLOW; then only those hosts\"). Absent where the allow-list applies as it is (a sandbox), or where it depends on the image a provider's configurations name."
                                 },
                                 "images": {
                                   "type": "array",
@@ -17320,7 +17328,7 @@
                     },
                     "network": {
                       "type": "string",
-                      "description": "What this server's allow-list (AGENTRUN_BOX_ALLOW) means for the provider's computer of this kind, where it does not apply as it is, in words: one with no network has none (\"no network, so this server's allow-list isn't offered\"); one on an open network is open (\"an open network (the vendor's own, or public addresses from this machine); this server's allow-list doesn't apply\"), except where AGENTRUN_BOX_ALLOW is none and the computer needs a network, which this server refuses (\"needs a network, which this server refuses: its AGENTRUN_BOX_ALLOW is none\"; the provider is then not ready, and its runs are refused). A desktop whose provider makes open and an allowlist (Docker's, Agent37's, E2B's), and Local Chrome, reach the public web under the default list, through their egress proxy (\"open unless this server sets AGENTRUN_BOX_ALLOW; then only those hosts\"). Absent where the allow-list applies as it is (a sandbox), or where it depends on the image a provider's configurations name."
+                      "description": "What this server's allow-list (AGENTRUN_BOX_ALLOW) means for the provider's computer of this kind, where it does not apply as it is, in words: one with no network has none (\"no network, so this server's allow-list isn't offered\"); one on an open network is open (\"an open network (the vendor's own, or public addresses from this machine); this server's allow-list doesn't apply\"), except that a provider offering only open networking is refused under an explicit host list (\"open network, cannot enforce AGENTRUN_BOX_ALLOW\") or when AGENTRUN_BOX_ALLOW is none and the computer needs a network (\"needs a network, which this server refuses: its AGENTRUN_BOX_ALLOW is none\"; the provider is then not ready, and its runs are refused). A desktop whose provider makes open and an allowlist (Docker's, Agent37's, E2B's), and Local Chrome, reach the public web under the default list, through their egress proxy (\"open unless this server sets AGENTRUN_BOX_ALLOW; then only those hosts\"). Absent where the allow-list applies as it is (a sandbox), or where it depends on the image a provider's configurations name."
                     },
                     "images": {
                       "type": "array",
@@ -65241,6 +65249,49 @@
             "description": "How this server holds its secrets: the names it treats as secrets, handed over a pipe, the condition that rests on, and what it does not cover. On a server that serves others (API-only, or with a public URL), a caller who can't write its secrets reads `handoff` alone: `names`, `condition` and `limit` name its variables and its host's setup, and are left out. Such a caller with no owner session and no bearer the server takes also reads `switches` as an empty object and `features.mcp_client.composio_key_envs` as an empty list; one with a bearer (an API-only server's backend) reads both, which its saves need. Its owner, and anyone on a server that serves no one else, reads them all.",
             "x-agentrun-serve": "serve/1"
           },
+          "sandbox": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "reporting",
+              "evidence"
+            ],
+            "properties": {
+              "reporting": {
+                "type": "boolean"
+              },
+              "policy_version": {
+                "const": "sandbox/1"
+              },
+              "evidence": {
+                "enum": [
+                  "no_claimants",
+                  "runner_presence",
+                  "unknown"
+                ]
+              },
+              "expires_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "user": {
+                "enum": [
+                  "separate",
+                  "shared",
+                  "unknown"
+                ]
+              },
+              "script_jail": {
+                "enum": [
+                  "required",
+                  "off",
+                  "unknown"
+                ]
+              }
+            },
+            "description": "Whether all live claimants advertise sandbox reports for adapter runs. Their user separation and script jail setting are declarations. The earliest presence expiry bounds this snapshot. No network or process assurance follows from reporting.",
+            "x-agentrun-serve": "sandbox/1"
+          },
           "run_isolation": {
             "enum": [
               "uid",
@@ -65681,12 +65732,12 @@
           },
           "run_onepassword": {
             "type": "boolean",
-            "description": "Whether POST /agents/{agent_id}/runs, POST /runs and POST /runs/{run_id}/messages take `onepassword_token` (RunCreate `onepassword_token`): the run's own 1Password service account token, handed to each of its shell commands as `OP_SERVICE_ACCOUNT_TOKEN`. The runner that claims a run reads it, not the server: true only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1089 or later or a canary of this server's own build, or while none is. While an earlier one is there, a start or a message that hands one is 503 `unavailable`, nothing written. Absent on an earlier server, which refuses the field (422).",
+            "description": "Whether POST /agents/{agent_id}/runs, POST /runs and POST /runs/{run_id}/messages take `onepassword_token` (RunCreate `onepassword_token`): the run's own 1Password service account token, by default handed to its shell commands as `OP_SERVICE_ACCOUNT_TOKEN`. The runner that claims a run reads it, not the server: true only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1089 or later or a canary of this server's own build, or while none is. While an earlier one is there, a start or a message that hands one is 503 `unavailable`, nothing written. Absent on an earlier server, which refuses the field (422).",
             "x-agentrun-serve": "runonepassword/1"
           },
           "github_operator": {
             "type": "boolean",
-            "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `github: \"operator\"` (RunCreate `github`): each shell command of the run handed a GitHub installation token the launch hook's host gives for it. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`). False or absent elsewhere, where the field is refused (422).",
+            "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `github: \"operator\"` (RunCreate `github`): the launch hook's host can give the run a GitHub installation token. Runner policy determines whether commands receive it. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`). False or absent elsewhere, where the field is refused (422).",
             "x-agentrun-serve": "githuboperator/1"
           },
           "model_login": {
@@ -69118,7 +69169,7 @@
             "enum": [
               "operator"
             ],
-            "description": "`operator`: each shell command of the run (bash, a background command, a pane's command, a computer's shell) is handed a GitHub installation token the launch hook's host gives for this run, in that one command's environment: `GH_TOKEN`, `GH_PROMPT_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`, and git's credential helper for https://github.com as command-line config (`GIT_CONFIG_COUNT` and its `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, after any entries already set), so `git push` and `gh` work in the agent's shell. Before a command, when the run holds no token or its token has under 30 minutes left, the server POSTs `{\"kind\": \"github_token\", \"event_id\", \"run_id\", \"agent_id\", \"labels\"}` to the launch hook, signed as its firings are (`webhook-id` is the `event_id`), and waits 10 s at most; the host answers `{\"token\", \"expires_at\"}` (ISO-8601), or `{\"unavailable\": \"<code>\"}`. Any other answer, a token with 30 minutes or less left, or none is no token, remembered 60 s: the command runs without GitHub's variables. Nothing is written to a file, argv or the run's folder; the token is cut from everything the run records, and revoked at GitHub when the run's claim is let go. A shell under a bash policy (read-only) is handed none. Kept for the run: every turn and claim of it. Only on a server with a launch hook (`capabilities.features.github_operator`); on another, 422 `not_allowed`. Any other value, 422 `not_an_option`. Absent: no command is handed a token.",
+            "description": "`operator` allows the runner to request a GitHub installation token. With AGENTRUN_COMMAND_GRANTS=strict, only trusted operations such as workspace repository checkout can use it. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) is handed a GitHub installation token the launch hook's host gives for this run, in that one command's environment: `GH_TOKEN`, `GH_PROMPT_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`, and git's credential helper for https://github.com as command-line config (`GIT_CONFIG_COUNT` and its `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, after any entries already set), so `git push` and `gh` work in the agent's shell. Before a command, when the run holds no token or its token has under 30 minutes left, the server POSTs `{\"kind\": \"github_token\", \"event_id\", \"run_id\", \"agent_id\", \"labels\"}` to the launch hook, signed as its firings are (`webhook-id` is the `event_id`), and waits 10 s at most; the host answers `{\"token\", \"expires_at\"}` (ISO-8601), or `{\"unavailable\": \"<code>\"}`. Any other answer, a token with 30 minutes or less left, or none is no token, remembered 60 s: the command runs without GitHub's variables. Nothing is written to a file, argv or the run's folder; the token is cut from everything the run records, and revoked at GitHub when the run's claim is let go. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none. Kept for the run: every turn and claim of it. Only on a server with a launch hook (`capabilities.features.github_operator`); on another, 422 `not_allowed`. Any other value, 422 `not_an_option`. Absent: no command is handed a token.",
             "x-agentrun-serve": "githuboperator/1"
           },
           "egress": {
@@ -69230,7 +69281,7 @@
             "minLength": 8,
             "maxLength": 4096,
             "pattern": "^[\\x21-\\x7e]+$",
-            "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace: each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account, and the run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) is handed none. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value under 8 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent: no command is handed a token.",
+            "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value under 8 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent: no command is handed a token.",
             "x-agentrun-serve": "runonepassword/1"
           },
           "mcp_auth": {
@@ -75309,6 +75360,174 @@
             "$ref": "#/components/schemas/TimelineUsage",
             "x-agentrun-serve-note": "On the `usage` row, the run's cost so far. On a paid tool's charge row (a `phase` row, \"Tool cost: monid charged $0.0260 for monid:apollo/people/match\", `tool_name` the tool, `tool_use_id` the call), that charge alone. On a browser call's `tool_use` row (`tool_name` one of the browser's tools: snapshot, run, browser_read, ...), the browser session time booked under that call: what the session ran since its last charge, and, on the session's last call, its release's charge topped up to the provider's minimum. A browser charge has no row of its own. A charge booked after the row was served (a release after the answer) is served as a change of that row, with the same `id` and its new `usage`. `requests` is 0 on every row but the usage row; `usd` is null once a charge on the row has no price, with `so_far_usd` and `unpriced` saying what is known; on the usage row, `free` says a $0 is because every model request went to a free model (\"Cost: $0 · free model over 3 model requests\"). The run's cost counts each charge once, wherever it shows: summing every row's `usage` but the usage row's gives what its paid tools charged."
           },
+          "sandbox": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "policy_version",
+              "surface",
+              "phase",
+              "layer",
+              "managed_by",
+              "evidence"
+            ],
+            "properties": {
+              "policy_version": {
+                "enum": [
+                  "sandbox/1"
+                ]
+              },
+              "surface": {
+                "enum": [
+                  "runner",
+                  "computer",
+                  "tool"
+                ]
+              },
+              "phase": {
+                "enum": [
+                  "claim",
+                  "attach",
+                  "before_dispatch",
+                  "replay",
+                  "response"
+                ]
+              },
+              "layer": {
+                "enum": [
+                  "runner",
+                  "computer",
+                  "tool_gate"
+                ]
+              },
+              "managed_by": {
+                "enum": [
+                  "server",
+                  "vendor",
+                  "unknown"
+                ]
+              },
+              "evidence": {
+                "enum": [
+                  "spec",
+                  "provider_readback",
+                  "launch",
+                  "decision",
+                  "observation"
+                ]
+              },
+              "requested": {
+                "enum": [
+                  "none",
+                  "allow",
+                  "open",
+                  "unknown"
+                ]
+              },
+              "selected": {
+                "enum": [
+                  "none",
+                  "allow",
+                  "open",
+                  "unknown"
+                ]
+              },
+              "enforced": {
+                "enum": [
+                  "none",
+                  "allow",
+                  "open",
+                  "unknown"
+                ]
+              },
+              "process": {
+                "enum": [
+                  "child",
+                  "unknown"
+                ]
+              },
+              "user": {
+                "enum": [
+                  "separate",
+                  "shared",
+                  "unknown"
+                ]
+              },
+              "filesystem": {
+                "enum": [
+                  "run_folder",
+                  "run_folder_and_computer_images"
+                ]
+              },
+              "shell": {
+                "enum": [
+                  "none",
+                  "computer",
+                  "local"
+                ]
+              },
+              "bash_policy": {
+                "enum": [
+                  "read-only",
+                  "unset",
+                  "unknown"
+                ]
+              },
+              "command_credentials": {
+                "enum": [
+                  "configured",
+                  "withheld",
+                  "unset"
+                ]
+              },
+              "serverless_network": {
+                "enum": [
+                  "deny_requested",
+                  "unknown"
+                ]
+              },
+              "reason": {
+                "enum": [
+                  "gate_denied",
+                  "approval_denied",
+                  "network_required",
+                  "computer_denied",
+                  "network_disabled",
+                  "reported_denial",
+                  "outcome_unknown"
+                ]
+              },
+              "dispatch": {
+                "enum": [
+                  "not_sent",
+                  "unknown"
+                ]
+              },
+              "next": {
+                "enum": [
+                  "request_scoped_access",
+                  "reconcile"
+                ]
+              },
+              "provider": {
+                "type": "string",
+                "pattern": "^[a-z0-9-]{1,40}$"
+              },
+              "operation_id": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$"
+              },
+              "expires_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              }
+            },
+            "description": "A runner phase. Computer requested and selected network modes come from launch and spec. Only a provider read-back supplies enforced. A tool gate decision can refuse a retry whose earlier dispatch is unknown. An observation cannot prove a denial or non-dispatch. Reports are sampled per claim.",
+            "x-agentrun-serve": "sandbox/1"
+          },
           "paused": {
             "const": true,
             "description": "On the row of the spend cap's refusal for room that an agentic run paused at: the server's `phase` row (`origin` server, its id ending `:note`, so no message), \"Paused at the run's cap\", never an `error` row. The request was not sent and the run paused at its cap for a raise (`pending.kind` budget), whose sentence is `pending.said`'s, shown once. Kept once the cap is raised, as the run's history. A refusal that fails the run (one no cap fixes, a workflow's) stays an `error` row, without it. Absent on every other row.",
@@ -75318,6 +75537,11 @@
             "const": true,
             "description": "On the `tool_result` row of a call refused before it ran: a tool set to deny, a pin, a person's deny, or a call held for an approval the run stopped or ended without. That call never ran, so it never failed. Also on a `codemode` script's or a `tools_call`'s row that stopped at such a call: there the calls it made before that one ran and may have done their work (their own rows say so), and that call and every call after it did not. Its `summary` reads \"Refused: …\" and its `tool_status` stays `failed` (it did not do its work): a client shows it apart from a call that ran and failed (the console: a neutral Refused chip, never the red Error one). Absent on every other row.",
             "x-agentrun-serve": "refused/1"
+          },
+          "turn_error": {
+            "const": true,
+            "description": "On a `phase` row that is a turn's error: what the harness reported as an error in a turn of the run or of a sub-agent, where no `error` row says it because what it ran in went on. A reader that counts errors counts it too. Absent on every other row.",
+            "x-agentrun-serve": "turnerror/1"
           },
           "origin": {
             "enum": [
@@ -76023,7 +76247,7 @@
             "minLength": 8,
             "maxLength": 4096,
             "pattern": "^[\\x21-\\x7e]+$",
-            "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace: each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account, and the run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) is handed none. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value under 8 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent: no command is handed a token. On a message it replaces the run's token in the message's own write, handed from the run's next claim on; a message without one keeps the token the run holds, which is none once the run ended.",
+            "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value under 8 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent: no command is handed a token. On a message it replaces the run's token in the message's own write, handed from the run's next claim on; a message without one keeps the token the run holds, which is none once the run ended.",
             "x-agentrun-serve": "runonepassword/1"
           },
           "keys": {
@@ -77254,7 +77478,7 @@
             "enum": [
               "operator"
             ],
-            "description": "`operator`: each shell command of the run (bash, a background command, a pane's command, a computer's shell) is handed a GitHub installation token the launch hook's host gives for this run, in that one command's environment: `GH_TOKEN`, `GH_PROMPT_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`, and git's credential helper for https://github.com as command-line config (`GIT_CONFIG_COUNT` and its `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, after any entries already set), so `git push` and `gh` work in the agent's shell. Before a command, when the run holds no token or its token has under 30 minutes left, the server POSTs `{\"kind\": \"github_token\", \"event_id\", \"run_id\", \"agent_id\", \"labels\"}` to the launch hook, signed as its firings are (`webhook-id` is the `event_id`), and waits 10 s at most; the host answers `{\"token\", \"expires_at\"}` (ISO-8601), or `{\"unavailable\": \"<code>\"}`. Any other answer, a token with 30 minutes or less left, or none is no token, remembered 60 s: the command runs without GitHub's variables. Nothing is written to a file, argv or the run's folder; the token is cut from everything the run records, and revoked at GitHub when the run's claim is let go. A shell under a bash policy (read-only) is handed none. Kept for the run: every turn and claim of it. Only on a server with a launch hook (`capabilities.features.github_operator`); on another, 422 `not_allowed`. Any other value, 422 `not_an_option`. Absent: no command is handed a token.",
+            "description": "`operator` allows the runner to request a GitHub installation token. With AGENTRUN_COMMAND_GRANTS=strict, only trusted operations such as workspace repository checkout can use it. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) is handed a GitHub installation token the launch hook's host gives for this run, in that one command's environment: `GH_TOKEN`, `GH_PROMPT_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`, and git's credential helper for https://github.com as command-line config (`GIT_CONFIG_COUNT` and its `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, after any entries already set), so `git push` and `gh` work in the agent's shell. Before a command, when the run holds no token or its token has under 30 minutes left, the server POSTs `{\"kind\": \"github_token\", \"event_id\", \"run_id\", \"agent_id\", \"labels\"}` to the launch hook, signed as its firings are (`webhook-id` is the `event_id`), and waits 10 s at most; the host answers `{\"token\", \"expires_at\"}` (ISO-8601), or `{\"unavailable\": \"<code>\"}`. Any other answer, a token with 30 minutes or less left, or none is no token, remembered 60 s: the command runs without GitHub's variables. Nothing is written to a file, argv or the run's folder; the token is cut from everything the run records, and revoked at GitHub when the run's claim is let go. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none. Kept for the run: every turn and claim of it. Only on a server with a launch hook (`capabilities.features.github_operator`); on another, 422 `not_allowed`. Any other value, 422 `not_an_option`. Absent: no command is handed a token.",
             "x-agentrun-serve": "githuboperator/1"
           },
           "egress": {
@@ -77366,7 +77590,7 @@
             "minLength": 8,
             "maxLength": 4096,
             "pattern": "^[\\x21-\\x7e]+$",
-            "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace: each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account, and the run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) is handed none. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value under 8 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent: no command is handed a token.",
+            "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value under 8 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent: no command is handed a token.",
             "x-agentrun-serve": "runonepassword/1"
           },
           "mcp_auth": {

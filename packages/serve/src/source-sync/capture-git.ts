@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import { secretsIn } from "../secret-cut.js";
 import { secretShapes, valueMatcher } from "../redact/secrets.js";
+import { foldedName } from "../workspace/folded.js";
 import { relativeSegments } from "../workspace/paths.js";
 import type { Workspace } from "../workspace/workspace.js";
 import type { ProjectGitCapture, ProjectGitOptions, ProjectInventorySelector } from "./capture-project.js";
@@ -14,7 +15,7 @@ const GIT = ["git", "--git-dir=database", "--work-tree=work", "-c", "core.hooksP
 const digest = (body: Uint8Array): string => createHash("sha256").update(body).digest("hex");
 function refuse(message = "Git metadata needs an explicit safe, complete project representation."): never { throw new ProjectCaptureRefusal("prerequisite", message); }
 function pathOf(value: string): string {
-  if (!value || /[\x00-\x1f\x7f]/.test(value) || Buffer.byteLength(value) > 4096 || value.split("/").includes(".git")) refuse();
+  if (!value || /[\x00-\x1f\x7f]/.test(value) || Buffer.byteLength(value) > 4096 || value.split("/").some(part => foldedName(part) === ".git")) refuse();
   try { relativeSegments(value); } catch { refuse(); }
   return value;
 }
@@ -145,17 +146,17 @@ export async function captureGit(work: Workspace, scratch: Workspace, options: P
   };
   // A branch name is output metadata; `bundle ... HEAD` need not contain it in any scanned history object.
   if (branch !== null) await safeBytes(Buffer.from(branch));
-  const deleted: string[] = []; let dirty = false;
   for (const path of files) {
     if (unsafePath(path)) refuse("Git history or tracked paths contain credentials or host-owned runtime input.");
-    const row = inventory.find(row => row.path === path), tracked = index.get(path);
-    if (!row) { if (tracked) { deleted.push(path); dirty = true; } continue; }
+    const row = inventory.find(row => row.path === path);
+    if (!row) continue;
+    // A pinned directory can replace an indexed file after seeding. The index and
+    // history still need checking, but only the directory children have bytes to read.
+    if (row.type === "directory" && index.has(path)) continue;
     if (row.type !== "file" || row.bytes > options.limits.fileBytes) refuse();
     const body = Buffer.from(await work.read(path, { length: row.bytes + 1 })); options.signal?.throwIfAborted();
     if (body.length !== row.bytes) throw new SnapshotError("conflict", "Project bytes changed during Git capture.");
     working.set(path, { bytes: row.bytes, sha: digest(body) });
-    const oid = createHash("sha1").update(`blob ${body.length}\0`).update(body).digest("hex");
-    if (!tracked || tracked.oid !== oid || (tracked.mode === "100755") !== !!(row.mode & 0o111)) dirty = true;
   }
   const objects = text(await git(["rev-list", "--objects", head])).split("\n").filter(Boolean);
   if (objects.length > options.limits.files) throw new ProjectCaptureRefusal("limit", "Git history exceeds its object limit.");
@@ -188,5 +189,5 @@ export async function captureGit(work: Workspace, scratch: Workspace, options: P
     }
   });
   await verify();
-  return { files, inventory, bundle, verify, metadata: { head, branch, dirty, deleted, history: "complete" } };
+  return { files, inventory, bundle, verify, index, metadata: { head, branch, history: "complete" } };
 }

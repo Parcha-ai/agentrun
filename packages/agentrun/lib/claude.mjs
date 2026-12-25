@@ -243,8 +243,9 @@ export const CLAUDE = {
       if (!status && shim.paused && wokenOf(answer)) shim.woken();
       if (!answer || exited || closed || ended) return;
       // A message typed here that the run refused after it had it is said in the TUI, or once the TUI is gone if the run ended.
-      if (status) (ended = { status, refused: answer.refused_messages }), close();
-      else for (const line of shim.refusedHere(answer.refused_messages)) shim.note(`agentrun: ${line}`);
+      if (status) return (ended = { status, refused: answer.refused_messages }), close();
+      for (const line of shim.refusedHere(answer.refused_messages)) shim.note(`agentrun: ${line}`);
+      if (answer.state === "idle") shim.rested();
     }, WATCH_MS);
     // Its exit, never only a spawn error: a TUI that started is gone before its folder is removed.
     const { code, signal, unstarted } = await new Promise((resolve) => {

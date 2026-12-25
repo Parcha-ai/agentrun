@@ -105,11 +105,16 @@ const bash = (dir, script, env) => {
 
 // The watchdog's steps in order, a step's `if` on an earlier step's output read as GitHub reads it, against the fake gh.
 // One or two reads of the jobs (WATCH_SECONDS 2 unless a test sets `watch`: the step counts whole seconds, so 1 can end before its first read);
-// QUEUED_LIMIT_SECONDS stays the job's own unless a test sets it.
+// QUEUED_LIMIT_SECONDS stays the job's own unless a test sets it. With `clock`, the step's clock moves only when it sleeps.
 const dogSteps = () => release.jobs['pypi-watchdog'].steps;
 const watchStep = () => dogSteps().find(step => /gh api/.test(step.run ?? ''));
 const cancelStep = () => dogSteps().find(step => /gh run cancel/.test(step.run ?? ''));
-const runDog = (jobs, { apiFails = false, limit, watch = 2 } = {}) => withFakeGh(jobs, apiFails, (dir, calls) => {
+const runDog = (jobs, { apiFails = false, limit, watch = 2, clock = false } = {}) => withFakeGh(jobs, apiFails, (dir, calls) => {
+  if (clock) {
+    writeFileSync(join(dir, 'clock'), String(Math.floor(Date.now() / 1000)));
+    writeFileSync(join(dir, 'date'), '#!/bin/bash\n[ "$*" = +%s ] || exit 9\ncat "$FAKE_DIR/clock"\n', { mode: 0o755 });
+    writeFileSync(join(dir, 'sleep'), '#!/bin/bash\nnow=$(cat "$FAKE_DIR/clock")\necho "$(( now + $1 ))" > "$FAKE_DIR/clock"\n', { mode: 0o755 });
+  }
   const outputs = {};
   let stdout = '';
   let code = 0;
@@ -237,11 +242,13 @@ test('a cancel stops pypi alone: while any other job has not finished, the watch
 const boxJob = (status, minutes = 40) => job('box', status, null, { created_at: ago(minutes), started_at: ago(minutes) });
 const withBox = (box, pypi = job('pypi', 'completed', 'success')) => [pypi, box, published(), ...rest().filter(j => j.name !== 'box')];
 test('a box job the watchdog sees queued for its limit cancels the run once npm has published and every other job has finished', () => {
-  // It needs two reads a second apart; a 6-second window leaves a slow runner room, and the cancel ends the step at once.
-  const cancels = runDog(withBox(boxJob('queued')), { limit: 1, watch: 6 });
+  // The step reads the clock twice to count one read, and a real second can change in between: this clock moves only when the
+  // step sleeps, one second between two reads. The window has room for more reads than the two it needs.
+  const cancels = runDog(withBox(boxJob('queued')), { limit: 1, watch: 6, clock: true });
   assert.equal(cancels.cancelled, '42', 'box seen queued past the limit, pypi done, npm published, the rest finished: the run is cancelled');
   assert.equal(cancels.calls, 'workflow run release-retry.yml --ref main -f run_id=42\nrun cancel 42\n', 'release-retry dispatched for this run, then the cancel');
-  assert.match(cancels.stdout, /box: queued, seen queued 0s/, 'its first read starts the count');
+  assert.deepEqual(cancels.stdout.match(/^pypi: .*$/gm).map(line => /box: queued, seen queued (\d+)s/.exec(line)?.[1]), ['0', '1'],
+    'its first read starts the count, and the second, a second later, reaches the limit');
   assert.match(cancels.stdout, /box has been queued for 15 minutes or more, npm has published and every other job has finished; cancelling the run, which stops box alone/);
   const fresh = runDog(withBox(boxJob('queued', 180)));
   assert.equal(fresh.cancelled, null, 'created three hours ago but seen queued for seconds: a box just let go by the group is not stuck');

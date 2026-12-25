@@ -1251,8 +1251,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
                   input.end();
                   await drain(messages, CLI_EXIT_WAIT_MS);
                 }
-                // Cut before its result (a stop, a close, the CLI exiting): what the CLI said itself is said as it said it.
-                transcript.sayHeld();
+                // Cut before its result (a stop, a close, the CLI exiting): what the CLI made itself is no answer. One that
+                // exited is started again, so only a stopped turn is told.
+                transcript.cut(ctx.signal.aborted);
                 // A stop, a close or an abort: clients are told the turn ended at once, while its calls wind down. A CLI that
                 // exited is started again and the turn goes on: nothing is said.
                 if (ctx.signal.aborted) options.attach?.turnEnded();

@@ -86,6 +86,22 @@ test("a run's conversation opens as Grok's session: its past, then the turn it w
   assert.deepEqual(grok.drawn(), ["queue >second", "tool_call ls[2J pending"], "its open turn runs on screen");
 });
 
+test("a command that failed, one refused before it ran too, never stands under Grok's own \"Ran\": its row says Failed, in the past and live", async (t) => {
+  const called = (id, name, args) => ({ role: "assistant", content: [{ type: "toolCall", id, name, arguments: args }] });
+  const refused = { content: [{ type: "text", text: "Permission denied: it was not run" }], isError: true };
+  const { grok, drew, sockets: [run] } = await led(t, { history: [user("one"), called("c0", "bash", { command: "echo a" }), { role: "toolResult", toolCallId: "c0", ...refused }], open: true, model: "m-1" });
+  const early = grok.drawn();
+  const calls = [["c1", "bash", { command: "echo b" }, refused], ["c2", "read", { path: "b.txt" }, refused], ["c3", "bash", { command: "ls" }, { content: [{ type: "text", text: "b.txt" }], isError: false }]];
+  for (const [toolCallId, toolName, args, { content, isError }] of calls) {
+    run.event({ type: "message_end", message: called(toolCallId, toolName, args) });
+    run.event({ type: "tool_execution_end", toolCallId, toolName, result: { content }, isError });
+  }
+  const ended = () => grok.seen.map(({ params }) => params?.update).filter((row) => row?.sessionUpdate === "tool_call_update" && /failed|completed/.test(row.status)).map(({ status, kind, title }) => [status, kind, title]);
+  await until(() => ended().length === 3, "the rows");
+  assert.deepEqual(ended(), [["failed", "other", "Failed: echo b"], ["failed", "other", "Failed: read b.txt"], ["completed", undefined, undefined]]);
+  assert.ok([...drew, ...early].includes("tool_call_update Failed: echo a failed"), "the past one");
+});
+
 test("the TUI's own message, one queued behind it, and one sent from elsewhere: each a turn, its end answered once", async (t) => {
   const { grok, sockets: [run] } = await led(t);
   grok.drawn();

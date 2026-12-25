@@ -3,6 +3,7 @@
 // the folder (delegationHoldsExec). A pull request's checkout is removed at each release and fetched again by the next
 // claim, so a shutdown lets its computer go; a repository's stays in the folder and is only read, and the computer is kept.
 import assert from "node:assert/strict";
+import { chmodSync, unlinkSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -67,3 +68,35 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     assert.equal(run.mounts[0].releasedAt, undefined, "never ended");
   });
 }
+
+test("FakeArchilDisk.exec: a file removed between listing and reading counts as not there, while other read errors fail", async () => {
+  const disk = new FakeArchilDisk();
+  disk.dirs.add(KEY);
+  let removed = false;
+  disk.beforeAbsorbRead = (full, key) => {
+    if (key === `${REPO}.git/objects/maintenance.lock`) {
+      unlinkSync(full);
+      removed = true;
+    }
+  };
+  const ok = await disk.exec({
+    mounts: { run: KEY },
+    command: "mkdir -p /mnt/archil/run/repo/.git/objects && : > /mnt/archil/run/repo/.git/objects/maintenance.lock && echo kept > /mnt/archil/run/repo/done.txt",
+  });
+  assert.equal(ok.exitCode, 0, ok.stderr);
+  assert.ok(removed, "maintenance.lock was listed and removed before it was read");
+  assert.ok(!disk.files.has(`${REPO}.git/objects/maintenance.lock`), "the vanished file counts as not there");
+  assert.equal(Buffer.from(disk.files.get(`${REPO}done.txt`)).toString("utf8"), "kept\n", "other files are still absorbed");
+
+  disk.beforeAbsorbRead = (full, key) => {
+    if (key === `${REPO}secret.txt`) {
+      if (process.getuid?.() === 0) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+      chmodSync(full, 0o000);
+    }
+  };
+  await assert.rejects(
+    () => disk.exec({ mounts: { run: KEY }, command: "echo nope > /mnt/archil/run/repo/secret.txt" }),
+    (err) => err?.code === (process.getuid?.() === 0 ? "EIO" : "EACCES"),
+    "a non-ENOENT read error still fails exec",
+  );
+});

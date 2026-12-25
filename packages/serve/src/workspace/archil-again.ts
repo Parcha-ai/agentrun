@@ -23,7 +23,7 @@
 //   had, never "Try again in a minute" (it was, for as long as its caller allows).
 import { isWorkspaceError, WorkspaceError } from "./workspace.js";
 import { type ProviderAt, type ProviderSaid, providerErrorWords } from "./provider-error-words.js";
-import { ArchilDiskMissing } from "./archil-disk.js";
+import { ArchilDiskMissing, ReadBroke } from "./archil-disk.js";
 import { redactSecrets } from "../redact/secrets.js";
 
 /** The most characters of an error body archilAnswer keeps. */
@@ -185,10 +185,21 @@ export function gaveUpWords(path: string, error: unknown, tries: number, ms: num
   return `the file ${JSON.stringify(path)} couldn't be written after ${tries} ${tries === 1 ? "try" : "tries"} in ${took}: ${why}`;
 }
 
+/** What a read says whose connection broke after Archil's reply began (archil-disk.ts ReadBroke): that it broke part way,
+ *  and why it did not go on. */
+function readBrokeWords({ why, tries, cause }: ReadBroke): string {
+  if (why === "changed") return "the file changed while it was being read, after the connection to Archil broke. Try again in a minute.";
+  const code = noAnswerCode(cause);
+  const broke = `the connection to Archil broke while the file was being read${code === undefined || code === "no code" ? "" : ` (${code})`}`;
+  if (why === "unversioned") return `${broke}, and Archil gave no version of the file to go on from. Try again in a minute.`;
+  return `${broke}, on the last of ${tries} tries. Try again in a minute.`;
+}
+
 /** A failed Archil call sorted and said (provider-error-words.ts), with what Archil did in the words: a call it never
  *  answered says so and how (noAnswerWords), and one it answered with a 5xx or a status no class names carries that
  *  status (answeredWords). A refused key, a quota or a disk gone keep their own words, which say what to do. */
 export function archilSaid(error: unknown, at: Pick<ProviderAt, "provider" | "kind">): ProviderSaid {
+  if (error instanceof ReadBroke) return { class: "down", words: readBrokeWords(error) };
   const silent = noAnswerCode(error);
   if (silent !== undefined) return { class: "down", words: noAnswerWords(silent) };
   const missing = error instanceof ArchilDiskMissing;

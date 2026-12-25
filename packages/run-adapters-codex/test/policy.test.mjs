@@ -7,6 +7,7 @@ import { request } from 'node:http';
 import { after, test } from 'node:test';
 import { modelPortFor, toolArgumentProblems } from '@parcha/agentrun-kernel';
 import * as host from '@parcha/agentrun-kernel/host';
+import { LOST_SCRIPT } from '../dist/scripts.js';
 import { codexPolicy, usageOf, webSearchUsd, withWebSearches } from '../dist/host/policy.js';
 
 const { startModelProxy } = host;
@@ -352,6 +353,24 @@ const CODE_MODE_CARRIER = {
     { type: 'namespace', name: 'collaboration', description: '', tools: [{ type: 'function', name: 'spawn_agent', parameters: { type: 'object', properties: {} } }] },
   ],
 };
+
+test("an answer of Codex's that lost a script reaches the model in words it can act on: an exec's or a wait's alone, every other output as sent", () => {
+  const gone = 'gRPC code-mode execution outcome failed: code: \'Unknown error\', message: "h2 protocol error"';
+  const input = [
+    { type: 'custom_tool_call', name: 'exec', input: 'a', call_id: 'e1' },
+    { type: 'custom_tool_call_output', call_id: 'e1', output: [{ type: 'input_text', text: gone }] },
+    { type: 'custom_tool_call_output', call_id: 'e1', name: 'exec', output: gone },
+    { type: 'custom_tool_call', name: 'exec', input: 'b', call_id: 'e2' },
+    { type: 'custom_tool_call_output', call_id: 'e2', output: `Script completed\nWall time 0.0 seconds\nOutput:\n${gone}` },
+    { type: 'function_call', name: 'wait', arguments: '{"cell_id":"1"}', call_id: 'w1' },
+    { type: 'function_call_output', call_id: 'w1', output: 'gRPC code-mode wait failed: gone' },
+    { type: 'function_call', name: 'lookup', arguments: '{}', call_id: 'l1' },
+    { type: 'function_call_output', call_id: 'l1', output: gone },
+  ];
+  const sent = codexPolicy({ model: 'session-model', tools: ['lookup'] }).apply({ ...RECORDED_REQUEST, input }, undefined, undefined);
+  const told = (n) => ({ ...input[n], output: LOST_SCRIPT });
+  assert.deepEqual(sent.input, input.map((item, n) => (n === 1 || n === 6 ? told(n) : item)));
+});
 
 test("a code-mode request passes with Codex's exec and wait and nothing else of its additional_tools: sub-agent and user-input tools are dropped", async () => {
   const { p, forwarded } = await proxy();
