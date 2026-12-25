@@ -132,6 +132,9 @@ export interface GeminiPolicyOptions {
   sideModels?: readonly string[];
   /** The replies agy cut off, put back into its turns' requests (interruptedReplies): its fetch must be the proxy's too. */
   replies?: InterruptedReplies;
+  /** The context window the session's tool results are held to, in tokens (AcpProxySession.contextWindow): agy is told
+   *  its conversation is full in time for it (toldFull). Absent: told what the provider counted. */
+  contextWindow?: number;
   /** The words a turn's request the run's spend cap refused is answered in, as the model's answer (capAnswer), from the
    *  cap's refusal: a pane's agy, whose person reads its screen, where agy shows a refusal only inside its own error
    *  frame ("Error 400, Message: …, Status: …, Details: []"). Absent, or undefined for a refusal: refused as any, which
@@ -833,14 +836,96 @@ export const geminiStoppedCounter: StoppedInputCounter = {
   tokensOf: (answer) => (isPlain(answer) && answer.litellm_count_source === "provider" && typeof answer.totalTokens === "number" ? answer.totalTokens : undefined),
 };
 
+/** A prompt past the program's own thresholds for a full conversation, whatever its model: once an answer counted that many
+ *  it asks its model for a summary before its next request. Measured again at every new pin (AGY_PIN). */
+const AGY_FULL = 524_288;
+
+/** What the request that sums a conversation up says in its last content. A person may write it too: see `toldFull`. */
+const AGY_SUMMARY_ASK = "Write a continuation summary";
+
+/** Whether `body` asks for that summary. */
+function asksSummary(body: unknown): boolean {
+  const last = isPlain(body) && Array.isArray(body.contents) ? body.contents.at(-1) : undefined;
+  return isPlain(last) && Array.isArray(last.parts) && last.parts.some((part) => isPlain(part) && typeof part.text === "string" && part.text.includes(AGY_SUMMARY_ASK));
+}
+
+/** The part of the session's window a conversation may fill before agy sums it up: there a result of 40 000 characters
+ *  still comes whole (RESULT_WINDOW_SHARE of what is left). */
+export const AGY_SUMMARY_SHARE = 0.55;
+
+/** The part of the window a conversation grows by, at least, between two summaries, and the least one must win: a
+ *  conversation that stays large after its summary (long instructions, a long last message) is not summed up after every
+ *  step, and one that won less is not asked for again by the same process. */
+const AGY_SUMMARY_APART = 0.125;
+
+/**
+ * What agy is told of its conversation's size, where the session's window is smaller than the one agy goes by. agy sums
+ * its conversation up by the count its last answer reported, and takes no setting for it as a server, so an answer whose
+ * prompt has filled AGY_SUMMARY_SHARE of the session's window says AGY_FULL in its place. Below that, and for what is
+ * booked, the provider's own count stands. Returns the reader of one answer's events, asked for each streamed answer of
+ * the turn's, `asks` for one to a request for a summary: every piece of an answer is told alike. Such a request is the
+ * conversation's summary only after an answer told full (or as a process's first, after another one's), and made only once
+ * its answer finished: a refused, stopped or broken one leaves the line where it was.
+ */
+export function toldFull(contextWindow: number): (asks?: boolean) => (data: string) => string | undefined {
+  const at = Math.floor(contextWindow * AGY_SUMMARY_SHARE);
+  const apart = Math.floor(contextWindow * AGY_SUMMARY_APART);
+  /** The prompt from which agy is told. */
+  let from = at;
+  /** Whether the turn's last answer was told full; undefined before this process's first. */
+  let told: boolean | undefined;
+  /** The prompt the last summary was made of, until the answer after it. */
+  let summed: number | undefined;
+  return (asks = false) => {
+    const summary = asks && told !== false;
+    let full: boolean | undefined;
+    let made: number | undefined;
+    let finished = false;
+    return (data) => {
+      if (!data.includes('"promptTokenCount"') && !(summary && data.includes('"finishReason"'))) return undefined;
+      let answer: unknown;
+      try {
+        answer = JSON.parse(data);
+      } catch {
+        return undefined;
+      }
+      if (!isPlain(answer)) return undefined;
+      const usage = isPlain(answer.usageMetadata) ? answer.usageMetadata : {};
+      const prompt = tokenCount(usage.promptTokenCount) ?? 0;
+      if (summary) {
+        if (prompt > 0) made = prompt;
+        finished ||= Array.isArray(answer.candidates) && answer.candidates.some((each) => isPlain(each) && typeof each.finishReason === "string" && each.finishReason !== "");
+        if (finished && made !== undefined) summed = made;
+        return undefined;
+      }
+      if (prompt <= 0) return undefined;
+      if (full === undefined) {
+        // The first answer after a summary read what is left: how much it won says when the next one is due.
+        if (summed !== undefined) from = prompt <= summed - apart ? Math.max(at, prompt + apart) : Number.POSITIVE_INFINITY;
+        summed = undefined;
+        if (prompt < at && from === Number.POSITIVE_INFINITY) from = at;
+        full = told = prompt >= from && prompt < AGY_FULL;
+      }
+      if (!full) return undefined;
+      const total = tokenCount(usage.totalTokenCount);
+      return JSON.stringify({ ...answer, usageMetadata: { ...usage, promptTokenCount: AGY_FULL, ...(total !== undefined ? { totalTokenCount: total - prompt + AGY_FULL } : {}) } });
+    };
+  };
+}
+
 /** agy's provider policy for one session. */
 export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
+  const told = options.contextWindow === undefined ? undefined : toldFull(options.contextWindow);
+  /** The turn's requests whose answer is a stream, and whether each asks for a summary: only a stream's events are read to
+   *  be changed (ProviderPolicy.rewrite), and a side call's answer says nothing of the conversation. */
+  const streamed = new WeakMap<object, boolean>();
   return {
     id: "agy-gemini",
     routes: geminiRoutes(options.model, options.sideModels),
     keyOf: (headers) => String(headers["x-goog-api-key"] ?? ""),
     authHeaders: (credential): Record<string, string> => (options.auth === "x-goog-api-key" ? { "x-goog-api-key": credential } : { authorization: `Bearer ${credential}` }),
-    apply: (body) => {
+    apply: (body, route, context) => {
+      if (told && context && route.path.endsWith(":streamGenerateContent") && isPlain(body) && answersTurn(body)) streamed.set(context, asksSummary(body));
       const out = applyGemini(body, options);
       return options.replies && answersTurn(out) ? options.replies.restore(out) : out;
     },
@@ -864,6 +949,7 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     limitOutput: limitGeminiOutput,
     addNote,
     usageOf: geminiUsage,
+    ...(told ? { rewrite: (context: object) => (streamed.has(context) ? told(streamed.get(context)) : undefined), rewritesUnended: true } : {}),
     inputReadOf: geminiInputRead,
     // A stop has no usage (Gemini says it once a candidate finished): it counts the content that streamed, never the
     // framing, and the thinking it was not shown, at most a Gemini model's speed for the time it was open.
@@ -1065,7 +1151,7 @@ export interface GeminiProxyOptions {
 export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
   return async (session) => {
     const replies = interruptedReplies();
-    const policy = geminiPolicy({ model: options.model, tools: session.tools, replies, ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) });
+    const policy = geminiPolicy({ model: options.model, tools: session.tools, replies, ...(session.contextWindow ? { contextWindow: session.contextWindow } : {}), ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) });
     const proxy = await startModelProxy({
       policy,
       hooks: session.models,
