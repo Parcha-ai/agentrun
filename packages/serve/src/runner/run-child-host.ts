@@ -1036,6 +1036,8 @@ interface ClaimReads {
   readonly revision: { readonly kind: string; readonly body: Record<string, unknown> };
   readonly claimed: NodeJS.ProcessEnv;
   readonly signal?: AbortSignal;
+  /** `signal`, aborted by a person's stop of the run too: what the claim's first writes wait on while its disk is out. */
+  readonly stopped?: AbortSignal;
   /** Ends mailbox writes when the run's process stops, even before the claim is released. */
   readonly mailStop?: AbortController;
   /** The runner's presence incarnation (LoopDeps.incarnation): with the claim's runner, who keeps a computer a park pins. */
@@ -1306,6 +1308,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
    *  anything writes there; its end sweeps it again at the claim's release, after the computer's release and before the
    *  Archil claim's (registered after archilOf's). Each claim opens its own: a handle is never another claim's. */
   let opened: ReturnType<typeof openedAtUse> | undefined;
+  const letGo = reads.stopped ?? reads.signal;
   /** The open made the run's folder (RunWorkspace.rootMade): the inputs look for nothing in it. */
   let rootMade = false;
   const runWorkspace = async (): Promise<Workspace> => {
@@ -1315,7 +1318,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         const began = stepNow();
         const ws = await (made === undefined
           ? openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
-          : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log }));
+          : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log, ...(letGo ? { firstWrite: { signal: letGo } } : {}) }));
         stepMarks(claim.runId, log)("workspace.open", began, { mode: made === undefined ? 1 : 2 });
         rootMade = ws.rootMade === true;
         return ws;
@@ -1960,7 +1963,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const workspace = await runWorkspace();
       // A computer held with no agent has none: nothing is written in its Workspace. A claim of a run whose computer was
       // kept writes none either: they are placed (kept-folder.ts), and the computer's mount would refuse the write.
-      const copied = agentless || await keptBefore(deps.store.settings, claim, run.startedAt) ? 0 : await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
+      const copied = agentless || await keptBefore(deps.store.settings, claim, run.startedAt) ? 0 : await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade, letGo ? { signal: letGo } : {});
       return inputsPlaced(launch.input, copied);
     }),
     release: () => projectRelease ??= (async () => {
@@ -2407,6 +2410,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   let stopping: StopReason | undefined;
   // A mailbox call can outlive the process that requested it. Stop new writes as soon as it goes away.
   const mailStop = new AbortController();
+  // A person's stop before the run's process is up: the first writes stop waiting for a disk that is out. A shutdown
+  // aborts nothing here: the claim's own signal hands the run back.
+  const personStop = new AbortController();
   /** How long the run's process had left its runner's ping unanswered when the runner held it hung and killed it. */
   let hungFor: number | undefined;
   /** A person's stop's grace, cut to end by `by` (ms since the epoch) when that is sooner: the runner's close (closing). */
@@ -2746,7 +2752,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // run on a sandbox), the same way (fd 6): the one address its hand-over names.
         const front = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string }), revision.body, launch.place) ? await openRunViewer(deps, claim.runId, log, "attach front") : undefined;
         mark("runner.viewer", at);
-        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
+        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
         // end commit asks again (journalTarget): the two waits share one release margin (endLedgerWaits), so a write that
         // outlasted the first gets no second whole margin, and the end's reads between them take none of it.
@@ -3121,6 +3127,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     async stop(reason: StopReason): Promise<void> {
       stopping = reason;
       mailStop.abort();
+      if (reason.kind === "command") personStop.abort();
       if (!started) return;
       await up;
       if (!channel || channel.closed) return;

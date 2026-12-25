@@ -19,8 +19,10 @@
 // - againAfter / writeAgain: the pause before try n (backoff from baseMs, doubling, at most capMs, its lower half drawn
 //   at random when the backoff has a jitter), and a write made again on those pauses until it lands, fails otherwise, or
 //   the next try would start past its deadline.
+// - firstWriteAgain: a claim's first writes to its run's folder, made again while the disk's failure may pass.
 // - gaveUpWords: a write tried again until its deadline and still failing, said naming the file and how many tries it
 //   had, never "Try again in a minute" (it was, for as long as its caller allows).
+import { setTimeout as sleep } from "node:timers/promises";
 import { isWorkspaceError, WorkspaceError } from "./workspace.js";
 import { type ProviderAt, type ProviderSaid, providerErrorWords } from "./provider-error-words.js";
 import { ArchilDiskMissing, ReadBroke } from "./archil-disk.js";
@@ -164,6 +166,44 @@ export async function writeAgain<T>(write: () => Promise<T>, { deadlineAt, ...ba
       await new Promise((resolve) => setTimeout(resolve, wait));
     }
   }
+}
+
+/** How a claim's first writes are tried again: the pauses, how long in all, and the claim's signal, which ends the wait. */
+export type FirstWrite = Partial<Backoff> & { readonly budgetMs?: number; readonly signal?: AbortSignal };
+/** A claim's first writes (its run's folder, its message) while the disk is out: how long they are tried, and the pauses
+ *  between tries. */
+export const FIRST_WRITE: Backoff & { readonly budgetMs: number } = { baseMs: 1_000, capMs: 8_000, jitter: Math.random, budgetMs: 30_000 };
+
+/** `write`, a claim's first write to its run's folder and safe to make twice, made again while the disk's failure may
+ *  pass (archilPassing), so a disk out for a few seconds does not end the run. Only a failure a Workspace marked is tried
+ *  again: a full local disk has a network-like code too (ENOSPC) and no wait mends it. One still failing at the budget's
+ *  end, or when `signal` lets the claim go, is thrown saying that the run's storage was unavailable, for how long, and
+ *  what Archil did last. */
+export async function firstWriteAgain<T>(write: () => Promise<T>, options: FirstWrite = {}): Promise<T> {
+  const { signal, budgetMs, ...backoff } = { ...FIRST_WRITE, ...options };
+  const began = Date.now();
+  for (let tries = 1; ; tries++) {
+    try {
+      return await write();
+    } catch (error) {
+      const wait = archilPassing(error) ? againAfter(error, tries, backoff) : undefined;
+      if (wait === undefined) throw error;
+      const past = (ms: number) => Date.now() + ms >= began + budgetMs;
+      const over = past(wait);
+      if (!over) await sleep(wait, undefined, signal ? { signal } : {}).catch(() => undefined);
+      // Read again after the pause: a busy process wakes late, and a try never starts past the budget.
+      if (over || past(0) || signal?.aborted) throw storageUnavailable(error as WorkspaceError, tries, Date.now() - began);
+    }
+  }
+}
+
+/** `error`, a passing disk failure of each of `tries` over `ms`, in words that say whose fault it was. */
+function storageUnavailable(error: WorkspaceError, tries: number, ms: number): WorkspaceError {
+  const silent = noAnswerCode(error);
+  const status = answeredStatus(error);
+  const last = silent !== undefined ? noAnswerWords(silent) : status !== undefined ? answeredWords(status) : error.message;
+  const words = `the storage that holds the run's files was unavailable (${tries} ${tries === 1 ? "try" : "tries"} in ${Math.round(ms / 1_000)} s). ${last}`;
+  return markPassing(new WorkspaceError("UNAVAILABLE", words, { ...(error.path === undefined ? {} : { path: error.path }), cause: error, words }), error);
 }
 
 /** What a call Archil never answered says: the connection failed before any reply, `code` naming how (undici's or the
