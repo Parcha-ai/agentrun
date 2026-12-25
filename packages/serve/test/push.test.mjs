@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
+import { raw } from "./store-target.mjs";
 import { builtConsole, call, client, cookieOf, FAUX, follow, scratch, serve } from "./support.mjs";
 
 const TOKEN = "ExponentPushToken[device-one-0001]";
@@ -170,6 +171,27 @@ test("a question answered before its message is sent is not sent", { timeout: 90
   await settle(3_500);
   assert.deepEqual(push.messages(), []);
   assert.equal((await server.api("GET", `/runs/${runId}`)).body.status, "completed", "a push that failed never touches the run");
+});
+
+test("a question that cannot be read when its message is due is tried again, not taken as answered", { timeout: 90_000 }, async (t) => {
+  let tries = 0;
+  const push = await expo(t, { status: () => (tries++ === 0 ? 503 : 200) });
+  const data = join(await scratch(t), "agents");
+  const server = await serve(t, { ...ON, data, push: { target: push.url, retryMs: [1_000, 300, 300, 300, 300, 300, 300, 300, 300, 300] } });
+  assert.equal((await register(server.api)).status, 204);
+  await asker(server.api);
+  const runId = await ask(server.api);
+  await until(() => tries === 1, "the refused try");
+  // Launch values that do not open here withhold the run's words, its question too.
+  const db = await raw(join(data, "store.sqlite"), { timeout: 15_000 });
+  t.after(() => db.close());
+  const seal = (bytes) => db.run("UPDATE run_launch SET sealed = ? WHERE run_id = ?", bytes, runId);
+  await seal(Buffer.from("not a seal"));
+  const post = () => db.get("SELECT state, reason FROM channel_posts WHERE moment = 'run.needs_input' AND run_id = ?", runId);
+  await until(async () => (await post()).reason === "its question could not be read", "a try that could not read the question");
+  assert.deepEqual(push.messages(), []);
+  await seal(null);
+  await until(() => push.messages().length === 1, "the message, once the question can be read");
 });
 
 test("a device the push service no longer knows is removed, by its ticket or by its receipt", { timeout: 90_000 }, async (t) => {

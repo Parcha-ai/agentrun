@@ -89,11 +89,13 @@ export function createRunNotices(deps: NoticeDeps) {
   runNotices.onWaits(async (run, wait, marker) => {
     if ((await push.emit(run, wait, marker)) === "unsaved") throw new Error("its push notification is not saved yet");
   }, () => push.hears());
-  /** The question run `id` waits on now, its mark and when it was asked, as the follower marks it (held-waits.ts): push drops a message whose
-   *  question was answered before it was sent. */
-  const asking = async (id: string): Promise<{ marker: string | undefined; askedAt: string } | undefined> => {
+  /** The question run `id` waits on now, its mark and when it was asked, as the follower marks it (held-waits.ts): push
+   *  drops a message whose question was answered before it was sent. */
+  const asking = async (id: string): Promise<{ marker: string | undefined; askedAt: string } | "unreadable" | undefined> => {
     const view = await deps.view(id);
     const pending = view?.pending as { kind?: unknown; asked_at?: unknown } | null | undefined;
+    // A run whose words cannot be read says that it waits, not on what (store-view.ts runViewOverStore).
+    if (view?.status === "input_required" && view.state === "waiting" && !pending) return "unreadable";
     if (view?.status !== "input_required" || pending?.kind !== "question" || typeof pending.asked_at !== "string") return undefined;
     const marker = waitMarkerOf((await deps.timeline(id)) ?? [], view.pending as Parameters<typeof waitMarkerOf>[1], view.state === "waiting", LEARNING_LABEL);
     return { marker, askedAt: pending.asked_at };

@@ -82,9 +82,9 @@ export type PushOptions = {
   receiptsAfterMs?: number;
 };
 
-/** The question a run waits on now, by its mark (webhooks.ts waitMarkerOf) and when it was asked, or undefined when it
- *  waits on none. */
-export type Asking = (runId: string) => Promise<{ marker: string | undefined; askedAt: string } | undefined>;
+/** The question a run waits on now, by its mark (webhooks.ts waitMarkerOf) and when it was asked; undefined when it waits
+ *  on none, "unreadable" while it waits on what this server cannot read now. */
+export type Asking = (runId: string) => Promise<{ marker: string | undefined; askedAt: string } | "unreadable" | undefined>;
 
 type PushStore = Pick<Store, "settings" | "channels" | "flush">;
 
@@ -319,6 +319,7 @@ export class Push {
   /** A question's message to every device, unless it was answered meanwhile. */
   private async question(id: string, { run_id, marker }: { run_id: string; marker: string }, sent: Sent): Promise<Outcome> {
     const asked = await this.asking!(run_id);
+    if (asked === "unreadable") return { retry: "its question could not be read" };
     if (asked?.marker !== marker) return { drop: "answered before it was sent" };
     const devices = await this.devices(asked.askedAt);
     if (!devices.length) return { sent: true };
