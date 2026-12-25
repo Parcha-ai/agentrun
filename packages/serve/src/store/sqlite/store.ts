@@ -25,7 +25,7 @@ import { advanceUsageControl, consumeUsageEndCut, readUsageCut, readUsageHead } 
 import { JournalPositionChanged, TurnConflict } from "../store.js";
 import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
-import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
+import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
 import { requireFinalUsage, usageSnapshots } from "../usage-snapshots.js";
@@ -2491,6 +2491,7 @@ class SqliteStore implements Store, LeaseStore {
           return { cost: wroteCost, metrics: wroteMetrics };
         });
       },
+      copyLostAfterEnd: (claim, note) => db.transaction((tx) => writeCopyLostAfterEnd(tx, claim, note)),
       // The runs healCost may write that the heal's rule (store-view.ts bookedCostOf, healOf) does not refuse by its
       // columns alone, so the start sweep never reads one that cannot heal again at each start: left out are a person's
       // stop of an agentic run (it reads running, stoppedByPerson), an agentic run whose launch names a native connection

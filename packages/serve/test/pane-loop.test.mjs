@@ -572,7 +572,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every, copyLos
     made.workspaces.push(localFolderOf(deps.workspace));
     // The provider settings it was made with (Archil's region among them in Mode 2).
     made.settings.push(deps.settings);
-    // `copyLost`: the release gave up its own last copy of the folder (synced-folder.ts releaseCopy).
+    // `copyLost`: the release gave up its own last copy of the folder (synced-folder.ts releaseCopy), once `until` settles.
     // What the claim tells when its provider is found to have lost the sandbox (computer-for-claim.ts onLost).
     made.lost.push(deps.onLost);
     // Whether what the claim holds (its Archil keys, its signal) was still held when the sandbox was let go.
@@ -582,7 +582,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every, copyLos
     // `metered`: its time metered as computer-for-claim.ts meters a computer it makes, on the ledger the pane handed.
     const meter = metered && deps.compute ? computeMeter({ env: deps.compute.env, ledger: deps.compute.ledger, runId: RUN, ...(intervals ? { booked: intervals.booked, owed: intervals.owed } : {}), ...(every ? { every } : {}) }) : undefined;
     meter?.start("archil", id, figures);
-    return { computer: { kind: "sandbox", computer: { client } }, ...(meter ? { settle: () => meter.stopAll() } : {}), release: async () => { made.releasing += 1; if (copyLost) { deps.releaseCopy.held(copyLost.held); await deps.onCopyLost({ code: "timeout", late: true }, "daytona", copyLost.waitedMs); } await releaseWaits; await meter?.stop("archil", id); await intervals?.ended("archil", id); made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
+    return { computer: { kind: "sandbox", computer: { client } }, ...(meter ? { settle: () => meter.stopAll() } : {}), release: async () => { made.releasing += 1; if (copyLost) { await copyLost.until; deps.releaseCopy.held(copyLost.held); await Promise.resolve(deps.onCopyLost({ code: "timeout", late: true }, "daytona", copyLost.waitedMs)).catch((error) => (made.noteFailed = error)); } await releaseWaits; await meter?.stop("archil", id); await intervals?.ended("archil", id); made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
   };
   return { computerForClaim, made };
 }
@@ -946,17 +946,63 @@ test("a person's stop ends a pane's run without waiting on its sandbox's release
   assert.doesNotMatch(said(), /release failed/);
 });
 
-for (const [how, end] of [["a person's stop, the end already written", "stopped"], ["its idle time", "parked"]]) test(`a pane whose sandbox's release gave up the last copy of its folder says so on the run, and the run still ends (${how})`, { timeout: 120_000 }, async (t) => {
-  const { server, sandbox, logged, entries } = await paneRun(t, { copyLost: { waitedMs: 45_000, held: 30_000 }, ...(end === "parked" ? { idleMs: 300 } : {}) });
+const LOST_WORDS = "The run's final sync did not finish within 45 s, so files written in its computer since the last sync may be missing from the run's folder.";
+
+// The real order: a person's stop writes the run's end first, and the copy is given up after it, under a claim that is over.
+// What the run costs, how it ended and when its computer's time ends read the same with the note, with none and with one
+// the store could not write.
+for (const [how, lostFirst] of [["while its session's sandbox goes", false], ["while a sandbox found lost before the stop still goes", true]]) test(`a pane's sandbox release that gives up the last copy of its folder after a person's stop wrote the run's end still says so on the run, and changes no figure of it (${how})`, { timeout: 120_000 }, async (t) => {
+  const ends = {};
+  for (const note of ["written", "none", "failing"]) await t.test(note, async (t) => {
+    let give;
+    const late = new Promise((resolve) => (give = resolve));
+    t.after(() => give());
+    const { server, store, sandbox, logged, entries } = await paneRun(t, { intervals: true, metered: true, ...(note === "none" ? { releaseWaits: late } : { copyLost: { waitedMs: 45_000, held: 30_000, until: late } }) });
+    const said = () => logged.join("\n");
+    if (note === "failing") store.runs.copyLostAfterEnd = async () => { throw new Error("the store is away"); };
+    assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
+    await until(() => sandbox.made.started.length === 1, `the session's sandbox made: ${said()}`);
+    if (lostFirst) {
+      sandbox.made.lost[0]("the sandbox was lost");
+      await until(() => sandbox.made.releasing === 1, `the lost sandbox goes: ${said()}`);
+    }
+    await sendCommand(server, RUN, { kind: "stop" });
+    const ended = await until(async () => {
+      const row = await server.runs.get(RUN);
+      return row.state === "stopped" && row;
+    }, `the run reads stopped while the copy is still waited for: ${said()}`, 10_000);
+    assert.equal(sandbox.made.released, 0, "the release runs on past the end");
+    assert.equal((await entries()).at(-1).kind, KINDS.end, "the end is written, and no note before it");
+    give();
+    await until(() => sandbox.made.released === sandbox.made.count, `the sandbox goes: ${said()}`);
+    assert.equal(sandbox.made.noteFailed?.message, note === "failing" ? "the store is away" : undefined);
+    const failed = folderSyncFailedOf(await entries());
+    assert.deepEqual([failed?.reason, failed?.message], note === "written" ? ["timeout", LOST_WORDS] : [undefined, undefined]);
+    assert.deepEqual(await server.runs.get(RUN), ended, "the run's row (its state, end, cost and metrics) is as its end wrote it");
+    const view = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
+    assert.equal(view.folder_sync_failed?.message, note === "written" ? LOST_WORDS : undefined, "the run's view says it");
+    assert.equal(view.cost.usd, ended.costUsd, "the run's view reads the cost its end wrote");
+    const intervals = await server.computerIntervals.forRun(RUN);
+    assert.ok(intervals.length > 0 && intervals.every((one) => one.endedAt !== null), "its computer's time has ended");
+    ends[note] = [ended.state, ended.outcome, ended.summary, view.status, view.cost.usd === null, intervals.length];
+  });
+  assert.deepEqual([ends.none, ends.failing], [ends.written, ends.written], "the same with no note and with one that failed");
+});
+
+test("a pane parked by its idle time waits for its sandbox's release, whose note of a last copy given up is on the run before it reads parked, and still after its session is woken", { timeout: 120_000 }, async (t) => {
+  let give;
+  const late = new Promise((resolve) => (give = resolve));
+  t.after(() => give());
+  const { server, sandbox, logged, entries } = await paneRun(t, { idleMs: 300, copyLost: { waitedMs: 45_000, held: 30_000, until: late } });
   const said = () => logged.join("\n");
-  assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
-  await until(() => sandbox.made.count === 1, `the session's sandbox made: ${said()}`);
-  if (end === "stopped") await sendCommand(server, RUN, { kind: "stop" });
-  await until(async () => (await server.runs.get(RUN)).state === end, `the run reads ${end}: ${said()}`);
-  await until(() => sandbox.made.released === 1, `the release ends: ${said()}`);
-  const failed = folderSyncFailedOf(await entries());
-  assert.deepEqual([failed?.reason, failed?.message], ["timeout", "The run's final sync did not finish within 45 s, so files written in its computer since the last sync may be missing from the run's folder."]);
-  assert.equal((await server.runs.get(RUN)).state, end, "the note changes nothing of the run's state");
+  await until(() => sandbox.made.releasing === 1, `its idle time lets the sandbox go: ${said()}`);
+  assert.equal((await server.runs.get(RUN)).state, "running", "not parked while the copy is waited for");
+  give();
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks: ${said()}`);
+  assert.equal(sandbox.made.noteFailed, undefined);
+  assert.equal(folderSyncFailedOf(await entries())?.message, LOST_WORDS);
+  assert.ok(await paneAttach(server, SEAL_KEY, RUN, "codex", { waitMs: 30_000 }), `an attach wakes it: ${said()}`);
+  assert.equal(folderSyncFailedOf(await entries())?.message, LOST_WORDS, "the woken run still says it");
 });
 
 for (const [where, ownProcesses] of [["in its runner", false], ["in a process of its own", true]]) test(`a pane's sandbox time is booked on the run's ledger at its provider's price, as a headless run's computer time is (${where}): Archil's list price, its usage lines priced, its interval's booked time counted, and the run's end cost holding it`, { timeout: 120_000 }, async (t) => {

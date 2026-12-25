@@ -7,6 +7,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Result } from "@parcha/agentrun-computer";
 import { type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { FOLDER_SYNC_FAILED } from "../timeline/index.js";
+import type { CopyLostNote } from "../store/journal/storage.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import type { ReleaseRoom, SettleHook } from "./loop/release.js";
 import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncFailedLine, LATE, type LostCopy, MOVED_EVERY_MS } from "../workspace/synced-folder.js";
@@ -29,10 +30,15 @@ const finalSyncFailedWords = (timedOutAfterMs: number | undefined): string =>
     ? "The run's final sync failed, so files written in its computer since the last sync may be missing from the run's folder."
     : `The run's final sync did not finish within ${Math.round(timedOutAfterMs / 1000)} s, so files written in its computer since the last sync may be missing from the run's folder.`;
 
-/** `lost` said on the run's root, in one commit under the claim (FOLDER_SYNC_FAILED). */
-export async function sayLost(lost: LostCopy, provider: string, deadlineMs: number, harness: Pick<Harness, "commit">): Promise<void> {
+/** What `lost` says on the run's root (FOLDER_SYNC_FAILED). */
+export function lostNote(lost: LostCopy, provider: string, deadlineMs: number): CopyLostNote {
   const timedOut = lost.late === true;
-  const data = { words: finalSyncFailedWords(timedOut ? deadlineMs : undefined), code: lost.code, timed_out: timedOut, deadline_ms: deadlineMs, provider, at: Date.now() };
+  return { words: finalSyncFailedWords(timedOut ? deadlineMs : undefined), code: lost.code, timed_out: timedOut, deadline_ms: deadlineMs, provider, at: Date.now() };
+}
+
+/** `lost` said on the run's root, in one commit under the claim (FOLDER_SYNC_FAILED). */
+async function sayLost(lost: LostCopy, provider: string, deadlineMs: number, harness: Pick<Harness, "commit">): Promise<void> {
+  const data = lostNote(lost, provider, deadlineMs);
   await harness.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: FOLDER_SYNC_FAILED, data })), BACKGROUND_CONTEXT);
 }
 

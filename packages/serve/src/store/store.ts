@@ -14,7 +14,7 @@ import type { CommandEvent, CommandReply } from "../native/remote-command-state.
 import type { Context } from "@earendil-works/chord/context";
 import type { Storage, StorageWrite } from "@earendil-works/pi-durable";
 import type { Source } from "@parcha/agentrun-import";
-import type { JournalPage } from "./journal/storage.js";
+import type { CopyLostNote, JournalPage } from "./journal/storage.js";
 import type { MonidPinBody } from "./agent-body.js";
 import { decodeRunLife } from "./run-life.js";
 import { FINAL_RUN_STATES, type FinalRunState } from "./run-states.js";
@@ -1615,6 +1615,11 @@ export interface Runs {
    *  spend rows written again (recordLedger), as an end writes them. Which part it wrote; undefined when the run is not
    *  ended at `epoch` (reopened, claimed again, purged), and nothing is written. */
   repairEnd(runId: string, epoch: number, patch: { readonly cost?: { readonly costUsd: number; readonly costUpperBound: boolean }; readonly metrics?: unknown }): Promise<{ readonly cost: boolean; readonly metrics: boolean } | undefined>;
+  /** Says on ended run `claim.runId`'s root that its folder's last copy did not land, for the claim that ended it: its
+   *  computer's release runs on past that end, when a write under the claim is Fenced. This one kind of entry alone, and
+   *  only while the run stands at that claim's own end; it changes no figure of the run (journal/storage.ts
+   *  writeCopyLostAfterEnd). False: the run was reopened, claimed again or purged since, and nothing is written. */
+  copyLostAfterEnd(claim: Pick<Claim, "runId" | "epoch">, note: CopyLostNote): Promise<boolean>;
   /** Ended runs, not imported, whose stored cost is unknown (null, no bound), by id after `after`, at most `limit`: what
    *  the server's start sweep reads to heal (cost-heal.ts). Left out are those the heal's rule refuses by what the store
    *  holds alone: a person's stop of an agentic run, a native run, a run with no booked answer (sqlite/store.ts says
