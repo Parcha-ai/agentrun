@@ -11,6 +11,7 @@ import type { ChildTurns, ResultBudget } from '@parcha/agentrun-kernel/process';
 import { type DriveContext, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable } from './host/kernel.js';
 import {
   askGate,
+  boundKey,
   BuiltinCalls,
   CLAUDE_ROUTES,
   gatewayCredential,
@@ -628,6 +629,11 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         // What the model must hear once (a lost Drive), in the drive's first message, and what it described (to acknowledge exactly that).
         let notes = machine.notes.length ? machine.notes.join('\n\n') : undefined;
         let noteSent = false;
+        // The CLI's summaries of its conversation: how many failed since one worked, how many came too early to be one, and
+        // the results not shown by then.
+        let failedSummaries = 0;
+        let earlySummaries = 0;
+        let unshown = resultsNotShown(ctx.state());
         // The Drive's manifest: what the Files panel shows, kept in the log so it reads with no VM.
         const driveFiles = sandbox.files?.(ctx, machine);
 
@@ -1170,6 +1176,31 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               ctx.halt?.(mirrorUnmapped('a batch the Agent SDK could not keep in the log'));
               throw ctx.signal.reason ?? mirrorUnmapped('a batch the Agent SDK could not keep in the log');
             }
+            // The CLI could not summarise its conversation to make room, or could (its `compact_result`). It says so nowhere
+            // else, and goes on: the person is told each time, and the turn ends once the CLI tries no more, or once the
+            // model would go on without results it asked for.
+            if (m.type === 'system' && m.subtype === 'status') {
+              const { compact_result: summary, compact_error: why } = m as { compact_result?: unknown; compact_error?: unknown };
+              if (summary === 'success') {
+                failedSummaries = earlySummaries = 0;
+                unshown = resultsNotShown(ctx.state());
+              } else if (summary === 'failed' && !ctx.signal.aborted) {
+                // Nothing to summarise yet (a long first message): it says so twice, then summarises. No failure to tell.
+                const early = why === 'too_few_groups';
+                const tries = early ? ++earlySummaries : ++failedSummaries;
+                const blind = resultsNotShown(ctx.state()) > unshown;
+                const over = early ? blind && tries > 2 : blind || tries >= SUMMARY_TRIES;
+                log('claude-agent: the CLI could not summarise its conversation', { tries, early, over });
+                const words = summaryFailed(why, over);
+                if (over || !early) options.attach?.said(words);
+                if (over) {
+                  const error = new Error(words);
+                  ctx.halt?.(error);
+                  throw ctx.signal.reason ?? error;
+                }
+                if (!early) ctx.live({ type: 'notice', text: words });
+              }
+            }
             // Each event of a message's stream restarts the barrier's clock for the calls made in it (the mirror sends a
             // message's lines once the message ends).
             store.heard(m);
@@ -1381,6 +1412,26 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
 /** The turn goes on in another CLI, on a new token of its login: a `Restart` no crash caused, so it counts against no limit
  *  of them (each comes after an answer on the token before it: `tokenRefused`). */
 export class LoginRestart extends Restart {}
+
+/** The summaries in a row that fail before the pinned CLI tries no more in its process (measured). */
+const SUMMARY_TRIES = 3;
+
+/** How many of the model's calls had a result none of which was shown to it (tools.ts ResultBound: nothing kept). A call
+ *  nested in another (`<outer>/<key>`) is its script's to read. */
+function resultsNotShown(state: SessionState): number {
+  let count = 0;
+  for (const [key, effect] of state.effects) if (key.startsWith(boundKey('')) && !key.includes('/') && (effect.output as { kept?: unknown } | undefined)?.kept === 0) count += 1;
+  return count;
+}
+
+/** What the person reads when the CLI could not summarise the conversation, with its reason: it goes on, or (`over`) the
+ *  turn ends here. */
+export function summaryFailed(why: unknown, over: boolean): string {
+  const reason = (typeof why === 'string' && why.trim() ? why.trim() : 'no reason given').replace(/\.$/, '');
+  return over
+    ? `The conversation is too long to go on and could not be summarised (${reason}), so the turn stopped here. Send a message to try again.`
+    : `The conversation is long and could not be summarised to make room (${reason}). It is tried again at the next step.`;
+}
 
 /** Refuse a missing session attachment or a machine without the factory brand. */
 function sandboxRequired(): Unavailable {

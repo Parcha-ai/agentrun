@@ -28,6 +28,8 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   webSearch: "native",
   // Its model is Anthropic's, on its own settings, never the gateway's default for the other harnesses.
   ownModel: true,
+  // The CLI summarises its conversation by itself, on a window of its own choice (window.ts).
+  vendorWindow: true,
   // Its proxy forwards with the fetch it is handed: a model the route translates onto its wire runs on it.
   forwardsRoute: true,
   // Anthropic's ids hold no dot; OpenRouter names the same models with dots (anthropic/claude-sonnet-5.5).

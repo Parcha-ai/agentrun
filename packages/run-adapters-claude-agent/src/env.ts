@@ -7,6 +7,7 @@
 
 import { type ClaudeAgentLogin, loginEnv, personHome } from './login.js';
 import { loginUser } from './login-user.js';
+import { compactPercent } from './window.js';
 
 /** What never reaches a CLI that runs on a person's login from the app's own variables: a model URL, key or token of
  *  any kind, a refresh token or a token's file descriptor among them. A login handed as a token sets its own
@@ -77,8 +78,8 @@ export interface DurableEnvOptions {
    */
   mcpOutputTokens?: number;
   /**
-   * The model's context window, in tokens (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`): with it the CLI compacts before the
-   * window is full. Without it, on a 200K model, the pinned CLI waits for the API's "prompt is too long", which never
+   * The window the session works in, in tokens (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, window.ts): with it the CLI compacts
+   * before the window is full. Without it, on a 200K model, the pinned CLI waits for the API's "prompt is too long", which never
    * comes where a turn's results are held to what the window has left.
    */
   contextWindow?: number;
@@ -185,7 +186,11 @@ export function durableEnv(options: DurableEnvOptions): Record<string, string> {
   if (options.toolDescriptionMax !== undefined && options.toolDescriptionMax > MCP_DESCRIPTION_CUT) env.CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH = String(options.toolDescriptionMax);
   if (options.streamIdleMs !== undefined) env.CLAUDE_STREAM_IDLE_TIMEOUT_MS = String(Math.max(1, Math.floor(options.streamIdleMs)));
   if (options.mcpOutputTokens !== undefined) env.MAX_MCP_OUTPUT_TOKENS = String(Math.max(1, Math.floor(options.mcpOutputTokens)));
-  if (options.contextWindow !== undefined) env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(Math.max(1, Math.floor(options.contextWindow)));
+  if (options.contextWindow !== undefined) {
+    env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(Math.max(1, Math.floor(options.contextWindow)));
+    const percent = compactPercent(options.contextWindow);
+    if (percent !== undefined) env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = String(percent);
+  }
   // A run's cap may have to hold a request's whole output before it is sent: at the CLI's own 128K for this model, a small
   // balance could not start a run. Held at 32K, unless the app sets its own.
   if (/\bclaude-opus-5[.-]6\b/.test(model)) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS ??= '32000';

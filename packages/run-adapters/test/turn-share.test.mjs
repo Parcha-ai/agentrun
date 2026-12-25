@@ -3,14 +3,13 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { openDrive } from '@parcha/agentrun-kernel/kernel';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { ChildTurns, RESULT_CHARS_PER_TOKEN, RESULT_LEAST_KEPT_CHARS, resultMaxChars, resultsEnd, SUMMARISED_TURN_MAX_WINDOW, summarisedTurnShare, toolBridge, TurnBudget, windowBudget } from '@parcha/agentrun-kernel/process';
+import { ChildTurns, RESULT_ALWAYS_WHOLE_CHARS, RESULT_CHARS_PER_TOKEN, RESULT_LEAST_KEPT_CHARS, resultMaxChars, resultsEnd, summarisedTurnShare, toolBridge, TurnBudget, windowBudget } from '@parcha/agentrun-kernel/process';
 
 const claims = (turn, window, calls) => Array.from({ length: calls }, (_, i) => turn.claim(`call-${i}`, window));
 const sum = (numbers) => numbers.reduce((a, b) => a + b, 0);
 
-test('half of what is left at windows up to 200,000, all of it past that and wherever no share is given', () => {
-  assert.equal(SUMMARISED_TURN_MAX_WINDOW, 200_000);
-  assert.deepEqual([32_000, 128_000, 200_000, 200_001, 1_000_000].map(summarisedTurnShare), [0.5, 0.5, 0.5, 1, 1]);
+test('half of what is left, a quarter at windows under 100,000, and all of it wherever no share is given', () => {
+  assert.deepEqual([32_000, 99_999, 100_000, 128_000, 400_000, 1_000_000].map(summarisedTurnShare), [0.25, 0.25, 0.5, 0.5, 0.5, 0.5]);
   const claimed = (budget) => {
     budget.turn.open({ inputTokens: 60_000, outputTokens: 0, calls: 8 });
     return sum(claims(budget.turn, 128_000, 8));
@@ -44,6 +43,19 @@ test('a turn taken back after a restart claims the same figures', () => {
   after.restore(records);
   assert.equal(after.claim('call-1', 128_000), before.claim('call-1', 128_000));
   assert.equal(after.claim('call-2', 128_000), before.claim('call-2', 128_000));
+});
+
+test('a turn of so many calls that its share would show each nothing: each has the start of its result, out of all that is left', () => {
+  const least = RESULT_ALWAYS_WHOLE_CHARS + RESULT_LEAST_KEPT_CHARS;
+  const turn = new TurnBudget([], 0.5);
+  turn.open({ inputTokens: 90_000, outputTokens: 0, calls: 80 });
+  const all = claims(turn, 128_000, 80);
+  assert.deepEqual([...new Set(all)], [least], 'half of the room is 405 characters each');
+  assert.ok(sum(all) <= (resultsEnd(128_000) - 90_000) * RESULT_CHARS_PER_TOKEN, 'never past what is left');
+  // Past the last of the room the calls split it as it is.
+  const full = new TurnBudget([], 0.5);
+  full.open({ inputTokens: resultsEnd(128_000) - 1_000, outputTokens: 0, calls: 10 });
+  assert.equal(sum(claims(full, 128_000, 10)), 1_000 * RESULT_CHARS_PER_TOKEN);
 });
 
 test('a small window still has room for a result right after a summary', () => {

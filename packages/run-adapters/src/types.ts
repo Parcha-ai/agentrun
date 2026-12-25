@@ -712,6 +712,10 @@ export interface AdapterFacts {
   readonly webSearchOff?: (model: string) => string | undefined;
   /** Its model is its own, chosen on its own wire's settings, never the host's default for the other harnesses. */
   readonly ownModel: boolean;
+  /** It summarises its own conversation as the window it is told fills, and holds that window to one it works well in: on
+   *  the host's gateway a model of its wire's vendor has the vendor's own window, up to the input its price first rises at,
+   *  never the gateway's stand-in for a window it does not raise. Absent: the window the host's model list says. */
+  readonly vendorWindow?: true;
   /** It runs the model's scripts itself (Codex's code mode, its nested calls the host's tools): the host's `codemode`
    *  beside it runs Python alone (the harness's own runs the JavaScript), on every session its adapter's `ownCodemode`
    *  does not answer false for (Codex's runs its code mode on some models only). Absent: the host's codemode is offered

@@ -27,6 +27,7 @@ import { CLAUDE_STREAM, JournalSessionStore, type BarrierTimers, type Transcript
 import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, ClaudeAttachHub, RUNNER_ID, submissionsByUuid } from "./attach.js";
 import { type ConfineChild, localMachine } from "./host/machine.js";
 import { type ClaudeAgentLogin, type ClaudeLoginToken, loginByToken } from "./login.js";
+import { claudeWindow } from "./window.js";
 import type { ToolServerModules } from "./host/tool-server.js";
 import { CLAUDE_AGENT_SDK_INSTALL, CLAUDE_AGENT_SDK_VERSION, CLAUDE_CODE_VERSION, installedVersion } from "./versions.js";
 export { CLAUDE_AGENT_CLI_SKILL_NAMES } from "./cli-names.js";
@@ -497,7 +498,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const calls = new CallsInFlight();
       // Each tool result held to the model's share of its window (the session's, else this adapter's; none: the host's
       // bound), and a turn's results to what the window has left, which the session's model proxy reads from each answer.
-      const contextWindow = spec.contextWindow ?? options.contextWindow;
+      const taken = spec.contextWindow ?? options.contextWindow;
+      const contextWindow = taken ? claudeWindow(modelFor(spec), taken) : undefined;
       // The CLI summarises by itself and gives up when it must do so again and again: a turn takes a part of what is left.
       const share = contextWindow ? summarisedTurnShare(contextWindow) : 1;
       const budget = windowBudget(contextWindow, spec.system, share);

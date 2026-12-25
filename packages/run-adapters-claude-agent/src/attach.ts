@@ -50,6 +50,8 @@ export interface AttachTap {
   turnStarted(): void;
   /** A turn was stopped or ended with no result from the CLI: clients get one (ClaudeAttachHub.turnEnded). */
   turnEnded(): void;
+  /** Words of the harness's own for the person (a summary that failed): every client is sent them as a notice. */
+  said(words: string): void;
 }
 
 /** A client's ack or request id. A turn's id is kept only as a UUID (as a TUI makes one), so the user message comes back
@@ -100,8 +102,8 @@ export const NOTE = 'note:';
 export const RUNNER_ID = /^agentrun:(?!input$|command:)/;
 const fromRunner = (submission: string | undefined): boolean => submission !== undefined && (submission === NOTE || RUNNER_ID.test(submission));
 
-/** A message of the runner's (a recovery's "Continue.", its nudge, a background process's end) as a client is shown it: a
- *  notice from agentrun, never a prompt the person typed. */
+/** A message of the runner's (a recovery's "Continue.", its nudge, a background process's end) or words of the harness's own
+ *  (AttachTap.said) as a client is shown it: a notice from agentrun, never a prompt the person typed. */
 function notice(uuid: unknown, content: unknown, sessionId: unknown): Frame {
   const text = typeof content === 'string' ? content : Array.isArray(content) ? content.map((block) => ((block as { type?: unknown; text?: unknown })?.type === 'text' ? String((block as { text?: unknown }).text) : '')).join('\n') : '';
   return { type: 'system', subtype: 'informational', level: 'info', content: text, uuid, session_id: sessionId };
@@ -275,6 +277,12 @@ export class ClaudeAttachHub implements AttachTap {
     }
     if (this.last !== 'turn') return;
     this.message({ type: 'result', subtype: 'error_during_execution', is_error: true, duration_ms: 0, duration_api_ms: 0, num_turns: 0, stop_reason: null, total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, permission_denials: [], errors: [], uuid: randomUUID(), session_id: this.sessionId, parent_tool_use_id: null });
+  }
+
+  said(words: string): void {
+    const message = notice(randomUUID(), words, this.sessionId);
+    for (const kept of this.joining.values()) kept.push({ message });
+    for (const client of this.live) this.deliver(client, { message });
   }
 
   private take(id: unknown): void {
