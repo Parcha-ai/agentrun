@@ -148,21 +148,26 @@ export function messageId(seed: string, now = Date.now()): string {
 
 /** Calls the model made, as the proxy saw them before OpenCode did, to be matched to the MCP calls OpenCode makes: by the
  *  host tool's name and the arguments' canonical JSON, first in first out. A call the watch has not seen yet is waited
- *  for. */
+ *  for. A name that is not offered but whose small letters are (`Hands_bash`) is that tool's, as OpenCode takes it. */
 class CallIds {
   private readonly seen = new Map<string, string[]>();
   private readonly waiting = new Map<string, ((id: string) => void)[]>();
   private readonly used = new Set<string>();
 
+  /** `offered`: the tools' names as the model is given them (`hands_<host tool>`). */
+  constructor(private readonly offered: ReadonlySet<string>) {}
+
   add(call: WatchedCall): void {
-    if (!call.name.startsWith(TOOL_PREFIX) || this.used.has(call.callId)) return;
+    const lower = call.name.toLowerCase();
+    const name = !this.offered.has(call.name) && this.offered.has(lower) ? lower : call.name;
+    if (!name.startsWith(TOOL_PREFIX) || this.used.has(call.callId)) return;
     let args: unknown = {};
     try {
       args = call.arguments.trim() ? JSON.parse(call.arguments) : {};
     } catch {
       return; // OpenCode cannot call it either: its arguments are not JSON
     }
-    const key = `${call.name.slice(TOOL_PREFIX.length)}\0${canonical(isPlain(args) ? args : {})}`;
+    const key = `${name.slice(TOOL_PREFIX.length)}\0${canonical(isPlain(args) ? args : {})}`;
     const waiter = this.waiting.get(key)?.shift();
     if (waiter) {
       this.used.add(call.callId);
@@ -283,7 +288,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     let sessionID: string | undefined = mirrored[0]?.aggregate_id;
     let lastSeq = mirrored.reduce((max, e) => Math.max(max, e.seq), -1);
 
-    const calls = new CallIds();
+    const calls = new CallIds(new Set(options.tools.map((t) => `${TOOL_PREFIX}${t.name}`)));
     // OpenCode's working directory, the drive's own folder (./project-root.ts), once it is made.
     let driveDir: string | undefined;
     const stopped = new AbortController();
