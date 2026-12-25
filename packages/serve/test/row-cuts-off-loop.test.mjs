@@ -30,11 +30,13 @@ const prose = (chars, tag = "note") => {
 
 /** A live run whose journal a test writes to: `turn(name, args, output)` adds a call and its result, `rows(calls)` reads
  *  its Timeline as served under `held`, which a test may add to. */
-async function liveRun(t, held) {
-  const { store } = await storeOn(t);
-  await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer." } });
-  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Go." }, title: "Notes", place: { mode: "runner" } } });
-  const journal = store.journal(await store.claim("run-1", "runner-a", { leaseMs: 600_000 }));
+async function liveRun(t, held, { store, id: runId = "run-1" } = {}) {
+  if (!store) {
+    ({ store } = await storeOn(t));
+    await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer." } });
+  }
+  await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Go." }, title: "Notes", place: { mode: "runner" } } });
+  const journal = store.journal(await store.claim(runId, "runner-a", { leaseMs: 600_000 }));
   t.after(() => journal.close());
   await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], context);
   const add = async (entry) => commitWrites(journal, [{ type: "entry", value: { ...entry, id: await journal.mintId(), conversationId: 1 } }], context);
@@ -49,7 +51,7 @@ async function liveRun(t, held) {
       await add(result(id, name, output));
       return id;
     },
-    rows: (calls = false) => servedTimelineRows({ serverSecrets: () => held, sealKey: undefined, keyEnv: () => ({}) }, store, "run-1", context, calls),
+    rows: (calls = false) => servedTimelineRows({ serverSecrets: () => held, sealKey: undefined, keyEnv: () => ({}) }, store, runId, context, calls),
   };
 }
 
@@ -186,25 +188,31 @@ test("two reads of a run at once cut each text once, the second waiting for the 
   assert.equal(texts, 2);
 });
 
-test("reads of one run at once are made one after another, each as new as its own call; another run's is not kept waiting", async (t) => {
-  const [run, other] = [await liveRun(t, []), await liveRun(t, [])];
+test("reads of one run at once are made one after another, each as new as its own call; another run's is not kept waiting", { timeout: 60_000 }, async (t) => {
+  const run = await liveRun(t, []);
+  const other = await liveRun(t, [], { store: run.store, id: "run-2" });
   await run.turn("bash", { command: "cat log" }, prose(8 * ROW_CUT_INLINE_CHARS));
   await other.turn("bash", { command: "ls" }, "notes");
-  let open = 0, most = 0;
+  const [held, begun] = [Promise.withResolvers(), Promise.withResolvers()];
+  let open = 0, most = 0, first = true;
   t.mock.method(run.store, "snapshot", ((snapshot) => async function (...args) {
     most = Math.max(most, ++open);
+    if (first) (first = false, begun.resolve(), await held.promise);
     try { return await snapshot.apply(this, args); } finally { open--; }
   })(run.store.snapshot));
   const done = [];
   const reads = [1, 2, 3].map((n) => run.rows(true).then((rows) => { done.push(n); return rows; }));
-  const beside = other.rows().then(() => done.push("other"));
+  // The run's first read stands still: another run of the store is read meanwhile, and the run's next ones wait.
+  await begun.promise;
+  assert.ok((await other.rows()).length > 0);
+  assert.deepEqual([done, open], [[], 1]);
+  most = 0;
   await run.turn("bash", { command: "date" }, "added while they wait");
-  const last = await run.rows(true);
-  await Promise.all([...reads, beside]);
-  assert.equal(most, 1);
-  assert.equal(done[0], "other");
-  assert.deepEqual(done.slice(1), [1, 2, 3]);
-  assert.ok(JSON.stringify(last).includes("added while they wait"));
+  const last = run.rows(true);
+  held.resolve();
+  await Promise.all(reads);
+  assert.ok(JSON.stringify(await last).includes("added while they wait"));
+  assert.deepEqual([done, most], [[1, 2, 3], 1]);
 });
 
 test("a refused cut refuses the reads waiting behind it; a read asked after is made", async (t) => {

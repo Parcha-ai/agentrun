@@ -1,6 +1,7 @@
 // A message that continues a stopped or waiting run may lower the run's cap (max_cost_usd) in the same write, before any
 // request of the new turn. From then on a raise of that run names the message that opened its newest turn
 // (after_message_id), so an older raise never undoes the lower cap. The gateway is a loopback stand-in.
+import { lateReads } from "../dist/late-reads.js";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
@@ -635,7 +636,9 @@ test("a raise of a run stopped at its cap while a long text of it can't be check
 
 test("a wait at the cap whose cut is refused is told to no one until it can be read, then once, as the cap's", { timeout: 200_000 }, async (t) => {
   const { ms } = rowCutBudget;
-  t.after(() => { rowCutBudget.ms = ms; });
+  const { againMs } = lateReads;
+  t.after(() => { rowCutBudget.ms = ms; lateReads.againMs = againMs; });
+  lateReads.againMs = 500;
   withEnv(t, { AGENTRUN_SEAL_KEY: Buffer.alloc(32, 7).toString("base64"), AGENTRUN_HELD_WAIT_REREAD_MS: "250" }, ["AGENTRUN_SEAL_KEY", "AGENTRUN_HELD_WAIT_REREAD_MS"]);
   const hook = await receiver(t);
   const at = await behindGateway(t, { gateway: LONG_CALL({ n: 0 }), server: { webhookPrivateTargets: true } });
