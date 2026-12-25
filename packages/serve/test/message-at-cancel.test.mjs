@@ -227,7 +227,7 @@ for (const [opened, when] of [["silent", "before the first word of its answer: n
     const at = await running(t, harness, { opened });
     at.letGo();
     await until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the first answer");
-    assert.equal(at.posts().length, 1);
+    assert.equal(at.posts().length, 1, `one request in the first turn: ${JSON.stringify(at.posts().map(({ path, headers, body }) => [path, headers.authorization, JSON.stringify(body?.input ?? body?.messages ?? body)?.slice(-200)]))}`);
     const crane = await at.say("Also say the word crane.");
     const count = opened === "call" ? 3 : 2;
     await at.request(count);
@@ -235,5 +235,5 @@ for (const [opened, when] of [["silent", "before the first word of its answer: n
     await sleep(1_500);
     assert.equal((await at.cancel()).status, 202);
     await at.cancelled(count, opened === "silent" ? [crane] : []);
-  }, opened === "words" ? PROGRAMS.filter((harness) => harness !== "opencode") : PROGRAMS);
+  });
 }
