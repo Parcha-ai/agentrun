@@ -63,6 +63,9 @@
   .report a, .report button[data-run-file] { @apply text-primary-text underline underline-offset-2; }
   /* A run file the answer links (format.ts markdown): a button that opens it in the viewer, read as a link. */
   .report button[data-run-file] { @apply cursor-pointer text-left; font: inherit; }
+  /* A citation in a report (lib/citations.tsx): a button read as a link, and the source it brought into view. */
+  button[data-cites] { @apply cursor-pointer text-primary-text underline underline-offset-2; font: inherit; }
+  [data-source]:focus { @apply bg-primary/10; }
   /* The Dev tools tab's marks (a bar on the time axis, a swatch, a part of a stacked bar) are fills, and forced colours
      (a contrast theme) remove a fill: an edge that shows only there keeps each mark's shape, thicker on the open one. */
   .trace-mark { outline: 1px solid transparent; outline-offset: -1px; }

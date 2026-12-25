@@ -500,6 +500,32 @@ test('the tools are our namespace under the start\'s server name, holding only t
   assert.throws(() => applyMuse(step.body, { model: MODEL, tools: ['echo'] }, {}), (e) => e.status === 403);
 });
 
+test('a written-out summary its client leaves counts nothing as cached of the ordinary one before it; an ordinary one left there does', async (t) => {
+  const left = async (request) => {
+    const { origin, proxy, key, post, writer } = await started(t, {
+      cap: 50, usage: { input_tokens: 1100, output_tokens: 100, input_tokens_details: { cached_tokens: 600 } },
+      step: (_body, n) => (n === 1 ? { text: 'THE_SUMMARY' } : new Promise(() => {})),
+    });
+    assert.equal((await post(summary())).status, 200);
+    const leave = new AbortController();
+    const sent = fetch(`${proxy.baseUrl}/responses`, { method: 'POST', headers: { ...request.headers, authorization: `Bearer ${key}` }, body: JSON.stringify(request.body), signal: leave.signal }).catch(() => {});
+    await until(() => origin.responses().length === 2, 'the second summary at the provider');
+    leave.abort();
+    await sent;
+    let turns = [];
+    for (let waited = 0; turns.length < 2; waited += 5) {
+      assert.ok(waited < 5000, 'the stop was never booked');
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      turns = (await writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data);
+    }
+    const [, { rule, stoppedCachedTokens, stoppedCostUsd, bookedUsd }] = turns;
+    t.diagnostic(JSON.stringify({ rule, stoppedCachedTokens, stoppedCostUsd, bookedUsd }));
+    return { rule, stoppedCachedTokens };
+  };
+  assert.deepEqual(await left(writtenOut()), { rule: 'stopped', stoppedCachedTokens: undefined });
+  assert.deepEqual(await left(summary()), { rule: 'stopped', stoppedCachedTokens: 600 });
+});
+
 test("a step stopped before its answer ends counts what the answer before it reported cached at the cache-read rate, on Muse's own bodies", async (t) => {
   const stoppedAfter = async (details) => {
     const begun = answerEvents('002', { text: 'BEGUN' }).slice(0, 3);

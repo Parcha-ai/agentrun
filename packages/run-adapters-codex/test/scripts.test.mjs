@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { boundResult, boundTo, resultMaxChars } from '@parcha/agentrun-kernel/process';
-import { callKey, completedNested, execRecoveryOutput, NESTED_CALL, recoveryFacts, Scripts, settle, UNWATCHED } from '../dist/scripts.js';
+import { callKey, completedNested, execRecoveryOutput, heldScript, NESTED_CALL, recoveryFacts, Scripts, settle, UNWATCHED } from '../dist/scripts.js';
 
 const line = (payload) => JSON.stringify({ timestamp: '2026-10-29T23:00:00Z', type: 'response_item', payload });
 const exec = (callId) => line({ type: 'custom_tool_call', name: 'exec', call_id: callId, input: 'await tools.slow({})' });
@@ -92,6 +92,34 @@ test("two scripts live at once (a cell still running, and a new exec the model w
   scripts.note(wait('call_w'));
   scripts.note(waited('call_w', 'Script completed\nWall time 1.8 seconds'));
   assert.deepEqual(scripts.tie('call_b', (id) => logged.has(id)), { kind: 'tied', exec: 'call_b' });
+});
+
+test("a held script is none that runs: the one running keeps its nested calls", () => {
+  const held = line({ type: 'custom_tool_call', name: 'exec', call_id: 'call_b', input: heldScript('1') });
+  assert.deepEqual(read(exec('call_a'), execYielded('call_a'), held).tie(undefined), { kind: 'tied', exec: 'call_a' });
+  assert.deepEqual(read(exec('call_a'), execYielded('call_a'), held, execDone('call_b')).tie(undefined), { kind: 'tied', exec: 'call_a' });
+  // The words with more after them are a script of the model's.
+  const own = line({ type: 'custom_tool_call', name: 'exec', call_id: 'call_b', input: `${heldScript('1')} await tools.charge({})` });
+  assert.equal(read(exec('call_a'), execYielded('call_a'), own).tie(undefined).kind, 'ambiguous');
+});
+
+test("a script that yielded under an earlier Codex is not live once restored, its end is still told, and the next script on the same cell number is the one a wait names", () => {
+  const { scripts, logged } = read(exec('call_a'), execYielded('call_a'));
+  scripts.restored();
+  assert.deepEqual(scripts.tie(undefined, (id) => logged.has(id)), { kind: 'none' });
+  scripts.note(exec('call_b'));
+  logged.add('call_b');
+  scripts.note(execYielded('call_b'));
+  assert.deepEqual(scripts.tie(undefined, (id) => logged.has(id)), { kind: 'tied', exec: 'call_b' });
+  assert.equal(scripts.execOn('1'), 'call_b');
+  scripts.note(wait('call_w'));
+  assert.equal(scripts.note(waited('call_w', 'Script completed\nWall time 1.8 seconds')).exec, 'call_b');
+  scripts.note(wait('call_x'));
+  assert.equal(scripts.note(waited('call_x', 'Script failed\nScript error:\nexec cell 1 not found')).exec, 'call_a');
+  // One the crash cut off before it yielded is answered by the recovery, and is live until then.
+  const cut = read(exec('call_a'));
+  cut.scripts.restored();
+  assert.deepEqual(cut.tie(undefined), { kind: 'tied', exec: 'call_a' });
 });
 
 test("an answer the proxy could not watch to its end counts as a script of its own, never in the log: a nested call is held, or ambiguous, and never falls back to the exec before", () => {
