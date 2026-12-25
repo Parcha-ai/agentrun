@@ -11,7 +11,7 @@ import { assistant, call, result, user } from "./timeline-lib-support.mjs";
 
 const { redacted, redactedAnswer, redactedCall, withheldWhole, heldNumber } = await import("../dist/key-refusal.js");
 const { apartHeap, apartHeapMb, cutRowsOffLoop, ROW_CUT_INLINE_CHARS, ROW_CUT_THREAD_CHARS, rowCutBudget, rowCutsSent } = await import("../dist/row-cut-pool.js");
-const { listingOverStore, momentOverStore, runViewOverStore } = await import("../dist/store-view.js");
+const { listingOverStore, momentOverStore, runViewOverStore, viewOverStore } = await import("../dist/store-view.js");
 const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 const { cutsKeptOf, forgetServedAnswers, runTimeline } = await import("../dist/store-reads/journal.js");
 const { CALL_RESULT_CHARS, scrubUrls } = await import("../dist/timeline/index.js");
@@ -227,7 +227,7 @@ async function longRun(add, key) {
   await add(assistant([{ type: "text", text: `${prose(2 * ROW_CUT_INLINE_CHARS)}${key}` }]));
 }
 
-test("a run whose cut is refused is viewed withheld, never refused: its view, its moment and its list item; the next read shows it", async (t) => {
+test("a run whose cut is refused is viewed withheld: its view, its moment and its list item; its read is refused (503), and the next one shows it", async (t) => {
   const { ms } = rowCutBudget;
   t.after(() => { rowCutBudget.ms = ms; });
   const said = [];
@@ -238,9 +238,8 @@ test("a run whose cut is refused is viewed withheld, never refused: its view, it
   await run.say(`${prose(2 * ROW_CUT_INLINE_CHARS)}${key}`);
   const deps = { origin: "", serverSecrets: () => [key], sealKey: undefined };
   rowCutBudget.ms = 0;
-  const refused = await runViewOverStore(run.store, "run-1", deps);
-  assert.equal(refused.withheld, true);
-  assert.equal(JSON.stringify(refused.view).includes("widget"), false, "no word of it");
+  assert.equal(JSON.stringify(await viewOverStore(run.store, "run-1", deps)).includes("widget"), false, "no word of it");
+  await assert.rejects(runViewOverStore(run.store, "run-1", deps), (error) => error.status === 503);
   assert.equal((await momentOverStore(run.store, "run-1", deps)).id, "run-1");
   const listed = await listingOverStore(run.store, "run-1", deps);
   assert.ok(listed.until !== null, "the kept item is built again");
@@ -255,7 +254,7 @@ test("a run whose cut is refused is viewed withheld, never refused: its view, it
   assert.equal(JSON.stringify(shown.view).includes(key), false);
 });
 
-test("over HTTP with every cut refused: a start, a start sent again, a message and the run's read are answered, the message written once; the timeline is 503, and the next reads are whole", { timeout: 120_000 }, async (t) => {
+test("over HTTP with every cut refused: a start, a start sent again and a message are answered, the message written once; the run's read and its timeline are 503, and the next reads are whole", { timeout: 120_000 }, async (t) => {
   const { ms } = rowCutBudget;
   t.after(() => { rowCutBudget.ms = ms; });
   const { api, store } = await serve(t, { runner: false });
@@ -277,8 +276,7 @@ test("over HTTP with every cut refused: a start, a start sent again, a message a
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   assert.equal((await store.commands(id, 0)).length, before + 1, "written once");
   const read = await api("GET", `/runs/${id}`);
-  assert.equal(read.status, 200);
-  assert.equal(JSON.stringify(read.body).includes("widget"), false, "withheld");
+  assert.deepEqual([read.status, read.body.error.code, read.headers.get("retry-after")], [503, "unavailable", "5"]);
   const timeline = await api("GET", `/runs/${id}/timeline`);
   assert.deepEqual([timeline.status, timeline.body.error.code], [503, "unavailable"]);
   rowCutBudget.ms = ms;
@@ -286,6 +284,29 @@ test("over HTTP with every cut refused: a start, a start sent again, a message a
   assert.equal(whole.status, 200);
   assert.ok(JSON.stringify(whole.body).includes("widget"));
   assert.ok(JSON.stringify((await api("GET", `/runs/${id}/timeline`)).body).includes("widget"));
+});
+
+test("a completed run with a long answer whose cut is refused reads 503, never completed with no answer; the next read gives the answer whole", { timeout: 120_000 }, async (t) => {
+  const { ms } = rowCutBudget;
+  t.after(() => { rowCutBudget.ms = ms; });
+  const { api, store } = await serve(t, { runner: false });
+  assert.equal((await api("POST", "/agents", { definition: { id: "reader", name: "reader", instructions: "Answer.", tools: [] } })).status, 201);
+  const id = (await api("POST", "/agents/reader/runs", { input: { content: "Read the notes." } })).body.run_id;
+  const claim = await store.claim(id, "runner-a", { leaseMs: 600_000 });
+  const journal = store.journal(claim);
+  const answer = prose(4 * ROW_CUT_INLINE_CHARS).trimEnd();
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], context);
+  for (const entry of [user("Read the notes."), assistant([{ type: "text", text: answer }])]) await commitWrites(journal, [{ type: "entry", value: { ...entry, id: await journal.mintId(), conversationId: 1 } }], context);
+  await journal.close();
+  rowCutBudget.ms = 0;
+  await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Read.", costUsd: 0.01, endedAt: Date.now() });
+  const refused = await api("GET", `/runs/${id}`);
+  assert.deepEqual([refused.status, refused.headers.get("retry-after")], [503, "5"]);
+  assert.equal(JSON.stringify(refused.body).includes("widget"), false);
+  rowCutBudget.ms = ms;
+  const read = await api("GET", `/runs/${id}`);
+  assert.deepEqual([read.status, read.body.status], [200, "completed"]);
+  assert.equal(read.body.result.final_answer, answer);
 });
 
 test("a run forgotten while its texts are cut leaves nothing kept", async (t) => {

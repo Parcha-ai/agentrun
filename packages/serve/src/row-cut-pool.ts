@@ -29,7 +29,8 @@ export const rowCutsSent = { texts: 0, chars: 0 };
 
 const RETRY_MS = 5_000;
 /** A cut not made: past its deadline, its worker failed or stopped, or no memory for it. Nothing of the run is served
- *  uncut: its timeline answers this, and its view (store-view.ts) is served withheld instead. `why`: the pool's words. */
+ *  uncut: its timeline and its read (GET /runs/{id}) answer this, and its view in a start's or a message's answer
+ *  (store-view.ts) is served withheld instead. `why`: the pool's words. */
 export class RowCutUnserved extends ApiError {
   constructor(readonly why: string) {
     super("unavailable", "This run's rows were not cut of the secrets it holds in time, so none is served: read it again.", { retry_after_ms: RETRY_MS }, { "retry-after": String(RETRY_MS / 1000) });
