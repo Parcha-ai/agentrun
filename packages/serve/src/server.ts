@@ -325,7 +325,7 @@ import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadS
 import { archilUploads, UPLOAD_RETENTION_ENV, uploadRetentionMs } from "./uploads-archil.js";
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
-import { recordingsFolder } from "./workspace/paths.js";
+import { recordingsFolder, scratchLeftFolder } from "./workspace/paths.js";
 import { holdIssues, runComputerRead } from "./computer-held-routes.js";
 import { COMPUTER_ROUTES, computerHoldOf, runComputerKind } from "./computer-routes.js";
 import { entriesOf, runOver } from "./computer-commands.js";
@@ -3487,6 +3487,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await forgetLearningWork(store.settings, runId);
       await forgetKept("run", runId);
     },
+    forgetLeftMark: (runId) => removeHeld(join(scratchLeftFolder(data), runId), RUN_AGAIN),
     forgetAgent: async (agentId) => {
       // A kept computer can still share work/ with the agent. Remove its folder through a held
       // handle before removing the legacy learning settings, as for an individual run above.

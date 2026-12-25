@@ -318,7 +318,7 @@ test("a purge of a keyed run while its check's replays run cancels them and eras
   // The purge as DELETE /v2/runs/{run_id} runs it (agent-delete.ts purgeRun) over the store, the run's things outside its
   // rows aside. The replays are made from the runs they replay, not from it: they never make it refuse.
   const KEPT = { meters: null, spend: { usd: 0, basis: "list" }, learning: null };
-  const host = { store: w.server, madeFrom: (id) => w.server.runs.madeFrom(id), forgetCopies: async () => {}, forgetRun: async () => {}, kept: async () => KEPT, turnOver: async () => false, waitMs: 60_000, pollMs: 20 };
+  const host = { store: w.server, madeFrom: (id) => w.server.runs.madeFrom(id), forgetCopies: async () => {}, forgetRun: async () => {}, forgetLeftMark: async () => {}, kept: async () => KEPT, turnOver: async () => false, waitMs: 60_000, pollMs: 20 };
   await purgeRun(host, "run-1");
   assert.notEqual((await w.server.runs.get("run-1")).purgedAt, null, "the run is purged");
   // Read the moment it answers, never waited for: each replay ended and let go, its copy gone, the key nowhere.

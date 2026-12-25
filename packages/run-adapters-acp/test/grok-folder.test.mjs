@@ -19,7 +19,7 @@ test('each restored session has a row with this start\'s work folder and our age
   const db = new DatabaseSync(join(hostOf(home), 'data.sqlite'), { readOnly: true });
   const rows = db.prepare('SELECT key, value FROM ItemTable ORDER BY key').all().map((row) => [row.key, JSON.parse(row.value)]);
   db.close();
-  const row = { workspacePaths: ['/now/work'], projectDir: join(hostOf(home), 'projects', 'work'), owningClientInstanceId: 'grok-tui', mainAgent: 'agentrun' };
+  const row = { workspacePaths: ['/now/work'], projectDir: join(hostOf(home), 'projects', 'now-work'), owningClientInstanceId: 'grok-tui', mainAgent: 'agentrun' };
   assert.deepEqual(rows, [['agentHostDaemon:execConfig:one', row], ['agentHostDaemon:execConfig:two', row]]);
 });
 

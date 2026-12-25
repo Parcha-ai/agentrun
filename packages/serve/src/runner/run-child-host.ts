@@ -460,7 +460,8 @@ export async function reapSlot(isolation: Extract<RunIsolation, { kind: "uid" }>
   return (await cleanupSlot(isolation, slot, tops, log)).reusable;
 }
 
-type SlotCleanup = { reusable: boolean; sweepScratch: boolean };
+/** `unseen`: the run's processes may not all be gone (sweepScratch then marks the run). */
+type SlotCleanup = { reusable: boolean; sweepScratch: boolean; unseen?: boolean };
 
 /** A full reap ends the slot's processes, sweeps shared folders and checks IPC. An IPC failure retires the slot
  *  but leaves scratch safe to sweep if the runner got its folders back. */
@@ -559,23 +560,23 @@ export async function takePaneSlot(isolation: Extract<RunIsolation, { kind: "uid
 
 /** Before the run's process starts: its scratch folder swept whole and its claim's folder laid, as a claim's start in the
  *  runner's own process does (cli-run-spec.ts sweepAtStart), by the runner, under the scratch's hold: the process never
- *  takes it (a slot's user may not open it) and sweeps nothing itself. Thrown, in words. */
-async function layRunScratch(data: string, store: Pick<Store, "runs">, agentId: string, claim: Claim): Promise<void> {
+ *  takes it (a slot's user may not open it) and sweeps nothing itself, and is handed the folder this returns. Thrown, in words. */
+async function layRunScratch(data: string, store: Pick<Store, "runs">, agentId: string, claim: Claim): Promise<string> {
   const harnesses = join(scratchFolder(data, agentId, claim.runId), "harness");
   const { sweepAtStart } = await import("./cli-run-spec.js");
-  await sweepAtStart(harnesses, claim.epoch, () => store.runs.get(claim.runId), scratchHold(data, claim.runId));
+  return sweepAtStart(harnesses, claim.epoch, () => store.runs.get(claim.runId), scratchHold(data, claim.runId));
 }
 
 /** After the run's process ended (on a slot, after process and file cleanup and folder return): its scratch folder swept as a claim's end in the
  *  runner's own process sweeps it (cli-run-spec.ts sweepScratch), the temporary folder the runner laid for its process
  *  (its TMPDIR) with it. The agent's folder above it stays: another run's start may be laying it (0711) at this moment,
- *  and the start sweep takes it once empty. Logged, never thrown. */
-async function sweepRunScratch(data: string, store: Pick<Store, "runs">, agentId: string, claim: Claim, log: (line: string) => void): Promise<void> {
+ *  and the start sweep takes it once empty. `unseen`: sweepScratch's. Logged, never thrown. */
+async function sweepRunScratch(data: string, store: Pick<Store, "runs">, agentId: string, claim: Claim, unseen: boolean, log: (line: string) => void): Promise<void> {
   const scratch = scratchFolder(data, agentId, claim.runId);
   const harnesses = join(scratch, "harness");
   try {
     const { sweepScratch } = await import("./cli-run-spec.js");
-    await sweepScratch(harnesses, claim.epoch, [harnesses, scratch], () => store.runs.get(claim.runId), scratchHold(data, claim.runId));
+    await sweepScratch(harnesses, claim.epoch, [harnesses, scratch], () => store.runs.get(claim.runId), scratchHold(data, claim.runId), unseen);
   } catch (error) {
     log(`run ${claim.runId}: its scratch folder could not be swept: ${(error as Error)?.message ?? error}`);
   }
@@ -2449,6 +2450,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     const now = (options.oomKills ?? oomKills)();
     return now !== undefined && now > oomKillsAtSpawn;
   };
+  /** The run's process is its tree's subreaper. */
+  let subreaper = false;
   const walk = options.walk ??(() => treeRows(undefined, undefined, undefined, (line) => log(`runner: a run's process tree read for its kill: ${line}; the kill may miss those processes`)));
   /** Kills the run's process and every process it started: under process isolation its group, and every process and
    *  group of the tree under it (memory-pressure.ts processesOf: a harness host starts its CLI in a session of its own,
@@ -2486,15 +2489,15 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
    *  process's child by then (its parent killed), found by parent. KILL_BELOW_ROUNDS at most, then said on the log and left
    *  to kill(). A run's process that died during a walk still has that walk's rows killed: its orphans are init's by
    *  then, and no later walk reaches them. */
-  const killBelow = async (): Promise<void> => {
+  const killBelow = async (): Promise<boolean> => {
     const proc = child;
     const root = proc?.pid;
     const alive = () => proc !== undefined && proc.exitCode === null && proc.signalCode === null;
-    if (root === undefined || !alive()) return;
+    if (root === undefined || !alive()) return false;
     for (let round = 1; ; round++) {
       const rows = await walk();
       const below: TreeRow[] = treeUnder(root, rows).filter((row) => row.pid !== root && row.pid !== process.pid);
-      if (below.length === 0) return;
+      if (below.length === 0) return true;
       for (const group of new Set<number>(below.map((row) => row.pgid))) {
         if (group <= 1 || group === root || group === process.pid) continue;
         try {
@@ -2506,24 +2509,25 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           process.kill(row.pid, "SIGKILL");
         } catch {}
       }
-      if (!alive()) return;
+      if (!alive()) return false;
       if (round === KILL_BELOW_ROUNDS) {
         log(`runner: the run's process (pid ${root}) still had ${below.length} process(es) under it after ${KILL_BELOW_ROUNDS} rounds of kills at its end; what it starts now is left to the kill after it exits`);
-        return;
+        return false;
       }
     }
   };
   /** Ends the run's process: what it left under it killed while it is alive (killBelow), its channel closed (its loop
    *  ended), a grace to exit, then everything left killed and, on a slot, the slot reaped. */
   const end = async (slot: number | undefined, tops: readonly string[]): Promise<SlotCleanup> => {
-    if (isolation.kind !== "uid") await killBelow();
+    const none = isolation.kind !== "uid" && (await killBelow());
     let timer: NodeJS.Timeout | undefined;
     const grace = Math.max(EXIT_GRACE_MS, loopDeps.releaseBoundMs ?? releaseBoundMs());
-    const gone = exited ? Promise.race([exited, new Promise((resolve) => (timer = setTimeout(resolve, grace)))]) : Promise.resolve();
+    const gone = exited ? Promise.race([exited.then(() => true), new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), grace)))]) : Promise.resolve(true);
     channel?.close();
-    await gone;
+    const went = await gone;
     clearTimeout(timer);
-    let cleanup = { reusable: true, sweepScratch: true };
+    // Without a slot's reap, only a subreaper holds each orphan where killBelow finds it.
+    let cleanup: SlotCleanup = { reusable: true, sweepScratch: true, unseen: child !== undefined && !(subreaper && none && went) };
     if (isolation.kind === "uid" && slot !== undefined) cleanup = await cleanupSlot(isolation, slot, tops, log);
     else await kill();
     await exited?.catch(() => undefined);
@@ -2791,12 +2795,13 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // uid isolation every process of the slot's uid is the run's already.
           const shim = isolation.kind === "uid" ? undefined : reaper ? await reaper : options.subreaper === false ? undefined : (options.subreaper ?? subreaperPrefix());
           if (shim) argv = [...shim, ...argv];
+          subreaper = shim !== undefined;
           // A claim that resumes a run whose last runner ended before giving its folders back finds them its last slot's,
           // perhaps shut (a run's own chmod 700): taken back first, so the inputs and folders below are laid as the
           // server's, then given to this slot.
           at = stepNow();
           if (isolation.kind === "uid" && slot !== undefined) await takeBackRunFolders(isolation, tops);
-          await layRunScratch(deps.data, deps.store, runRow.agentId, claim);
+          const harnessFolder = await layRunScratch(deps.data, deps.store, runRow.agentId, claim);
           mark("runner.scratch", at);
           if (startLetGo(loopDeps.signal, claim.runId, "its inputs and mount", log)) return settled({ state: "interrupted" });
           // The run's uploads and opening message, placed by the runner before its process starts (their hold is the
@@ -2975,7 +2980,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           at = stepNow();
           const reach = await mcpReachOf(deps);
           const init = {
-            childIsolation: isolation.kind,
+            childIsolation: isolation.kind, harnessFolder,
             claim, data: deps.data, signal: loopDeps.signal, where: deps.store.where, ...(traced ? { traced: true } : {}), ...(traced && content ? { content: true } : {}),
             // A learning child's deadline, its abort posted across (run-channel.ts) to the process's request gate.
             ...(loopDeps.pastDeadline ? { pastDeadline: loopDeps.pastDeadline } : {}),
@@ -3092,14 +3097,14 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             await heldSide.projectEnd?.();
             const cleanup = await end(slot, tops).catch((error: unknown) => {
               log(`run ${claim.runId}: its process's end failed: ${(error as Error)?.message ?? error}`);
-              return { reusable: false, sweepScratch: false };
+              return { reusable: false, sweepScratch: false } as SlotCleanup;
             });
             outputEnded?.abort();
             await heldSide.release();
             // The run's scratch folder, which its process never sweeps (the scratch's hold is the runner's): swept here
             // once the process is gone, on a slot once the reap made what is in it the server's, as a run in the runner's
             // own process sweeps it.
-            if (cleanup.sweepScratch) await sweepRunScratch(deps.data, deps.store, runRow.agentId, claim, log);
+            if (cleanup.sweepScratch) await sweepRunScratch(deps.data, deps.store, runRow.agentId, claim, cleanup.unseen === true, log);
             // No kill of this run reaps the slot once it is given back: those still reaping end first.
             await hold?.settle();
             await letGo(slot, cleanup.reusable, claim.runId);
