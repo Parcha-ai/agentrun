@@ -1,9 +1,11 @@
 // An agent that does not open its session in time is ended and started once more, as long as no model request has been
 // asked for: one slow step of the opening is not the run's end.
 import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { ACP_CODES } from '@parcha/agentrun-harness-acp';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { fakeEvents, fakeRecipe, openSession, scratch, until } from './helpers.mjs';
 
@@ -19,12 +21,17 @@ const alive = (pid) => {
 };
 
 /** Claims of one session, whose agent never answers its session's opening in the `hangs` starts. `asks`: the
- *  starts whose proxy asks for a model request, and books it. `loads`: only a load is never answered. `left`: the earlier
- *  starts' processes still running as each start begins; `paid`: the requests asked for and booked by then. */
-function claims(t, { hangs, loads = false, asks = [], billing = { kind: 'proxy' }, script = [{ say: 'answer 0' }, { say: 'answer 1' }] }) {
+ *  starts whose proxy asks for a model request, and books it. `loads`: only a load is never answered; `signIn`: only the
+ *  sign-in. `left`: the earlier starts' processes still running as each start begins; `paid`: the requests asked for and
+ *  booked by then. */
+function claims(t, { hangs, loads = false, signIn = false, asks = [], billing = { kind: 'proxy' }, script = [{ say: 'answer 0' }, { say: 'answer 1' }] }) {
   const dir = scratch();
   const store = memorySessionStore();
-  const recipe = fakeRecipe(dir, { script, hangStarts: hangs, hangLoads: loads, countFile: join(dir, 'events.jsonl') }, { billing });
+  const login = join(dir, 'sign-in');
+  mkdirSync(login);
+  writeFileSync(join(login, 'token.json'), 'signed in');
+  const slow = signIn ? { auth: { methods: ['fake-login'], home: { method: 'fake-login', env: 'FAKE_LOGIN_HOME', file: 'token.json' }, hangStarts: hangs } } : { hangStarts: hangs, hangLoads: loads };
+  const recipe = fakeRecipe(dir, { script, ...slow, countFile: join(dir, 'events.jsonl') }, { billing, ...(signIn ? { env: { FAKE_LOGIN_HOME: login }, authMethod: 'fake-login' } : {}) });
   const events = (type) => fakeEvents(recipe).filter((event) => event.type === type);
   const [left, paid, count] = [[], [], { asked: 0, booked: 0 }];
   const models = { beforeRequest: async () => ({ turn: count.asked++ }), afterRequest: async () => void count.booked++ };
@@ -61,6 +68,22 @@ test('one that is slow both times ends the turn, saying so, with no third start'
   assert.equal(end.status, 'failed');
   assert.match(end.error, SLOW);
   assert.deepEqual([events('start').length, events('prompt').length], [2, 0]);
+});
+
+test('one slow to sign in is started once more, and the message is answered once', async (t) => {
+  const { open, say, events, left } = claims(t, { hangs: [1], signIn: true });
+  const end = await say(await open(), 'say heron');
+  assert.deepEqual([end.status, end.error], ['completed', undefined]);
+  assert.deepEqual([events('start').length, events('authenticate').length, events('new').length, events('prompt').length], [2, 1, 1, 1]);
+  assert.deepEqual(left, [0, 0]);
+});
+
+test('one slow to sign in both times ends the turn, saying so, with no third start', async (t) => {
+  const { open, say, events } = claims(t, { hangs: [1, 2, 3], signIn: true });
+  const end = await say(await open(), 'say heron');
+  assert.equal(end.status, 'failed');
+  assert.match(end.error, new RegExp(`^${ACP_CODES.authFailed}: .*authenticate took longer than 3000 ms`));
+  assert.deepEqual([events('start').length, events('new').length], [2, 0]);
 });
 
 test('one slow to load its session is started once more and goes on in that session', async (t) => {

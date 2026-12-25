@@ -1359,7 +1359,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         try {
           await ask("authenticate", () => live.connection.agent.request("authenticate", { methodId: recipe.authMethod! }));
         } catch (error) {
-          if (signal.aborted || !live.alive()) throw error;
+          if (signal.aborted || !live.alive() || (error instanceof SlowOpening && another?.())) throw error;
           throw new Error(`${ACP_CODES.authFailed}: ${recipe.label ?? recipe.id} refused its sign-in method ${recipe.authMethod}: ${message(error).replace(/^acp: authenticate failed: /, "")}; no session was opened`);
         }
       }

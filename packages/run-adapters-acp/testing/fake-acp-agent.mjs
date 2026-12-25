@@ -75,7 +75,8 @@
 //   tally: a file the takes of a `retitled` native step are counted in: a step {native, title, retitled: [t2, t3, ...]}
 //          asks with its title the first time and with the next of `retitled` each time it is taken again (the last
 //          one repeats), its input's command that title, as Cursor writes a new command after a restart.
-//   auth: {methods, home, key, leak}: initialize lists the sign-in methods `methods` (ids); session/new and
+//   auth: {methods, home, key, leak, hangStarts}: `hangStarts`: `authenticate` is not answered in the starts numbered so.
+//         initialize lists the sign-in methods `methods` (ids); session/new and
 //         session/load are refused (authRequired) until `authenticate` takes one. `home` {method, env, file}: that
 //         method reads `file` in the folder the variable `env` names, the sign-in a person's own login left there, and
 //         rewrites it as an agent refreshing its token does. `key` {method, env}: that method reads the key in the
@@ -568,7 +569,8 @@ const app = agent({ name: "fake-acp" })
       authMethods: (config.auth?.methods ?? []).map((id) => ({ id, name: id })),
     };
   })
-  .onRequest("authenticate", ({ params }) => {
+  .onRequest("authenticate", async ({ params }) => {
+    if (config.auth?.hangStarts?.includes(startNo)) (said({ type: "hang" }), await new Promise(() => {}));
     const text = signInWith(params.methodId);
     if (text === undefined) throw RequestError.authRequired({ methodId: params.methodId });
     said({ type: "authenticate", methodId: params.methodId, sha: createHash("sha256").update(text).digest("hex") });
