@@ -1186,7 +1186,7 @@ test("what agy's next request adds after a refusal (againOf): the most the pane'
   const step = agyBody({ extra: { contents: [ask, { role: 'model', parts: [{ functionCall: { name: 'mcp_agentrun_echo', args: {} } }] }, { role: 'user', parts: [{ functionResponse: { name: 'mcp_agentrun_echo', response: { output: 'x'.repeat(5_000) } } }] }] } });
   assert.equal(policy.againOf(step), most + jsonBytes(ask) + 2 * 16);
   assert.equal(policy.againOf(agyBody({ extra: { contents: [] } })), undefined, 'no prompt');
-  assert.equal(geminiPolicy({ model: MODEL, tools: ['echo'] }).againOf, undefined, 'a headless run: a refusal ends it');
+  assert.equal(geminiPolicy({ model: MODEL, tools: ['echo'] }).againOf(body), 1_000, 'a headless run: what taking it up again adds');
 });
 
 test("a pane's cut answer names the cap for the step asked again: every part it streamed (agy keeps them whole) and the prompt asked again, at their bytes with the local count's margin", async () => {

@@ -995,7 +995,7 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     // A gateway (a bearer key) counts the prompt from `input` and drops it; Google's own API takes no field of its own.
     // A gateway's stop with no usage is billed at the host's figure: its input counted there (geminiStoppedCounter).
     ...(options.auth === "x-goog-api-key" ? {} : { gatewayFields: (body: Record<string, unknown>) => ({ input: gatewayInputOf(body) }), finalError: gatewayFinal, countStoppedInput: geminiStoppedCounter }),
-    ...(options.capWords ? { capRefusalAnswer: capAnswer(options.capWords), againOf: againAfterRefusal(options.capWords) } : {}),
+    ...(options.capWords ? { capRefusalAnswer: capAnswer(options.capWords), againOf: againAfterRefusal(options.capWords) } : { againOf: () => AGY_TAKEN_UP_TOKENS }),
     ...(options.capCutWords ? { capCutAnswer: capCutAnswer(options.capCutWords) } : {}),
   };
 }
@@ -1031,6 +1031,11 @@ function promptOf(body: Record<string, unknown> | undefined): unknown {
 
 /** The bytes of `value` as JSON: what geminiInputAfter counts a content it adds at, a token a byte. */
 const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), "utf8");
+
+/** What a run at rest for a raise adds to agy's conversation as it is taken up again, in the local count's tokens (a byte
+ *  each): the line that says the cap was raised, and agy's own notice that it was started again (775 bytes, 1.5.14:
+ *  measured again at every new pin, AGY_PIN). A longer message sent with the raise is not counted. */
+const AGY_TAKEN_UP_TOKENS = 1_000;
 
 /** What agy's next request adds after the cap refused a turn's request for room (ProviderPolicy.againOf), as the pinned
  *  build asks again: the refusal's words (capRefusalAnswer) as the model's turn, then its person's prompt again, each at
