@@ -17,6 +17,8 @@ const policy = {
   apply: (body) => body,
   usageOf: () => ({ input: 1, output: 1, cacheRead: 0 }),
 };
+// Each row's second booking, as it was before a refusal's take-back read the answer's end.
+const ROW_USD = [70, 73, 24, 55, 11];
 const body = (message, type) => JSON.stringify({ error: { message, ...(type ? { type } : {}) } });
 
 test("only the gateway's own refusal of the key is read: a spent budget or a block, never an upstream provider's answer, a rate limit or a revoked key", () => {
@@ -140,5 +142,41 @@ test("an answer takes a refusal back once it has completed without an error: one
     finish(stream);
     await answer.text().catch(() => {});
     assert.deepEqual(told, expected, name);
+  }
+});
+
+test("only a whole answer takes a refusal back, streamed or not; what each answer books is its own", async (t) => {
+  const event = (data) => `data: ${JSON.stringify(data)}\n\n`;
+  const bytes = (text) => new TextEncoder().encode(text);
+  const stream = (pieces, cut) => () => new Response(new ReadableStream({ async start(controller) {
+    for (const piece of pieces) controller.enqueue(bytes(piece));
+    if (!cut) return controller.close();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    controller.error(new Error('the connection was lost'));
+  } }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  const rows = [
+    ['an error event in words', stream([event({ started: true }), 'event: error\ndata: the provider answered 529\n\n']), false, ROW_USD[0]],
+    ['a JSON error with no blank line after it', stream([event({ started: true }), event({ error: { message: 'the provider failed' } }).trimEnd()]), false, ROW_USD[1]],
+    ['a stream that breaks off with no end mark', stream([event({ started: true })], true), false, ROW_USD[2]],
+    ['a whole streamed answer', stream([event({ started: true }), event({ type: 'message_stop' })]), true, ROW_USD[3]],
+    ['a whole unstreamed answer', () => new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } }), true, ROW_USD[4]],
+  ];
+  for (const [name, second, takesBack, usd] of rows) {
+    const told = [];
+    const booked = [];
+    const hooks = { beforeRequest: async () => undefined, afterRequest: async (usage) => void booked.push(usage.usd), keySpent: (said) => void told.push(said) };
+    const answers = [() => new Response(body('Budget has been exceeded!', 'budget_exceeded'), { status: 400, headers: { 'content-type': 'application/json' } }), second];
+    let asked = 0;
+    // The usage is the length of what was read of the answer, and its price that number: a change of either shows.
+    const p = await startModelProxy({ policy: { ...policy, usageOf: (text) => ({ input: text.length, output: 0, cacheRead: 0 }) }, model: 'm', origin: 'https://gateway.invalid', credential: () => CREDENTIAL, hooks, price: (model, usage) => usage.input, log: () => {}, fetch: async () => answers[asked++]() }, KEY);
+    t.after(() => p.close());
+    const send = async () => (await fetch(`${p.url}/v1/test`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify({ model: 'm' }) })).text();
+    await send();
+    await send().catch(() => {});
+    // Told by the time the client has its answer, so before anything it asks next.
+    const atAnswer = [...told];
+    await p.close();
+    assert.deepEqual(atAnswer, takesBack ? ['Budget has been exceeded!', undefined] : ['Budget has been exceeded!'], name);
+    assert.deepEqual(booked, [0, usd], `${name}: booked`);
   }
 });

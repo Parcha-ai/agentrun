@@ -1521,6 +1521,13 @@ export function wordsErrorOf(text: string): string | undefined {
   return undefined;
 }
 
+/** The error a successful answer ends in, from what was kept of it: the provider's error event (streamErrorOf), else a
+ *  translation's failure in words (wordsErrorOf). The booking and the take-back of a key refusal both read it here. */
+function answerErrorOf(kept: string): { failed: StreamError | undefined; translated: string | undefined } {
+  const failed = streamErrorOf(kept);
+  return { failed, translated: failed === undefined ? wordsErrorOf(kept) : undefined };
+}
+
 /** Whether a stream shows the model began its output, read from each event's data by its fields, never its words: a
  *  Messages block it opened (`content_block_start`), a Responses output item (`response.output_item.added`) or a
  *  Responses delta with something in it, a Chat Completions chunk whose delta holds content, reasoning, a refusal or a
@@ -2848,6 +2855,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let tail = "";
     const lastOf = (text: string): string => (text.length > window ? text.slice(-window) : text);
     let length = 0;
+    /** The error the answer ends in (answerErrorOf), read once, when nothing more comes of it: by the take-back of a key
+     *  refusal and by the booking, so the two never disagree. */
+    let answerEnd: ReturnType<typeof answerErrorOf> | undefined;
+    const answerError = () => (answerEnd ??= answerErrorOf(length <= window ? tail : `${head}\n${lastOf(tail)}`));
     /** Whether the host's `began` is still to be told of this request's first output (a paid stream of the harness's). */
     let outputUntold = hooks.began !== undefined;
     let watchEnd: (() => void) | undefined;
@@ -3160,7 +3171,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
       downstream.stopKeepAlive();
       // Only a whole answer takes a refusal back: one that fails after its headers leaves the run waiting for its key.
-      if (upstream.ok && turnsOwn && finish.phase.kind === "reading" && finish.phase.read.firstError === undefined) {
+      // Read from the answer as the booking reads it: its last event may be one no blank line ended, or an error in words.
+      if (upstream.ok && turnsOwn && finish.phase.kind === "reading" && finish.phase.read.firstError === undefined && answerError().failed === undefined && answerError().translated === undefined) {
         try {
           hooks.keySpent?.(undefined);
         } catch (error) {
@@ -3259,7 +3271,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // A stream the provider ended in its error event (an overload, a rate limit, a failure, at any point): what it reported
       // before the error is booked at the table's price (or at the cost it stated), a known figure, never the hold. Usage
       // whose every count is 0 (a translation's start, written before the provider said any) reports no tokens.
-      const failed = streamErrorOf(kept);
+      const { failed, translated } = answerError();
       if (failed !== undefined && usage && usage.input + usage.output + usage.cacheRead + (usage.cacheWrite ?? 0) === 0) usage = undefined;
       // What the answer's own usage says it cost (OpenRouter's), when no header said: what was paid, as a gateway's header.
       if (reported === undefined && costStated) reported = usageCostOf(kept);
@@ -3284,7 +3296,6 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // A translation's failure in words (wordsErrorOf): an answer that ended in an error all the same, its client asking
       // again. Booked as before, as any answer cut short; only its end says the error.
       noUsage = unread;
-      const translated = failed === undefined ? wordsErrorOf(kept) : undefined;
       if (translated !== undefined) erredIn = wordsOf(translated);
       // An answer of the client's own that reached it whole and reported its usage: what its whole input billed, kept
       // with the body it was sent with, for the session's next request on its model (policy.inputAfter).
