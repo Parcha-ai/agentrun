@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as wait } from 'node:timers/promises';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { findCodex } from '../dist/binary.js';
@@ -41,7 +42,14 @@ async function turnOf(t, form, sent, limit) {
         { type: 'response.output_item.done', output_index: 0, item },
         call && limit ? { type: 'response.incomplete', response: { id, status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, usage } } : { type: 'response.completed', response: { id, usage } },
       ];
-      return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      // Every event is a chunk of its own, and the last one waits: the CLI has the whole item before the answer's end.
+      const body = ReadableStream.from((async function* () {
+        for (const event of events) {
+          if (event === events.at(-1)) await wait(500);
+          yield new TextEncoder().encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        }
+      })());
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
     },
   });
   const ran = [];
@@ -58,8 +66,9 @@ async function turnOf(t, form, sent, limit) {
 }
 
 for (const [name, form] of Object.entries(FORMS)) {
-  test(`a ${name} that came whole runs once`, { skip, timeout: 60_000 }, async (t) => {
-    const { ran } = await turnOf(t, form, form.whole, false);
+  // At the output limit too: it shows that the CLI had the item before the answer's end, so the cut ones below were its to refuse.
+  for (const limit of [false, true]) test(`a ${name} that came whole runs once, its answer ${limit ? 'at its output limit' : 'finished'}`, { skip, timeout: 60_000 }, async (t) => {
+    const { ran } = await turnOf(t, form, form.whole, limit);
     assert.deepEqual(ran, [JSON.parse(ARGS)]);
   });
   for (const [where, args] of Object.entries(CUTS)) for (const limit of [false, true]) {
