@@ -90,7 +90,8 @@ import { answerBudget, childRow, CUT_ENTRY, forgetServedAnswers, isCliRecord, LI
 import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { costOfRun, type RunReadState, readRun, readRunReads, runReadState } from "./store-reads/runs.js";
 import { feedbackOf, type KeptEnd, keptEndOf } from "./runner/feedback-round.js";
-import { CutNotReadYet, runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
+import { CutNotReadYet, type RunCut, runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
+import { RowCutUnserved } from "./row-cut-pool.js";
 import { Turns } from "./turns.js";
 import { harnessOfBody } from "./harness.js";
 import { LOGIN_HARNESS } from "./claude-login.js";
@@ -274,10 +275,11 @@ const wholeReading = new WeakMap<object, Map<string, { readonly key: string; rea
 /** How many times a run's input has been read whole under its cut (inputWhole) in this process: for a test that a read
  *  again reads none. */
 export const inputPasses = { count: 0 };
-/** A run's cut not read in time (run-cut.ts CutNotReadYet) read as withheld: a run's view is served withheld, never
- *  refused, since a run's start answers with its view and a refusal there would read as a start that failed. */
+/** A run's cut not read in time (run-cut.ts CutNotReadYet), or its rows not cut (row-cut-pool.ts RowCutUnserved), read as
+ *  withheld: a run's view is served withheld, never refused, since a run's start answers with its view
+ *  and a refusal there would read as a start that failed. */
 const withheldWhenNotRead = (error: unknown): "unreadable" => {
-  if (error instanceof CutNotReadYet) return "unreadable";
+  if (error instanceof CutNotReadYet || error instanceof RowCutUnserved) return "unreadable";
   throw error;
 };
 
@@ -506,9 +508,10 @@ async function storeRunOf(store: Store, runId: string, deps: ViewDeps, withPause
   // builds again under a cut that grew meanwhile).
   const initial = await store.runs.get(runId);
   if (!initial) return undefined;
-  const snapshotRun = await underCut(() => viewCut(store, runId, deps).catch(withheldWhenNotRead), (cut) =>
+  const under = (cut: RunCut) =>
     outsideSnapshot(store, (snapshot) => viewReadsAhead(snapshot, runId, deps, cut, withPauseRequest, withRefused), (snapshot) => storeRunIn(snapshot, runId, deps, cut, since, withPauseRequest, withRefused), readAheadSaid("view", runId),
-      FINAL_STATES.includes(initial.state) ? undefined : { runId, since, keep: lightJournalOf(cut)?.keep }));
+      FINAL_STATES.includes(initial.state) ? undefined : { runId, since, keep: lightJournalOf(cut)?.keep });
+  const snapshotRun = await underCut(() => viewCut(store, runId, deps).catch(withheldWhenNotRead), (cut) => under(cut).catch((error: unknown) => under(withheldWhenNotRead(error))));
   const run = snapshotRun?.checkCost ? { ...snapshotRun, ...await snapshotRun.checkCost(store) } : snapshotRun;
   // An ended run whose end stored its cost unknown while its booking is priced: its store is healed now, after the
   // snapshot (which may not write), so every reader of the stored cost (the list, /stats, /usage, the learning bill)
@@ -668,7 +671,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const timelineOptions = { settled: terminal && !lookingBack, ended: terminal && !lookingBack, ...rowCutsOnce(store, runId, cut, since) };
   // Rendered from the records read above, so its usage row and the cost's `plan` (bookedSpend over the same entries) are
   // of one read.
-  const timeline = withAsks(await wholeAnswers(store, runId, context, await runTimeline(store, runId, context, timelineOptions, records), timelineOptions, wholeAnswerFor(values), since, wholeOf));
+  const timeline = withAsks(await wholeAnswers(store, runId, context, await runTimeline(store, runId, context, timelineOptions, records), timelineOptions, wholeAnswerFor(values, unshown), since, wholeOf));
   const revisions = await store.agents.revisions(row.agent);
   const version = revisions.findIndex((r) => r.id === row.revision) + 1;
   const ended = await runLearningEnd(store, runId);

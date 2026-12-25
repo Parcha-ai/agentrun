@@ -20,6 +20,17 @@ export type PoolOptions<Value> = {
   answer: (reply: { id: number }) => PoolAnswer<Value>;
   /** The worker's heap limits, when it has any: past them it fails and refuses the job it held. */
   resourceLimits?: ResourceLimits;
+  /** What runs the pool's file when it is no thread of this process: a process of its own (row-cut-pool.ts). One that
+   *  throws refuses the job. */
+  make?: (url: URL) => PoolWorker;
+};
+
+/** What a pool asks of the worker it posts its jobs to: a Worker's own, or a child process's in its shape. */
+export type PoolWorker = Pick<Worker, "terminate" | "unref"> & {
+  postMessage(job: object): void;
+  on(event: "message", listener: (reply: { id: number }) => void): unknown;
+  on(event: "error" | "messageerror", listener: (error: Error) => void): unknown;
+  on(event: "exit", listener: () => void): unknown;
 };
 
 type Pending<Value> = {
@@ -34,7 +45,7 @@ type Pending<Value> = {
 export class WorkerPool<Job extends object, Value> {
   readonly #url: URL;
   readonly #options: PoolOptions<Value>;
-  #worker: Worker | undefined;
+  #worker: PoolWorker | undefined;
   #running: Pending<Value> | undefined;
   readonly #queue: Pending<Value>[] = [];
   #next = 1;
@@ -51,6 +62,14 @@ export class WorkerPool<Job extends object, Value> {
     } catch {
       // A real job still creates its worker and reports any failure through the usual path.
     }
+  }
+
+  /** The worker let go when no job runs or waits, its heap with it: the next job makes a new one. */
+  rest(): void {
+    if (this.#running || this.#queue.length) return;
+    const idle = this.#worker;
+    this.#worker = undefined;
+    void idle?.terminate();
   }
 
   /** `job` run in the worker (posted with an `id` its reply names), or refused past `timeMs`: with `late`'s error when
@@ -103,9 +122,9 @@ export class WorkerPool<Job extends object, Value> {
     this.#pump();
   }
 
-  #make(): Worker {
+  #make(): PoolWorker {
     // No process flags: the worker needs none, and some it would inherit refuse a worker started from a file.
-    const made = new Worker(this.#url, { execArgv: [], ...(this.#options.resourceLimits ? { resourceLimits: this.#options.resourceLimits } : {}) });
+    const made: PoolWorker = this.#options.make?.(this.#url) ?? new Worker(this.#url, { execArgv: [], ...(this.#options.resourceLimits ? { resourceLimits: this.#options.resourceLimits } : {}) });
     made.on("message", (reply: { id: number }) => {
       if (made !== this.#worker || this.#running?.job.id !== reply.id) return;
       // A reply its pool can't read is the job's failure, never thrown out of this listener, where it would end the server.
