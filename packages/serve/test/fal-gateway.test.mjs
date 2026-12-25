@@ -714,39 +714,3 @@ test("fal safety on the direct queue checks and prices the same input it posts",
   assert.equal(fal.calls.find((call) => call.method === "POST").body, JSON.stringify({ ...SIZED, safety_tolerance: 2 }));
   assert.equal(book.admits[0].holdUsd, 0.003);
 });
-
-const STATUS = `GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}/status`;
-const RESULT = `GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}`;
-const INPUT = { model: MODEL, input: { prompt: "a zebra", num_images: 1 } };
-
-// The run's own signal ends the call (a stop, a runner going down): the job is submitted and not collected, so it is
-// pending, and its collect later books nothing.
-for (const [where, last, stopped] of [
-  ["in the wait", "IN_PROGRESS", (cut) => ({ wait: async () => { cut.abort(); throw cut.signal.reason; } })],
-  ["in a status read", "SUBMITTED", (cut) => ({ routes: { [STATUS]: () => { cut.abort(); throw cut.signal.reason; } } })],
-  ["in the result read", "COMPLETED", (cut) => ({ routes: { [RESULT]: () => { cut.abort(); throw cut.signal.reason; } } })],
-]) {
-  test(`a submitted job stopped ${where} answers pending, and collecting it by request_id later charges it once in total`, async () => {
-    const cut = new AbortController();
-    const { routes = {}, ...over } = stopped(cut);
-    const gw = gateway({ ...completes(), ...(over.wait ? { [STATUS]: json({ status: "IN_PROGRESS" }) } : {}), ...routes });
-    const book = ledger();
-    const { ws } = work();
-    const answer = await run(book, INPUT, deps({ fetch: gw.fetch, work: ws, guard: png().guard, signal: cut.signal, ...over }));
-    assert.deepEqual([answer.ok, answer.pending, answer.status, answer.request_id], [false, true, last, REQ], JSON.stringify(answer));
-    assert.match(answer.words, /stopped .*call fal again with \{ model: ".*", request_id: ".*" \} to collect it, at no new charge/);
-    const later = gateway(completes());
-    const collected = await run(book, { model: MODEL, request_id: REQ }, deps({ fetch: later.fetch, work: ws, guard: png().guard }));
-    assert.equal(collected.ok, true, JSON.stringify(collected));
-    assert.deepEqual([book.admits.length, book.settles.length, [...gw.calls, ...later.calls].filter((c) => c.method === "POST").length], [1, 1, 1], "one submit, one charge");
-  });
-}
-
-test("a status or result read that fails while the run goes on is an error, never pending", async () => {
-  for (const route of [STATUS, RESULT]) {
-    const gw = gateway({ ...completes(), [route]: () => { throw new Error("socket hang up"); } });
-    const answer = await run(ledger(), INPUT, deps({ fetch: gw.fetch, work: work().ws, guard: png().guard, signal: new AbortController().signal }));
-    assert.deepEqual([answer.ok, "pending" in answer, answer.request_id], [false, false, REQ], JSON.stringify(answer));
-    assert.match(answer.error, /could not be read/);
-  }
-});

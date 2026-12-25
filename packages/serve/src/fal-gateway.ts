@@ -1160,16 +1160,11 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   // An explicit read can race a deferred read. A temporary error on either must leave the receipt open.
   const retryReads = deps.deadlineMs === 0 || deps.checkDelivery !== undefined;
   const charged = usd === undefined ? "" : ` It is charged ${money(usd)}.`;
-  // The run's own signal ended the call (a stop, a runner going down) with the job submitted: pending, at the last
-  // status read, as a job past its deadline is, so it stays collectible. Nothing is booked by it.
-  let state = "";
-  const cut = (why: string, billableUnits?: number | null): FalAnswer => ({ ok: false, model, request_id: id, pending: true, status: clip(state || "SUBMITTED", 40), words: `${why}: call fal again with { model: "${model}", request_id: "${id}" } to collect it, at no new charge.${charged}`, ...(billableUnits === undefined ? {} : { billable_units: billableUnits }) });
   for (let poll = 0; ; poll += 1) {
     let status: { status: number; text: string; over?: true };
     try {
       status = await ask(deps, key, "GET", `${at}/status`);
     } catch (error) {
-      if (deps.signal?.aborted) return cut("stopped while its status was read");
       return { ok: false, model, request_id: id, ...(retryReads ? { retryable: true } : {}), error: scrub(`its status could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
     }
     if (!known && status.status === 404) {
@@ -1180,6 +1175,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
     }
     known = true;
     if (status.status < 200 || status.status >= 300 || status.over) return { ok: false, model, request_id: id, ...(retryReads && temporaryRead(status.status) ? { retryable: true } : {}), error: scrub(`its status read ${status.status}: ${status.over ? `an answer ${overWords}` : detailOf(status.text)}.${charged}`, key) };
+    let state = "";
     try {
       state = String((JSON.parse(status.text) as { status?: unknown }).status ?? "");
     } catch {
@@ -1190,14 +1186,13 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
     try {
       await wait(POLL_MS[Math.min(poll, POLL_MS.length - 1)]!, deps.signal);
     } catch {
-      return cut("stopped while it waited");
+      return { ok: false, model, request_id: id, error: `stopped while it waited: call fal again with { model: "${model}", request_id: "${id}" } to collect it, at no new charge.${charged}` };
     }
   }
   let answered: { status: number; text: string; over?: true; billableUnits: number | null; unitsSaid?: true; wholeUnits?: number; fractionUnits?: string };
   try {
     answered = await ask(deps, key, "GET", at);
   } catch (error) {
-    if (deps.signal?.aborted) return cut("stopped while its result was read", error instanceof AnswerCut ? error.billableUnits : undefined);
     // On the model gateway, a result read whose 202 head arrived and whose body was cut is still a 202: not its result
     // yet, with no envelope to read (resultNotReady below). Any other cut or lost read fails, to be read again.
     if (deps.route === "direct" || !(error instanceof AnswerCut) || error.status !== 202) {
