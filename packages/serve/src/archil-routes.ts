@@ -367,20 +367,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     }
     // With a single account, purge the run and legacy learning in their original order, each with its
     // own account lookup and failure message. A refused cleanup can be retried on the next DELETE.
-    async function remove(what: string, action: (on: (root: string) => Workspace) => Promise<void>): Promise<void> {
-      const settings = await loadArchilSettings(store, env);
-      if (settings === undefined) throw new ApiError("unavailable", `${what} is not deleted yet: Archil is off on this server, so it can't be reached. Turn Archil on again (PUT /v2/workspace/archil)`);
-      const account = await accountFor(settings, await folderRegion(settings.region), `${what} can't be deleted`);
-      const disk = (options.control?.makeDisk ?? archilDisk)({ disk: diskId, region: account.region, s3BaseUrl: account.s3Url, key: account.control.key });
-      // A hold another client has on a path (a computer's mount) is waited on this long, not a run's 60 s.
-      const on = (root: string) => archilWorkspace(disk, root, { queueMs: 5_000 });
-      try {
-        await action(on);
-      } catch (error) {
-        if (await diskGone(account.control, diskId)) return;
-        throw new ApiError("upstream_failed", `${what} is not deleted there yet: ${describe(error).split(account.control.key()).join("[the key]")}`);
-      }
-    }
+    const remove = (what: string, action: (on: (root: string) => Workspace) => Promise<void>) => removeOnDisk(what, diskId, folderRegion, action);
     const what = `The run ${runId}'s folder on the Archil disk ${diskId}, ${whose === "agent" ? "its agent's own" : "which its launch named"},`;
     await remove(what, async (on) => {
       await on(`agents/${dir}/runs`).remove(runId, { recursive: true, force: true });
@@ -400,6 +387,34 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     });
     if (!regional && whose === "launch") {
       await remove(`The agent ${agentId}'s learning folder on the Archil disk ${diskId}`, on => removeLearningFolder(on(`agents/${dir}`)));
+    }
+  }
+
+  /** Delete agents/<agent> and everything under it on a workspace's disk: `named` (a run's launch recorded it), else the
+   *  disk of the agent's workspace, when it has one. A computer that still holds a folder in it is never forced off: the
+   *  delete is refused, as an unreachable disk's is, and the next DELETE finishes it. */
+  async function removeAgentFolder(agentId: string, named?: Pick<LaunchDisk, "diskId" | "region">): Promise<void> {
+    const settings = await loadArchilSettings(store, env);
+    const disk = named ?? await workspaceDiskOf(store, (await store.agents.workspace(agentId)) ?? null, settings?.region, archilRegionsEnabled(env));
+    if (disk === undefined) return;
+    await removeOnDisk(`The agent ${agentId}'s folder on its workspace's Archil disk ${disk.diskId}`, disk.diskId, async (defaultRegion) => disk.region ?? defaultRegion,
+      (on) => on("agents").remove(agentDirName(agentId), { recursive: true, force: true }));
+  }
+
+  /** Runs `action` over disk `diskId`'s file API, `what` naming what it deletes there. A disk Archil confirms is gone needs
+   *  no more work; Archil off or a missing key is 503, any other failure 424. */
+  async function removeOnDisk(what: string, diskId: string, regionOf: (defaultRegion: string) => Promise<string>, action: (on: (root: string) => Workspace) => Promise<void>): Promise<void> {
+    const settings = await loadArchilSettings(store, env);
+    if (settings === undefined) throw new ApiError("unavailable", `${what} is not deleted yet: Archil is off on this server, so it can't be reached. Turn Archil on again (PUT /v2/workspace/archil)`);
+    const account = await accountFor(settings, await regionOf(settings.region), `${what} can't be deleted`);
+    const disk = (options.control?.makeDisk ?? archilDisk)({ disk: diskId, region: account.region, s3BaseUrl: account.s3Url, key: account.control.key });
+    // A hold another client has on a path (a computer's mount) is waited on this long, not a run's 60 s.
+    const on = (root: string) => archilWorkspace(disk, root, { queueMs: 5_000 });
+    try {
+      await action(on);
+    } catch (error) {
+      if (await diskGone(account.control, diskId)) return;
+      throw new ApiError("upstream_failed", `${what} is not deleted there yet: ${describe(error).split(account.control.key()).join("[the key]")}`);
     }
   }
 
@@ -544,7 +559,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     }
   }
 
-  return { view, save, off, test, agentView, removeAgentDisk, launchDiskRegion, checkLaunchDisk, removeRunFolder, workspaceDiskView, ensureWorkspaceDisk: ensureWorkspaceDiskNow, workspaceDiskFiles, importAgentFolder };
+  return { view, save, off, test, agentView, removeAgentDisk, launchDiskRegion, checkLaunchDisk, removeRunFolder, removeAgentFolder, workspaceDiskView, ensureWorkspaceDisk: ensureWorkspaceDiskNow, workspaceDiskFiles, importAgentFolder };
 }
 
 export type ArchilRoutes = ReturnType<typeof createArchilRoutes>;
