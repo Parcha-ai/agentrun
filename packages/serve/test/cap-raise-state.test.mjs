@@ -50,6 +50,7 @@ test("messages wait on the cap's pause only where it alone holds the run", () =>
     ["approved and run", [ask, p1, answer(true), done], true],
     ["denied", [ask, p1, answer(false)], true],
     ["a hand-over open", [p1, entry(KINDS.handover, { id: "h", state: "waiting" })], false],
+    ["an ask a failed end closed with no answer", [ask, entry(KINDS.callEnd, { callId: "c1", status: "refused" }), p1], true],
     ["no cap", [ask, answer(true), done], false],
   ];
   for (const [name, history, held] of rows) {

@@ -23,7 +23,7 @@ import { type Conversation, type ConversationId, type ConversationRetryPolicy, t
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { heldForClients } from "../store-view.js";
-import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, loweringOf, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
+import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, finished, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, loweringOf, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
 import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
@@ -87,7 +87,7 @@ export const capHeld = (entries: readonly { readonly id?: unknown; readonly kind
     const at = data as { id?: string; state?: string };
     if (kind === KINDS.handover) handovers[at.state === "waiting" ? "add" : "delete"](at.id!);
   }
-  if (withdrawnAnswers(entries, "").length > 0 || handovers.size > 0 || turnEndedOnAsk(entries as never) !== undefined) return undefined;
+  if (withdrawnAnswers(entries, "").some(({ callId }) => !finished(entries, callId)) || handovers.size > 0 || turnEndedOnAsk(entries as never) !== undefined) return undefined;
   const unanswered = foldCapRaiseState(entries as never).budget?.data;
   if (unanswered) return unanswered;
   let before = entries;
