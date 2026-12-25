@@ -160,14 +160,22 @@ test("the shared name laid by someone else just before a claim lays it: the clai
 
 // The first claim's program lives through two later claims and writes by the full path it was started with.
 for (const again of [false, true]) test(`three claims, the first one's program alive all along${again ? ", its folder made again by it" : ""}: neither later claim gets its folder's name, and what it writes lands in neither`, async (t) => {
+  let program;
+  // Registered before the rig's own clean-up, which it runs ahead of: a program still at work would make its folder again
+  // as the rig removes it, and a clean-up that fails leaves the later ones unrun.
+  t.after(async () => {
+    if (program === undefined || program.exitCode !== null || program.signalCode !== null) return;
+    const gone = once(program, "exit");
+    program.kill("SIGKILL");
+    await gone;
+  });
   const { store } = await storeOn(t);
   const { harnesses, parents, hold } = await laid(t);
   await queued(store, "run-1");
   const first = await followUp(store, harnesses, hold);
   assert.equal(first.folder, "run");
   const old = join(harnesses, first.folder);
-  const program = spawn(process.execPath, ["-e", `const fs = require("node:fs"); setInterval(() => { try { ${again ? `fs.mkdirSync(${JSON.stringify(old)}, { recursive: true });` : ""} fs.writeFileSync(${JSON.stringify(join(old, "late.txt"))}, "late"); } catch {} }, 5); console.log("on")`], { stdio: ["ignore", "pipe", "inherit"] });
-  t.after(() => program.kill("SIGKILL"));
+  program = spawn(process.execPath, ["-e", `const fs = require("node:fs"); setInterval(() => { try { ${again ? `fs.mkdirSync(${JSON.stringify(old)}, { recursive: true });` : ""} fs.writeFileSync(${JSON.stringify(join(old, "late.txt"))}, "late"); } catch {} }, 5); console.log("on")`], { stdio: ["ignore", "pipe", "inherit"] });
   await once(program.stdout, "data");
   let last = first.claim;
   for (const at of ["second", "third"]) {
@@ -175,7 +183,10 @@ for (const again of [false, true]) test(`three claims, the first one's program a
     assert.equal(folder, String(claim.epoch), `the ${at} claim's folder is its own number`);
     await sleep(60);
     assert.deepEqual(await readdir(join(harnesses, folder)), [], `nothing of the first claim's is in the ${at}'s`);
-    assert.equal(existsSync(old), again);
+    if (again) {
+      for (const until = Date.now() + 10_000; !existsSync(old) && Date.now() < until; ) await sleep(5);
+      assert.equal(existsSync(old), true, "the first claim's program made its folder again within 10 s");
+    } else assert.equal(existsSync(old), false, "the first claim's folder is not there");
     // The program may make its folder again while the end removes the parents.
     await sweepScratch(harnesses, claim.epoch, parents, recordedOf(store), hold);
     last = claim;
