@@ -198,11 +198,11 @@ test("the steer receipt lifetime reads the API-only profile at request time", as
   await db.runs.create({ id: "sample", agentId: "unit", revisionId: "rev-unit" },
     { body: { title: "Hi", place: { mode: "runner" }, input: { message: "Hello." } } });
   const lookup = t.mock.method(db, "mutationReceipt");
-  for (const days of [7, 1]) {
+  for (const [days, guard] of [[7, { after_message_id: null }], [7, { expect_mode: "steer" }], [1, { expect_mode: "steer" }]]) {
     options.apiOnly = days === 7;
     const reply = await call(server.port, {
-      method: "POST", path: "/v2" + messages, body: { content: "Go", expect_mode: "steer" },
-      headers: { authorization: "Bearer " + server.token, "content-type": "application/json", "idempotency-key": "days-" + days },
+      method: "POST", path: "/v2" + messages, body: { content: "Go", ...guard },
+      headers: { authorization: "Bearer " + server.token, "content-type": "application/json", "idempotency-key": `days-${days}-${Object.keys(guard)}` },
     });
     sent(reply, reply.json.message_id);
     assert.equal(lookup.mock.calls.at(-1).arguments[0].lifetimeMs, days * 86_400_000);

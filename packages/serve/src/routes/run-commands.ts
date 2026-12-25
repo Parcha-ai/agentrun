@@ -15,7 +15,7 @@ import type { ModelKeyTarget } from "../run-model-key.js";
 import { SAID_MAX } from "../learning.js";
 import type { BesideRunner } from "../runner/presence.js";
 import type { RunMoment, State, Status } from "../run-view.js";
-import { approve, archiveRun, cancel, type EndRequest, heldEgressOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
+import { approve, archiveRun, cancel, type EndRequest, heldEgressOf, message, MESSAGE_MODES, type MessageCap, messageCapOf, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
 import { CommandRaced, type LaunchSealed, type Store } from "../store/index.js";
 import { staleTurn } from "../turn-budget.js";
 import type { TriggerTargets } from "../trigger-targets.js";
@@ -31,7 +31,7 @@ const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's ho
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
 
 interface RunCommandDeps<Handed> extends MessageGuards {
-  readonly store: RunsStore & Pick<Store, "agents" | "runners" | "mutationReceipt" | "fenceMessage" | "toolAdmissions">;
+  readonly store: RunsStore & Pick<Store, "agents" | "runners" | "mutationReceipt" | "fenceMessage" | "toolAdmissions" | "readJournal">;
   readonly beside: BesideRunner;
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
   apiOnly(): boolean | undefined;
@@ -208,10 +208,10 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         throw invalid([{ field: "expected_turn_id", reason: "not_allowed", message: "This run does not use turn budgets." }]);
       }
     }
-    // `max_cost_usd`: the run's new, lower whole-run cap, written with the message (lowerCapOf).
-    const lowerTo = body.max_cost_usd;
-    if (lowerTo !== undefined && !(typeof lowerTo === "number" && Number.isFinite(lowerTo) && lowerTo > 0)) throw invalid([{ field: "max_cost_usd", reason: "wrong_type", message: "max_cost_usd is a number above 0 when sent" }]);
-    if (lowerTo !== undefined && (expected === "steer" || expected === "answer" || asked !== undefined || hostFiring || token !== undefined)) throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "max_cost_usd goes with the message that continues a stopped or waiting run: send it without expect_mode steer or answer, question_asked_at, follow_up_after or a firing." }]);
+    // `max_cost_usd`: the run's new whole-run cap, up or down, written with the message (messageCapOf).
+    const capTo = body.max_cost_usd;
+    if (capTo !== undefined && !(typeof capTo === "number" && Number.isFinite(capTo) && capTo > 0)) throw invalid([{ field: "max_cost_usd", reason: "wrong_type", message: "max_cost_usd is a number above 0 when sent" }]);
+    if (capTo !== undefined && (expected === "steer" || expected === "answer" || asked !== undefined || hostFiring || token !== undefined)) throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "max_cost_usd goes with the message that continues a stopped or waiting run: send it without expect_mode steer or answer, question_asked_at, follow_up_after or a firing." }]);
     // What the sender last read as the run's `after_message_id`: an older one is refused, checked again in the write.
     const after = body.after_message_id;
     if (after !== undefined && after !== null && typeof after !== "string") throw invalid([{ field: "after_message_id", reason: "wrong_type", message: "after_message_id is a message id, or null, when sent" }]);
@@ -260,7 +260,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       // write, so what a retry reads is the run as it was before it, and a run it opened again as queued.
       const before = key && !snapshot ? await runStatusState(run.id) : undefined;
       const acknowledge = (mode: MessageMode, messageId: string, view: { status: Status; state: State }) =>
-        ({ status: 202, body: { ...messageBody(run.id, messageId, mode, view.status, view.state), ...(lowerTo !== undefined ? { max_cost_usd: lowerTo } : {}) } });
+        ({ status: 202, body: { ...messageBody(run.id, messageId, mode, view.status, view.state), ...(capTo !== undefined ? { max_cost_usd: capTo } : {}) } });
       const { mode, messageId, acknowledgement } = await runWrite(run.agentId, run.id, async () => {
         // Capture the view version before reading the question. A second replica can
         // enter its own runWrite while this one is preparing the command.
@@ -268,7 +268,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         const mark = question === undefined && expected !== "answer" ? undefined : await store.runs.listMark(run.id);
         // The run as it is now when the host was asked: it may have moved on (ended, its agent archived, waiting on an
         // approval) while it answered, and the message goes to the run it finds, answered as what it became.
-        const now = question === undefined && expected === undefined && !checked ? run : await needRun(run.id);
+        let now = question === undefined && expected === undefined && !checked ? run : await needRun(run.id);
         if (target && now.terminalKind !== "completed" && !now.loginStopped) throw turn ? staleTurn() : modeNotExpected(modeOf(now));
         if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
         if (question !== undefined && (mark === undefined || now.questionAskedAt !== question || now.ambiguousQuestion)) {
@@ -279,14 +279,18 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         if (hostText !== undefined && !furtherCut(content, hostText)) throw messageRefusal(UNCHECKED_TEXT)!;
         const said = typeof words === "string" ? await cutHeld(run.id, words, cutFor) : undefined;
         if (after !== undefined) await refuseSuperseded(store, run.id, after as string | null);
-        let lower: LowerCap | undefined;
-        if (lowerTo !== undefined) {
+        let setCap: MessageCap | undefined;
+        if (capTo !== undefined) {
           // The row first: a view read after it is no older than the stop the write is fenced on.
           const row = (await store.runs.get(run.id))!;
-          lower = await lowerCapOf(store, row, await readView(req, run.id) as Record<string, any>, lowerTo as number);
+          setCap = await messageCapOf(store, row, await readView(req, run.id) as Record<string, any>, capTo as number);
+          // Taken again: the message is written as what the run is where its cap was checked. One that stopped since `now`
+          // was read waits on no approval to deny. Of the checks above, a cap goes with expect_mode follow_up alone.
+          now = await needRun(run.id);
+          if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
         }
         return message(store, now, content, {
-          ...(lower ? { lower, beside } : {}),
+          ...(setCap ? { setCap, beside } : {}),
           ...(after !== undefined ? { afterMessageId: after as string | null } : {}),
           ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
           ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),

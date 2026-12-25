@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
-import { CommandRaced, Fenced, RunFinal } from "../dist/store/store.js";
+import { CommandRaced, Fenced, RunEnding, RunFinal } from "../dist/store/store.js";
 import { queued, storeOn } from "./store-helpers.mjs";
 
 test("commands are read after a cursor, in id order, and marked taken once under the claim", async (t) => {
@@ -43,6 +43,56 @@ test("a command for a final run, or no run, is refused (RunFinal) and nothing is
   await assert.rejects(store.command("run-1", { kind: "steer", body: { text: "go on" } }), (error) => error instanceof RunFinal && error.runId === "run-1");
   await assert.rejects(store.command("run-none", { kind: "stop" }), RunFinal);
   assert.deepEqual(await store.commands("run-1", 0), []);
+});
+
+test("a raise for a run a stop or a cancel waits on is refused (RunEnding) and nothing is written", async (t) => {
+  const { store } = await storeOn(t);
+  for (const kind of ["stop", "cancel"]) {
+    const run = `run-${kind}`;
+    await queued(store, run);
+    await store.command(run, { kind: "raise", body: { capUsd: 2 } });
+    await store.command(run, { kind });
+    await assert.rejects(store.command(run, { kind: "raise", body: { capUsd: 3 } }), (error) => error instanceof RunEnding && error.command === kind);
+    assert.equal((await store.commands(run, 0)).filter((row) => row.kind === "raise").length, 1);
+  }
+});
+
+const raiseRow = (capUsd) => ({ kind: "raise", body: { capUsd } });
+/** A raise the Stop beat: refused for the pending Stop, or for the final run once its end is written. */
+const beaten = (result) => result.status === "fulfilled" || result.reason instanceof RunEnding || result.reason instanceof RunFinal;
+
+test("two raises and a stop at once: a raise that got in is ahead of the Stop, never behind it", async (t) => {
+  const first = await storeOn(t);
+  const { store: other } = await storeOn(t, { file: first.file, role: "runner" });
+  for (let round = 0; round < 20; round++) {
+    const run = `run-raced-${round}`;
+    await queued(first.store, run);
+    const results = await Promise.allSettled([first.store.command(run, raiseRow(2)), other.command(run, { kind: "stop" }), other.command(run, raiseRow(3))]);
+    assert.equal(results[1].status, "fulfilled");
+    assert.ok(results.every(beaten), JSON.stringify(results.map((result) => String(result.reason))));
+    const rows = await first.store.commands(run, 0);
+    const stop = rows.findIndex((row) => row.kind === "stop");
+    assert.equal(rows.length, stop + 1, `no raise behind the Stop: ${rows.map((row) => row.kind)}`);
+    assert.equal(results.filter((result) => result.status === "fulfilled").length, rows.length);
+  }
+});
+
+test("two raises at once with the Stop's end being written: neither gets in", async (t) => {
+  const first = await storeOn(t);
+  const { store: other } = await storeOn(t, { file: first.file, role: "runner" });
+  for (let round = 0; round < 20; round++) {
+    const run = `run-ending-${round}`;
+    await queued(first.store, run);
+    const claim = await first.store.claim(run, "runner-end", { leaseMs: 60_000 });
+    const stop = await first.store.command(run, { kind: "stop" });
+    const [end, ...raises] = await Promise.allSettled([
+      first.store.runs.update(claim, { state: "stopped", summary: "stopped by a person" }, { take: [stop.id] }),
+      other.command(run, raiseRow(2)), other.command(run, raiseRow(3)),
+    ]);
+    assert.equal(end.status, "fulfilled", String(end.reason));
+    assert.ok(raises.every((result) => result.status === "rejected" && beaten(result)), JSON.stringify(raises.map((result) => String(result.reason))));
+    assert.deepEqual((await first.store.commands(run, 0)).map((row) => row.kind), ["stop"]);
+  }
 });
 
 test("a command written on the newest of its kind the writer read: one read before another of that kind landed is CommandRaced, and nothing is written", async (t) => {

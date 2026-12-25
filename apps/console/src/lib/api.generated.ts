@@ -713,6 +713,7 @@ export interface components {
       answer: boolean;
       follow_up: boolean;
       steer_workflow_runs: boolean;
+      durable_after_message?: boolean;
       durable_answer?: boolean;
       durable_follow_up?: boolean;
       durable_steer?: boolean;
@@ -757,6 +758,7 @@ export interface components {
     caller?: boolean;
     caller_revoke?: boolean;
     model_key_spent_wait?: boolean;
+    message_sets_cap?: boolean;
     replay_only?: boolean;
     tool_quotas?: boolean;
     run_tool_denies?: boolean;
@@ -1267,6 +1269,7 @@ export interface components {
       message_id: string;
       reason: string;
       refused_at: string;
+      code?: "withdrawn_by_stop" | "stopped_while_sending" | "ended_before_taken";
     }[];
     approvals?: "ask" | "never";
     last_progress_at?: string | null;

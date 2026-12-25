@@ -289,7 +289,7 @@ async function recordEach(connection: Pick<StoreConnection, "all" | "dialect" | 
 }
 
 /** The check of what a message or a raise names as `after_message_id`, under the run's row lock. A raise that names none
- *  is held to it too once a message lowered the run's cap (its steer marked `cap_fence`). */
+ *  is held to it too once a message set the run's cap (its steer marked `cap_fence`). */
 export async function refuseMovedOn(tx: Pick<SqliteExecutor, "all">, runId: string, named: unknown, raise?: true): Promise<void> {
   const rows = await tx.all<{ kind: string; body: string; refused: string | null }>("SELECT kind, body, refused FROM commands WHERE run_id = ? AND kind IN ('steer', 'deny') ORDER BY id", runId);
   const commands = rows.map((row) => ({ kind: row.kind, refused: row.refused, body: JSON.parse(row.body) as { cap_fence?: unknown } | null }));
@@ -417,12 +417,12 @@ async function sendingMarks(tx: Pick<SqliteExecutor, "all">, runId: string, dial
 /** Whether a turn began since the run's last end, read in the end's own transaction (nothing is kept of it elsewhere): the
  *  newest root entry that starts a turn (a turn's start, a host's input, a message, pi's user entry) or marks that none is
  *  under way (an end, past this end's own entry `endEntry`, by id; or the mark a turn's hold writes after its answer, HOLD_TURN,
- *  for a run woken from an idle pause). No such entry, or an end or a hold first, is a turn not begun; any other kind of entry
+ *  for a run woken from an idle pause, or a budget pause). No such entry, or one of those first, is a turn not begun; any other
  *  is neither, so a kind this reads does not know withdraws the message and says so. */
 async function turnBegan(tx: Pick<SqliteExecutor, "get">, runId: string, dialect: Dialect, endEntry: number | undefined): Promise<boolean> {
   const kind = dialect.jsonText(readableJson(dialect, "record"), ["kind"]);
   const starts = [KINDS.turnStart, KINDS.input, KINDS.message, "pi.user"];
-  const marks = [...starts, KINDS.end, HOLD_TURN];
+  const marks = [...starts, KINDS.end, HOLD_TURN, KINDS.budget];
   const last = await tx.get<{ kind: string }>(
     `SELECT ${kind} AS kind FROM pi_entries WHERE run_id = ? AND conversation_id = 1 AND id <> ? AND ${kind} IN (${marks.map(() => "?").join(", ")}) ORDER BY id DESC LIMIT 1`,
     runId, endEntry ?? -1, ...marks,

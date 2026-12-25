@@ -143,6 +143,31 @@ export function sessionConversations(entries: readonly EntryLike[]): Map<string,
   return out;
 }
 
+/** The requests of the run booked at their hold (turnCostOf's atMost) and their sum, when every one of them is a model
+ *  request cut or stopped part way: its booking says so (`cut`, or the rule "stopped"), its runner.request is there and is
+ *  not a paid tool's, and it is not in the paid-tools or decisions conversation. Null when any held booking is not proven
+ *  so. A cap set over a bound rests on this (messageCapOf): the count the run's view carries says how many, not what. */
+export function heldModelRequests(entries: readonly EntryLike[]): { count: number; usd: number } | null {
+  const keyed = sessionConversations(entries);
+  const others = [keyed.get(TOOL_SESSION), keyed.get(DECISION_SESSION)];
+  const requests = new Map(entries.filter((e) => e.kind === RUNNER_RECORDS.request).map((e) => [turnOf(e), e.data as { paid?: unknown } | undefined]));
+  const booked = new Set<string>();
+  const held = { count: 0, usd: 0 };
+  for (const e of entries) {
+    if (e.kind !== RUNNER_RECORDS.turn) continue;
+    const d = (e.data ?? {}) as { turn?: unknown; cut?: unknown; rule?: unknown; givenBack?: unknown; unsent?: unknown };
+    if (rebooked(booked, typeof d.turn === "number" ? turnOf(e) : undefined)) continue;
+    if (d.givenBack === true || d.unsent === true) continue;
+    const own = turnCostOf(d);
+    if (!own.atMost) continue;
+    const request = requests.get(turnOf(e));
+    if (others.includes(Number(e.conversationId)) || !request || request.paid === true || !(d.cut === true || d.rule === "stopped")) return null;
+    held.count += 1;
+    held.usd += own.usd!;
+  }
+  return held;
+}
+
 /** What the run's booking (the kernel's runner.request and runner.turn records, the model proxy's own) says its requests
  *  cost, over `entries`, every conversation of the run's journal: its model requests (`model`: every session but the
  *  paid-tools one, TOOL_SESSION, and the decisions one, DECISION_SESSION), its paid tool calls (`paid`: the paid-tools

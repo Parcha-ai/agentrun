@@ -8231,10 +8231,14 @@ class RunFolderSyncFailed(TypedDict):
     at: str | None
 
 
-class RunRefusedMessagesItem(TypedDict):
+class _RunRefusedMessagesItemRequired(TypedDict):
     message_id: str
     reason: str
     refused_at: str
+
+
+class RunRefusedMessagesItem(_RunRefusedMessagesItemRequired, total=False):
+    code: Literal["withdrawn_by_stop", "stopped_while_sending", "ended_before_taken"]
 
 
 class RunRecordingsItem(TypedDict):
@@ -11836,6 +11840,7 @@ class Features(_FeaturesRequired, total=False):
     caller: bool
     caller_revoke: bool
     model_key_spent_wait: bool
+    message_sets_cap: bool
     replay_only: bool
     tool_quotas: bool
     run_tool_denies: bool
@@ -11902,6 +11907,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
+    durable_after_message: bool
     durable_answer: bool
     durable_follow_up: bool
     durable_steer: bool

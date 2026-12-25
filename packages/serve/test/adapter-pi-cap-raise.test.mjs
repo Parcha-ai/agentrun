@@ -20,7 +20,7 @@ const { sendCommand } = await import("../dist/runner/commands.js");
 const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
 
 const CAP = 0.01;
-const FOLLOW_UP = (usd) => cap.followUpOf(usd).text;
+const FOLLOW_UP = (usd) => cap.followUpOf(usd, true).text;
 /** The bound on a wait for a runner's own event: it caps the wait, it never orders anything. */
 const EVENT_WAIT_MS = 30_000;
 
@@ -39,7 +39,7 @@ async function reached(event, what) {
  *  spec's is: `raise(usd)` only writes the raise row. The runner runs until `stopRunner()`, and a new one until the test
  *  ends: raises sent between them meet the run unclaimed. `first`: the first runner's own store and journal hooks and
  *  lease (startOne's options). */
-async function cappedRun(t, script, first = {}, { capUsd = CAP } = {}) {
+async function cappedRun(t, script, first = {}, { capUsd = CAP, failSend } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-adapter-raise-"));
   // The stores' clock: real time plus `clock.skewMs`, so a case runs a lost claim out by moving the store's now past its
   // until, never by waiting for a short real lease.
@@ -66,7 +66,7 @@ async function cappedRun(t, script, first = {}, { capUsd = CAP } = {}) {
   // cap the loop holds the run to when it parks, its raise check and follow-up.
   const specCapRule = { capUsd, park: (refusal, capNow = capUsd) => cap.parkOf(refusal, capNow), checkRaise: cap.checkRaise, followUpOf: cap.followUpOf };
   const loop = createAdapterLoop(async (claim, run) => ({
-    ...(await spec(claim, run)),
+    ...failing(await spec(claim, run), failSend),
     cap: specCapRule,
     runCap: { capUsd: () => capUsd, modelOf: () => SONNET },
   }), { restartLimit: MAX_RESTARTS });
@@ -106,6 +106,17 @@ async function cappedRun(t, script, first = {}, { capUsd = CAP } = {}) {
   /** The store's now moved past every claim's until (the steady lease): a claim whose runner was lost is claimable. */
   const runOut = () => void (clock.skewMs += STEADY.leaseMs * 2);
   return { server, store, sent, settled, settledIn, raise, stopRunner: () => runners.at(-1).close(), startOne, runOut };
+}
+
+/** `spec` with its session refusing to send words holding `failSend`. */
+function failing(spec, failSend) {
+  if (!failSend) return spec;
+  const open = async (...args) => {
+    const session = await spec.adapter.open(...args);
+    const send = (content, options) => (content.includes(failSend) ? Promise.reject(new Error("not sent")) : session.send(content, options));
+    return new Proxy(session, { get: (target, key) => (key === "send" ? send : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+  };
+  return { ...spec, adapter: { ...spec.adapter, open } };
 }
 
 async function openStore(dir, role, now) {
@@ -173,6 +184,25 @@ test("a run parked at its cap, raised, goes on: one follow-up turn in the server
   const raises = await rootEntries(w.store, "agentrun.raise");
   assert.deepEqual(raises.map((data) => [data.capUsd, data.takes]), [[5, [row.id]]], "one raise entry, taking its row");
 });
+
+for (const [name, words] of [["alone", ["BOOM"]], ["before another", ["BOOM", "second words"]]]) {
+  test(`a waiting message whose send fails as the raise opens the turn, ${name}: the run asks the model for the next words or the raise's line, and the failed one is said refused`, async (t) => {
+    const w = await cappedRun(t, [{ say: "done" }, { say: "again" }, { say: "more" }], {}, { failSend: "BOOM" });
+    await w.settled("parked");
+    await w.stopRunner();
+    const rows = [];
+    for (const text of words) rows.push(await sendCommand(w.server, "run-1", { kind: "steer", body: { text } }));
+    const raise = await w.raise(5);
+    w.startOne();
+    await until(async () => (await commandOf(w.server, rows[0].id)).refused !== null, "the failed message said refused");
+    // The refused message opens the run once more, on a claim whose send fails too: how the run ends is that claim's.
+    await w.settledIn(["ended", "failed"]);
+    const first = JSON.stringify(w.sent[0].messages);
+    assert.deepEqual([first.includes("The cap was raised"), first.includes("second words")], [words.length === 1, words.length === 2], first);
+    if (rows[1]) assert.equal((await commandOf(w.server, rows[1].id)).refused, null);
+    assert.deepEqual((await rootEntries(w.store, "agentrun.raise")).map((data) => data.takes), [[raise.id]], "the raise taken once");
+  });
+}
 
 // Mirrors kernel-cap-park "two raises before the run is claimed resume once, at the later cap" and serve
 // cap-raise.test.mjs:353 ("two raises of a paused run before its let-go process is gone resume it once, at the later cap").

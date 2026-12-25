@@ -19,7 +19,7 @@ export function foldCapRaiseState(entries: readonly Pick<EntryRecord, "id" | "ki
     } else if (entry.kind === KINDS.raise) {
       const data = entry.data as unknown as RaiseData & { pause?: string };
       lastRaise = { to: data.capUsd, ...(data.pause ? { pause: data.pause } : {}) };
-      // A message's lower cap starts a new turn: no earlier pause stands.
+      // A message's cap starts a new turn: no earlier pause stands.
       if (budget && (data.pause === budget.id || data.lowers !== undefined)) budget = undefined;
     }
   }

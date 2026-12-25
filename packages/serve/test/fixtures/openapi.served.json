@@ -566,6 +566,7 @@
         "Features.caller",
         "Features.caller_revoke",
         "Features.model_key_spent_wait",
+        "Features.message_sets_cap",
         "Features.replay_only",
         "Features.tool_quotas",
         "Features.run_tool_denies",
@@ -608,6 +609,7 @@
         "Features.runs.graph",
         "Features.runs.list",
         "Features.runs.kinds",
+        "Features.messages.durable_after_message",
         "Features.messages.durable_answer",
         "Features.messages.durable_follow_up",
         "Features.messages.durable_steer",
@@ -1725,7 +1727,7 @@
           "runs"
         ],
         "summary": "Raise a run's spend cap",
-        "description": "Raises `max_cost_usd` of a run that named one, agentic or workflow; only a raise: the new cap is above the run's current cap, its last raise included (422 otherwise, and for a run with no cap); the same raise sent again (a retry) changes nothing and answers as the first did. The run's serve.json keeps it before anything else, so its next process and a server started again run under it. A run paused at its cap (`pending.kind` budget) goes on: the answer comes at once (`resumed` true, its `message_id`), and once its process has been let go the server sends it one follow-up turn under that id, \"The cap was raised to $X; continue the task.\", which runs under the new cap; it is sent once, by a server started again if this one stopped before it went. A second raise before it goes answers the same `message_id`; one that cannot be sent is tried again, then the run ends failed, saying why. Caps within 1e-9 are the same cap. A run working holds the new cap from its next step; a step already under way keeps the cap it was admitted at (`note` says so). A workflow run takes no follow-up: paused at its cap, the step that waits there is judged again under the new cap in its process, or, once the pause let its process go (10 minutes on), the run is opened again under it and resumes from its journal, sending no completed node again (`resumed` true, no `message_id`); a working one's process holds the new cap from its next check. 409 not_continuable for an ended run, and for a run a person stopped (send it a message to go on, then raise its cap). A run started with budgets (`limits`) is raised by them: send `limits`, and the cap rises to their new sum. Each raise of budgets builds on the newest one sent, taken by the run yet or not, so two sent close together keep both; 412 precondition_failed when other raises kept landing while it was written (read the run and send it again).",
+        "description": "Raises `max_cost_usd` of a run that named one, agentic or workflow; only a raise: the new cap is above the run's current cap, its last raise included (422 otherwise, and for a run with no cap); the same raise sent again (a retry) changes nothing and answers as the first did. The run's serve.json keeps it before anything else, so its next process and a server started again run under it. A run paused at its cap (`pending.kind` budget) goes on: the answer comes at once (`resumed` true, its `message_id`), and once its process has been let go the server sends it one follow-up turn under that id, \"The cap was raised to $X; continue the task.\" (\"go on from the last message.\" where a message or the task waits that no model request has carried), which runs under the new cap; it is sent once, by a server started again if this one stopped before it went. A second raise before it goes answers the same `message_id`; one that cannot be sent is tried again, then the run ends failed, saying why. Caps within 1e-9 are the same cap. A run working holds the new cap from its next step; a step already under way keeps the cap it was admitted at (`note` says so). A workflow run takes no follow-up: paused at its cap, the step that waits there is judged again under the new cap in its process, or, once the pause let its process go (10 minutes on), the run is opened again under it and resumes from its journal, sending no completed node again (`resumed` true, no `message_id`); a working one's process holds the new cap from its next check. 409 not_continuable for an ended run, and for a run a person stopped (send it a message to go on, then raise its cap). A run started with budgets (`limits`) is raised by them: send `limits`, and the cap rises to their new sum. Each raise of budgets builds on the newest one sent, taken by the run yet or not, so two sent close together keep both; 412 precondition_failed when other raises kept landing while it was written (read the run and send it again).",
         "parameters": [
           {
             "$ref": "#/components/parameters/RunId"
@@ -1744,7 +1746,7 @@
                       "string",
                       "null"
                     ],
-                    "description": "What the caller last read as the run's `after_message_id`. A run that has taken a message since: 409 `raise_superseded`, nothing written. Once a message lowered the run's cap (MessageCreate `max_cost_usd`), a raise must send it.",
+                    "description": "What the caller last read as the run's `after_message_id`. A run that has taken a message since: 409 `raise_superseded`, nothing written. Once a message set the run's cap (MessageCreate `max_cost_usd`), a raise must send it.",
                     "x-agentrun-serve": "lowercap/1"
                   },
                   "ceiling_usd": {
@@ -65478,6 +65480,11 @@
                 "type": "boolean",
                 "description": "Whether a steer reaches a run of a definition with a `workflow`. Hosted false today."
               },
+              "durable_after_message": {
+                "type": "boolean",
+                "description": "Keyed messages with after_message_id (null included) support resolve_only for seven days, with no expect_mode needed.",
+                "x-agentrun-serve": "lowercap/1"
+              },
               "durable_answer": {
                 "type": "boolean",
                 "description": "Keyed messages with expect_mode answer and question_asked_at support atomic admission and resolve_only for seven days.",
@@ -65704,6 +65711,11 @@
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `on_model_key_spent` (RunCreate `on_model_key_spent`). Absent on an earlier server, which refuses the field (422).",
             "x-agentrun-serve": "keyspent/1"
+          },
+          "message_sets_cap": {
+            "type": "boolean",
+            "description": "Whether POST /runs/{run_id}/messages takes `max_cost_usd`, the run's new cap, higher or lower, also over a spend bounded by cut model requests (MessageCreate `max_cost_usd`). Absent on an earlier server.",
+            "x-agentrun-serve": "lowercap/1"
           },
           "replay_only": {
             "type": "boolean",
@@ -71535,6 +71547,14 @@
                   "type": "string",
                   "format": "date-time",
                   "description": "When it was refused."
+                },
+                "code": {
+                  "enum": [
+                    "withdrawn_by_stop",
+                    "stopped_while_sending",
+                    "ended_before_taken"
+                  ],
+                  "description": "Why it was refused, where the reason is one of these, also on a run whose words are withheld. `withdrawn_by_stop`: a stop came before its turn began, so it did not run. `stopped_while_sending`: a stop came as it was being sent, so it may have started. `ended_before_taken`: the run ended (a cancel, its end or a failure) before it was taken. Absent for any other reason."
                 }
               }
             },
@@ -76077,7 +76097,7 @@
           "max_cost_usd": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "description": "The cap of the turn the message opens, for the whole run, written with the message and in force before that turn's first request. Today only a lower one is accepted. Only on a message to a run that is input_required, idle, with `pending.kind` stopped or model_key_spent (409 `not_continuable` otherwise, or when the run moved on meanwhile). 422, nothing written, the message included: not below the run's cap (raise it with PATCH), below what it spent, a spend that is not final yet (a bound, an unknown or unpriced cost, a call still held), a run started with `limits` or with no cap. From then on every PATCH of the run's cap sends `after_message_id`.",
+            "description": "The cap of the turn the message opens, for the whole run, higher or lower than it was, written with the message and in force before that turn's first request. Only on a message to a run that is input_required, idle, with `pending.kind` stopped or model_key_spent (409 `not_continuable` otherwise, or when the run moved on meanwhile). 422, nothing written, the message included: a cap below what it spent, a spend that is not final yet (an unknown or unpriced cost, a call or receipt still open, or a bound, except one that counts nothing beside the exact figure but model requests cut or stopped part way, each at its hold: then the new cap is at or above the bound, `cost.usd`), a run started with `limits` or with no cap. From then on every PATCH of the run's cap sends `after_message_id`. A server whose `capabilities.features.message_sets_cap` is not true refuses the field, or takes only part of this.",
             "x-agentrun-serve": "lowercap/1"
           },
           "after_message_id": {
@@ -76101,7 +76121,7 @@
           },
           "resolve_only": {
             "const": true,
-            "description": "With an Idempotency-Key and expect_mode steer, expect_mode answer with question_asked_at, or follow_up_after, return the original receipt, or refuse and prevent a delayed send under this key. Seven-day recovery requires the corresponding durable_steer, durable_answer or durable_follow_up capability.",
+            "description": "With an Idempotency-Key and expect_mode steer, expect_mode answer with question_asked_at, follow_up_after, or after_message_id (null included), return the original receipt, or refuse and prevent a delayed send under this key. Seven-day recovery requires the corresponding durable_steer, durable_answer, durable_follow_up or durable_after_message capability.",
             "x-agentrun-serve": "durablesteer/1"
           },
           "expect_mode": {

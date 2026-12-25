@@ -223,7 +223,7 @@ export interface RaiseData {
   readonly lowers?: number;
 }
 
-/** The lower cap a message set (its steer row's `max_cost_usd`, marked `cap_fence`) that no entry has journaled yet. */
+/** The cap a message set (its steer row's `max_cost_usd`, marked `cap_fence`) that no entry has journaled yet. */
 export function loweringOf(commands: readonly { readonly id: number; readonly kind: string; readonly body?: unknown }[], entries: readonly { readonly kind: string; readonly data?: unknown }[]): { readonly id: number; readonly capUsd: number } | undefined {
   const message = commands.findLast((command) => {
     const body = command.body as { cap_fence?: unknown; max_cost_usd?: unknown } | null | undefined;
@@ -264,7 +264,7 @@ export function paneBudgetNowOf(launch: { readonly maxCostUsd?: number; readonly
 /** What the run's own model key holds from its journal: the newest raise whose host grew it (RaiseData.keyUsd), else none
  *  (its launch's figure holds). */
 export function keyNowOf(entries: readonly { readonly kind: string; readonly data?: unknown }[]): number | undefined {
-  // A lowered cap drops what an earlier raise's host grew the key to.
+  // A cap a message set drops what an earlier raise's host grew the key to.
   const grown = entries.findLast((entry) => raisedEntry(entry) && (figure((entry.data as RaiseData).keyUsd) || (entry.data as RaiseData).lowers !== undefined));
   return grown ? (grown.data as RaiseData).keyUsd : undefined;
 }
@@ -296,6 +296,8 @@ export interface BudgetData {
   /** A workflow run's: the label of the node whose step waits at the cap, null when it is not known. Absent on an agentic
    *  run's pause. */
   readonly node?: string | null;
+  /** The pause a stopped run's message put back, unraised: the run's history shows the first one's row, never a second. */
+  readonly again?: true;
 }
 
 /** A sub-agent of a CLI harness's own on the run's record (KINDS.child): the harness's id for it, the run's conversation
@@ -523,7 +525,7 @@ export function ranCalls(entries: readonly { readonly kind: string; readonly dat
 
 /** Whether `entries` hold a call's finished result: an agentrun.call.end not cut (a CLI's call), or a pi.tool-result
  *  for it that pi did not write for an abort (pi's diagnostics code `aborted`). */
-function finished(entries: readonly { readonly kind: string; readonly data?: unknown; readonly model?: unknown }[], callId: string): boolean {
+export function finished(entries: readonly { readonly kind: string; readonly data?: unknown; readonly model?: unknown }[], callId: string): boolean {
   return entries.some((entry) => {
     if (entry.kind === KINDS.callEnd) return (entry.data as CallEndData).callId === callId && (entry.data as CallEndData).status !== "interrupted";
     if (entry.kind !== "pi.tool-result") return false;

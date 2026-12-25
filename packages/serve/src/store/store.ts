@@ -46,6 +46,16 @@ export const WITHDRAWN_BY_STOP = "the run was stopped before this message was ta
  *  row still untaken): the tool may already have it, so it is never run a second time. */
 export const STOPPED_WHILE_SENDING = "the run was stopped as this message was being sent: it may have started, send it again if you still want it";
 
+/** The public codes of `refused_messages`: why a message was refused, for a host to act on without reading its words. */
+export const REFUSAL_CODES = ["withdrawn_by_stop", "stopped_while_sending", "ended_before_taken"] as const;
+
+/** The code of a stored refusal reason, and none for a reason of any other kind: never a guess. */
+export function refusalCodeOf(reason: string): (typeof REFUSAL_CODES)[number] | undefined {
+  if (reason === WITHDRAWN_BY_STOP) return "withdrawn_by_stop";
+  if (reason === STOPPED_WHILE_SENDING) return "stopped_while_sending";
+  return FINAL_RUN_STATES.some((state) => reason === endedReason(state)) ? "ended_before_taken" : undefined;
+}
+
 /** Whether `refused` is a reason the write that ended the run in `state` gave a row it refused: its own (endedReason), or a
  *  person's message a stop withdrew (WITHDRAWN_BY_STOP). The runner says each such row on its events. */
 export const refusedByEnd = (refused: string | null, state: FinalRunState): boolean => refused === endedReason(state) || (state === "stopped" && (refused === WITHDRAWN_BY_STOP || refused === STOPPED_WHILE_SENDING));
@@ -1666,7 +1676,7 @@ export interface Runs {
    *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). With `relaunch`,
    *  the run's launch body is its answer to the body and the end the run had, written with the rest; one that throws
    *  writes nothing. */
-  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen; readonly afterMessageId?: string | null }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
+  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen; readonly afterMessageId?: string | null; readonly stepsSettled?: true }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
    *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
    *  cancel command can be written for it (RunFinal); instead its outcome becomes 'cancelled' (summary 'cancelled', as a
@@ -2938,9 +2948,9 @@ export interface StoreSchemaState {
 }
 
 /** A raise or a message whose `after_message_id` is not the run's newest message (lastMessageId), or a raise without it
- *  once a message lowered the run's cap: the run has gone on since its sender read it. Nothing is written. */
+ *  once a message set the run's cap: the run has gone on since its sender read it. Nothing is written. */
 export class CapFenced extends ApiError {
-  constructor() { super("raise_superseded", "The run has taken a message since the one after_message_id names (read the run's after_message_id again). Once a message lowered a run's cap, a raise must name it. Nothing was written."); }
+  constructor() { super("raise_superseded", "The run has taken a message since the one after_message_id names (read the run's after_message_id again). Once a message set a run's cap, a raise must name it. Nothing was written."); }
 }
 
 /** A reopen that hands no launch secrets, of a run that asked to wait on a spent key: its end erased its caller's key, so
@@ -2949,10 +2959,15 @@ export class RunKeyNeeded extends Error {
   constructor() { super("This run was started with on_model_key_spent \"wait\": it spends only its caller's model keys, so send model_key with a message that starts a turn."); }
 }
 
+/** A reopen asked for settled steps (`stepsSettled`) found the runner's own ledger holding a step open or a paid call
+ *  awaiting its receipt: its spend can still move. Nothing is written. */
+export class StepsOpen extends Error {}
+
 /** The run's `after_message_id`: the id of its newest message (its newest row that names one, a steer or the deny a
- *  message declined an approval with, and was not refused), and null while the start alone has opened its turns. */
+ *  message declined an approval with), and null while the start alone has opened its turns. A refused message does not
+ *  count, save one that lowered the run's cap (`cap_fence`): that cap stays, so what was written before it is still old. */
 export function lastMessageId(commands: readonly { readonly kind: string; readonly body: unknown; readonly refused?: string | null }[]): string | null {
-  const row = commands.findLast((command) => (command.kind === "steer" || command.kind === "deny") && !command.refused && typeof (command.body as { message_id?: unknown } | null)?.message_id === "string");
+  const row = commands.findLast((command) => (command.kind === "steer" || command.kind === "deny") && (!command.refused || (command.body as { cap_fence?: unknown } | null)?.cap_fence === true) && typeof (command.body as { message_id?: unknown } | null)?.message_id === "string");
   return (row?.body as { message_id: string } | undefined)?.message_id ?? null;
 }
 
@@ -2966,6 +2981,13 @@ export class CommandRaced extends Error {
     this.name = "CommandRaced";
     this.runId = runId;
     this.kind = kind;
+  }
+}
+
+/** A raise for a run a Stop or a Cancel already waits on: that end would refuse it unread. Nothing is written. */
+export class RunEnding extends Error {
+  constructor(readonly command: "stop" | "cancel") {
+    super(`a ${command} waits on the run, so the raise was not written`);
   }
 }
 

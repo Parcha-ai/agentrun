@@ -299,14 +299,14 @@ export function knowsExpectMode(version: string | null, server: string = RUNNER_
 /** The identity the server mints for the runner it starts in its own process. */
 export type BesideRunner = Pick<RunnerRow, "runner" | "incarnation">;
 
-/** The first release whose runner journals the lower cap a message carries (lowercap/1): one before it would run the
+/** The first release whose runner journals the cap a message carries (lowercap/1): one before it would run the
  *  turn under the old cap. Set past the newest release as the change was written (v0.1.0-beta.1227), with room for those
  *  tagged before it lands, by RUN_TOOL_DENIES_FLOOR's rule. */
 export const LOWER_CAP_FLOOR = "0.1.0-beta.1400";
 
 /** Refuses a message sent with `max_cost_usd` while a runner that does not know it is there, by
  *  refuseExpectModeWhileEarlierRunner's rule. 503 `unavailable`, retryable: nothing is written. */
-export async function refuseLowerCapWhileEarlierRunner(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<void> {
+export async function refuseMessageCapWhileEarlierRunner(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<void> {
   const compatible = (version: string | null, server: string, row: RunnerRow) =>
     knowsSince(LOWER_CAP_FLOOR, version, server) || (beside !== undefined && version === server && row.runner === beside.runner && row.incarnation === beside.incarnation);
   await refuseWhileEarlierRunner(runners, build, compatible, "max_cost_usd", LOWER_CAP_FLOOR, "it would run the turn under the run's old cap");

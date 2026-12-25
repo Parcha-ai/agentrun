@@ -28,7 +28,7 @@ import type { CostParts } from "@parcha/agentrun-kernel";
 /** The sign-in read surface a run's served view needs: a run's handed-pointer cut reads only `peek` (the agent's saved
  *  pointer) and `forgotten` (its tombstoned ones), over the store (sign-ins-store.ts signInReads). */
 export type SignInReader = ReturnType<typeof signInReads>;
-import { KINDS, type ChildData } from "./runner/journal-kinds.js";
+import { KINDS, type BudgetData, type ChildData } from "./runner/journal-kinds.js";
 import { ENDED_WHILE_WAITING, STOPPED_WHILE_WAITING } from "./refusal-words.js";
 import { micro } from "./micro.js";
 
@@ -351,7 +351,7 @@ export const BUDGET_WAITING = "Waiting for you to raise the cap";
  *  Each new row takes its time from the row before it. `ended`: the run is final (cancelled while paused, say), so it
  *  waits on nothing and shows no waiting row. */
 export function withBudgetRows(rows: readonly TimelineEvent[], entries: readonly (JournalEntry & { conversationId?: unknown })[], { ended = false }: { ended?: boolean } = {}): TimelineEvent[] {
-  const parks = entries.filter((entry) => entry.kind === KINDS.budget).map((entry) => ({ id: Number(entry.id), conversation: Number(entry.conversationId ?? 1) }));
+  const parks = entries.filter((entry) => entry.kind === KINDS.budget).map((entry) => ({ id: Number(entry.id), conversation: Number(entry.conversationId ?? 1), again: (entry.data as unknown as BudgetData).again }));
   if (parks.length === 0) return [...rows];
   const active = ended ? undefined : activePauseOf(entries);
   const entryOf = (row: TimelineEvent): number => Number(row.id.split(":")[1]);
@@ -367,7 +367,7 @@ export function withBudgetRows(rows: readonly TimelineEvent[], entries: readonly
       tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null, text: null, conversation_id: park.conversation,
       ...(base?.seq !== undefined ? { seq: base.seq } : {}), ...more,
     });
-    const shown = [row(`${park.conversation}:${park.id}${NOTE_SUFFIX}`, "phase", BUDGET_PAUSED, { origin: "server", paused: true })];
+    const shown = park.again ? [] : [row(`${park.conversation}:${park.id}${NOTE_SUFFIX}`, "phase", BUDGET_PAUSED, { origin: "server", paused: true })];
     if (String(park.id) === active) shown.push(row(`${park.conversation}:${park.id}:waiting`, "waiting", BUDGET_WAITING, { text: BUDGET_WAITING }));
     out.splice(at, 0, ...shown);
   }
@@ -687,6 +687,9 @@ export interface RunMoment {
   readonly terminalKind?: TerminalStatus;
   /** The run stands at a turn its model login stopped (end-evidence.ts loginStopOf), which a follow-up may name. */
   readonly loginStopped?: true;
+  /** Its turn ended on a refusal of its own model key and it waits for the next (`pending` model_key_spent): not ended,
+   *  yet a message opens it again as it does an ended run. */
+  readonly waitsOnKey?: true;
   /** The message "working" predicate: the run's turn is in flight (queued, working-working, or its agent waits on the
    *  person in its browser), so a message steers it or follows it, never answers. */
   readonly working: boolean;

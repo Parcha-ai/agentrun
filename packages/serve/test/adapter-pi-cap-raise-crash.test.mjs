@@ -30,7 +30,7 @@ const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
 
 const CAP = 0.01;
 const RAISED = 5;
-const FOLLOW_UP = cap.followUpOf(RAISED).text;
+const FOLLOW_UP = cap.followUpOf(RAISED, true).text;
 /** Whether `row` rests in `state`: let go by its runner, or, parked, with its claim run out before its runner let it go.
  *  The store claims a parked run either way (sqlite store.ts: parked AND (runner IS NULL OR claimed_until < now)), so a
  *  raise still wakes it. */

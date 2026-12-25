@@ -1960,10 +1960,11 @@ test("a message that wakes a run with no room left for its model step parks it f
   assert.equal((await api("PATCH", `/runs/${id}`, { max_cost_usd: 5 })).status, 200);
   // Raised, the run goes on with the conversation the message is in.
   await until(() => gw.seen.length === 2, "the turn once raised", 60_000);
-  assert.match(JSON.stringify(gw.seen.at(-1).body.input), /continue the task/);
+  assert.match(JSON.stringify(gw.seen.at(-1).body.input), /go on from the last message/);
   let tui;
   await until(async () => (tui = await dial(t, server, id)) !== undefined, "attached again", 40_000);
-  assert.match(JSON.stringify(tui.resumed.result), /no room words/);
+  // The thread the turn resumed holds the message once, and the line tells the model to go on from it.
+  assert.equal(JSON.stringify(tui.resumed.result).split("no room words").length - 1, 1);
 });
 
 // A host that cannot raise a parked run as it is (ending its turn revoked the run's key) stops it, sends a message with a

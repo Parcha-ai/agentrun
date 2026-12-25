@@ -127,9 +127,10 @@ async function conversationOf(server) {
   const created = await server.api("POST", "/triggers", { name: "thread", source: { kind: "webhook", conversation: true }, target: { kind: "start_run", agent_id: "spender", input: { content: "Answer the thread." }, max_cost_usd: 1 } });
   assert.equal(created.status, 201, JSON.stringify(created.body));
   const { id, signing_secret: secret } = created.body;
-  const event = async (at, text) => {
+  /** `msg`: the delivery's webhook-id; one sent again with it is the same event. */
+  const event = async (at, text, msg = `msg_${randomBytes(8).toString("hex")}`) => {
     const body = JSON.stringify({ conversation: "T01:C02:1", text });
-    const [msg, stamp] = [`msg_${randomBytes(8).toString("hex")}`, Math.floor(Date.now() / 1000)];
+    const stamp = Math.floor(Date.now() / 1000);
     const res = await fetch(`${at.baseUrl}/hooks/${id}`, { method: "POST", headers: { "content-type": "application/json", "webhook-id": msg, "webhook-timestamp": String(stamp), "webhook-signature": new Webhook(secret).sign(msg, new Date(stamp * 1000), body) }, body });
     const { key } = await res.json();
     return until(async () => {
@@ -260,6 +261,93 @@ for (const [on, env, asked] of [["a run started to wait", OWN_KEY.env, { on_mode
   });
 }
 
+/** A server whose host starts a conversation's run, told to wait on a spent key, and is handed its later events. The run
+ *  is left as `left` says: waiting on its key, or stopped by a person before the refusal reached it. `handed`: the newest
+ *  event the host was handed. */
+async function conversationRun(t, { left = "waiting", server = {} } = {}) {
+  let api, handed, release;
+  const held = new Promise((resolve) => (release = resolve));
+  const signing = mintSecret();
+  const hook = await hookServer(t, async (res, sent) => {
+    let ok = true;
+    if (sent.kind === "message") handed = sent;
+    else ok = (await api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, max_cost_usd: 1, model_key: KEY_ONE, on_model_key_spent: "wait", trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } })).status < 300;
+    res.writeHead(ok ? 202 : 500, { "content-type": "application/json" }).end("{}");
+  });
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const at = await behindGateway(t, "pi", { env: OWN_KEY.env, gateway: left === "stopped" ? { wait: () => held } : {}, server: { launchHook: { url: hook.url, secret: signing }, ...server } });
+  api = at.api;
+  at.state.refusal = SPENT;
+  const { event } = await conversationOf(at);
+  const opened = await event(at, "First.");
+  assert.equal(opened.status, "started", JSON.stringify(opened));
+  if (left === "stopped") {
+    await until(() => at.posts().length === 1, 60_000, "the first request left");
+    assert.ok((await at.api("POST", `/runs/${opened.run_id}/stop`, {})).status < 300);
+    release();
+  }
+  const run = await at.settle(opened.run_id);
+  assert.deepEqual([run.status, run.pending?.kind], ["input_required", left === "stopped" ? "stopped" : "model_key_spent"], JSON.stringify(run));
+  at.state.refusal = undefined;
+  const written = async () => (await at.store.commands(opened.run_id, 0)).length;
+  const deliver = (key) => at.api("POST", `/runs/${opened.run_id}/messages`, { content: handed.input.content, ...(key ? { model_key: key } : {}), trigger_firing: { trigger_id: handed.trigger_id, firing_id: handed.firing_id } });
+  return { ...at, runId: opened.run_id, event, written, deliver, triggerId: () => handed.trigger_id };
+}
+
+test("an install's conversation event to a run that waits on its spent key is skipped once, in words, and writes nothing", { timeout: 200_000 }, async (t) => {
+  const dir = await scratch(t);
+  const data = join(dir, "agents");
+  const at = await conversationRun(t, { server: { data } });
+  const before = await at.written();
+  // The server then serves without its hook and delivers the events itself.
+  await at.close();
+  const next = await serve(t, { data, faux: undefined });
+  const { event } = at;
+  const fired = await event(next, "Second.", "msg_twice");
+  assert.equal(fired.status, "skipped", JSON.stringify(fired));
+  assert.match(fired.reason, NEEDS_KEY);
+  assert.deepEqual(await event(next, "Second.", "msg_twice"), fired, "the same delivery again");
+  assert.equal((await next.store.commands(at.runId, 0)).length, before, "nothing is written");
+  assert.deepEqual([(await next.api("GET", `/runs/${at.runId}`)).body.pending?.kind, at.posts().length], ["model_key_spent", 1]);
+});
+
+test("a host's delivery with a new model_key continues the run that waits on its key, once, on that key", { timeout: 200_000 }, async (t) => {
+  const at = await conversationRun(t);
+  const fired = await at.event(at, "Second.");
+  assert.equal(fired.status, "sent", JSON.stringify(fired));
+  const before = await at.written();
+  const first = await at.deliver(KEY_TWO);
+  assert.equal(first.status, 202, JSON.stringify(first.body));
+  const again = await at.deliver(KEY_TWO);
+  assert.deepEqual([again.status, again.body.message_id], [202, first.body.message_id], JSON.stringify(again.body));
+  const done = await at.settle(at.runId, () => at.posts().length === 2);
+  assert.deepEqual([done.status, done.pending], ["completed", null], JSON.stringify(done));
+  assert.equal(await at.written(), before + 1, "one message row");
+  assert.equal((await at.api("GET", `/triggers/${at.triggerId()}/firings/${fired.key}`)).body.status, "sent");
+  assert.deepEqual(at.posts().slice(1).map((post) => post.headers.authorization), [`Bearer ${KEY_TWO}`]);
+  assert.match(at.posts()[1].raw, /Second/);
+});
+
+test("a host's delivery without a model_key to a run that waits on its key is 422 and writes nothing", { timeout: 200_000 }, async (t) => {
+  const at = await conversationRun(t);
+  assert.equal((await at.event(at, "Second.")).status, "sent");
+  const before = await at.written();
+  const refused = await at.deliver();
+  assert.deepEqual([refused.status, refused.body.error?.code], [422, "model_key_required"], JSON.stringify(refused.body));
+  assert.equal(await at.written(), before, "nothing is written");
+  assert.deepEqual([(await at.api("GET", `/runs/${at.runId}`)).body.pending?.kind, at.posts().length], ["model_key_spent", 1]);
+});
+
+test("a conversation event does not open a run a person stopped, though its key was spent", { timeout: 200_000 }, async (t) => {
+  const at = await conversationRun(t, { left: "stopped" });
+  const before = await at.written();
+  assert.equal((await at.event(at, "Second.")).status, "sent");
+  const answered = await at.deliver(KEY_TWO);
+  assert.ok(answered.status >= 400, JSON.stringify(answered.body));
+  assert.equal(await at.written(), before, "nothing is written");
+  assert.deepEqual([(await at.api("GET", `/runs/${at.runId}`)).body.pending?.kind, at.posts().length], ["stopped", 1]);
+});
+
 test("a learning agent's spent-key wait asks nothing more and learns nothing of the unfinished job", { timeout: 200_000 }, async (t) => {
   const at = await behindGateway(t, "pi", { definition: { learning: { draft_after: 1, serve_after: 1 } } });
   at.state.refusal = SPENT;
@@ -307,6 +395,32 @@ test("a finished step is kept and not run again, on a new computer, and the seco
   const rows = (await at.api("GET", `/runs/${runId}/timeline`)).body.rows;
   assert.equal(rows.filter((row) => row.kind === "tool_use").length, 2, JSON.stringify(rows.map((row) => [row.kind, row.tool])));
   assert.ok(Math.abs(done.cost.usd - 3 * waiting.cost.usd) < 1e-9, `two requests' cost more, not the first part again: ${waiting.cost.usd} then ${done.cost.usd}`);
+});
+
+test("a message taken while the refused request is in flight is not lost: the next message's turn carries it", { timeout: 200_000 }, async (t) => {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  t.after(() => release());
+  const at = await behindGateway(t, "pi", { gateway: { wait: () => held } });
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  await until(() => at.posts().length === 1, 60_000, "the request is in flight");
+  const steered = await at.api("POST", `/runs/${runId}/messages`, { content: "Also name the word osprey." });
+  assert.equal(steered.status, 202, JSON.stringify(steered.body));
+  await until(async () => (await at.store.commands(runId, 0)).some((row) => JSON.stringify(row.body).includes("osprey") && row.takenAt !== null), 60_000, "the runner took it");
+  release();
+  const waiting = await at.settle(runId);
+  assert.equal(waiting.pending?.kind, "model_key_spent", JSON.stringify(waiting));
+  assert.equal(at.posts().length, 1, "nothing more is asked on the spent key");
+  at.state.refusal = undefined;
+  assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
+  const done = await at.settle(runId, () => at.posts().length > 1);
+  assert.equal(done.status, "completed", JSON.stringify(done));
+  const later = at.posts().slice(1);
+  assert.ok(later.every((post) => post.headers.authorization === `Bearer ${KEY_TWO}`), "only the new key is used");
+  assert.match(later.at(-1).raw, /osprey/, "the message taken before the refusal is answered");
+  assert.match(later.at(-1).raw, /Go on\./);
+  assert.equal(later.at(-1).raw.split("osprey").length - 1, 1, "and carried once");
 });
 
 test("a second refusal waits again; a blocked team counts; a stop and a cancel still work on a waiting run", { timeout: 200_000 }, async (t) => {
@@ -466,6 +580,86 @@ for (const verb of ["stop", "cancel"]) {
     assert.deepEqual([run.status, run.pending?.kind ?? null], verb === "stop" ? ["input_required", "stopped"] : ["cancelled", null], JSON.stringify(run));
   });
 }
+
+test("a person's stop taken by the spent-key end reads as stopped, and no key starts the run by itself", { timeout: 200_000 }, async (t) => {
+  let reached, release;
+  const inEnd = new Promise((resolve) => (reached = resolve)), held = new Promise((resolve) => (release = resolve));
+  let holding = true;
+  // The end reads the run's MCP names for its metrics, before it reads the stops that came while it was written.
+  const watchRunnerStore = (store) => {
+    const pin = store.mcp.pin.bind(store.mcp);
+    store.mcp.pin = async (...args) => {
+      if (holding && /\bwriteEnd\b/.test(new Error().stack)) {
+        holding = false;
+        reached();
+        await held;
+      }
+      return pin(...args);
+    };
+  };
+  const limit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 60;
+  t.after(() => void (Error.stackTraceLimit = limit));
+  const at = await behindGateway(t, "pi", { server: { watchRunnerStore } });
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  await inEnd;
+  const stopped = await at.api("POST", `/runs/${runId}/stop`, {});
+  assert.equal(stopped.body.stopped, true, JSON.stringify(stopped.body));
+  const beats = at.runnerBeats();
+  await until(() => at.runnerBeats() >= beats + 20, "the runner read the stop");
+  at.state.refusal = undefined;
+  release();
+  const run = await at.settle(runId);
+  assert.deepEqual([run.status, run.pending?.kind], ["input_required", "stopped"], JSON.stringify(run));
+  // A host hands a new key only with a message: the stop left nothing that would ask with one.
+  const after = at.runnerBeats();
+  await until(() => at.runnerBeats() >= after + 20, "the runner looked again");
+  assert.deepEqual([at.posts().length, (await at.store.commands(runId, 0)).filter((row) => row.takenAt == null).length], [1, 0]);
+});
+
+test("a person's stop that the spent-key end refuses still reads as stopped, and only a person's message starts the run", { timeout: 200_000 }, async (t) => {
+  let reached, release;
+  const atCommit = new Promise((resolve) => (reached = resolve)), held = new Promise((resolve) => (release = resolve));
+  let holding = true;
+  // The end's own commit, after the last read of the stops that came while it was written.
+  const watchRunnerStore = (store) => {
+    const journalOf = store.journal.bind(store);
+    store.journal = (...claim) => new Proxy(journalOf(...claim), {
+      get(journal, key) {
+        const value = Reflect.get(journal, key, journal);
+        if (typeof value !== "function") return value;
+        if (key !== "commit") return value.bind(journal);
+        return async (...args) => {
+          if (holding && JSON.stringify(args).includes("modelKeySpent")) {
+            holding = false;
+            reached();
+            await held;
+          }
+          return value.apply(journal, args);
+        };
+      },
+    });
+  };
+  const at = await behindGateway(t, "pi", { server: { watchRunnerStore } });
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  await atCommit;
+  const stopped = await at.api("POST", `/runs/${runId}/stop`, {});
+  assert.equal(stopped.body.stopped, true, JSON.stringify(stopped.body));
+  at.state.refusal = undefined;
+  release();
+  const run = await at.settle(runId);
+  assert.deepEqual([run.status, run.pending?.kind], ["input_required", "stopped"], JSON.stringify(run));
+  const listed = (await at.api("GET", "/runs")).body.runs.find((one) => one.run_id === runId);
+  assert.equal(listed.pending?.kind, "stopped", JSON.stringify(listed));
+  const beats = at.runnerBeats();
+  await until(() => at.runnerBeats() >= beats + 20, "the runner looked again");
+  assert.equal(at.posts().length, 1, "nothing asked the model");
+  assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
+  const done = await at.settle(runId, () => at.posts().length === 2);
+  assert.deepEqual([done.status, done.pending], ["completed", null], JSON.stringify(done));
+});
 
 test("a claim lost after the refusal asks again, and with room on the key the run goes on without running a finished step twice", { timeout: 200_000 }, async (t) => {
   await fakeDocker(t);

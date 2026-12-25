@@ -8,7 +8,9 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { capNowOf, ceilingNowOf, keyNowOf, KINDS } from "../dist/runner/journal-kinds.js";
 import { runEntries } from "../dist/store-reads/journal.js";
 import { message } from "../dist/runs-over-store.js";
-import { lastMessageId } from "../dist/store/store.js";
+import { CapFenced, lastMessageId, WITHDRAWN_BY_STOP } from "../dist/store/store.js";
+import { openStore } from "../dist/store/index.js";
+import { refuseMovedOn } from "../dist/store/sqlite/run-patch.js";
 import { queue, stores } from "./runner-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { client, onPostgres, postgresOnly, serverStoreOnTarget } from "./store-target.mjs";
@@ -96,8 +98,9 @@ test("a refused lower cap writes nothing, the message included", { timeout: 200_
   const { runId, spent } = await at.waiting();
   const before = (await at.store.commands(runId, 0)).length;
   for (const [body, status] of [
-    [{ max_cost_usd: 5 }, 422], [{ max_cost_usd: 7 }, 422], [{ max_cost_usd: spent / 2 }, 422],
-    [{ max_cost_usd: 0 }, 422], [{ max_cost_usd: "2" }, 422],
+    [{ max_cost_usd: spent / 2 }, 422],
+    [{ max_cost_usd: 0 }, 422],
+    [{ max_cost_usd: "2" }, 422],
     [{ max_cost_usd: 2, expect_mode: "steer" }, 422],
   ]) {
     const refused = await at.send(runId, body);
@@ -110,6 +113,22 @@ test("a refused lower cap writes nothing, the message included", { timeout: 200_
   const done = await at.settle(runId, () => at.posts().length === 3);
   assert.equal(done.status, "completed", JSON.stringify(done));
   assert.equal((await at.send(runId, { max_cost_usd: 2 })).status, 409);
+});
+
+test("a message sets a higher cap: the turn it opens is held to that one, and a raise then has to name the message", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t);
+  assert.equal((await at.api("GET", "/capabilities")).body.features.message_sets_cap, true);
+  const { runId } = await at.waiting({ max_cost_usd: 0.2 });
+  // The most output a request asks for is what the run's cap leaves it.
+  const room = (request) => request.body.max_output_tokens;
+  const sent = await at.send(runId, { max_cost_usd: 8 });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.equal((await at.read(runId)).cost.cap_usd, 8);
+  const unnamed = await at.raise(runId, { max_cost_usd: 9 });
+  assert.deepEqual([unnamed.status, unnamed.body.error?.code], [409, "raise_superseded"], JSON.stringify(unnamed.body));
+  const done = await at.settle(runId, () => at.posts().length === 3);
+  assert.deepEqual([done.status, done.cost.cap_usd], ["completed", 8], JSON.stringify(done));
+  assert.ok(room(at.posts()[2]) > 2 * room(at.posts()[0]), `${room(at.posts()[0])} under $0.20, ${room(at.posts()[2])} under $8`);
 });
 
 test("a run started with budgets takes no lower cap", { timeout: 200_000 }, async (t) => {
@@ -187,18 +206,79 @@ test("a lower cap sent before a stop's end is written is answered retry, and tak
   assert.equal((await at.read(runId)).cost.cap_usd, body.max_cost_usd);
 });
 
-test("a spend that is not final takes no lower cap", async () => {
-  const { lowerCapOf } = await import("../dist/runs-over-store.js");
+/** A run waiting on a person's approval of its first tool call. `hold.next`, once set, is awaited by a message before it
+ *  reads which message is the newest: after its first read of the run and before its cap is checked. */
+async function waitingOnApproval(t) {
+  const hold = {};
+  const at = await behindGateway(t, {
+    definition: { tools: ["web_fetch"], tool_settings: { web_fetch: { permission: "ask" } }, place: { mode: "runner" } },
+    gateway: { call: () => (at.posts().length === 1 ? { name: "web_fetch", input: { url: "https://example.com/" } } : undefined) },
+    server: {
+      // An approval needs someone who can give it.
+      accounts: true, openSetup: true,
+      openStore: async (config) => {
+        const store = await openStore(config);
+        const commands = store.commands.bind(store);
+        store.commands = async (...args) => {
+          const held = hold.next;
+          if (held && new Error().stack.includes("refuseSuperseded")) {
+            hold.next = undefined;
+            await held();
+          }
+          return commands(...args);
+        };
+        return store;
+      },
+    },
+  });
+  const runId = await at.start();
+  const run = await at.settle(runId);
+  assert.equal(run.pending?.kind, "approval", JSON.stringify(run));
+  const body = { content: "Go on under this.", max_cost_usd: run.cost.usd + 0.5, after_message_id: run.after_message_id ?? null };
+  return { ...at, hold, runId, body };
+}
+
+test("a run that stops while a message lowering its cap is being taken gets the message as a stopped run, with no approval denied", { timeout: 200_000 }, async (t) => {
+  const at = await waitingOnApproval(t);
+  let held = false;
+  at.hold.next = async () => {
+    held = true;
+    assert.ok((await at.api("POST", `/runs/${at.runId}/stop`, {})).status < 300);
+    for (let tries = 0; (await at.store.runs.get(at.runId)).state !== "stopped" && tries < 600; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+  };
+  const sent = await at.send(at.runId, at.body);
+  assert.ok(held, "the stop landed between the message's two reads");
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.equal(sent.body.mode, "follow_up", JSON.stringify(sent.body));
+  const done = await at.settle(at.runId);
+  assert.equal(done.status, "completed", JSON.stringify(done));
+  assert.equal(done.cost.cap_usd, at.body.max_cost_usd);
+  const written = await at.store.commands(at.runId, 0);
+  assert.equal(written.filter((row) => row.kind === "deny").length, 0, JSON.stringify(written));
+  assert.equal(written.filter((row) => row.body?.message_id === sent.body.message_id).length, 1, JSON.stringify(written));
+});
+
+test("a run still waiting on its approval takes no cap with a message, and writes nothing", { timeout: 200_000 }, async (t) => {
+  const at = await waitingOnApproval(t);
+  const before = (await at.store.commands(at.runId, 0)).length;
+  const sent = await at.send(at.runId, at.body);
+  assert.deepEqual([sent.status, sent.body.error?.code], [409, "not_continuable"], JSON.stringify(sent.body));
+  assert.equal((await at.store.commands(at.runId, 0)).length, before, "nothing written");
+  assert.equal((await at.read(at.runId)).pending?.kind, "approval");
+});
+
+test("a spend that is not final takes no cap", async () => {
+  const { messageCapOf } = await import("../dist/runs-over-store.js");
   const store = (unsettled = false) => ({ runs: { launch: async () => ({ body: {} }) }, toolAdmissions: { hasUnsettledTools: async () => unsettled } });
   const row = { id: "run_1", state: "stopped", endedAt: 1, epoch: 1 };
   const view = (cost = {}) => ({ status: "input_required", state: "idle", pending: { kind: "stopped" }, cost: { usd: 3, cap_usd: 8, ...cost } });
-  assert.deepEqual(await lowerCapOf(store(), row, view(), 6), { capUsd: 6, endedAt: 1 });
+  assert.deepEqual(await messageCapOf(store(), row, view(), 6), { capUsd: 6, endedAt: 1 });
   for (const cost of [{ upper_bound: true }, { usd: null }, { usd: null, unknown: "booking_unread" }, { unpriced: 1 }, { repair: "pending" }, { cap_usd: null }]) {
-    await assert.rejects(lowerCapOf(store(), row, view(cost), 6), { code: "input_invalid" }, JSON.stringify(cost));
+    await assert.rejects(messageCapOf(store(), row, view(cost), 6), { code: "input_invalid" }, JSON.stringify(cost));
   }
-  await assert.rejects(lowerCapOf(store(true), row, view(), 6), { code: "input_invalid" });
-  await assert.rejects(lowerCapOf(store(), { ...row, state: "running", endedAt: null }, view(), 6), { code: "unavailable" });
-  await assert.rejects(lowerCapOf(store(), { ...row, state: "running", endedAt: null }, { ...view(), status: "working", state: "working", pending: null }, 6), { code: "not_continuable" });
+  await assert.rejects(messageCapOf(store(true), row, view(), 6), { code: "input_invalid" });
+  await assert.rejects(messageCapOf(store(), { ...row, state: "running", endedAt: null }, view(), 6), { code: "unavailable" });
+  await assert.rejects(messageCapOf(store(), { ...row, state: "running", endedAt: null }, { ...view(), status: "working", state: "working", pending: null }, 6), { code: "not_continuable" });
 });
 
 test("a paid tool call past the lower cap is refused, its provider never reached", { timeout: 200_000 }, async (t) => {
@@ -346,9 +426,9 @@ test("a lowering entry drops the older raise's ceiling and key figure, and an ea
   assert.deepEqual([capNowOf(5, entries), ceilingNowOf(10, entries), keyNowOf(entries)], [6, undefined, undefined]);
   assert.equal(keyNowOf([...entries, { kind: KINDS.raise, data: { capUsd: 7, takes: [3], keyUsd: 7 } }]), 7);
   const live = (version) => ({ live: async () => [{ runner: "r", incarnation: "i", version }] });
-  const { refuseLowerCapWhileEarlierRunner } = await import("../dist/runner/presence.js");
-  await assert.rejects(refuseLowerCapWhileEarlierRunner(live("0.1.0-beta.1399")), { code: "unavailable" });
-  await refuseLowerCapWhileEarlierRunner(live("0.1.0-beta.1400"));
+  const { refuseMessageCapWhileEarlierRunner } = await import("../dist/runner/presence.js");
+  await assert.rejects(refuseMessageCapWhileEarlierRunner(live("0.1.0-beta.1399")), { code: "unavailable" });
+  await refuseMessageCapWhileEarlierRunner(live("0.1.0-beta.1400"));
 });
 
 test("a message that lands while the run is ending takes over the fence with the turn it opens", { timeout: 200_000 }, async (t) => {
@@ -456,10 +536,10 @@ test("a message written into a claim's turn takes over the raise fence, with no 
 });
 
 test("a media run takes no lower cap", async () => {
-  const { lowerCapOf } = await import("../dist/runs-over-store.js");
+  const { messageCapOf } = await import("../dist/runs-over-store.js");
   const store = { runs: { launch: async () => ({ body: { media_program: { version: 1 } } }) }, toolAdmissions: { hasUnsettledTools: async () => false } };
   const view = { status: "input_required", state: "idle", pending: { kind: "stopped" }, cost: { cap_usd: 5, usd: 1 } };
-  await assert.rejects(lowerCapOf(store, { id: "r", state: "stopped", endedAt: 1 }, view, 2), (error) => error.fields?.[0]?.reason === "not_allowed" || /lowered/.test(JSON.stringify(error)));
+  await assert.rejects(messageCapOf(store, { id: "r", state: "stopped", endedAt: 1 }, view, 2), (error) => error.fields?.[0]?.reason === "not_allowed" || /cannot be set/.test(JSON.stringify(error.message)));
 });
 
 for (const harness of ["codex"]) {
@@ -576,4 +656,88 @@ test("the deny a message declined an approval with is a message: a sender that r
   await server.command("run-1", { kind: "deny", body: { approval: "c2" } });
   const rows = await server.commands("run-1", 0);
   assert.deepEqual([rows.length, lastMessageId(rows)], [2, messageId], "a deny without a message_id is no message");
+});
+
+test("a withdrawn message that lowered the cap is still the newest one; one that lowered nothing is not", async () => {
+  const row = (id, more = {}, refused = null) => ({ kind: "steer", body: { message_id: id, ...more }, refused });
+  const lower = { max_cost_usd: 2, cap_fence: true };
+  const store = (rows) => ({ all: async () => rows.map((one) => ({ ...one, body: JSON.stringify(one.body) })) });
+  const lowered = [row("m1"), row("m2", lower, WITHDRAWN_BY_STOP)], plain = [row("m1"), row("m2", {}, WITHDRAWN_BY_STOP)];
+  assert.deepEqual([lastMessageId(lowered), lastMessageId(plain), lastMessageId([row("m1", lower), row("m2", {}, WITHDRAWN_BY_STOP)])], ["m2", "m1", "m1"]);
+  for (const named of ["m1", undefined, null]) await assert.rejects(refuseMovedOn(store(lowered), "run", named, true), CapFenced, `a raise naming ${named}`);
+  await assert.rejects(refuseMovedOn(store(lowered), "run", "m1"), CapFenced, "a message naming m1");
+  await refuseMovedOn(store(lowered), "run", "m2", true);
+  await refuseMovedOn(store(plain), "run", "m1", true);
+});
+
+for (const end of ["stop", "cancel"]) {
+  test(`a ${end} before the turn withdraws the message that lowered the cap: the lower cap stays, and what was written before that message is refused`, { timeout: 200_000 }, async (t) => {
+    const at = await behindGateway(t);
+    const { runId } = await at.waiting();
+    const old = (await at.read(runId)).after_message_id;
+    await at.closeRunner();
+    const lower = await at.send(runId, { max_cost_usd: 2 });
+    assert.equal(lower.status, 202, JSON.stringify(lower.body));
+    // A claim that ends before it takes the message, as a runner whose computer is not up yet does.
+    const claim = await at.store.claim(runId, "runner-gone", { leaseMs: 30_000 });
+    assert.ok(claim, "the message opened the run");
+    assert.ok((await at.api("POST", `/runs/${runId}/${end}`, {})).status < 300);
+    await at.store.runs.update(claim, { state: "stopped", ...(end === "stop" ? { summary: "stopped by a person", outcome: "stopped" } : { summary: "cancelled", outcome: "cancelled" }) });
+    const run = await at.read(runId), id = lower.body.message_id;
+    assert.deepEqual([run.refused_messages.map((one) => one.message_id), run.after_message_id, at.posts().length], [[id], id, 2], JSON.stringify(run));
+    const rows = async () => (await at.store.commands(runId, 0)).length;
+    const before = await rows();
+    // A stopped run takes no raise until a message opens it, whatever the raise names; a cancelled one is over.
+    const raises = [];
+    for (const body of [{}, { after_message_id: old }, { after_message_id: id }]) raises.push((await at.raise(runId, { max_cost_usd: 4, ...body })).body.error?.code);
+    assert.deepEqual(raises, end === "stop" ? ["raise_superseded", "raise_superseded", "not_continuable"] : ["not_continuable", "not_continuable", "not_continuable"]);
+    const stale = await at.send(runId, { max_cost_usd: 4, after_message_id: old });
+    assert.equal(stale.status, 409, JSON.stringify(stale.body));
+    assert.equal(await rows(), before, "nothing is written");
+    if (end === "cancel") return;
+    assert.equal((await at.read(runId)).cost.cap_usd, 2, "the lower cap stays");
+    const close = await startInProcessRunner(at.data, { runnerTiming: { name: at.beside.runner, incarnation: at.beside.incarnation } });
+    t.after(() => close());
+    assert.equal(stale.body.error?.code, "raise_superseded");
+    const keyless = await at.send(runId, { model_key: undefined, after_message_id: id });
+    assert.deepEqual([keyless.status, keyless.body.error?.code, await rows()], [422, "model_key_required", before], JSON.stringify(keyless.body));
+    const next = await at.send(runId, { after_message_id: id });
+    assert.equal(next.status, 202, JSON.stringify(next.body));
+    const done = await at.settle(runId, () => at.posts().length === 3);
+    assert.deepEqual([done.status, done.cost.cap_usd, done.after_message_id, at.posts().length], ["completed", 2, next.body.message_id, 3], JSON.stringify(done));
+  });
+}
+
+// A host that lost the answer to a message looks it up (resolve_only) by what the message named: after_message_id.
+test("a lost message that names after_message_id is looked up: its receipt, or a fence a delayed send cannot pass", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t);
+  const { runId } = await at.waiting();
+  const written = async () => (await at.store.commands(runId, 0)).length;
+  const before = await written();
+  const body = { after_message_id: null, max_cost_usd: 8 };
+  // The lookup carries no secret: what a message hands is no part of what names it.
+  const look = (key, extra = {}) => at.send(runId, { ...body, model_key: undefined, resolve_only: true, ...extra }, { "idempotency-key": key });
+
+  for (const lookup of await Promise.all([look("never-sent"), look("never-sent")])) assert.equal(lookup.status, 412, JSON.stringify(lookup.body));
+  const delayed = await at.send(runId, body, { "idempotency-key": "never-sent" });
+  assert.equal(delayed.status, 412, JSON.stringify(delayed.body));
+  assert.equal(await written(), before, "a fenced key writes nothing");
+
+  // A lookup while the send is on its way: one of them wins, and both say the same.
+  const [raced, during] = await Promise.all([at.send(runId, body, { "idempotency-key": "raced" }), look("raced")]);
+  assert.equal(raced.status, during.status, JSON.stringify([raced.body, during.body]));
+  assert.equal(await written(), before + (raced.status === 202 ? 1 : 0));
+
+  const after = (await at.read(runId)).after_message_id;
+  if (raced.status === 202) await at.settle(runId, () => at.posts().length === 3);
+  const next = { after_message_id: after };
+  const sent = await at.send(runId, next, { "idempotency-key": "kept" });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const count = await written();
+  const found = () => at.send(runId, { ...next, model_key: undefined, resolve_only: true }, { "idempotency-key": "kept" });
+  assert.deepEqual([(await found()).status, (await found()).body], [202, sent.body]);
+  await at.api("POST", `/runs/${runId}/stop`);
+  await at.settle(runId);
+  assert.deepEqual([(await found()).status, (await found()).body], [202, sent.body], "a Stop in between changes nothing");
+  assert.equal(await written(), count + 1, "the Stop's row alone");
 });

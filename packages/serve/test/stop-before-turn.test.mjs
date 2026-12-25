@@ -139,7 +139,7 @@ const CASES = [
     run: "stopped", fates: { m1: "withdrawn", m2: "withdrawn" },
   },
   {
-    name: "g2. a run paused at its cap, or on a question, has begun its turn: the stop leaves a waiting message to run",
+    name: "g2. a run on a question has begun its turn: the stop leaves a waiting message to run",
     steps: [{ claim: true }, { entries: [KINDS.turnStart, KINDS.message, KINDS.ask] }, { steer: "m1" }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }],
     run: "running", fates: { m1: "waiting" },
   },
@@ -192,6 +192,17 @@ test("a withdrawn message is refused with a reason of its own and is read back b
   assert.deepEqual(refused.map(({ message_id, reason }) => [message_id, reason]), [["m1", WITHDRAWN_BY_STOP]]);
   assert.notEqual(WITHDRAWN_BY_STOP, endedReason("stopped"));
   assert.match(WITHDRAWN_BY_STOP, /did not run.*send it again/);
+});
+
+test("a refused message carries a code for why, beside the words, also where the words are withheld; any other reason carries none", () => {
+  const row = (refused, at) => ({ kind: "steer", body: { message_id: `m${at}` }, refused, takenAt: at, createdAt: at });
+  const reasons = [WITHDRAWN_BY_STOP, STOPPED_WHILE_SENDING, endedReason("stopped"), endedReason("ended"), endedReason("failed"), "the steer was not placed", `${WITHDRAWN_BY_STOP} `];
+  const codes = ["withdrawn_by_stop", "stopped_while_sending", "ended_before_taken", "ended_before_taken", "ended_before_taken", undefined, undefined];
+  for (const words of [(text) => text, () => "withheld"]) {
+    const refused = refusedMessagesOf(reasons.map(row), words);
+    assert.deepEqual(refused.map((one) => one.code), codes);
+    assert.deepEqual(refused.map((one) => "code" in one), codes.map(Boolean), "no code is absent, never a guess");
+  }
 });
 
 test("the stop's end that withdrew the message leaves the run claimable for nothing: a later message reopens it and runs once", async (t) => {
