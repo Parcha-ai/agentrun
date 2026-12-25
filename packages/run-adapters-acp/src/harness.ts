@@ -298,7 +298,7 @@ interface Runtime {
    *  the prompt that carries them is copied back. */
   told?: { text?: string; whole?: true };
   /** The context note this session was opened to get: `owed` until a prompt carries it, `sent` with it, `heard` once that
-   *  prompt ended with neither a stop nor a refusal, and gone once a whole copy of its history was taken after that. */
+   *  prompt ended with neither a stop nor a refusal, and gone once its history was copied after that. */
   note?: "owed" | "sent" | "heard";
   /** A turn begins (AcpProxy's `begin`). */
   begin?: (kept?: StepTries) => void;
@@ -1363,7 +1363,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         // A run past its ceiling was told once, when it passed it, that every message starts so.
         if (!stateRunEnded(records)) ctx.live({ type: "notice", text: stateRestarted });
       }
-      // Opened to get the conversation in its first prompt (SESSION_STREAM), with no whole copy that holds it: that
+      // Opened to get the conversation in its first prompt (SESSION_STREAM), with no copy that holds it: that
       // prompt was cut. Another new session gets it.
       const opens = journalRecords<{ sessionId?: unknown; note?: unknown }>(ctx.state(), SESSION_STREAM).filter((r) => r.data?.sessionId === last);
       const unheard = opens.some((r) => r.data?.note === "owed") && !opens.some((r) => r.data?.note === "heard");
@@ -1597,7 +1597,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       const heard = agent.note === "heard";
       const taken = mirrorInto(agent, journal, heard);
       if (taken && telling && answer !== undefined) journal.append(INSTRUCTIONS_STREAM, { sessionId: agent.sessionId, ...telling });
-      if (taken && heard && agent.mirror.whole) {
+      if (taken && heard && agent.mirror.settled) {
         journal.append(SESSION_STREAM, { sessionId: agent.sessionId, note: "heard" });
         agent.note = undefined;
       }

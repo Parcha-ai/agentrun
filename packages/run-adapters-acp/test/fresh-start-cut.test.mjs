@@ -2,11 +2,12 @@
 // ends before it, the runner is lost in it, a stop), the session never heard the conversation: it is not loaded, and the
 // next start gives another new session the conversation once. A prompt that ended leaves a session that is loaded.
 import assert from 'node:assert/strict';
+import { truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { fakeEvents, fakeRecipe, openSession, patchFs, resolvedRecords, scratch, until } from './helpers.mjs';
-import { STATE_BUDGET, stateDropped } from '../dist/state.js';
+import { MAX_STATE_FILE, STATE_BUDGET, stateDropped } from '../dist/state.js';
 
 const test = (name, fn) => nodeTest(name, { timeout: 60_000 }, fn);
 const OK = Array.from({ length: 9 }, (_, i) => ({ say: `answer ${i}` }));
@@ -90,3 +91,25 @@ for (const [way, first] of Object.entries(WAYS)) for (const cut of ['the model r
     assert.deepEqual([opened(), times('say heron'), times('say stork'), times('say crane')], ['load', 0, 0, 1], 'and then its session is loaded');
   });
 }
+
+test('a file too large to copy, there at every start, does not hold the session back: it is loaded by the next message', async (t) => {
+  const dir = scratch();
+  const countFile = join(dir, 'events.jsonl');
+  const store = memorySessionStore();
+  // Beside the agent's own store, which is copied: its state folder has it from before the agent runs.
+  const beforeStart = async (command, { home }) => {
+    writeFileSync(join(home, '.large'), '');
+    truncateSync(join(home, '.large'), MAX_STATE_FILE + 1);
+  };
+  const say = async (words, recipe = {}) => {
+    const { session } = await openSession(t, fakeRecipe(dir, { script: OK, countFile }, { state: ['.fake-acp', '.large'], ...recipe }), { store, options: { beforeStart } });
+    await session.send(words);
+    const end = await session.turnEnd();
+    await session.close();
+    assert.equal(end.status, 'completed', end.error);
+    return fakeEvents({ countFile }).filter((e) => e.type === 'new' || e.type === 'load').at(-1).type;
+  };
+  assert.equal(await say('say heron', { state: [] }), 'new');
+  assert.equal(await say('say egret'), 'new', 'setup: the first session cannot be loaded, so a new one gets the conversation');
+  assert.deepEqual([await say('say stork'), await say('say crane')], ['load', 'load']);
+});

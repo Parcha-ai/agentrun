@@ -690,14 +690,14 @@ test("a mirror given up takes a new session whole or not at all: a base, its fil
     mirror.take(j, undefined, true);
     if (round < 3) {
       assert.deepEqual([...stateFiles(j.records).keys()], [`.agent/session-${round}`], `round ${round}`);
-      assert.equal(mirror.whole, true);
+      assert.equal(mirror.settled, true);
       assert.equal(j.records.slice(before).filter((r) => r.base).length, round === 0 ? 0 : 1);
       assert.equal(j.records[before].base, round === 0 ? undefined : true, 'the base is the first of its batch');
     }
     writeFileSync(join(dir, 'more'), randomBytes(300 * 1024));
     mirror.take(j);
     assert.equal(stateFiles(j.records).size, 0, 'given up again');
-    assert.equal(mirror.whole, false);
+    assert.equal(mirror.settled, false);
     for (const name of fs.readdirSync(dir)) fs.unlinkSync(join(dir, name));
     mirror = make();
   }
@@ -725,7 +725,7 @@ test('a mirror given up stays so while a store of the new session moves, is too 
   const mirror = make();
   const stays = (what) => {
     assert.equal(mirror.take(j, undefined, true), 0, what);
-    assert.deepEqual([j.records.length, mirror.whole, stateDropped(j.records), stateFiles(j.records).size], [held, false, true, 0], what);
+    assert.deepEqual([j.records.length, mirror.settled, stateDropped(j.records), stateFiles(j.records).size], [held, false, true, 0], what);
   };
   // Its WAL's header is another at each read.
   const header = (salt) => Buffer.concat([Buffer.alloc(24, salt), Buffer.alloc(8, 0), Buffer.from('frames')]);
@@ -749,7 +749,7 @@ test('a mirror given up stays so while a store of the new session moves, is too 
     return readdir(path, ...rest);
   });
   assert.throws(() => mirror.take(j, undefined, true), /EACCES/);
-  assert.deepEqual([j.records.length, mirror.whole, stateDropped(j.records)], [held, false, true]);
+  assert.deepEqual([j.records.length, mirror.settled, stateDropped(j.records)], [held, false, true]);
   broken = false;
   mirror.take(j, undefined, true);
   assert.deepEqual([...stateFiles(j.records)].map(([path, bytes]) => [path, String(bytes)]), [['.agent/store.db', 'the new store']]);

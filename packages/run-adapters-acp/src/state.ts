@@ -519,8 +519,9 @@ export class StateMirror {
     return { records, known, plain, packed };
   }
 
-  /** Whether the newest take recorded the whole of the store: nothing too large, moving or past a bound left out. */
-  whole = false;
+  /** Whether the newest take left nothing for the next: no store that kept changing, and no bound passed. A file too large
+   *  to mirror is left out of every take, so it is not waited for. */
+  settled = false;
 
   /** Append what changed to `journal` (the caller flushes): a run's NativeJournal, or anything that takes records in
    *  order (a pane's loop, which appends them to its run's journal itself). Returns how many records it appended.
@@ -528,7 +529,7 @@ export class StateMirror {
    *  file of it, and the old one's deleted. All of that or nothing: a take that is not whole leaves the mirror given up.
    *  `session`: the agent's session, whose records may go on in the shorter forms. Without it they never do. */
   take(journal: Pick<NativeJournal, "append">, stream = STATE_STREAM, anew = false, session?: string): number {
-    this.whole = this.paths.length === 0;
+    this.settled = this.paths.length === 0;
     const again = this.dropped && anew && !this.ended;
     if (this.paths.length === 0 || (this.dropped && !again)) return 0;
     const over = new Set<string>();
@@ -536,6 +537,7 @@ export class StateMirror {
     const now = filesUnder(this.home, this.paths, this.skip, this.log, over, left);
     // Each store with its WAL, read again as one pair; one that kept moving is left as last recorded (`held`).
     const held = new Set<string>();
+    let moving = false;
     const folded = new Set<string>();
     // A store whose WAL is past MAX_SQLITE_WAL: left as last recorded, never a store without the WAL it needs.
     for (const walPath of over) {
@@ -577,6 +579,7 @@ export class StateMirror {
         this.log("acp: a SQLite store too large to mirror is left as last recorded", { path: dbPath, bytes: (store ?? pair.wal).length });
       } else {
         held.add(dbPath).add(walPath);
+        moving = true;
         this.log("acp: a SQLite store kept changing while it was read; it is taken again next time", { path: dbPath });
       }
     }
@@ -603,7 +606,7 @@ export class StateMirror {
     };
     let part = told(again);
     if (part.records.length === 0) {
-      this.whole = whole;
+      this.settled = !moving;
       return 0;
     }
     // A session about to pass its budget, most of it copies its store has since written over: told whole after a new base,
@@ -642,7 +645,7 @@ export class StateMirror {
     this.runSpent += bytes;
     this.dropped = false;
     this.short = short;
-    this.whole = whole;
+    this.settled = !moving;
     for (const piece of plain) this.pieces.add(piece);
     this.packed = packed;
     this.known = known;
