@@ -555,6 +555,10 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         OPENCODE_DISABLE_CLAUDE_CODE: "1",
         OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
         OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+        // OpenCode installs its plugin package into its config directory at every start and has no switch against it. npm's
+        // security audit of that install holds OpenCode's one thread for about two minutes. Offline, the install fails at
+        // once, which OpenCode logs and goes on from: no session loads a plugin.
+        npm_config_offline: "true",
       };
       // git, as OpenCode will run it, takes the folder as its repository's top (the drive's stop ends the check), and the
       // folder holds only that repository.

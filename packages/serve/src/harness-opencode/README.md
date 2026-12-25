@@ -30,7 +30,9 @@ install line. `OPENCODE_BIN` names a binary in place of the platform package's.
   It runs in a fresh folder of the drive's own (below); the model is told the host's workspace (`io.cwd`) is its
   working directory, which the host's file tools take as the run's folder. Its environment is an allowlist: `PATH`, `LANG`, `TZ`, its own directories, its config and OpenCode's own switches (no
   autoupdate, no model list fetch, no language server download, no default plugins, no `~/.claude`, no external skills,
-  no project config). Nothing else of the host's reaches it, and its process group ends with the drive.
+  no project config) and npm set to offline, so OpenCode's install of its plugin package at each start ends at once and
+  asks no package registry. Nothing else of the host's reaches it, and its process group ends with the drive. The host's
+  tools, a shell among them, run outside OpenCode and see none of these settings.
 - **No config from above its working directory.** The pinned build reads `.opencode/` and `opencode.json` from every
   folder between its working directory and its project's root, and imports the plugins they name, whatever its
   project-config switch says. Its project's root is the nearest folder up with a `.git` (`/` with none), and no switch
