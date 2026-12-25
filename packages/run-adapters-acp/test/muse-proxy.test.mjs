@@ -189,7 +189,8 @@ test('a summary Muse asks under its own cache key, the conversation written out,
 });
 
 test('a written-out summary that fails at the provider is told Muse at 402 in our words, the log keeps the status, and it is booked as the provider answered it', async (t) => {
-  const down = (status) => ({ refused: { status, error: { message: 'BUDGET_WORDS exceeded', type: 'server_error' } } });
+  const down = (status, error = { message: 'BUDGET_WORDS exceeded', type: 'server_error' }) => ({ refused: { status, error } });
+  const SPENT_KEY = { message: 'Budget has been exceeded! Current cost: 1.2, Max budget: 1.0', type: 'budget_exceeded' };
   let plan;
   const { post, ends, halted, logged } = await started(t, { step: () => plan });
   const asked = async (request, answer) => {
@@ -197,7 +198,7 @@ test('a written-out summary that fails at the provider is told Muse at 402 in ou
     const { status, text } = await post(request);
     return { status, text, booked: ends.map(({ usd, input, output }) => ({ usd, input, output })), said: logged.filter(([, fields]) => fields?.told).map(([, { status: was, told }]) => [was, told]) };
   };
-  for (const status of [429, 500, 503, 504]) {
+  for (const status of [400, 408, 409, 429, 500, 503, 504]) {
     const told = await asked(writtenOut(), down(status));
     assert.deepEqual([told.status, JSON.parse(told.text)], [402, { error: { message: MUSE_SUMMARY_FAILED, type: 'agentrun_proxy' } }], `${status}`);
     assert.deepEqual(told.said, [[status, 402]]);
@@ -210,10 +211,28 @@ test('a written-out summary that fails at the provider is told Muse at 402 in ou
   await assert.rejects(asked(summary(), { text: 'half '.repeat(400), broken: true }));
   t.diagnostic(`broken off, booked: ${JSON.stringify(broken.booked)}, the other summary: ${JSON.stringify(ends.map(({ usd, input, output }) => ({ usd, input, output })))}`);
   assert.deepEqual(broken.booked, ends.map(({ usd, input, output }) => ({ usd, input, output })), 'the same booking');
-  // What is no failure of the provider's keeps its way: a refused key, a refused request; and a step's failure is Muse's to ask again.
-  for (const status of [400, 401, 403]) assert.equal((await asked(writtenOut(), down(status))).status, status);
+  // What Muse asks once keeps its way: a request the provider finds wrong, a refused key; so does a spent key's 400,
+  // whatever its type; and a step's failure is Muse's to ask again.
+  for (const status of [401, 403, 404]) assert.equal((await asked(writtenOut(), down(status))).status, status);
+  for (const error of [{ message: 'too long', type: 'invalid_request_error' }, SPENT_KEY]) {
+    const kept = await asked(writtenOut(), down(400, error));
+    assert.deepEqual([kept.status, kept.said], [400, []], error.type);
+  }
   assert.equal((await asked(recorded('mainFirst'), down(500))).status, 500);
   assert.deepEqual(halted, []);
+});
+
+test('a written-out summary its client leaves is told to no one as a failed answer', async (t) => {
+  const never = new Promise(() => {});
+  const { origin, proxy, key, ends, logged } = await started(t, { step: () => never });
+  const { headers, body } = writtenOut();
+  const client = new AbortController();
+  const sent = fetch(`${proxy.baseUrl}/responses`, { method: 'POST', signal: client.signal, headers: { ...headers, authorization: `Bearer ${key}` }, body: JSON.stringify(body) }).catch(() => {});
+  await until(() => origin.responses().length === 1, 'the summary at the provider');
+  client.abort();
+  await sent;
+  await until(() => ends.length === 1, 'its booking');
+  assert.deepEqual(logged.filter(([, fields]) => fields?.told), []);
 });
 
 test("the host's one-time note goes on the step after the summary, never on the summary, which is marked as no answer of the turn", async (t) => {

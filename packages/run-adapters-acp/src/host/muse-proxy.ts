@@ -397,10 +397,13 @@ export function musePolicy(options: MusePolicyOptions): ProviderPolicy {
     // Muse 1.5.1 asks a main step again for minutes on a 400 (5 times in 24 s, each wait longer), and the turn, so a run
     // paused at its cap, waits for it. It ends its turn on the first 402, in the refusal's words.
     refusedStatus: 402,
-    // It asks a written-out summary again for minutes on a 429, a 5xx or an answer that breaks off (each of those paid),
-    // its turn waiting. On a 402 it goes on at once with its history whole, as it does after its other summary fails,
-    // and its next message asks for a summary again.
-    failedAnswer: (status, body) => (isWrittenOut(body) && (status === 429 || status >= 500) ? MUSE_SUMMARY_FAILED : undefined),
+    // It asks a written-out summary again for minutes on a 408, 409, 429, a 5xx, a 400 whose error is not typed
+    // `invalid_request_error`, or an answer that breaks off (each of those paid), its turn waiting. On a 402 it goes on at
+    // once with its history whole, as it does after its other summary fails, and its next message asks for a summary again.
+    failedAnswer: (status, body, errorType) => {
+      const again = [408, 409, 429].includes(status) || status >= 500 || (status === 400 && errorType !== "invalid_request_error");
+      return again && isWrittenOut(body) ? MUSE_SUMMARY_FAILED : undefined;
+    },
     filtered: (text, lineStarts) => responsesFiltered(lf(text), lfStarts(lineStarts)),
     cut,
     watch: options.onStray ? () => watchCalls(ours, options.onStray!) : undefined,
