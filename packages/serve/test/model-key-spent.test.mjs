@@ -371,6 +371,9 @@ test("a person's stop holds on a run that waits on its key: no event starts it, 
   assert.deepEqual([stopped.status, stopped.pending?.kind, stopped.cost.usd], ["input_required", "stopped", waiting.cost.usd], JSON.stringify(stopped));
   const listed = (await at.api("GET", "/runs")).body.runs.find((one) => one.run_id === at.runId);
   assert.equal(listed.pending?.kind, "stopped", JSON.stringify(listed));
+  // A raised cap alone starts nothing: the stopped run takes no raise, and a key only travels with a message.
+  const raised = await at.api("PATCH", `/runs/${at.runId}`, { max_cost_usd: 8 });
+  assert.deepEqual([raised.status, raised.body.error?.code, await at.written()], [409, "not_continuable", written], JSON.stringify(raised.body));
   const refused = await at.deliver(KEY_TWO);
   assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.message], [409, "not_continuable", STOPPED_EVENT], JSON.stringify(refused.body));
   // The refusal settled the firing, skipped in the same words: delivered again, it is no firing to deliver.
