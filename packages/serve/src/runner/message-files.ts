@@ -1,0 +1,96 @@
+// The files a message names (POST /runs/{run_id}/messages `file_ids`), put into the run's inputs/ before the message
+// reaches its agent. The server checked them as a start's are and wrote their ids on the message's row; the runner reads
+// them, in both of the server's storage modes, and only by such a row of the run it holds: a run's own process asks for a
+// file by the row's id and the file's place in it, never by a file's id. The bytes go through the run's own Workspace
+// (RunTools.filed), so a folder its computer mounts takes them too.
+//
+// Each message's files go in a folder of their own, inputs/<message id>/, emptied first: a row left untaken is delivered
+// again by a later claim, and its files then land where they were, never beside themselves under a second name.
+import { ApiError } from "../errors.js";
+import { filesLine, UNREAD_FILES } from "../run-manifest.js";
+import type { Command, Store } from "../store/index.js";
+import { CONTENT_PIECE, copyFilesInto, INPUTS_DIR, UPLOADS_DIR, type UploadedFile, Uploads } from "../uploads.js";
+import { archilUploads, type ArchilUploadsOptions } from "../uploads-archil.js";
+import { ID } from "../validate.js";
+import type { Workspace } from "../workspace/index.js";
+import { join } from "node:path";
+import { held } from "./held.js";
+
+/** The files of one of the run's messages, by its row's id. */
+export interface MessageFiles {
+  list(commandId: number): Promise<readonly UploadedFile[]>;
+  /** At most CONTENT_PIECE bytes of the row's file `index`, from `offset`. */
+  read(commandId: number, index: number, offset: number): Promise<Uint8Array>;
+}
+
+/** The ids a message's row names, none for any other row. */
+export function messageFileIds(command: Pick<Command, "kind" | "body">): readonly string[] {
+  if (command.kind !== "steer" && command.kind !== "deny") return [];
+  const ids = (command.body as { file_ids?: unknown } | null)?.file_ids;
+  return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
+}
+
+type Control = NonNullable<ArchilUploadsOptions["control"]>;
+type Deps = { readonly store: Store; readonly data: string; readonly sealKey?: Buffer | undefined; readonly env?: NodeJS.ProcessEnv | undefined; readonly makeArchilDisk?: Control["makeDisk"]; readonly mountControl?: Omit<Control, "makeDisk"> };
+
+/** Run `runId`'s, read by its runner. */
+export function runnerMessageFiles(deps: Deps, runId: string): MessageFiles {
+  const remote = archilUploads({ store: deps.store, sealKey: deps.sealKey, env: deps.env ?? {}, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } });
+  const uploads = async () => (await remote.here(false)) ?? new Uploads(join(deps.data, UPLOADS_DIR));
+  let last: { readonly id: number; readonly files: Promise<readonly UploadedFile[]> } | undefined;
+  const list = (commandId: number): Promise<readonly UploadedFile[]> => {
+    if (last?.id === commandId) return last.files;
+    const files = (async () => {
+      const row = (await deps.store.commands(runId, commandId - 1)).find((one) => one.id === commandId);
+      return row ? (await uploads()).readyFiles(messageFileIds(row)) : [];
+    })();
+    last = { id: commandId, files };
+    files.catch(() => (last = undefined));
+    return files;
+  };
+  return {
+    list,
+    async read(commandId, index, offset) {
+      const file = (await list(commandId))[index];
+      if (!file) throw new Error("the message names no such file");
+      return (await uploads()).piece(file, offset, CONTENT_PIECE);
+    },
+  };
+}
+
+/** runnerMessageFiles where the claim is held: a runner's own (its seal key), else, in a run's own process, its runner's. */
+export function messageFilesWhereHeld(deps: Deps, runId: string): MessageFiles {
+  const at = deps.sealKey ? undefined : held();
+  return at ? { list: (id) => at.messageFiles(id), read: (id, index, offset) => at.messageFile(id, index, offset) } : runnerMessageFiles(deps, runId);
+}
+
+/** Puts `command`'s files into `workspace` and answers the command as the agent is to read it: its words, then where its
+ *  files are, as a run's first message names its own (run-manifest.ts). Throws, in words, when one cannot be put there.
+ *  `readable` false: the agent has no tool that reads files (opensFiles). */
+export async function placeMessageFiles(from: MessageFiles, workspace: Workspace, command: Command, readable: boolean): Promise<Command> {
+  const body = command.body as Record<string, unknown>;
+  const messageId = body.message_id;
+  if (typeof messageId !== "string" || !ID.test(messageId)) throw new Error("the message has no id to keep its files under");
+  const dir = `${INPUTS_DIR}/${messageId}`;
+  try {
+    const files = await from.list(command.id);
+    await workspace.remove(dir, { recursive: true, force: true });
+    const placed = await copyFilesInto(workspace, files, async (file) => {
+      const index = files.indexOf(file);
+      const pieces: Uint8Array[] = [];
+      for (let at = 0; at < file.size_bytes; ) {
+        const piece = await from.read(command.id, index, at);
+        if (!piece.length) throw new Error(`${file.path} ended at ${at} of its ${file.size_bytes} bytes`);
+        pieces.push(piece);
+        at += piece.length;
+      }
+      return Buffer.concat(pieces);
+    }, { dir });
+    const line = filesLine(readable ? "Files for this message" : UNREAD_FILES, files.map((file, i) => ({ path: placed[i]!, size: file.size_bytes })))!;
+    const field = command.kind === "deny" ? "note" : "text";
+    return { ...command, body: { ...body, [field]: `${String(body[field] ?? "")}\n\n${line}` } } as Command;
+  } catch (error) {
+    const why = error instanceof ApiError ? error.extra.fields?.map((issue) => issue.message).join("; ") || error.message : (error as Error).message;
+    throw new Error(`The message was not delivered: its files could not be copied into the run's workspace: ${why}`, { cause: error });
+  }
+}

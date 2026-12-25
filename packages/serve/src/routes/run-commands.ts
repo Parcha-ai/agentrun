@@ -53,6 +53,8 @@ interface RunCommandDeps<Handed> extends MessageGuards {
    *  is asked for a server token's message, or on a server that checks none. `text`: the message as it would be written,
    *  read only when it is asked. Answers whether it was asked. */
   checkMessage(req: IncomingMessage, run: RunMoment, text: () => Promise<string>): Promise<boolean>;
+  /** A message's `file_ids` checked as a start's are, 422 at the field, and kept for run `runId` from retention. */
+  messageFiles(runId: string, ids: readonly unknown[]): Promise<string[]>;
   needRun(id: string): Promise<RunMoment>;
   runStatusState(id: string): Promise<{ status: Status; state: State }>;
   purgeInTurn(agentId: string, id: string): Promise<void>;
@@ -68,7 +70,7 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
   bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal, keyMove, signInMove,
-  triggers, targets, runWrite, cutHeld, heldValues, beforeSubmit, purgeInTurn, checkMessage,
+  triggers, targets, runWrite, cutHeld, heldValues, beforeSubmit, purgeInTurn, checkMessage, messageFiles,
 }: RunCommandDeps<Handed>) {
   /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
    *  retry after a restart, or on another server on the store, finds it there and never ends a turn started since. */
@@ -170,6 +172,9 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     const given = body.content;
     if (typeof given !== "string" || !/\S/.test(given)) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
     if (given.length > MAX_MESSAGE) throw invalid([{ field: "content", reason: "too_long", message: `content is at most ${MAX_MESSAGE} characters` }]);
+    const fileIds = body.file_ids;
+    if (fileIds !== undefined && !Array.isArray(fileIds)) throw invalid([{ field: "file_ids", reason: "wrong_type", message: "file_ids is a list of file ids" }]);
+    if (fileIds !== undefined && hostFiring) throw invalid([{ field: "file_ids", reason: "not_allowed", message: "A message for a trigger firing carries no files: send it without file_ids." }]);
     // The person's own words, when `content` is a host's text around them: what the run's learning keeps of the
     // message (runner/learning-end.ts ownerWords); the model gets `content`. It need not be inside `content`; text
     // shaped like a secret is the learning checker's to refuse, as any correction's is.
@@ -221,6 +226,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
       const move = signIn ? await signInMove(run, signIn) : moves ? await keyMove(run, secrets.model!, Object.keys(secrets.keys ?? {})) : undefined;
       const seal = await messageSeal(run, secrets, move?.target);
+      const files = fileIds?.length ? await messageFiles(run.id, fileIds) : [];
       if (hostFiring) {
         // Written by the trigger's own door (trigger-targets.ts message) as the trigger's (its origin, its bound, its
         // conversation), never the caller's, the firing marked sent in the same write; a repeat writes nothing and
@@ -287,6 +293,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         }
         return message(store, now, content, {
           ...(lower ? { lower, beside } : {}),
+          ...(files.length ? { files, beside } : {}),
           ...(after !== undefined ? { afterMessageId: after as string | null } : {}),
           ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
           ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),

@@ -12,6 +12,7 @@
 // - the paid model requests: the runner's booking (modelPortFor), the one ledger, every request through it;
 // - the held state (pi.live) reported through deps.live; the commands (steer, approve, deny).
 import { held as heldSeam, setProcessHolds } from "./held.js";
+import { messageFileIds } from "./message-files.js";
 import { ProjectDrain } from "./project-drain.js";
 import type { ProjectCheckpoint } from "../source-sync/checkpoints.js";
 import type { Context } from "@earendil-works/chord/context";
@@ -318,6 +319,9 @@ export interface AdapterRunSpec {
   /** Handed the run's own Harness commit once it opens (and after each restart's re-open): what a mark of the run's
    *  commits through, so a commit after the claim is lost is refused by the fence like any other. */
   readonly harnessReady?: (commit: Harness["commit"]) => void;
+  /** Puts the files a person's message names (its row's `file_ids`) into the run's inputs/ and answers the row with its
+   *  words saying where they are (message-files.ts); throws, in words for the person, when one can't be put there. */
+  readonly messageFiles?: (command: Command) => Promise<Command>;
   /** The run's computer when it speaks the protocol (a sandbox, a desktop or a phone): the loop answers the computer call
    *  channel's rows on it (runner/computer-channel.ts). On a desktop or a phone, with the person's hold on it
    *  (workspace/computer-hold.ts): the loop commits the hold's changes to the run's journal, which the server reads
@@ -1267,6 +1271,19 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (data.capUsd > 0 && data.keyUsd !== undefined) raisedKeyUsd = data.keyUsd;
   }
 
+  /** `command` with its files in the run's inputs/ and named after its words. Files that can't be put there refuse it, so
+   *  its sender reads why and the agent never gets half a message; a claim ending meanwhile leaves it for the next. */
+  const withFiles = async (command: Command): Promise<{ command: Command } | CommandOutcome> => {
+    const ending = () => !gate || !session || gate.sealed;
+    try {
+      const placed = await specNow!.messageFiles!(command);
+      return ending() ? { later: "the run is parking: the message waits for its resume" } : { command: placed };
+    } catch (error) {
+      if (ending()) return { later: "the run is parking: the message waits for its resume" };
+      return { refused: deps.redact((error as Error).message) };
+    }
+  };
+
   const steer = async (command: Command): Promise<CommandOutcome> => {
     // Handed over before the session is open: placed once it is, its outcome the real one (never taken and then dropped).
     // Awaited even with a session there: until the claim is ready it has not said whether this message reopens the run.
@@ -1306,6 +1323,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // source originOf does not know is still a trigger's), or by answering nothing (answers: false, a trigger's message).
     const sent = command.body as { origin?: { kind?: unknown } | null; answers?: unknown } | null;
     if (specNow?.personOnly && (sent?.origin?.kind === "trigger" || sent?.answers === false)) return { refused: specNow.personOnly };
+    // Its files first, before it is queued or placed: the agent never reads of a file that is not there.
+    if (messageFileIds(command).length) {
+      const filed = await withFiles(command);
+      if (!("command" in filed)) return filed;
+      command = filed.command;
+    }
     // The session is still new and this is no reopen's message (the claim has yet to send the run's input), or the run's
     // learned workflow runs first, or a message before it still waits for either: it waits for the input, off the runner's
     // delivery, as a computer channel's call does (channelCommand). The runner hands the run's rows on one at a time, each
@@ -5088,7 +5111,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // An answer names its approval: the asked call's id. One that names no call waiting for its answer (an old
         // approval, another run's) is refused, never applied to the call that waits now.
         const approval = approvalOf(command);
-        const waits = await waitsFor(approval);
+        let waits = await waitsFor(approval);
+        // A message that declines the call may bring files too: they go in first, then the call is looked at again.
+        if (waits === true && messageFileIds(command).length) {
+          const filed = await withFiles(command);
+          if (!("command" in filed)) return filed;
+          command = filed.command;
+          waits = await waitsFor(approval);
+        }
         if (waits === "later") return { later: "the run is parking or ending: the answer waits for its next claim" };
         if (!waits) {
           refusals += 1;

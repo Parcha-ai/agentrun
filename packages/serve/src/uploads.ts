@@ -198,6 +198,21 @@ export class Uploads {
     return handle.createReadStream({ start: 0, end: file.size_bytes - 1, highWaterMark: CONTENT_PIECE });
   }
 
+  /** At most `length` bytes of ready file `file` from `offset`. */
+  async piece(file: UploadedFile, offset: number, length: number): Promise<Uint8Array> {
+    const handle = await open(join(this.root, file.file_id, BYTES), "r").catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") throw new ApiError("not_found", `no file ${file.file_id}: it was deleted`);
+      throw error;
+    });
+    try {
+      const bytes = Buffer.alloc(Math.min(length, Math.max(0, file.size_bytes - offset)));
+      const { bytesRead } = await handle.read(bytes, 0, bytes.length, offset);
+      return bytes.subarray(0, bytesRead);
+    } finally {
+      await handle.close();
+    }
+  }
+
   private async kept(id: string): Promise<FileRecord | null> {
     if (!ID.test(id)) return null;
     const record = await readJson(join(this.root, id, RECORD));
@@ -473,6 +488,8 @@ export interface UploadStore {
   reserve(body: Json, making?: Making): Promise<FileUploadAnswer>;
   receive(id: string, body: AsyncIterable<Buffer>): Promise<UploadedFile>;
   readyFiles(ids: readonly unknown[]): Promise<UploadedFile[]>;
+  /** Marks `ids` as run `runId`'s, so retention keeps them (Mode 2's; Mode 1 sweeps no ready file). */
+  mark?(ids: readonly string[], runId: string): Promise<void>;
   /** Ready file `file`'s bytes (file-content.ts): streamed, at most its `size_bytes`; null when they are gone. */
   content(file: UploadedFile): Promise<Readable | null>;
 }
@@ -593,17 +610,18 @@ export type CopyAgain = { readonly after: (error: unknown, tries: number) => num
  *  start at or after `again.deadlineAt`, or the signal or another file's failure has stopped the copy (a write
  *  replaces, so a later one lands the same bytes). `ready`: what the first write waits for (the workspace's `inputs/`
  *  being made, on a remote disk) while the names are chosen; it rejecting is the copy failing. With it, each folder a
- *  file goes in is made once, from the top down, before the files are written, so no two files make the same one. */
-export async function copyFilesInto(workspace: Workspace, files: readonly UploadedFile[], read: (file: UploadedFile) => Promise<Uint8Array>, { concurrency = 1, turn = (copy) => copy(), signal, again, ready }: { readonly concurrency?: number; readonly turn?: (copy: () => Promise<void>) => Promise<void>; readonly signal?: AbortSignal; readonly again?: CopyAgain; readonly ready?: Promise<void> } = {}): Promise<void> {
+ *  file goes in is made once, from the top down, before the files are written, so no two files make the same one. `dir`:
+ *  the folder they go in, `inputs/` by default. Answers where each file went, in `files`' order. */
+export async function copyFilesInto(workspace: Workspace, files: readonly UploadedFile[], read: (file: UploadedFile) => Promise<Uint8Array>, { concurrency = 1, turn = (copy) => copy(), signal, again, ready, dir: root = INPUTS_DIR }: { readonly dir?: string; readonly concurrency?: number; readonly turn?: (copy: () => Promise<void>) => Promise<void>; readonly signal?: AbortSignal; readonly again?: CopyAgain; readonly ready?: Promise<void> } = {}): Promise<string[]> {
   await uploadTestHooks.beforeCopy?.(workspace);
   const names = takenNames(workspace);
   // inputs/message.md is the run's message's (MESSAGE_FILE), never an upload's.
-  const top = await names(INPUTS_DIR);
-  if (!top.has(MESSAGE_FILE)) top.set(MESSAGE_FILE, "file");
+  const top = await names(root);
+  if (root === INPUTS_DIR && !top.has(MESSAGE_FILE)) top.set(MESSAGE_FILE, "file");
   const targets: { file: UploadedFile; to: string }[] = [];
   for (const file of files) {
     const segments = file.path.split("/");
-    let dir = INPUTS_DIR;
+    let dir = root;
     // On a remote disk (`ready`), a folder whose name was free where it goes is not there yet, so it is not listed.
     let isNew = false;
     for (const segment of segments.slice(0, -1)) {
@@ -670,6 +688,7 @@ export async function copyFilesInto(workspace: Workspace, files: readonly Upload
   const settled = await Promise.allSettled(Array.from({ length: Math.max(1, Math.min(concurrency, targets.length)) }, worker));
   const first = settled.find((one): one is PromiseRejectedResult => one.status === "rejected");
   if (first) throw first.reason;
+  return targets.map(({ to }) => to);
 }
 
 /** The folders under `inputs/` that `paths` go in, each made once, a level at a time from the top. Only a head start for

@@ -314,6 +314,7 @@
         "Limits.sealed_model_login_max_bytes",
         "Limits.free_model_requests",
         "MessageResult.max_cost_usd",
+        "MessageCreate.file_ids",
         "MessageCreate.max_cost_usd",
         "MessageCreate.after_message_id",
         "MessageCreate.question_asked_at",
@@ -608,6 +609,7 @@
         "Features.runs.graph",
         "Features.runs.list",
         "Features.runs.kinds",
+        "Features.messages.files",
         "Features.messages.durable_answer",
         "Features.messages.durable_follow_up",
         "Features.messages.durable_steer",
@@ -65478,6 +65480,11 @@
                 "type": "boolean",
                 "description": "Whether a steer reaches a run of a definition with a `workflow`. Hosted false today."
               },
+              "files": {
+                "type": "boolean",
+                "description": "Whether `POST /runs/{run_id}/messages` takes `file_ids`: files copied into the run's `inputs/` before the message is delivered. The runner copies them, not the server: true only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1400 or later or is this server's own, or while none is there.",
+                "x-agentrun-serve": "messagefiles/1"
+              },
               "durable_answer": {
                 "type": "boolean",
                 "description": "Keyed messages with expect_mode answer and question_asked_at support atomic admission and resolve_only for seven days.",
@@ -76073,6 +76080,16 @@
             "minLength": 1,
             "description": "At most `limits.max_message_chars`. Not only whitespace.",
             "pattern": "\\S"
+          },
+          "file_ids": {
+            "type": "array",
+            "maxItems": 100,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "#/components/schemas/Id"
+            },
+            "description": "Uploaded files (POST /files) sent with this message, checked as a run's own `file_ids` are at its start: ready ones of this workspace, each once, and as many in all as a start takes; 422 at `file_ids` or `file_ids[i]` otherwise, nothing written. Before the message reaches the agent, each file is copied into the run's workspace at `inputs/<message_id>/<path>`, and the message the agent reads, and the timeline shows, ends with their paths and sizes. A file that can't be copied by then (it was deleted meanwhile) refuses the message: the run's `refused_messages` says why, and the agent gets none of it. `content` is required as always; an empty list is none. 503 `unavailable`, retryable, nothing written, while a runner of a release before 0.1.0-beta.1400 is there (`features.messages.files` false). Not with `trigger_firing`.",
+            "x-agentrun-serve": "messagefiles/1"
           },
           "max_cost_usd": {
             "type": "number",

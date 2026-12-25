@@ -1,0 +1,207 @@
+// A message's file_ids (messagefiles/1): the server checks them as a run's own at its start and writes their ids on the
+// message's row; the runner copies the files into the run's inputs/<message id>/ before the agent reads the message, whose
+// words then say where they are. In both of the server's storage modes, in the runner's process and in a run's own.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { mkdirSync, mkdtempSync } from "node:fs";
+import { readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { fauxTable } from "./fixtures/faux-table.mjs";
+import { archilControlFetch } from "./archil-control-fake.mjs";
+import { agent, client, FAUX, follow, runDir, serve, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
+
+const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
+const { saveArchilSettings } = await import("../dist/archil-settings.js");
+const { MAX_FILES_PER_RUN } = await import("../dist/uploads.js");
+const { messageFileIds, placeMessageFiles, runnerMessageFiles } = await import("../dist/runner/message-files.js");
+const { workspaceAt } = await import("../dist/workspace/index.js");
+
+/** POST /v2/files?path=<path> with `bytes` as the body: the answer's file. */
+async function upload({ baseUrl, token }, path, bytes) {
+  const response = await fetch(`${baseUrl}/files?path=${encodeURIComponent(path)}`, { method: "POST", body: bytes, headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream" } });
+  const body = await response.json();
+  assert.equal(response.status, 201, JSON.stringify(body));
+  return body.file;
+}
+
+/** A finished run of an agent that reads files. */
+async function finished(api, id) {
+  const saved = await whenFree(() => api("POST", "/agents", agent(id, { tools: ["read"] })));
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const run = await whenFree(() => api("POST", `/agents/${id}/runs`, { input: { content: "First question." } }));
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  await follow(api, run.body.run_id, ["completed"]);
+  return run.body.run_id;
+}
+
+/** The message's row on the timeline, once the run has ended again. */
+async function said(api, runId, words) {
+  const { rows } = await follow(api, runId, ["completed"], { done: (all) => all.some((one) => one.kind === "user_message" && (one.text ?? one.summary ?? "").includes(words)) });
+  const row = rows.find((one) => one.kind === "user_message" && (one.text ?? one.summary ?? "").includes(words));
+  assert.ok(row, JSON.stringify(rows.map((one) => [one.kind, one.text ?? one.summary])));
+  return row.text ?? row.summary;
+}
+
+for (const [where, more] of [["in the runner's process", {}], ["in the run's own process", { childRuns: {} }]]) {
+  test(`a message's files are in the run's inputs/<message id>/ byte for byte and named after its words, ${where}`, { timeout: 120_000 }, async (t) => {
+    const server = await serve(t, more);
+    const { api } = server;
+    const runId = await finished(api, "message-files");
+    // Past one piece, so the bytes cross in more than one.
+    const blob = randomBytes(5 * 1024 * 1024 + 3);
+    const files = [await upload(server, "docs/plan.md", Buffer.from("# Plan\n")), await upload(server, "blob.bin", blob)];
+    assert.equal((await api("GET", "/capabilities")).body.features.messages.files, true);
+    const sent = await whenFree(() => api("POST", `/runs/${runId}/messages`, { content: "Read the plan.", file_ids: files.map((file) => file.file_id) }));
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    const text = await said(api, runId, "Read the plan.");
+    const dir = `inputs/${sent.body.message_id}`;
+    assert.ok(text.includes(`${dir}/docs/plan.md`) && text.includes(`${dir}/blob.bin`), text);
+    const work = join(await runDir(server.data, runId), "work");
+    assert.equal(await readFile(join(work, dir, "docs/plan.md"), "utf8"), "# Plan\n");
+    assert.ok((await readFile(join(work, dir, "blob.bin"))).equals(blob));
+  });
+}
+
+test("a message's file_ids are checked as a start's: 422 at the field, 503 beside an earlier runner, and nothing is written", { timeout: 120_000 }, async (t) => {
+  const server = await serve(t);
+  const { api, store } = server;
+  const runId = await finished(api, "message-files-checked");
+  const before = (await store.commands(runId, 0)).length;
+  const file = await upload(server, "a.txt", Buffer.from("a"));
+  const pending = (await api("POST", "/files", { path: "b.txt", size_bytes: 1 })).body.file;
+  const refused = async (file_ids, field) => {
+    const answer = await api("POST", `/runs/${runId}/messages`, { content: "Read it.", file_ids });
+    assert.deepEqual([answer.status, answer.body.error?.fields?.[0]?.field], [422, field], JSON.stringify(answer.body));
+  };
+  await refused("a", "file_ids");
+  await refused(["no-such-file"], "file_ids[0]");
+  await refused([file.file_id, pending.file_id], "file_ids[1]");
+  await refused([file.file_id, file.file_id], "file_ids");
+  await refused(Array.from({ length: MAX_FILES_PER_RUN + 1 }, (_, i) => `f${i}`), "file_ids");
+  await store.runners.put({ runner: "runner-old", incarnation: "i-old", refused: null, slots: 4, version: "0.1.0-beta.1300" });
+  const early = await api("POST", `/runs/${runId}/messages`, { content: "Read it.", file_ids: [file.file_id] });
+  assert.deepEqual([early.status, early.body.error?.code], [503, "unavailable"], JSON.stringify(early.body));
+  assert.equal((await api("GET", "/capabilities")).body.features.messages.files, false);
+  assert.equal((await store.commands(runId, 0)).length, before, "no message was written");
+  const plain = await whenFree(() => api("POST", `/runs/${runId}/messages`, { content: "No files.", file_ids: [] }));
+  assert.equal(plain.status, 202, "an empty list is none");
+  await store.runners.remove("runner-old", "i-old");
+  await follow(api, runId, ["completed"]);
+});
+
+test("Mode 2: a message's files go from the server's uploads disk into the run's folder by its runner, in the runner's process and in the run's own", { timeout: 180_000 }, async (t) => {
+  for (const more of [{}, { childRuns: {} }]) {
+    withEnv(t, { ARCHIL_API_KEY: "fake-test-key-archil-mf-0001" }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "AGENTRUN_SEAL_KEY", "AGENTRUN_UPLOAD_RETENTION"]);
+    const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-files-"));
+    const [data, ownData] = [join(root, "server"), join(root, "runner")];
+    mkdirSync(ownData);
+    const disks = new Map();
+    const makeDisk = ({ disk: id }) => {
+      if (!disks.has(id)) disks.set(id, Object.assign(new FakeArchilDisk(), { id }));
+      return disks.get(id);
+    };
+    const fake = archilControlFetch({ region: "aws-us-east-1" });
+    const control = { baseUrl: fake.baseUrl, fetch: fake.fetch };
+    const server = await startServe({ data, port: 0, faux: FAUX, runnerApart: true, mcpLoopback: true, drainTimeout: "5s", archilControl: { ...control, makeDisk } });
+    const store = await openSqliteStore({ dataDir: data, role: "runner" });
+    let close;
+    t.after(async () => {
+      await close?.();
+      await store.close().catch(() => {});
+      await server.close();
+      await writableTree(root).then(() => rm(root, { recursive: true, force: true }));
+    });
+    await saveArchilSettings(store, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+    close = await startInProcessRunner(data, { faux: FAUX, mcpOwn: server.own, ownData, archil: { makeDisk, control }, ...more });
+    const api = client(server.baseUrl, server.token);
+    const runId = await finished(api, "message-files-far");
+    const file = await upload(server, "docs/plan.md", Buffer.from("# Far\n"));
+    // This server's runner is apart, of this build's own version: below the floor until the release that has it.
+    await store.runners.live(60_000).then((rows) => Promise.all(rows.map((row) => store.runners.put({ ...row, version: "0.1.0-beta.1400" }))));
+    const sent = await whenFree(() => api("POST", `/runs/${runId}/messages`, { content: "Read the far plan.", file_ids: [file.file_id] }));
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    const text = await said(api, runId, "Read the far plan.");
+    const path = `inputs/${sent.body.message_id}/docs/plan.md`;
+    assert.ok(text.includes(path), text);
+    const found = [...disks.values()].flatMap((disk) => [...disk.files].filter(([key]) => key.endsWith(path)).map(([, bytes]) => Buffer.from(bytes).toString()));
+    assert.deepEqual(found, ["# Far\n"]);
+  }
+});
+
+test("a file deleted before its message is delivered refuses the message in words; a second delivery leaves one copy; a row of another run gives no file", { timeout: 120_000 }, async (t) => {
+  const server = await serve(t, { runner: false });
+  const { api, store, data } = server;
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("message-files-row", { tools: ["read"] })))).status, 201);
+  const runs = [];
+  for (let i = 0; i < 2; i++) runs.push((await api("POST", "/agents/message-files-row/runs", { input: { content: "Q" } })).body.run_id);
+  const file = await upload(server, "a.txt", Buffer.from("a"));
+  const command = await store.command(runs[0], { kind: "steer", body: { text: "Read it.", message_id: "m1", file_ids: [file.file_id] } });
+  assert.deepEqual(messageFileIds(command), [file.file_id]);
+  const workspace = workspaceAt(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-files-work-")));
+  const from = () => runnerMessageFiles({ store, data }, runs[0]);
+  for (let i = 0; i < 2; i++) assert.match((await placeMessageFiles(from(), workspace, command, true)).body.text, /^Read it\.\n\n.*inputs\/m1\/a\.txt/s);
+  assert.deepEqual((await workspace.list("inputs/m1")).map((entry) => entry.name), ["a.txt"]);
+  assert.deepEqual(await runnerMessageFiles({ store, data }, runs[1]).list(command.id), [], "another run's row");
+  assert.equal((await api("DELETE", `/files/${file.file_id}`)).status, 204);
+  await assert.rejects(placeMessageFiles(from(), workspace, command, true), /^Error: The message was not delivered: .*a?.*file/s);
+});
+
+/** Run `runId`'s view once it lists a refused message. */
+async function refusedBy(api, runId) {
+  for (const end = Date.now() + 30_000; ; await new Promise((resolve) => setTimeout(resolve, 50))) {
+    const view = (await api("GET", `/runs/${runId}`)).body;
+    if (view.refused_messages.length) return view;
+    assert.ok(Date.now() < end, "the message was refused");
+  }
+}
+
+test("a message whose file went after its 202 is in refused_messages with why, and the agent never reads its words; the next message goes on as usual", { timeout: 90_000 }, async (t) => {
+  // No runner yet: the message and its file's delete both land before anything delivers it.
+  const server = await serve(t, { runner: false });
+  const { api } = server;
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("message-files-gone", { tools: ["read"] })))).status, 201);
+  const runId = (await api("POST", "/agents/message-files-gone/runs", { input: { content: "First question." } })).body.run_id;
+  const file = await upload(server, "a.txt", Buffer.from("a"));
+  const sent = await api("POST", `/runs/${runId}/messages`, { content: "Read what went.", file_ids: [file.file_id] });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.equal((await api("DELETE", `/files/${file.file_id}`)).status, 204);
+  const close = await startInProcessRunner(server.data, { faux: FAUX, mcpOwn: server.own });
+  t.after(() => close());
+  const view = await refusedBy(api, runId);
+  assert.equal(view.refused_messages[0].message_id, sent.body.message_id);
+  assert.match(view.refused_messages[0].reason, /^The message was not delivered: its files could not be copied/);
+  const { rows } = await follow(api, runId, ["completed"]);
+  assert.ok(!JSON.stringify(rows).includes("Read what went."), "no half message");
+  const next = await whenFree(() => api("POST", `/runs/${runId}/messages`, { content: "Never mind." }));
+  assert.equal(next.status, 202, JSON.stringify(next.body));
+  await said(api, runId, "Never mind.");
+});
+
+test("a message that declines a waiting call brings its files; refused for a file that went, the call still waits for its answer", { timeout: 90_000 }, async (t) => {
+  const fixture = (name) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
+  const server = await serve(t, { faux: fixture("faux-gate.mjs"), harnessTable: fauxTable(fixture("faux-gate.mjs")), fauxWeb: fixture("faux-gate-web.mjs"), accounts: true, openSetup: true });
+  const { api, store } = server;
+  assert.equal((await api("PUT", "/settings/tools", { web_fetch: { permission: "ask" } })).status, 200);
+  const ask = "Fetch http://public.example/ once.";
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("message-files-decline", { harness: "pi", instructions: ask, tools: ["web_fetch", "read"] })))).status, 201);
+  const runId = (await api("POST", "/agents/message-files-decline/runs", { input: { content: ask } })).body.run_id;
+  await follow(api, runId, ["input_required"]);
+  const { pending } = (await api("GET", `/runs/${runId}`)).body;
+  // A row whose file is gone by its delivery, as the server writes one.
+  await store.command(runId, { kind: "deny", body: { approval: pending.id, note: "Read what went.", by: "message", message_id: "m-gone", file_ids: ["gone"] } });
+  assert.equal((await refusedBy(api, runId)).refused_messages[0].message_id, "m-gone");
+  // Woken to read the row, the run goes back to waiting for the same answer.
+  await follow(api, runId, ["input_required"]);
+  assert.equal((await api("GET", `/runs/${runId}`)).body.pending?.id, pending.id);
+  const file = await upload(server, "cached.txt", Buffer.from("cached"));
+  const sent = await whenFree(() => api("POST", `/runs/${runId}/messages`, { content: "Use my copy.", file_ids: [file.file_id] }));
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const text = await said(api, runId, "Use my copy.");
+  const path = `inputs/${sent.body.message_id}/cached.txt`;
+  assert.ok(text.includes(path), text);
+  assert.equal(await readFile(join(await runDir(server.data, runId), "work", path), "utf8"), "cached");
+});
