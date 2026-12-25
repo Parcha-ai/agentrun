@@ -1049,7 +1049,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                     await reservations.get(at)?.settle(reported, by);
                     return;
                   }
-                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: tokens, ...deployment, ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}), ...stoppedCachedOf(ended) });
+                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: tokens, ...deployment, ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}), ...(booking.stoppedCostUsd === undefined ? {} : { stoppedCostUsd: booking.stoppedCostUsd }) } : {}), ...stoppedCachedOf(ended) });
                   await reservations.get(at)?.settle(ended?.end === "lost" && !by ? null : usage.usd ?? booking?.usd ?? null, by);
                 } finally {
                   reservations.delete(at);

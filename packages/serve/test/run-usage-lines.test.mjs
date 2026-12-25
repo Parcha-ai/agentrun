@@ -1444,3 +1444,41 @@ test("the stopped requests' cached tokens are summed on their line, a count alon
   assert.ok(!("stopped_cached_tokens" in of(stop(1))), "none counted: absent");
   assert.ok(!("stopped_cached_tokens" in of(stop(1, { stoppedCachedTokens: "4000" }))), "no count: absent");
 });
+
+const stoppedAt = (turn, extra = {}) => [e(7, "runner.request", { turn, model: "m" }), e(7, "runner.turn", { turn, usd: null, bookedUsd: 0.02, rule: "stopped", streamed: true, ...extra })];
+const linesOf = (...entries) => usageLinesOf([...keys(), ...entries.flat()]);
+
+test("stopped_usd takes what a stop used where its record says it, else its figure; usd keeps every figure", () => {
+  // One record from before stoppedCostUsd, one with it.
+  const counted = line(linesOf(stoppedAt(1), stoppedAt(2, { stoppedCostUsd: 0.005 })).lines, "tokens", "m");
+  assert.deepEqual([counted.stopped_requests, micro(counted.usd), micro(counted.stopped_usd)], [2, micro(0.04), micro(0.025)]);
+  assert.ok(counted.usd > counted.stopped_usd);
+});
+
+test("a stoppedCostUsd above the request's figure, or no figure, is ignored", () => {
+  for (const stoppedCostUsd of [0.03, -0.001, Number.NaN, Number.POSITIVE_INFINITY, "0.001", null]) {
+    assert.equal(micro(line(linesOf(stoppedAt(1, { stoppedCostUsd })).lines, "tokens", "m").stopped_usd), micro(0.02), String(stoppedCostUsd));
+  }
+});
+
+test("a line with stopped_requests always has stopped_usd, however small", () => {
+  for (const stoppedCostUsd of [0, 1e-15]) {
+    const one = line(linesOf(stoppedAt(1, { stoppedCostUsd })).lines, "tokens", "m");
+    assert.deepEqual([one.stopped_requests, one.stopped_usd], [1, 0]);
+  }
+});
+
+test("an answer that ended with no usage is no stopped request", () => {
+  const one = line(linesOf(stoppedAt(1, { rule: "answered", stoppedCostUsd: 0.001 })).lines, "tokens", "m");
+  assert.ok(!("stopped_requests" in one) && !("stopped_usd" in one));
+});
+
+test("stoppedCostUsd moves nothing a limit reads: a line's usd, the total and the turn budget's figure", async () => {
+  const { ratedTurn } = await import("../dist/turn-budget.js");
+  const read = (extra) => {
+    const { lines, total } = linesOf(stoppedAt(1, extra));
+    const cut = { turnId: "t", lines: lines.map((one) => ({ turnId: "t", provider: "example", billable: true, providerMicros: micro(one.usd) })), unmatched: [] };
+    return { lines: lines.map(({ stopped_usd, ...rest }) => rest), total, turn: ratedTurn(cut, { rates: { example: 1 } }) };
+  };
+  assert.deepEqual(read({ stoppedCostUsd: 0.001 }), read({}));
+});

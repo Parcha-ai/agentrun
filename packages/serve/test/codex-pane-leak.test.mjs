@@ -28,6 +28,7 @@ import { VaultLease } from "../dist/onepassword/lease.js";
 import { paneSecrets } from "../dist/onepassword/pane-secrets.js";
 import { PANE_COMMAND_ENV, runnerCodex, startCodexAttach } from "../dist/runner/codex-attach.js";
 import { SHELL_ENVIRONMENT_POLICY } from "@parcha/agentrun-harness-codex/facts";
+import { endsWith } from "./fixtures/endings.mjs";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
 import { appServerSurface } from "./fixtures/codex-app-server-surface.mjs";
 
@@ -38,7 +39,7 @@ const SURFACE = JSON.parse(readFileSync(new URL("./fixtures/codex-app-server-sur
 
 test("the Codex pane: nothing a TUI client sends reads or runs on the runner, and the TUI's own flow works", { timeout: 600_000, skip: process.platform !== "linux" && "the runner markers are read through Linux's /proc" }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "codex-leak-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  endsWith(t, () => rmSync(root, { recursive: true, force: true }));
   const cache = process.env.AGENTRUN_CODEX_CACHE ?? join(tmpdir(), "agentrun-test-codex");
   mkdirSync(cache, { recursive: true });
   const binary = await runnerCodex(cache);
@@ -61,9 +62,9 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   // The marker in the runner's environment: in this process's (whatever it starts inherits it), and in a runner process
   // started with it, whose /proc environ holds it (a process's /proc environ is the one it was started with).
   process.env.AGENTRUN_LEAK_TEST_MARK = ENV_MARK;
-  t.after(() => delete process.env.AGENTRUN_LEAK_TEST_MARK);
+  endsWith(t, () => delete process.env.AGENTRUN_LEAK_TEST_MARK);
   const holder = spawn("sleep", ["600"], { env: { ...process.env, AGENTRUN_LEAK_TEST_MARK: ENV_MARK }, stdio: "ignore" });
-  t.after(() => holder.kill("SIGKILL"));
+  endsWith(t, () => holder.kill("SIGKILL"));
   const environ = `/proc/${holder.pid}/environ`;
   // spawn returns once the exec has closed the child's close-on-exec files, a little before the kernel records where
   // its new environment lies: read in that window, /proc environ is empty (about 1 read in 1000). Read until it is not.
@@ -118,7 +119,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   });
   gateway.listen(0, "127.0.0.1");
   await once(gateway, "listening");
-  t.after(() => gateway.close());
+  endsWith(t, () => gateway.close());
 
   // The sandbox: Codex's exec-server, started in the box's own folder with none of the runner's environment, and the
   // front's commands run there too.
@@ -225,7 +226,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     log: (line) => lines.push(line),
     secrets,
   });
-  t.after(() => session.stop());
+  endsWith(t, () => session.stop());
   // app-server's own end, when it comes before the test stops the session: said in a failed wait's words.
   let appEnded;
   void session.ended.then((why) => (appEnded = why));
@@ -242,7 +243,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     if (message.method?.endsWith("requestApproval") && message.id !== undefined) ws.send(JSON.stringify({ id: message.id, result: { decision: "decline" } }));
   });
   await once(ws, "open");
-  t.after(() => ws.terminate());
+  endsWith(t, () => ws.terminate());
   let id = 0;
   const ask = async (method, params, ms = 30_000) => {
     const my = ++id;
@@ -523,7 +524,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
       client.on("message", (d) => seen.push(JSON.parse(d.toString())));
       client.on("close", (code, reason) => (client.closedWith = `${code} ${reason}`));
       await once(client, "open");
-      t.after(() => client.terminate());
+      endsWith(t, () => client.terminate());
       let n = 0;
       const call = async (method, params) => {
         const my = ++n;

@@ -18,7 +18,7 @@
 // is dropped, so the model is offered exactly the host's tools. With `webSearch`, one hosted tool passes: Anthropic's web
 // search, exactly as the pinned CLI asks for it in the request its WebSearch tool makes. Usage is read from the stream's
 // `message_start` (input and cache tokens) and its last `message_delta` (output, and the searches the provider ran).
-import { messagesCachedAfter, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, NATIVE_SEARCH_USD, ProxyRefusal, type BilledRequest, type InputCounter, type InputShape, type ProviderPolicy, type ProxyRequestContext, type StoppedInputCounter, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { estimatedTokens, messagesCachedAfter, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, NATIVE_SEARCH_USD, ProxyRefusal, type BilledRequest, type InputCounter, type InputShape, type ProviderPolicy, type ProxyRequestContext, type StoppedInputCounter, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 /** The prefix of the session's own tools, as the CLI names them (its in-process MCP server, `hands`). */
 export const OWN_TOOL_PREFIX = "mcp__hands__";
@@ -31,8 +31,9 @@ export const CLAUDE_MESSAGES_ROUTES: readonly ProxyRoute[] = Object.freeze([
 ]);
 
 /** The `anthropic-beta` values the pinned CLI (2.1.355) sends, recorded per model behind this proxy (the real-CLI test
- *  and a probe of claude-sonnet-4-5, claude-sonnet-5-5, claude-opus-5-5 and claude-haiku-5-5): the set depends on the
- *  model. Any other is refused, so a CLI or a model that starts sending a new one is seen before it is trusted. */
+ *  and a probe of each Claude model): the set depends on the model, and one request alone has a value more on some
+ *  (CLAUDE_REFUSAL_CREDIT_BETA). Any other is refused, so a CLI or a model that starts sending a new one is seen before
+ *  it is trusted. */
 export const CLAUDE_BETAS: ReadonlySet<string> = new Set([
   "claude-code-20250219",
   "context-management-2025-06-27",
@@ -42,6 +43,15 @@ export const CLAUDE_BETAS: ReadonlySet<string> = new Set([
   "per-turn-control-2026-07-01",
   "thinking-token-count-2026-05-13",
 ]);
+
+/** The beta the pinned CLI (2.1.355) adds on Opus 5, 5.5 and 5.6 to the request that summarises a long conversation, and
+ *  in its terminal UI when it asks again after a model's refusal (`stop_reason: "refusal"`). With it a refusal carries a
+ *  credit token, and a retry on another model that sends the token (`fallback_credit_token` in its body) has what the
+ *  refused request read from its cache billed at that model's cache read price. The header alone changes no price, tool,
+ *  cache time or window. That body key and another model than the run's both stay refused, so no such retry is sent.
+ *  Admitted through `betas` for the CLI's own sessions (machine.ts, and serve's terminal), never in CLAUDE_BETAS, which
+ *  the requests of other harnesses pass too. */
+export const CLAUDE_REFUSAL_CREDIT_BETA = "fallback-credit-2026-06-01";
 
 /** The beta the pinned CLI (2.1.355) adds with its own tool search on (ENABLE_TOOL_SEARCH, `toolSearch`): its tools sent
  *  with `defer_loading`, and its ToolSearch's answer as `tool_reference` blocks naming them. Admitted only then. */
@@ -103,7 +113,8 @@ export interface AnthropicPolicyOptions {
   /** How the provider takes its credential. Default `x-api-key` (Anthropic's API). */
   auth?: "x-api-key" | "bearer";
   /** `anthropic-beta` values admitted beside CLAUDE_BETAS: what the same pinned CLI sends in a mode the headless session
-   *  never runs (its interactive terminal UI adds `redact-thinking-2026-02-12`). Default none. */
+   *  never runs (its interactive terminal UI adds `redact-thinking-2026-02-12`), or on one request alone
+   *  (CLAUDE_REFUSAL_CREDIT_BETA). Default none. */
   betas?: readonly string[];
   /** Told when a request on the session's main model carries no thinking and no effort: the model would answer without
    *  reasoning, which a session never asks for (the small model's background calls are not told). */
@@ -282,17 +293,23 @@ export function anthropicReasoningBytes(event: string): number {
   return parsed.type === "content_block_delta" && parsed.delta?.type === "thinking_delta" && typeof parsed.delta.thinking === "string" ? Buffer.byteLength(parsed.delta.thinking, "utf8") : 0;
 }
 
-/** The bytes of content one Messages stream event carries: a text, thinking or tool-input delta's text, UTF-8, never
- *  the framing around it; 0 for a signature and every other event. */
-export function anthropicContentBytes(event: string): number {
+/** The text of content one Messages stream event carries: a text, thinking or tool-input delta's, never the framing
+ *  around it; "" for a signature and every other event. */
+function anthropicContentText(event: string): string {
   const data = event.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
-  if (!data.startsWith("{")) return 0;
+  if (!data.startsWith("{")) return "";
   const parsed = JSON.parse(data) as { type?: unknown; delta?: { type?: unknown; text?: unknown; thinking?: unknown; partial_json?: unknown } };
-  if (parsed.type !== "content_block_delta" || !parsed.delta) return 0;
+  if (parsed.type !== "content_block_delta" || !parsed.delta) return "";
   const { type, text, thinking, partial_json: json } = parsed.delta;
   const piece = type === "text_delta" ? text : type === "thinking_delta" ? thinking : type === "input_json_delta" ? json : undefined;
-  return typeof piece === "string" ? Buffer.byteLength(piece, "utf8") : 0;
+  return typeof piece === "string" ? piece : "";
 }
+
+/** The bytes of content one Messages stream event carries, UTF-8. */
+export const anthropicContentBytes = (event: string): number => Buffer.byteLength(anthropicContentText(event), "utf8");
+
+/** The estimated tokens of that content (ProviderPolicy.contentTokensOf). */
+export const anthropicContentTokens = (event: string): number => estimatedTokens(anthropicContentText(event));
 
 /** A Messages body with its output limited to `max` tokens, thinking included: `max_tokens` at most `max`, never raised,
  *  and a thinking budget squeezed under it so that 1,024 tokens stay for the answer, never below the provider's least
@@ -604,7 +621,7 @@ export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy
     header: (name, value) => {
       if (name !== "anthropic-beta") return value;
       const unknown = value.split(",").map((v) => v.trim()).filter((v) => v && !CLAUDE_BETAS.has(v) && !options.betas?.includes(v) && !(options.toolSearch === true && v === CLAUDE_TOOL_SEARCH_BETA));
-      if (unknown.length) refuse(403, "an anthropic-beta value is not one the pinned CLI sends");
+      if (unknown.length) throw new ProxyRefusal(403, "an anthropic-beta value is not one the pinned CLI sends", unknown);
       return value;
     },
     apply: (body, route, context) => applyAnthropic(body, route, options, context),
@@ -632,6 +649,7 @@ export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy
     reasoningHidden: anthropicReasoningHidden,
     reasoningBytesOf: anthropicReasoningBytes,
     contentBytesOf: anthropicContentBytes,
+    contentTokensOf: anthropicContentTokens,
     limitOutput: limitAnthropicOutput,
     usageOf: anthropicUsage,
     inputReadOf: anthropicInputRead,

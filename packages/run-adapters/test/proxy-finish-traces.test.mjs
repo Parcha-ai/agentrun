@@ -175,7 +175,7 @@ test('a filtered disconnect with no usage by the five-second drain deadline is b
   assert.deepEqual(f.trace().bookings, [{
     usage: { input: 0, output: 0, cacheRead: 0, usd: null, estimated: true, stoppedAfterBytes: 30 },
     ticket: TICKET,
-    ended: { end: 'stopped', streamedTokens: 30 },
+    ended: { end: 'stopped', streamedTokens: 30, writtenTokens: 8 },
   }]);
   f.releaseBooking();
   await closing;

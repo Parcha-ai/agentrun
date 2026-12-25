@@ -46,7 +46,7 @@ function asking() {
 /** A loopback server holding `views`: before a message it answers the first; after the message's 202, its first `stale`
  *  timeline reads still answer the first (the first of them all over again, `reset: true`, when `reset`), then each
  *  read the next view, the last one kept: a `stale` of 0 answers the second view at the first read, one below 0 a view
- *  further each. `restart`: the server restarted after the 202, so its first read starts over and every place is numbered
+ *  further each. A view's `read` is what else the run's read holds. `restart`: the server restarted after the 202, so its first read starts over and every place is numbered
  *  anew, below the places it answered before (where its usage row had moved far down). `replayed`: the message went
  *  before this command (an Idempotency-Key retried), so every read answers as after it, and the POST answers the first
  *  202 with `idempotent-replayed: true`. `requests` lists what was asked. */
@@ -77,7 +77,7 @@ async function hosted(t, views, { stale = 3, reset = false, restart = false, rep
     }
     if (url.pathname === "/runs/r1") {
       const at = now();
-      return void json(res, 200, { run_id: "r1", status: at.status, state: at.state, result: at.answer === null ? null : { final_answer: at.answer }, pending: at.pending });
+      return void json(res, 200, { run_id: "r1", status: at.status, state: at.state, result: at.answer === null ? null : { final_answer: at.answer }, pending: at.pending, ...at.read });
     }
     json(res, 404, { error: { code: "not_found" } });
   });
@@ -272,4 +272,70 @@ test("runs wait started while the run works on a client's new turn does not retu
   const waited = await run(server.base, "runs", "wait", "r1", "--timeout", "2");
   assert.equal(waited.code, 1, waited.err);
   assert.equal(waited.out.includes("Old answer."), false);
+});
+
+const RETRY = ["runs", "message", "r1", "--content", "And again?", "--idempotency-key", "k-1", "--wait", "--timeout"];
+const REPLAY_LINE = "The server answered this --idempotency-key with the message sent before (Idempotent-Replayed): waiting for its turn as `agentrun runs wait r1 --message` does.\n";
+/** The retried send against a server whose reads answer `views` from the first on, no row naming the message: its exit
+ *  code, stdout and stderr past the replay's line, how long it took and what it asked. */
+async function retried(t, views, seconds = "10") {
+  const server = await hosted(t, [views[0], ...views], { replayed: true, stale: 0 });
+  const began = Date.now();
+  const done = await run(server.base, ...RETRY, seconds);
+  assert.ok(done.err.startsWith(REPLAY_LINE), done.err);
+  return { code: done.code, run: printed(done), err: done.err.slice(REPLAY_LINE.length), took: Date.now() - began, requests: server.requests };
+}
+const NAMED = { after_message_id: MESSAGE_ID };
+
+test("a replayed message whose turn is over, no row naming it: the run's after_message_id names it, so the wait ends at once with the run's own exit code", { timeout: 60_000 }, async (t) => {
+  const [old, , done] = answered("1:16");
+  const ends = {
+    ended: [{ ...done, read: NAMED }, 0],
+    idle: [{ ...asking()[2], read: NAMED }, 8],
+    stopped: [{ ...done, status: "input_required", final: false, answer: null, pending: { kind: "stopped" }, read: NAMED }, 8],
+    failed: [{ ...done, status: "failed", answer: null, read: NAMED }, 1],
+    cancelled: [{ ...done, status: "cancelled", answer: null, read: NAMED }, 1],
+    // These take no message, so one that took this message is past its turn on a server that names none, too.
+    "failed, no message named": [{ ...done, status: "failed", answer: null }, 1],
+    "cancelled, no message named": [{ ...done, status: "cancelled", answer: null }, 1],
+  };
+  for (const [name, [end, code]] of Object.entries(ends)) {
+    const got = await retried(t, [end]);
+    assert.deepEqual([got.code, got.run.status], [code, end.status], `${name}: ${got.err}`);
+    assert.doesNotMatch(got.err, /is still/, name);
+    assert.ok(got.took < 6_000, `${name}: at once, not ${got.took} ms`);
+    if (name === "ended") assert.deepEqual([got.run.result.final_answer, got.err], ["New answer.", ""]);
+    if (name.endsWith("no message named")) assert.match(got.err, /cannot tell which answer is this message's/);
+  }
+  assert.equal(old.answer, "Old answer.");
+});
+
+test("a replayed message whose turn has not started or is going on is waited for: the ended run before it never counts", { timeout: 60_000 }, async (t) => {
+  const [old, working, done] = answered("1:16");
+  const after = [{ ...working, read: NAMED }, { ...done, read: NAMED }];
+  const cases = { "going on": after };
+  for (const before of [{}, { after_message_id: null }, { after_message_id: "cont_older" }]) cases[JSON.stringify(before)] = [{ ...old, read: before }, { ...old, read: before }, ...after];
+  for (const [name, views] of Object.entries(cases)) {
+    const got = await retried(t, views, "20");
+    assert.deepEqual([got.code, got.run.result.final_answer], [0, "New answer."], `${name}: ${got.err}`);
+    if (name !== "going on") assert.match(got.err, /does not say whether this message's turn is over/, name);
+  }
+});
+
+test("a replayed message the server cannot place is never given an answer: a refused one exits 1, a later message's answer is said to be that, and with neither the wait says why it goes on", { timeout: 60_000 }, async (t) => {
+  const [, , done] = answered("1:16");
+  const refused = await retried(t, [{ ...done, read: { after_message_id: null, refused_messages: [{ message_id: MESSAGE_ID, reason: "stopped", refused_at: "2026-11-28T12:00:00.000Z" }] } }]);
+  assert.equal(refused.code, 1, refused.err);
+  assert.match(refused.err, /refused this message.*not its answer/);
+  assert.ok(refused.took < 6_000);
+
+  const named = { ...done, rows: done.rows.map((r) => (r.id === "1:16" ? { ...r, id: `1:${MESSAGE_ID}` } : r)), read: { after_message_id: "cont_later" } };
+  const later = await retried(t, [named]);
+  assert.equal(later.code, 0, later.err);
+  assert.match(later.err, /cannot tell which answer is this message's/);
+
+  const unknown = await retried(t, [{ ...done, read: { after_message_id: "cont_other" } }], "2");
+  assert.equal(unknown.code, 1);
+  assert.match(unknown.err, /does not say whether this message's turn is over[^]*is still completed after/);
+  assert.equal(unknown.err.match(/does not say whether/g).length, 1, "said once");
 });

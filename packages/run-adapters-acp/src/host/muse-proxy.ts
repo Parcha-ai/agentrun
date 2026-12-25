@@ -7,16 +7,23 @@
 //  - `POST /v1/responses`, streamed, for each step of its turn: `x-tbh-agent-role: main`, its `prompt_cache_key`
 //    `tbh:main:<session>`, its body MUSE_BODY_KEYS, and its tools one `namespace` entry, `mcp__<server>`, holding our
 //    server's tools at this start. The model calls one as `mcp__<server>.<tool>` (museToolName);
+//  - its summary of a conversation near its model's context limit, on the same route: `x-tbh-agent-role: summarizer`, a
+//    step's body with the history whole and Muse's request for a summary last, not streamed. It goes to the model, checked
+//    and booked as a step is, and Muse's next step carries the summary in place of what it summed up. Muse takes its text
+//    alone: a call in it, of our tool or another, is never run (measured). Its history stays whole when the summary fails
+//    or comes back empty, but it takes the text of one cut short for the whole: such a one is handed on with no text
+//    (finishedSummary);
 //  - side calls on the same route, told apart by their role: its approval judge (`judge`, before each tool call in its
 //    default permission mode) and its reminder observers (`reminder:<name>`), each offering the model Muse's own tools
 //    (a `muse` namespace). Each is answered 400 here (MUSE_SIDE_REFUSED), never sent and never booked: Muse does not ask
 //    one again, and its turn ends as it would have;
 //  - `GET /muse-code/models` only where its settings carry no model catalog: answered here with the run's model alone.
 // Anything else is refused: a call whose role is not one of those, a step with a parent thread (a sub-agent's), a step
-// not streamed (its answer would reach Muse unwatched), a body key Muse 1.5.1 does not send, a content part of a type or
-// with a key it does not send (PART_KEYS: no audio, no file, no URL the provider would fetch), a model that is not the
-// session's, and any tool but our namespace holding the session's tools, never trimmed, so a Muse whose own tools came
-// back on fails loudly. A step refused for its shape ends the run in the refusal's words (museRefusedWords).
+// not streamed (its answer would reach Muse unwatched), a summary that asks to stream, a body key Muse 1.5.1 does not
+// send, a content part of a type or with a key it does not send (PART_KEYS: no audio, no file, no URL the provider
+// would fetch), a model that is not the session's, and any tool but our namespace holding the session's tools, never
+// trimmed, so a Muse whose own tools came back on fails loudly. A step refused for its shape ends the run in the
+// refusal's words (museRefusedWords).
 // `store` is always false, `include` asks for the encrypted reasoning alone, and `max_output_tokens` is clamped. Of Muse's
 // headers only `accept` goes on: its session, thread and role headers stay here.
 //
@@ -33,7 +40,7 @@
 // The proxy asks the session's booking (`AcpProxySession.models`) before each request it sends and books it once it
 // answers, priced by the host's `price`, as every proxy-billed harness's proxy does.
 import { randomBytes } from "node:crypto";
-import { addResponsesNote, limitResponsesOutput, peerModeOf, ProxyRefusal, responsesContentBytes, responsesEffort, responsesEnd, responsesFiltered, responsesInputAfter, responsesInputOverhead, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, responsesReportedCachedAfter, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { addResponsesNote, limitResponsesOutput, peerModeOf, ProxyRefusal, responsesContentBytes, responsesContentTokens, responsesEffort, responsesEnd, responsesFiltered, responsesInputAfter, responsesInputOverhead, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, responsesReportedCachedAfter, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 import type { AcpProxySession } from "../adapter.js";
 import { MCP_SERVER } from "../calls.js";
 
@@ -101,11 +108,13 @@ const refuse = (status: number, message: string): never => {
   throw new ProxyRefusal(status, message);
 };
 
-/** A request's role, from its headers: `main` (a step of the turn), `side` (the judge, a reminder), or undefined. */
-function roleOf(headers: ProxyRequestContext["headers"]): "main" | "side" | undefined {
+/** A request's role, from its headers: `main` (a step of the turn), `summary` (Muse summing up a full conversation),
+ *  `side` (the judge, a reminder), or undefined. */
+function roleOf(headers: ProxyRequestContext["headers"]): "main" | "summary" | "side" | undefined {
   const role = headers?.[MUSE_ROLE_HEADER];
   if (role === "judge" || (typeof role === "string" && role.startsWith("reminder:"))) return "side";
-  return role === "main" && headers?.[PARENT_HEADER] === undefined ? "main" : undefined;
+  if (headers?.[PARENT_HEADER] !== undefined) return undefined;
+  return role === "main" ? "main" : role === "summarizer" ? "summary" : undefined;
 }
 
 /** The parts a content list may hold, each with the keys it may carry and no other: text, the model's own text, an
@@ -164,20 +173,22 @@ function toolsSaid(input: readonly unknown[]): unknown[] {
   return [{ ...first, content: first.content.replace(MUSE_READ_ONLY, () => MUSE_TOOLS_SAID) }, ...rest];
 }
 
-/** The body the provider gets for a step of Muse's turn: checked, `store` off, the model the session's, the output
- *  clamped, MUSE_READ_ONLY replaced (toolsSaid). A side call is refused 400 (MUSE_SIDE_REFUSED); anything else that is
+/** The body the provider gets for a step of Muse's turn, or for its summary of a full conversation: checked, `store`
+ *  off, the model the session's, the output clamped, MUSE_READ_ONLY replaced (toolsSaid). A side call is refused 400 (MUSE_SIDE_REFUSED); anything else that is
  *  not a step, 403. */
 export function applyMuse(body: unknown, options: MusePolicyOptions, context?: ProxyRequestContext): Record<string, unknown> {
   const role = roleOf(context?.headers);
   if (role === "side") return refuse(400, MUSE_SIDE_REFUSED);
-  if (role !== "main") return refuse(403, "not a step of Muse's turn: only its turn's steps are sent");
+  if (role === undefined) return refuse(403, "not a step of Muse's turn: only its turn's steps and its summary are sent");
   if (!isPlain(body)) return refuse(400, "the body is not an object");
   for (const key of Object.keys(body)) if (!MUSE_BODY_KEYS.has(key)) refuse(403, "responses: a key Muse does not send is not allowed");
   if (typeof body.prompt_cache_key !== "string" || !body.prompt_cache_key.startsWith(MAIN_CACHE_KEY)) refuse(403, "not a step of Muse's turn: only its turn's steps are sent");
   if (body.model !== options.model) refuse(403, "the model is not this session's");
   if (body.instructions !== undefined && typeof body.instructions !== "string") refuse(400, "instructions must be a string");
-  // A step's answer is watched as it streams (watchCalls): one not streamed would reach Muse unread.
-  if (body.stream !== true) refuse(403, "the pinned Muse streams every step");
+  // A step's answer is watched as it streams (watchCalls): one not streamed would reach Muse unread. A summary's is one
+  // JSON body, which Muse reads for its text alone.
+  if (role === "main" && body.stream !== true) refuse(403, "the pinned Muse streams every step");
+  if (role === "summary" && body.stream !== undefined && body.stream !== false) refuse(403, "the pinned Muse does not stream its summary");
   if (body.include !== undefined && !(Array.isArray(body.include) && body.include.every((item) => typeof item === "string" && INCLUDE.has(item)))) refuse(403, "include asks for an item this session does not send");
   if (body.reasoning !== undefined && !(isPlain(body.reasoning) && Object.keys(body.reasoning).every((key) => REASONING_KEYS.has(key)))) refuse(400, "reasoning carries something other than an effort and a summary");
   if (!Array.isArray(body.input)) refuse(400, "input must be a list");
@@ -269,6 +280,43 @@ function watchCalls(ours: ReadonlySet<string>, told: (words: string) => void): {
   };
 }
 
+/** The proxy's log line for a summary that did not finish, handed on with no text. */
+export const MUSE_SUMMARY_UNFINISHED = "muse proxy: Muse's summary did not finish; it is handed on empty, so Muse keeps its history";
+
+/** The proxy's fetch, with the text of a summary that did not finish left out: cut at the output limit, or stopped by the
+ *  provider part way. Muse 1.5.1 puts what it says in place of the history it was to sum up, as if it were whole; one with
+ *  no text it drops, and its history stays. A summary alone is answered in one JSON body (applyMuse); its status and its
+ *  usage go on as they came, so it is booked as the provider billed it. */
+export function finishedSummary(unfinished: () => void, base: typeof fetch = fetch): typeof fetch {
+  return async (input, init) => {
+    const response = await base(input, init);
+    if (!response.ok || !response.body || /^text\/event-stream\b/i.test(response.headers.get("content-type") ?? "")) return response;
+    const decoder = new TextDecoder();
+    let text = "";
+    const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk) {
+        text += decoder.decode(chunk, { stream: true });
+      },
+      flush(controller) {
+        text += decoder.decode();
+        let said: unknown;
+        try {
+          said = JSON.parse(text);
+        } catch {}
+        if (isPlain(said) && said.status !== "completed") {
+          text = JSON.stringify({ ...said, output: [] });
+          unfinished();
+        }
+        controller.enqueue(new TextEncoder().encode(text));
+      },
+    }));
+    const headers = new Headers(response.headers);
+    headers.delete("content-length");
+    headers.delete("content-encoding");
+    return new Response(body, { status: response.status, statusText: response.statusText, headers });
+  };
+}
+
 const tokenCount = (value: unknown): number | undefined => (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined);
 
 /** `text` with each line ended by LF, as the kernel's readers split it (responsesEnd, responsesFiltered): an answer may
@@ -330,6 +378,9 @@ export function musePolicy(options: MusePolicyOptions): ProviderPolicy {
     },
     authHeaders: (credential) => ({ authorization: `Bearer ${credential}` }),
     apply: (body, _route, context) => applyMuse(body, options, context),
+    // Muse's summary of a full conversation is no step of the turn, and alone does not stream (applyMuse): the host's
+    // one-time note waits for the next step, and what the run keeps for its answer is not spent on it.
+    answers: (body) => body.stream === true,
     usageOf: museUsage,
     usageWindow: MUSE_USAGE_WINDOW,
     // Muse 1.5.1 asks a main step again for minutes on a 400 (5 times in 24 s, each wait longer), and the turn, so a run
@@ -349,6 +400,7 @@ export function musePolicy(options: MusePolicyOptions): ProviderPolicy {
     reasoningHidden: (body) => responsesReasoningHidden(body, most),
     reasoningBytesOf: responsesReasoningBytes,
     contentBytesOf: responsesContentBytes,
+    contentTokensOf: responsesContentTokens,
     limitOutput: limitResponsesOutput,
     addNote: addResponsesNote,
   };
@@ -406,7 +458,7 @@ export function museProxy(options: MuseProxyOptions): (session: AcpProxySession)
       ...(options.provider.headers ? { headers: options.provider.headers } : {}),
       ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
       ...(options.log ? { log: options.log } : {}),
-      ...(options.fetch ? { fetch: options.fetch } : {}),
+      fetch: finishedSummary(() => options.log?.(MUSE_SUMMARY_UNFINISHED, {}), options.fetch),
       onFiltered: halt,
       onFinal: halt,
       onRefused: (refusal) => {

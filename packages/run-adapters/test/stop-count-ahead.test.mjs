@@ -88,7 +88,7 @@ test("on a gateway the host's configuration says is LiteLLM, a stop before the f
   const { ended, seen, said } = await run(t, { gatewayKind: "litellm", countMs: 1_500, stopMs: 2_000 });
   assert.equal(seen.counts.length, 1);
   assert.ok(seen.counts[0] - seen.sentAt < 100, `asked ${seen.counts[0] - seen.sentAt} ms after it was sent`);
-  assert.deepEqual(ended, { end: "stopped", streamedTokens: 0, input: { input: COUNTED, cacheRead: 0 }, seenOnly: true });
+  assert.deepEqual(ended, { end: "stopped", streamedTokens: 0, writtenTokens: 0, input: { input: COUNTED, cacheRead: 0 }, inputCounted: true, seenOnly: true });
   assert.ok(said.some((line) => line.includes("counted by its provider through the gateway")), said.join(" | "));
 });
 

@@ -15,6 +15,7 @@ import { test } from "node:test";
 import { claudeAgentExecutable, verifyClaudeAgentCli } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { WebSocket } from "ws";
+import { endsWith } from "./fixtures/endings.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
@@ -38,7 +39,7 @@ const skip = problem && !required ? problem : false;
 
 const scratch = (t, name) => {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `${name}-`));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  endsWith(t, () => rmSync(dir, { recursive: true, force: true }));
   return dir;
 };
 async function until(check, what, ms = 60_000) {
@@ -58,7 +59,7 @@ function enforcePeers(t) {
   if (process.platform !== "linux") return false;
   const before = process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK;
   process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = "enforce";
-  t.after(() => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
+  endsWith(t, () => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
   return true;
 }
 
@@ -185,7 +186,7 @@ test("a Claude pane of an agent with its own MCP server: the driver hands it on,
   assert.deepEqual(Object.keys(config.mcpServers), ["sandbox", "agentrun", "calc"]);
   assert.deepEqual(config.mcpServers.calc, { type: "http", url: "http://127.0.0.1:4100/mcp/calc", headers: { Authorization: "Bearer pane-token" } });
   const home = mkdtempSync(join(tmpdir(), "claude-home-"));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  endsWith(t, () => rmSync(home, { recursive: true, force: true }));
   await claudeHomeFiles(home, "/srv/data/pane-workspace", ["sandbox", "agentrun", "calc"]);
   assert.ok(JSON.parse(readFileSync(join(home, ".claude", "settings.json"), "utf8")).permissions.allow.includes("mcp__calc"));
   assert.deepEqual(claudeJailed({ binary: process.execPath, home, cwd: "/srv/data/pane-workspace", dir: "/srv/data/pane/1/private", mcp }).connect, [4100], "its port, once");
@@ -219,7 +220,7 @@ test("the pinned Claude Code on an OpenRouter-named model runs it as that model:
   const ROUTED = "anthropic/claude-opus-5.5";
   const base = scratch(t, "claude-pane-routed");
   const model = await fakeAnthropic({ reply: () => ({ text: "PONG-ROUTED" }) });
-  t.after(() => model.close());
+  endsWith(t, () => model.close());
   const booked = [];
   const lines = [];
   const handed = [];
@@ -243,12 +244,12 @@ test("the pinned Claude Code on an OpenRouter-named model runs it as that model:
     ...(JAIL ? { jail: JAIL } : {}),
     log: (line) => lines.push(line),
   });
-  t.after(() => session.stop());
+  endsWith(t, () => session.stop());
   let written = "";
   let input;
   const term = { columns: 120, rows: 40, start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (written += Buffer.from(bytes).toString("utf8")) };
   const over = Promise.withResolvers();
-  t.after(() => over.resolve("test over"));
+  endsWith(t, () => over.resolve("test over"));
   runPtyPane({ url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200, ended: over.promise });
   await until(() => /accept edits on/.test(written), "Claude Code's prompt", 60_000);
   const plain = () => written.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
@@ -324,7 +325,7 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   const home = join(base, "claude-home");
   const cwd = join(base, "pane-workspace");
   const model = await fakeAnthropic({ reply: script() });
-  t.after(() => model.close());
+  endsWith(t, () => model.close());
   const computer = realProcesses(fakeComputer(root), root);
   let made = 0;
   const handed = [];
@@ -332,7 +333,7 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   const lines = [];
   // A runner-only variable in the server's environment: never the CLI's.
   process.env.AGENTRUN_RUNNER_ONLY_MARK = "runner-only-value";
-  t.after(() => delete process.env.AGENTRUN_RUNNER_ONLY_MARK);
+  endsWith(t, () => delete process.env.AGENTRUN_RUNNER_ONLY_MARK);
   // The proxy refuses the key from any process but the terminals' CLIs (pty-pane-peer.test.mjs): every request the
   // pinned CLI makes is still answered.
   const enforced = enforcePeers(t);
@@ -358,7 +359,7 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
     ...(JAIL ? { jail: JAIL } : {}),
     log: (line) => lines.push(line),
   });
-  t.after(() => session.stop());
+  endsWith(t, () => session.stop());
   assert.ok(lines.some((line) => /^claude-attach: pane_isolation: (A|B|A\+B|none)\b/.test(line)), "the session logs its pane_isolation");
   // Where the jail must hold, it held: tier A jails the CLI; tier B alone runs it unjailed (Claude Code needs /proc,
   // given with a uid of the pane's own alone), and says so. A failed probe would have thrown above.
@@ -382,7 +383,7 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   const url = `ws://127.0.0.1:${handed[0].port}`;
   // Every terminal this test attaches ends with it, a failed assertion's included: an open one holds the file open.
   const over = Promise.withResolvers();
-  t.after(() => over.resolve("test over"));
+  endsWith(t, () => over.resolve("test over"));
   const attached = runPtyPane({ url, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200, ended: over.promise });
   const screen = () => session.host.terminals()[0];
   try {
@@ -535,7 +536,7 @@ test("a fresh claim's Claude pane passes the jail's probe: every path the jail i
     jail: STAND_IN_JAIL,
     log: () => undefined,
   });
-  t.after(() => session.stop());
+  endsWith(t, () => session.stop());
   // The probe held: the stand-in said tier B, which a Claude pane runs without (it needs /proc, tier A alone), not a
   // failed probe, which would have thrown.
   assert.match(session.isolation.why ?? "", /this host gives tier B alone/, JSON.stringify(session.isolation));
