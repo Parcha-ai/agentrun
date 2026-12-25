@@ -28,7 +28,7 @@ const CUSTOMER = [
   "listAgentPanes", "listLearningAudits", "listLearningLog", "listLearningPromotions", "listMarketplaceTemplates", "listRevisions",
   "listRunFiles", "listRuns", "listSuggestions", "listTemplates", "listTriggerFirings", "listTriggers", "listWorkspaceDiskFiles",
   "moveSourceAgent", "pauseRun", "putLearningCorrections", "raiseRunCap", "readHomeFile", "readLearningFile",
-  "readRunFile", "readWorkspaceDiskFile", "releaseRunComputer", "releaseTriggerFiring", "resolveSourceSync", "restoreSuggestion", "resumeRun",
+  "readRunFile", "readWorkspaceDiskFile", "registerPushDevice", "unregisterPushDevice", "releaseRunComputer", "releaseTriggerFiring", "resolveSourceSync", "restoreSuggestion", "resumeRun",
   "retireLearningFile", "reviewSourceProject", "revokeCaller", "rotateTriggerSecret", "scanForSuggestions", "sendMessage",
   "setCurrent", "setSourceSync", "setTriggerSecret", "startRun", "startSdkRun", "stopRun", "takeOverRunComputer",
   "unarchiveAgent", "unarchiveRun", "updateDefinition", "updateTrigger", "uploadFile", "validateWorkflow",

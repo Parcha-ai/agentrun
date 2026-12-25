@@ -282,6 +282,7 @@ import { SLACK_EVENTS, SlackPosts } from "./slack.js";
 import { templateApply } from "./template-apply.js";
 import { withTriggerSecret } from "./trigger-secrets-shown.js";
 import { outboundRoutes } from "./routes/outbound.js";
+import { Push, PUSH_DEVICES_ENV } from "./push.js";
 import { type SealedSettingsOverStore } from "./sealed-settings-store.js";
 import { type ServerSecrets } from "./server-secrets.js";
 import { openServerSecretsOverStore, retainedAccountSecrets } from "./server-secrets-store.js";
@@ -762,6 +763,12 @@ export type ServeOptions = {
   /** A test's seam: the origin Slack's messages are posted to in place of https://hooks.slack.com, each URL's path kept
    *  (slack.ts sendTo), so no test reaches Slack. */
   slackTarget?: string;
+  /** Whether questions are pushed to the phones registered at /v2/push/devices (push.ts): off by default, the CLI's
+   *  AGENTRUN_PUSH_DEVICES=1. Never on an API-only server or a share host. */
+  pushDevices?: boolean;
+  /** A test's seam: the push service in place of Expo's (an http address on this machine), its retry waits and how long
+   *  after a ticket its receipt is read. */
+  push?: { target: string; retryMs?: readonly number[]; receiptsAfterMs?: number };
 };
 
 /** Each test switch a run's process reads, by the variable it reads it from: set only under `faux`, but the faux
@@ -1199,6 +1206,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  ends (webhooks.ts); its secret kept sealed under the same seal key. */
       // Always sealed: the server starts with its seal key (seal-key.ts bootSealKey), so nothing is kept in the clear.
       webhooks: { routes: true, events: [...WEBHOOK_EVENTS], signing: "standard-webhooks/v1", at_rest: "sealed", env: false as boolean },
+      /** PUT and DELETE /v2/push/devices/{device_id} (push.ts): whether this server pushes a waiting question to the
+       *  phones registered there. Off unless started with AGENTRUN_PUSH_DEVICES=1. */
+      push_devices: false as boolean,
       /** /settings/api-keys: the keys a person makes in the console for their apps (api-keys.ts), each shown once and
        *  kept as a keyed hash alone; `limit`, the most a server keeps. */
       api_keys: { routes: true, limit: API_KEYS_LIMIT, at_rest: "hashed" },
@@ -2472,6 +2482,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   stops.push(() => slack.close());
   await (options.shareHost ? slack.readSecrets() : slack.load());
   secretStores.add("slack", () => slack.urlForms());
+  // A person's own server alone: an API-only server's users are its backend's, and a share host follows no run.
+  const pushOn = (options.pushDevices ?? process.env[PUSH_DEVICES_ENV] === "1") && options.apiOnly !== true && !options.shareHost;
+  const push = new Push(store, sealKey, (fields) => (log ? log(logLine("push", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("push", fields)}\n`)), {
+    ...options.push,
+    enabled: pushOn,
+    live: (owner) => {
+      if (owner.startsWith(keyCaller(""))) return apiKeys.has(owner.slice(keyCaller("").length));
+      return tokens.some(({ id }) => owner === tokenCaller(id) || owner.startsWith(`${tokenCaller(id)}/`));
+    },
+  });
+  stops.push(() => push.close());
   const uploads = new Uploads(join(data, UPLOADS_DIR));
   // Under the data directory's lock and before this server answers anything, so no PUT of its own is in flight: an upload
   // temp file found now is a crashed one's.
@@ -4447,7 +4468,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const sandbox = await sandboxCapabilities(store.runners, store.settings).catch(() => ({ reporting: false, evidence: "unknown" }));
       const loginTaken = modelLoginServed({ launchHook: options.launchHook !== undefined, isolation: apart?.kind === "none" ? "uid" : kept }) && (await modelLoginKnown(store.runners).catch(() => false));
       const loginStarts = loginTaken && (await loginEgressUnkept(store.runners, store.settings, base).catch(() => "unread")) === undefined;
-      const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS) } };
+      const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, push_devices: pushOn, messages: { ...answer.features.messages, ...messageFields, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)
@@ -5229,6 +5250,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "listApiKeys":
         return await keyOwner.listApiKeys(res);
+      case "registerPushDevice":
+        await push.register(callerOf(req), id, await bodyOf(req));
+        return void res.writeHead(204, { "cache-control": "no-store" }).end();
+      case "unregisterPushDevice":
+        await push.unregister(callerOf(req), id);
+        return void res.writeHead(204, { "cache-control": "no-store" }).end();
       case "createApiKey":
         return await keyOwner.createApiKey(req, res);
       case "revokeApiKey":
@@ -5628,7 +5655,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   lister.start();
   const costHeal = startCostHeal(store, log);
   const notices = createRunNotices({
-    store, webhooks, slack, log,
+    store, webhooks, slack, push, log,
     summary: (id) => summaryOverStore(store, id, viewDepsFor(ownOriginOf())),
     // A wait is told once, by the card and the row these show: a refused cut is read again, never told from a withheld view.
     view: (id) => viewOverStore(store, id, viewDepsFor(ownOriginOf()), true),
@@ -5647,6 +5674,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   // Nor does a share host follow the runs' changes: it tells no one of a run's end or wait.
   if (!options.shareHost) feed.follow();
+  push.start(notices.asking);
   const setupUrl = owner && !owner.hasPassword() ? owner.setupLink() : undefined;
   /** The server's stop: once (`close` keeps its promise). */
   let stopped: Promise<void> | undefined;
@@ -5696,6 +5724,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await follower?.stop();
     await webhooks.close();
     await slack.close();
+    await push.close();
     // An upgraded socket is no connection closeAllConnections ends, and server.close waits for it.
     viewers.close();
     attachTicks.cancel();

@@ -81,10 +81,10 @@ test("dispatch keeps the order and match conditions of every route", () => {
   const routes = ROUTES.map(({ method, pattern, name, capability, raw }) => [
     method, pattern.source, pattern.flags, name, capability, raw,
   ]);
-  assert.equal(routes.length, 281);
+  assert.equal(routes.length, 283);
   const inventory = routes.filter(([, , , name]) => name === "listEmbeddedReservations");
   assert.deepEqual(inventory, [["GET", /^\/embedded-device\/reservations$/.source, "", "listEmbeddedReservations", undefined, undefined]]);
-  assert.equal(digest(JSON.stringify(routes)), "8fe9944b310553db70f333ddba6fe48bddba68171355cfb20a00be4e66a8a1cc");
+  assert.equal(digest(JSON.stringify(routes)), "a6dcab558ea7b681c2682a52cd53e0f5e3a3fdded2d47cbd45e8a03e8f7cc25e");
 });
 
 test("the handlers ahead of dispatch keep their precedence and paths", () => {

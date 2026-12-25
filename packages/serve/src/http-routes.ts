@@ -271,6 +271,9 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", pattern: /^\/settings\/api-keys$/, name: "listApiKeys" },
   { method: "POST", pattern: /^\/settings\/api-keys$/, name: "createApiKey" },
   { method: "DELETE", pattern: /^\/settings\/api-keys\/([^/]+)$/, name: "revokeApiKey" },
+  // A person's phone, to push a waiting question to (push.ts): with any token or key, which then alone may change it.
+  { method: "PUT", pattern: /^\/push\/devices\/([^/]+)$/, name: "registerPushDevice" },
+  { method: "DELETE", pattern: /^\/push\/devices\/([^/]+)$/, name: "unregisterPushDevice" },
   { method: "GET", pattern: /^\/settings\/webhook$/, name: "getWebhook" },
   { method: "PUT", pattern: /^\/settings\/webhook$/, name: "saveWebhook" },
   { method: "DELETE", pattern: /^\/settings\/webhook$/, name: "deleteWebhook" },

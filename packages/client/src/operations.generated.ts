@@ -2040,6 +2040,7 @@ export type Features = {
     server_grant_leaves_out_retyped?: boolean;
   };
   tool_permissions?: boolean;
+  push_devices?: boolean;
   webhooks?: {
     routes: boolean;
     events: Array<"run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited">;
@@ -5858,6 +5859,12 @@ export type ReceiveHookComposioResponse = {
   }>;
 };
 
+/** Register a phone to be told when a run asks a question (PUT /push/devices/{device_id}). */
+export type RegisterPushDeviceBody = {
+  platform: "ios" | "android";
+  token: string;
+};
+
 /** Bring a discarded suggestion back (an undo) (POST /suggestions/{suggestion_id}/restore). */
 export type RestoreSuggestionResponse = {
   id: string;
@@ -6383,6 +6390,8 @@ export type TurnOnClaudeLoginResponse = {
     error?: string;
   };
 };
+
+/** Stop pushing to a phone (DELETE /push/devices/{device_id}). */
 
 /** Forget a saved MCP server and its credential (DELETE /settings/mcp-servers/{name}). */
 export type DeleteMcpServerResponse = {
@@ -10067,6 +10076,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   putSecretGrants: {"method":"PUT","path":"/settings/secret-grants","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   putWorkspaceArchil: {"method":"PUT","path":"/workspace/archil","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   receiveHook_composio: {"method":"POST","path":"/hooks/composio/{hook}","pathParams":["hook"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["*/*"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  registerPushDevice: {"method":"PUT","path":"/push/devices/{device_id}","pathParams":["device_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"none","secret":false,"publicFields":[],"tagged":false},
   restoreSuggestion: {"method":"POST","path":"/suggestions/{suggestion_id}/restore","pathParams":["suggestion_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   revokeApiKey: {"method":"DELETE","path":"/settings/api-keys/{api_key_id}","pathParams":["api_key_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   rotateComposioSecret: {"method":"POST","path":"/settings/mcp-servers/{name}/composio/rotate-secret","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10089,6 +10099,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   testWorkspaceArchil: {"method":"POST","path":"/workspace/archil/test","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   turnOffClaudeLogin: {"method":"DELETE","path":"/settings/claude-login","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   turnOnClaudeLogin: {"method":"PUT","path":"/settings/claude-login","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  unregisterPushDevice: {"method":"DELETE","path":"/push/devices/{device_id}","pathParams":["device_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   deleteMcpServer: {"method":"DELETE","path":"/settings/mcp-servers/{name}","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getMcpServer: {"method":"GET","path":"/settings/mcp-servers/{name}","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listMcpServers: {"method":"GET","path":"/settings/mcp-servers","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10476,6 +10487,8 @@ export function resources(call: Call) {
       putWorkspaceArchil: (body: PutWorkspaceArchilBody, options?: RequestOptions): Promise<PutWorkspaceArchilResponse> => call("putWorkspaceArchil", [], body, undefined, options),
       /** Fire a Composio trigger: a request it checks, no token (POST /hooks/composio/{hook}). */
       receiveHookComposio: (hook: string, body: RawBody, options?: BodyOptions): Promise<ReceiveHookComposioResponse> => call("receiveHook_composio", [hook], body, undefined, options),
+      /** Register a phone to be told when a run asks a question (PUT /push/devices/{device_id}). */
+      registerPushDevice: (deviceId: string, body: RegisterPushDeviceBody, options?: RequestOptions): Promise<void> => call("registerPushDevice", [deviceId], body, undefined, options),
       /** Bring a discarded suggestion back (an undo) (POST /suggestions/{suggestion_id}/restore). */
       restoreSuggestion: (suggestionId: string, options?: RequestOptions): Promise<RestoreSuggestionResponse> => call("restoreSuggestion", [suggestionId], undefined, undefined, options),
       /** Revoke an API key; it opens nothing from now on (DELETE /settings/api-keys/{api_key_id}). */
@@ -10518,6 +10531,8 @@ export function resources(call: Call) {
       turnOffClaudeLogin: (options?: RequestOptions): Promise<TurnOffClaudeLoginResponse> => call("turnOffClaudeLogin", [], undefined, undefined, options),
       /** Turn on Claude Code's login on this machine for claude-agent's runs (PUT /settings/claude-login). */
       turnOnClaudeLogin: (body: TurnOnClaudeLoginBody, options?: RequestOptions): Promise<TurnOnClaudeLoginResponse> => call("turnOnClaudeLogin", [], body, undefined, options),
+      /** Stop pushing to a phone (DELETE /push/devices/{device_id}). */
+      unregisterPushDevice: (deviceId: string, options?: RequestOptions): Promise<void> => call("unregisterPushDevice", [deviceId], undefined, undefined, options),
     },
     mcpServers: {
       /** Forget a saved MCP server and its credential (DELETE /settings/mcp-servers/{name}). */
