@@ -1,0 +1,229 @@
+// A run stopped by its person while it has no runner (its runner was lost with a turn open): the next claim opens the turn
+// again to end it, and none of the calls that turn left open runs, however late the runner hands the stop to the loop.
+import assert from "node:assert/strict";
+import { after, test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { observed, queue, recorder, release, sleep, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+const { sendCommand } = await import("../dist/runner/commands.js");
+const { journalRecords } = await import("../dist/runner/journal-reader.js");
+const { KINDS } = await import("../dist/runner/journal-kinds.js");
+
+after(closeOpenSessions);
+const STEADY = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
+
+/** A harness whose first turn stays open with a call that never began; opened again, it makes that call, as the CLIs'
+ *  adapters do for a call their log holds open. `child`: the call is a sub-agent's. */
+function leavesACall({ child, opened, recovered }) {
+  return {
+    id: "made-up",
+    check: () => [],
+    async open(spec, io) {
+      const log = await io.writer.read();
+      let state = log.some((record) => record.kind === "made-up.sent") ? "open_turn" : "new";
+      let turn;
+      const closing = new AbortController();
+      const cut = () => new Promise((resolve) => closing.signal.addEventListener("abort", () => resolve({ status: "interrupted" }), { once: true }));
+      const goesOn = async () => {
+        if (child) io.onEvent({ type: "child", id: "child-a", state: "running" });
+        const answer = await io.gate({ callId: "call-1", tool: "lookup", args: { q: "x" }, ...(child ? { conversation: "child-a" } : {}) });
+        if (answer !== "allow" || closing.signal.aborted) return cut();
+        await spec.tools[0].call({ q: "x" }, { callId: "call-1", signal: closing.signal });
+        if (closing.signal.aborted) return { status: "interrupted" };
+        if (child) io.onEvent({ type: "child", id: "child-a", state: "idle" });
+        io.onEvent({ type: "text", delta: "Done." });
+        io.onEvent({ type: "turn_end", status: "completed" });
+        return { status: "completed" };
+      };
+      return {
+        get state() { return state; },
+        async send() {
+          if (child) io.onEvent({ type: "child", id: "child-a", callId: "spawn", title: "Task", model: "m-1", state: "running" });
+          await io.writer.append([{ kind: "made-up.sent", data: null }]);
+          state = "idle";
+          if (log.length > 0) {
+            // A message after that turn: a turn of its own, answered at once.
+            io.onEvent({ type: "text", delta: "Noted." });
+            io.onEvent({ type: "turn_end", status: "completed" });
+            return void (turn = Promise.resolve({ status: "completed" }));
+          }
+          turn = cut();
+          opened();
+        },
+        // As the CLIs' adapters do: the turn goes on beside recover(), and an interrupt halts it where it stands.
+        async recover() {
+          recovered();
+          state = "idle";
+          turn = Promise.race([goesOn(), cut()]);
+        },
+        async settleOpenTurn() { state = "idle"; },
+        turnEnd: () => turn,
+        async interrupt() { closing.abort(); },
+        async close() { closing.abort(); },
+      };
+    },
+  };
+}
+
+const hooks = { beforeIntent: async () => {}, beforeResult: async () => {} };
+
+/** Both kinds of harness: each run's spec, where its first turn stays open with one call (`opened` once it is). The CLI's
+ *  never began; pi's began, and may run again (replay-safe). */
+const harnesses = {
+  CLI: ({ child, opened, ran, seen }) => () => ({
+    adapter: leavesACall({ child, opened, recovered: () => (seen.recovered += 1) }),
+    session: { key: "root", label: "root", system: [], tools: [{ name: "lookup", description: "Look it up.", inputSchema: { type: "object" }, replay: "never", call: async ({ q }) => (ran.push(q), { text: "found" }) }], context: "fresh" },
+    input: "Find it.",
+    runCap: { capUsd: () => undefined, modelOf: () => undefined },
+    record: "loop",
+    hooks,
+    gate: () => "allow",
+  }),
+  pi: ({ asking, opened, ran, seen }) => {
+    let calls = 0;
+    const lookup = { name: "lookup", replaySafe: true, run: async () => {
+      if (calls++ === 0) return opened(), new Promise(() => {});
+      ran.push("x");
+      return "found";
+    } };
+    // `asking`: its first request is still out when the runner goes, never answered.
+    const script = asking ? [{ say: "Done." }] : [{ call: "lookup" }, { say: "Done." }];
+    const answers = scriptedOrigin(script, seen.requests);
+    let asked = 0;
+    const fetch = async (...args) => (asking && asked++ === 0 ? (seen.requests.push({}), opened(), new Promise(() => {})) : answers(...args));
+    return piAdapterSpec({ script, tools: { lookup }, hooks }, { requests: seen.requests, price: () => 0.125, fetch });
+  },
+};
+
+/** The run left with a call open by a lost runner, `between` what is written before the next claim, and that claim, whose
+ *  runner's reads of the run's rows go through `reads(n, read)`, the n-th from 0. By default the first, the claim's first
+ *  delivery, comes only after the turn would long have gone on. `lost: false`: the first runner stays, and is the one that
+ *  reads what `between` writes. `later`: a message written once the run has ended stopped. */
+async function afterLoss(t, { lost = true, asking = false, stopTakes = 0, commandPollMs = STEADY.commandPollMs, harness = "CLI", child = false, between, want, later, reads = async (n, read) => (n === 0 && (await sleep(1_000)), read()) }) {
+  const all = await stores({ runners: 2 });
+  await queue(all.server, "run-1");
+  const [ran, seen, events] = [[], { recovered: 0, requests: [], released: 0 }, []];
+  let begun;
+  const open = new Promise((resolve) => (begun = resolve));
+  const specOf = harnesses[harness]({ asking, child, opened: () => begun(), ran, seen });
+  const loops = createAdapterLoop((claim, run) => ({ ...specOf(claim, run), release: async () => void (claim.runner === "runner-b" && (seen.released += 1)) }));
+  const createLoop = (deps) => {
+    const loop = loops(deps);
+    const stop = loop.stop.bind(loop);
+    return Object.assign(loop, { stop: async (reason) => (stopTakes && (await sleep(stopTakes)), stop(reason)) });
+  };
+  const gone = recorder();
+  const first = startRunner({ store: observed(all.runners[0], gone), createLoop, name: "runner-a", ...STEADY });
+  await open;
+  if (!lost) {
+    t.after(async () => { try { await first.close(); } finally { await release(all); } });
+    await between(all.server);
+  } else {
+    first.kill();
+    gone.dead = true;
+    seen.requests.length = 0;
+    await between?.(all.server);
+    all.clock.skewMs += STEADY.leaseMs + 1;
+    const store = observed(all.runners[1], recorder());
+    let count = 0;
+    const commands = store.commands;
+    store.commands = (...args) => reads(count++, () => commands(...args));
+    const next = startRunner({ store, createLoop, name: "runner-b", ...STEADY, commandPollMs, onEvent: (event) => events.push(event) });
+    t.after(async () => { try { await next.close(); } finally { await release(all); } });
+  }
+  const over = (state) => until(async () => {
+    const now = await all.server.runs.get("run-1");
+    return (state ? [state] : ["ended", "stopped", "failed"]).includes(now.state) && now.runner === null && now;
+  }, "the run over and released", 30_000);
+  let row = await over();
+  if (later) {
+    assert.equal(row.state, "stopped");
+    await all.server.runs.reopen("run-1", { kind: "steer", body: { text: "And this." } });
+    row = await over("ended");
+  }
+  assert.equal(row.state, want, row.summary ?? "");
+  const { entries } = await journalRecords(all.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
+  return { ran, seen, row, events, entries, commands: await all.server.commands("run-1", 0) };
+}
+
+const stopping = (kind) => (server) => sendCommand(server, "run-1", { kind });
+const steering = (server) => sendCommand(server, "run-1", { kind: "steer", body: { text: "And this." } });
+/** What each of the run's model requests was booked at, in the order they were settled; null: cut, its cost not known. */
+const booked = (entries) => entries.filter((entry) => entry.kind === "runner.turn").map((entry) => entry.data.usd);
+const down = async () => { throw new Error("the store did not answer"); };
+
+for (const [harness, child, whose] of [["CLI", false, "a CLI run's own"], ["CLI", true, "its sub-agent's"], ["pi", false, "a pi run's"]]) for (const kind of ["stop", "cancel"]) {
+  test(`a ${kind} while the run has no runner: ${whose} open call does not run in the next claim`, async (t) => {
+    const { ran, seen, row, entries, commands } = await afterLoss(t, { harness, child, want: "stopped", between: stopping(kind) });
+    assert.deepEqual([ran, seen.requests.length, seen.recovered], [[], 0, 0], "no call, no model request, no turn opened again");
+    assert.equal(row.outcome, kind === "stop" ? "stopped" : "cancelled");
+    assert.equal(entries.filter((entry) => entry.kind === KINDS.end).length, 1, "one end");
+    assert.deepEqual(commands.map((command) => [command.kind, command.takenAt !== null, command.refused]), [[kind, true, null]], "its row is taken by that end");
+    assert.equal(seen.released, 1, "what the claim held is let go");
+    if (harness === "pi") assert.deepEqual(booked(entries), [0.125], "the one answered request is booked once");
+  });
+}
+
+test("a request still out when the runner was lost is booked once, cut, by the stopped end, and none is sent after it", async (t) => {
+  const { seen, entries } = await afterLoss(t, { harness: "pi", asking: true, want: "stopped", between: stopping("stop") });
+  assert.equal(seen.requests.length, 0);
+  assert.deepEqual(booked(entries), [null], "one booking, its cost not known");
+});
+
+test("a stop on its way to the run's own process is waited for", async (t) => {
+  const { ran, seen } = await afterLoss(t, { want: "stopped", stopTakes: 500, between: stopping("stop") });
+  assert.deepEqual([ran, seen.recovered], [[], 0]);
+});
+
+// A message no one took before the stop: the run's next turn after a stop, refused by a cancel. The same whether the run
+// had its runner or not.
+const ends = (entries) => entries.filter((entry) => entry.kind === KINDS.end).map((entry) => entry.data.state);
+const messageThen = (kind) => async (server) => (await steering(server), await stopping(kind)(server));
+for (const [harness, child, whose, lost] of [["CLI", false, "a CLI run's own", true], ["CLI", true, "its sub-agent's", true], ["pi", false, "a pi run's", true], ["CLI", false, "with its runner still there, a CLI run's own", false]]) {
+  test(`a message sent before a stop does not hold it up: ${whose} open call does not run, and that message is the run's next turn`, async (t) => {
+    const { ran, seen, entries, commands } = await afterLoss(t, { lost, harness, child, want: "ended", between: messageThen("stop") });
+    assert.deepEqual([ran, seen.recovered, ends(entries)], [[], 0, ["stopped", "ended"]]);
+    assert.deepEqual(commands.map((command) => [command.kind, command.takenAt !== null, command.refused]), [["steer", true, null], ["stop", true, null]]);
+  });
+
+  test(`a message sent before a cancel is refused: ${whose} open call does not run, and nothing starts after it`, async (t) => {
+    const { ran, seen, row, entries, commands } = await afterLoss(t, { lost, harness, child, want: "stopped", between: messageThen("cancel") });
+    assert.deepEqual([ran, seen.requests.length, seen.recovered, row.outcome, ends(entries)], [[], 0, 0, "cancelled", ["stopped"]]);
+    assert.deepEqual(commands.map((command) => [command.kind, command.takenAt !== null, command.refused !== null]), [["steer", true, true], ["cancel", true, false]]);
+  });
+}
+
+// The stopped turn is over for good, its request or call left open by the lost runner too.
+for (const [harness, asking, what] of [["CLI", false, "a CLI run's open call"], ["pi", false, "a pi run's open call"], ["pi", true, "a pi run's open request"]]) for (const later of [false, true]) {
+  test(`a message ${later ? "after the run ended stopped" : "sent before the stop"} is a turn of its own: ${what} never goes on in it`, async (t) => {
+    const { ran, seen, entries } = await afterLoss(t, { harness, asking, later, want: "ended", between: later ? stopping("stop") : messageThen("stop") });
+    assert.deepEqual([ran, seen.recovered, ends(entries)], [[], 0, ["stopped", "ended"]]);
+    if (harness !== "pi") return;
+    assert.equal(seen.requests.length, 1, "one request, the message's");
+    assert.match(JSON.stringify(seen.requests[0].messages.at(-1)), /And this\./);
+    assert.deepEqual(booked(entries), asking ? [null, 0.125] : [0.125, 0.125], "each request booked once");
+  });
+}
+
+for (const harness of ["CLI", "pi"]) {
+  test(`with no stop, a ${harness} run's open call runs once in the next claim, a message waiting or not`, async (t) => {
+    const plain = await afterLoss(t, { harness, want: "ended" });
+    assert.deepEqual(plain.ran, ["x"]);
+    if (harness === "pi") assert.deepEqual(booked(plain.entries), [0.125, 0.125], "each request booked once");
+    const messaged = await afterLoss(t, { harness, want: "ended", between: steering });
+    assert.deepEqual(messaged.ran, ["x"]);
+    assert.equal(messaged.commands[0].refused, null, "the message is taken");
+  });
+}
+
+// Whether a stop waits is not known until the store answers: nothing of the turn goes on meanwhile.
+for (const [failing, what] of [[3, "in time"], [9, "only in a later claim"]]) for (const kind of ["stop", undefined]) {
+  test(`a store that answers ${what}: ${kind ? "the stop still comes before the open call" : "with no stop, the call runs once"}`, async (t) => {
+    const { ran, events } = await afterLoss(t, { want: kind ? "stopped" : "ended", between: kind && stopping(kind), commandPollMs: 60_000, reads: (n, read) => (n < failing ? down() : read()) });
+    assert.deepEqual(ran, kind ? [] : ["x"]);
+    assert.equal(events.some((event) => event.type === "handed-back"), failing === 9, "handed back only when no try was answered");
+  });
+}

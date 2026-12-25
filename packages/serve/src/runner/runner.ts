@@ -173,6 +173,11 @@ const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, TURN_TO
 
 /** The untaken row a run ends on when no loop can: a cancel before a stop (it ends the run for good, in its words). */
 const endingRow = (untaken: readonly Command[]): Command | undefined => untaken.find((row) => row.kind === "cancel") ?? untaken.find((row) => row.kind === "stop");
+/** LoopDeps.stopFirst's bounds: how often the read is tried, how long each try may take, and the wait after the first that
+ *  failed (longer after each). Past them the claim is handed back. */
+const STOP_FIRST_TRIES = 3;
+const STOP_FIRST_MS = 5_000;
+const STOP_FIRST_WAIT_MS = 250;
 
 /** A commit by a loop whose claim this runner gave up: refused before it reaches the store. */
 export class ClaimLost extends Error {
@@ -1264,6 +1269,32 @@ export function startRunner(options: RunnerOptions): Runner {
   const stopTimeWatch = watchReleasedTime(store, { now, ...releasedTimer }, options.usageEnv,
     error => emit({ type: "error", step: "released usage time", message: message(error) }));
 
+  /** LoopDeps.stopFirst: the run's untaken stop or cancel, handed to its loop. Its own read, never a wait for the delivery
+   *  under way: that one hands the rows on in order, and a message before the stop may wait for the session this read
+   *  comes before. */
+  const stopFirst = async (held: Held): Promise<boolean> => {
+    // The delivery beside it may hand the same row on meanwhile.
+    const told = () => held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost || shutdown.killed;
+    for (let tries = 1; !told(); tries += 1) {
+      let bound: NodeJS.Timeout | undefined;
+      try {
+        const late = new Promise<never>((_, reject) => (bound = setTimeout(() => reject(new Error(`the read of the run's stop took longer than ${STOP_FIRST_MS} ms`)), STOP_FIRST_MS)));
+        const rows = await Promise.race([store.commands(held.claim.runId, 0), late]);
+        const end = endingRow(rows.filter((row) => row.takenAt === null));
+        if (!end) return told();
+        if (!told()) stopLoop(held, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
+        return true;
+      } catch (error) {
+        emit({ type: "error", runId: held.claim.runId, step: "commands", message: message(error) });
+        if (tries >= STOP_FIRST_TRIES) throw error;
+      } finally {
+        clearTimeout(bound);
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, STOP_FIRST_WAIT_MS * tries));
+    }
+    return true;
+  };
+
   /** Hands the run's new command rows to its loop: stop as stop(), the other kinds as command(); refusals are taken. The
    *  run's end waits for it (finish), so a refusal of a command the loop had when it ended is written before the release;
    *  once the end has sealed the claim, an answer still to come is dropped: nothing written, nothing said. `given`: the
@@ -2003,6 +2034,10 @@ export function startRunner(options: RunnerOptions): Runner {
       claimLost: () => fence.state.lost && !shutdown.closed,
       ...(pastDeadline ? { pastDeadline: pastDeadline.signal } : {}),
       delivered,
+      stopFirst: async () => {
+        if (!heldNow) throw new Error("the claim is not held yet");
+        return stopFirst(heldNow);
+      },
       // A delivery under way first (its rows are the loop's already), then one more read of the run's new rows.
       deliverNow: async () => {
         if (!heldNow) return;

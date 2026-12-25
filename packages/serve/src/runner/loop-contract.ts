@@ -376,6 +376,11 @@ export interface LoopDeps {
    *  or at once when there were none: a resumed ask with no answer row waits for it before it parks again, so an
    *  approve already on its way is never raced. Never rejects. */
   delivered?: Promise<void>;
+  /** Reads the run's untaken stop or cancel now and hands it to stop(), before a claim opens again a turn an earlier claim
+   *  left open: the claim's first delivery runs beside the loop, so it may come after that turn has started. Answers whether
+   *  the loop is told to stop (in a run's own process stop() may still be on its way); rejects when the store did not
+   *  answer, in a few bounded tries. Absent: nothing to read. */
+  stopFirst?: () => Promise<boolean>;
   /** Hands the run's command rows the runner has not handed on yet to command() now, not at its next poll (up to its
    *  command poll away), and resolves once each call returned: a turn that ends asks it before the run may end, so a
    *  message sent while the turn worked is answered, never refused by the run's end. Absent: nothing to hand on. */

@@ -53,6 +53,8 @@ import { observeTrace } from "./loop/observe.js";
 import { createTurnMessages, deferUntilRunEnd, deliveryRace, steerFailure, writesCliMessage, type TurnEnd } from "./loop/turn-messages.js";
 import { foldCapRaiseState } from "./cap-raise-state.js";
 
+/** How long a claim that ends a stopped run waits for pi to cut the turn left open, before it hands the claim back. */
+const STOPPED_TURN_CUT_MS = 10_000;
 /** The root entries a claim writes before its turn, whatever the run's turns are (its session's key, a phase row, a
  *  takeover's note, its computer's hold, the learning seed it laid, the computer it made), a person's own command's
  *  row (USER_SHELL), which is no turn, and a message's send mark (messageSending): read past when a claim asks whether the
@@ -3249,6 +3251,37 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const { jobKept, pending: pendingLookBack } = lookBackAtOpen(lookingBackOpen,
           rootFound ? await entriesOf(gate.journal, rootFound.id, context) : undefined);
         claimPhase.move({ type: "recovery", pending: pendingLookBack });
+        // A turn an earlier claim left open goes on from here: pi's as its session opens, a CLI's at recover(). A stop or
+        // cancel written while the run had no runner comes first, so none of that turn's calls or requests starts after
+        // it. Not known (the store did not answer) is never read as none: the claim is handed back, for a later one to
+        // read again. A job whose end is kept (jobKept) keeps that end: its look-back's own cut takes the stop.
+        if (restarts === 0 && claim.from === "running" && deps.stopFirst) {
+          const gone = new Promise<void>((resolve) => (deps.signal.aborted ? resolve() : deps.signal.addEventListener("abort", () => resolve(), { once: true })));
+          try {
+            // In a run's own process the stop itself may come after this answer.
+            if (await deps.stopFirst()) await Promise.race([stopping, gone]);
+          } catch {
+            await interrupted("its stop could not be read");
+            return { state: "interrupted", unstarted: true };
+          }
+          const cut = loopStop.snapshot.reason as StopReason | undefined;
+          if (cut?.kind === "command" && !pendingLookBack) {
+            const stopped = rootFound ?? (await harness.root(context));
+            // pi's open turn is cut in its own record first, as a stop of its session cuts it: left there, the next message's
+            // claim would go on with it (Reopened, below). The session's tools and models are not there yet, so nothing of
+            // the turn can run meanwhile. Not cut in time, the end is not written over it: a later claim cuts it.
+            let bound: NodeJS.Timeout | undefined;
+            const late = new Promise<false>((resolve) => (bound = setTimeout(() => resolve(false), STOPPED_TURN_CUT_MS)));
+            const isCut = await Promise.race([stopped.abort(context).then(() => true, () => false), late, gone.then(() => false)]);
+            clearTimeout(bound);
+            if (!isCut) {
+              await interrupted("the turn its stop ends could not be cut");
+              return { state: "interrupted", unstarted: true };
+            }
+            return await writeEnd(harness, stopped, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
+          }
+          if ((cut && cut.kind !== "command") || deps.signal.aborted) return await interrupted(cut?.kind ?? "its claim's signal aborted");
+        }
         // The MCP tools are host tools like any other (mcp.tools, wrapped above): every harness gets them on its own channel
         // for host tools, each call through the gate before its intent.
         // A harness's own search defers only where the host offers none (its facts' ownToolSearch).

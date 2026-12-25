@@ -2897,6 +2897,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return loopDeps.flush();
               case "delivered":
                 return loopDeps.delivered;
+              case "stopFirst":
+                return loopDeps.stopFirst?.();
               case "deliverNow":
                 return loopDeps.deliverNow?.();
               case "refuse":
