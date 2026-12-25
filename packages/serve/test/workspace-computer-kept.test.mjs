@@ -2869,7 +2869,7 @@ function cutting(one) {
   one.account.provider.attach = (...asked) => (link.refuses ? Promise.resolve(link.refuses) : attach(...asked));
   return Object.assign(link, { cut: (up) => { link.turn += 1; link.up = up; } });
 }
-const QUICK = { withinMs: 200, pausesMs: [10], sayMs: 20, pingMs: 20 };
+const QUICK = { withinMs: 200, pausesMs: [10], sayMs: 20, pingMs: 20, deleteAgainMs: 60_000 };
 
 test("a synced folder's final sync over a connection that died meanwhile connects again to the same computer and lands, also for a run that was stopped; then the computer goes", async () => {
   for (const stopped of [false, true]) {

@@ -130,7 +130,7 @@ test("a run on opencode goes through the adapter's proxy to serve's gateway, pri
   // In a folder of the drive's own in the session's folder in the run's scratch (project-root.ts); the model is told the
   // scratch folder, the alias of its workspace that its file tools take (cli-run-spec.ts).
   const scratchFolder = scratchDir(data, run.body.run_id);
-  assert.match(await readlink(`/proc/${child.pid}/cwd`), new RegExp(`^${realpathSync(scratchFolder).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/harness/[0-9]+/opencode-cwd-[A-Za-z0-9]{6}$`), "in a folder of the drive's own under the run's scratch folder");
+  assert.match(await readlink(`/proc/${child.pid}/cwd`), new RegExp(`^${realpathSync(scratchFolder).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/harness/run/opencode-cwd-[A-Za-z0-9]{6}$`), "in a folder of the drive's own under the run's scratch folder");
   const started = canonicalCliProcessStart(await cliProcessStart(child.pid), [[realpathSync(data), "<data>"], [data, "<data>"], [process.env.TMPDIR ?? "", "<tmp>"], [gw.origin, "<provider>"], [standIn, "<stand-in>"]]);
   assertCliProcessStart(started, [GATEWAY_KEY]);
   await recordCliProcessStart("opencode/default", started);

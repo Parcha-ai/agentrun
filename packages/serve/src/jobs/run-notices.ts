@@ -1,4 +1,5 @@
 // Run notices for the change feed and catch-up. The outboxes own durable delivery.
+import { LateReads, ReadLater } from "../late-reads.js";
 import { COMPUTER_LABEL, type computerEnd } from "../computers-held.js";
 import type { runComputerRead } from "../computer-held-routes.js";
 import { type WaitSubscriber, Waits, type WaitsDeps } from "../held-waits.js";
@@ -30,12 +31,15 @@ export function createRunNotices(deps: NoticeDeps) {
   const endOf = (row: RunRow) => ({ id: row.id, state: final(row) ? row.state : "running", ...(final(row) && row.endedAt !== null ? { endedAt: new Date(row.endedAt).toISOString() } : {}), ...(stopRow(row) ? { stop: true } : {}) });
   /** Agent `agentId`'s name as the store holds it now, for a webhook notice: its id when it has none, or is gone. */
   const agentNameOf = async (agentId: string): Promise<string> => (await store.agents.get(agentId))?.name || agentId;
+  /** The reads of the runs that ended, so a late one holds back no other run's notice (late-reads.ts). */
+  const lateEnds = new LateReads((id, error) => sayUnread(id, error));
   /** The run as the store holds it now, with its notice (the run list's own view of it); null when there is no such run.
    *  Work `notice <run>` while it builds, for every caller (a change the feed read, a start's catch-up), so a stall during
    *  its view's build names it (loop-doing.ts). */
   const endNotice = (id: string) => loopDoing.around(`notice ${id}`, async () => {
     const row = await store.runs.get(id);
-    const summary = row && (await deps.summary(id));
+    // An ended run's summary stays true, so one that comes late is told from on a later round (late-reads.ts).
+    const summary = row && (await lateEnds.of(id, () => deps.summary(id), row.endedAt === null ? undefined : `${row.epoch} ${row.endedAt}`));
     if (!row || !summary) return null;
     // This read also runs during webhook catch-up. Save the computer's notices before run.ended
     // so an interrupted write is retried on the next read, including after a restart.
@@ -117,7 +121,7 @@ export function createRunNotices(deps: NoticeDeps) {
     // An audit's shadow run is no host's run (learn/audit.ts): it sends no notice of any kind; its cost reaches a host as
     // the audited run's cost.learning_usd alone.
     if (isShadowRun(id)) return true;
-    const now = await endNotice(id).catch((error: Error) => (sayUnread(id, error.message), undefined));
+    const now = await endNotice(id).catch((error: Error) => (error instanceof ReadLater || sayUnread(id, error.message), undefined));
     if (now === undefined) return false;
     // A person's stop of an agentic run ends its row but not the run: it reads input_required (pending kind stopped), so
     // it is told as that wait, run.needs_input, never as an end.

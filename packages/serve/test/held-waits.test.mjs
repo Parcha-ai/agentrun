@@ -3,11 +3,15 @@
 // and not read at all while no webhook or Slack would hear it; one set while the server runs is heard from the next pass.
 // Each ask is told once. Every case drives the follower's passes on a fake clock, one pass per 250 ms of it (the feed's
 // poll), and counts the renders: no case sleeps.
+import { createRunNotices } from "../dist/jobs/run-notices.js";
+import { createRunChangeFeed } from "../dist/jobs/run-change-feed.js";
+import { RowCutUnserved } from "../dist/row-cut-pool.js";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { test } from "node:test";
 import { HELD_WAIT_REREAD_MS, heldWaitRereadMsOf, MAX_HELD_WAIT_REREAD_MS, MIN_HELD_WAIT_REREAD_MS, Waits } from "../dist/held-waits.js";
+import { LateReads, lateReads } from "../dist/late-reads.js";
 import { ASK_PERSON_WAITING, HANDOVER_WAITING } from "../dist/runner/journal-kinds.js";
 import { SlackPosts } from "../dist/slack.js";
 import { openSqliteStore } from "../dist/store/index.js";
@@ -553,4 +557,129 @@ test("a visible question last among 40 cold runs reaches the hook on the first p
   await poll(250, rows);
   await poll(500, rows);
   assert.equal(deliveries.length, 1);
+});
+
+test("a run whose read is late or refused holds back no other: another run's end is told meanwhile, and its own wait once it can be read", async (t) => {
+  const were = { ...lateReads };
+  t.after(() => Object.assign(lateReads, were));
+  lateReads.ms = 20;
+  let now = 1_000;
+  let reads = 0;
+  let answer;
+  const told = [];
+  const waits = new Waits({
+    store: history([]).store, now: () => now, rereadMs: 5_000, shadow: () => false, unread: () => {},
+    view: () => (reads++, new Promise((resolve, reject) => { answer = { resolve, reject }; })),
+    timeline: async (id) => [{ id: `${id}:ask-1`, kind: "waiting" }],
+    agentName: async (id) => id,
+    subscribers: [{ hears: () => true, tell: (notice) => void told.push(`wait ${notice.run_id}`) }],
+    toldAll: async (_id, calls) => { for (const call of calls) await call(); return true; },
+  });
+  const row = { id: "stuck", agentId: "desk", state: "parked", epoch: 1, runner: null, summary: null, endedAt: null };
+  let pages = [[{ id: "stuck", state: "parked", runner: null }, { id: "other", state: "ended", runner: null }]];
+  const feed = createRunChangeFeed({
+    store: { runs: { changesHead: async () => undefined, list: async () => [], changedSince: async () => ({ changes: pages.shift() ?? [], next: undefined }) } },
+    webhooks: { catchUp: async () => [] }, slack: { catchUp: async () => [] },
+    notices: {
+      final: (change) => change.state === "ended", tellEnd: async (id) => (told.push(`end ${id}`), true),
+      tellLetGo: () => waits.tell(row).catch(() => false), letGo: () => false, stopRow: () => false, waits: { readHeld: async () => {} }, sayUnread: () => {},
+    },
+    watchStartedProcesses: async () => {}, closing: () => false, log: undefined,
+  });
+  t.after(() => feed.stop());
+  const until = async (made, what) => {
+    for (const end = Date.now() + 10_000; !made(); await new Promise((resolve) => setTimeout(resolve, 10))) assert.ok(Date.now() < end, what);
+  };
+  feed.follow();
+  await until(() => told.includes("end other"), "the other run's end is told while the first one's read is under way");
+  assert.deepEqual([told, reads], [["end other"], 1]);
+  // Refused at last: it is left alone for a while, and the ends after it are told.
+  answer.reject(new RowCutUnserved("a test's refusal"));
+  pages = [[{ id: "third", state: "ended", runner: null }]];
+  await until(() => told.includes("end third"), "a later end is told while it stays refused");
+  assert.equal(await waits.tell(row), false);
+  assert.equal(reads, 1, "not read again before its time");
+  // Its time come, a late read that succeeds is not told from: the next one is, once.
+  now += lateReads.againMs;
+  await until(() => reads === 2, "read again");
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const view = { status: "input_required", state: "waiting", pending: { kind: "question" }, title: "stuck" };
+  answer.resolve(view);
+  lateReads.ms = 5_000;
+  await until(() => reads === 3, "read afresh");
+  assert.deepEqual(told, ["end other", "end third"]);
+  answer.resolve(view);
+  await until(() => told.length === 3, "told");
+  assert.equal(await waits.tell(row), true);
+  assert.deepEqual([told, reads], [["end other", "end third", "wait stuck"], 3]);
+});
+
+test("an end whose read is late holds back no other, and is told once from what that read made", async (t) => {
+  const were = { ...lateReads };
+  t.after(() => Object.assign(lateReads, were));
+  lateReads.ms = 20;
+  const sent = [];
+  const reads = {};
+  let answer;
+  const quiet = { emit: async () => undefined, hears: () => false };
+  const notices = createRunNotices({
+    store: { runs: { get: async (id) => ({ id, agentId: "desk", state: "ended", epoch: 1, runner: null, labels: {}, endedAt: 1_000 }) }, agents: { get: async () => undefined } },
+    webhooks: { ...quiet, emit: async (type, notice) => void sent.push(`${type} ${notice.run_id}`) }, slack: quiet, log: (line) => assert.fail(line),
+    summary: (id) => {
+      reads[id] = (reads[id] ?? 0) + 1;
+      const summary = { run_id: id, agent_id: "desk", status: "completed", title: id, ended_at: new Date(1_000).toISOString() };
+      return id === "stuck" ? new Promise((resolve) => { answer = () => resolve(summary); }) : Promise.resolve(summary);
+    },
+    view: async () => undefined, timeline: async () => undefined, computer: async () => undefined, endComputer: async () => undefined, rereadMs: 5_000,
+  });
+  assert.equal(await notices.tellEnd("stuck"), false);
+  assert.equal(await notices.tellEnd("stuck"), false, "still under way");
+  assert.equal(await notices.tellEnd("other"), true);
+  assert.deepEqual(sent, ["run.ended other"]);
+  answer();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(await notices.tellEnd("stuck"), true);
+  assert.deepEqual([sent, reads], [["run.ended other", "run.ended stuck"], { stuck: 1, other: 1 }]);
+});
+
+test("a run whose read always takes longer than the follower stands at it is answered in the end", async (t) => {
+  const were = { ...lateReads };
+  t.after(() => Object.assign(lateReads, were));
+  lateReads.ms = 1;
+  const late = new LateReads((_id, error) => assert.fail(error));
+  let asked = 0, got;
+  for (const end = Date.now() + 10_000; got === undefined; await new Promise((resolve) => setTimeout(resolve, 5))) {
+    assert.ok(Date.now() < end, "never answered");
+    got = await late.of("slow", () => (asked++, new Promise((resolve) => setTimeout(() => resolve("read"), 40)))).catch(() => undefined);
+  }
+  assert.equal(got, "read");
+  assert.ok(asked > 1, "late at first");
+});
+
+test("at most four late reads go on by themselves, waits and ends together: at a fifth the follower stands until one of them ends", { timeout: 60_000 }, async (t) => {
+  const were = { ...lateReads };
+  t.after(() => Object.assign(lateReads, were));
+  assert.equal(lateReads.most, 4);
+  lateReads.ms = 10;
+  const [waits, ends] = [new LateReads(() => {}), new LateReads(() => {})];
+  const reads = new Map();
+  const ask = (of, id) => of.of(id, () => new Promise((resolve, reject) => reads.set(id, { resolve, reject })), "ended").then((value) => value, (error) => error.constructor.name);
+  const stands = (asked) => Promise.race([asked.then(() => false), new Promise((resolve) => setTimeout(() => resolve(true), 100))]);
+  t.after(() => { for (const { resolve } of reads.values()) resolve(); });
+  for (const [of, id] of [[waits, "a"], [ends, "b"], [waits, "c"], [ends, "d"]]) assert.equal(await ask(of, id), "ReadLater");
+  // A fifth is stood at; once one of the four ends, by a refusal here, it goes on by itself in that one's place.
+  const fifth = ask(ends, "e");
+  assert.equal(await stands(fifth), true);
+  reads.get("a").reject(new RowCutUnserved("a test's refusal"));
+  assert.equal(await fifth, "ReadLater");
+  // The four are full again: the next is stood at too, and is answered by its own read, no place taken.
+  const sixth = ask(waits, "f");
+  assert.equal(await stands(sixth), true);
+  reads.get("f").resolve("read");
+  assert.equal(await sixth, "read");
+  const seventh = ask(waits, "g");
+  assert.equal(await stands(seventh), true);
+  reads.get("b").resolve("late");
+  assert.equal(await seventh, "ReadLater");
+  assert.equal(await ask(ends, "b"), "late", "none is dropped");
 });

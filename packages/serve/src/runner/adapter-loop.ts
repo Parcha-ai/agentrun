@@ -1438,6 +1438,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let stopLooking: (() => void) | undefined;
   /** The ends this claim told, one still waiting for its turn (afterTurn) too: no later pass tells it again. */
   const toldNow = new Set<string>();
+  /** The ends a turn of this claim read and ended well (its turn's end says so): a text of only those is not placed, and
+   *  one already waiting for its turn (afterTurn) is dropped. */
+  const readNow = new Set<string>();
+  const allRead = (keys: readonly string[]): boolean => keys.length > 0 && keys.every((key) => readNow.has(key));
   /** The runner's own text that background processes ended, placed as a person's message is, with no row to take: into the
    *  turn in flight where its session steers, else as the run's next turn (afterTurn, which ends a hold for clients). Never
    *  as the answer to a question the run waits on, and not while the run is parking, ending or stopping. False: not placed,
@@ -1447,6 +1451,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // A CLI's text goes on the loop's record; pi keeps its own.
     if (closed() || (specNow?.record === "loop" && !cliRecord)) return false;
     if (session!.state === "idle" && root !== undefined && turnEndedOnAsk((await entriesOf(gate!.journal, root.id, context)) as never) !== undefined) return false;
+    // Read while this was on its way here.
+    if (allRead(keys)) return true;
     let requestId = backgroundRequest(keys);
     if (cliRecord) {
       if (session!.steer && !holding) return "taken" in (await placed(steerCli(session!, cliRecord, gate!, undefined, words, requestId, BACKGROUND_ORIGIN)));
@@ -2829,7 +2835,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               });
               // A call a stop cut answers whatever its tool said of the abort: it ends interrupted, never as its outcome.
               // A nesting tool that ended at a refused nested call (a script stopped there) ends refused, as that call did.
-              if (record) await record.end(toolContext.callId, stopAbort.signal.aborted ? "interrupted" : answer.refused && answer.isError ? "refused" : answer.isError ? "failed" : "done", answer.text);
+              if (record) await record.end(toolContext.callId, stopAbort.signal.aborted ? "interrupted" : answer.refused && answer.isError ? "refused" : answer.isError ? "failed" : "done", answer.text, answer.endsRead && !spec.adapter.answersScript?.(toolContext.callId) ? { ends: answer.endsRead, signal: toolContext.signal } : undefined);
               // A CLI's question to the person (a turn-ending tool's call, answered): its turn is cut at its next request,
               // as pi's ends here (TurnCut). Any other call's end after it lets the turn go on.
               if (ofMain && endsTurn(tool.name) && !answer.isError && !stopAbort.signal.aborted) askCut.arm(toolContext.callId);
@@ -3232,7 +3238,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const ownCalls: OwnCalls | undefined = ownCallsOf(record, unlessSealed);
         // Clients attached to the session (spec.attached): pi's turn its session's stop cut ends interrupted, and the run
         // holds for them, as a CLI's does. Unset, that turn ends failed, as it always has.
-        const io: PiSessionIO = { writer, models: counted, signal: deps.signal, onEvent, gate: sessionGate, ...(permission ? { permission } : {}), hostTool: hosted, ...(ownCalls ? { ownCalls } : {}), bookedCost, keepCalls, ...(record ? {} : { nestedEnded }), ...(observation.content ? { content: true as const } : {}), ...(spec.attached ? { attached: true as const } : {}) };
+        const io: PiSessionIO = { writer, models: counted, signal: deps.signal, onEvent, answerLost: (callId) => record?.answerLost(callId), gate: sessionGate, ...(permission ? { permission } : {}), hostTool: hosted, ...(ownCalls ? { ownCalls } : {}), bookedCost, keepCalls, ...(record ? {} : { nestedEnded }), ...(observation.content ? { content: true as const } : {}), ...(spec.attached ? { attached: true as const } : {}) };
         // The end-of-run turn an earlier claim asked and never saw end (its runner lost mid look-back or mid compile): the
         // root's newest input still in flight is that turn's (end-of-run.ts REFLECT_PREFIX), which pi picks up again as its
         // session opens. The job's turn ended before it, answered: this pass runs no job turn (no recovery as the job's, no
@@ -3872,6 +3878,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             break;
           }
           const outcome = end === "cut" ? await cutAtQuestion(session!, turn, spec.stopSettleMs ?? STOP_SETTLE_MS) : ((await turn) as TurnEnd);
+          // Ended at a question to the person: cut at the next request, or its CLI asked nothing more after it.
+          const atQuestion = end === "cut" || askCut.armed;
           // A turn that ended with no cut (its CLI asked nothing more after its question): nothing armed past it.
           askCut.done();
           // What the model said last, on the record before the run's end.
@@ -3898,7 +3906,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           }
           let stoppedSteer: string | undefined;
           // The turn's end on the record, after its last text: a CLI run reads working until here.
-          await record?.turnEnded(outcome.status, outcome.error === undefined ? undefined : deps.redact(outcome.error));
+          for (const key of (await record?.turnEnded(outcome.status, outcome.error === undefined ? undefined : deps.redact(outcome.error), atQuestion || keyRefused !== undefined)) ?? []) readNow.add(key);
+          // Before anything asks what waits for its turn.
+          for (let i = afterTurn.length - 1; i >= 0; i -= 1) if (afterTurn[i]!.origin === BACKGROUND_ORIGIN && allRead(backgroundKeys(afterTurn[i]!.requestId))) afterTurn.splice(i, 1);
           await harness.waitForIdle(context);
           // pi's turn a client's stop ended: what was queued behind it is the run's next turns, never lost with it.
           if (!record && outcome.status === "interrupted" && !outcome.error?.trim() && specNow?.attached) {

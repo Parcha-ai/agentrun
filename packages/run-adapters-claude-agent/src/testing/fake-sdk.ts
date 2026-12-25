@@ -24,6 +24,8 @@ import type { ClaudeAgentSdk } from '../harness.js';
  *   a dangling tool_use with a synthetic "interrupted" result.
  * - `exit-during <tool> <json args>` starts the call and exits at once (the
  *   CLI dying mid-call), leaving the handler running.
+ * - `cancel-during <tool> <json args>` starts the call, cancels it 100ms on (the
+ *   CLI giving up on its answer), and ends the turn.
  * - `parallel <json>` is one answer making several calls at once, `{ usage, calls: [{ name, args }] }`: its stream
  *   events as the CLI streams them (`message_start` with `usage`, a `tool_use` block per call, `message_delta` stopping
  *   for tools, `message_stop`), then every call at once, then one reply naming each result's length.
@@ -205,7 +207,7 @@ async function sessionTools(instance: any, listed: FakeSdk['listed']): Promise<M
   const { tools } = await mcp.listTools();
   listed.push(tools);
   return new Map(
-    tools.map((t) => [t.name, { name: t.name, handler: async (args: unknown, extra: any) => (await mcp.callTool({ name: t.name, arguments: args as Record<string, unknown>, _meta: extra?._meta })) as any }]),
+    tools.map((t) => [t.name, { name: t.name, handler: async (args: unknown, extra: any) => (await mcp.callTool({ name: t.name, arguments: args as Record<string, unknown>, _meta: extra?._meta }, undefined, { signal: extra?.signal })) as any }]),
   );
 }
 
@@ -473,6 +475,22 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
             yield { type: 'assistant', parent_tool_use_id: null, session_id: sessionId, message: { content: [{ type: 'tool_use', id, name: `mcp__hands__${dying[1]}` }] } };
             void tools.then((t) => t.get(dying[1]!)?.handler(JSON.parse(dying[2]!), { _meta: { 'claudecode/toolUseId': id } }));
             return;
+          }
+          const cancelling = /^cancel-during (\S+) (.*)$/s.exec(command);
+          if (cancelling) {
+            const id = `toolu_${randomUUID().slice(0, 8)}_${++calls}`;
+            const a = entry('assistant', { message: { role: 'assistant', content: [{ type: 'tool_use', id, name: `mcp__hands__${cancelling[1]}`, input: JSON.parse(cancelling[2]!) }] } });
+            await mirror([a]);
+            yield { type: 'assistant', parent_tool_use_id: null, uuid: a.uuid, session_id: sessionId, message: a.message };
+            const gone = new AbortController();
+            const handled = (await tools).get(cancelling[1]!)?.handler(JSON.parse(cancelling[2]!), { _meta: { 'claudecode/toolUseId': id }, signal: gone.signal }).catch(() => {});
+            await new Promise((r) => setTimeout(r, 100));
+            gone.abort();
+            await handled;
+            await mirror([entry('user', { message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: true, content: 'Cancelled.' }] } })]);
+            yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', stop_reason: 'end_turn', usage: { output_tokens: 1 }, session_id: sessionId, user_message_uuids: consumed, queued_turn_count: 0 };
+            await mirror([{ type: 'last-prompt' }]);
+            continue;
           }
           // `cut <json>`: the model's answers in this turn, in order, each `{ text, cut? }`. A cut answer stops at the output
           // limit (stop_reason max_tokens), and the CLI, as Claude Code does, asks again with its recovery note, up to

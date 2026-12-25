@@ -104,6 +104,9 @@ export type ToolAnswer = {
    *  the computer's tools give the surface's value, its images' data left out (they travel in `images`). */
   readonly structured?: JsonValue;
   readonly details?: unknown;
+  /** The background processes whose end `text` says (`<id>@<startedAt>`), kept with the call's result so the runner tells
+   *  none of them again. The model never reads it. */
+  readonly endsRead?: readonly string[];
   readonly isError?: boolean;
   readonly diagnostics?: readonly { readonly severity: "info" | "warn" | "error"; readonly code?: string; readonly message: string }[];
 };

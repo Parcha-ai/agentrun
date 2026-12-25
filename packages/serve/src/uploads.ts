@@ -14,6 +14,7 @@ import { typeOf } from "./file-types.js";
 import { readJson, serialBy, tempOf, writeDurable } from "./files.js";
 import { ID, type Json, unknownFields } from "./validate.js";
 import { type Entry, isWorkspaceError, type Workspace, workspaceAt } from "./workspace/index.js";
+import { type FirstWrite, firstWriteAgain } from "./workspace/archil-again.js";
 import { outOfScope, workspaceNow } from "./workspace-scope.js";
 import { INPUTS_DIR } from "./inputs-dir.js";
 import { Readable } from "node:stream";
@@ -724,8 +725,9 @@ export const messageBytes = (message: string): Buffer => Buffer.from(message.rep
  *  (MESSAGE_FILE) when it has one and the file is not there yet, then its uploaded files (`ids`) copied in as
  *  copyRunFiles copies them. Neither, and nothing is written. `rootMade` (RunWorkspace.rootMade): the claim's open just
  *  made the workspace's folder, so no message is there to look for, and inputs/ is made before the file (unless the
- *  copy made it), each put landing at once on an Archil that makes no parent for a put. */
-export async function placeRunInputs(data: string, runId: string, workspace: Workspace, ids: readonly string[], message: string, rootMade = false): Promise<number> {
+ *  copy made it), each put landing at once on an Archil that makes no parent for a put. A disk that is out for a moment
+ *  is tried again (`firstWrite`, archil-again.ts firstWriteAgain) before the run fails on it. */
+export async function placeRunInputs(data: string, runId: string, workspace: Workspace, ids: readonly string[], message: string, rootMade = false, firstWrite: FirstWrite = {}): Promise<number> {
   const copied = ids.length ? await copyRunFiles(data, runId, workspace, ids) : 0;
   if (!message) return copied;
   if (!rootMade) {
@@ -733,8 +735,10 @@ export async function placeRunInputs(data: string, runId: string, workspace: Wor
     if (there) return copied;
   }
   try {
-    if (rootMade && !ids.length) await workspace.mkdir(INPUTS_DIR);
-    await workspace.write(`${INPUTS_DIR}/${MESSAGE_FILE}`, messageBytes(message));
+    await firstWriteAgain(async () => {
+      if (rootMade && !ids.length) await workspace.mkdir(INPUTS_DIR);
+      await workspace.write(`${INPUTS_DIR}/${MESSAGE_FILE}`, messageBytes(message));
+    }, firstWrite);
   } catch (error) {
     throw new Error(`The run's message could not be saved in its workspace as ${INPUTS_DIR}/${MESSAGE_FILE}: ${(error as Error).message}`, { cause: error });
   }

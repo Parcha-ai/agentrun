@@ -43,9 +43,10 @@ import {
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { usageWritten, watchesUsage } from "../usage-wake.js";
 import { wakeCommands } from "../command-wake.js";
-import { isFinalRunState } from "../run-states.js";
+import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { PI_TABLE as T } from "../schema.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
+import { FOLDER_SYNC_FAILED } from "../../timeline/timeline.js";
 import { lightMaxOf, lightRecord } from "./light-record.js";
 import type { StoreConnection, Tx } from "../sqlite/connection.js";
 import { claimFence, storeNow } from "../fence.js";
@@ -138,6 +139,34 @@ export async function writeUnclaimedEnd(tx: SqliteExecutor & { readonly dialect:
   await tx.run(`INSERT INTO ${T.conversations} (run_id, id, owner_conversation_id, owner_task_id, record) VALUES (?, ?, ?, ?, ?)`, runId, ROOT_CONVERSATION, null, null, encodeJson({ id: ROOT_CONVERSATION }));
   await tx.run(`INSERT INTO ${T.entries} (run_id, id, conversation_id, head, commit_seq, record) VALUES (?, ?, ?, ?, ?, ?)`, runId, FIRST_ID, ROOT_CONVERSATION, null, seq, encodeJson(entry));
   await tx.run(`INSERT INTO ${T.metadata} (run_id, next_id, next_seq) VALUES (?, ?, ?)`, runId, String(FIRST_ID + 1), seq + 1);
+  return true;
+}
+
+/** What a last copy of a run's folder that did not land says on its root (timeline.ts FOLDER_SYNC_FAILED), field by field:
+ *  the only data writeCopyLostAfterEnd stores. */
+export type CopyLostNote = { readonly words: string; readonly code: string; readonly timed_out: boolean; readonly deadline_ms: number; readonly provider: string; readonly at: number };
+
+/** The one entry a run takes after its end: `note`, a FOLDER_SYNC_FAILED on its root, by the claim that ended it, whose
+ *  computer's release ran on past that end. Every other write stays under the claim's fence (store/fence.ts), which this
+ *  does not loosen: the row must be final, with no runner, at the one epoch `claim`'s own end left it (its epoch + 1), so a
+ *  run reopened, claimed again or purged since takes nothing. The run's row keeps its state, end, cost and metrics, and no
+ *  ledger is written; only its listing mark moves, as with every commit. False: refused, nothing written. */
+export async function writeCopyLostAfterEnd(tx: SqliteExecutor & { readonly dialect: Dialect }, claim: { readonly runId: string; readonly epoch: number }, note: CopyLostNote): Promise<boolean> {
+  const { runId, epoch } = claim;
+  // A commit's own lock order: the run's row, then its journal's key.
+  await tx.run(`SELECT 1 FROM runs WHERE id = ?${tx.dialect.shareLock}`, runId);
+  await tx.dialect.lockKey(tx as never, `journal:${runId}`);
+  const ended = await tx.get(`SELECT 1 AS one FROM runs WHERE id = ? AND epoch = ? AND runner IS NULL AND state IN (${FINAL_SQL}) AND ended_at IS NOT NULL AND purged_at IS NULL`, runId, epoch + 1);
+  const metadata = ended && (await tx.get<{ next_id: string; next_seq: number }>(`SELECT next_id, next_seq FROM ${T.metadata} WHERE run_id = ?`, runId));
+  if (!metadata) return false;
+  const id = Number(metadata.next_id);
+  const seq = Number(metadata.next_seq);
+  const { words, code, timed_out, deadline_ms, provider, at } = note;
+  await tx.run(`INSERT INTO ${T.recordIds} (run_id, id, record_type) VALUES (?, ?, ?)`, runId, id, "entry");
+  await tx.run(`INSERT INTO ${T.entries} (run_id, id, conversation_id, head, commit_seq, record) VALUES (?, ?, ?, ?, ?, ?)`, runId, id, ROOT_CONVERSATION, null, seq,
+    encodeJson({ id, conversationId: ROOT_CONVERSATION, kind: FOLDER_SYNC_FAILED, data: { words, code, timed_out, deadline_ms, provider, at } }));
+  await tx.run(`UPDATE ${T.metadata} SET next_id = ?, next_seq = ? WHERE run_id = ?`, String(id + 1), seq + 1, runId);
+  await tx.run("UPDATE runs SET list_mark = list_mark + 1 WHERE id = ?", runId);
   return true;
 }
 

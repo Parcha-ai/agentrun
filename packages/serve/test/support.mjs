@@ -507,7 +507,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
     // given.
     const childLog = childRuns?.log ?? (() => {});
     const childIsolation = childRuns?.isolation ?? { kind: "process", why: "a test's runner" };
-    const childMore = Object.fromEntries(["liveness", "oomKills", "deathResumes", "walk", "traceDecisionMs", "testModelLoginBaseUrl"].filter((name) => childRuns?.[name] !== undefined).map((name) => [name, childRuns[name]]));
+    const childMore = Object.fromEntries(["liveness", "subreaper", "oomKills", "deathResumes", "walk", "traceDecisionMs", "testModelLoginBaseUrl"].filter((name) => childRuns?.[name] !== undefined).map((name) => [name, childRuns[name]]));
     const createLoop = childRuns ? childLoops({ deps: { ...deps, log: childLog }, isolation: childIsolation, log: childLog, ...(childRuns.tracing ? { tracing: childRuns.tracing } : {}), ...childMore }) : dispatchRunner(deps);
     runner = startRunner({
       ...(runnerTiming ?? {}),

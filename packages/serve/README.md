@@ -1053,7 +1053,8 @@ and the server at most 50 lines in those 5 s whatever the lanes; `refused` count
 this one included, and a `read_shed_suppressed` line says how many lines a window held back.
 
 Every read of a run (a request, the run lister, a webhook's follower) serves its words with held values cut out, and
-the server keeps what it cut so each text is cut once, not on every read. `AGENTRUN_CUT_CACHE_MB` (default 128, read at
+the server keeps what it cut so each text is cut once, not on every read. A timeline's long texts are cut in a worker
+thread, the longest in a process of its own sized to the memory left; a cut not made in two minutes answers 503. `AGENTRUN_CUT_CACHE_MB` (default 128, read at
 start) bounds what it keeps, in MiB: past it the runs read longest ago are cut again when next read. It is bounded by
 bytes, not by a count of runs, so runs read in turn stay kept however many there are while they fit. A run of 60 web
 searches keeps about 300 KiB, so the default keeps about 440 such runs; the whole answers a run's view serves are kept
@@ -8725,6 +8726,12 @@ absorbed. While the run is at work a call still out stays on its provider's line
 { "meter": "tools", "model": null, "provider": "monid", "charged_by": "monid", "quantity": 1, "unit": "call",
   "basis": "estimate", "attempt": 1, "billable": false, "absorbed": "cut_unpriced", "held_usd": 0.003, "usd": null }
 ```
+
+A model request can end with no figure too: its provider broke the answer off, or answered and reported no usage. Its
+`tokens` line stays billable, with `usd: null`, the known part in `so_far_usd` and the request in `unpriced`, and says
+`held_usd` (`runusage/13`): what the run's cap counts for the requests in `unpriced`, summed, null when one was held at
+none (a run with no cap, or a model whose requests were never metered). `so_far_usd` and `held_usd` together are what the cap counts for the line. It is never a cost, and the run's
+`billable_usd` stays null. A price that comes later is in `so_far_usd` or `usd`, and no longer in `held_usd`.
 
 The attempts live in the store's `run_attempts` table: one row per claim, written in the claim's own transaction. Each
 row holds the claim's turn and attempt, and `cause`, which says why the attempt before it was cut:

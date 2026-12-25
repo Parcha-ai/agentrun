@@ -7,9 +7,10 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Result } from "@parcha/agentrun-computer";
 import { type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { FOLDER_SYNC_FAILED } from "../timeline/index.js";
+import type { CopyLostNote } from "../store/journal/storage.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import type { ReleaseRoom, SettleHook } from "./loop/release.js";
-import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncFailedLine, LATE, type LostCopy } from "../workspace/synced-folder.js";
+import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncFailedLine, LATE, type LostCopy, MOVED_EVERY_MS } from "../workspace/synced-folder.js";
 
 /** How long the final sync may stand still, and the most it waits while it moves (workspace/synced-folder.ts, where a
  *  park's keep reads the first too). */
@@ -29,10 +30,15 @@ const finalSyncFailedWords = (timedOutAfterMs: number | undefined): string =>
     ? "The run's final sync failed, so files written in its computer since the last sync may be missing from the run's folder."
     : `The run's final sync did not finish within ${Math.round(timedOutAfterMs / 1000)} s, so files written in its computer since the last sync may be missing from the run's folder.`;
 
+/** What `lost` says on the run's root (FOLDER_SYNC_FAILED). */
+export function lostNote(lost: LostCopy, provider: string, deadlineMs: number): CopyLostNote {
+  const timedOut = lost.late === true;
+  return { words: finalSyncFailedWords(timedOut ? deadlineMs : undefined), code: lost.code, timed_out: timedOut, deadline_ms: deadlineMs, provider, at: Date.now() };
+}
+
 /** `lost` said on the run's root, in one commit under the claim (FOLDER_SYNC_FAILED). */
 async function sayLost(lost: LostCopy, provider: string, deadlineMs: number, harness: Pick<Harness, "commit">): Promise<void> {
-  const timedOut = lost.late === true;
-  const data = { words: finalSyncFailedWords(timedOut ? deadlineMs : undefined), code: lost.code, timed_out: timedOut, deadline_ms: deadlineMs, provider, at: Date.now() };
+  const data = lostNote(lost, provider, deadlineMs);
   await harness.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: FOLDER_SYNC_FAILED, data })), BACKGROUND_CONTEXT);
 }
 
@@ -41,9 +47,6 @@ async function tellLost(lost: LostCopy, provider: string, deadlineMs: number, to
   told.log(finalSyncFailedLine({ run: told.runId, provider, code: lost.code, deadlineMs }));
   await sayLost(lost, provider, deadlineMs, harness);
 }
-
-/** How often a copy waited on is read for having moved, and how long one such read is waited for. */
-const MOVED_EVERY_MS = 1_000;
 
 /** `copy`, waited for while it works: `deadlineMs` whether it moves or not, and past it for as long as it moved (`moves`
  *  reads another number) within the last `deadlineMs` and `spare` has room, each stretch taken from `spare` and told to

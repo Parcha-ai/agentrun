@@ -7999,7 +7999,7 @@
                               "null"
                             ],
                             "minimum": 0,
-                            "description": "On a `cut_unpriced` line: what the run's cap held for its calls, summed. Never their cost: a hold is the most the cap let a call spend, not what its provider charged. Null when one was held at none (a run with no cap).",
+                            "description": "On a `cut_unpriced` line: what the run's cap held for its calls, summed. On a `tokens` line whose `usd` is null (`runusage/13`): what the run's cap counts for the requests in `unpriced`, summed (a request whose answer its provider broke off, or that reported no usage); `so_far_usd` holds none of it, so the two together are what the cap counts for the line. Never a cost: a hold is the most the cap let a call or a request spend, not what its provider charged, and it is in no `usd`, no `total` and no `billable_usd`. Null when one was held at none (a run with no cap, or a model whose requests were never metered). Absent on every other line.",
                             "x-agentrun-serve": "runusage/12"
                           },
                           "on_model_key": {

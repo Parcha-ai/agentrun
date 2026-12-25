@@ -73,8 +73,11 @@ export async function fakeResponses({ step = defaultStep, usage: usageOf = { inp
       // A step may be refused by the provider (`refused`: its status and error).
       if (plan.refused) { res.writeHead(plan.refused.status, { 'content-type': 'application/json' }); return void res.end(JSON.stringify({ error: plan.refused.error })); }
       if (body.stream !== true) {
+        const text = JSON.stringify((plan.events ?? answerEvents(id, plan, { usage, status, model: body.model })).at(-1).response);
         res.writeHead(200, { 'content-type': 'application/json' });
-        return void res.end(JSON.stringify((plan.events ?? answerEvents(id, plan, { usage, status, model: body.model })).at(-1).response));
+        // An answer that breaks off half way (`broken`): its connection ends there.
+        if (plan.broken) return void res.write(text.slice(0, text.length / 2), () => res.destroy());
+        return void res.end(text);
       }
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       // A step may hold its stream open after its events (`open`), until its client leaves.

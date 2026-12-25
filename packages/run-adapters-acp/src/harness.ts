@@ -25,7 +25,7 @@ import { watchedProcessOf, type ParentWatch } from "@parcha/agentrun-kernel/host
 import { announceCall, announcedField, announcesAt, CallIds, declaresProperty, joinsByOne, mcpServerName, MCP_SERVER, namedPerStart, nameCall, namesTooLong, NATIVE_EFFECT_KINDS, otherServer, ourTool, ownToolRefused, permissionCallId, toolNotGranted, toolsLeftOut, ungrantedTool, type AcpAnnounces } from "./calls.js";
 import { ACP_CODES } from "./facts.js";
 import { allowFileText, homePath, OWN_EFFECTS, type AcpRecipe } from "./recipe.js";
-import { restoreState, STATE_STREAM, StateMirror, type StateRecord } from "./state.js";
+import { restoreState, STATE_STREAM, stateDropped, StateMirror, type StateRecord } from "./state.js";
 import { configDeclaring, KEPT_SERVER, nameRefused, SERVER_STREAM, type ServerRecord } from "./server-name.js";
 import { startAgent, type AgentProcess } from "./host/agent.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
@@ -171,6 +171,13 @@ export const CALL_STOP_MS = HOST_CALL_STOP_MS;
 /** The most of an earlier call's input, and of its result or error, a context note quotes. */
 export const NOTE_INPUT_CHARS = 1_000;
 export const NOTE_RESULT_CHARS = 2_000;
+/** The most bytes (UTF-8) a context note holds in all, its first entry and its newest kept: about 20,000 tokens of
+ *  English, about 27,000 characters of Chinese or Japanese. It leaves room for the instructions, the tools and an answer
+ *  in the smallest window of the models offered (128,000 tokens), and for the person's message beside it: Grok 2.0.25
+ *  shows its model only the ends of a prompt of 100,000 bytes, without the newest of the note. */
+export const NOTE_BYTES = 80_000;
+/** What a note that cut something says of it, so the agent never takes its own shortened copy for the thing itself. */
+export const NOTE_CUT = 'Where it says "more characters" or "left out here", only this note is shortened: what was read or written then was whole. When you need a part that is missing here, look it up again, a file by reading it, and say so when you cannot; never say that the file or the earlier answer ended there.';
 
 /** The stdio MCP bridge the agent starts when it takes no MCP over HTTP. */
 const STDIO_BRIDGE = fileURLToPath(new URL("./host/mcp-stdio.js", import.meta.url));
@@ -254,6 +261,8 @@ interface Turn {
   ownSaid?: boolean;
   /** Aborted when the turn ends or is cancelled: a permission request still waiting is answered cancelled. */
   stop: AbortController;
+  /** For each call of ours that answered in this turn: takes it off `stop`. */
+  answered: (() => void)[];
   ended: Promise<void>;
 }
 
@@ -339,7 +348,12 @@ async function stderrRead(agent: AgentProcess): Promise<void> {
   clearTimeout(timer);
 }
 const message = (error: unknown) => String((error as Error)?.message ?? error);
-const clip = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max)}… [${text.length - max} more characters]`);
+const clip = (text: string, max: number) => {
+  if (text.length <= max) return text;
+  // Never the first half of a character of two.
+  const kept = text.slice(0, max).replace(/[\uD800-\uDBFF]$/, "");
+  return `${kept}… [${text.length - kept.length} more characters]`;
+};
 const indent = (text: string) => text.split("\n").map((line) => `    ${line}`).join("\n");
 /** A tool's recorded output as text: its text, never the bytes of an image it returned. */
 const outputText = (output: unknown): string => {
@@ -434,10 +448,17 @@ export function contextNote(state: SessionState): string | undefined {
   }
   if (lines.length === 0) return undefined;
   lines.sort((a, b) => a.at - b.at);
+  // The first message, mostly the task itself, and the newest of the rest, up to NOTE_BYTES in all.
+  const first = lines.shift()!;
+  let from = lines.length;
+  for (let bytes = Buffer.byteLength(first.line); from > 0 && (bytes += Buffer.byteLength(lines[from - 1]!.line) + 1) <= NOTE_BYTES; from -= 1);
+  const told = [first.line, ...(from > 0 ? [`- (the ${from} messages and calls after it are left out here)`] : []), ...lines.slice(from).map((l) => l.line)];
+  const cut = from > 0 || told.some((line) => /… \[\d+ more characters\]/.test(line));
   return [
     "[Context] This conversation began in an earlier session of yours, which this one does not hold. What was said and done so far:",
-    ...lines.map((l) => l.line),
+    ...told,
     "",
+    ...(cut ? [NOTE_CUT] : []),
     "Carry on from there.",
   ].join("\n");
 }
@@ -850,10 +871,18 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     if (turn.limitHit) return { text: turn.limitHit, isError: true };
     // The call stops with its MCP request, the drive, or the turn (a cancel, the plan's limit): an agent that answers its
     // prompt `cancelled` and leaves the request open does not keep the tool running. The turn's end waits for it.
-    const running = runMcpCall(rt, cur, name, args, AbortSignal.any([callSignal, cur.signal, turn.stop.signal]));
+    // The turn's stop reaches the call through a signal of its own, so that a turn answered well can let an answered call
+    // go: its signal then stays unaborted, which tells a host that its caller was still there.
+    const own = new AbortController();
+    const stop = () => own.abort(turn.stop.signal.reason);
+    if (turn.stop.signal.aborted) stop();
+    else turn.stop.signal.addEventListener("abort", stop, { once: true });
+    const running = runMcpCall(rt, cur, name, args, AbortSignal.any([callSignal, cur.signal, own.signal]));
     cur.inflight.add(running);
     try {
-      return await running;
+      const result = await running;
+      turn.answered.push(() => turn.stop.signal.removeEventListener("abort", stop));
+      return result;
     } finally {
       cur.inflight.delete(running);
     }
@@ -1267,7 +1296,10 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       const startedWith = journalRecords<{ sessionId?: unknown; withdrawable?: unknown }>(ctx.state(), SESSION_STREAM).find((r) => r.data?.sessionId === last)?.data?.withdrawable;
       const restart = recipe.declares.load === true && !systemPrompt && last !== undefined && withdrawnSince(Array.isArray(startedWith) ? startedWith.filter((d): d is string => typeof d === "string") : undefined, options.withdrawable);
       if (restart) ctx.live({ type: "notice", text: SESSION_RESTARTED });
-      if (recipe.declares.load && last && !restart) {
+      // A session whose store is kept no more (stateDropped) is not asked for: this process's HOME holds nothing of it, and
+      // an agent may answer the load of a session it does not have and then refuse the prompt.
+      if (recipe.declares.load && last && !restart && stateDropped(records)) log("acp: the agent's session store is kept no more; a new session starts with the conversation so far", { sessionId: last });
+      else if (recipe.declares.load && last && !restart) {
         // The agent's history comes back as session/update notifications before the answer: kept off the timeline.
         stillSealed();
         rt.loading = true;
@@ -1436,7 +1468,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       await journal.flush();
       const prompt: ContentBlock[] = [...agent.firstBlocks.splice(0), ...body].map((text) => ({ type: "text", text }));
       let ended!: () => void;
-      const turn: Turn = { final: "", kept: "", stop: new AbortController(), ended: new Promise<void>((resolve) => (ended = resolve)) };
+      const turn: Turn = { final: "", kept: "", stop: new AbortController(), answered: [], ended: new Promise<void>((resolve) => (ended = resolve)) };
       cur.turn = turn;
       let answer: { stopReason?: string } | undefined;
       let failure: unknown;
@@ -1469,6 +1501,9 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       } finally {
         clearTimeout(limitTimer);
         cur.turn = undefined;
+        // On a prompt answered well the abort is only tidying up: the calls that had answered are let go first. A call still
+        // running stays on the signal, and so does every call of a turn that ended any other way.
+        if (!failure && answer?.stopReason === "end_turn") for (const letGo of turn.answered) letGo();
         turn.stop.abort();
         // The calls of ours still running were told to stop (the turn's signal): the turn ends once they did, so none
         // writes to the records after it.

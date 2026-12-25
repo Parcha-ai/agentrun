@@ -143,6 +143,46 @@ export function sessionConversations(entries: readonly EntryLike[]): Map<string,
   return out;
 }
 
+/** What the run's cap counts for the requests among `entries` (one usage line's runner.request and runner.turn records)
+ *  that have no figure of their own, summed: each one bookedSpend counts in the `unpriced` its line says beside an unknown
+ *  cost, at its figure for the cap by the kernel's one rule (sessionSpendOf: what it was booked at, else its hold). A
+ *  request cut at its hold (turnCostOf's `atMost`) is one of them there, and in no known part. Undefined: every request
+ *  has a figure. Null: one counts at none (a run with no cap). It bounds what they can have cost, and is never a cost. */
+export function heldForUnpriced(entries: readonly EntryLike[]): number | null | undefined {
+  const sessions = new Map<string, EntryLike[]>();
+  for (const e of entries) {
+    const key = String(e.conversationId);
+    const own = sessions.get(key);
+    if (own) own.push(e);
+    else sessions.set(key, [e]);
+  }
+  let held = 0;
+  let found = false;
+  for (const own of sessions.values()) {
+    const counted = new Map(sessionSpendOf(own as unknown as readonly SessionRecord[]).figures.map(({ turn, usd }) => [turn, usd]));
+    const booked = new Set<unknown>();
+    const unpriced: unknown[] = [];
+    for (const e of own) {
+      if (e.kind !== RUNNER_RECORDS.turn) continue;
+      const d = (e.data ?? {}) as Parameters<typeof turnCostOf>[0] & { turn?: unknown; givenBack?: unknown; unsent?: unknown };
+      if (rebooked(booked, d.turn) || d.givenBack === true || d.unsent === true) continue;
+      const cost = turnCostOf(d);
+      if (cost.usd === null || cost.atMost) unpriced.push(d.turn);
+    }
+    for (const e of own) {
+      const turn = (e.data as { turn?: unknown } | undefined)?.turn;
+      if (e.kind === RUNNER_RECORDS.request && !booked.has(turn) && !billedToPlan(e.data)) unpriced.push(turn);
+    }
+    for (const turn of unpriced) {
+      const usd = typeof turn === "number" ? counted.get(turn) : undefined;
+      if (typeof usd !== "number") return null;
+      held += usd;
+      found = true;
+    }
+  }
+  return found ? floatNoiseOff(held) : undefined;
+}
+
 /** What the run's booking (the kernel's runner.request and runner.turn records, the model proxy's own) says its requests
  *  cost, over `entries`, every conversation of the run's journal: its model requests (`model`: every session but the
  *  paid-tools one, TOOL_SESSION, and the decisions one, DECISION_SESSION), its paid tool calls (`paid`: the paid-tools

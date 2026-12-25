@@ -538,7 +538,17 @@ jobs:
         env:
           NODE_COMPILE_CACHE: ${{ github.event_name == 'pull_request' && format('{0}/pg-compile-cache', runner.temp) || '' }}
           AGENTRUN_TEST_PG_FILES: ${{ needs.plan.outputs.pg_files }}
+          AGENTRUN_TEST_RESULTS: ${{ runner.temp }}/pg-results
         run: AGENTRUN_TEST_PG_URL="postgres://${PGUSER}:${PGPASSWORD}@127.0.0.1:5432/${PGDATABASE}" pnpm --filter ./packages/serve run test:pg --shard=${{ matrix.shard }}
+      # Every result of the share by name, whatever became of the job's log.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pg-results-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/pg-results
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
 
   console:
     # apps/console, the server's console: a private app with its own lockfile (React, Vite, Storybook), outside the
@@ -976,6 +986,7 @@ jobs:
           AGENTRUN_CODEX_UNWRAPPED: /agentrun-codex/pkg-unwrapped/bin/codex
           AGENTRUN_CODEX_REQUIRE_BINARY: '1'
           AGENTRUN_CODEX_REQUIRE_JAIL: '1'
+          AGENTRUN_TEST_RESULTS: ${{ runner.temp }}/codex-jailed-results
           AGENTRUN_TELEMETRY: '0'
         # The suite takes about 2 min here. Backstops only, and each ends in a failure, never a pass: node's runner fails a
         # test that waits on nothing by its name at 5 min; --test-force-exit ends a file whose failed test left a handle
@@ -984,7 +995,16 @@ jobs:
         timeout-minutes: 15
         run: |
           node test/trusted-layout-check.mjs "$CODEX_BIN" "$AGENTRUN_SCRIPT_JAIL_PATH" /agentrun-trust-rows "$AGENTRUN_CODEX_UNWRAPPED" /agentrun-chain/jail-root-relative /agentrun-chain/codex-folder/agentrun-jail
-          node --test --test-concurrency=4 --test-force-exit --test-timeout=300000 'test/*.test.mjs'
+          node ../serve/scripts/test-run.mjs --test-concurrency=4 --test-timeout=300000 'test/*.test.mjs'
+      # Every result of the suite by name, whatever became of the job's log.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: codex-jailed-results-${{ matrix.runner }}
+          path: ${{ runner.temp }}/codex-jailed-results
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
       # A run's process in a user namespace that maps no root (a run sandboxed in a user namespace of its own uid) holds the image's install
       # by its runner's look (test/baked-userns.test.mjs). Its rows lay root's files, write /etc/agentrun and start user
       # namespaces as the runner's user (sudo's SUDO_UID), so they run as root on this throwaway runner, with Ubuntu's
@@ -1421,7 +1441,8 @@ jobs:
       - name: Install elan (the toolchain version comes from lean-toolchain)
         run: |
           if [ ! -x "$HOME/.elan/bin/elan" ]; then
-            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/v4.2.4/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+            # A 5xx answer, a 429 or a timeout is asked again, for about a minute in all.
+            curl -sSfL --retry 6 https://raw.githubusercontent.com/leanprover/elan/v4.2.4/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
             # Reviewed installer bytes for elan v4.2.4; a retargeted tag fails here instead of running.
             echo "a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53  $RUNNER_TEMP/elan-init.sh" | sha256sum --check --strict
             sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none

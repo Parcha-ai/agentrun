@@ -41,7 +41,7 @@ import type { AttachLink, AttachPoint } from './attach.js';
 import { threadInstructions } from './catalog.js';
 import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
 import { codeMode, REAL_CLOCK, type SilenceClock } from './code-mode.js';
-import { childContext, Children } from './children.js';
+import { BEGIN_MS, childContext, Children } from './children.js';
 import { NESTED_CALL } from './scripts.js';
 import { danglingCalls, nextRolloutOrdinal, settleCall } from './transcript.js';
 import { BUILTINS_ON, checkConfig, codexConfig, type SubagentsOption, type TomlValue, toToml } from './config.js';
@@ -169,6 +169,8 @@ export interface CodexHarnessOptions {
   /** Codex's own sub-agents (children.ts), each thread kept, gated and booked as the main one is. Only with the built-ins
    *  off, whose commands and approvals are the main thread's alone. Default off. */
   subagents?: SubagentsOption;
+  /** How long a sub-agent may take to begin work it was given, once the main thread rests. Default BEGIN_MS. */
+  beginMs?: number;
   /** How long Codex may go quiet in an open turn, with nothing out (CODEX_IDLE_MS), before the turn fails. Default CODEX_IDLE_MS. */
   idleMs?: number;
   /**
@@ -390,6 +392,8 @@ interface ActiveTurn {
   cut?: { outputTokens?: number; capCut?: CapCut };
   /** The code-mode host did not run a script of the turn (CodeModeDeps.hostFailed, what is said of it): the turn fails with it. */
   hostFailed?: string;
+  /** A sub-agent never began the work it was given (BEGIN_MS): the turn fails with what is said here. */
+  unbegun?: string;
   /** Codex went quiet in the turn with nothing out (CODEX_IDLE_MS): the turn fails with what is said here. */
   idleFailed?: string;
   /** app-server's stderr tail as the turn began: what the host says on it after this is the turn's (stderrSince). */
@@ -1402,15 +1406,34 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (!t?.resting) return;
         clearTimeout(t.restTimer);
         const end = t.resting;
-        if (children!.running) return;
+        if (children!.running) {
+          // Work it gave that no sub-agent has begun is waited for, never past BEGIN_MS. Counted in short waits: a process
+          // that stood still has not heard Codex meanwhile.
+          let left = options.beginMs ?? BEGIN_MS;
+          const step = Math.min(1_000, left);
+          const waited = () => {
+            mirror();
+            if (t.resting !== end) return;
+            const unbegun = children!.unbegun;
+            if (unbegun.length === 0) return;
+            left -= step;
+            if (left > 0) return void (t.restTimer = setTimeout(waited, step));
+            t.unbegun = `a sub-agent did not begin the work it was given: ${unbegun.join(', ')}`;
+            log('codex: a sub-agent never began its work: the turn fails', { agents: unbegun.length });
+            over(t, end);
+          };
+          if (children!.unbegun.length > 0) t.restTimer = setTimeout(waited, step);
+          return;
+        }
         // What it read is in its rollout, which may lag the end by a moment.
         mirror();
         if (!children!.waking) return over(t, end);
         const until = Date.now() + WAKE_MS;
         const look = () => {
           mirror();
-          if (!children!.waking || Date.now() >= until) return over(t, end);
-          t.restTimer = setTimeout(look, 50);
+          if (children!.waking && Date.now() < until) return void (t.restTimer = setTimeout(look, 50));
+          children!.unwoken();
+          over(t, end);
         };
         t.restTimer = setTimeout(look, 50);
       };
@@ -1871,6 +1894,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         idleStop();
         // A script the code-mode host did not run: the turn was stopped for it, and fails naming the host.
         if (t.hostFailed !== undefined) return hostFailedEnd(t.hostFailed, proc ? stderrSince(t.stderrAt ?? '', proc.stderrTail()) : undefined);
+        if (t.unbegun !== undefined) return { status: 'failed', error: t.unbegun.slice(0, 500) };
         // Codex went quiet with nothing out: the turn was stopped for it, and fails saying so.
         if (t.idleFailed !== undefined) return { status: 'failed', error: t.idleFailed.slice(0, 500) };
         // Its answer cut at the output limit: the turn was interrupted for it, and ended there, its answer unfinished.

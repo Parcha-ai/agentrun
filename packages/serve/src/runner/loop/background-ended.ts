@@ -1,7 +1,7 @@
 import { type BackgroundEnd, LOG_CAPPED } from "@parcha/agentrun-kernel/kernel";
 import { type MessageOrigin, originOf } from "../../timeline/index.js";
 import { widestForm } from "../../held-form.js";
-import { type CallEndData, KINDS, toolCalls } from "../journal-kinds.js";
+import { type CallEndData, KINDS, toolCalls, type TurnRecordData } from "../journal-kinds.js";
 
 /** The runner's text that a background process of the run ended (adapter-loop.ts): the server's message, whose request id
  *  names the processes it told, so the run's journal says which were told and a later claim tells none twice. */
@@ -22,13 +22,29 @@ export const ATTACH_BACKGROUND_HOLD_MS = 60 * 60_000;
 const PROMISE = "You are told when it ends";
 export const TOLD_AT_END = ` ${PROMISE}, so there is no need to poll. With no terminal attached the run waits for it at most ${ATTACH_BACKGROUND_HOLD_MS / 60_000} minutes, then ends and stops it.`;
 
+/** Where pi's tool result keeps the call's `endsRead`: its details, which the model never reads. A CLI's are on its
+ *  turn's end (TurnRecordData.endsRead). */
+export const ENDS_READ = "backgroundEndsRead";
+/** `result`, a pi tool result whose answer was cut, without the ends its whole answer said: they are not read. */
+export const withoutEndsRead = <R extends object>(result: R): R => {
+  const { details } = result as { details?: Record<string, unknown> };
+  return details && ENDS_READ in details ? { ...result, details: Object.fromEntries(Object.entries(details).filter(([key]) => key !== ENDS_READ)) } : result;
+};
+
 type Row = { readonly kind: string; readonly data?: unknown; readonly model?: unknown };
 
-/** The keys of the processes the journal shows told, whether it shows a background start at all (a look is due), and
- *  whether a start's answer since the run's last end said that its end is told (TOLD_AT_END): a later claim holds the run
- *  for it too. An end stops the commands, and a message that opens the run again finds no promise to keep. */
+/** The keys of the ends a tool's answer gave the model. pi's result entry is what the model's context holds, so it counts
+ *  as it stands; a CLI's count once the turn that asked for them completed. */
+const endsReadIn = (entries: readonly Row[]): string[] => entries.flatMap((entry) => {
+  if (entry.kind === "pi.tool-result") return (entry.model as { details?: { [ENDS_READ]?: readonly string[] } }[] | undefined)?.[0]?.details?.[ENDS_READ] ?? [];
+  return entry.kind === KINDS.turnEnd ? ((entry.data as TurnRecordData).endsRead ?? []) : [];
+});
+
+/** The keys of the processes the journal shows told (by the runner's own text, or by a tool's answer), whether it shows a
+ *  background start at all (a look is due), and whether a start's answer since the run's last end said that its end is told
+ *  (TOLD_AT_END): a later claim holds the run for it too. An end stops the commands, and a message that opens the run again finds no promise to keep. */
 export function backgroundIn(entries: readonly Row[]): { told: Set<string>; started: boolean; promised: boolean } {
-  const told = new Set<string>();
+  const told = new Set(endsReadIn(entries));
   for (const entry of entries) {
     const data = entry.kind === KINDS.input ? (entry.data as { origin?: unknown; requestId?: unknown } | undefined) : undefined;
     if (originOf(data?.origin)?.kind === "server") for (const key of backgroundKeys(data?.requestId)) told.add(key);
