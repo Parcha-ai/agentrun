@@ -1145,6 +1145,43 @@ export interface GeminiProxyOptions {
   fetch?: typeof fetch;
 }
 
+/** `base`, each event stream's comment lines (`: ...`) taken out, with the blank line that ends a block of nothing else.
+ *  They say only that the stream is open, and agy (1.5.14) takes one for a broken answer: it drops the request. All else
+ *  goes on byte for byte as it came. */
+export function withoutComments(base: typeof fetch = fetch): typeof fetch {
+  return async (input, init) => {
+    const response = await base(input, init);
+    if (!response.body || !/^text\/event-stream\b/i.test(response.headers.get("content-type") ?? "")) return response;
+    const [LF, CR, COLON] = [10, 13, 58];
+    let lineStart = true;
+    /** The line under way is taken out. */
+    let out = false;
+    /** The block under way: a line of it went on, or a comment of it was taken out. */
+    let begun = false;
+    let commented = false;
+    const lines = new TransformStream<Uint8Array, Uint8Array>({
+      transform(piece, controller) {
+        for (let at = 0; at < piece.length; ) {
+          if (lineStart) {
+            const blank = piece[at] === LF || piece[at] === CR;
+            const comment = piece[at] === COLON;
+            out = comment || (blank && commented && !begun);
+            if (comment) commented = true;
+            else if (blank) commented = begun = false;
+            else begun = true;
+          }
+          const lf = piece.indexOf(LF, at);
+          const end = lf < 0 ? piece.length : lf + 1;
+          if (!out) controller.enqueue(piece.subarray(at, end));
+          lineStart = lf >= 0;
+          at = end;
+        }
+      },
+    });
+    return new Response(response.body.pipeThrough(lines), { status: response.status, statusText: response.statusText, headers: response.headers });
+  };
+}
+
 /** The proxy option for an agy adapter (`acpAdapter`'s `proxy`): each agy process gets a model proxy of its own, on the
  *  session's booking, and is pointed at it with GOOGLE_GEMINI_BASE_URL (plain http on loopback) and GEMINI_API_KEY, the
  *  proxy's own key for the session, never the provider's. A provider stop on its content filter ends the drive. */
@@ -1165,7 +1202,7 @@ export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
       ...(options.log ? { log: options.log } : {}),
       // Behind a gateway: where agy gives up on its turn's request, the run fails (watchTurnFailures).
       // The replies agy cuts off kept for its next requests (interruptedReplies).
-      fetch: replies.fetch(options.provider.auth === "x-goog-api-key" ? options.fetch : watchTurnFailures((reason) => session.halt(reason), options.fetch)),
+      fetch: withoutComments(replies.fetch(options.provider.auth === "x-goog-api-key" ? options.fetch : watchTurnFailures((reason) => session.halt(reason), options.fetch))),
       onFiltered: (message) => session.halt(new Error(message)),
       onFinal: (message) => session.halt(new Error(message)),
       // A turn's request the proxy refuses before it is sent, with or without a gateway: the refusal is the runner's own.
@@ -1173,6 +1210,8 @@ export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
         const words = turnRefusedWords(refusal);
         if (words) session.halt(new Error(words));
       },
+      // Nor does the proxy write one of its own (withoutComments).
+      keepAlive: false,
       // The key is in agy's environment, which every process of its user can read: the proxy checks that it comes from
       // the agy process (admit), never from its children (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(process.env), ...(session.runId !== undefined ? { session: session.runId } : {}) },

@@ -9,6 +9,7 @@ import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { GEMINI_VISIBLE_MARGIN, geminiImageTokens, OPENAI_IMAGE_TOKENS_MAX, startModelProxy } from '@parcha/agentrun-kernel/host';
 import { AGY_OUTPUT_SHARE, AGY_PIN, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiAnswer, GEMINI_THINKING_ALLOWED, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, interruptedReplies, limitGeminiOutput, streamFailureOf, toldFull } from '@parcha/agentrun-harness-acp';
+import { withoutComments } from '../dist/host/gemini-proxy.js';
 
 // Every request here comes from this test's own process, never agy's: the peer check (PEER_CHECK_ENV), which enforces by
 // default, is off in this file but for the test that enforces it.
@@ -1419,6 +1420,25 @@ test("a summary that breaks off or is stopped after its first count leaves agy t
     const side = { contents: [{ role: 'user', parts: [{ text: 'Title this.' }] }], generationConfig: { maxOutputTokens: 256 } };
     const { ask } = await piecewise(t, 100_000, (n) => [whole(60_000), whole(60_500), whole(300), whole(61_000), whole(62_000)][n - 1]);
     assert.deepEqual([await told(ask), await told(ask, summary), await told(ask, side), await told(ask), await told(ask)], [true, false, false, false, false]);
+  }
+});
+
+test("an event stream's comment lines are taken out, however its pieces fall, and all else goes on byte for byte", async () => {
+  const cases = [
+    [': keepalive\n\n', ''],
+    [': a\r\n\r\ndata: {"a":": b"}\r\n\r\n: c\r\n\r\n: d\r\n\r\ndata: é\r\n\r\n', 'data: {"a":": b"}\r\n\r\ndata: é\r\n\r\n'],
+    ['event: x\n: inside\ndata: 1\n\n: before\ndata: 2\n\n\n', 'event: x\ndata: 1\n\ndata: 2\n\n\n'],
+    ['data: 1\n: after\n\ndata: cut', 'data: 1\n\ndata: cut'],
+  ];
+  const read = async (type, bytes, size) => {
+    const pieces = Array.from({ length: Math.ceil(bytes.length / size) }, (_, n) => bytes.subarray(n * size, (n + 1) * size));
+    const body = new ReadableStream({ start: (c) => { for (const piece of pieces) c.enqueue(piece); c.close(); } });
+    return (await withoutComments(async () => new Response(body, { status: 200, headers: { 'content-type': type } }))('http://x')).text();
+  };
+  for (const [sent, got] of cases) {
+    const bytes = Buffer.from(sent);
+    for (let size = 1; size <= bytes.length; size++) assert.equal(await read('text/event-stream; charset=utf-8', bytes, size), got, `${JSON.stringify(sent)} in pieces of ${size}`);
+    assert.equal(await read('application/json', bytes, bytes.length), sent, 'no event stream: as it came');
   }
 });
 
