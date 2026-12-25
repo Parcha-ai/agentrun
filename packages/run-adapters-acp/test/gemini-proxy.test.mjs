@@ -1352,7 +1352,7 @@ async function piecewise(t, contextWindow, pieces) {
   const proxy = await startModelProxy({ policy: geminiPolicy({ model: MODEL, tools: ['echo'], ...(contextWindow ? { contextWindow } : {}) }), model: MODEL, origin: 'https://provider.invalid', credential: () => PROVIDER_KEY, price, log: () => {}, hooks: { beforeRequest: async () => ({ turn: 1 }), afterRequest: async (usage, _ticket, { end }) => { told.push({ usage, end }); } }, fetch }, 'the-run-key');
   t.after(() => proxy.close());
   const ask = async (body = agyBody()) => {
-    const res = await globalThis.fetch(`${proxy.url}/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': 'the-run-key' }, body: JSON.stringify(body) });
+    const res = await globalThis.fetch(`${proxy.url}/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': proxy.key }, body: JSON.stringify(body) });
     let text = '';
     try {
       for await (const chunk of res.body) text += Buffer.from(chunk).toString();
