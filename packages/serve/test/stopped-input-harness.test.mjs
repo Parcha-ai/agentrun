@@ -8,7 +8,7 @@ import { modelPortFor, RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { startModelProxy } from "@parcha/agentrun-kernel/host";
 import { beforeRequestOf } from "@parcha/agentrun-kernel/kernel/cap";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
-import { goosePolicy, grokPolicy, musePolicy } from "@parcha/agentrun-harness-acp";
+import { goosePolicy, GROK_COMPACTION, grokPolicy, musePolicy } from "@parcha/agentrun-harness-acp";
 import { codexPolicy } from "@parcha/agentrun-harness-codex";
 import { openCodePolicy } from "../dist/harness-opencode/host/policy.js";
 import { traceSpans } from "../dist/run-trace.js";
@@ -25,6 +25,7 @@ const WORDS = "Move the March entries to April, then check each payment's date a
 const responses = {
   begun: sse([{ type: "response.created", response: { status: "in_progress" } }, { type: "response.output_text.delta", delta: "BEGUN" }]),
   done: (usage) => sse([{ type: "response.completed", response: { status: "completed", output: [], usage } }]),
+  whole: (usage) => ({ id: "resp_1", object: "response", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "The summary." }] }], usage }),
   usage: (input, cached) => ({ input_tokens: input, output_tokens: 100, input_tokens_details: { cached_tokens: cached }, output_tokens_details: { reasoning_tokens: 0 } }),
 };
 const messages = {
@@ -79,6 +80,7 @@ async function open(t, store, harness) {
       const tokens = Math.round(Buffer.byteLength(String(init.body)) / 4.3) + (harness.adds ?? 0);
       billed = { tokens, usage: harness.wire.usage(tokens, stop?.cached ?? 0) };
       const stream = stop ? harness.wire.begun : harness.wire.done(billed.usage);
+      if (!stop && harness === HARNESSES.muse && JSON.parse(String(init.body)).stream !== true) return Response.json(harness.wire.whole(billed.usage));
       return new Response(new ReadableStream({ start(c) {
         c.enqueue(new TextEncoder().encode(stream));
         if (!stop) return c.close();
@@ -87,14 +89,14 @@ async function open(t, store, harness) {
     },
   }, KEY);
   t.after(() => proxy.close());
-  return async (body, stopped) => {
+  return async (body, stopped, headers = harness.headers) => {
     stop = stopped;
     const turns = async () => (await writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data);
     const before = (await turns()).length;
     const { hostname, port } = new URL(proxy.url);
     let said = "";
     const status = await new Promise((resolve, reject) => {
-      const req = request({ host: hostname, port, method: "POST", path: harness.path, headers: { ...harness.headers, "content-type": "application/json" } }, (res) => {
+      const req = request({ host: hostname, port, method: "POST", path: harness.path, headers: { ...headers, "content-type": "application/json" } }, (res) => {
         let read = "";
         res.on("data", (chunk) => { said = read += chunk; if (stop && read.includes("BEGUN")) { req.destroy(); resolve(res.statusCode); } });
         res.on("end", () => resolve(res.statusCode));
@@ -136,6 +138,34 @@ for (const [name, harness] of Object.entries(HARNESSES)) {
     assert.deepEqual(figures, FIGURES[name]);
     assert.ok(Math.abs(two.turn.stoppedCostUsd - finished) / finished <= 0.05, `${two.turn.stoppedCostUsd} against ${finished}`);
   });
+}
+
+/** What each harness sends when its conversation is full: the summary's request, and the first step after it. */
+const SUMMED_UP = {
+  grok: {
+    summary: ({ tools: _tools, tool_choice: _choice, ...full }) => ({ body: { ...full, temperature: 1, system: [{ type: "text", text: `${GROK_COMPACTION} You MUST follow the instructions.` }], messages: [{ role: "user", content: [{ type: "text", text: WORDS.repeat(200) }] }] } }),
+    after: (first, words) => ({ ...first, messages: [{ role: "user", content: [{ type: "text", text: `Summary: ${words}` }] }] }),
+  },
+  muse: {
+    summary: ({ stream: _stream, ...full }) => ({ body: { ...full, input: [...full.input, asItem("Summarize the conversation.")] }, headers: { ...HARNESSES.muse.headers, "x-tbh-agent-role": "summarizer", accept: "*/*" } }),
+    after: (first, words) => ({ ...first, input: [asItem(`Summary: ${words}`)] }),
+  },
+};
+for (const [name, { summary, after }] of Object.entries(SUMMED_UP)) {
+  for (const [size, words] of [["smaller", 10], ["larger", 260]]) {
+    test(`${name}: the first step after a summary, ${size} than the full request before it, costs its own input when stopped, none of it cached`, async (t) => {
+      const harness = HARNESSES[name];
+      const send = await open(t, memorySessionStore(), harness);
+      const full = harness.next({ ...harness.first, ...(name === "muse" ? { input: [asItem(WORDS.repeat(200))] } : { messages: [{ role: "user", content: [{ type: "text", text: WORDS.repeat(200) }] }] }) });
+      const before = await send(full);
+      const { body, headers } = summary(full);
+      await send(body, undefined, headers);
+      const step = await send(after(harness.first, WORDS.repeat(words)), { cached: 0 });
+      const own = price(harness.model, { input: step.billed.tokens, output: 2 });
+      t.diagnostic(`${name}: full ${before.billed.tokens}, first step after it ${step.billed.tokens}; stop cost ${step.turn.stoppedCostUsd} against ${own}; bound ${step.turn.bookedUsd}; ${JSON.stringify(step.requests.map((r) => [r.inputSize, r.unanswered, r.conversation]))}`);
+      assert.ok(Math.abs(step.turn.stoppedCostUsd - own) / own <= 0.1, `${step.turn.stoppedCostUsd} against ${own}`);
+    });
+  }
 }
 
 test("a stopped request that is no answer of the turn, and carries a billed one whole, costs no more than its expected cache read leaves it", async (t) => {
