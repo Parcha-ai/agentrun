@@ -54,6 +54,9 @@ export const sameWords = (value: unknown, words: string): boolean => {
 export const repeatsReport = (value: unknown, words: string): boolean =>
   typeof value === "string" && (value.trim().includes("\n") || value.length > 80) && sameWords(value, words);
 
+/** Whether a workflow output's field is a written report: a text of several lines, read as Markdown. */
+export const isWritten = (value: unknown): value is string => typeof value === "string" && value.includes("\n") && value.length > 80;
+
 /** Whether two JSON values are the same one, an object's keys in any order. */
 export function sameJson(a: unknown, b: unknown): boolean {
   if (a === b) return true;

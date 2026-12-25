@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { AnswerFields, AnswerValue, SourceList } from "@/components/AnswerFields";
 import { MainArtifactView } from "@/components/ArtifactView";
 import { Banner } from "@/components/ui/banner";
-import { answerRecord, repeatsReport, sameJson, sameWords } from "@/lib/answerJson";
+import { answerRecord, isWritten, repeatsReport, sameJson, sameWords } from "@/lib/answerJson";
 import { citable, goToSource, sourceIds } from "@/lib/citations";
 import { markdown, openLinkedFile } from "@/lib/format";
 import { Redactions } from "@/lib/redaction";
@@ -73,8 +73,10 @@ function RunReport({ run, rows, files = [], onOpen, schema, shared = false, file
   const missedNote = missed ? <Banner tone="warning" title="The answer did not match the output schema">{missed}</Banner> : null;
   // A workflow run that ends in a report writer has both: the report as its answer and the output its workflow selects.
   // The output is drawn under the report, never dropped (WorkflowOutput leaves out what repeats the report), unless the
-  // answer is that same output written as JSON.
-  const workflowOutput = run.kind !== "agentic" && output !== undefined && output !== null && !(ends && sameJson(ends.record, output))
+  // answer is that same output written as JSON: then its fields are drawn once, its written reports as Markdown.
+  const asOutput = run.kind !== "agentic" && !!ends && sameJson(ends.record, output);
+  const written = asOutput ? { properties: Object.fromEntries(Object.entries(ends.record).filter(([, v]) => isWritten(v)).map(([k]) => [k, { contentMediaType: "text/markdown" }])) } : undefined;
+  const workflowOutput = run.kind !== "agentic" && output !== undefined && output !== null && !asOutput
     ? <WorkflowOutput output={output} answer={answer} words={ends?.words} open={open} linked={linked} cited={cited} /> : null;
   if (answer?.trim()) {
     if (!ends) return <div className="min-w-0 space-y-6">{missedNote}<article className="report max-w-none" onClick={open} dangerouslySetInnerHTML={{ __html: markdown(answer, linked, cited) }} />{cutNote}{workflowOutput}</div>;
@@ -82,7 +84,7 @@ function RunReport({ run, rows, files = [], onOpen, schema, shared = false, file
       <div className="min-w-0 space-y-6">
         {missedNote}
         {ends.words && <article className="report max-w-none" onClick={open} dangerouslySetInnerHTML={{ __html: markdown(ends.words, linked, cited) }} />}
-        <AnswerFields record={ends.record} cited={cited} said={ends.words || undefined} />
+        <div className="min-w-0" onClick={open}><AnswerFields record={ends.record} schema={written} linked={linked} cited={cited} said={ends.words || undefined} /></div>
         {cutNote}
         {workflowOutput}
       </div>
@@ -104,7 +106,7 @@ function WorkflowOutput({ output, answer, words, open, linked, cited }: { output
   const fields = output && typeof output === "object" && !Array.isArray(output) ? Object.entries(output as Record<string, unknown>) : null;
   const kept = fields ? fields.filter(([, v]) => !repeated(v)) : null;
   if (fields?.length && kept?.length === 0) return null;
-  const written = kept ? kept.filter((e): e is [string, string] => typeof e[1] === "string" && e[1].includes("\n") && e[1].length > 80) : [];
+  const written = kept ? kept.filter((e): e is [string, string] => isWritten(e[1])) : [];
   const sources = kept?.find(([k]) => k === "sources")?.[1];
   const ids = sourceIds(sources);
   const apart = written.length > 0 || ids !== null;

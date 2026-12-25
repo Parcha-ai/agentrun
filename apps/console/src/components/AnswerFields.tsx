@@ -1,9 +1,8 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { keyLabel, repeatsReport } from "@/lib/answerJson";
-import { CitedText, sourceIds } from "@/lib/citations";
+import { CitedText, RecordJson, sourceIds } from "@/lib/citations";
 import { type LinkedFiles, markdown } from "@/lib/format";
-import { Redactions } from "@/lib/redaction";
 
 /** The part of a JSON Schema a value is read with: a string marked `contentMediaType: "text/markdown"` is Markdown, an
  *  object's properties and an array's items carry their own, `title` names a field, and a local `$ref` stands for the part
@@ -83,7 +82,7 @@ export function AnswerFields({ record, schema, linked, cited, said }: { record: 
         <Button type="button" size="xs" onClick={() => setRaw((r) => !r)}>{raw ? "Show fields" : "Show raw JSON"}</Button>
       </div>
       {raw
-        ? <pre aria-label="The answer's JSON" className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] border bg-card p-4 font-mono text-small leading-[1.8]"><Redactions text={JSON.stringify(record, null, 2)} /></pre>
+        ? <pre aria-label="The answer's JSON" className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] border bg-card p-4 font-mono text-small leading-[1.8]"><RecordJson record={record} /></pre>
         : <div aria-label="The answer's fields" className="min-w-0 [&>dl]:border-l-0 [&>dl]:pl-0"><Fields record={shown} schema={schema} root={schema} linked={linked} cited={cited} sources={sourceIds(record.sources)} /></div>}
     </section>
   );

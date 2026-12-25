@@ -119,6 +119,28 @@ export function markCitations(root: HTMLElement, known: ReadonlySet<string>): vo
   }
 }
 
+/** A record as pretty-printed JSON, each entry of its `sources` marked as the source it is cited by (`sourceIds`), so a
+ *  citation above it still has somewhere to lead. */
+export function RecordJson({ record }: { record: Record<string, unknown> }): ReactNode {
+  const text = JSON.stringify(record, null, 2);
+  const ids = sourceIds(record.sources);
+  // The record's own key: two spaces in, on a line of its own (a line break inside a string is written \n).
+  const list = '\n  "sources": [';
+  const start = text.indexOf(list);
+  if (!ids || start < 0) return <Redactions text={text} />;
+  let at = start + list.length;
+  const out: ReactNode[] = [<Redactions key="head" text={text.slice(0, at)} />];
+  (record.sources as unknown[]).forEach((source, i) => {
+    const entry = JSON.stringify(source, null, 2).replaceAll("\n", "\n    ");
+    const from = at + "\n    ".length;
+    out.push(text.slice(at, from), <span key={i} {...(ids[i] ? { "data-source": ids[i], tabIndex: -1 } : {})}><Redactions text={entry} /></span>);
+    at = from + entry.length;
+    if (text[at] === ",") { out.push(","); at++; }
+  });
+  out.push(<Redactions key="tail" text={text.slice(at)} />);
+  return out;
+}
+
 /** A click handler for a whole report: a click on a citation brings its source into view and focuses it. */
 export function goToSource(e: MouseEvent<HTMLElement>): void {
   const id = (e.target as Element).closest?.("[data-cites]")?.getAttribute("data-cites");

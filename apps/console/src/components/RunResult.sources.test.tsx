@@ -95,6 +95,22 @@ describe("a citation in a report", () => {
     expect(page.cites("[S1]")[0]!.getAttribute("aria-label")).toBe("Go to source S1");
   });
 
+  it("leads to its source in the raw JSON too, when the reader shows the record that way", () => {
+    const record = { note: "a \"sources\": [ in words", nested: { sources: [{ id: "S2", url: "https://other.example/" }] }, sources: [...sources, "a plain one"] };
+    const page = draw({ final_answer: `Active [S1], in the news [S3].\n\n\`\`\`json\n${JSON.stringify(record)}\n\`\`\`` });
+    page.click([...page.host.querySelectorAll("button")].find((b) => b.textContent === "Show raw JSON")!);
+    expect(page.host.querySelector("pre")!.textContent).toBe(JSON.stringify(record, null, 2));
+    for (const [label, own, other] of [["[S1]", "Company record", "A story"], ["[S3]", "A story", "Company record"]] as const) {
+      scrolled.mockReset();
+      page.click(page.cites(label)[0]!);
+      expect(scrolled, label).toHaveBeenCalledTimes(1);
+      const target = scrolled.mock.calls[0]![0] as HTMLElement;
+      expect(target.textContent, label).toContain(own);
+      expect(target.textContent, label).not.toContain(other);
+      expect(document.activeElement, label).toBe(target);
+    }
+  });
+
   it("stays text when the report has no such source, in code, and inside a link", () => {
     const page = draw({ output: { report_markdown: "Unknown [S9]. Code `[S1]`. A [link [S1]](https://site.example/).", sources } }, "agentic", schema);
     expect(page.host.querySelectorAll("button[data-cites]")).toHaveLength(0);
@@ -138,6 +154,18 @@ describe("a report's content", () => {
     const output = { verdict: "proceed with care", sources };
     const page = draw({ final_answer: `\`\`\`json\n${JSON.stringify(output, null, 2)}\n\`\`\``, output }, "workflow");
     expect(page.times("proceed with care")).toBe(1);
+  });
+
+  it("keeps its Markdown when a workflow's answer is its output as JSON", () => {
+    const output = { verdict: "proceed", report_markdown: `${report}\n\n| Check | Result |\n| --- | --- |\n| Registry | [active](https://registry.example/1) [S1] |`, sources };
+    const page = draw({ final_answer: JSON.stringify(output), output }, "workflow");
+    expect(page.host.querySelector("h1")?.textContent).toBe("Findings");
+    expect(page.host.querySelectorAll("table")).toHaveLength(1);
+    expect(page.links()).toContain("https://registry.example/1");
+    expect(page.times("The company is active and on no list.")).toBe(1);
+    expect(page.times("proceed")).toBe(1);
+    page.click(page.cites("[S1]")[0]!);
+    expect(scrolled.mock.calls[0]![0].textContent).toContain("Company record");
   });
 
   it("is drawn once when the record an answer ends in carries the words before it", () => {
