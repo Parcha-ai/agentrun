@@ -388,6 +388,32 @@ test("the harness keeps no spend path of its own: no dollar caps, journal ledger
   }
 });
 
+test('a refused beta is named in the log when it has the form of one, and only counted when it does not; the answer names neither', async () => {
+  const logged = [];
+  const proxy = await startModelProxy({ policy, model: 'claude-main', origin: 'https://provider.invalid', credential: () => 'provider-secret', hooks: { beforeRequest: async () => {}, afterRequest: async () => {} }, log: (message, detail) => logged.push({ message, ...detail }), fetch: async () => new Response('{}') }, 'session-key');
+  const post = async (beta) => (await fetch(`${proxy.url}/v1/messages?beta=true`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer session-key', 'anthropic-version': '2023-06-01', 'anthropic-beta': beta }, body: JSON.stringify(body()) })).text();
+  const long = `${'a'.repeat(60)}-2099-01-01`;
+  const cases = [
+    ['claude-code-20250219,made-up-2099-01-01', 'made-up-2099-01-01'],
+    ['made-up-20990101,other-2099-01-02', 'made-up-20990101, other-2099-01-02'],
+    ['sk-ant-api03-secret', '1 not named here'],
+    [`made-up-2099-01-01,Some Text,${long}`, 'made-up-2099-01-01, 2 not named here'],
+    [Array.from({ length: 10 }, (_, i) => `v${i}-2099-01-01`).join(','), `${Array.from({ length: 8 }, (_, i) => `v${i}-2099-01-01`).join(', ')}, 2 not named here`],
+  ];
+  try {
+    for (const [sent, named] of cases) {
+      const answer = await post(sent);
+      assert.equal(logged.at(-1).unlisted, named);
+      assert.doesNotMatch(answer, /2099|20990101|secret|Some Text/);
+    }
+    await post('');
+    await (await fetch(`${proxy.url}/v1/files`, { headers: { authorization: 'Bearer session-key' } })).text();
+    assert.equal('unlisted' in logged.at(-1), false, 'a refusal of another kind says nothing of it');
+  } finally {
+    await proxy.close();
+  }
+});
+
 test("a refusal never carries the request's content: a canary in every field and header is in no answer, report or error", async () => {
   const CANARY = 'CANARY-7f3a91';
   const logged = [];

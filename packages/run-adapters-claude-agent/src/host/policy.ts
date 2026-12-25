@@ -604,7 +604,7 @@ export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy
     header: (name, value) => {
       if (name !== "anthropic-beta") return value;
       const unknown = value.split(",").map((v) => v.trim()).filter((v) => v && !CLAUDE_BETAS.has(v) && !options.betas?.includes(v) && !(options.toolSearch === true && v === CLAUDE_TOOL_SEARCH_BETA));
-      if (unknown.length) refuse(403, "an anthropic-beta value is not one the pinned CLI sends");
+      if (unknown.length) throw new ProxyRefusal(403, "an anthropic-beta value is not one the pinned CLI sends", unknown);
       return value;
     },
     apply: (body, route, context) => applyAnthropic(body, route, options, context),
