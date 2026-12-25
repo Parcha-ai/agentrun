@@ -99,7 +99,7 @@ import { computerAsk as computerAskOf, COMPUTER_HANDOVER_KIND, holdFinishingIn }
 import { heldIn } from "./computer-held.js";
 import type { PendingAsk } from "./browser-person.js";
 import { approvalsOf, type Approvals } from "./approvals.js";
-import { type Command, endedReason, FINAL_STATES, type KeptListing, lastMessageId, type RunListing, type RunRow, stoppedByPerson, type Store } from "./store/store.js";
+import { type Command, FINAL_STATES, type KeptListing, lastMessageId, type RunListing, type RunRow, stopHolds, stoppedByPerson, type Store } from "./store/store.js";
 import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
 import { createHash } from "node:crypto";
 import type { RecordingView } from "./run-recordings.js";
@@ -888,7 +888,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   } : undefined;
   // A stop given as that end was committed is refused by it, though answered as having stopped: the run reads stopped, so no
   // host hands it a key on its own. A person's later message is newer than the stop.
-  const stopRefused = servedEnd?.modelKeySpent !== undefined && (await commandsNow()).findLast((command) => command.kind === "stop" || (command.kind === "steer" && !command.refused))?.refused === endedReason("stopped");
+  const stopRefused = servedEnd?.modelKeySpent !== undefined && stopHolds(await commandsNow());
   const holdEntries = records.entries.map(({ kind, data }) => ({ kind, data }));
   const holdFinishing = heldIn(holdEntries)?.state === "ended" || holdFinishingIn(holdEntries);
   // A turn's hold lasts until the next turn starts or the run ends: a message that reopens an ended run is not answered by

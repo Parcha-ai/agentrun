@@ -38,6 +38,12 @@ export function endedReason(state: FinalRunState): string {
   return `the run ${how} before this command was taken`;
 }
 
+/** Whether a person's stop is a run's newest word, of its commands oldest first: a stop refused by the stop, with no
+ *  message after it that still stands. The one test of it, the read's (store-view.ts) and the store's. */
+export function stopHolds(commands: readonly { readonly kind: string; readonly refused?: string | null }[]): boolean {
+  return commands.findLast((command) => command.kind === "stop" || (command.kind === "steer" && !command.refused))?.refused === endedReason("stopped");
+}
+
 /** Why a person's message is withdrawn by a stop given before its turn began (run-patch.ts refuseLeftovers): it did not run,
  *  and the person may send it again. */
 export const WITHDRAWN_BY_STOP = "the run was stopped before this message was taken, so it did not run: send it again";

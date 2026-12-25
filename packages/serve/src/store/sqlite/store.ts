@@ -41,7 +41,7 @@ import {
   type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type ComputerOwedRow, type OwedPrice, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
   OBSERVATION_MEASUREMENT_PREFIX, type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
   DRAIN_HAND_BACK_HELD_MS, KEPT_PREFIX, RUNNER_ROWS_KEPT_MS, RUNNER_STALE_MS, type RunnerRow, type Runners, tombstoneMetrics,
-  type RenewResult, agentComputerHoldKey, agentComputerRecordKey, endedReason,
+  type RenewResult, agentComputerHoldKey, agentComputerRecordKey, endedReason, stopHolds,
 } from "../store.js";
 import { dropToolContent, toolAdmissions } from "../tool-admission.js";
 import { replayRecords } from "../replay-records.js";
@@ -1098,11 +1098,9 @@ function readOnly(tx: Tx): Tx {
   };
 }
 
-/** Whether a person's stop is the run's newest word as the read takes it (store-view.ts): a stop refused by the stop,
- *  with no message after it that still stands. */
-async function stopHolds(tx: Pick<StoreConnection, "get">, runId: string): Promise<boolean> {
-  const newest = await tx.get<{ refused: string | null }>("SELECT refused FROM commands WHERE run_id = ? AND (kind = 'stop' OR (kind = 'steer' AND refused IS NULL)) ORDER BY id DESC LIMIT 1", runId);
-  return newest?.refused === endedReason("stopped");
+/** stopHolds over run `runId`'s commands as `tx` reads them. */
+async function stopHeld(tx: Pick<StoreConnection, "all">, runId: string): Promise<boolean> {
+  return stopHolds(await tx.all<{ kind: string; refused: string | null }>("SELECT kind, refused FROM commands WHERE run_id = ? AND kind IN ('stop', 'steer') ORDER BY id", runId));
 }
 
 /** The Store over `connection`, on whichever database it is (SQLite here, Postgres in postgres/store.ts), on the store's
@@ -2653,7 +2651,7 @@ class SqliteStore implements Store, LeaseStore {
           const head = await readUsageHead(tx, runId);
           await refuseMovedOn(tx, runId, afterMessageId);
           // A stop kept on a waiting run (stopKeyWait) since the event was read holds: no firing opens it.
-          if (firing && await stopHolds(tx, runId)) throw new RunStopped(runId);
+          if (firing && await stopHeld(tx, runId)) throw new RunStopped(runId);
           // The one door every reopen goes through, a grade's, a trigger's and an attached client's with a message's.
           if (!launchSealed && JSON.parse((await tx.get<{ body: string }>("SELECT body FROM run_launch WHERE run_id = ?", runId))?.body ?? "null")?.on_model_key_spent === "wait") throw new RunKeyNeeded();
           // Only the grading service supplies feedbackEpoch. Its steer continues the
@@ -2723,7 +2721,7 @@ class SqliteStore implements Store, LeaseStore {
           await lockCommandsOf(tx, runId);
           if (!(await tx.get(`SELECT 1 FROM runs WHERE id = ? AND ${idleStoppedTurn}`, runId))) return undefined;
           if (await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'steer' AND id > ?", runId, after)) return undefined;
-          if (await stopHolds(tx, runId)) return false;
+          if (await stopHeld(tx, runId)) return false;
           const written = now();
           await tx.run("INSERT INTO commands (run_id, kind, body, created_at, taken_at, refused) VALUES (?, 'stop', ?, ?, ?, ?)", runId, json(body), written, written, endedReason("stopped"));
           // As cancelStopped's: the row's state does not move, so the change the followers read it again by is written here.

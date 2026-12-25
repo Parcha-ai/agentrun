@@ -404,12 +404,16 @@ test("a stop written between a host event's read and its write refuses the event
   const at = await conversationRun(t, { server: { beforeSubmit: seam.beforeSubmit } });
   assert.equal((await at.event(at, "Second.")).status, "sent");
   const before = await at.written();
+  const sealed = async () => (await at.store.runs.launch(at.runId)).sealed;
+  const kept = await sealed();
   seam.arm(at);
   const refused = await at.deliver(KEY_TWO);
-  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.message], [409, "not_continuable", STOPPED_EVENT], JSON.stringify(refused.body));
+  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.message, refused.body.error?.retryable], [409, "not_continuable", STOPPED_EVENT, false], JSON.stringify(refused.body));
+  assert.deepEqual(await sealed(), kept, "no launch secret of the refused delivery is kept");
   const run = (await at.api("GET", `/runs/${at.runId}`)).body;
   assert.deepEqual([run.status, run.pending?.kind, await at.written(), at.posts().length], ["input_required", "stopped", before + 1, 1], "the stop alone is written, and nothing is asked");
-  assert.equal((await at.deliver(KEY_TWO)).status, 422, "the firing is settled");
+  const again = await at.deliver(KEY_TWO);
+  assert.deepEqual([again.status, again.body.error?.message.includes(`is skipped (${STOPPED_EVENT})`)], [422, true], JSON.stringify(again.body));
   assert.equal((await at.api("POST", `/runs/${at.runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
   const done = await at.settle(at.runId, () => at.posts().length === 2);
   assert.deepEqual([done.status, at.posts().length], ["completed", 2], JSON.stringify(done));
@@ -427,6 +431,21 @@ test("a stop written between the install's event's read and its write skips the 
   const fired = await at.event(next, "Second.");
   assert.deepEqual([fired.status, fired.reason], ["skipped", STOPPED_EVENT], JSON.stringify(fired));
   assert.deepEqual([(await next.store.commands(at.runId, 0)).length, (await next.api("GET", `/runs/${at.runId}`)).body.pending?.kind, at.posts().length], [before + 1, "stopped", 1]);
+});
+
+test("a person's message with a new key that a stop lands under still opens the waiting run, once", { timeout: 200_000 }, async (t) => {
+  const seam = stopBetween();
+  const at = await conversationRun(t, { server: { beforeSubmit: seam.beforeSubmit } });
+  const before = await at.written();
+  seam.arm(at);
+  const sent = await at.api("POST", `/runs/${at.runId}/messages`, { content: "Go on.", model_key: KEY_TWO });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const done = await at.settle(at.runId, () => at.posts().length === 2);
+  assert.deepEqual([done.status, done.pending], ["completed", null], JSON.stringify(done));
+  const beats = at.runnerBeats();
+  await until(() => at.runnerBeats() >= beats + 20, "the runner looked again");
+  const rows = (await at.store.commands(at.runId, 0)).slice(before).map((row) => row.kind);
+  assert.deepEqual([rows, at.posts().length], [["stop", "steer"], 2], "the stop first, then one message, asked once");
 });
 
 test("a stop of a run waiting on its key outlives its server, and the install's own event is skipped in words", { timeout: 200_000 }, async (t) => {
