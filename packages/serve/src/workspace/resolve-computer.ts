@@ -41,7 +41,7 @@ import type { Recording, RecordWatch } from "../computer-record.js";
 import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
 import { within } from "./computer-reconnect.js";
-import { emptyMeta, FINAL_SYNC_MS, finalSyncWords, type FolderStore, finalGuarded, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordMetaOnDisk, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { COPY_SAY_MS, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncWords, type FolderStore, finalGuarded, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { stderrLog } from "./computer-intervals.js";
@@ -440,8 +440,10 @@ export type ResolvedComputer = {
    *  `lazy`: a sandbox not taken back from the park is made at the run's first call of it (ClaimSide.launch's `lazy`),
    *  its folder's steps then, in the same words; until it is made, its sync and release do nothing. `metaOnDisk`: the
    *  disk runs commands (a Mode 2 region with serverless exec), so an Archil mount's release records the folder's modes
-   *  and links on the disk once the computer is let go (recordMetaOnDisk), not through the computer before. */
-  start(run: { readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly lazy?: true; readonly metaOnDisk?: true; readonly signal?: AbortSignal }): Promise<StartedComputer>;
+   *  and links on the disk once the computer is let go (recordMetaOnDisk), not through the computer before.
+   *  `copyBounds`: how long the release waits for a last copy it makes itself (default releaseCopy's). `copyLost`: told of
+   *  one that did not land. */
+  start(run: { readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly lazy?: true; readonly metaOnDisk?: true; readonly signal?: AbortSignal; readonly copyBounds?: ReleaseCopyBounds; readonly copyLost?: CopyLost }): Promise<StartedComputer>;
 };
 
 const SETTINGS = "Settings → Computers";
@@ -709,7 +711,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
     provider: entry.id,
     ...(folder ? { folder } : {}),
     ports,
-    async start({ workspace, check, store: disk, held, tell, lazy, metaOnDisk, signal }) {
+    async start({ workspace, check, store: disk, held, tell, lazy, metaOnDisk, signal, copyBounds, copyLost }) {
       // A failure at the start, after `lead`: serve's own words as they are; a provider's (the computer's, or the run's
       // disk's, Archil) in serve's sentence for its class, the provider's own words on one log line with the run's id and
       // `site`, the provider's keys cut from it.
@@ -912,16 +914,19 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         moves: () => held.moves ?? 0,
         async release() {
           if (guarded.made()) return launched.release();
-          // One still on its way is waited for, while its computer answers: a connection that is cut has the final sync's
-          // bound to come back in, never a call's longer wait.
-          const final = guarded.final();
-          let synced = await within(final, [], FINAL_SYNC_MS);
-          while (synced === undefined) synced = launched.cut?.() ? { ok: false, error: { code: "timeout", message: "the connection to the computer did not come back in time" } } : await within(final, [], FINAL_SYNC_MS);
+          // Waited for as the hook's copy is (releaseCopy): one that stands still, or never ends, is given up.
+          const { synced, lateMs } = await releaseCopy(guarded.final(), () => held.moves ?? 0, () => launched.cut?.() === true, copyBounds);
           // Said on the runner's log as an alert before the computer goes, so a delete that fails too still leaves it: the
-          // run's end is written before this release, so the run reads as ended while writes since its last sync may be
-          // lost. Ids and a code alone.
-          if (!synced.ok) told.log(logLine("final_sync_failed", { run: told.runId, provider: entry.id, level: "error", code: synced.error.code }));
-          await launched.release();
+          // run's end may be written before this release, so the run reads as ended while writes since its last sync may be
+          // lost. Ids and a code alone. Said on the run too, where the caller can (copyLost); the delete never waits on it.
+          const code = synced.ok ? undefined : String(synced.error.code);
+          if (code !== undefined) told.log(logLine("final_sync_failed", { run: told.runId, provider: entry.id, level: "error", code, ...(lateMs === undefined ? {} : { deadline_ms: lateMs }) }));
+          const said = code === undefined || !copyLost ? undefined : Promise.resolve().then(() => copyLost({ code, ...(lateMs === undefined ? {} : { late: true as const }) }, entry.id, lateMs ?? FINAL_SYNC_MS)).catch(() => told.log(logLine("final_sync_note_failed", { run: told.runId, level: "warn" })));
+          try {
+            await launched.release();
+          } finally {
+            if (said) await within(said, [], copyBounds?.sayMs ?? COPY_SAY_MS);
+          }
           if (!synced.ok) throw new Error(finalSyncWords(synced.error.message));
         },
       };

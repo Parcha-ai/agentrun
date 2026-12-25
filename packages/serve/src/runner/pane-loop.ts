@@ -85,6 +85,8 @@ import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOU
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
+import { sayLost } from "./final-sync.js";
+import type { LostCopy } from "../workspace/synced-folder.js";
 import { paneGetsOperatorToken, runOperatorGithub } from "./operator-github.js";
 import { withRunToken } from "../onepassword/run-token.js";
 import { commandGrantsAllowed } from "./run-env.js";
@@ -301,6 +303,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // Entries of `kind`, each of `datas`, in one commit (commitEntries).
           const appendAll = (kind: string, datas: readonly unknown[], patch?: RunPatch, take?: number) => commitEntries(datas.map((data) => ({ kind, data })), patch, take);
           const append = (kind: string, data: unknown, patch?: RunPatch, take?: number) => appendAll(kind, [data], patch, take);
+          // What a headless run commits on its root through its Harness, in the pane's journal.
+          const onRoot = { commit: ((change: (tx: unknown) => Promise<unknown>) => change({ appendEntry: async (_conversation: number, entry: { kind: string; data: unknown }) => void (await append(entry.kind, entry.data)) })) as never };
           const interrupted = () => deps.signal.aborted || stop.snapshot.reason?.kind === "claim-lost" || stop.snapshot.reason?.kind === "shutdown";
           const previous = await journalEntries(journal, ctx);
           if (previous.some((e) => e.kind === KINDS.end)) return { state: "ended" as const };
@@ -602,7 +606,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               const computer = await host.computerForClaim(
                 { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
                 host.store,
-                { ...host.computerDeps, mode, noExec, settings: withArchilRegion(host.computerDeps?.settings, archil, claimArchilEnv(host.env)), workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, compute: { ledger: boxPaid.ledger, env: host.env }, ...(archil ? archilMount(archil) : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}) } as never,
+                { ...host.computerDeps, mode, noExec, settings: withArchilRegion(host.computerDeps?.settings, archil, claimArchilEnv(host.env)), workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, compute: { ledger: boxPaid.ledger, env: host.env }, ...(archil ? archilMount(archil) : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}), releaseCopy: { ...host.computerDeps?.releaseCopy, held: (ms: number) => deps.releaseHeld?.(ms) }, onCopyLost: (lost: LostCopy, provider: string, deadlineMs: number) => sayLost(lost, provider, deadlineMs, onRoot) } as never,
               );
               boxClaims.push(computer);
               const box = computer.computer;
@@ -717,7 +721,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   grants,
                   ...(launch.paneMcpPin ? { paneMcpPin: launch.paneMcpPin } : {}),
                   // The gateway's one record on the run's root (an unpriced call's "not metered") goes in the pane's journal.
-                  harness: { commit: ((change: (tx: unknown) => Promise<unknown>) => change({ appendEntry: async (_conversation: number, entry: { kind: string; data: unknown }) => void (await append(entry.kind, entry.data)) })) as never },
+                  harness: onRoot,
                   toolSettings: body0.toolSettings,
                   work: async () => ws.workspace,
                   launchInput: launch.input,

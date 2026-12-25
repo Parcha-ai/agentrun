@@ -4,6 +4,7 @@
 //
 // The integration tests run the real runner and store with a stand-in app-server (fixtures/fake-codex-app-server.mjs)
 // and a stand-in sandbox: a computer client whose processes run on this machine. Nothing is rented or downloaded.
+import { folderSyncFailedOf } from "../dist/run-view.js";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
@@ -531,7 +532,7 @@ test("the bridge sends the frames that came while a write was on its way in one 
  *  `releaseWaits`: each release, once begun (counted in `releasing`), ends when that promise does, as a vendor's delete
  *  that takes its time (Archil's, about 30 s). `intervals`: each sandbox's interval written as the claim's provider
  *  writes it (computer-intervals.ts): opened at its create, ended when its delete answers ok, at the release's end. */
-function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) {
+function localSandbox({ releaseWaits, intervals, metered = false, every, copyLost } = {}) {
   const procs = new Map();
   let next = 0;
   const made = { count: 0, releasing: 0, released: 0, started: [], startNow: [], workspaces: [], settings: [], lost: [] };
@@ -571,6 +572,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
     made.workspaces.push(localFolderOf(deps.workspace));
     // The provider settings it was made with (Archil's region among them in Mode 2).
     made.settings.push(deps.settings);
+    // `copyLost`: the release gave up its own last copy of the folder (synced-folder.ts releaseCopy).
     // What the claim tells when its provider is found to have lost the sandbox (computer-for-claim.ts onLost).
     made.lost.push(deps.onLost);
     // Whether what the claim holds (its Archil keys, its signal) was still held when the sandbox was let go.
@@ -580,13 +582,13 @@ function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) 
     // `metered`: its time metered as computer-for-claim.ts meters a computer it makes, on the ledger the pane handed.
     const meter = metered && deps.compute ? computeMeter({ env: deps.compute.env, ledger: deps.compute.ledger, runId: RUN, ...(intervals ? { booked: intervals.booked, owed: intervals.owed } : {}), ...(every ? { every } : {}) }) : undefined;
     meter?.start("archil", id, figures);
-    return { computer: { kind: "sandbox", computer: { client } }, ...(meter ? { settle: () => meter.stopAll() } : {}), release: async () => { made.releasing += 1; await releaseWaits; await meter?.stop("archil", id); await intervals?.ended("archil", id); made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
+    return { computer: { kind: "sandbox", computer: { client } }, ...(meter ? { settle: () => meter.stopAll() } : {}), release: async () => { made.releasing += 1; if (copyLost) { deps.releaseCopy.held(copyLost.held); await deps.onCopyLost({ code: "timeout", late: true }, "daytona", copyLost.waitedMs); } await releaseWaits; await meter?.stop("archil", id); await intervals?.ended("archil", id); made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
   };
   return { computerForClaim, made };
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, layerMs, primeMs, launched = {}, hosted = {}, setup, workspace, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, chargedBy, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started, unheard = false, handed } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, layerMs, primeMs, launched = {}, hosted = {}, setup, workspace, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, isolation, hostEnv = {}, answer, chargedBy, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every, started, unheard = false, handed, copyLost } = {}) {
   const dir = started?.data ?? scratch(t, "pane-run");
   const server = started?.store ?? await storeOpen({ dataDir: dir, role: "server" });
   const store = await storeOpen({ dataDir: dir, role: "runner" });
@@ -628,7 +630,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, layerM
   const origin = `http://127.0.0.1:${gw.address().port}`;
   const route = { provider: { api: "openai-responses", origin, credential: async () => "not-a-secret" }, model: "gpt-5.4-mini", ...(chargedBy && { chargedBy }), outputCeiling, cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 0 }, price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6 };
 
-  const sandbox = localSandbox({ releaseWaits, metered, every, ...(intervals ? { intervals: intervalWrites(store) } : {}) });
+  const sandbox = localSandbox({ ...(copyLost ? { copyLost } : {}), releaseWaits, metered, every, ...(intervals ? { intervals: intervalWrites(store) } : {}) });
   const logged = [];
   const host = {
     serverFacts: () => ({ host: "127.0.0.1" }),
@@ -942,6 +944,19 @@ test("a person's stop ends a pane's run without waiting on its sandbox's release
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.deepEqual([sandbox.made.releasing, sandbox.made.released, sandbox.made.count], [1, 1, 1], "one sandbox, let go once");
   assert.doesNotMatch(said(), /release failed/);
+});
+
+for (const [how, end] of [["a person's stop, the end already written", "stopped"], ["its idle time", "parked"]]) test(`a pane whose sandbox's release gave up the last copy of its folder says so on the run, and the run still ends (${how})`, { timeout: 120_000 }, async (t) => {
+  const { server, sandbox, logged, entries } = await paneRun(t, { copyLost: { waitedMs: 45_000, held: 30_000 }, ...(end === "parked" ? { idleMs: 300 } : {}) });
+  const said = () => logged.join("\n");
+  assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
+  await until(() => sandbox.made.count === 1, `the session's sandbox made: ${said()}`);
+  if (end === "stopped") await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === end, `the run reads ${end}: ${said()}`);
+  await until(() => sandbox.made.released === 1, `the release ends: ${said()}`);
+  const failed = folderSyncFailedOf(await entries());
+  assert.deepEqual([failed?.reason, failed?.message], ["timeout", "The run's final sync did not finish within 45 s, so files written in its computer since the last sync may be missing from the run's folder."]);
+  assert.equal((await server.runs.get(RUN)).state, end, "the note changes nothing of the run's state");
 });
 
 for (const [where, ownProcesses] of [["in its runner", false], ["in a process of its own", true]]) test(`a pane's sandbox time is booked on the run's ledger at its provider's price, as a headless run's computer time is (${where}): Archil's list price, its usage lines priced, its interval's booked time counted, and the run's end cost holding it`, { timeout: 120_000 }, async (t) => {
