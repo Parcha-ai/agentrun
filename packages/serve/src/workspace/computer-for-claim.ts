@@ -102,7 +102,7 @@ import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js"
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
 import { logLine } from "../print.js";
 import { comeBack, type Ended, type Line, lineOf, RECONNECT, type ReconnectBounds, type Tried, within } from "./computer-reconnect.js";
-import { claimHolds, FINAL_SYNC_MS, fencedStore, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, finalSyncFailedLine, type LostCopy, lostWithin } from "./synced-folder.js";
+import { claimHolds, type CopyLost, FINAL_SYNC_MS, fencedStore, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, finalSyncFailedLine, type LostCopy, lostWithin, type ReleaseCopyBounds } from "./synced-folder.js";
 import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, redactedProviderText, reworded } from "./provider-error-words.js";
 import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
 import { redactSecrets } from "../redact/secrets.js";
@@ -295,6 +295,11 @@ export interface ComputerForClaimDeps {
   /** How long a sandbox whose connection died is waited for before it is given up (computer-reconnect.ts). Default
    *  RECONNECT. */
   readonly reconnect?: ReconnectBounds;
+  /** How long the release waits for a last copy of a synced folder it makes itself. Default releaseCopy's
+   *  (synced-folder.ts). */
+  readonly releaseCopy?: ReleaseCopyBounds;
+  /** Told of such a copy that did not land (synced-folder.ts CopyLost). Absent: the log line alone says it. */
+  readonly onCopyLost?: CopyLost;
   /** Stops the run for good in `words`, from any caller (paid-calls.ts stopRunWith over the run's ledger's pause): how a
    *  loss past `recreates` ends the run, whoever's call found it (the owner's computer channel too). Absent: the ledger
    *  of the tool call that found it (stopRun), and a loss found outside one stops nothing. */
@@ -2931,7 +2936,7 @@ export async function computerForClaim(
   try {
     // The mount check carries the claim's epoch (a disk read-back under another epoch is refused) unless it names one.
     const disk = diskOf();
-    started = await resolved.start({ workspace: deps.workspace, check: { ...deps.check, epoch: deps.check.epoch ?? launch.epoch }, ...(disk ? { store: disk } : {}), held: folderHeld, tell, ...(lazy ? { lazy: true as const } : {}), ...(deps.mode === 2 && deps.noExec === undefined ? { metaOnDisk: true as const } : {}), ...(deps.signal ? { signal: deps.signal } : {}) });
+    started = await resolved.start({ workspace: deps.workspace, check: { ...deps.check, epoch: deps.check.epoch ?? launch.epoch }, ...(disk ? { store: disk } : {}), held: folderHeld, tell, ...(lazy ? { lazy: true as const } : {}), ...(deps.mode === 2 && deps.noExec === undefined ? { metaOnDisk: true as const } : {}), ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.releaseCopy ? { copyBounds: deps.releaseCopy } : {}), ...(deps.onCopyLost ? { copyLost: deps.onCopyLost } : {}) });
   } catch (error) {
     await startFailed(error);
     throw error;

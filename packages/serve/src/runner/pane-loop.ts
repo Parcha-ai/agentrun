@@ -22,7 +22,7 @@ import { BUDGET_EXHAUSTED, turnAdmission } from "./turn-limits.js";
 import { auditData } from "../onepassword/audit.js";
 import { leaseFor } from "../onepassword/lease.js";
 import { paneSecrets } from "../onepassword/pane-secrets.js";
-import { HOST_PHASE, MODEL_REQUEST_UNSENT, SECRET_AUDIT } from "../timeline/index.js";
+import { FOLDER_SYNC_FAILED, HOST_PHASE, MODEL_REQUEST_UNSENT, SECRET_AUDIT } from "../timeline/index.js";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
@@ -85,6 +85,9 @@ import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOU
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
+import { lostNote } from "./final-sync.js";
+import { isFenced } from "./store-port.js";
+import type { LostCopy } from "../workspace/synced-folder.js";
 import { paneGetsOperatorToken, runOperatorGithub } from "./operator-github.js";
 import { withRunToken } from "../onepassword/run-token.js";
 import { commandGrantsAllowed } from "./run-env.js";
@@ -301,6 +304,17 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // Entries of `kind`, each of `datas`, in one commit (commitEntries).
           const appendAll = (kind: string, datas: readonly unknown[], patch?: RunPatch, take?: number) => commitEntries(datas.map((data) => ({ kind, data })), patch, take);
           const append = (kind: string, data: unknown, patch?: RunPatch, take?: number) => appendAll(kind, [data], patch, take);
+          // Its sandbox's release gave up the folder's last copy: said on the run's root, under the claim. A person's stop
+          // writes the run's end before that release ends, and the end lets the claim go, so the note then goes in at that
+          // end (copyLostAfterEnd: this entry alone, and never once the run was claimed again).
+          const sayCopyLost = async (lost: LostCopy, provider: string, deadlineMs: number): Promise<void> => {
+            const note = lostNote(lost, provider, deadlineMs);
+            try {
+              await append(FOLDER_SYNC_FAILED, note);
+            } catch (error) {
+              if (!isFenced(error) || !(await host.store.runs.copyLostAfterEnd(claim, note))) throw error;
+            }
+          };
           const interrupted = () => deps.signal.aborted || stop.snapshot.reason?.kind === "claim-lost" || stop.snapshot.reason?.kind === "shutdown";
           const previous = await journalEntries(journal, ctx);
           if (previous.some((e) => e.kind === KINDS.end)) return { state: "ended" as const };
@@ -602,7 +616,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               const computer = await host.computerForClaim(
                 { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
                 host.store,
-                { ...host.computerDeps, mode, noExec, settings: withArchilRegion(host.computerDeps?.settings, archil, claimArchilEnv(host.env)), workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, compute: { ledger: boxPaid.ledger, env: host.env }, ...(archil ? archilMount(archil) : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}) } as never,
+                { ...host.computerDeps, mode, noExec, settings: withArchilRegion(host.computerDeps?.settings, archil, claimArchilEnv(host.env)), workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, compute: { ledger: boxPaid.ledger, env: host.env }, ...(archil ? archilMount(archil) : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}), releaseCopy: { ...host.computerDeps?.releaseCopy, held: (ms: number) => deps.releaseHeld?.(ms) }, onCopyLost: sayCopyLost } as never,
               );
               boxClaims.push(computer);
               const box = computer.computer;
