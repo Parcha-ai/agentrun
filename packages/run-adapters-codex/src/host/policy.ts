@@ -34,7 +34,7 @@
 // one it billed is bounded by that bill and the bytes it appends, when that is lower (`responsesInputAfter`).
 import type { IncomingHttpHeaders } from "node:http";
 import { catalogParameters } from "../schema.js";
-import { lostScript } from "../scripts.js";
+import { HELD_MOST, heldScript, isHeld, lostScript } from "../scripts.js";
 import { isCatalogWire, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
 import { addResponsesNote, fitResponsesBody, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesContentTokens, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, type ModelProxyOptions, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
@@ -354,25 +354,72 @@ function statusText(item: Record<string, unknown>): string {
   return isPlain(first) && typeof first.text === "string" ? first.text : "";
 }
 
-/** Whether a script of code mode is still running, from the request's input alone: an `exec` whose output said "Script running
- *  with cell ID N" (it yielded and went on), and no later `wait` on N whose output says the script ended. */
-function cellRunning(input: readonly unknown[]): boolean {
+/** What a session's proxy keeps of one thread's scripts: `lost`, the execs that yielded under an earlier Codex, and `live`,
+ *  the cells that ran when the thread last asked. */
+type ThreadScripts = { lost: ReadonlySet<string>; live: ReadonlySet<string> };
+/** The cell of a script still running, and how many scripts were held (heldScript) since a script began to run. */
+type Running = { cell: string; held: number };
+
+/** The execs of the input whose output said "Script running with cell ID N" (they yielded and went on), each with its cell. */
+function yieldedExecs(input: readonly unknown[]): Map<string, string> {
   const execs = new Set<string>();
-  const waits = new Map<string, string>();
-  const cells = new Set<string>();
+  const cells = new Map<string, string>();
   for (const item of input) {
     if (!isPlain(item) || typeof item.call_id !== "string") continue;
-    const running = /^Script running with cell ID (\S+)/.exec(statusText(item));
     if (item.type === "custom_tool_call" && item.name === "exec") execs.add(item.call_id);
-    else if (item.type === "custom_tool_call_output" && execs.has(item.call_id) && running) cells.add(running[1]!);
+    const cell = item.type === "custom_tool_call_output" && execs.has(item.call_id) ? RUNNING_CELL.exec(statusText(item))?.[1] : undefined;
+    if (cell !== undefined) cells.set(item.call_id, cell);
+  }
+  return cells;
+}
+const RUNNING_CELL = /^Script running with cell ID (\S+)/;
+
+/** The code-mode script of a thread that still runs: one that yielded, with no later `wait` on its cell whose output says it
+ *  ended. Read from the request's input and from what the thread's requests before it showed (`before`): a script that
+ *  yielded in the first of them ran under a Codex that is gone (one proxy serves one Codex) and runs no more, and one whose
+ *  lines Codex summed up meanwhile is in the input no longer and runs still. */
+function cellRunning(input: readonly unknown[], before: ThreadScripts | undefined): { running: Running | undefined; now: ThreadScripts } {
+  const yielded = yieldedExecs(input);
+  if (!before) return { running: undefined, now: { lost: new Set(yielded.keys()), live: new Set() } };
+  for (const exec of before.lost) yielded.delete(exec);
+  const shown = new Set(yielded.values());
+  const cells = new Set([...before.live].filter((cell) => !shown.has(cell)));
+  const waits = new Map<string, string>();
+  let held = 0;
+  for (const item of input) {
+    if (!isPlain(item) || typeof item.call_id !== "string") continue;
+    if (cells.size === 0) held = 0;
+    if (item.type === "custom_tool_call" && item.name === "exec" && isHeld(item.input)) held += 1;
+    else if (item.type === "custom_tool_call_output" && yielded.has(item.call_id) && item.name === undefined) cells.add(yielded.get(item.call_id)!);
     else if (item.type === "function_call" && item.name === "wait" && typeof item.arguments === "string") {
       try {
         const cell = (JSON.parse(item.arguments) as { cell_id?: unknown }).cell_id;
         if (cell !== undefined) waits.set(item.call_id, String(cell));
       } catch {}
-    } else if (item.type === "function_call_output" && waits.has(item.call_id) && !running) cells.delete(waits.get(item.call_id)!);
+    } else if (item.type === "function_call_output" && waits.has(item.call_id) && !RUNNING_CELL.test(statusText(item))) cells.delete(waits.get(item.call_id)!);
   }
-  return cells.size > 0;
+  const cell = [...cells].at(-1);
+  return { running: cell === undefined ? undefined : { cell, held }, now: { lost: before.lost, live: cells } };
+}
+
+/** Changes an answer given while the script in `cell` runs: each `exec` of the model's carries heldScript's words in place of
+ *  its script, in every event that holds one, before Codex has any of it. An event that names a script and cannot be read
+ *  throws, which ends the answer. */
+function holdScripts(cell: string): (data: string) => string | undefined {
+  const words = heldScript(cell);
+  const hold = (item: unknown): unknown => (isPlain(item) && item.type === "custom_tool_call" && item.name === "exec" ? { ...item, input: words } : item);
+  return (data) => {
+    // Most events are words: one with no script's type, nor a letter written as an escape, is passed unread.
+    if (!/custom_tool_call|\\u/.test(data)) return undefined;
+    const event = JSON.parse(data) as unknown;
+    if (!isPlain(event)) return undefined;
+    // A piece of a script's text, and its text whole: Codex reads the script from its item. No custom tool but exec is offered.
+    if (event.type === "response.custom_tool_call_input.delta") return JSON.stringify({ ...event, delta: "" });
+    if (event.type === "response.custom_tool_call_input.done") return JSON.stringify({ ...event, input: words });
+    if (isPlain(event.item)) return JSON.stringify({ ...event, item: hold(event.item) });
+    if (isPlain(event.response) && Array.isArray(event.response.output)) return JSON.stringify({ ...event, response: { ...event.response, output: event.response.output.map(hold) } });
+    return undefined;
+  };
 }
 
 /** The request's input with the answers of Codex's that lost a script (scripts.ts lostScript: its runtime ended while it ran) in
@@ -476,7 +523,8 @@ function watchResponse(announce: NonNullable<CodexPolicyOptions["announce"]>): {
       return;
     }
     const item = isPlain(event) && event.type === "response.output_item.done" && isPlain(event.item) ? event.item : undefined;
-    if (item?.type === "custom_tool_call" && item.name === "exec" && typeof item.call_id === "string") announce.exec(item.call_id, typeof item.input === "string" ? item.input : "");
+    // A script held (holdScripts) is none of the model's that runs: no nested call is ever its.
+    if (item?.type === "custom_tool_call" && item.name === "exec" && typeof item.call_id === "string" && !isHeld(item.input)) announce.exec(item.call_id, typeof item.input === "string" ? item.input : "");
   };
   const endLine = () => {
     const done = line;
@@ -570,6 +618,9 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     if (usage && body && !offered) return { ...usage, webSearches: 0 };
     return usage && { ...usage, webSearches: webSearchesOf(text) ?? null };
   } : usageOf;
+  // Each thread's scripts, by the id Codex names it by, and the cell that ran when a request was asked.
+  const scripts = new Map<string, ThreadScripts>();
+  const runningAt = new WeakMap<ProxyRequestContext, string>();
   return {
     id: "codex",
     routes: CODEX_RESPONSES_ROUTES,
@@ -599,6 +650,10 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       const announce = announceTo(thread);
       return announce && watchResponse(announce);
     } : undefined,
+    rewrite(context) {
+      const cell = runningAt.get(context);
+      return cell === undefined ? undefined : holdScripts(cell);
+    },
     unwatched: options.announce ? (thread?: string) => announceTo(thread)?.failed() : undefined,
     modelOf: (body) => (typeof body.model === "string" ? body.model : undefined),
     // Codex resends its whole conversation; a long run's earlier reasoning and images grow it past the proxy's bound
@@ -636,6 +691,15 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     } : responsesInputOverhead,
   };
 
+  /** The script that runs in the thread a request of Codex's is asked in; a request of the host's own is in none. */
+  function runningIn(input: readonly unknown[], context: ProxyRequestContext | undefined): Running | undefined {
+    if (context === undefined || context.host !== undefined) return undefined;
+    const thread = String(context.headers?.["thread-id"] ?? "");
+    const { running, now } = cellRunning(input, scripts.get(thread));
+    scripts.set(thread, now);
+    if (running) runningAt.set(context, running.cell);
+    return running;
+  }
   function announceTo(thread: string | undefined): Announce | undefined {
     return thread === undefined ? options.announce : options.announceIn?.(thread);
   }
@@ -676,9 +740,12 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
         ? { ...item, tools: item.tools.map(catalogOffer) } : item);
     }
     if (Array.isArray(out.input)) out.input = lostScriptsTold(out.input);
+    const running = Array.isArray(out.input) ? runningIn(out.input, context) : undefined;
     if (Array.isArray(out.input) && out.input.some((item) => isPlain(item) && item.type === "additional_tools")) {
-      // While a script that yielded still runs, the model is offered `wait` and not `exec`: one script is live at a time.
-      const offerExec = !cellRunning(out.input);
+      // One script is live at a time. While one that yielded still runs, `exec` stays offered, as the tools open the request
+      // and a provider's cache is lost from the first thing that changes; one the model writes then is held (`rewrite`). A
+      // model that keeps writing them is offered `wait` alone until the script ends.
+      const offerExec = running === undefined || running.held < HELD_MOST;
       out.input = out.input.map((item) => codeModeCarrier(item, offerExec, options.subagents === true || (options.collaboration === true && !child))).filter((item) => item !== undefined);
       // One `exec` is open at a time (the session's barrier for a code-mode call rests on it): a request with code mode in
       // its history is always sent with parallel calls off. Codex asks for them when it resumes such a thread on a model its

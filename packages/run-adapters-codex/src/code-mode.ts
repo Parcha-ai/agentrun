@@ -292,6 +292,7 @@ export function codeMode(deps: CodeModeDeps) {
     const said = scripts.note(line);
     if (said?.kind === "finished") endRow(said.exec, said.output, said.failed);
   }
+  scripts.restored();
   /** The host's row of the `exec` `exec`, opened once with its script (`{ script }`, as codemode's own input is held), from
    *  its rollout line or, before that line is in the rollout, from the proxy's announcement. */
   const openRow = (exec: string, input: string | undefined): Promise<void> => {
