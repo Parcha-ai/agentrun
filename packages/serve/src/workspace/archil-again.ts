@@ -188,9 +188,11 @@ export async function firstWriteAgain<T>(write: () => Promise<T>, options: First
     } catch (error) {
       const wait = archilPassing(error) ? againAfter(error, tries, backoff) : undefined;
       if (wait === undefined) throw error;
-      const over = Date.now() + wait >= began + budgetMs;
+      const past = (ms: number) => Date.now() + ms >= began + budgetMs;
+      const over = past(wait);
       if (!over) await sleep(wait, undefined, signal ? { signal } : {}).catch(() => undefined);
-      if (over || signal?.aborted) throw storageUnavailable(error as WorkspaceError, tries, Date.now() - began);
+      // Read again after the pause: a busy process wakes late, and a try never starts past the budget.
+      if (over || past(0) || signal?.aborted) throw storageUnavailable(error as WorkspaceError, tries, Date.now() - began);
     }
   }
 }
