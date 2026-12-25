@@ -889,6 +889,10 @@ for (const approve of [true, "deny", "stop"]) test(`learned_workflow set to ask:
   t.diagnostic(JSON.stringify([approve, row.state, row.summary, row.metrics?.path, parked.claimsWhileParked, gateway.requests.length, (await server.commands(RUN, 0)).map((one) => [one.kind, one.takenAt !== null, one.refused])]));
   assert.ok(parked.claimsWhileParked <= 2, `the run woke again and again: ${parked.claimsWhileParked} claims`);
   assert.equal(parked.requestsWhileParked, 0, "nothing was asked before the approval");
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  assert.equal(gateway.requests.some(isNode), approve === true, "the step ran only where it was approved");
+  const carrying = gateway.requests.filter((request) => JSON.stringify(request.body).includes("Also show your work."));
+  assert.deepEqual(carrying, gateway.requests.slice(-1), "the message is in one request, the last");
 });
 
 test("learned_workflow set to ask: a stop while the step waits ends the run stopped, the workflow never run", async (t) => {
