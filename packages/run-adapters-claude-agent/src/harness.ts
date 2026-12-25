@@ -7,7 +7,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
 import { type CapCut, defersCatalog, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, LET_GO_TEXT, letGoAfter } from '@parcha/agentrun-kernel';
-import type { ResultBudget } from '@parcha/agentrun-kernel/process';
+import type { ChildTurns, ResultBudget } from '@parcha/agentrun-kernel/process';
 import { type DriveContext, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable } from './host/kernel.js';
 import {
   askGate,
@@ -175,6 +175,9 @@ export interface ClaudeCodeHarnessOptions {
   /** What the session's model can take of one tool result (its context window): the tool bridge holds every result to
    *  it (boundResult's budget). Absent: the host's bound alone (HOST_RESULT_MAX_CHARS). */
   resultBudget?: ResultBudget;
+  /** The turn budgets of its sub-agents, which its model proxy opens (ModelProxyOptions.childTurns). Absent: each of a
+   *  sub-agent's results is held to its share of the window alone. */
+  childTurns?: ChildTurns;
   /**
    * Claude Code's own tools, in the VM, on `/workspace`. Default false
    * (tool-less: `tools` are the CLI's only tools). `true`: the pinned
@@ -685,7 +688,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
                 return answer === 'allow' && stopped() ? refused : answer;
               }
             : undefined;
-          // What a sub-agent reads is its own context's: no part of the main turn's budget.
+          // What a sub-agent reads is its own context's: no part of the main turn's budget, but of its own (ChildTurns).
           const { turn: _turn, ...bound } = options.resultBudget ?? {};
           return {
             gated,
@@ -693,6 +696,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               ...(gated ? { gate: gated } : {}),
               // Each result held to the session model's share of its window, when the adapter passed it.
               ...(options.resultBudget ? { budget: id === undefined ? options.resultBudget : bound } : {}),
+              ...(id !== undefined && options.childTurns ? { turnNow: () => options.childTurns!.get(id) } : {}),
               // A `never` tool runs only once the assistant entry that asked for it is in the log.
               beforeNever: ({ callId }) => logged(callId),
             }),
@@ -707,7 +711,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         type Talk = ReturnType<typeof talkOf>;
         const main = talkOf();
         const { bridge, gated } = main;
-        const children = options.subagents ? new Children<Talk>({ ctx, journal, store, open: talkOf, waitMs: barrierMs }) : undefined;
+        options.childTurns?.clear();
+        const children = options.subagents ? new Children<Talk>({ ctx, journal, store, open: talkOf, waitMs: barrierMs, ended: (id) => options.childTurns?.end(id) }) : undefined;
         childRecorded = children?.recorded.bind(children);
         /** Bash calls whose timeout the invocation clamped: their outcome, if it timed out, says so. */
         const clamped = new Map<string, number>();

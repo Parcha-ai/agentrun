@@ -63,7 +63,7 @@ function fakeHost({ runs = { r1: "ended", r2: "working" }, cannot = [], busy = f
     forgetSignIns: async (agentId) => calls.push(`forgetSignIns:${agentId}`),
     removeOwnComputer: async (agentId) => calls.push(`removeOwnComputer:${agentId}`),
     removeDisk: async (agentId) => calls.push(`removeDisk:${agentId}`),
-    forgetRun: async (agentId, runId) => calls.push(`forgetRun:${runId}`),
+    forgetRun: async (agentId, runId) => calls.push(`forgetRun:${runId}`), forgetLeftMark: async () => {},
     forgetAgent: async (agentId) => calls.push(`forgetAgent:${agentId}`),
     waitMs,
     pollMs: 5,

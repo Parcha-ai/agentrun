@@ -16,7 +16,7 @@ import { readConfig } from './ci-plan.mjs';
 import { GUARDS, SMOKE, TREE_WIDE, readPackages, readTestSets, selectNear } from './test-affected.mjs';
 
 /** A change to one of these runs every Postgres test on the pull request. */
-export const PG_ALL = [/^packages\/serve\/src\/store\/postgres\//, /^packages\/serve\/test\/pg\//, /^packages\/serve\/scripts\/test-pg/, /^packages\/serve\/test\/store-target\.mjs$/];
+export const PG_ALL = [/^packages\/serve\/src\/store\/postgres\//, /^packages\/serve\/test\/pg\//, /^packages\/serve\/scripts\/test-(?:pg|run)/, /^packages\/serve\/test\/store-target\.mjs$/];
 
 /** What a test that draws a PDF's pages, makes a PDF or reads a video names: the tools ci.yml installs for the any pool
  *  (poppler, Ghostscript, ffmpeg), the workflow tool that runs one, or a file only one of them reads. */

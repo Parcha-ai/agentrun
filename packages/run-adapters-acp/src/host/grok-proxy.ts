@@ -626,6 +626,9 @@ export function grokPolicy(options: GrokPolicyOptions): ProviderPolicy {
     answers: (body) => body.tools !== undefined,
     // Of its input, what the answer before it in the conversation reported cached: a stop counts it at the cache-read rate.
     cachedAfter: messagesCachedAfter,
+    // Of a follow-up's input in a new process, the share xAI reads from its cache: measured over the first requests of
+    // later turns within the cache's time, those that missed it counted in.
+    cachedAcrossTurns: 0.79,
     usageOf: grokUsage,
     // What streamed: an event the check marked counts its mark alone (grokWithheld), any other its own content.
     contentBytesOf: (event) => grokWithheld(event)?.content ?? goose.contentBytesOf!(event),

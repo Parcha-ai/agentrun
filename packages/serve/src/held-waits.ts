@@ -6,6 +6,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type EntryId, type EntryRecord, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { BROWSER_HAND_BACK } from "./browser-commands.js";
 import { answersQuestion, holdsQuestion, waitingHandoverId } from "./runner/wait-cause.js";
+import { LateReads, ReadLater } from "./late-reads.js";
 import { LEARNING_LABEL } from "./learning.js";
 import { HELD_WAITS, KINDS } from "./runner/journal-kinds.js";
 import type { RunRow, Store } from "./store/index.js";
@@ -143,10 +144,12 @@ export class Waits {
    *  moved since is not read again, and a new wait comes with a new claim, so a new epoch. */
   private readonly read = new Map<string, string>();
   private readonly held = new Map<string, Held>();
+  private readonly late: LateReads;
   private readonly now: () => number;
 
   constructor(private readonly deps: WaitsDeps) {
     this.now = deps.now ?? Date.now;
+    this.late = new LateReads(deps.unread, this.now);
   }
 
   /** The subscribers that would hear a wait now. */
@@ -164,9 +167,13 @@ export class Waits {
     const seen = `${row.state}\n${row.epoch}\n${row.runner ?? ""}\n${row.summary ?? ""}`;
     // An audit's shadow run waits on no one (runner/audit.ts AUDIT_PARKED): the park it ends at once is no one's to answer.
     if (this.read.get(row.id) === seen || this.deps.shadow(row.id) || this.hearing().length === 0) return true;
-    const view = await this.deps.view(row.id);
+    const got = await this.late.of(row.id, async () => {
+      const view = await this.deps.view(row.id);
+      return { view, rows: view?.status === "input_required" ? ((await this.deps.timeline(row.id)) ?? []) : [] };
+    }).catch((error: unknown) => { if (error instanceof ReadLater) return undefined; throw error; });
+    if (got === undefined) return false;
+    const { view, rows } = got;
     if (view?.status !== "input_required") return (this.read.set(row.id, seen), true);
-    const rows = (await this.deps.timeline(row.id)) ?? [];
     const card = (view.pending as { kind?: unknown } | null | undefined)?.kind;
     // A stop asked for and not yet taken reads stopped (store-view's stopAsked) before its row ends: it is told once the
     // runner's end commit ends the row (a change the feed brings), under the one marker that end gives it.
@@ -244,5 +251,6 @@ export class Waits {
   forget(runId: string): void {
     this.read.delete(runId);
     this.held.delete(runId);
+    this.late.forget(runId);
   }
 }

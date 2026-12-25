@@ -325,7 +325,7 @@ import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadS
 import { archilUploads, UPLOAD_RETENTION_ENV, uploadRetentionMs } from "./uploads-archil.js";
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
-import { recordingsFolder } from "./workspace/paths.js";
+import { recordingsFolder, scratchLeftFolder } from "./workspace/paths.js";
 import { holdIssues, runComputerRead } from "./computer-held-routes.js";
 import { COMPUTER_ROUTES, computerHoldOf, runComputerKind } from "./computer-routes.js";
 import { entriesOf, runOver } from "./computer-commands.js";
@@ -2866,7 +2866,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     cutHeld: (runId, text, handed) => cutHeld(runId, text, handed),
     runStatus: async (runId: string) => ((await viewOverStore(store, runId, viewDepsFor(ownOriginOf())))?.status as string | undefined) ?? null,
     completedOutput: async (runId: string) => {
-      const view = await viewOverStore(store, runId, viewDepsFor(ownOriginOf()));
+      // Its rows' cut refused is a 503, so the firing is tried again: never a run started with nothing handed to it.
+      const view = await viewOverStore(store, runId, viewDepsFor(ownOriginOf()), true);
       if (view?.status !== "completed") return undefined;
       // The fields its next run is handed when the whole result is too large: its own revision's output schema's, the one
       // its result.output was checked against (store-view.ts), never the agent's current one.
@@ -3084,7 +3085,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     onStore: turnOn("github", "the agent"),
     applyTemplate: (pkg, args) => applyTemplate(pkg, args),
     startScan: async (agentId, content) => (await startRunOf(await needRunnableAgent(agentId), { input: { content } })).id,
-    readView: (runId) => viewOverStore(store, runId, viewDepsFor(ownOriginOf())),
+    readView: (runId) => viewOverStore(store, runId, viewDepsFor(ownOriginOf()), true),
     cancelScan: async (runId) => { await cancel(store, await needRun(runId)); },
     turnOff: (detail) => triggers.turnOff("github", detail),
     hostStarts: () => options.apiOnly === true && options.launchHook !== undefined && workspaceNow() !== undefined,
@@ -3486,6 +3487,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await forgetLearningWork(store.settings, runId);
       await forgetKept("run", runId);
     },
+    forgetLeftMark: (runId) => removeHeld(join(scratchLeftFolder(data), runId), RUN_AGAIN),
     forgetAgent: async (agentId) => {
       // A kept computer can still share work/ with the agent. Remove its folder through a held
       // handle before removing the legacy learning settings, as for an individual run above.
@@ -4193,7 +4195,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const computerHttp = computerHttpRoutes({
     attach, bodyOf, clientOf, authFailed, computersOf, boxesAgain, linkOrigin,
-    running: (origin) => runningComputers(store, (runId) => runRead(runId, origin), scopeOf()),
+    // It lists by each run's computer: a run whose rows' cut is refused is listed withheld, never the whole list refused.
+    running: (origin) => runningComputers(store, (runId) => runRead(runId, origin, undefined, false), scopeOf()),
   });
   const unseenMcp = (server: string) => typeof workspaceNow() === "string" && !metaPackaged().has(server);
   const validateWorkflow = workflowValidation({
@@ -5627,8 +5630,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const notices = createRunNotices({
     store, webhooks, slack, log,
     summary: (id) => summaryOverStore(store, id, viewDepsFor(ownOriginOf())),
-    view: (id) => viewOverStore(store, id, viewDepsFor(ownOriginOf())),
-    timeline: (id) => timelineOverStore(store, id, viewDepsFor(ownOriginOf())),
+    // A wait is told once, by the card and the row these show: a refused cut is read again, never told from a withheld view.
+    view: (id) => viewOverStore(store, id, viewDepsFor(ownOriginOf()), true),
+    timeline: (id) => timelineOverStore(store, id, viewDepsFor(ownOriginOf()), true),
     computer: (id, summary) => runComputerRead(store, id, summary),
     endComputer: (run) => computerEnd(heldComputers, run),
     rereadMs: heldWaitRereadMsOf(process.env),

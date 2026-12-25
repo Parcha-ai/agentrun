@@ -52,6 +52,16 @@ describe("FieldInput", () => {
     expect(host.textContent).toContain("How many");
   });
 
+  it("shows an example as a hint that says it is one, over an empty value; a field with no example or default has no hint", () => {
+    const text = draw(fieldOf({ company: { type: "string", examples: ["Quillforge"] } }, "company"), "company").host.querySelector("input")!;
+    expect([text.placeholder, text.value]).toEqual(["e.g. Quillforge", ""]);
+    act(() => root?.unmount());
+    const count = draw(fieldOf({ count: { type: "integer", examples: [25] } }, "count"), "count").host.querySelector("input")!;
+    expect([count.type, count.placeholder, count.value]).toEqual(["number", "e.g. 25", ""]);
+    act(() => root?.unmount());
+    expect(draw(fieldOf({ note: { type: "string" } }, "note"), "note").host.querySelector("input")!.hasAttribute("placeholder")).toBe(false);
+  });
+
   it("draws a boolean as a box, and says its change as true or false", () => {
     const { host, changes } = draw({ type: "boolean", required: false }, "deep");
     const box = host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
@@ -62,7 +72,7 @@ describe("FieldInput", () => {
   it("draws a list of a scalar as one item a line, its first example as the hint", () => {
     const { host, changes } = draw({ ...fieldOf({ topics: { type: "array", items: { type: "string" }, examples: [["pricing", "hiring"]] } }, "topics") }, "topics");
     const area = host.querySelector("textarea")!;
-    expect(area.placeholder).toBe("pricing\nhiring");
+    expect(area.placeholder).toBe("e.g. pricing\nhiring");
     expect(host.textContent).toContain("One a line");
     act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(area, "a\nb"); area.dispatchEvent(new Event("input", { bubbles: true })); });
     expect(changes).toEqual(["a\nb"]);

@@ -58,6 +58,8 @@ export interface LocalMachineOptions {
     hooks: ModelProxyHooks;
     /** The session's turn budget (ResultBudget.turn), which the proxy opens with each answer's facts. */
     turn?: ModelProxyOptions["turn"];
+    /** Its sub-agents' own (ChildTurns). */
+    childTurns?: ModelProxyOptions["childTurns"];
     tools: readonly string[];
     /** The CLI's own tools the session has (`Skill`, with skills; `WebSearch`), offered beside its tools. */
     builtins?: readonly string[];
@@ -234,6 +236,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         return po.hooks.beforeRequest(request);
       } } }) as ModelProxyHooks,
       ...(po.turn ? { turn: po.turn } : {}),
+      ...(po.childTurns ? { childTurns: po.childTurns } : {}),
       model: route.models.model,
       origin: route.target,
       credential: async () => (await route.credential()) ?? "",

@@ -96,12 +96,30 @@ describe("a field's start, label, hint and check", () => {
     const withDefault = agentInputOf({ type: "object", properties: { deep: { type: "boolean", default: true }, limit: { type: "integer", default: 3 } } });
     expect(withDefault.kind === "fields" && startText(Object.fromEntries(withDefault.form.fields))).toEqual({ deep: "true" });
   });
-  it("labels a field by its title, else its key; its hint is its first example, else its default", () => {
+  it("labels a field by its title, else its key; its hint is its first example, said as one, else its default", () => {
     expect(fieldLabel("company", f.company)).toBe("Company");
     expect(fieldLabel("limit", f.limit)).toBe("limit");
-    expect(placeholderOf(f.company)).toBe("Acme Corp");
+    expect(placeholderOf(f.company)).toBe("e.g. Acme Corp");
     expect(placeholderOf(f.limit)).toBe("10");
     expect(placeholderOf(f.topics)).toBeUndefined();
+  });
+  it("says an example's hint is one (a list's before its first item only), leaves a default's as it is, and sends neither", () => {
+    const read = agentInputOf({ type: "object", required: ["company"], properties: {
+      company: { type: "string", examples: ["Quillforge"] },
+      count: { type: "integer", examples: [25], default: 10 },
+      topics: { type: "array", items: { type: "string" }, examples: [["pricing", "hiring"]] },
+      tone: { type: "string", default: "brief" },
+      regions: { type: "array", items: { type: "string" }, default: ["us", "eu"] },
+      note: { type: "string" },
+      blank: { type: "string", examples: [""] },
+      none: { type: "array", items: { type: "string" }, examples: [[]] },
+    } });
+    const form = read.kind === "fields" ? read.form : null!;
+    expect(Object.fromEntries(form.fields.map(([key, field]) => [key, placeholderOf(field)]))).toEqual({
+      company: "e.g. Quillforge", count: "e.g. 25", topics: "e.g. pricing\nhiring", tone: "brief", regions: "us\neu", note: undefined, blank: "", none: "",
+    });
+    // Left empty: the required text as empty, the optional ones not at all.
+    expect(inputOf(form, "", fieldStartText(form))).toEqual({ company: "" });
   });
   it("checks a value as the server would: required, bounds, choices, and each line of a list", () => {
     expect(fieldValid(f.company, "")).toBe(false);

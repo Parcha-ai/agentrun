@@ -52,6 +52,7 @@
 //   and its status said, with the start of a refusal's words; the step's turn goes on;)
 //   models: the models session/new and session/load list ({modelId, name}), the first current; session/set_model
 //           takes one of them and refuses any other;
+//   loadUnknown: answer the load of a session it does not have as if it had it (its prompts then fail);
 //   writeAuth: at session/new and session/load, write $HOME/.config/cursor/auth.json holding the sha256 of the
 //              CURSOR_API_KEY it was handed (a credential derived from the key, as Cursor writes one); authFile: that
 //              file's path in HOME instead. A write that fails (the path is a folder) is said on stderr and the session
@@ -602,6 +603,10 @@ const app = agent({ name: "fake-acp" })
   .onRequest("session/load", async ({ params, client }) => {
     needsSignIn();
     const file = join(store, `${params.sessionId}.json`);
+    if (loads && config.loadUnknown && !existsSync(file)) {
+      said({ type: "load", sessionId: params.sessionId, unknown: true });
+      return {};
+    }
     if (!loads || !existsSync(file)) throw RequestError.resourceNotFound(params.sessionId);
     const { history, server: kept } = JSON.parse(readFileSync(file, "utf8"));
     startPlanted(params.cwd);

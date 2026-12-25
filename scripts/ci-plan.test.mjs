@@ -267,6 +267,9 @@ test("the Postgres job's shares hold every test file that opens the store once, 
   const suite = job.steps.find((step) => (step.run ?? '').endsWith(' pnpm --filter ./packages/serve run test:pg --shard=${{ matrix.shard }}'));
   assert.ok(suite, "the suite's step runs the matrix's share");
   assert.equal(suite.env.AGENTRUN_TEST_PG_FILES, '${{ needs.plan.outputs.pg_files }}', 'of the files the plan picked');
+  const kept = job.steps.find((step) => (step.uses ?? '').startsWith('actions/upload-artifact@'));
+  assert.equal(kept?.with.path, suite.env.AGENTRUN_TEST_RESULTS, 'the results the suite writes are the ones kept');
+  assert.equal(kept.if, 'always()', 'of a failed share too');
   assert.equal(suite.env?.NODE_COMPILE_CACHE, "${{ github.event_name == 'pull_request' && format('{0}/pg-compile-cache', runner.temp) || '' }}",
     'only pull requests reuse compiled modules, in the temporary directory of each shard');
   assert.equal(job.env?.NODE_COMPILE_CACHE, undefined, 'setup does not populate the test cache');
@@ -339,4 +342,20 @@ test('the affected matrix covers the selected files and whole suites once, a fil
   assert.equal(matrix(49, true), 20, 'the configured maximum for a broad selection');
   timings.files[paths[0]] = 200;
   assert.equal(matrix(1), 1, 'one slow file still needs only one worker');
+});
+
+test("each test job in ci.yml, and each copy and try of one, keeps its results under a name of its own", () => {
+  const { jobs } = parse(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8'));
+  const kept = Object.entries(jobs).flatMap(([id, { strategy, steps }]) => steps.filter((step) => /^(test|pg)-results/.test(step.with?.name))
+    .map((step) => ({ id, copies: strategy?.matrix !== undefined, with: step.with })));
+  assert.ok(kept.length >= 8, `${kept.length}`);
+  // The lean shards run the test job's own steps; no shard is in both (above).
+  const names = kept.filter(({ id }) => id !== 'test-lean').map((step) => step.with.name);
+  assert.equal(new Set(names).size, names.length, names.join('\n'));
+  for (const { id, copies, with: { name, overwrite } } of kept) {
+    assert.equal(overwrite, undefined, `${id}: a taken name fails the upload`);
+    // A second try keeps its own beside the first's, whose red rows are the ones to read.
+    assert.ok(name.endsWith("${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}"), name);
+    if (copies) assert.match(name, /\$\{\{ (matrix|strategy)\./, id);
+  }
 });

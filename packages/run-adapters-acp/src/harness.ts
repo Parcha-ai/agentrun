@@ -25,11 +25,12 @@ import { watchedProcessOf, type ParentWatch } from "@parcha/agentrun-kernel/host
 import { announceCall, announcedField, announcesAt, CallIds, declaresProperty, joinsByOne, mcpServerName, MCP_SERVER, namedPerStart, nameCall, namesTooLong, NATIVE_EFFECT_KINDS, otherServer, ourTool, ownToolRefused, permissionCallId, toolNotGranted, toolsLeftOut, ungrantedTool, type AcpAnnounces } from "./calls.js";
 import { ACP_CODES } from "./facts.js";
 import { allowFileText, homePath, OWN_EFFECTS, type AcpRecipe } from "./recipe.js";
-import { restoreState, STATE_STREAM, StateMirror, type StateRecord } from "./state.js";
+import { restoreState, STATE_STREAM, stateDropped, StateMirror, type StateRecord } from "./state.js";
 import { configDeclaring, KEPT_SERVER, nameRefused, SERVER_STREAM, type ServerRecord } from "./server-name.js";
 import { startAgent, type AgentProcess } from "./host/agent.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
 import type { ConfineChild } from "./host/child.js";
+import { STEP_AGAIN, type StepTold, type StepTries } from "./host/failing-step.js";
 import { startMcpServer, type McpServer } from "./host/mcp.js";
 import { agentWay, argvOf, childrenTold, endBelow, groupsSeen, keptIn, launchSeen, ownProcesses, pacedLook, strayOf, watchedLook } from "./host/own-processes.js";
 import { helpersAmong, resolveHelpers, type ResolvedHelper } from "./host/own-helpers.js";
@@ -133,6 +134,8 @@ export function privateSessionDir(base: string, uid: number | undefined = proces
 }
 
 export const CALL_STREAM = "acp.call";
+/** The tries of the open turn's step paid in a row with no answer to go on with (StepTries), each time that changes. */
+export const TRIES_STREAM = "acp.tries";
 /** The permission requests for the agent's own tools: `asked` before the gate is, `answered` with what it said. */
 export const PERMISSION_STREAM = "acp.permission";
 /** How many of the agent's own calls, in one turn, may park on the person while a call the person allowed on a resume is
@@ -171,6 +174,15 @@ export const CALL_STOP_MS = HOST_CALL_STOP_MS;
 /** The most of an earlier call's input, and of its result or error, a context note quotes. */
 export const NOTE_INPUT_CHARS = 1_000;
 export const NOTE_RESULT_CHARS = 2_000;
+/** The most bytes (UTF-8) a context note holds in all, its first entry and its newest kept: about 20,000 tokens of
+ *  English, about 27,000 characters of Chinese or Japanese. It leaves room for the instructions, the tools and an answer
+ *  in the smallest window of the models offered (128,000 tokens), and for the person's message beside it: Grok 2.0.25
+ *  shows its model only the ends of a prompt of 100,000 bytes, without the newest of the note. */
+export const NOTE_BYTES = 80_000;
+/** Under an answer in the note whose turn did not end completed: it broke off, was stopped, or its turn failed after it. */
+export const NOTE_UNFINISHED = "[this turn ended here, unfinished]";
+/** What a note that cut something says of it, so the agent never takes its own shortened copy for the thing itself. */
+export const NOTE_CUT = 'Where it says "more characters" or "left out here", only this note is shortened: what was read or written then was whole. When you need a part that is missing here, look it up again, a file by reading it, and say so when you cannot; never say that the file or the earlier answer ended there.';
 
 /** The stdio MCP bridge the agent starts when it takes no MCP over HTTP. */
 const STDIO_BRIDGE = fileURLToPath(new URL("./host/mcp-stdio.js", import.meta.url));
@@ -216,7 +228,7 @@ export interface AcpHarnessOptions {
   resultBudget?: ResultBudget;
   /** Proxy billing: what each agent process gets to reach the host's model proxy (its variables, and `files` written
    *  into its HOME once the proxy is up), closed with it. `halt` ends the drive the process serves. */
-  proxy?: (drive: { halt(reason: unknown): void; server: string; runId?: string }) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; admit?(pid: number): void }>;
+  proxy?: (drive: { halt(reason: unknown): void; step: StepTold; server: string; runId?: string }) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; begin?(kept?: StepTries): void; nothing?(): string | undefined; admit?(pid: number): void }>;
   /** Run before every start of the agent's process, a restart included: the host's check of the binary it runs. A throw
    *  refuses that start, so a binary replaced after the adapter was made is checked before it ever runs. `start` is its
    *  HOME, the session's kept files already back in it, its work folder, and the signal that ends it: once that aborts,
@@ -249,6 +261,8 @@ interface Turn {
   /** The text the agent wrote before a call of its ended (Cursor narrates between a call's announcement and its end):
    *  the answer only when the agent writes nothing after it. */
   kept: string;
+  /** How much of `final` the turn had when the step now asked was first asked; undefined before its first. */
+  step?: number;
   limitHit?: string;
   /** The run was told this turn that the agent's own tools are refused (ownTools "refused"): once a turn. */
   ownSaid?: boolean;
@@ -283,6 +297,10 @@ interface Runtime {
   /** The instructions among firstBlocks (INSTRUCTIONS_STREAM's record of them), written once the agent's history holding
    *  the prompt that carries them is copied back. */
   told?: { text?: string; whole?: true };
+  /** A turn begins (AcpProxy's `begin`). */
+  begin?: (kept?: StepTries) => void;
+  /** Why a turn the agent calls complete is not (AcpProxy's `nothing`). */
+  nothing?: () => string | undefined;
   calls: CallIds;
   /** The name our MCP server is given to the agent under at this start (mcpServerName). */
   server: string;
@@ -341,7 +359,12 @@ async function stderrRead(agent: AgentProcess): Promise<void> {
   clearTimeout(timer);
 }
 const message = (error: unknown) => String((error as Error)?.message ?? error);
-const clip = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max)}… [${text.length - max} more characters]`);
+const clip = (text: string, max: number) => {
+  if (text.length <= max) return text;
+  // Never the first half of a character of two.
+  const kept = text.slice(0, max).replace(/[\uD800-\uDBFF]$/, "");
+  return `${kept}… [${text.length - kept.length} more characters]`;
+};
 const indent = (text: string) => text.split("\n").map((line) => `    ${line}`).join("\n");
 /** A tool's recorded output as text: its text, never the bytes of an image it returned. */
 const outputText = (output: unknown): string => {
@@ -402,7 +425,8 @@ function unlessAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> 
 
 /** The conversation before the open turn (all of it with none open), as a new agent session reads it: each user
  *  message, each answer and each call of ours with its input and how it ended (its result, or its error), each cut to a
- *  bound (NOTE_INPUT_CHARS, NOTE_RESULT_CHARS) that says how much was left out. The inputs and results are quoted as
+ *  bound (NOTE_INPUT_CHARS, NOTE_RESULT_CHARS) that says how much was left out; an answer whose turn did not end
+ *  completed is marked (NOTE_UNFINISHED). The inputs and results are quoted as
  *  the session's records hold them, as the kernel's recovery note quotes them. Empty when there is none. */
 export function contextNote(state: SessionState): string | undefined {
   const since = openTurn(state)?.since;
@@ -429,17 +453,33 @@ export function contextNote(state: SessionState): string | undefined {
       lines.push({ at, line: `- user: ${clip(submission.text, 2000).replace(/\n/g, "\n  ")}` });
     }
   });
+  // The last answer told, until its turn's end is read.
+  let answer: { line: string } | undefined;
   for (const record of transcriptOf(state)) {
     if (since !== undefined && record.at > since) continue;
     const entry = record.data;
-    if (entry?.type === "message" && entry.role === "assistant" && entry.text) lines.push({ at: record.at, line: `- assistant: ${clip(entry.text, 2000).replace(/\n/g, "\n  ")}` });
+    if (entry?.type === "turn") {
+      if (answer && entry.status !== "completed") answer.line += `\n  ${NOTE_UNFINISHED}`;
+      answer = undefined;
+    } else if (entry?.type === "message" && entry.role === "assistant" && entry.text) {
+      const told = { at: record.at, line: `- assistant: ${clip(entry.text, 2000).replace(/\n/g, "\n  ")}` };
+      lines.push(told);
+      answer = told;
+    }
   }
   if (lines.length === 0) return undefined;
   lines.sort((a, b) => a.at - b.at);
+  // The first message, mostly the task itself, and the newest of the rest, up to NOTE_BYTES in all.
+  const first = lines.shift()!;
+  let from = lines.length;
+  for (let bytes = Buffer.byteLength(first.line); from > 0 && (bytes += Buffer.byteLength(lines[from - 1]!.line) + 1) <= NOTE_BYTES; from -= 1);
+  const told = [first.line, ...(from > 0 ? [`- (the ${from} messages and calls after it are left out here)`] : []), ...lines.slice(from).map((l) => l.line)];
+  const cut = from > 0 || told.some((line) => /… \[\d+ more characters\]/.test(line));
   return [
     "[Context] This conversation began in an earlier session of yours, which this one does not hold. What was said and done so far:",
-    ...lines.map((l) => l.line),
+    ...told,
     "",
+    ...(cut ? [NOTE_CUT] : []),
     "Carry on from there.",
   ].join("\n");
 }
@@ -600,7 +640,10 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       }
       case "tool_call": {
         if (!cur) return;
-        if (cur.turn) cur.turn.final = cur.turn.kept = "";
+        if (cur.turn) {
+          cur.turn.final = cur.turn.kept = "";
+          if (cur.turn.step) cur.turn.step = 0;
+        }
         countCall(rt, cur, update.toolCallId);
         noteKind(rt.kinds, rt.effects, update.toolCallId, update.kind);
         // Kept for the MCP call it may be, named by the recipe's announces field, never by its title (announceCall).
@@ -627,7 +670,10 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         // Its status is the agent's word only: what it changes is the mirror of the agent's session store.
         if (update.status !== "completed" && update.status !== "failed") return;
         // What the agent wrote before the call ended is set aside: what it writes after is the answer.
-        if (cur.turn?.final.trim()) [cur.turn.kept, cur.turn.final] = [cur.turn.final, ""];
+        if (cur.turn?.final.trim()) {
+          [cur.turn.kept, cur.turn.final] = [cur.turn.final, ""];
+          if (cur.turn.step) cur.turn.step = 0;
+        }
         // An ended call takes no MCP call's id (CallIds.settle).
         rt.calls.settle(update.toolCallId);
         mirrorInto(rt, cur.journal);
@@ -1056,7 +1102,33 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
             log,
           });
         };
-        proxy = await options.proxy({ halt, server: serverName, runId: ctx.runId });
+        const step: StepTold = {
+          asked: (again) => {
+            const { ctx: now, turn } = rt.current ?? {};
+            if (!turn) return;
+            // The agent goes on from the new answer alone, so the part before it is none of the turn's answer: the person
+            // sees where it broke off.
+            if (again && turn.step !== undefined && turn.final.length > turn.step) {
+              turn.final = turn.final.slice(0, turn.step);
+              now!.live({ type: "text_end" });
+              now!.live({ type: "notice", text: STEP_AGAIN });
+            } else if (!again || turn.step === undefined) turn.step = turn.final.length;
+          },
+          waiting: (words) => {
+            const now = rt.current;
+            if (now?.turn) now.ctx.live({ type: "notice", text: words });
+          },
+          tries: (count) => {
+            const now = rt.current;
+            if (!now?.turn) return;
+            now.journal.append(TRIES_STREAM, count);
+            // A journal that cannot write halts its drive on its own.
+            void now.journal.flush().catch(() => {});
+          },
+        };
+        proxy = await options.proxy({ halt, step, server: serverName, runId: ctx.runId });
+        rt.begin = proxy.begin;
+        rt.nothing = proxy.nothing;
         // A stop while the proxy started: the drive's end ran before there was a proxy to close. It is closed here, and
         // the agent is never started.
         if (signal.aborted) {
@@ -1277,7 +1349,10 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       const startedWith = journalRecords<{ sessionId?: unknown; withdrawable?: unknown }>(ctx.state(), SESSION_STREAM).find((r) => r.data?.sessionId === last)?.data?.withdrawable;
       const restart = recipe.declares.load === true && !systemPrompt && last !== undefined && withdrawnSince(Array.isArray(startedWith) ? startedWith.filter((d): d is string => typeof d === "string") : undefined, options.withdrawable);
       if (restart) ctx.live({ type: "notice", text: SESSION_RESTARTED });
-      if (recipe.declares.load && last && !restart) {
+      // A session whose store is kept no more (stateDropped) is not asked for: this process's HOME holds nothing of it, and
+      // an agent may answer the load of a session it does not have and then refuse the prompt.
+      if (recipe.declares.load && last && !restart && stateDropped(records)) log("acp: the agent's session store is kept no more; a new session starts with the conversation so far", { sessionId: last });
+      else if (recipe.declares.load && last && !restart) {
         // The agent's history comes back as session/update notifications before the answer: kept off the timeline.
         stillSealed();
         rt.loading = true;
@@ -1428,6 +1503,12 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       },
     });
 
+    /** The count of the turn's paid tries as it begins: kept in one that goes on, from nothing with a person's message. */
+    const begin = (goesOn: boolean) => {
+      const kept = journal.records<StepTries>(TRIES_STREAM).at(-1)?.data;
+      if (!goesOn && kept?.tries) journal.append(TRIES_STREAM, { tries: 0 });
+      agent.begin?.(goesOn ? kept : undefined);
+    };
     const runTurn = async (body: string[], submission: string, covers: readonly string[] = []): Promise<Outcome> => {
       if (ctx.signal.aborted) throw ctx.signal.reason;
       // A plan-billed run counts its session/prompt turns from the records, across runners.
@@ -1506,7 +1587,11 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         outcome = { status: "failed", error: named ?? (agent.agent.alive() && !agent.agent.connection.signal.aborted ? `acp: session/prompt failed: ${agentSaid(failure)}` :`${ACP_CODES.agentExited}: the agent ended during the turn: ${whyEnded(agent.agent, failure)}`) };
       } else {
         const reason = answer?.stopReason;
-        if (reason === "end_turn") outcome = { status: "completed" };
+        const nothing = reason === "end_turn" ? agent.nothing?.() : undefined;
+        // Neither what the agent wrote after it (its own error) nor words beside a cut call are an answer.
+        if (nothing !== undefined) [turn.final, turn.kept] = ["", ""];
+        if (nothing !== undefined) outcome = { status: "failed", error: nothing };
+        else if (reason === "end_turn") outcome = { status: "completed" };
         else if (reason === "max_tokens") outcome = { status: "completed", stopReason: "length" };
         else if (reason === "cancelled") outcome = { status: "interrupted" };
         else if (reason === "refusal") outcome = { status: "failed", error: `${ACP_CODES.refusal}: the agent refused to go on` };
@@ -1533,6 +1618,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         ].join("\n\n");
         journal.message({ type: "message", role: "user", text, synthetic: "recovery" });
         await placeSubmissions(ctx, note.pending);
+        begin(note.pending.length === 0);
         await runTurn([text], `recovery:${transcriptOf(ctx.state()).length}`, [...note.turn.placed, ...note.pending.map((s) => s.id)]);
         // Interrupted, or the agent's process ended (past the plan's limit): the next turn is the next drive's.
         if (interrupting || !agent.agent.alive()) return;
@@ -1543,6 +1629,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         const [submission] = ctx.pending();
         if (!submission) break;
         await placeSubmissions(ctx, [submission]);
+        begin(false);
         await runTurn([submission.text ?? ""], submission.id);
         if (interrupting || !agent.agent.alive()) return;
       }

@@ -6,7 +6,7 @@
 // and a selection that cannot be worked out fails the shard rather than running a different plan.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
@@ -108,6 +108,47 @@ test('a test that never settles fails by --test-timeout, named in the shard\'s l
   // Its time against its model, failed or not: how a stale scripts/ci-timings.json shows in the log.
   assert.match(output, /^ci-shard: any-1 ran \d+ s, modelled \d+ s$/m, output);
   assert.ok(seconds < 25, `${seconds} s`);
+});
+
+test("AGENTRUN_TEST_RESULTS keeps each node --test suite's results by name, and a file that exits with 0 before its last test fails the shard", { timeout: 90_000 }, async (t) => {
+  const root = repo('kept', {
+    'test/cut.test.mjs': "import test from 'node:test'; test('ran', () => { console.log('planted-line'); }); test('leaves', async () => { await new Promise((r) => setTimeout(r, 50)); process.exit(0); }); test('never ran', () => {});",
+    'test/whole.test.mjs': "import test from 'node:test'; test('is whole', () => {}); test('has no folder of its own', () => { if (process.env.AGENTRUN_TEST_RESULTS) throw new Error('it has'); });",
+  });
+  const kept = join(scratch, 'kept-results');
+  const { status, output } = await shard(t, root, 'any-1', { CI_SHARD_TEST_TIMEOUT_MS: '60000', CI_SHARD_TIMEOUT_MS: '30000', AGENTRUN_TEST_RESULTS: kept });
+  assert.equal(status, 1, output);
+  assert.match(output, /^test-run: INCOMPLETE .*cut\.test\.mjs has no end/m, output);
+  assert.doesNotMatch(output, /INCOMPLETE .*whole\.test\.mjs/, output);
+  assert.match(output, /^::error::ci-shard: npm exec -w stall -c "node --test --test-timeout=60000 test\/cut\.test\.mjs test\/whole\.test\.mjs" passed, but not every test file ran to its end/m, output);
+  assert.match(output, /^test-run: 1 of 1 files ended; 1 tests, 1 passed/m, 'the suite after it is whole');
+  assert.match(output, /planted-line/);
+  assert.deepEqual(readdirSync(kept).sort(), ['any-1.stall.ndjson', 'any-1.test-release.ndjson']);
+  const text = readFileSync(join(kept, 'any-1.stall.ndjson'), 'utf8');
+  assert.match(text, /"type":"pass","name":"is whole"/);
+  assert.doesNotMatch(text, /planted/);
+});
+
+test("a failed test's error, a hook's too, is in the log of a shard its own file then holds to the limit, and not in its kept results", { timeout: 90_000 }, async (t) => {
+  const root = repo('held', {
+    'test/held.test.mjs': "import test from 'node:test'; test('fails', () => { throw new Error('planted-error'); }); test('green body', (t) => { const program = setInterval(() => {}, 1000); t.after(() => { throw new Error('planted-hook'); }); t.after(() => clearInterval(program)); });",
+    'test/later.test.mjs': "import test from 'node:test'; test('fails in a later file', () => { throw new Error('planted-later'); });",
+  });
+  const kept = join(scratch, 'held-results');
+  const { status, output } = await shard(t, root, 'any-1', { CI_SHARD_TEST_TIMEOUT_MS: '60000', CI_SHARD_TIMEOUT_MS: '9000', AGENTRUN_TEST_RESULTS: kept });
+  assert.equal(status, 1, output);
+  assert.match(output, /was killed at the shard's/, output);
+  assert.match(output, /^test-run: ERROR fails \(.*held\.test\.mjs:1\)\n {4}Error: planted-error$/m, output);
+  assert.match(output, /^test-run: ERROR green body \(.*held\.test\.mjs:1\)\n {4}Error: planted-hook$/m, output);
+  assert.match(output, /^test-run: FAILED fails /m, output);
+  assert.match(output, /^test-run: FAILED green body /m, output);
+  assert.match(output, /^test-run: INCOMPLETE .*held\.test\.mjs has no end: \d+ results$/m, output);
+  assert.match(output, /^ {4}Error: planted-later$/m, 'node hands on a later file\'s results only once the run is stopped');
+  assert.match(output, /^ℹ tests \d+$/m, 'and the totals with them');
+  assert.match(output, /^failed: npm exec -w stall -c /m, output);
+  const text = readFileSync(join(kept, 'any-1.stall.ndjson'), 'utf8');
+  for (const name of ['fails', 'green body', 'fails in a later file']) assert.ok(text.includes(`"type":"fail","name":"${name}"`), name);
+  assert.doesNotMatch(text, /planted/);
 });
 
 // A suite ended by a signal before it printed anything (a SIGKILL to its whole process group, as a test that signals pid 0

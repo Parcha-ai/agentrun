@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import { test } from 'node:test';
-import { FILE_LEFT_OUT, FIT_BLOCK, fitResponsesBody, IMAGE_LEFT_OUT, startModelProxy } from '@parcha/agentrun-kernel/host';
+import { FILE_LEFT_OUT, FIT_BLOCK, fitResponsesBody, fitResponsesResults, IMAGE_LEFT_OUT, startModelProxy } from '@parcha/agentrun-kernel/host';
 
 const MIB = 1024 * 1024;
 const bytes = (body) => Buffer.byteLength(JSON.stringify(body), 'utf8');
@@ -181,4 +181,22 @@ test('through the proxy: a policy with no fit refuses a body over the bound 413 
   assert.equal(refused.status, 413);
   assert.match(refused.text, /even with its older reasoning, images and files left out/);
   assert.equal(refused.sentUp.length, 0);
+});
+
+test('the results since the last answer are held to a length together: the longest cut to one length, the shorter and every earlier item as they were', () => {
+  const printed = (i, text) => ({ type: 'custom_tool_call_output', call_id: `call_${i}`, output: [{ type: 'input_text', text: 'Script completed' }, { type: 'input_text', text }, image(10_000)] });
+  const input = [user('Go'), call(1), output(1, 'o'.repeat(50_000)), reasoning(2, 10), call(2), call(3), call(4), output(2, 'a'.repeat(30_000)), printed(3, 'b'.repeat(20_000)), output(4, 'c'.repeat(1_000)), user('Summarise.')];
+  const body = { model: 'gpt-test', input };
+  assert.equal(fitResponsesResults(body, 60_000), body, 'within it: as it is');
+  const fitted = fitResponsesResults(body, 21_016);
+  assert.deepEqual(fitted.input.filter((_, i) => i !== 7 && i !== 8), input.filter((_, i) => i !== 7 && i !== 8));
+  const [long, script] = [fitted.input[7].output, fitted.input[8].output];
+  assert.match(long, /^a+\n\[kept \d+ of 30000 characters/);
+  assert.match(script[1].text, /^b+\n\[kept \d+ of 20000 characters/);
+  assert.deepEqual([script[0], script[2]], [input[8].output[0], input[8].output[2]]);
+  const sum = long.length + script[0].text.length + script[1].text.length + 1_000;
+  assert.ok(sum <= 21_016 && sum > 20_900, `${sum}`);
+  assert.match(fitResponsesResults(body, 0).input[7].output, /^\[not shown: this result is 30000 characters/);
+  assert.deepEqual(fitResponsesResults({ input: 'text' }, 0), { input: 'text' });
+  assert.equal(input[7].output.length, 30_000, 'the body given is not changed');
 });

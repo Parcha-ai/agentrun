@@ -20,6 +20,19 @@ export type PoolOptions<Value> = {
   answer: (reply: { id: number }) => PoolAnswer<Value>;
   /** The worker's heap limits, when it has any: past them it fails and refuses the job it held. */
   resourceLimits?: ResourceLimits;
+  /** What runs the pool's file when it is no thread of this process: a process of its own (row-cut-pool.ts). One that
+   *  throws refuses the job. */
+  make?: (url: URL, job: object) => PoolWorker;
+  /** Each job gets a worker of its own, let go when the job is settled: one made to the job's measure (make). */
+  once?: boolean;
+};
+
+/** What a pool asks of the worker it posts its jobs to: a Worker's own, or a child process's in its shape. */
+export type PoolWorker = Pick<Worker, "terminate" | "unref"> & {
+  postMessage(job: object): void;
+  on(event: "message", listener: (reply: { id: number }) => void): unknown;
+  on(event: "error" | "messageerror", listener: (error: Error) => void): unknown;
+  on(event: "exit", listener: () => void): unknown;
 };
 
 type Pending<Value> = {
@@ -34,7 +47,7 @@ type Pending<Value> = {
 export class WorkerPool<Job extends object, Value> {
   readonly #url: URL;
   readonly #options: PoolOptions<Value>;
-  #worker: Worker | undefined;
+  #worker: PoolWorker | undefined;
   #running: Pending<Value> | undefined;
   readonly #queue: Pending<Value>[] = [];
   #next = 1;
@@ -47,10 +60,18 @@ export class WorkerPool<Job extends object, Value> {
   /** Load the same unref'd worker a job would use, without posting a job or waiting for imports. */
   warm(): void {
     try {
-      this.#worker ??= this.#make();
+      this.#worker ??= this.#make({});
     } catch {
       // A real job still creates its worker and reports any failure through the usual path.
     }
+  }
+
+  /** The worker let go when no job runs or waits, its heap with it: the next job makes a new one. */
+  rest(): void {
+    if (this.#running || this.#queue.length) return;
+    const idle = this.#worker;
+    this.#worker = undefined;
+    void idle?.terminate();
   }
 
   /** `job` run in the worker (posted with an `id` its reply names), or refused past `timeMs`: with `late`'s error when
@@ -83,7 +104,7 @@ export class WorkerPool<Job extends object, Value> {
     const pending = this.#queue.shift()!;
     this.#running = pending;
     try {
-      this.#worker ??= this.#make();
+      this.#worker ??= this.#make(pending.job);
       this.#worker.postMessage(pending.job);
     } catch (error) {
       // A worker that can't be made (no thread left to start one), or a job it can't be handed: the job is refused now,
@@ -98,14 +119,19 @@ export class WorkerPool<Job extends object, Value> {
     const done = this.#running!;
     this.#running = undefined;
     clearTimeout(done.timer);
+    if (this.#options.once) {
+      const spent = this.#worker;
+      this.#worker = undefined;
+      void spent?.terminate();
+    }
     if ("failed" in answer) done.reject(this.#options.unserved(answer.failed));
     else done.resolve(answer.value);
     this.#pump();
   }
 
-  #make(): Worker {
+  #make(job: object): PoolWorker {
     // No process flags: the worker needs none, and some it would inherit refuse a worker started from a file.
-    const made = new Worker(this.#url, { execArgv: [], ...(this.#options.resourceLimits ? { resourceLimits: this.#options.resourceLimits } : {}) });
+    const made: PoolWorker = this.#options.make?.(this.#url, job) ?? new Worker(this.#url, { execArgv: [], ...(this.#options.resourceLimits ? { resourceLimits: this.#options.resourceLimits } : {}) });
     made.on("message", (reply: { id: number }) => {
       if (made !== this.#worker || this.#running?.job.id !== reply.id) return;
       // A reply its pool can't read is the job's failure, never thrown out of this listener, where it would end the server.

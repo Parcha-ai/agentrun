@@ -57,7 +57,7 @@ export async function sweepEndedScratch(store: Pick<Store, "runs">, dataDir: str
             continue;
           }
           const harnesses = join(agentFolder, run, "harness");
-          await sweepScratch(harnesses, row.epoch, [harnesses, join(agentFolder, run), agentFolder], () => store.runs.get(run), scratchHold(dataDir, run));
+          await sweepScratch(harnesses, row.epoch, [harnesses, join(agentFolder, run), agentFolder], () => store.runs.get(run), scratchHold(dataDir, run), true);
           swept += 1;
         } catch (error) {
           failed += 1;

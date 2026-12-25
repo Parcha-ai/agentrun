@@ -27,7 +27,7 @@ import type { FitReport } from "./fit.js";
 import { onOpenRouter, openRouterAttribution } from "./openrouter-attribution.js";
 import { providerRefusalOf } from "./responses-end.js";
 import { holderNote, peerCheckable, peerOf, peerOutcome, pinOf, socketInodeNow, type PeerMode, type PeerVerdict, type ProcessPin } from "./peer.js";
-import { toolCallsIn, toolCallsInBody, type TurnBudget, type TurnSpan } from "../process/turn-budget.js";
+import { toolCallsIn, toolCallsInBody, type ChildTurns, type TurnBudget, type TurnSpan } from "../process/turn-budget.js";
 import { capCutOf, capCutTicketOf } from "../process/cap-cuts.js";
 import { type FinishEvent, initialFinish, moveFinish } from "./proxy-finish.js";
 
@@ -975,6 +975,9 @@ export interface ModelProxyOptions {
    *  cached input included, else the request's input bound), its output, and the client tool calls it made, read from its
    *  stream. A tool call waits while an answer is read (TurnBudget.ready), so its result is never bound on the turn before. */
   turn?: TurnBudget;
+  /** The turn budgets of the session's sub-agents (ProviderPolicy.conversationFrom): each answer to one opens its own, as
+   *  an answer of the turn's opens `turn`. */
+  childTurns?: ChildTurns;
   /** The session's model, as the runner names it to `beforeRequest`. The policy fixes the body's model. */
   model: string;
   /** This proxy's route among the session's, told to `beforeRequest` with each request (ModelRequest.route) so the host
@@ -1064,6 +1067,9 @@ export interface ModelProxyOptions {
    *  proxy refuses to start; otherwise it logs once that the check is off and admits on the key alone. Side keys are the
    *  host's own, never in a child's environment: not checked. */
   peers?: { mode: PeerMode; session?: string; runUid?: number };
+  /** False for a client that reads no SSE comment (Antigravity drops an answer at one): a silent stream is written no
+   *  keepalive. The stall bound still ends it. */
+  keepAlive?: false;
 }
 
 /** How long the provider may send nothing on a request before the proxy stops it: 4 minutes, under the 5 minutes Node's
@@ -3000,6 +3006,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // From here a paid request may be paid, so every way out below books it exactly once.
       // The turn's answer is read from here: a tool call the client makes on it waits for its facts.
       if (answering && host === undefined && !route.free && options.turn) turnSpan = options.turn.begin();
+      else if (ofChild && conversation !== undefined && !route.free) turnSpan = options.childTurns?.begin(conversation);
       downstream.waitProvider();
       move({ kind: "send", at: clock() });
       if (options.gateway === "litellm") stopCount?.start();
@@ -3161,7 +3168,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           watcher = undefined;
         }
       };
-      downstream.startKeepAlive(eventStream);
+      downstream.startKeepAlive(eventStream && options.keepAlive !== false);
       if (upstream.body) {
         for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
           // A route's own fetch may end its answer on the stall's abort with an event of its own ("aborted"): never

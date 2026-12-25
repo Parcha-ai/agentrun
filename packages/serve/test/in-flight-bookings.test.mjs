@@ -80,7 +80,7 @@ async function working(t, id = "working", env) {
       // Closing the row alone does not advance the journal.
       await store.runs.update(claim, { state: "ended", endedAt: clock.now, costUsd: 0.2 });
       await purgeRun({
-        store, kept, madeFrom: async () => [], forgetCopies: async () => {}, forgetRun: async () => {},
+        store, kept, madeFrom: async () => [], forgetCopies: async () => {}, forgetRun: async () => {}, forgetLeftMark: async () => {},
         turnOver: async () => false, waitMs: 0, pollMs: 1,
       }, id);
       assert.equal((await store.runs.get(id)).metrics.purged.spend.usd, 0.4);

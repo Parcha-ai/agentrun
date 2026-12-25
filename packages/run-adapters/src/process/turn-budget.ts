@@ -225,6 +225,13 @@ export class TurnBudget {
     await this.#counting;
   }
 
+  /** The characters the window has left for every result since the last answer read, together (before `share`): what is
+   *  between that answer and resultsEnd. Undefined with no answer read, or no usable window. */
+  room(contextWindow: number | undefined): number | undefined {
+    if (!this.#facts || !usableWindow(contextWindow)) return undefined;
+    return Math.max(0, resultsEnd(contextWindow) - this.#facts.inputTokens - this.#facts.outputTokens) * RESULT_CHARS_PER_TOKEN;
+  }
+
   /**
    * The most characters call `callId`'s result may reach the model with, on a window of `contextWindow` tokens: its share
    * of the window left after what the context holds, and, in a turn whose answer was read, at most what is left of the
@@ -239,8 +246,7 @@ export class TurnBudget {
     const held = facts ? facts.inputTokens : (this.#fixedTokens ?? 0);
     const share = resultMaxChars({ contextWindow, baseInputTokens: held });
     if (!facts) return share;
-    const room = resultsEnd(contextWindow) - facts.inputTokens - facts.outputTokens;
-    const left = Math.max(0, room * this.#share * RESULT_CHARS_PER_TOKEN - this.#held);
+    const left = Math.max(0, this.room(contextWindow)! * this.#share - this.#held);
     const unanswered = Math.max(1, (facts.calls ?? 0) - this.#claims.size);
     const max = Math.min(share, Math.floor(left / unanswered));
     this.#claims.set(callId, { max, settled: false });
@@ -266,6 +272,47 @@ export class TurnBudget {
    *  the result must not go back, since a resume would claim its part again. */
   async kept(): Promise<void> {
     await this.#kept;
+  }
+}
+
+/**
+ * A turn budget for each sub-agent at work, by its conversation's id: what one reads fills its own context, never the main
+ * conversation's or another's. The session's model proxy begins a sub-agent's from each of its answers
+ * (ModelProxyOptions.childTurns), and the harness lets it go when the sub-agent ends. Kept in this process only: after a
+ * restart a sub-agent has none until its next answer, and each of its results is held to its share of the window alone.
+ */
+export class ChildTurns {
+  readonly #share: number;
+  readonly #turns = new Map<string, TurnBudget>();
+
+  /** `share`: as a TurnBudget's, for each. */
+  constructor(share = 1) {
+    this.#share = share;
+  }
+
+  /** An answer of sub-agent `id`'s is being read. */
+  begin(id: string): TurnSpan {
+    let turn = this.#turns.get(id);
+    if (!turn) this.#turns.set(id, (turn = new TurnBudget([], this.#share)));
+    return turn.begin();
+  }
+
+  /** Sub-agent `id`'s budget; none before its first answer or once it ended. */
+  get(id: string): TurnBudget | undefined {
+    return this.#turns.get(id);
+  }
+
+  end(id: string): void {
+    this.#turns.delete(id);
+  }
+
+  /** Every sub-agent's let go: a new drive, whose sub-agents of before no longer work. */
+  clear(): void {
+    this.#turns.clear();
+  }
+
+  get size(): number {
+    return this.#turns.size;
   }
 }
 
