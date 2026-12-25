@@ -98,6 +98,8 @@ for (const [endpoint, unit, unitPrice, input, want] of perSecond) {
 
 const SEEDANCE_FRAME = (side) => Math.ceil((side * side * 21) / 9);
 const seedance = (side, seconds, rate) => Math.ceil(Math.round((Math.ceil((SEEDANCE_FRAME(side) * seconds * 24) / 1024) / 1000) * rate * 1e9) / 1e3) / 1e6;
+/** 2.6 and 2.5 flash: a video of s seconds is 24 s + 1 frames. */
+const seedanceFrames = (side, seconds, rate) => seedance(side, (seconds * 24 + 1) / 24, rate);
 const tokens = [
   ["bytedance/seedance-2.0/fast/text-to-video", 0.0112, { prompt: "a fox" }, seedance(720, 15, 0.0112)],
   ["bytedance/seedance-2.0/fast/image-to-video", 0.0112, { prompt: "a fox", image_url: A, duration: "auto", resolution: "480p" }, seedance(480, 15, 0.0112)],
@@ -108,9 +110,9 @@ const tokens = [
   ["bytedance/seedance-2.0/us/text-to-video", 0.014, { prompt: "a fox", resolution: "1080p" }, seedance(1080, 15, 0.0154)],
   ["bytedance/seedance-2.0/us/image-to-video", 0.014, { prompt: "a fox", image_url: A }, seedance(720, 15, 0.014)],
   ["bytedance/seedance-2.0/us/reference-to-video", 0.014, { prompt: "a fox", resolution: "4k" }, seedance(2160, 15, 0.008)],
-  ["bytedance/seedance-2.5/flash/text-to-video", 0.014, { prompt: "a fox" }, seedance(720, 30, 0.014)],
-  ["bytedance/seedance-2.5/flash/image-to-video", 0.014, { image_url: A }, seedance(720, 30, 0.014)],
-  ["bytedance/seedance-2.5/flash/reference-to-video", 0.014, {}, seedance(720, 30, 0.014)],
+  ["bytedance/seedance-2.5/flash/text-to-video", 0.014, { prompt: "a fox" }, seedanceFrames(720, 30, 0.014)],
+  ["bytedance/seedance-2.5/flash/image-to-video", 0.014, { image_url: A }, seedanceFrames(720, 30, 0.014)],
+  ["bytedance/seedance-2.5/flash/reference-to-video", 0.014, {}, seedanceFrames(720, 30, 0.014)],
   ["bytedance/seedance-2.5/us/text-to-video", 0.0214, { prompt: "a fox", duration: "auto", resolution: "1080p" }, seedance(1080, 30, 0.0234)],
   ["bytedance/seedance-2.5/us/image-to-video", 0.0214, { image_url: A }, seedance(720, 30, 0.0214)],
   ["bytedance/seedance-2.5/us/reference-to-video", 0.0214, {}, seedance(720, 30, 0.0214)],

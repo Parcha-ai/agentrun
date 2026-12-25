@@ -83,7 +83,7 @@ const held = [
   // The US endpoints' rate is by resolution: $0.0154 per 1,000 tokens at 1080p, $0.008 at 4k.
   [`${S20}/us/text-to-video`, { prompt: "a fox", duration: "10", resolution: "1080p" }, 0.014, seedance(1080, 10, 0.0154)],
   [`${S20}/us/reference-to-video`, { prompt: "a fox", duration: "15", resolution: "4k" }, 0.014, seedance(2160, 15, 0.008)],
-  [`${S25}/flash/text-to-video`, { prompt: "a fox", duration: 30 }, 0.014, seedance(720, 30, 0.014)],
+  [`${S25}/flash/text-to-video`, { prompt: "a fox", duration: 30 }, 0.014, seedance(720, 721 / 24, 0.014)],
   [`${S25}/us/image-to-video`, { image_url: "https://v3.fal.media/files/a.png", duration: "12", resolution: "1080p" }, 0.0214, seedance(1080, 12, 0.0234)],
   [`${S25}/us/text-to-video`, { prompt: "a fox", duration: "4", draft: false }, 0.0214, seedance(720, 4, 0.0214)],
 ];
@@ -144,7 +144,7 @@ test("a bounded endpoint that get_pricing states in another unit is refused: its
 test("the table names every bounded endpoint in its unit and base, for the daily check", async () => {
   const { falTable, decidedRates } = await load();
   const bounded = falTable().endpoints.filter((entry) => entry.named.includes("BOUNDED"));
-  // The rate tables, 17 Seedance endpoints, smart-resize (a hand bound, per image), 10 Ideogram endpoints (fal-ideogram.test.mjs), 4 Vidu endpoints
+  // The rate tables, 20 Seedance endpoints, smart-resize (a hand bound, per image), 10 Ideogram endpoints (fal-ideogram.test.mjs), 4 Vidu endpoints
   // (fal-vidu.test.mjs), 10 talking heads, lip-syncs and subtitles (fal-avatar.test.mjs), 3 LTX 2.5 and H3 Max
   // endpoints billed by their media's length (fal-ltx-minimax.test.mjs), and Gemini Omni Flash's 4, Recast Pro and Happy
   // Horse video-edit (fal-google.test.mjs, fal-video-edit-bounds.test.mjs), H3 Max and H3 Max Turbo reference-to-video
@@ -153,7 +153,7 @@ test("the table names every bounded endpoint in its unit and base, for the daily
   // (fal-audio-length.test.mjs), and FramePack's 3 (fal-framepack.test.mjs), and 10 image models fal states in its
   // generic units: Ideogram v4 tiling's 2, GPT Image 2.5's 2 text-to-image, GPT Image 2.6 Sunburst's text-to-image, MAI
   // Image 2.7's 2, Moondream 3 segment, Bria upscale exact and Kandinsky image-sr (fal-unit-images.test.mjs).
-  assert.equal(bounded.length, 421);
+  assert.equal(bounded.length, 424);
   assert.deepEqual(new Set(bounded.map((entry) => entry.units.join())), new Set(["1000 tokens", "units", "videos", "video segments", "credits", "seconds", "minutes", "images", "megapixels", "processed megapixels"]));
   for (const path of ["image-to-video", "reference-to-video"]) {
     const entry = bounded.find((row) => row.endpoint === `${S25}/${path}`);
@@ -164,7 +164,7 @@ test("the table names every bounded endpoint in its unit and base, for the daily
   assert.equal(bounded.find((entry) => entry.endpoint === "kling/v4/text-to-image").base, 1);
   assert.equal(bounded.find((entry) => entry.endpoint === "fal-ai/recast-pro").base, 0.05);
   assert.equal(bounded.find((entry) => entry.endpoint === "alibaba/happy-horse/video-edit").base, 0.14);
-  assert.equal(decidedRates().bounded.length, 421);
+  assert.equal(decidedRates().bounded.length, 424);
 });
 
 test("an endpoint with no bound (NO_BOUND) is in no other table: one refusal, and nothing holds it", async () => {
@@ -197,7 +197,7 @@ test("every rate-table model is held at its expected price for a typical and for
   const { falQuote, decidedRates } = await load();
   const { RATE_TABLES } = await import("../dist/fal-rate-tables.js");
   assert.equal(expected.length, RATE_TABLES.length);
-  assert.equal(new Set(decidedRates().bounded).size, 17 + 1 + 10 + 4 + 10 + 3 + 6 + 2 + 3 + 50 + 12 + 10 + RATE_TABLES.length);
+  assert.equal(new Set(decidedRates().bounded).size, 20 + 1 + 10 + 4 + 10 + 3 + 6 + 2 + 3 + 50 + 12 + 10 + RATE_TABLES.length);
   const wrong = [];
   for (const row of expected) {
     const table = RATE_TABLES.find((one) => one.id === row.id);

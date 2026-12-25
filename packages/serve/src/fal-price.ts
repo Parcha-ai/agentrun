@@ -111,10 +111,11 @@ export function logUnpricedFal(run: string | undefined, route: "gateway" | "dire
 /** The endpoints, by their exact fal ids, whose billed units (fal's `billable_units`, x-fal-billable-units) are verified
  *  to count the units this server's bound for them counts, in fal's own unit at the rate it bills them: only then are an
  *  estimated job's units alone priced (estimatedUnitsUsd). An id is matched whole, never by prefix, alias or sibling path.
- *  These Seedance endpoints count 1,000-token units. */
+ *  These Seedance endpoints count 1,000-token units, 2.6 and 2.5 flash at their 720p rate (seedanceTokens). */
 export const FAL_VERIFIED_UNITS: ReadonlySet<string> = new Set([
   "bytedance/seedance-2.5/image-to-video",
   "bytedance/seedance-2.5/reference-to-video",
+  ...["2.5/flash", "2.6"].flatMap((version) => ["text-to-video", "image-to-video", "reference-to-video"].map((path) => `bytedance/seedance-${version}/${path}`)),
 ]);
 
 /** What an estimated job's units are priced within (Priced.estimated): `limitUsd`, the provider dollars it was reserved
@@ -1229,8 +1230,9 @@ const CALL_COUNTS: ReadonlyMap<string, CallCount> = new Map<string, CallCount>([
  *  that as an estimate, and this server charges it that estimate, lowered once to what fal bills (Priced.estimated).
  *  `inBaseUnits`: `units` count the bound's base rate, not fal's unit (a media-length hold at a rate over its base, as
  *  H3 Max lip-sync at 1080P: $0.16 a second × 901 s × 1.2 is 3459.84 units at $0.05), so its quote's words name them as
- *  units at that rate, never as seconds or minutes. */
-type Held = { units: number; rate: number; words: string; book?: (output: unknown) => number | undefined; estimated?: true; inBaseUnits?: true; perSecond?: LengthBook } | { why: string };
+ *  units at that rate, never as seconds or minutes. `unitsUnverified`: this job's own input leaves what its billed units
+ *  count unverified, whatever its endpoint's do (FAL_VERIFIED_UNITS), so they price nothing. */
+type Held = { units: number; rate: number; words: string; book?: (output: unknown) => number | undefined; estimated?: true; inBaseUnits?: true; unitsUnverified?: true; perSecond?: LengthBook } | { why: string };
 /** An endpoint fal bills in a unit no input counts exactly, held at a bounded maximum (BOUNDED): `unit`, the unit fal's
  *  pricing API states it in; `base`, the rate it states, as the model page read; `of`, the job's bound. `heard`: the
  *  input media the job's bound is read from before the call (as BY_INPUT_MEDIA's media is: on fal's own media, or copied
@@ -1272,6 +1274,55 @@ function seedance(rates: Readonly<Record<string, number>>, longest: number): Bou
       const pixels = Math.ceil((side * side * 21) / 9);
       const tokens = Math.ceil((pixels * seconds * 24) / 1024);
       return { units: tokens / 1000, rate: rates[resolution.value as string]!, words: `${tokens} tokens at most: ${resolution.words}, a frame of at most ${pixels} pixels, ${auto ? `duration "auto"${input.duration === undefined ? ", its default" : ""}: the model picks the length, held at the longest it takes, ${seconds} s` : `duration ${seconds} s`}`, estimated: true };
+    },
+  };
+}
+/** The longest input video fal's Seedance 2.6 and 2.5 flash OpenAPI takes (read 2026-12-25): several together 30.2 s, a
+ *  single one to extend 120 s. An edited or extended output is as long as fal's model takes at once, 30.2 s. */
+const SEEDANCE_INPUTS_SECONDS = 30.2;
+const SEEDANCE_INPUT_SECONDS = 120;
+type SeedanceRates = Readonly<Record<string, { rate: number; withVideo: number }>>;
+/** Seedance 2.6 and 2.5 flash (fal's model pages and OpenAPI, read 2026-12-25): billed per 1,000 tokens, "(height *
+ *  width * (input video duration + output video duration) * 24) / 1024", at a rate for each resolution, a lower one where
+ *  the job names a video. A video of s seconds is 24 s + 1 frames. fal states the units it billed at the 720p rate,
+ *  whatever the resolution, so the bound counts them so too (Held.inBaseUnits), and they price a job that names no video;
+ *  which rate they count for one that does is not verified (Held.unitsUnverified).
+ *  Every job has a bound: a resolution or length fal's page does not name is held at the dearest, an input video, whose
+ *  length is never read, at the longest fal takes, and an output whose length its input video sets at that length. */
+function seedanceTokens(rates: SeedanceRates, longest: number): Bound {
+  const base = rates["720p"]!.rate;
+  return {
+    unit: "1000 tokens",
+    base,
+    of: (input) => {
+      const videos = input.video_urls;
+      const withVideo = videos !== undefined && videos !== null && !(Array.isArray(videos) && videos.length === 0);
+      const rateOf = (resolution: string) => (withVideo ? rates[resolution]!.withVideo : rates[resolution]!.rate);
+      const frame = (resolution: string) => Math.ceil((SEEDANCE_SIDE[resolution]! ** 2 * 21) / 9);
+      const asked = input.resolution ?? "720p";
+      const listed = typeof asked === "string" && Object.hasOwn(rates, asked);
+      const resolution = listed ? asked : Object.keys(rates).reduce((a, b) => (frame(b) * rateOf(b) >= frame(a) * rateOf(a) ? b : a));
+      const length = input.duration ?? "auto";
+      const whole = typeof length === "string" && /^\d+$/.test(length) ? Number(length) : length;
+      const seconds = Number.isInteger(whole) && (whole as number) >= 4 && (whole as number) <= longest ? (whole as number) : undefined;
+      // task "reference", its default, makes a video of the length asked for; any other may follow the input video's.
+      const follows = input.task !== undefined && input.task !== null && input.task !== "reference";
+      const output = follows ? Math.max(longest, SEEDANCE_INPUTS_SECONDS) : (seconds ?? longest);
+      const inputs = !withVideo ? 0 : Array.isArray(videos) && videos.length > 1 ? SEEDANCE_INPUTS_SECONDS : SEEDANCE_INPUT_SECONDS;
+      const pixels = frame(resolution);
+      const frames = Math.ceil(Math.round((inputs + output) * 24 * 1e6) / 1e6) + 1;
+      const tokens = Math.ceil((pixels * frames) / 1024);
+      const rate = rateOf(resolution);
+      const sized = listed ? (input.resolution === undefined ? ", its default" : "") : `, not on fal's list, held as "${resolution}"`;
+      const lasting = follows ? ` for task ${shownJson(input.task)}` : seconds === undefined ? ` for duration ${shownJson(length)}, the longest fal makes` : "";
+      return {
+        units: Math.ceil(Math.round((tokens / 1000) * (rate / base) * 1e9) / 1e3) / 1e6,
+        rate: base,
+        words: `${tokens} tokens at most at $${shown(rate)} per 1000: resolution ${shownJson(asked)}${sized}, a frame of at most ${pixels} pixels, ${output} s of video${lasting}${withVideo ? `, and ${inputs} s of input video, the longest fal takes` : ""}`,
+        estimated: true,
+        inBaseUnits: true,
+        ...(withVideo ? { unitsUnverified: true as const } : {}),
+      };
     },
   };
 }
@@ -1333,6 +1384,9 @@ const SEEDANCE_20_US = { "480p": 0.014, "720p": 0.014, "1080p": 0.0154, "4k": 0.
 /** The two base video endpoints use fal's Seedance 2.5 /us/ list per 1,000 tokens by resolution, as recorded
  *  on 2026-12-10 in 8b4b032253 (fal-price.ts, SEEDANCE_25_US). Keep the endpoint registrations independent. */
 const SEEDANCE_25_BASE = { "480p": 0.0214, "720p": 0.0214, "1080p": 0.0234, "4k": 0.0094 };
+/** Seedance 2.6 and 2.5 flash, each with its rate for a job that names an input video (each model page, read 2026-12-25). */
+const SEEDANCE_26: SeedanceRates = { "720p": { rate: 0.0234, withVideo: 0.014 }, "1080p": { rate: 0.0256, withVideo: 0.0154 }, "4k": { rate: 0.0104, withVideo: 0.0064 } };
+const SEEDANCE_25_FLASH: SeedanceRates = { "480p": { rate: 0.014, withVideo: 0.008596 }, "720p": { rate: 0.014, withVideo: 0.008596 } };
 const SEEDANCE_25_US = { "480p": 0.0214, "720p": 0.0214, "1080p": 0.0234, "4k": 0.0094 };
 
 /** `usd` held in fal's unit at `base` USD each, rounded up to the millionth of a unit so the hold is never a hair under. */
@@ -2558,7 +2612,8 @@ const BOUNDED: ReadonlyMap<string, Bound> = new Map<string, Bound>([
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.0/us/${path}`, seedance(SEEDANCE_20_US, 15)] as const),
   ["bytedance/seedance-2.5/image-to-video", seedance(SEEDANCE_25_BASE, 30)],
   ["bytedance/seedance-2.5/reference-to-video", seedance(SEEDANCE_25_BASE, 30)],
-  ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/flash/${path}`, seedance({ "480p": 0.014, "720p": 0.014 }, 30)] as const),
+  ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/flash/${path}`, seedanceTokens(SEEDANCE_25_FLASH, 30)] as const),
+  ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.6/${path}`, seedanceTokens(SEEDANCE_26, 30)] as const),
   ...["text-to-video", "image-to-video", "reference-to-video"].map((path) => [`bytedance/seedance-2.5/us/${path}`, seedance(SEEDANCE_25_US, 30)] as const),
   // Ideogram v4, v4.5 and v4.6: fal's unit price for each (its model page's billing, read 2026-12-10) and its page's
   // rates; v4's tiling and tiling LoRA in fal's "images" (its pricing API) at their pages' per-megapixel rates. A v4 job
@@ -3877,7 +3932,7 @@ async function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { 
     bounded: true,
     // An estimated job's units alone are priced within its hold and its bound's units, at its tier's rate where its
     // endpoint's unit basis is verified (estimatedUnitsUsd); else they are no charge.
-    ...(held.estimated ? { estimated: true as const, limits: { limitUsd: holdUsd, unitLimit: held.units, ...((reads.verifiedUnits ?? FAL_VERIFIED_UNITS).has(endpoint) ? { unitUsd: unitPrice } : {}), ...(held.perSecond ? { secondUsd: held.perSecond.secondUsd * scale, baseUsd: held.perSecond.baseUsd * scale, leastSeconds: held.perSecond.leastSeconds } : {}) } } : {}),
+    ...(held.estimated ? { estimated: true as const, limits: { limitUsd: holdUsd, unitLimit: held.units, ...((reads.verifiedUnits ?? FAL_VERIFIED_UNITS).has(endpoint) && !held.unitsUnverified ? { unitUsd: unitPrice } : {}), ...(held.perSecond ? { secondUsd: held.perSecond.secondUsd * scale, baseUsd: held.perSecond.baseUsd * scale, leastSeconds: held.perSecond.leastSeconds } : {}) } } : {}),
     ...(copies ? { copies } : {}),
     // Its output's sizes at the same rates, scaled up as the hold is.
     ...(book ? { book: (output: unknown) => { const usd = book(output); return usd === undefined ? undefined : usd * scale; } } : {}),
