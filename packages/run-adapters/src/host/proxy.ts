@@ -151,6 +151,9 @@ export interface ProviderPolicy {
    *  the event as it is. The answer's usage, stops and booking are read from what the provider sent, never from this. What
    *  cannot be read as a whole event is not passed on, nor anything after it, whatever type the answer says it is. */
   rewrite?(context: ProxyRequestContext): ((data: string) => string | undefined) | undefined;
+  /** For a client that reads an answer's last event without the blank line after it: where the provider ends the answer
+   *  whole on such an event, `rewrite` is given it as any other and it is passed on, ended. Absent: it is held back. */
+  rewritesUnended?: boolean;
   /** Called when `watch` threw: this answer is not watched, so nothing the policy knew of an earlier one may stand for it. */
   unwatched?(conversation?: string): void;
   /** The model the body `apply` returned asks for, once `apply` checked it is one this session may use (its own, or a
@@ -714,12 +717,13 @@ export function eventReader(max: number): { push(text: string): StreamEvent[] } 
 }
 
 /** The text of an event stream with each event's data passed through `change` (ProviderPolicy.rewrite), whole events at a
- *  time: an event still coming is held until its blank line. From an event that cannot be read (past EVENT_MAX_CHARS, or one
- *  `change` throws on) nothing more is passed, so its client has an answer cut short and never the event; `unread` is told. */
-function eventRewriter(change: (data: string) => string | undefined, unread: (error: unknown) => void): (text: string) => string {
+ *  time: an event still coming is held until its blank line, or until `end`, which ends it. From an event that cannot be
+ *  read (past EVENT_MAX_CHARS, or one `change` throws on) nothing more is passed, so its client has an answer cut short and
+ *  never the event; `unread` is told. */
+function eventRewriter(change: (data: string) => string | undefined, unread: (error: unknown) => void): { push(text: string): string; end(): string } {
   const events = eventReader(EVENT_MAX_CHARS);
   let over = false;
-  return (text) => {
+  const push = (text: string): string => {
     if (over) return "";
     let out = "";
     try {
@@ -734,6 +738,7 @@ function eventRewriter(change: (data: string) => string | undefined, unread: (er
     }
     return out;
   };
+  return { push, end: () => push("\n\n") };
 }
 
 function eventCounter<K extends string>(readers: Record<K, ((event: string) => number) | undefined>): { push(text: string): void; bytes(of: K): number } {
@@ -3108,6 +3113,15 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         say(`model proxy (${policy.id}): the response watcher could not start`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         try { policy.unwatched?.(ofChild ? conversation : undefined); } catch {}
       }
+      const watched = (passed: string): void => {
+        try {
+          watcher?.chunk(passed);
+        } catch (error) {
+          say(`model proxy (${policy.id}): the response watcher failed`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+          try { watcher?.failed?.(); } catch {}
+          watcher = undefined;
+        }
+      };
       downstream.startKeepAlive(eventStream);
       if (upstream.body) {
         for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
@@ -3117,16 +3131,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           downstream.holdStall();
           // What the watcher reads of a piece, it reads before the client has the piece.
           const text = decoder.decode(chunk, { stream: true });
-          const passed = rewritten ? rewritten(text) : text;
-          if (watcher) {
-            try {
-              watcher.chunk(passed);
-            } catch (error) {
-              say(`model proxy (${policy.id}): the response watcher failed`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-              try { watcher.failed?.(); } catch {}
-              watcher = undefined;
-            }
-          }
+          const passed = rewritten ? rewritten.push(text) : text;
+          watched(passed);
           // The provider's content-filter stop, and its cut at the output limit, read before the client has the piece that
           // carries it: the harness ends the turn before its client acts on the stop (asks for the answer again, or ends
           // the turn its own way).
@@ -3183,6 +3189,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         }
         if (downstream.stalled) throw controller.signal.reason;
         downstream.holdStall();
+        const unended = policy.rewritesUnended ? rewritten?.end() : undefined;
+        if (unended) {
+          watched(unended);
+          await downstream.write(relay.push(unended));
+        }
         // What the relay held at the answer's end: an error event's or an error body's rest, cut.
         const rest = relay.end();
         writeHead();

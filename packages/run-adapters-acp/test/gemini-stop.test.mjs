@@ -42,20 +42,20 @@ test("the Gemini policy reads each event's content (text, thoughts, a function c
 
 /** An agy request streamed up to `stream`, its client gone `atMs` after the request left (the proxy's clock, moved on by
  *  the test): what the proxy tells the host, and how it ended. */
-async function escAt(t, stream, atMs) {
+async function escAt(t, stream, atMs, more = {}) {
   let now = 1_000_000;
   const holding = async (_url, init) => new Response(new ReadableStream({
     start(c) { c.enqueue(new TextEncoder().encode(stream)); init.signal.addEventListener('abort', () => c.error(new Error('aborted')), { once: true }); },
   }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
   let report;
   const done = new Promise((resolve) => (report = resolve));
-  const p = await startModelProxy({ policy: geminiPolicy({ model: MODEL, tools: ['echo'] }), model: MODEL, origin: 'https://provider.invalid', credential: () => 'provider-secret', price: () => 0.001, now: () => now, log: () => {}, hooks: { beforeRequest: async () => ({ turn: 1 }), afterRequest: async (usage, _ticket, ended) => report({ usage, ended }) }, fetch: holding }, KEY);
+  const p = await startModelProxy({ policy: geminiPolicy({ model: MODEL, tools: ['echo'], ...more }), model: MODEL, origin: 'https://provider.invalid', credential: () => 'provider-secret', price: () => 0.001, now: () => now, log: () => {}, hooks: { beforeRequest: async () => ({ turn: 1 }), afterRequest: async (usage, _ticket, ended) => report({ usage, ended }) }, fetch: holding }, KEY);
   t.after(() => p.close());
   const { hostname, port } = new URL(p.url);
   await new Promise((resolve) => {
     const req = request({ host: hostname, port, method: 'POST', path: `/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`, headers: { 'content-type': 'application/json', 'x-goog-api-key': KEY } }, (res) => {
       let read = 0;
-      res.on('data', (chunk) => { read += chunk.length; if (read >= Buffer.byteLength(stream)) { now += atMs; req.destroy(); resolve(); } });
+      res.on('data', (chunk) => { read += chunk.length; if (read >= Buffer.byteLength(stream.replaceAll("\r\n", "\n"))) { now += atMs; req.destroy(); resolve(); } });
       res.on('error', resolve);
     });
     req.on('error', resolve);
@@ -139,8 +139,8 @@ test("an agy request stopped part way counts its streamed content, and the reply
 test("an agy request stopped part way says the input its last usageMetadata reported: the prompt less the cache it read, and that", { timeout: 30_000 }, async (t) => {
   const cachedFrame = (parts) => `data: ${JSON.stringify({ candidates: [{ content: { parts, role: 'model' }, index: 0 }], usageMetadata: { promptTokenCount: 101_200, cachedContentTokenCount: 100_000, candidatesTokenCount: 12, totalTokenCount: 101_212 }, modelVersion: MODEL, responseId: 'resp-0123456789abcdef' })}\r\n\r\n`;
   const stream = cachedFrame([{ text: 'Planning.', thought: true }]) + cachedFrame([{ text: 'The essay begins.' }]);
-  const { ended } = await escAt(t, stream, 3_000);
-  assert.deepEqual(ended, { end: 'stopped', streamedTokens: Buffer.byteLength('Planning.') + Buffer.byteLength('The essay begins.'), writtenTokens: 7, input: { input: 1_200, cacheRead: 100_000 } });
+  // The same where agy is told its conversation is full (toldFull): the provider's count is what a stop reads.
+  for (const more of [{}, { contextWindow: 128_000 }]) assert.deepEqual((await escAt(t, stream, 3_000, more)).ended, { end: 'stopped', streamedTokens: Buffer.byteLength('Planning.') + Buffer.byteLength('The essay begins.'), writtenTokens: 7, input: { input: 1_200, cacheRead: 100_000 } });
 });
 
 test("an agy request through a gateway's translation, whose pieces say no usage until its end, says no input: priced by its bound", { timeout: 30_000 }, async (t) => {
