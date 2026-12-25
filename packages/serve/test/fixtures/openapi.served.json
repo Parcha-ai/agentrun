@@ -39653,7 +39653,7 @@
             }
           }
         ],
-        "description": "Saves the device's platform and Expo push token, replacing what it registered before. Each time a run comes to wait on a question, each registered device is sent, through Expo's push service, `{to, title: \"AgentRun\", body: \"A run needs your answer.\", data: {run_id}}` once, and nothing else of the run. The token is kept sealed and never answered. Only the credential that registered a device changes or removes it (403 forbidden to another), until that credential is revoked, when the device gets nothing more. A device Expo reports as not registered is removed. At most 100 devices (409 push_devices_full). 501 unsupported_here unless the server was started with AGENTRUN_PUSH_DEVICES=1 (features.push_devices).",
+        "description": "Saves the device's platform and Expo push token, replacing what it registered before. Each time a run comes to wait on a question, each registered device is sent, through Expo's push service, `{to, title: \"AgentRun\", body: \"A run needs your answer.\", data: {run_id}}` once, and nothing else of the run. The token is kept sealed and never answered. Only the credential that registered a device changes or removes it (403 forbidden to another), until that credential is revoked or its secret changes, when the device gets nothing more. A device hears of every run on the server, whoever started it, but only of questions asked after it was registered. A device Expo reports as not registered is removed. At most 100 devices (409 push_devices_full). 501 unsupported_here unless the server was started with AGENTRUN_PUSH_DEVICES=1 (features.push_devices).",
         "requestBody": {
           "required": true,
           "content": {

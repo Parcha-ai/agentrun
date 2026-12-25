@@ -2487,9 +2487,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const push = new Push(store, sealKey, (fields) => (log ? log(logLine("push", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("push", fields)}\n`)), {
     ...options.push,
     enabled: pushOn,
-    live: (owner) => {
-      if (owner.startsWith(keyCaller(""))) return apiKeys.has(owner.slice(keyCaller("").length));
-      return tokens.some(({ id }) => owner === tokenCaller(id) || owner.startsWith(`${tokenCaller(id)}/`));
+    secretOf: (owner) => {
+      const key = owner.startsWith(keyCaller("")) ? owner.slice(keyCaller("").length) : undefined;
+      if (key !== undefined) return apiKeys.has(key) ? key : undefined;
+      return tokens.find(({ id }) => owner === tokenCaller(id) || owner.startsWith(`${tokenCaller(id)}/`))?.token;
     },
   });
   stops.push(() => push.close());

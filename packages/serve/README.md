@@ -5009,8 +5009,14 @@ service](https://docs.expo.dev/push-notifications/sending-notifications/), and n
 
 The server needs to reach `exp.host` over HTTPS. A question answered before its message goes out is not sent; a 429 or a
 5xx is tried again after 1 s, 5 s, 30 s, 5 min, 30 min and 2 h; a device the service reports as `DeviceNotRegistered` is removed. Only the
-credential that registered a device changes or removes it, and a revoked key's devices get nothing. A server keeps at
-most 100 devices, each token sealed under its seal key.
+credential that registered a device changes or removes it. A device gets nothing more once its key is revoked, or its
+server token (`AGENTRUN_TOKEN`, or an entry of `AGENTRUN_TOKENS`) is removed or given another value. A server keeps at most
+100 devices, each token sealed under its seal key.
+
+Each device hears of every run on the server, whoever started it. It hears only of questions asked after it was
+registered, so a phone signed in today is not told of all that already waits; a new push token of the same device changes
+nothing. A backend that names its people with `AgentRun-Caller` tells the server when one of them is shut out, by sending
+the `DELETE` in their name: until then their device goes on hearing.
 
 ## Webhooks
 

@@ -89,12 +89,14 @@ export function createRunNotices(deps: NoticeDeps) {
   runNotices.onWaits(async (run, wait, marker) => {
     if ((await push.emit(run, wait, marker)) === "unsaved") throw new Error("its push notification is not saved yet");
   }, () => push.hears());
-  /** The mark of the question run `id` waits on now, as the follower marks it (held-waits.ts): push drops a message whose
+  /** The question run `id` waits on now, its mark and when it was asked, as the follower marks it (held-waits.ts): push drops a message whose
    *  question was answered before it was sent. */
-  const asking = async (id: string): Promise<string | undefined> => {
+  const asking = async (id: string): Promise<{ marker: string | undefined; askedAt: string } | undefined> => {
     const view = await deps.view(id);
-    if (view?.status !== "input_required") return undefined;
-    return waitMarkerOf((await deps.timeline(id)) ?? [], view.pending as Parameters<typeof waitMarkerOf>[1], view.state === "waiting", LEARNING_LABEL);
+    const pending = view?.pending as { kind?: unknown; asked_at?: unknown } | null | undefined;
+    if (view?.status !== "input_required" || pending?.kind !== "question" || typeof pending.asked_at !== "string") return undefined;
+    const marker = waitMarkerOf((await deps.timeline(id)) ?? [], view.pending as Parameters<typeof waitMarkerOf>[1], view.state === "waiting", LEARNING_LABEL);
+    return { marker, askedAt: pending.asked_at };
   };
   /** The waits the follower tells (held-waits.ts), each once per ask to every wait subscriber that hears one now. A held
    *  wait is read again every AGENTRUN_HELD_WAIT_REREAD_MS (read at start), and not at all while no subscriber hears. */

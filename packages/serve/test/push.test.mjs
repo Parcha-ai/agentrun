@@ -224,6 +224,63 @@ test("a key changes only the devices it registered, and a revoked key's device g
   assert.equal(push.messages()[0].to, OTHER);
 });
 
+test("a server token given another value, under the same id, silences the devices the old one registered", { timeout: 120_000 }, async (t) => {
+  const push = await expo(t);
+  const data = join(await scratch(t), "agents");
+  const entry = (secret) => ({ id: "team", token: ["list", secret, "0123456789abcdef0123456789abcdef"].join("-") });
+  const start = (main, listed) => serve(t, { ...ON, data, push: { target: push.url }, token: ["main", main, "0123456789abcdef0123456789abcdef"].join("-"), tokens: [entry(listed)] });
+  const first = await start("old", "old");
+  assert.equal((await register(first.api)).status, 204);
+  assert.equal((await register(client(first.baseUrl, entry("old").token), "device-00000002", OTHER)).status, 204);
+  await asker(first.api);
+  await ask(first.api);
+  await until(() => push.messages().length === 2, "both devices hear under the tokens that registered them");
+  await first.close();
+
+  // Only the list's entry keeps its value.
+  const second = await start("new", "old");
+  await ask(second.api);
+  await until(() => push.messages().length > 2, "the device of the unchanged token");
+  await settle();
+  assert.deepEqual(push.messages().slice(2).map((m) => m.to), [OTHER]);
+  await second.close();
+
+  const third = await start("new", "new");
+  await ask(third.api);
+  await settle(1_500);
+  assert.equal(push.messages().length, 3, "a list entry's changed secret silences its device too");
+  // The phone signs in again with the new token, under the same device id.
+  assert.equal((await register(third.api)).status, 204);
+  const heard = await ask(third.api);
+  await until(() => push.messages().length > 3, "the device heard again");
+  assert.deepEqual(push.messages().slice(3).map((m) => [m.to, m.data.run_id]), [[TOKEN, heard]]);
+});
+
+test("a device hears only of questions asked after it was registered, and a new push token is no new registration", { timeout: 120_000 }, async (t) => {
+  const push = await expo(t);
+  const data = join(await scratch(t), "agents");
+  const options = { ...ON, data, push: { target: push.url } };
+  const first = await serve(t, options);
+  await asker(first.api);
+  const old = [await ask(first.api), await ask(first.api)];
+  for (const runId of old) await follow(first.api, runId, ["input_required"]);
+  await settle();
+  assert.equal((await register(first.api)).status, 204);
+  await first.close();
+  // The restart reads every run that still waits.
+  const second = await serve(t, options);
+  await settle(2_500);
+  assert.deepEqual(push.messages(), [], "nothing of what already waited");
+
+  const row = async () => (await second.store.settings.all({ prefix: "push_device:" }))[0].value;
+  const { created_at } = await row();
+  assert.equal((await register(second.api, DEVICE, OTHER)).status, 204);
+  assert.equal((await row()).created_at, created_at, "the same registration under a new push token");
+  const runId = await ask(second.api);
+  await until(() => push.messages().length === 1, "a question asked since");
+  assert.deepEqual(push.messages().map((m) => [m.to, m.data.run_id]), [[OTHER, runId]]);
+});
+
 test("what is not a registration is refused and never repeated back, and a server keeps at most 100 devices", { timeout: 90_000 }, async (t) => {
   const push = await expo(t);
   const server = await serve(t, { ...ON, push: { target: push.url } });

@@ -6,8 +6,13 @@
 // Off unless the operator starts the server with AGENTRUN_PUSH_DEVICES=1.
 //
 // A device is one row in the store's settings (PUSH_DEVICE_SETTING), its token sealed under the server's seal key, with the
-// credential that registered it (run-caller.ts). Only that credential replaces or removes it, and once the credential is
-// gone (a key revoked, a token no longer taken) the device gets nothing and another may take its row.
+// credential that registered it (run-caller.ts) and a mark of that credential's secret. Only that credential replaces or
+// removes it, and once it is gone (a key revoked, a server token removed or given another value) the device gets nothing
+// and another may take its row. A person a backend names under its own token (AgentRun-Caller) is no credential here: one
+// it shuts out goes on hearing until it sends the DELETE in their name.
+//
+// A device hears of every run on the server, whoever started it, but only of a question asked after it was registered: a
+// phone signed in today is not told of all that already waits.
 //
 // Sending rides the channel outbox the webhook uses (webhooks.ts), under its own channel: one post for each question,
 // queued with its told row in one transaction, so a restart sends it once; claimed, tried, and tried again (RETRY_MS)
@@ -16,7 +21,7 @@
 // device either one says is not registered is removed. Nothing here writes to a run.
 //
 // Delivery is at least once: a server killed between Expo's answer and the write of it sends that post again.
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { fetch as undiciFetch } from "undici";
 import { ApiError, invalid, unsupported } from "./errors.js";
 import { registerNotSecretWrite } from "./secret-writes.js";
@@ -59,7 +64,7 @@ const ATTEMPTS_KEPT = 50;
 const QUESTION = "run.needs_input";
 const RECEIPTS = "push.receipts";
 
-type Row = { v: 1; id: string; platform: (typeof PUSH_PLATFORMS)[number]; token: string; owner: string; created_at: string; updated_at: string };
+type Row = { v: 1; id: string; platform: (typeof PUSH_PLATFORMS)[number]; token: string; owner: string; credential: string; created_at: string; updated_at: string };
 type Device = Row & { plain: string };
 /** A ticket whose receipt is still to read: its device, and the row's updated_at when sent, so a device that has
  *  registered a new token since is left alone. */
@@ -68,16 +73,18 @@ type Ticket = { id: string; device: string; registered: string };
 export type PushOptions = {
   /** Whether the server pushes at all. */
   enabled: boolean;
-  /** Whether a row's owner (run-caller.ts) is still a credential this server takes. */
-  live: (owner: string) => boolean;
+  /** What opens this server as `owner` (run-caller.ts) now: a server token's value, or a key's id, whose secret never
+   *  changes. Undefined once nothing does. */
+  secretOf: (owner: string) => string | undefined;
   /** A test's push service, in place of Expo's: an http address on this machine. */
   target?: string;
   retryMs?: readonly number[];
   receiptsAfterMs?: number;
 };
 
-/** The question a run waits on now, by its mark (webhooks.ts waitMarkerOf), or undefined when it waits on none. */
-export type Asking = (runId: string) => Promise<string | undefined>;
+/** The question a run waits on now, by its mark (webhooks.ts waitMarkerOf) and when it was asked, or undefined when it
+ *  waits on none. */
+export type Asking = (runId: string) => Promise<{ marker: string | undefined; askedAt: string } | undefined>;
 
 type PushStore = Pick<Store, "settings" | "channels" | "flush">;
 
@@ -132,20 +139,22 @@ export class Push {
     const token = body.token as string;
     const name = PUSH_DEVICE_SETTING + id;
     const now = new Date().toISOString();
-    const made = (created_at: string): Row => ({ v: 1, id, platform: platform!, token: seal(this.key, Buffer.from(token, "utf8"), name).toString("base64"), owner, created_at, updated_at: now });
+    const made = (created_at: string): Row => ({ v: 1, id, platform: platform!, token: seal(this.key, Buffer.from(token, "utf8"), name).toString("base64"), owner, credential: this.credential(owner) ?? "", created_at, updated_at: now });
     // Twice: a row written or removed between the read and the write is read again.
     for (let tries = 0; tries < 2; tries++) {
       const kept = await this.row(id);
       if (kept) {
-        if (kept.owner !== owner && this.options.live(kept.owner)) throw notYours();
+        const live = this.live(kept);
+        if (kept.owner !== owner && live) throw notYours();
         // The same registration again (an app registers at each start) writes nothing.
-        if (kept.owner === owner && kept.platform === platform && this.open(kept) === token) return;
-        if (await this.store.settings.replaceIf(name, kept, made(kept.created_at))) break;
+        if (live && kept.platform === platform && this.open(kept) === token) return;
+        // A new token of a device that still hears is the same registration; a sign-in anew is a new one.
+        if (await this.store.settings.replaceIf(name, kept, made(live ? kept.created_at : now))) break;
       } else {
         const add = () => this.store.settings.putIfAbsent(name, made(now), { prefix: PUSH_DEVICE_SETTING, limit: PUSH_DEVICES_LIMIT });
         if ((await add()) !== undefined) break;
         // Full: rows whose credential is gone make room.
-        for (const row of await this.rows()) if (!this.options.live(row.owner)) await this.store.settings.remove(PUSH_DEVICE_SETTING + row.id);
+        for (const row of await this.rows()) if (!this.live(row)) await this.store.settings.remove(PUSH_DEVICE_SETTING + row.id);
         if ((await add()) !== undefined) break;
         if (!(await this.row(id))) throw full();
       }
@@ -158,13 +167,26 @@ export class Push {
     this.on();
     const kept = DEVICE_ID.test(id) ? await this.row(id) : undefined;
     if (!kept) return;
-    if (kept.owner !== owner && this.options.live(kept.owner)) throw notYours();
+    if (kept.owner !== owner && this.live(kept)) throw notYours();
     await this.store.settings.remove(PUSH_DEVICE_SETTING + id);
     await this.store.flush();
   }
 
   private on(): void {
     if (!this.options.enabled) throw unsupported("push_devices", `Push notifications are off on this server: its operator turns them on by starting it with ${PUSH_DEVICES_ENV}=1.`);
+  }
+
+  /** The mark of `owner`'s secret now, under the seal key: the row names the secret that registered it, and tells nobody
+   *  what it is. */
+  private credential(owner: string): string | undefined {
+    const secret = this.options.secretOf(owner);
+    return secret === undefined ? undefined : createHmac("sha256", this.key).update(`agentrun push device credential\0${owner}\0${secret}`).digest("base64url");
+  }
+
+  /** Whether the credential that registered `row` still opens this server, with the same secret. */
+  private live(row: Row): boolean {
+    const now = this.credential(row.owner);
+    return now !== undefined && row.credential === now;
   }
 
   private async row(id: string): Promise<Row | undefined> {
@@ -185,11 +207,12 @@ export class Push {
     }
   }
 
-  /** The devices a question goes to now: its credential still taken, and each token once. */
-  private async devices(): Promise<Device[]> {
+  /** The devices a question asked at `askedAt` goes to now: registered before it, the credential still taken, and each
+   *  token once. */
+  private async devices(askedAt: string): Promise<Device[]> {
     const byToken = new Map<string, Device>();
     for (const row of await this.rows()) {
-      const plain = this.options.live(row.owner) ? this.open(row) : undefined;
+      const plain = Date.parse(row.created_at) <= Date.parse(askedAt) && this.live(row) ? this.open(row) : undefined;
       if (plain !== undefined) byToken.set(plain, { ...row, plain });
     }
     return [...byToken.values()].slice(0, PUSH_DEVICES_LIMIT);
@@ -295,8 +318,9 @@ export class Push {
 
   /** A question's message to every device, unless it was answered meanwhile. */
   private async question(id: string, { run_id, marker }: { run_id: string; marker: string }, sent: Sent): Promise<Outcome> {
-    if ((await this.asking!(run_id)) !== marker) return { drop: "answered before it was sent" };
-    const devices = await this.devices();
+    const asked = await this.asking!(run_id);
+    if (asked?.marker !== marker) return { drop: "answered before it was sent" };
+    const devices = await this.devices(asked.askedAt);
     if (!devices.length) return { sent: true };
     const answer = await this.post("/send", devices.map((device) => ({ to: device.plain, title: PUSH_TITLE, body: PUSH_BODY, data: { run_id } })), sent);
     if (!("data" in answer)) return answer;
