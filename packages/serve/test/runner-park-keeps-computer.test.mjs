@@ -104,8 +104,9 @@ function fauxVendor() {
  *  parks it instead (an ask_person). `views`: each live view the claims open, by the closes it gets (a stand-in for
  *  computer-live.ts openComputerView). `turnOff`: once the model's first answer is made, and before the call in it is
  *  decided, the owner sets the desktop to deny, so that call turns the desktop off for the rest of the run, after the
- *  claim's spec was built and its desktop started. */
-async function parkedRun(t, { asks, views, turnOff, capped, live } = {}) {
+ *  claim's spec was built and its desktop started. `priced`: the desktop's time costs $0.0001 a second while a claim
+ *  holds it. */
+async function parkedRun(t, { asks, views, turnOff, capped, live, priced } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-park-keeps-"));
   // The keep's end is stamped and judged on the store's clock, so the test moves the stores' clock and the runner's together.
   const clock = { offset: 0 };
@@ -141,8 +142,8 @@ async function parkedRun(t, { asks, views, turnOff, capped, live } = {}) {
   };
   const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch, price: () => (capped ? capped.usd ?? 0.3 : 0), cost: { input: 0, output: capped ? 4000 : 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 100 };
   const vendor = fauxVendor();
-  const computerDeps = { kinds: FAUX.kinds, keyTable: FAUX.keyTable, providers: { "faux-desktop": () => vendor.provider }, spec: () => ({ image: "faux", lifetimeMs: 600_000, network: "open" }), check: { readBackOf }, now,...(views ? { openComputerView: async () => { const closes = []; views.push(closes); return { ok: true, view: { close: (why) => void closes.push(why) } }; } } : {}) };
-  const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => (capped?.output === undefined ? route : { ...route, cost: { ...route.cost, output: capped.output } }), computerForClaim: claimComputer, computerDeps };
+  const computerDeps = { kinds: FAUX.kinds, keyTable: FAUX.keyTable, providers: { "faux-desktop": () => vendor.provider }, spec: () => ({ image: "faux", ...(priced ? { cpus: 2 } : {}), lifetimeMs: 600_000, network: "open" }), check: { readBackOf }, now,...(views ? { openComputerView: async () => { const closes = []; views.push(closes); return { ok: true, view: { close: (why) => void closes.push(why) } }; } } : {}) };
+  const deps = { env: priced ? { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_FAUX_DESKTOP: "0.00005" } : {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => (capped?.output === undefined ? route : { ...route, cost: { ...route.cost, output: capped.output } }), computerForClaim: claimComputer, computerDeps };
   runner = startRunner({
     store, name: "runner-a", runEnded: runEndComputers({ store, computers: computerDeps, env: {}, sealKey: SEAL_KEY, log: () => {} }), ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
@@ -300,28 +301,66 @@ test("a stop of a run with live usage parked at its cap ends its desktop at once
   assert.equal((await one.server.computerIntervals.forRun(RUN)).length, 1);
 });
 
-test("a run stopped at its cap takes a message with a lower cap and goes on on the same desktop", { timeout: 120_000 }, async (t) => {
-  const capped = {};
-  const one = await parkedRun(t, { capped });
-  await one.server.command(RUN, { kind: "stop" });
-  await until(async () => (await one.server.runs.get(RUN)).state === "stopped" && (await one.server.runs.get(RUN)).runner === null, "stopped");
-  await new Promise((resolve) => setTimeout(resolve, 500));
-  assert.deepEqual(deletes(one.vendor), [], "kept through the stop");
+test("a run stopped at its cap holds a message with a lower cap, and the next after a Stop, on the same desktop, each keeping it 10 minutes from its own park and booking none of the kept time", { timeout: 120_000 }, async (t) => {
+  const one = await parkedRun(t, { capped: true, priced: true });
   const deps = { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY };
-  const row = await one.server.runs.get(RUN);
-  const view = await viewOverStore(one.server, RUN, deps);
-  const cap = (view.cost.usd + view.cost.cap_usd) / 2;
-  assert.ok(cap < view.cost.cap_usd, JSON.stringify(view.cost));
-  one.clock.offset = 60_000;
-  // The next request costs little enough to fit under the lower cap.
-  Object.assign(capped, { usd: 0.01, output: 10 });
-  const setCap = await messageCapOf(one.server, row, view, cap);
-  await message(one.server, await momentOverStore(one.server, RUN, deps), "Go on.", { setCap });
+  const rest = async (state) => {
+    await until(async () => {
+      const now = await one.server.runs.get(RUN);
+      return now.state === state && now.runner === null;
+    }, state);
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+  };
+  const read = async () => ({
+    kept: (await one.server.settings.get(keptKeyOf(RUN))).until,
+    computers: (await one.server.computerIntervals.forRun(RUN)).map((row) => [row.providerId, row.kept, row.endedAt, row.bookedMs]),
+    view: await viewOverStore(one.server, RUN, deps),
+  });
+  // The one door a lower cap has: a message to a stopped run. The claim that takes it up finds no room and parks again.
+  const send = async (text, cap) => {
+    const setCap = await messageCapOf(one.server, await one.server.runs.get(RUN), await viewOverStore(one.server, RUN, deps), cap);
+    await message(one.server, await momentOverStore(one.server, RUN, deps), text, { setCap });
+    await rest("parked");
+  };
+  const stop = async () => {
+    await one.server.command(RUN, { kind: "stop" });
+    await rest("stopped");
+  };
+  await stop();
+  const first = await read();
+  const asked = one.requests.length;
+  const cap = (first.view.cost.usd + first.view.cost.cap_usd) / 2;
+  assert.ok(cap < first.view.cost.cap_usd, JSON.stringify(first.view.cost));
+  // Five minutes of kept time pass before each message: $0.03 each, were it booked.
+  one.clock.offset = 300_000;
+  await send("Go on.", cap);
+  const second = await read();
+  // Parked on the first, the run takes no second message: nothing restarts.
+  await assert.rejects(async () => message(one.server, await momentOverStore(one.server, RUN, deps), "Are you there?"), { code: "budget_reached" });
+  assert.equal((await read()).kept, second.kept, "a refused message keeps nothing longer");
+  await stop();
+  const stopped = await read();
+  assert.equal(stopped.kept, second.kept, "the Stop alone keeps nothing longer");
+  one.clock.offset = 600_000;
+  await send("And then this.", cap - 0.01);
+  const third = await read();
+  assert.equal(third.view.cost.cap_usd, cap - 0.01);
+  assert.deepEqual((await one.server.commands(RUN, 0)).filter((command) => command.kind === "steer").map((command) => [command.body.text, command.takenAt === null, command.refused === null]), [["Go on.", false, false], ["And then this.", true, true]], "the Stop withdrew the first, the second is untaken");
+  assert.equal(one.requests.length, asked, "no model request");
+  assert.deepEqual(creates(one.vendor), ["d1"], "no second desktop");
+  assert.deepEqual(deletes(one.vendor), [], "kept while the messages wait");
+  // Each held message's park writes the keep anew: 10 minutes from that park, never what was left of the one before.
+  assert.ok(second.kept - first.kept >= 300_000 && third.kept - second.kept >= 300_000, `until moves with each held message: ${[first.kept, second.kept, third.kept]}`);
+  assert.equal(third.computers.length, 1);
+  assert.deepEqual(third.computers[0].slice(0, 3), ["d1", true, null], "its interval stays open, marked kept");
+  assert.ok(third.view.cost.usd - first.view.cost.usd < 0.01, `only the claims' own seconds are booked: ${first.view.cost.usd} to ${third.view.cost.usd}`);
+  await one.server.command(RUN, { kind: "raise", body: { capUsd: 100, after_message_id: third.view.after_message_id } });
   const said = await ends(one);
   assert.deepEqual(creates(one.vendor), ["d1"], "no second desktop");
-  assert.equal(said.filter((summary) => summary.endsWith(SAME)).length, 1, `the resume said it is the same one: ${JSON.stringify(said)}`);
-  assert.equal((await viewOverStore(one.server, RUN, deps)).cost.cap_usd, cap);
-  assert.ok(JSON.stringify(one.requests.at(-1)).includes("Go on."), "the message reaches the model");
+  assert.ok(said.some((summary) => summary.endsWith(SAME)), `the resume said it is the same one: ${JSON.stringify(said)}`);
+  const last = JSON.stringify(one.requests.at(-1));
+  assert.deepEqual([last.split("Go on.").length - 1, last.split("And then this.").length - 1], [0, 1], "the message still waiting reaches the model once, the withdrawn one never");
+  assert.doesNotMatch(JSON.stringify(one.requests), /The cap was raised to/, "no raise line beside the message");
   assert.deepEqual(notes(one.requests).filter(Boolean), [], "no server note of a new computer");
   await deleted(one.vendor, ["d1"], "let go at the run's end");
 });
