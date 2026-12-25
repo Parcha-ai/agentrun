@@ -16,7 +16,7 @@
 //   - A DELETE stopped part way is finished by the next one.
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { networkInterfaces } from "node:os";
 import { dirname, join } from "node:path";
@@ -32,7 +32,7 @@ import { StoreConstraint, Unanswered } from "../dist/store/index.js";
 import { gradesOf, putGrade } from "../dist/learn/promote.js";
 import { metersOverStore, spendOverStore, spentOverStore } from "../dist/store-reads/cap.js";
 import { forgetServed, viewOverStore } from "../dist/store-view.js";
-import { runFolder, scratchFolder } from "../dist/workspace/paths.js";
+import { runFolder, scratchFolder, scratchLeftFolder } from "../dist/workspace/paths.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { ended, learningAt, learningText, started } from "./learn-support.mjs";
@@ -172,6 +172,9 @@ test("DELETE /runs/{id} purges an ended run and keeps its money: /usage by each 
   const row = await store.runs.get(gone);
   assert.ok(mentions(data, gone).includes("run_launch.run_id"), "the run is in the store before");
   assert.ok(existsSync(dirname(runFolder(data, "calc", gone))), "and has a folder");
+  // Each marked as a claim that left its scratch behind marks its run (runner/cli-run-spec.ts markLeft).
+  mkdirSync(scratchLeftFolder(data), { recursive: true });
+  for (const run of [gone, kept]) writeFileSync(join(scratchLeftFolder(data), run), "");
 
   const deleted = await api("DELETE", `/runs/${gone}`);
   assert.equal(deleted.status, 204, `DELETE /runs/{id}: ${deleted.status} ${JSON.stringify(deleted.body)}`);
@@ -221,6 +224,7 @@ test("DELETE /runs/{id} purges an ended run and keeps its money: /usage by each 
   assert.ok(outcome === null || ["completed", "escalated", "stopped", "cancelled"].includes(outcome), `its outcome is a code: ${outcome}`);
   assert.ok(!existsSync(dirname(runFolder(data, "calc", gone))), "its folder is gone");
   assert.ok(!existsSync(scratchFolder(data, "calc", gone)), "and its scratch folder");
+  assert.deepEqual(readdirSync(scratchLeftFolder(data)), [kept], "and its mark, its sibling's kept");
   assert.deepEqual((await gradesOf(store.learning, "calc")).map((grade) => grade.run), [kept], "its grade is dropped, its sibling's kept");
 
   // Its agent and its other run are as they were.
@@ -232,6 +236,7 @@ test("DELETE /runs/{id} purges an ended run and keeps its money: /usage by each 
 
   assert.equal((await api("DELETE", `/runs/${gone}`)).status, 204, "a second DELETE is 204");
   assert.deepEqual(await money(api, store, runs), before, "and moves nothing");
+  assert.deepEqual(readdirSync(scratchLeftFolder(data)), [kept], "nor its sibling's mark");
   const unknown = await api("DELETE", "/runs/no-such-run");
   assert.deepEqual([unknown.status, unknown.body.error?.code], [404, "not_found"]);
 });

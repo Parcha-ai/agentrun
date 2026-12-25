@@ -325,7 +325,7 @@ import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadS
 import { archilUploads, UPLOAD_RETENTION_ENV, uploadRetentionMs } from "./uploads-archil.js";
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
-import { recordingsFolder } from "./workspace/paths.js";
+import { recordingsFolder, scratchLeftFolder } from "./workspace/paths.js";
 import { holdIssues, runComputerRead } from "./computer-held-routes.js";
 import { COMPUTER_ROUTES, computerHoldOf, runComputerKind } from "./computer-routes.js";
 import { entriesOf, runOver } from "./computer-commands.js";
@@ -3468,10 +3468,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (disk && (alone || disk.kind !== "agent")) {
         await notYetWith(() => archil.removeRunFolder(agentId, runId, disk, disk.kind), ["unavailable", "upstream_failed"], again);
       }
-      // The run's folder (its work and what sits beside it), its scratch and its native context, on this machine, each
+      // The run's folder (its work and what sits beside it), its scratch, its native context and, last, its mark that a claim left something behind, on this machine, each
       // removed through a held folder (removeFolderHeld): a computer kept for the run may still share work/ and swap a
       // folder in it for a link while this runs, and the removal follows none.
-      for (const folder of [dirname(runFolder(data, agentId, runId)), scratchFolder(data, agentId, runId), join(data, "native-context", runId)]) await removeHeld(folder, again);
+      for (const folder of [dirname(runFolder(data, agentId, runId)), scratchFolder(data, agentId, runId), join(data, "native-context", runId), join(scratchLeftFolder(data), runId)]) await removeHeld(folder, again);
       // A workflow run's own folder under this machine's temporary folder (on Archil, with no documents folder: its work
       // folder), when it is this server user's own; a runner's start sweeps one an ended run left (runner/workflow-temp.ts).
       await removeWorkflowTemp(tmpdir(), runId).catch((error: unknown) => {
