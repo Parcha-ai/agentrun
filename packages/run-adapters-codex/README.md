@@ -29,7 +29,10 @@ const runNode = createHarnessRunner(
   binding of ours, so a computer run offers `computer_op` (`{op, args}`: apps, shell, files, processes, raw input)
   beside the computer's tools, and a script calls it as a nested call like any other, held to the run's gate. The proxy passes `exec` and
   `wait` and drops the sub-agent and user-input tools Codex lists beside them; it keeps parallel tool calls off for a
-  code-mode request, and offers no `exec` while a script that yielded still runs, so one script is live at a time. A
+  code-mode request. One script is live at a time: while one that yielded still runs, `exec` stays offered (the tools open
+  the request, so a change there loses the provider's cache of all of it), and a script the model writes then reaches Codex
+  as one that calls nothing and says to `wait` (`test/held-script-real.test.mjs`); after three in a row the model is offered
+  `wait` alone until the script ends. A
   nested call has an id of Codex's own (`exec-<uuid>`) that no line of the rollout carries and that names no `exec`, so
   the session ties it to the one live script: the `exec` the proxy's latest answer carried (read before Codex has that
   part of the answer) or that the rollout shows unfinished. A `never` tool's call waits for that `exec`'s line to be in

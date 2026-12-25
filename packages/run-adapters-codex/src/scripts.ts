@@ -9,8 +9,9 @@
 //    What the script's `notify()` puts under the exec's call id (NOTIFIED) is the script's own words, never Codex's answer;
 //  - the model proxy: the `exec` the latest answer carried, which it read before Codex had that part of the answer, so
 //    before the `exec`'s line could be in the rollout.
-// The proxy offers no `exec` while a cell runs and no parallel calls, so one script is live at a time. A model that writes an
-// `exec` anyway makes two live, and then a nested call cannot be told from the other's.
+// One script is live at a time: the proxy asks for no parallel calls, and an `exec` the model writes while a cell still runs
+// reaches Codex as heldScript's words alone, so the script the model wrote never starts. Were two live all the same, a nested
+// call could not be told from the other's.
 import { HOST_RESULT_MAX_CHARS } from "@parcha/agentrun-kernel";
 import type { DriveContext } from "@parcha/agentrun-kernel/kernel";
 import { boundResult, resultMaxChars, type ResultBudget } from "./host/process.js";
@@ -127,11 +128,24 @@ const yieldOf = (args: unknown, fallback: number): number => {
   return typeof ms === "number" && Number.isSafeInteger(ms) && ms >= 0 ? ms : fallback;
 };
 
+/** What Codex is given in place of a script the model wrote while the one in `cell` still runs (host/policy.ts): a script that
+ *  calls nothing and answers these words. */
+export const heldScript = (cell: string): string =>
+  `text(${JSON.stringify(`Not run: the script in cell ${cell} is still running, and one script runs at a time. Nothing of this script happened. Call wait with cell_id ${JSON.stringify(cell).slice(1, -1)} until that script ends, then send this one again if it is still needed.`)});`;
+const HELD_CELL = /^text\("Not run: the script in cell ([\w-]+) is still running, /;
+/** Whether an exec's input is heldScript's, whole: no script of the model's. */
+export const isHeld = (input: unknown): boolean => {
+  const cell = typeof input === "string" ? HELD_CELL.exec(input)?.[1] : undefined;
+  return cell !== undefined && input === heldScript(cell);
+};
+/** How many scripts are held while one runs before the model is offered `wait` alone until it ends. */
+export const HELD_MOST = 3;
+
 const textOf = (output: unknown): string =>
   typeof output === "string" ? output : Array.isArray(output) ? output.map((part: { text?: unknown }) => (typeof part?.text === "string" ? part.text : "")).join("\n") : "";
 
 export class Scripts {
-  private readonly open: { exec: string; cell?: string; input: string }[] = [];
+  private readonly open: { exec: string; cell?: string; input: string; gone?: true }[] = [];
   /** The `exec` calls whose script finished. */
   private readonly done = new Set<string>();
   /** The cell each `wait` call in the rollout resumes. */
@@ -152,6 +166,7 @@ export class Scripts {
     if (p.type === "custom_tool_call" && p.name === "exec") {
       if (this.open.some((x) => x.exec === id)) return undefined;
       const input = typeof p.input === "string" ? p.input : "";
+      if (isHeld(input)) return undefined;
       this.open.push({ exec: id, input });
       return { kind: "opened", exec: id, input, yieldMs: execYieldMs(input) };
     } else if (p.type === "custom_tool_call_output") {
@@ -171,7 +186,7 @@ export class Scripts {
         if (exec !== undefined) return { kind: "waiting", exec, cell, yieldMs: yieldOf(args, WAIT_YIELD_MS) };
       } catch {}
     } else if (p.type === "function_call_output" && this.waitsOn.has(id)) {
-      const at = this.open.findIndex((x) => x.cell === this.waitsOn.get(id));
+      const at = this.open.findLastIndex((x) => x.cell === this.waitsOn.get(id));
       if (at < 0) return undefined;
       if (!running) return this.finish(at, p.output);
       this.open[at]!.cell = running[1]!;
@@ -193,9 +208,15 @@ export class Scripts {
     return { kind: "finished", exec, output: textOf(output), failed: false, unrun: status };
   }
 
-  /** The unfinished `exec` that yielded on cell `cell`, if any. */
+  /** The lines read so far are an earlier Codex's: a script that yielded there runs no more, so no nested call is its, though
+   *  its end is still to be told (a `wait` finds its cell gone). One that never yielded is answered by the recovery. */
+  restored(): void {
+    for (const script of this.open) if (script.cell !== undefined) script.gone = true;
+  }
+
+  /** The unfinished `exec` that yielded on cell `cell`, if any: the last one, as each Codex counts its cells from 1. */
   execOn(cell: string): string | undefined {
-    return this.open.find((x) => x.cell === cell)?.exec;
+    return this.open.findLast((x) => x.cell === cell)?.exec;
   }
 
   /** The script of an unfinished `exec` whose line the rollout holds; none for any other. */
@@ -206,7 +227,7 @@ export class Scripts {
   /** The scripts that may call a host tool now: the rollout's unfinished ones, and the `exec` the proxy's latest answer carried
    *  if it is not among them and has not finished (its line may not be in the rollout yet). */
   live(announced?: string): string[] {
-    const live = this.open.map((x) => x.exec);
+    const live = this.open.filter((x) => !x.gone).map((x) => x.exec);
     if (announced && !this.done.has(announced) && !live.includes(announced)) live.push(announced);
     return live;
   }

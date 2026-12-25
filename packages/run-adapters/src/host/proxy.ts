@@ -144,6 +144,12 @@ export interface ProviderPolicy {
    *  sink the answer started (its sink counts open answers, and only `end` closes one): do that last. `conversation`: the
    *  sub-agent's the answer is given in (`conversationFrom`); absent for the main one's. */
   watch?(conversation?: string): { chunk(text: string): void; failed?(): void; end?(): void } | undefined;
+  /** Asked for each answer to a request of the harness's own, with the context `apply` had: what the answer's
+   *  events are changed by before anything reads them for the client (`watch`, the relay), or undefined, and the answer
+   *  passes as it came. The function is given each event's data and returns what goes in its place, or undefined to leave
+   *  the event as it is. The answer's usage, stops and booking are read from what the provider sent, never from this. What
+   *  cannot be read as a whole event is not passed on, nor anything after it, whatever type the answer says it is. */
+  rewrite?(context: ProxyRequestContext): ((data: string) => string | undefined) | undefined;
   /** Called when `watch` threw: this answer is not watched, so nothing the policy knew of an earlier one may stand for it. */
   unwatched?(conversation?: string): void;
   /** The model the body `apply` returned asks for, once `apply` checked it is one this session may use (its own, or a
@@ -692,6 +698,29 @@ export function eventReader(max: number): { push(text: string): StreamEvent[] } 
       }
       return out;
     },
+  };
+}
+
+/** The text of an event stream with each event's data passed through `change` (ProviderPolicy.rewrite), whole events at a
+ *  time: an event still coming is held until its blank line. From an event that cannot be read (past EVENT_MAX_CHARS, or one
+ *  `change` throws on) nothing more is passed, so its client has an answer cut short and never the event; `unread` is told. */
+function eventRewriter(change: (data: string) => string | undefined, unread: (error: unknown) => void): (text: string) => string {
+  const events = eventReader(EVENT_MAX_CHARS);
+  let over = false;
+  return (text) => {
+    if (over) return "";
+    let out = "";
+    try {
+      for (const event of events.push(text)) {
+        if (event.text === undefined) throw new Error("an event was too long to read");
+        const changed = event.data.length ? change(event.data.join("\n")) : undefined;
+        out += changed === undefined ? `${event.text}\n\n` : `${[...event.text.split("\n").filter((line) => !line.startsWith("data:")), `data: ${changed}`].join("\n")}\n\n`;
+      }
+    } catch (error) {
+      over = true;
+      unread(error);
+    }
+    return out;
   };
 }
 
@@ -2441,9 +2470,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     /** The body as its client sent it, parsed: what a refusal of the policy's is told with (onRefused). */
     let sentBody: unknown;
     const headers: Record<string, string> = { "content-type": "application/json" };
+    const context: ProxyRequestContext = { ...(host === undefined ? {} : { host }), headers: req.headers };
     try {
       sentBody = parseStrict(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
-      const context: ProxyRequestContext = { ...(host === undefined ? {} : { host }), headers: req.headers };
       body = await policy.apply(sentBody, route, context);
       if (host === undefined && conversation === undefined) {
         const child = policy.conversationFrom?.(body, context);
@@ -3008,6 +3037,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         (message) => say(`model proxy (${policy.id}): ${message}`),
         echoForms(hostValues.filter((value) => value.length < MIN_ECHO)),
       );
+      const change = host === undefined && upstream.ok ? policy.rewrite?.(context) : undefined;
+      const rewritten = change && eventRewriter(change, (error) => say(`model proxy (${policy.id}): an answer's event could not be read to be changed; the rest of the answer is not passed on`, { error: String((error as Error)?.message ?? error).slice(0, 200) }));
       let watcher: { chunk(text: string): void; failed?(): void; end?(): void } | undefined;
       try {
         // The host's own side requests are never the harness's to watch.
@@ -3026,9 +3057,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           downstream.holdStall();
           // What the watcher reads of a piece, it reads before the client has the piece.
           const text = decoder.decode(chunk, { stream: true });
+          const passed = rewritten ? rewritten(text) : text;
           if (watcher) {
             try {
-              watcher.chunk(text);
+              watcher.chunk(passed);
             } catch (error) {
               say(`model proxy (${policy.id}): the response watcher failed`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
               try { watcher.failed?.(); } catch {}
@@ -3077,12 +3109,13 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           if (wholeBody === undefined && text.trimStart() !== "") wholeBody = (tail + text).trimStart().startsWith("{");
           if (upstream.ok && wholeBody && length + text.length <= window && text.trimEnd().endsWith("}")) tellStops(tail + text);
           // A client gone after the stop was told is written nothing more: the answer is read on for its usage alone.
-          const out = relay.push(text);
+          const out = relay.push(passed);
           await downstream.write(out);
           downstream.waitProvider();
           // The usage is at the start, the end, or both: keep those, not the whole answer.
           length += text.length;
-          sentOf.push(out);
+          // What the provider wrote is what it bills, whatever the client was given in its place.
+          sentOf.push(rewritten ? text : out);
           if (head.length < USAGE_WINDOW) head += text.slice(0, USAGE_WINDOW - head.length);
           tail += text;
           if (tail.length > 2 * window) tail = tail.slice(-window);
@@ -3092,7 +3125,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         // What the relay held at the answer's end: an error event's or an error body's rest, cut.
         const rest = relay.end();
         await downstream.write(rest);
-        sentOf.push(rest);
+        if (!rewritten) sentOf.push(rest);
       }
       downstream.stopKeepAlive();
       res.end();
