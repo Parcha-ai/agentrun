@@ -21,11 +21,15 @@
 //   started, those after it are not run, and an ::error:: line names each. This catches a suite whose tests all end but
 //   whose process stays alive. The slowest shard takes 5 min; the steps before this one, up to 3, and two tries at setting
 //   Node up, up to 6 more.
+// AGENTRUN_TEST_RESULTS names a folder for the results of each `node --test` suite, `<shard>.<suite>.ndjson`: every test's
+// name, result and time, no other text (packages/serve/scripts/test-run-reporter.mjs). A suite that passes then has the end
+// of each of its files there too: node's runner counts a file that exits with 0 before its last test as passed.
 import { spawnArgv } from './npm-command.mjs';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { constants } from 'node:os';
+import { join, resolve } from 'node:path';
 import { commandsOf, pgShares, pgTests, readConfig, testMatrix, testShards, timingDrift } from './ci-plan.mjs';
 
 const limit = (name, fallback) => {
@@ -119,6 +123,21 @@ if (!commands(shard).length) {
 }
 console.log(`ci-shard: ${wanted} runs ${shard.units.length} test files and suites, ${shard.seconds} s modelled`);
 
+// Each command, and for a suite whose results are kept the file they go to and the test files it runs.
+const { AGENTRUN_TEST_RESULTS: folder, ...env } = process.env;
+let work = commands(shard).map((command) => ({ command, name: shown(command) }));
+let results;
+if (folder) {
+  const [{ reporterFlags }, reader] = await Promise.all(['test-run.mjs', 'test-run-results.mjs'].map((name) => import(`../packages/serve/scripts/${name}`)));
+  results = reader;
+  mkdirSync(resolve(root, folder), { recursive: true });
+  const fileOf = (suite) => resolve(root, folder, `${wanted}.${suite.replace(/[^\w.-]+/g, '-').replace(/^-/, '')}.ndjson`);
+  const reporters = (suite) => reporterFlags('stdout', fileOf(suite)).map((flag) => `'${flag}'`);
+  work = commandsOf(shard.suites, shard.units, { timeoutMs: TEST_TIMEOUT_MS, reporters })
+    .map(({ suite, command, files }, at) => ({ ...work[at], command, ...(files && { kept: fileOf(suite), files: files.map((file) => join(root, file)) }) }));
+  for (const { kept } of work) if (kept) writeFileSync(kept, '');
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // A signal to a command's process group; false when nothing in it is left.
 const signalGroup = (pid, signal) => { try { process.kill(-pid, signal); return true; } catch { return false; } };
@@ -127,7 +146,7 @@ const signalGroup = (pid, signal) => { try { process.kill(-pid, signal); return 
 // and each test file's process), not npm alone, which would leave the suite running. Its exit status, the signal that ended
 // it ('SIGKILL'), or 'killed' when it was still running after `ms`.
 async function run(command, ms) {
-  const child = spawnArgv(command, { stdio: 'inherit', detached: true });
+  const child = spawnArgv(command, { stdio: 'inherit', detached: true, env });
   // The one way a command is stopped, by the limit or by a cancel: `signal` to its group (on SIGTERM node --test prints its
   // summary), SIGKILL to what is left 10 s on. Begun once; a second caller waits on the first.
   let stopping;
@@ -153,22 +172,30 @@ async function run(command, ms) {
 const minutes = (ms) => Number((ms / 60_000).toFixed(1));
 const ends = Date.now() + SHARD_TIMEOUT_MS;
 const failed = [];
+let skippedWhole = 0;
 const shardStarted = Date.now();
-for (const command of commands(shard)) {
+for (const { command, name, kept, files } of work) {
   if (Date.now() >= ends) {
-    console.log(`::error::ci-shard: ${shown(command)} was not run: the shard's ${minutes(SHARD_TIMEOUT_MS)}-minute limit had passed`);
-    failed.push(shown(command));
+    console.log(`::error::ci-shard: ${name} was not run: the shard's ${minutes(SHARD_TIMEOUT_MS)}-minute limit had passed`);
+    failed.push(name);
     continue;
   }
-  console.log(`::group::${shown(command)}`);
+  console.log(`::group::${name}`);
   const started = Date.now();
-  const status = await run(command, ends - started);
+  let status = await run(command, ends - started);
+  if (kept) {
+    const read = results.readResults(readFileSync(kept, 'utf8'), files);
+    process.stdout.write(results.describeResults(read, files));
+    skippedWhole += read.skipped.length;
+    if (status === 0 && read.missing.length) status = 'not whole';
+  }
   console.log('::endgroup::');
   // A failed suite says how, so one ended by a signal before it printed anything is not an empty group in the log.
-  if (status === 'killed') console.log(`::error::ci-shard: ${shown(command)} ran ${minutes(Date.now() - started)} min and was killed at the shard's ${minutes(SHARD_TIMEOUT_MS)}-minute limit`);
-  else if (typeof status === 'string') console.log(`::error::ci-shard: ${shown(command)} was ended by ${status}`);
-  else if (status !== 0) console.log(`::error::ci-shard: ${shown(command)} exited with status ${status}`);
-  if (status !== 0) failed.push(shown(command));
+  if (status === 'killed') console.log(`::error::ci-shard: ${name} ran ${minutes(Date.now() - started)} min and was killed at the shard's ${minutes(SHARD_TIMEOUT_MS)}-minute limit`);
+  else if (status === 'not whole') console.log(`::error::ci-shard: ${name} passed, but not every test file ran to its end (test-run: INCOMPLETE, above)`);
+  else if (typeof status === 'string') console.log(`::error::ci-shard: ${name} was ended by ${status}`);
+  else if (status !== 0) console.log(`::error::ci-shard: ${name} exited with status ${status}`);
+  if (status !== 0) failed.push(name);
 }
 // Its time against its model, whatever the result: a shard far over it means scripts/ci-timings.json is stale. ci.yml sets
 // CI_SHARD_UNTIMED_RUNNER on GitHub's runners, which the weights were not measured on.
@@ -176,4 +203,5 @@ const took = Math.round((Date.now() - shardStarted) / 1000);
 console.log(`ci-shard: ${wanted} ran ${took} s, modelled ${shard.seconds} s`);
 const drift = timingDrift(wanted, shard.seconds, took, { untimedRunner: Boolean(process.env.CI_SHARD_UNTIMED_RUNNER) });
 if (drift) console.log(drift);
+if (process.env.AGENTRUN_TEST_RESULTS) console.log(`ci-shard: ${wanted} had ${skippedWhole} test files skipped whole (test-run: SKIPPED WHOLE, above)`);
 if (failed.length) { console.error(`failed: ${failed.join(', ')}`); process.exit(1); }

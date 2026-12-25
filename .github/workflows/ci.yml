@@ -353,7 +353,8 @@ jobs:
         if: matrix.shard == 'checks' && (github.event_name != 'pull_request' || steps.release-cut.outputs.run == 'true')
         env:
           AGENTRUN_RELEASE_GOLDEN_REQUIRED: '1'
-        run: node --test --test-name-pattern="release commit, tree" scripts/release-cut.test.mjs
+          AGENTRUN_TEST_RESULTS: ${{ runner.temp }}/test-results/release-cut
+        run: node packages/serve/scripts/test-run.mjs --test-name-pattern="release commit, tree" scripts/release-cut.test.mjs
       # The Codex pins for every platform, not only this runner's: each platform package fetched from the registry at its
       # pinned integrity, and its binary and code-mode host hashed against the pins. The adapter checks both at every Codex
       # start, so a wrong pin refuses every Codex start on its platform. Run when a change reaches the pins or the check;
@@ -407,6 +408,15 @@ jobs:
           # scripts/ci-timings.json is measured on Blacksmith: on GitHub's runners a shard over its model does not mean the
           # weights are stale, and ci-shard does not warn of it.
           CI_SHARD_UNTIMED_RUNNER: ${{ runner.environment == 'github-hosted' && '1' || '' }}
+          AGENTRUN_TEST_RESULTS: ${{ runner.temp }}/test-results
+      # Every result of the shard by name, with its time, whatever became of the job's log; no text a test printed.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results-${{ matrix.shard }}${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
+          path: ${{ runner.temp }}/test-results
+          if-no-files-found: ignore
+          retention-days: 7
       # The lean job reads these and fails on a missing one; a shard with none marks this step red, never the shard. The capture
       # hook's marker, reached, uploads too: a shard whose files validate no workflow has it and no capture.
       - name: Keep the workflows the tests validated, for the lean job
@@ -544,11 +554,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pg-results-${{ strategy.job-index }}
+          name: pg-results-${{ strategy.job-index }}${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
           path: ${{ runner.temp }}/pg-results
           if-no-files-found: ignore
           retention-days: 7
-          overwrite: true
 
   console:
     # apps/console, the server's console: a private app with its own lockfile (React, Vite, Storybook), outside the
@@ -750,9 +759,19 @@ jobs:
       - name: Docker Hub images through a mirror
         run: sh scripts/ci-docker-hub-mirror.sh
       - run: docker pull debian:bookworm-slim
-      - run: pnpm --filter @parcha/agentrun-computer run test:docker
+      # packages/computer's test:docker, its results kept.
+      - working-directory: packages/computer
+        run: node ../serve/scripts/test-run.mjs --test-timeout=900000 'test/docker/*.test.mjs'
         env:
           AGENTRUN_COMPUTER_LIVE_DOCKER: '1'
+          AGENTRUN_TEST_RESULTS: ${{ runner.temp }}/test-results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results-computer-docker-${{ matrix.runner }}${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
+          path: ${{ runner.temp }}/test-results
+          if-no-files-found: ignore
+          retention-days: 7
 
   server-image:
     # The server's image (packages/serve/docker/Dockerfile), built once from this checkout as deploy/compose.yaml's server
@@ -884,9 +903,10 @@ jobs:
         env:
           AGENTRUN_SCRIPT_JAIL: required
           AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
+          AGENTRUN_TEST_RESULTS: ${{ runner.temp }}/test-results/codemode
           AGENTRUN_TELEMETRY: '0'
         run: >-
-          node --test --test-concurrency=4 --import=./test/fixtures/sqlite-guard-register.mjs
+          node scripts/test-run.mjs --test-concurrency=4 --import=./test/fixtures/sqlite-guard-register.mjs
           test/script-jail.test.mjs test/codemode-python.test.mjs test/meta-tools.test.mjs
           test/codemode-computer.test.mjs test/codemode-computer-served.test.mjs test/script-host-headroom.test.mjs
           test/mcp-code.test.mjs test/remote-script.test.mjs
@@ -896,9 +916,10 @@ jobs:
         working-directory: packages/serve
         env:
           AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
+          AGENTRUN_TEST_RESULTS: ${{ runner.temp }}/test-results/packed-bundle
           AGENTRUN_TELEMETRY: '0'
         run: >-
-          node --test --test-name-pattern="script host is a file of its own|runs jailed from the bundle"
+          node scripts/test-run.mjs --test-name-pattern="script host is a file of its own|runs jailed from the bundle"
           test/pack-stage.test.mjs
       # The network of a Claude CLI on its host's model login, held by the jail built here to one forwarder: on the pinned
       # CLI, with a stand-in for the provider. No jail that holds a network here is a failure, not a skip.
@@ -908,14 +929,16 @@ jobs:
           AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
           AGENTRUN_LOGIN_EGRESS_REQUIRE_JAIL: '1'
           AGENTRUN_CLAUDE_AGENT_REQUIRE_BINARY: '1'
-        run: node --test test/login-egress.test.mjs
+          AGENTRUN_TEST_RESULTS: ${{ runner.temp }}/test-results/login-egress-claude
+        run: node ../serve/scripts/test-run.mjs test/login-egress.test.mjs
       - name: A run on its host's login, its CLI and its scripts jailed (packages/serve)
         working-directory: packages/serve
         env:
           AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
+          AGENTRUN_TEST_RESULTS: ${{ runner.temp }}/test-results/login-egress-serve
           AGENTRUN_TELEMETRY: '0'
         run: >-
-          node --test --test-concurrency=2 --import=./test/fixtures/sqlite-guard-register.mjs
+          node scripts/test-run.mjs --test-concurrency=2 --import=./test/fixtures/sqlite-guard-register.mjs
           test/login-egress.test.mjs test/host-model-login.test.mjs
       # The Codex adapter's suite with Codex's code-mode host under the jail built here: the jail's wrapper written into the
       # installed Codex package, as the server's install writes it, and the setting required, so every code-mode model's
@@ -986,7 +1009,7 @@ jobs:
           AGENTRUN_CODEX_UNWRAPPED: /agentrun-codex/pkg-unwrapped/bin/codex
           AGENTRUN_CODEX_REQUIRE_BINARY: '1'
           AGENTRUN_CODEX_REQUIRE_JAIL: '1'
-          AGENTRUN_TEST_RESULTS: ${{ runner.temp }}/codex-jailed-results
+          AGENTRUN_TEST_RESULTS: ${{ runner.temp }}/test-results/codex-jailed
           AGENTRUN_TELEMETRY: '0'
         # The suite takes about 2 min here. Backstops only, and each ends in a failure, never a pass: node's runner fails a
         # test that waits on nothing by its name at 5 min; --test-force-exit ends a file whose failed test left a handle
@@ -995,16 +1018,7 @@ jobs:
         timeout-minutes: 15
         run: |
           node test/trusted-layout-check.mjs "$CODEX_BIN" "$AGENTRUN_SCRIPT_JAIL_PATH" /agentrun-trust-rows "$AGENTRUN_CODEX_UNWRAPPED" /agentrun-chain/jail-root-relative /agentrun-chain/codex-folder/agentrun-jail
-          node ../serve/scripts/test-run.mjs --test-concurrency=4 --test-timeout=300000 'test/*.test.mjs'
-      # Every result of the suite by name, whatever became of the job's log.
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: codex-jailed-results-${{ matrix.runner }}
-          path: ${{ runner.temp }}/codex-jailed-results
-          if-no-files-found: ignore
-          retention-days: 7
-          overwrite: true
+          node ../serve/scripts/test-run.mjs --test-force-exit --test-concurrency=4 --test-timeout=300000 'test/*.test.mjs'
       # A run's process in a user namespace that maps no root (a run sandboxed in a user namespace of its own uid) holds the image's install
       # by its runner's look (test/baked-userns.test.mjs). Its rows lay root's files, write /etc/agentrun and start user
       # namespaces as the runner's user (sudo's SUDO_UID), so they run as root on this throwaway runner, with Ubuntu's
@@ -1013,7 +1027,7 @@ jobs:
         working-directory: packages/serve
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          sudo env "PATH=$PATH" AGENTRUN_TEST_WRITES_ETC=1 AGENTRUN_TELEMETRY=0 node --test test/baked-userns.test.mjs
+          sudo env "PATH=$PATH" AGENTRUN_TEST_WRITES_ETC=1 AGENTRUN_TELEMETRY=0 AGENTRUN_TEST_RESULTS="$RUNNER_TEMP/test-results/baked-userns" node scripts/test-run.mjs test/baked-userns.test.mjs
       # The script host's address-space headroom again, on the Node the image ships (the Dockerfile's NODE_VERSION): a
       # Node may reserve more per isolate than the one the suites run on, and not shrink to fit the jail's RLIMIT_AS. Last
       # in the job, since it changes the job's Node.
@@ -1027,10 +1041,19 @@ jobs:
         working-directory: packages/serve
         env:
           AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
+          AGENTRUN_TEST_RESULTS: ${{ runner.temp }}/test-results/headroom
           AGENTRUN_TELEMETRY: '0'
         run: >-
           node --version &&
-          node --test --import=./test/fixtures/sqlite-guard-register.mjs test/script-host-headroom.test.mjs
+          node scripts/test-run.mjs --import=./test/fixtures/sqlite-guard-register.mjs test/script-host-headroom.test.mjs
+      # Every result of the job's test steps by name, a folder each, whatever became of its log.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results-runas-${{ matrix.runner }}${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
+          path: ${{ runner.temp }}/test-results
+          if-no-files-found: ignore
+          retention-days: 7
 
   pane-jail:
     # A Codex pane's app-server under the real pane jail (agentrun-jail pane, built here from packages/serve/runas/jail),
@@ -1071,10 +1094,18 @@ jobs:
         working-directory: packages/serve
         env:
           AGENTRUN_JAIL_TIER_B: required
+          AGENTRUN_TEST_RESULTS: ${{ runner.temp }}/test-results
         run: >-
           AGENTRUN_PANE_JAIL="$RUNNER_TEMP/agentrun-jail" AGENTRUN_CODEX_CACHE="$RUNNER_TEMP/codex"
-          node --test --test-reporter=spec --import=./test/fixtures/sqlite-guard-register.mjs
+          node scripts/test-run.mjs --import=./test/fixtures/sqlite-guard-register.mjs
           test/codex-pane-jail.test.mjs test/codex-pane-leak.test.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results-pane-jail${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
+          path: ${{ runner.temp }}/test-results
+          if-no-files-found: ignore
+          retention-days: 7
 
   image-custody:
     # A run of the image holds its own model's key and nothing else, runs as a uid of its own, and reaches neither the data
@@ -1241,7 +1272,21 @@ jobs:
       - uses: ./.github/actions/android-toolchain
       - run: pnpm --filter @parcha/agentrun-computer run build:phoned
       - run: pnpm --filter @parcha/agentrun-computer run check:phoned
-      - run: pnpm --filter @parcha/agentrun-computer run test:phoned
+      # packages/computer's test:phoned, its results kept.
+      - working-directory: packages/computer
+        run: |
+          node scripts/build-phoned.mjs --test
+          node scripts/build-phoned.mjs --fake
+          node ../serve/scripts/test-run.mjs 'test/phoned/*.test.mjs'
+        env:
+          AGENTRUN_TEST_RESULTS: ${{ runner.temp }}/test-results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results-phoned${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
+          path: ${{ runner.temp }}/test-results
+          if-no-files-found: ignore
+          retention-days: 7
 
   console-e2e:
     # The console's flows in a real browser against the built server (apps/console/e2e): the page loads with the server's own
@@ -1338,8 +1383,15 @@ jobs:
         # flag test checks node's O_NOFOLLOW on the Mac is the value beneathFlags keeps apart from O_NOFOLLOW_ANY.
         working-directory: packages/serve
         run: |
-          node --test --test-timeout=240000 --test-name-pattern="^local, resolving paths" test/workspace-local.test.mjs
-          node --test test/beneath-flags.test.mjs
+          AGENTRUN_TEST_RESULTS="$RUNNER_TEMP/test-results/workspace-local" node scripts/test-run.mjs --test-timeout=240000 --test-name-pattern="^local, resolving paths" test/workspace-local.test.mjs
+          AGENTRUN_TEST_RESULTS="$RUNNER_TEMP/test-results/beneath-flags" node scripts/test-run.mjs test/beneath-flags.test.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results-macos-local-run${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
+          path: ${{ runner.temp }}/test-results
+          if-no-files-found: ignore
+          retention-days: 7
 
   binary:
     # The import CLI (packages/import, agentrun-import) compiled with Bun into one file that needs neither Node nor Bun (scripts/build-binary.mjs),
@@ -1385,7 +1437,15 @@ jobs:
       - name: The binary on a made-up home, as Node runs the entry
         env:
           TARGET: ${{ matrix.target }}
-        run: AGENTRUN_BINARY="$RUNNER_TEMP/binary/agentrun-import-${TARGET#bun-}" node --test scripts/build-binary.test.mjs
+          AGENTRUN_TEST_RESULTS: ${{ runner.temp }}/test-results
+        run: AGENTRUN_BINARY="$RUNNER_TEMP/binary/agentrun-import-${TARGET#bun-}" node packages/serve/scripts/test-run.mjs scripts/build-binary.test.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results-binary-${{ matrix.target }}${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
+          path: ${{ runner.temp }}/test-results
+          if-no-files-found: ignore
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: agentrun-import-${{ matrix.target }}
