@@ -7,7 +7,7 @@
 /** The most answers in a row that may hold only broken tool calls. */
 export const BROKEN_CALLS_MOST = 5;
 export const BROKEN_CALLS_CODE = "BROKEN_TOOL_CALLS";
-export const BROKEN_CALLS = "The model kept sending an incomplete tool call. None of these calls was run. Send a message to go on.";
+export const BROKEN_CALLS = "The model kept sending an incomplete tool call. None of these calls was run. Try again in a few minutes.";
 
 type Item = { readonly [key: string]: unknown };
 /** One piece of a conversation: a call of the model's, its words, or an `edge` between two of its answers. */
