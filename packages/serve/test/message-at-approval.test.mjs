@@ -142,11 +142,10 @@ async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, 
 
 // A parked run has a message it cannot use yet. It wakes for it once at most, rests again with nothing sent, held or run,
 // and goes on when what it waits for comes: the message is asked once, and each request is booked once. Codex reads a
-// message before the call it cuts, and one right behind its question: no rest there. pi takes a message at its approval
-// into its own queue.
+// message before the call it cuts, and one right behind its question: no rest there.
 for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run with a message it cannot use yet`, { concurrency: 4 }, () => {
-  const none = { pi: ["approval", "question"], codex: ["approval", "question"] }[harness] ?? [];
-  for (const rest of ["approval", "cap", "stale"]) for (const when of ["before", "after"]) if (harness === "pi" ? rest !== "approval" : when === "after" || !none.includes(rest)) {
+  const none = { codex: ["approval", "question"] }[harness] ?? [];
+  for (const rest of ["approval", "cap", "stale"]) for (const when of ["before", "after"]) if (when === "after" || !none.includes(rest)) {
     test(`${rest}, the message sent ${when} it: one wake at most, then asked once`, { timeout: 120_000 }, async (t) => {
       const { still, then } = await restPlay(t, harness, { rest, when });
       assert.ok(still.wakes <= 1, `woken once at most: ${JSON.stringify(still)}`);
@@ -162,16 +161,14 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
     assert.ok(still.wakes <= 1, `woken once at most: ${JSON.stringify(still)}`);
     assert.deepEqual([still.state, still.sent, still.booked, still.held, still.words, still.rows], ["ended", 2, 2, 0, 1, ["taken"]]);
   });
-  // pi may have the message in its own queue already, or its row may still wait: asked once after the answer both ways.
-  if (harness === "pi") {
-    for (const when of ["park", "after"]) for (const answer of ["approve", "deny"]) test(`approval, the message sent ${when === "park" ? "as the run goes to rest" : "after it"}, then ${answer}: one wake at most, and the message is asked once`, { timeout: 120_000 }, async (t) => {
-      const { still, then } = await restPlay(t, harness, { rest: "approval", when, answer });
-      assert.ok(still.wakes <= 1, `woken once at most: ${JSON.stringify(still)}`);
-      assert.deepEqual([still.state, still.sent, still.booked, still.held, still.ran], ["parked", 1, 1, 0, 0]);
-      assert.deepEqual([then.end, then.sent, then.ran, then.words, then.booked, then.held, then.rows], ["ended", 2, answer === "approve" ? 1 : 0, 1, 2, 0, ["taken"]]);
-    });
-    return;
-  }
+  // Sent as the run goes to rest, a message can meet the program with its turn still open.
+  if (harness === "pi") for (const answer of ["approve", "deny", "stop", "cancel"]) test(`approval, the message sent as the run goes to rest, then ${answer}: one wake at most, and the message is ${answer === "cancel" ? "named" : "asked once"}`, { timeout: 120_000 }, async (t) => {
+    const { still, then } = await restPlay(t, harness, { rest: "approval", when: "park", answer });
+    assert.ok(still.wakes <= 1, `woken once at most: ${JSON.stringify(still)}`);
+    assert.deepEqual([still.state, still.sent, still.booked, still.held, still.ran, still.rows], ["parked", 1, 1, 0, 0, ["waiting"]]);
+    if (answer === "cancel") assert.deepEqual([then.end, then.sent, then.ran, then.booked, then.held, then.rows], ["stopped", 1, 0, 1, 0, ["named"]]);
+    else assert.deepEqual([then.end, then.sent, then.ran, then.words, then.booked, then.held, then.rows], ["ended", 2, answer === "approve" ? 1 : 0, 1, 2, 0, ["taken"]]);
+  });
   const waits = ({ state, sent, booked, held, ran, rows }) => [state, sent, booked, held, ran, rows];
   test("approval, the runner the message woke is lost and another message comes: the call waits, then runs once, each message asked once", { timeout: 120_000 }, async (t) => {
     const { still, then } = await restPlay(t, harness, { rest: "approval", when: "after", lost: true });
