@@ -1353,7 +1353,7 @@ async function stoppedStep(t, usage, change = (body) => body, text = 'BEGUN') {
   const response = await fetch(`${s.url}/messages`, { method: 'POST', headers: headersOf('turn', s.key), body: JSON.stringify(change(whole)), signal: leave.signal });
   let read = '';
   try {
-    for await (const piece of response.body) if (/BEGUN|: withheld /.test((read += Buffer.from(piece).toString()))) leave.abort(); // a summary's text comes as its count alone
+    for await (const piece of response.body) if (/BEGUN|: withheld [1-9]/.test((read += Buffer.from(piece).toString()))) leave.abort(); // a summary's text comes as its count alone, 0 at its block's start
   } catch { /* left */ }
   const turns = async () => (await s.writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data);
   for (let waited = 0; (await turns()).length < 2; waited += 5) {
