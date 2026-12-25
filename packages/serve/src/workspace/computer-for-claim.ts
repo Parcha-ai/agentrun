@@ -1827,8 +1827,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       waiting?.stop.abort();
       if (held && !waiting && !lost.has(held) && (await silentFor(held)) === 0) letGoAlive.add(held);
       await waiting?.done;
-      // One under way began before the end: where it fails, one more is asked now.
-      const others = [...unfreed].filter((one) => one !== held).map(async (one) => (await lettingGo.get(one)) || letGoOf(one));
+      // Its own ask of each, never a wait for one under way that may hang, as for the current one below.
+      const others = [...unfreed].filter((one) => one !== held).map((one) => one.release().catch(() => undefined));
       await (held === undefined || foreign.has(held) || (state.loss && state.loss.ended === held) ? undefined : held.release());
       await Promise.all(others);
     },

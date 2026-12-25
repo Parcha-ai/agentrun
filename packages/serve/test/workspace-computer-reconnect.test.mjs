@@ -307,20 +307,21 @@ test("a delete that fails to the end is asked once more as the claim ends, and b
   assert.equal(seen.released.length, ended);
 });
 
-test("the claim's end finds the delete asked again under way: that one fails, and it is asked once more", async (t) => {
-  const { seen, answer, call, machine } = await leftOn(t, 1);
+test("the claim's end never waits for a delete asked again of an older computer that hangs: it sends its own, and ends", async (t) => {
+  const { seen, answer, call, machine, booked } = await leftOn(t, 1);
   assert.equal((await call(...STAT)).ok, true);
   let give;
   machine.releasing = new Promise((resolve) => (give = resolve));
   const tried = seen.released.length;
   await until(() => seen.released.length === tried + 1);
-  const ending = answer.release();
-  await pause(20);
   machine.releasing = undefined;
-  give(err("vendor"));
   machine.releaseFails = false;
-  await ending;
+  assert.equal(await Promise.race([answer.release().then(() => "ended"), pause(2_000)]), "ended");
   assert.deepEqual(seen.released.slice(tried).sort(), ["c1", "c1", "c2"]);
+  assert.equal((await booked()).c1, 10_000);
+  give(err("vendor"));
+  await pause(150);
+  assert.equal(seen.released.length, tried + 3, "and the late answer starts no other");
 });
 
 test("the claim's end never waits for a delete of its last computer that hangs: it sends its own, and ends", async (t) => {
