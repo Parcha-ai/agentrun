@@ -65,7 +65,7 @@ async function cappedRun(t, { capUsd = 8, jobs, during, held = false }) {
         }
         if (String(url).endsWith("/status")) return Response.json({ status: held && !done ? "IN_PROGRESS" : "COMPLETED" });
         const n = Number(String(url).at(-1));
-        return Response.json({ file: { url: MADE }, usage: { cost: jobs[n].bill } });
+        return Response.json({ file: { url: MADE }, usage: { cost: jobs[n].bill } }, { headers: jobs[n].result ?? {} });
       },
     };
     const tool = falTool(() => falDeps, [MODEL], "gateway", falDeps.prices, undefined, false, false, run.falDelivery);
@@ -120,6 +120,14 @@ test("a limited job whose result costs more than the cap: the run goes on, answe
     assert.ok(!written(read).includes("12.34"), `${what} gives no other figure`);
   }
   near(run.view.cost.usd, 3, "the view's cost");
+});
+
+test("limited to an amount, lowered beside each result to what the cap has left: both videos are handed over and the run ends", async (t) => {
+  const upTo = (usd) => ({ ...UNLIMITED, [FAL_COUNT_LIMIT_HEADER]: usd });
+  const run = await cappedRun(t, { jobs: [{ submit: upTo("5.2"), bill: BILL, result: upTo("5.2") }, { submit: upTo("2.8"), bill: BILL, result: upTo("0.000000") }] });
+  assert.equal(run.row.state, "ended", JSON.stringify({ state: run.row.state, summary: run.row.summary }));
+  assert.deepEqual(run.answers.map((a) => a.ok), [true, true], JSON.stringify(run.answers));
+  near(run.usage.total.usd, 5.2, "the run's reported cost");
 });
 
 test("the same job without the limit: the run stops at its cap, as before", async (t) => {

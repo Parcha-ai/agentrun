@@ -1,6 +1,7 @@
 // A fal job whose submit the model gateway answers with FAL_COUNT_LIMIT_HEADER "hold"
-// counts at most the hold it was admitted at: its receipt says so (countUpToUsd), so a later claim reads the same, and the
-// provider's own figure stays in its charge record alone. Any other answer counts as before, and each row says which.
+// counts at most the hold it was admitted at, and one it answers with an amount at most that amount: its receipt says so
+// (countUpToUsd), so a later claim reads the same, and the provider's own figure stays in its charge record alone. Any
+// other answer counts as before, and each row says which.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -114,15 +115,82 @@ test("anything but the gateway's exact limit beside a stated cost of 0 counts at
   }
 });
 
+const upTo = (usd) => ({ [FAL_COST_HEADER]: "0", [FAL_COUNT_LIMIT_HEADER]: usd });
+const billUpTo = (cost, usd) => json({ usage: { cost } }, 200, upTo(usd));
+
+for (const [what, limit, cost, counted] of [
+  ["above its hold and under the bill", "5.250000", 12, 5.25], ["above the bill", "20.000000", 12, 12],
+  ["under its hold", "1.5", 12, 1.5], ["of 0", "0.000000", 12, 0],
+]) {
+  test(`an amount ${what}: the job counts at the smaller of it and the bill`, async () => {
+    const store = memorySessionStore();
+    const cap = await capOver(store, 20);
+    const answer = await submit(cap, fake("gateway", { submit: upTo(limit), result: bill(cost) }));
+    assert.equal(answer.ok, true, JSON.stringify(answer));
+    near(answer.usd, counted, "its answer");
+    near(cap.paid.spentUsd(), counted, "the cap");
+    near(await journalSpend(store), counted, "the journal");
+    assert.deepEqual((await charges(store)).map((c) => [c.data.usd, c.data.billedUsd]), [[counted, counted === cost ? undefined : cost]]);
+    await step(cap, "rest", 20 - counted, 20 - counted);
+    await refused(cap, 0.01);
+  });
+}
+
+for (const [what, first, second, counted] of [
+  ["lowered", "10", "4.5", 4.5], ["to 0", "10", "0.000000", 0], ["a higher one", "4.5", "10", 4.5],
+  ["none", "4.5", "", 4.5], ["one that can't be read", "4.5", "1e1", 4.5],
+]) {
+  test(`the result's own amount, ${what}: the smaller of the two counts`, async () => {
+    const store = memorySessionStore();
+    const cap = await capOver(store, 20);
+    await submit(cap, fake("gateway", { submit: upTo(first), result: billUpTo(12, second) }));
+    near(cap.paid.spentUsd(), counted, "the cap");
+    near(await journalSpend(store), counted, "the journal");
+  });
+}
+
+test("an amount that can't be read, at submit and result: the whole bill counts, and the job is handed over", async () => {
+  for (const said of ["", " ", "-1", "+1", "1e3", "0x5", "NaN", "Infinity", "1,5", ".5", "5.", "5 USD", "9999999999"]) {
+    const store = memorySessionStore();
+    const cap = await capOver(store, 20);
+    const answer = await submit(cap, fake("gateway", { submit: upTo(said), result: billUpTo(12, said) }));
+    assert.equal(answer.ok, true, said);
+    near(cap.paid.spentUsd(), 12, JSON.stringify(said));
+  }
+});
+
+test("a runner lost before the result: the next claim counts the smaller of the receipt's amount and the result's, once", async () => {
+  const store = memorySessionStore();
+  const { claim } = await runnerOver(store, 20);
+  const gw = fake("gateway", { submit: upTo("8"), result: json({ detail: "upstream down" }, 500) });
+  await submit(await claim(1), gw);
+  gw.routes[`GET ${gw.requests}/${REQ}`] = billUpTo(12, "6");
+  const next = await claim(2);
+  await collect(next, gw);
+  await collect(await claim(3), gw);
+  assert.deepEqual((await charges(store)).map((c) => [c.data.usd, c.data.billedUsd]), [[6, 12]]);
+  near(await journalSpend(store), 6, "the journal");
+  near(await next.own.spentUsd(), 6, "the runner's tally");
+});
+
+test("fal's own queue can't limit a job by an amount either", async () => {
+  const cap = await capOver(memorySessionStore(), 20);
+  await submit(cap, fake("direct", { submit: upTo("5"), result: billUpTo(12, "4") }));
+  near(cap.paid.spentUsd(), 12, "direct");
+});
+
 test("a stated cost above 0 wins over the limit: the job counts at it", async () => {
   const store = memorySessionStore();
   const cap = await capOver(store, 8);
   await submit(cap, fake("gateway", { submit: { ...LIMITED, [FAL_COST_HEADER]: "5" }, result: bill(12) }));
   assert.deepEqual(cap.settled, [5]);
   near(cap.paid.spentUsd(), 5, "the cap");
+  const other = await capOver(memorySessionStore(), 8);
+  await submit(other, fake("gateway", { submit: { ...upTo("2"), [FAL_COST_HEADER]: "5" }, result: bill(12) }));
+  near(other.paid.spentUsd(), 5, "the cap, beside an amount");
 });
 
-test("fal's own queue (direct) and a result's answer can't say it: the limit is read off the gateway's submit alone", async () => {
+test("fal's own queue (direct) and a result's answer can't say the hold: that is read off the gateway's submit alone", async () => {
   const store = memorySessionStore();
   const cap = await capOver(store, 8);
   await submit(cap, fake("direct", { submit: LIMITED, result: bill(12) }));
