@@ -1239,6 +1239,9 @@ export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
     // A try that cost nothing is bounded by its count alone (agyGivesUp).
     const steps = failingStep({ api: AGY_STEPS, ...(options.log ? { log: options.log } : {}), ...(session.step ? { told: session.step } : {}), failingMs: Infinity });
     const summaries = failingStep({ api: AGY_SUMMARIES, ...(options.log ? { log: options.log } : {}), failingMs: Infinity });
+    const sent = withoutComments(replies.fetch(options.provider.auth === "x-goog-api-key" ? options.fetch : watchTurnFailures((reason) => session.halt(reason), options.fetch)));
+    // A gateway's count of a request's input carries the request's own contents and tools, and is no try of it.
+    const tried = summaries.fetch(steps.fetch(sent));
     const proxy = await startModelProxy({
       policy: {
         ...policy,
@@ -1261,7 +1264,7 @@ export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
       ...(options.log ? { log: options.log } : {}),
       // Behind a gateway: where agy gives up on its turn's request, the run fails (watchTurnFailures).
       // The replies agy cuts off kept for its next requests (interruptedReplies).
-      fetch: summaries.fetch(steps.fetch(withoutComments(replies.fetch(options.provider.auth === "x-goog-api-key" ? options.fetch : watchTurnFailures((reason) => session.halt(reason), options.fetch))))),
+      fetch: (input, init) => (generates(input) ? tried : sent)(input, init),
       onFiltered: (message) => session.halt(new Error(message)),
       onFinal: (message) => session.halt(new Error(message)),
       // A turn's request the proxy refuses before it is sent, with or without a gateway: the refusal is the runner's own.
