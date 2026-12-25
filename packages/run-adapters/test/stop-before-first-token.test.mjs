@@ -59,7 +59,7 @@ async function stoppedAfter(t, ms, { gateway, headers, counting, countMs } = {})
 test("a stop before the first token, on a gateway the host's configuration says is LiteLLM, counts no unshown reasoning however long it was open", async (t) => {
   for (const ms of [100, 400]) {
     const { ended, usage } = await stoppedAfter(t, ms, { gateway: "litellm" });
-    assert.deepEqual(ended, { end: "stopped", streamedTokens: 0, seenOnly: true }, `stopped after ${ms} ms`);
+    assert.deepEqual(ended, { end: "stopped", streamedTokens: 0, writtenTokens: 0, seenOnly: true }, `stopped after ${ms} ms`);
     assert.equal(usage.stoppedHiddenTokens, undefined);
   }
 });
@@ -67,7 +67,7 @@ test("a stop before the first token, on a gateway the host's configuration says 
 test("a stop before the first token on LiteLLM has its input counted at the gateway", async (t) => {
   const { ended, counted } = await stoppedAfter(t, 150, { gateway: "litellm", counting: true });
   assert.equal(counted.length, 1);
-  assert.deepEqual(ended, { end: "stopped", streamedTokens: 0, input: { input: 12_500, cacheRead: 0 }, seenOnly: true });
+  assert.deepEqual(ended, { end: "stopped", streamedTokens: 0, writtenTokens: 0, input: { input: 12_500, cacheRead: 0 }, seenOnly: true });
 });
 
 test("a count slower than the stop's deadline keeps the bound, and the stop is booked inside the host's wait for it", async (t) => {
@@ -75,7 +75,7 @@ test("a count slower than the stop's deadline keeps the bound, and the stop is b
   assert.ok(STOP_COUNT_TIMEOUT_MS <= 1_000, String(STOP_COUNT_TIMEOUT_MS));
   const { ended, counted, settledMs } = await stoppedAfter(t, 100, { gateway: "litellm", counting: true, countMs: 5_000 });
   assert.equal(counted.length, 1);
-  assert.deepEqual(ended, { end: "stopped", streamedTokens: 0, seenOnly: true });
+  assert.deepEqual(ended, { end: "stopped", streamedTokens: 0, writtenTokens: 0, seenOnly: true });
   assert.ok(settledMs < 2_000, `booked ${settledMs} ms after the stop`);
 });
 

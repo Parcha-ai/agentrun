@@ -2,6 +2,7 @@
 // its headers and bodies, with the vendor's prompt and tool texts and every id replaced by stand-ins), on the kernel's
 // booking: what reaches the provider, what is answered here, what is refused, what an answer may ask Grok to run, and how
 // each paid request is booked and capped. No binary, no model: the provider is the fake origin.
+import { estimatedTokens } from '@parcha/agentrun-kernel/host';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -668,7 +669,7 @@ test('the stream check never passes what it did not read: a call whose block nev
   // after it is Grok's first block.
   assert.deepEqual(hosted.events.map((e) => `${e.type}:${e.index}`), ['ping:undefined', 'content_block_start:0', 'content_block_delta:0', 'content_block_stop:0']);
   // Before any message_start, the dropped block's start gave a bare comment line; its input, the marked ping.
-  assert.match(hosted.text, /^:\n\n: withheld 13 0\nevent: ping\n/);
+  assert.match(hosted.text, /^:\n\n: withheld 13 0 [\d.]+\nevent: ping\n/);
   assert.deepEqual(hosted.refused, [{ block: 'server_tool_use' }]);
   for (const json of [['{"server":"agentrun",'], ['[1]'], ['"x"']]) {
     const { text, refused } = await checked([toolStream('CallMcpTool', json)]);
@@ -796,6 +797,8 @@ test('what streamed is counted as the provider streamed it: content and reasonin
   const { text } = await checked([raw]);
   for (const of of ['contentBytesOf', 'reasoningBytesOf']) assert.equal(counted(text, of), raws(raw, of), of);
   assert.equal(raws(raw, 'contentBytesOf'), Buffer.byteLength(`mullingmorestrayhi\n: withheld 777 0\n${allowed}{"command":"id"}{"query":"x"}`));
+  // Their estimated tokens come through the marks too.
+  assert.equal(raws(raw, 'contentTokensOf'), estimatedTokens(`mullingmorestrayhi\n: withheld 777 0\n${allowed}{"command":"id"}{"query":"x"}`));
   assert.ok(!/^: withheld (999999|777)/m.test(text), "no mark of the provider's passes");
   assert.deepEqual(callsIn(text), [{ name: 'CallMcpTool', input: JSON.parse(allowed) }, { name: GROK_REFUSED_TOOL, input: {} }]);
   // A piece cut out of the stream at any byte reads the same (a mark is written whole, with its event).

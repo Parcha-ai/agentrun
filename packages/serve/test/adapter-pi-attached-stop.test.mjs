@@ -27,6 +27,8 @@ const PER_TOKEN = 100 / 1e6;
 const eight = (usd) => Math.round(usd * 1e8) / 1e8;
 /** The stopped request's figure: the 14 bytes it streamed and the stop's allowance, at its price (adapter-pi-cap-stop). */
 const STOPPED_USD = eight((14 + cap.STOP_ALLOWANCE_TOKENS) * PER_TOKEN);
+/** Its `stopped_usd`: what it used, those 14 bytes counted as their 4 estimated tokens, with no allowance. */
+const STOPPED_USED_USD = eight(4 * PER_TOKEN);
 /** An answer's figure: the session's price of each request it books from the provider's usage. */
 const ANSWER_USD = 0.002;
 /** A client's message id, as its front writes the message (codex-run-front.ts attachMessage). */
@@ -190,7 +192,7 @@ test("a client's stop of an attached pi run ends its turn, not the run: it holds
   assert.match(lastPerson(ran.sent[1]), /^Now say this\./, "the client's message is the run's next turn");
   assert.deepEqual(ran.commands.map((command) => [command.kind, command.takenAt !== null, command.refused]), [["steer", true, null]], "the client's row taken as its turn was placed");
   assert.equal(ran.row.epoch, 2, "claimed once and released: never opened again on the client's message");
-  assert.deepEqual(ran.billed, { requests: 2, stopped: 1, stoppedUsd: STOPPED_USD, usd: eight(STOPPED_USD + ANSWER_USD) }, "the stopped request billed at what it streamed and the stop's allowance, beside the client's turn");
+  assert.deepEqual(ran.billed, { requests: 2, stopped: 1, stoppedUsd: STOPPED_USED_USD, usd: eight(STOPPED_USD + ANSWER_USD) }, "the stopped request billed at what it streamed and the stop's allowance, beside the client's turn");
 });
 
 test("a pi run's hold for its clients lasts until its next turn: pi's next person or client message ends it, as a CLI's turn start does", async () => {
@@ -223,7 +225,7 @@ for (const [kind, summary, outcome] of [["stop", "stopped by a person", "stopped
     assert.deepEqual(ran.turnEnds, ["interrupted"]);
     assert.equal(ran.sent.length, 1, `no turn after the ${kind}`);
     assert.deepEqual(ran.commands.map((command) => [command.kind, command.takenAt !== null]), [[kind, true]], `the ${kind}'s row taken by the run's end`);
-    assert.deepEqual(ran.billed, { requests: 1, stopped: 1, stoppedUsd: STOPPED_USD, usd: STOPPED_USD });
+    assert.deepEqual(ran.billed, { requests: 1, stopped: 1, stoppedUsd: STOPPED_USED_USD, usd: STOPPED_USD });
   });
 }
 
@@ -234,7 +236,7 @@ test("a client's stop of an attached pi run with no client left to hold for ends
   assert.deepEqual(ran.turnEnds, ["interrupted"]);
   assert.equal(seen.holds, 1, "it looked for its clients once, and found none");
   assert.equal(ran.sent.length, 1);
-  assert.deepEqual(ran.billed, { requests: 1, stopped: 1, stoppedUsd: STOPPED_USD, usd: STOPPED_USD });
+  assert.deepEqual(ran.billed, { requests: 1, stopped: 1, stoppedUsd: STOPPED_USED_USD, usd: STOPPED_USD });
 });
 
 test("a message sent while the turn runs, then a client's stop: the run holds and the message is its next turn, once, and so is one sent after it", async (t) => {
@@ -257,7 +259,7 @@ test("a message sent while the turn runs, then a client's stop: the run holds an
   assert.equal(ran.sent.length, 3);
   assert.deepEqual(rows(ran), [TAKEN, TAKEN]);
   assert.equal(ran.row.epoch, 2, "one claim: never opened again on either message");
-  assert.deepEqual(ran.billed, { requests: 3, stopped: 1, stoppedUsd: STOPPED_USD, usd: eight(STOPPED_USD + 2 * ANSWER_USD) });
+  assert.deepEqual(ran.billed, { requests: 3, stopped: 1, stoppedUsd: STOPPED_USED_USD, usd: eight(STOPPED_USD + 2 * ANSWER_USD) });
 });
 
 test("two messages waiting at a client's stop run in the order they were sent, each once", async (t) => {
@@ -458,10 +460,10 @@ test("a message pi places and answers right after a client's stop, before the lo
  *  record says aborted, but no stop of the session's made it) and the model's failure end it failed with no answer; a
  *  person's stop or cancel ends it stopped in their words. Its turn ends failed every time, as its trace has said. */
 const CUTS = {
-  interrupt: { during: (_server, session) => session.interrupt(), end: { state: "failed", summary: "the run gave no answer (failed)", outcome: null, cause: "model_error" }, billed: { requests: 1, stopped: 1, stoppedUsd: STOPPED_USD, usd: STOPPED_USD } },
-  abort: { during: async (_server, _session, harness) => (await harness.root(ctx)).abort(ctx), end: { state: "failed", summary: "the run gave no answer (failed)", outcome: null, cause: "model_error" }, billed: { requests: 1, stopped: 1, stoppedUsd: STOPPED_USD, usd: STOPPED_USD } },
-  stop: { during: (server) => sendCommand(server, "run-1", { kind: "stop", body: {} }), end: { state: "stopped", summary: "stopped by a person", outcome: "stopped", cause: undefined }, billed: { requests: 1, stopped: 1, stoppedUsd: STOPPED_USD, usd: STOPPED_USD } },
-  cancel: { during: (server) => sendCommand(server, "run-1", { kind: "cancel", body: {} }), end: { state: "stopped", summary: "cancelled", outcome: "cancelled", cause: undefined }, billed: { requests: 1, stopped: 1, stoppedUsd: STOPPED_USD, usd: STOPPED_USD } },
+  interrupt: { during: (_server, session) => session.interrupt(), end: { state: "failed", summary: "the run gave no answer (failed)", outcome: null, cause: "model_error" }, billed: { requests: 1, stopped: 1, stoppedUsd: STOPPED_USED_USD, usd: STOPPED_USD } },
+  abort: { during: async (_server, _session, harness) => (await harness.root(ctx)).abort(ctx), end: { state: "failed", summary: "the run gave no answer (failed)", outcome: null, cause: "model_error" }, billed: { requests: 1, stopped: 1, stoppedUsd: STOPPED_USED_USD, usd: STOPPED_USD } },
+  stop: { during: (server) => sendCommand(server, "run-1", { kind: "stop", body: {} }), end: { state: "stopped", summary: "stopped by a person", outcome: "stopped", cause: undefined }, billed: { requests: 1, stopped: 1, stoppedUsd: STOPPED_USED_USD, usd: STOPPED_USD } },
+  cancel: { during: (server) => sendCommand(server, "run-1", { kind: "cancel", body: {} }), end: { state: "stopped", summary: "cancelled", outcome: "cancelled", cause: undefined }, billed: { requests: 1, stopped: 1, stoppedUsd: STOPPED_USED_USD, usd: STOPPED_USD } },
   failure: { failing: true, during: async () => {}, end: { state: "failed", summary: "the run gave no answer (failed)", outcome: null, cause: "model_error" }, billed: { requests: 1, stopped: 0, stoppedUsd: 0, usd: 0 } },
 };
 

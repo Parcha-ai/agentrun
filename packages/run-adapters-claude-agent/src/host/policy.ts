@@ -18,7 +18,7 @@
 // is dropped, so the model is offered exactly the host's tools. With `webSearch`, one hosted tool passes: Anthropic's web
 // search, exactly as the pinned CLI asks for it in the request its WebSearch tool makes. Usage is read from the stream's
 // `message_start` (input and cache tokens) and its last `message_delta` (output, and the searches the provider ran).
-import { messagesCachedAfter, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, NATIVE_SEARCH_USD, ProxyRefusal, type BilledRequest, type InputCounter, type InputShape, type ProviderPolicy, type ProxyRequestContext, type StoppedInputCounter, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { estimatedTokens, messagesCachedAfter, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, NATIVE_SEARCH_USD, ProxyRefusal, type BilledRequest, type InputCounter, type InputShape, type ProviderPolicy, type ProxyRequestContext, type StoppedInputCounter, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 /** The prefix of the session's own tools, as the CLI names them (its in-process MCP server, `hands`). */
 export const OWN_TOOL_PREFIX = "mcp__hands__";
@@ -293,17 +293,23 @@ export function anthropicReasoningBytes(event: string): number {
   return parsed.type === "content_block_delta" && parsed.delta?.type === "thinking_delta" && typeof parsed.delta.thinking === "string" ? Buffer.byteLength(parsed.delta.thinking, "utf8") : 0;
 }
 
-/** The bytes of content one Messages stream event carries: a text, thinking or tool-input delta's text, UTF-8, never
- *  the framing around it; 0 for a signature and every other event. */
-export function anthropicContentBytes(event: string): number {
+/** The text of content one Messages stream event carries: a text, thinking or tool-input delta's, never the framing
+ *  around it; "" for a signature and every other event. */
+function anthropicContentText(event: string): string {
   const data = event.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
-  if (!data.startsWith("{")) return 0;
+  if (!data.startsWith("{")) return "";
   const parsed = JSON.parse(data) as { type?: unknown; delta?: { type?: unknown; text?: unknown; thinking?: unknown; partial_json?: unknown } };
-  if (parsed.type !== "content_block_delta" || !parsed.delta) return 0;
+  if (parsed.type !== "content_block_delta" || !parsed.delta) return "";
   const { type, text, thinking, partial_json: json } = parsed.delta;
   const piece = type === "text_delta" ? text : type === "thinking_delta" ? thinking : type === "input_json_delta" ? json : undefined;
-  return typeof piece === "string" ? Buffer.byteLength(piece, "utf8") : 0;
+  return typeof piece === "string" ? piece : "";
 }
+
+/** The bytes of content one Messages stream event carries, UTF-8. */
+export const anthropicContentBytes = (event: string): number => Buffer.byteLength(anthropicContentText(event), "utf8");
+
+/** The estimated tokens of that content (ProviderPolicy.contentTokensOf). */
+export const anthropicContentTokens = (event: string): number => estimatedTokens(anthropicContentText(event));
 
 /** A Messages body with its output limited to `max` tokens, thinking included: `max_tokens` at most `max`, never raised,
  *  and a thinking budget squeezed under it so that 1,024 tokens stay for the answer, never below the provider's least
@@ -643,6 +649,7 @@ export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy
     reasoningHidden: anthropicReasoningHidden,
     reasoningBytesOf: anthropicReasoningBytes,
     contentBytesOf: anthropicContentBytes,
+    contentTokensOf: anthropicContentTokens,
     limitOutput: limitAnthropicOutput,
     usageOf: anthropicUsage,
     inputReadOf: anthropicInputRead,
