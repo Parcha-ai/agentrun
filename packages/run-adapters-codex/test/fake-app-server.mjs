@@ -412,7 +412,10 @@ async function say(turnId, text) {
 
 function userMessage(turnId, clientId, text) {
   write('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
-  write('event_msg', { type: 'item_completed', thread_id: thread.id, turn_id: turnId, item: { type: 'UserMessage', id: randomUUID(), ...(clientId ? { client_id: clientId } : {}), content: [{ type: 'text', text }] } });
+  const id = randomUUID();
+  write('event_msg', { type: 'item_completed', thread_id: thread.id, turn_id: turnId, item: { type: 'UserMessage', id, ...(clientId ? { client_id: clientId } : {}), content: [{ type: 'text', text }] } });
+  // As Codex says it, once the turn takes the message.
+  for (const method of ['item/started', 'item/completed']) notify(method, { threadId: thread.id, turnId, item: { type: 'userMessage', id, ...(clientId ? { clientId } : {}), content: [{ type: 'text', text }] } });
 }
 
 /** `FAKE_CODEX_SCRIPT`: a file holding a JSON list of what the "model" does in each turn, in order across processes (the count is kept beside it), in place of the turn's text (a DSL node's text is its state). */

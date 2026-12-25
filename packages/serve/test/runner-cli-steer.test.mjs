@@ -371,5 +371,6 @@ for (const [name, client] of [["", undefined], [" under the client's id", random
     assert.deepEqual(messages.map((m) => [m.role, m.requestId]), [["steer", request]], "on the record once");
     const taken = await commandRow(server, "run", row.id);
     assert.ok(taken.takenAt !== null && taken.refused === null, "its row is taken");
+    assert.equal(requests.filter((one) => JSON.stringify(one).includes(text)).length, 1, "the model is asked with it once, so it is paid once");
   });
 }

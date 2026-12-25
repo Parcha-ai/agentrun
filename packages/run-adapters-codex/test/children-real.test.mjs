@@ -189,6 +189,37 @@ test('a message that comes while the main thread rests reaches it, and the turn 
   await a.close();
 });
 
+for (const taken of [true, false]) test(`a message sent while the main thread rests, then a stop: ${taken ? 'one the main thread was asked with is said taken and stays' : 'one it was not asked with is not said taken and is gone'}, and it is never given to the sub-agent`, { skip, timeout: 60_000 }, async (t) => {
+  const has = (one) => JSON.stringify(one.body.input).includes('hurry');
+  const w = world(t, CLASSIC, async (who, k, body) => {
+    if (w.stopped) return [words('after')];
+    if (who !== ROOT) return new Promise(() => {});
+    if (k === 0) return [spawn('child_a')];
+    return JSON.stringify(body.input).includes('hurry') ? new Promise(() => {}) : [words('waiting')];
+  });
+  const a = await w.open_();
+  await a.send('go');
+  await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'waiting') && w.bodies.some((one) => one.who !== ROOT));
+  await new Promise((r) => setTimeout(r, 300));
+  const placed = a.steer('hurry', 'late');
+  if (taken) await until(() => w.bodies.some((one) => one.who === ROOT && has(one)));
+  await a.interrupt();
+  await Promise.allSettled([placed, a.turnEnd()]);
+  await until(() => w.open === 0, 5_000);
+  const said = w.events.filter((e) => e.type === 'message_taken' && e.ids.includes('late')).length;
+  t.diagnostic(JSON.stringify({ taken, said, main: w.bodies.filter((one) => one.who === ROOT && has(one)).length }));
+  w.stopped = true;
+  // As the runner goes on after a stop: the stopped turn is settled, then the next message is sent.
+  await a.settleOpenTurn();
+  await a.send('what now');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  const next = JSON.stringify(w.bodies.at(-1).body.input).split('hurry').length - 1;
+  assert.equal(next, said, 'in the next request exactly when it was said to be taken');
+  if (taken) assert.equal(said, 1);
+  assert.equal(w.bodies.filter((one) => one.who !== ROOT && has(one)).length, 0, 'the sub-agent never had it');
+  await a.close();
+});
+
 test('an attached terminal lists the sub-agents, follows and reads each, and can send them nothing', { skip, timeout: 60_000 }, async (t) => {
   let finish;
   const work = new Promise((resolve) => (finish = resolve));

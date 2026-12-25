@@ -235,6 +235,14 @@ export const writesEntry = (kind: string, test: (data: Record<string, unknown>) 
   firstMatch(batches, (write) => write.type === "entry" && write.value.kind === kind && test((write.value.data ?? {}) as Record<string, unknown>));
 /** Where `batches` write the submission with request id `requestId`. */
 export const writesSubmission = (requestId: string): Match => (batches) => firstMatch(batches, (write) => write.type === "submission" && write.value.requestId === requestId);
+/** Where `batches` place the submission with request id `requestId` in the conversation, so the model's next request holds
+ *  it: the entry it becomes, never the write that queues it, since a stop takes a queued one back unread. With `there()` it
+ *  was placed before this was asked, by an earlier claim's queue, and the next entry of any kind stands for it. */
+export const placesSubmission = (requestId: string, there: () => boolean): Match => (batches) => {
+  if (there()) return firstMatch(batches, (write) => write.type === "entry");
+  const placed = batches.flat().flatMap((write) => (write.type === "submission" && write.value.requestId === requestId ? [(write.value as { entry?: unknown }).entry] : [])).find((entry) => entry !== undefined);
+  return placed === undefined ? undefined : firstMatch(batches, (write) => write.type === "entry" && write.value.id === placed);
+};
 /** The first write of `batches` that `test` takes: its batch's index and its record's id. */
 function firstMatch(batches: readonly (readonly StorageWrite[])[], test: (write: StorageWrite) => boolean): Matched | undefined {
   for (const [index, batch] of batches.entries()) {

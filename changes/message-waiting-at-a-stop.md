@@ -1,0 +1,6 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-harness-codex, @parcha/agentrun-harness-claude
+kind: fix
+---
+
+A message sent to a working run counts as taken once it is part of the conversation the model reads next, not when it is queued. One still waiting when the run is stopped or cancelled is listed in the run's `refused_messages`, or runs as the next turn when it was sent without a mode, and is no longer lost.

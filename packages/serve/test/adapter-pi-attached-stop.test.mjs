@@ -11,7 +11,7 @@ import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { closeOpenSessions, MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { cap, capRun, quiet, rootEntries, sleep, specCap } from "./adapter-pi-cap-support.mjs";
-import { until } from "./runner-support.mjs";
+import { queuedInPi, until } from "./runner-support.mjs";
 
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
@@ -153,10 +153,10 @@ const reads = async (server) => {
 const textOf = (message) => (typeof message?.content === "string" ? message.content : (message?.content ?? []).map((part) => part.text ?? "").join(""));
 /** The newest person message's text in a request the provider got. */
 const lastPerson = (body) => textOf([...(body.messages ?? [])].reverse().find((one) => one.role === "user"));
-/** Sends a client's message and waits until its row is taken: queued in pi behind the turn in flight. */
+/** Sends a client's message and waits until it is queued in pi behind the turn in flight. */
 const steer = async (server, text) => {
   const { id } = await sendCommand(server, "run-1", { kind: "steer", body: { text } });
-  await until(async () => (await server.commands("run-1", 0)).find((one) => one.id === id)?.takenAt != null, `"${text}" is taken`, 10_000);
+  await queuedInPi(server, id, `"${text}" is queued in pi`, 10_000);
 };
 /** Each row's kind, whether it was taken, and why it was refused. */
 const rows = ({ commands }) => commands.map((command) => [command.kind, command.takenAt !== null, command.refused]);

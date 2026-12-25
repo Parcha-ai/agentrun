@@ -34,9 +34,9 @@ export function writesCliMessage(origin: MessageOrigin | undefined, requestId: s
   return writesEntry(origin ? KINDS.input : KINDS.message, (data) => data.requestId === requestId);
 }
 
-/** A message sent as a turn of its own once the turn in flight ends (afterTurn). `rowTaken`: its row was taken when it was
- *  queued as a steer, so its turn takes none. No `commandId`: the runner's own text, with no row. */
-type QueuedMessage = { commandId?: number; text: string; requestId: string; sendId?: string; origin?: MessageOrigin; rowTaken?: true };
+/** A message sent as a turn of its own once the turn in flight ends (afterTurn). `heldBack`: a client's
+ *  stop took it out of pi's queue unread, and what comes after it waits behind it. No `commandId`: the runner's own text, with no row. */
+type QueuedMessage = { commandId?: number; text: string; requestId: string; sendId?: string; origin?: MessageOrigin; heldBack?: true };
 
 type SteerRecord = { steered(text: string, requestId: string, origin?: MessageOrigin): Promise<void> };
 
@@ -67,8 +67,9 @@ export function createTurnMessages(live: {
    *  The runner's own text (no `commandId`: no row to take) is written on the record under its request id. */
   const afterTurn: QueuedMessage[] = [];
 
-  /** pi's steers no turn is known to have read yet, by request id, in order (steeredPi): its row is taken as it is queued
-   *  in pi, so one a client's stop takes out of that queue unread is the loop's to send (takeWithdrawn). */
+  /** pi's steers no turn is known to have read yet, by request id, in order (steeredPi): its row is taken as pi places
+   *  it, so one a person's stop takes out of that queue unread is refused or runs next as any untaken row does, and one a
+   *  client's stop takes out is the loop's to send (takeWithdrawn). */
   const piSteers = new Map<string, QueuedMessage>();
 
   /** The ids of the messages placed as steers into a turn in flight, in order: pi's request ids, a CLI's steer ids
@@ -151,6 +152,19 @@ export function createTurnMessages(live: {
     steeredIn.push(message.requestId);
   };
 
+  /** The id pi places the message of `requestId` under: pi places nothing twice under one, so a message a stop took back
+   *  unread goes under a new one. */
+  const placeableId = async (on: Harness, conversation: Conversation, requestId: string): Promise<string> => {
+    for (let id = requestId; ; id = `${id}:again`) {
+      const record = await on.commit((tx) => tx.submissionByRequest(conversation.id, id), live.context);
+      if (record?.status !== "unanswered" || record.entry !== undefined) return id;
+    }
+  };
+
+  /** Whether pi has placed the message of `requestId` in the conversation. */
+  const isPlaced = async (on: Harness, conversation: Conversation, requestId: string): Promise<boolean> =>
+    (await on.commit((tx) => tx.submissionByRequest(conversation.id, requestId), live.context) as { entry?: unknown } | undefined)?.entry !== undefined;
+
   /** After a client's stop of a pi turn: pi withdraws what was queued behind the turn, settled with no entry, so no turn
    *  ever reads it. Each such message becomes a turn of its own (afterTurn), ahead of what came after it, under a new
    *  request id: pi places nothing twice under one. One that joined pi's queue just after the stop emptied it is still
@@ -170,7 +184,7 @@ export function createTurnMessages(live: {
       piSteers.delete(requestId);
       const at = steeredIn.indexOf(requestId);
       if (at >= 0) steeredIn.splice(at, 1);
-      if (record?.status === "unanswered" && record.reason === "aborted" && record.entry === undefined) withdrawn.push({ ...message, requestId: `${requestId}:again`, rowTaken: true });
+      if (record?.status === "unanswered" && record.reason === "aborted" && record.entry === undefined) withdrawn.push({ ...message, requestId: `${requestId}:again`, heldBack: true });
     }
     afterTurn.push(...withdrawn);
     // The runner's own text (no row) came after what the stop took back.
@@ -254,7 +268,7 @@ export function createTurnMessages(live: {
         ? writesEntry(KINDS.input, (data) => JSON.stringify(data.origin) === origin)
         : writesEntry(KINDS.message, (data) => data.role === "person" && data.text === next.text);
     if (next.commandId === undefined) await live.cliRecord?.followUp(next.text, next.requestId, next.origin);
-    else if (!next.rowTaken) theGate.expect(match, { take: [next.commandId] }).catch(() => undefined);
+    else theGate.expect(match, { take: [next.commandId] }).catch(() => undefined);
     // A client's message (sendId, adapter-loop.ts clientIdOf) goes under the client's id, which its turn/start waits on.
     await live.session!.send(next.text, { id: next.sendId ?? next.requestId, ...(next.origin ? { origin: next.origin } : {}) });
     await live.specNow?.hooks?.afterMessageSent?.();
@@ -262,5 +276,5 @@ export function createTurnMessages(live: {
     return live.session!.turnEnd();
   };
 
-  return { steeredIn, steeredPi, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
+  return { steeredIn, steeredPi, placeableId, isPlaced, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
 }

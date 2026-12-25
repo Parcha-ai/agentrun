@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
-import { queue, sleep, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+import { queue, queuedInPi, sleep, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -208,7 +208,7 @@ test("a console message, a session's follow-up and a trigger's message reach eve
   await bash.started;
   const { server } = run;
   const steer = await sendCommand(server, "run-1", { kind: "steer", body: { text: "also check the README" } });
-  await until(async () => (await server.commands("run-1", steer.id - 1)).find((command) => command.id === steer.id)?.takenAt, "the console's steer taken");
+  await queuedInPi(server, steer.id, "the console's steer queued");
   await session.steer("then summarize", "follow-1", "followUp");
   await session.steer("from a trigger", "trigger-1", "steer", { origin: { trigger: "a-trigger-id" } });
   await until(() => one.events().filter((event) => event.type === "queue_update").length >= 3, "the queue as each message came");
