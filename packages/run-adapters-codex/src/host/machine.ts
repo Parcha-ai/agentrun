@@ -581,6 +581,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       onCut: (listener) => void cutListeners.push(listener),
       onModelInflight: (listener) => void inflightListeners.push(listener),
       openTurn: () => proxy.openTurn(),
+      message: () => proxy.message(),
       ...(search || catalog ? {
         configure: (config: Record<string, TomlValue>) => {
           if (search) config.web_search = "live";

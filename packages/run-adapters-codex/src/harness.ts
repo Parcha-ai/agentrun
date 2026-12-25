@@ -1947,6 +1947,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
                 if (stopped) return;
                 await invocation.fg.run(() => placeSubmissions(ctx, [s]));
                 try {
+                  machine.message?.();
                   if (t.resting) await wake(t, s);
                   else await rpc.request('turn/steer', { threadId, expectedTurnId: t.id, clientUserMessageId: s.id, input: [{ type: 'text', text: s.text ?? '', text_elements: [] }] });
                   // Codex holds it for the turn's next step: the host's record of the steer follows (message_taken).

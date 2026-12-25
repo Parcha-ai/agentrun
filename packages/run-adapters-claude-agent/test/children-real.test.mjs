@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { claudeAgentAdapter } from '@parcha/agentrun-harness-claude';
+import { BROKEN_CALLS } from '@parcha/agentrun-kernel/host';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { findClaudeExecutable } from '../dist/binary.js';
 import { AGENT_TOOLS, Children } from '../dist/children.js';
@@ -473,4 +474,46 @@ test('with sub-agents, only the default list lets go of their tools', () => {
   assert.deepEqual(CLAUDE_BUILTINS_OFF.filter((name) => !builtinsOff(true).includes(name)).toSorted(), ['Agent', 'KillShell', 'SendMessage', 'Task', 'TaskStop']);
   assert.ok(AGENT_TOOLS.every((name) => !builtinsOff(true).includes(name)));
   assert.deepEqual(builtinsOff(true, ['SendMessage']).filter((name) => AGENT_TOOLS.includes(name)), ['SendMessage'], 'one turned off by name stays off');
+});
+
+test('a sub-agent that keeps sending a broken call is refused after five, the main conversation goes on, and its next task has five tries again', { skip, timeout: 60_000 }, async (t) => {
+  const w = await world(t, async (who, k) => {
+    if (who !== MAIN) return { tool: { name: 'mcp__hands__lookup', input: '{"q":"never' } };
+    if (k === 0) return { tools: [spawn('a', { run_in_background: false })] };
+    return k === 1 ? send(w.children().get('a').id) : { text: 'main done' };
+  });
+  const session = await w.open();
+  await session.send('go');
+  const ended = await session.turnEnd();
+  assert.equal(ended.status, 'completed', JSON.stringify(ended));
+  const child = w.children().get('a').id;
+  await new Promise((r) => setTimeout(r, 3_000));
+  assert.equal(w.bodies.filter(({ who }) => who !== MAIN).length, 10, 'five for each task, and none after a refusal');
+  assert.equal(w.asked.filter((id) => id === child).length, 10, 'and as many booked');
+  assert.equal(w.asked.filter((id) => id === undefined).length, w.bodies.filter(({ who }) => who === MAIN).length, 'each of the main one\'s is sent and booked once');
+  assert.deepEqual(w.ran, []);
+  await session.close();
+});
+
+test('a main conversation that keeps sending a broken call ends its turn after five, a message waiting then is taken once, and the next one has five tries again', { skip, timeout: 60_000 }, async (t) => {
+  const w = await world(t, async (_who, k) => {
+    if (w.waiting && k === 9) await w.waiting();
+    return { tool: { name: 'mcp__hands__lookup', input: '{"q":"never' } };
+  });
+  const session = await w.open();
+  const failed = async (count) => {
+    const end = await session.turnEnd();
+    assert.equal(end.status, 'failed', JSON.stringify(end));
+    assert.ok(end.error.includes(BROKEN_CALLS), end.error);
+    await new Promise((r) => setTimeout(r, 1_000));
+    assert.deepEqual([w.bodies.length, w.asked.length], [count, count], 'five sent and booked for each message, and none after the refusal');
+  };
+  await session.send('go');
+  await failed(5);
+  w.waiting = () => session.steer('a waiting message', 'steer-1');
+  await session.send('again');
+  await failed(15);
+  assert.equal(JSON.stringify(w.bodies.at(-1).body).split('a waiting message').length - 1, 1, 'the waiting message is there once');
+  assert.deepEqual(w.ran, []);
+  await session.close();
 });

@@ -163,7 +163,12 @@ export class Children<T> {
     }
     if (tool !== 'SendMessage') return undefined;
     const to = str(input.to);
-    return to !== undefined && (to === 'main' || this.known.has(to) || [...this.known.values()].some(({ record }) => record.name === to)) ? undefined : `Not run: ${JSON.stringify((to ?? '').slice(0, 80))} is not a sub-agent of this session.`;
+    return to !== undefined && (to === 'main' || this.named(to) !== undefined) ? undefined : `Not run: ${JSON.stringify((to ?? '').slice(0, 80))} is not a sub-agent of this session.`;
+  }
+
+  /** The sub-agent `to` names, by its id or the name it was started with. */
+  named(to: string): string | undefined {
+    return this.known.has(to) ? to : [...this.known].find(([, { record }]) => record.name === to)?.[0];
   }
 
   private say(id: string, failed?: boolean): void {

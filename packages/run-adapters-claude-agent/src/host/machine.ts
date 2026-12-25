@@ -289,7 +289,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       root,
       dirs,
       signal: lost.signal,
-      ...(proxy ? { modelUrl: proxy.url, modelKey: key } : {}),
+      ...(proxy ? { modelUrl: proxy.url, modelKey: key, message: (conversation?: string) => proxy.message(conversation) } : {}),
       notes: [],
       from,
       start,

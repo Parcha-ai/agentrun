@@ -20,6 +20,7 @@ import type { Socket } from "node:net";
 import { CONTENT_FILTERED, type CapCut, type CapCutAgain, type NoteRequest, type OutputShare } from "../types.js";
 import { type Ended, type InputRead, type InputSize, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
 import { CAP_FINAL, SPEND_CAP_REACHED } from "../kernel/cap/words.js";
+import { BROKEN_CALLS, BROKEN_CALLS_CODE, BROKEN_CALLS_MOST, brokenCallCount } from "./broken-calls.js";
 import { type BilledRequest, CACHE_WARM_MS } from "./overhead.js";
 import { textInputSize } from "./input-size.js";
 import type { FitReport } from "./fit.js";
@@ -136,6 +137,13 @@ export interface ProviderPolicy {
    *  and not a side call its client makes beside the turn (a title, a summary): only an answer request's content-filter
    *  stop ends the turn; a side call's is logged and left to the client. Absent: every request is the turn's. */
   answers?(body: Record<string, unknown>): boolean;
+  /** The answers in a row at the end of the conversation in `body`, as its client sent it, whose tool calls all broke off
+   *  (broken-calls.ts): past BROKEN_CALLS_MOST the request is refused unsent, and a turn's ends in BROKEN_CALLS. Absent:
+   *  the client does not say which of its calls broke off, and none is counted. */
+  brokenCalls?(body: Record<string, unknown>): number;
+  /** The work a sub-agent does now, as its client names it in each request it asks for it. Absent: the harness says when
+   *  one is given new work (ModelProxy.message). */
+  taskOf?(context: ProxyRequestContext): string | undefined;
   /** Called once for each request the proxy forwards that the provider answers, as the answer starts. Requests overlap (a
    *  client's background calls run beside its turn), so what it keeps is for the sink to tell apart: each call returns its own
    *  observer. The observer is given each piece of the answer as text, BEFORE that piece is written to the client, so what it
@@ -1242,6 +1250,10 @@ export interface ModelProxy {
   /** The harness opened its next turn: once the proxy has told it a turn's answer stopped (onCut, onFiltered), it refuses
    *  the session's answer requests, unsent and unbooked, until this is called. */
   openTurn(): void;
+  /** The harness gave its client a message in the turn it is in: the broken tool calls before it are not counted
+   *  (ProviderPolicy.brokenCalls). A next turn's opening says so by itself. With `conversation`, it was given to that
+   *  sub-agent alone. */
+  message(conversation?: string): void;
   close(): Promise<void>;
 }
 
@@ -2310,6 +2322,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
    *  refused, unsent and unbooked, until it opens its next turn (openTurn). A client that asks again (Codex retries an
    *  incomplete stream) is never paid for, whether or not the harness's own stop beat it. */
   let stopTold: string | undefined;
+  const brokenCalls = brokenCallCount();
   const inflight = new Set<AbortController>();
   /** The requests taken and not yet answered to their end, each from its arrival (onInflight). */
   let taking = 0;
@@ -2631,6 +2644,28 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // The turn's answer stopped and the harness was told: its client asking again is refused (no retry), never sent, never
     // admitted or booked, until the harness opens its next turn.
     if (answering && !route.free && stopTold !== undefined) return refuse(res, refusedStatus, `refused: the turn's answer was ${stopTold}, and the turn ends there`, req);
+    // The model's last answers held only broken tool calls, too many in a row: asking again is not sent, and nothing is
+    // admitted or booked. The main conversation's ends the turn; a sub-agent's is its own, and the turn goes on.
+    if (policy.brokenCalls && host === undefined && !route.free && (answering || ofChild)) {
+      let over = false;
+      try {
+        over = brokenCalls.refuses(conversation, policy.brokenCalls(sentBody as Record<string, unknown>), ofChild ? policy.taskOf?.({ headers: req.headers }) : undefined);
+      } catch (error) {
+        say(`model proxy (${policy.id}): the broken tool calls could not be counted; the request goes on`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+      }
+      if (over) {
+        say(`model proxy (${policy.id}): the model kept sending a broken tool call; the next request is not sent`, { answers: BROKEN_CALLS_MOST });
+        if (answering && options.onFinal) {
+          stopTold = "a broken tool call, again and again";
+          try {
+            options.onFinal(BROKEN_CALLS, BROKEN_CALLS_CODE);
+          } catch (error) {
+            say(`model proxy (${policy.id}): onFinal threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+          }
+        }
+        return refuse(res, refusedStatus, BROKEN_CALLS, req, BROKEN_CALLS_CODE);
+      }
+    }
     // An answer request on an upstream that is its provider's own (policy.countInput): its input bound is the provider's
     // exact count when that is below its bytes, so a small cap admits a turn its bytes would not: the cap holds each
     // request at its whole input uncached, and the count is that input to the token. A count that fails or times out
@@ -3470,7 +3505,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     },
     openTurn: () => {
       stopTold = undefined;
+      brokenCalls.given();
     },
+    message: (conversation) => brokenCalls.given(conversation),
     close: async () => {
       closing = true;
       for (const c of inflight) if (!draining.has(c)) c.abort();
