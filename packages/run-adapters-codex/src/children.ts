@@ -94,10 +94,13 @@ function messageCall(raw: string): string | undefined {
   return line?.type === 'response_item' && line.payload?.type === 'function_call' && line.payload.name === 'send_message' ? String(line.payload.call_id) : undefined;
 }
 
-/** The message from one agent to another a rollout line records as read, by their paths. */
+/** The answer or the task from one agent to another a rollout line records as read, by their paths. Not a message an agent
+ *  left while it works (Codex heads that one `MESSAGE`): it answers nothing. */
 function messageIn(raw: string): { from: string; to: string; at: string } | undefined {
   const line = raw.includes('agent_message') ? parseLine(raw) : undefined;
-  return line?.type === 'response_item' && line.payload?.type === 'agent_message' ? { from: String(line.payload.author), to: String(line.payload.recipient), at: line.timestamp ?? '' } : undefined;
+  if (line?.type !== 'response_item' || line.payload?.type !== 'agent_message') return undefined;
+  if (/^Message Type: MESSAGE\n/.test(String((line.payload.content as { text?: string }[] | undefined)?.[0]?.text ?? ''))) return undefined;
+  return { from: String(line.payload.author), to: String(line.payload.recipient), at: line.timestamp ?? '' };
 }
 
 /** The last turn a rollout holds: its id, and how it ended, if it did. */

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { AppServer } from '../dist/app-server.js';
+import { Children } from '../dist/children.js';
 import { agent, CLASSIC, CODE, lookupBy, outputs, ROOT, skip, spawn, until, words, world } from './children-world.mjs';
 
 /** Holds back what Codex says of the sub-agents' own threads while `on`, from its next app-server on. */
@@ -304,5 +305,47 @@ for (const model of [CODE, CLASSIC]) test(`${model}: a message left as the runne
   await b.send('again');
   assert.equal((await b.turnEnd()).status, 'completed');
   assert.doesNotMatch(JSON.stringify(w.bodies.at(-1).body.input), /did not begin the work|never began/);
+  await b.close();
+});
+
+test('a message a sub-agent leaves is not taken for its answer: while it is waited for, and after a restart', { skip, timeout: 60_000 }, async (t) => {
+  const script = async (who, k) => (who === ROOT ? (k === 0 ? [spawn('child_a')] : [words(`main ${k}`)]) : k === 0 ? [agent('send_message', { target: '/root', message: 'by the way' })] : [words('the answer')]);
+  const w = world(t, CODE, script);
+  const a = await w.open_();
+  await a.send('go');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  await a.close();
+  const records = await w.store.read('s1');
+  const from = (raw) => (raw.includes('"author":"/root/child_a"') ? JSON.parse(raw).payload.content[0].text.split('\n')[0] : undefined);
+  const rollouts = records.flatMap(({ data }) => Object.entries(data?.input?.streams ?? {})).filter(([name]) => name.startsWith('rollout:'));
+  const lines = rollouts.flatMap(([, { entries }]) => entries.map((one) => one.data));
+  const message = lines.find((raw) => from(raw) === 'Message Type: MESSAGE');
+  const answer = lines.find((raw) => from(raw) === 'Message Type: FINAL_ANSWER');
+  assert.ok(message && answer, 'the main thread read its message and, before the turn ended, its answer');
+
+  const children = Object.assign(new Children({}), { unread: new Map([['one', 1]]), known: new Map([['one', { record: { agentPath: '/root/child_a' } }]]) });
+  children.readLine(message);
+  assert.deepEqual([children.unread.size, children.reading.size], [1, 0], 'its message leaves its answer unread');
+  children.readLine(answer);
+  assert.deepEqual([children.unread.size, children.reading.size], [0, 1]);
+
+  // The log as a crash leaves it once the main thread has read the message and not the answer.
+  let cut = false;
+  const root = rollouts.find(([, { entries }]) => entries.some((one) => from(one.data)))[0];
+  for (const { data } of records) {
+    const rollout = data?.input?.streams?.[root];
+    if (!rollout) continue;
+    const at = cut ? 0 : rollout.entries.findIndex((one) => one.data === answer);
+    if (at < 0) continue;
+    cut = true;
+    rollout.entries.length = at;
+    if (at === 0) delete data.input.streams[root];
+  }
+  w.store = memorySessionStore();
+  await (await w.store.open('s1')).append(records);
+  const b = await w.open_();
+  await b.send('again');
+  assert.equal((await b.turnEnd()).status, 'completed');
+  assert.ok(w.bodies.some((one) => JSON.stringify(one.body.input).includes('their last answer did not reach you: /root/child_a')), 'the main thread is told of the answer');
   await b.close();
 });
