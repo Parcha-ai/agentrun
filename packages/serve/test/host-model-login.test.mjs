@@ -765,6 +765,7 @@ async function keyGateway(t, reply = () => ({ text: "done on the key" }), { save
       req.resume();
       return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: "claude-haiku-5-5" }] }));
     }
+    if (req.method !== "POST") { req.resume(); return void res.writeHead(404).end(); }
     keys.push(String(req.headers["x-api-key"] ?? req.headers.authorization ?? "none").replace("Bearer ", ""));
     req.pipe(forward(new URL(req.url, fake.url), { method: req.method, headers: req.headers }, (answer) => answer.pipe(res.writeHead(answer.statusCode, answer.headers))));
   });
