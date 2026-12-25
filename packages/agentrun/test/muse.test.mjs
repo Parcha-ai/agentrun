@@ -99,6 +99,19 @@ test("the TUI's own message, one that waits behind it, and one sent from elsewhe
   ]);
 });
 
+test("words said before a call and the answer after it, in one turn: neither is the turn's one final answer, of which Muse draws only the first", async (t) => {
+  const turn = [user("one"), said("I'll run it."), called("c", "bash", { command: "ls" }), { role: "toolResult", toolCallId: "c", content: [{ type: "text", text: "a" }], isError: false }, said("done")];
+  const { muse, sockets: [run], opened } = await hosted(t, { history: turn, open: false, model: "m-1" });
+  run.event({ type: "agent_start" });
+  for (const message of turn) run.event(message.role === "toolResult" ? { type: "tool_execution_end", toolCallId: "c", toolName: "bash", result: { content: message.content }, isError: false } : { type: "message_end", message });
+  run.event({ type: "agent_settled" });
+  await until(() => muse.seen.some(({ method }) => method === "turn/completed"), "the turn's end");
+  const phases = (items) => items.filter((item) => item?.kind === "agentMessage").map(({ text, messagePhase }) => [text, messagePhase]);
+  const both = [["I'll run it.", "commentary"], ["done", "commentary"]];
+  assert.deepEqual(phases(muse.seen.map(({ params }) => params?.item)), both, "live");
+  assert.deepEqual(phases(opened.history.snapshot.state.items), both, "and in the past it opens with");
+});
+
 test("what a terminal can't do is refused in words, and the run hears none of it; a message the run refuses is refused with its words", async (t) => {
   const { muse, sockets: [run] } = await hosted(t);
   const refusals = [

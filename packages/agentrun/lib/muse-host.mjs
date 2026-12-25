@@ -117,7 +117,9 @@ export async function startMuseHost({ runId, folder, work, model, settledMs = SE
     else tell(next.status !== "inProgress" ? "item/completed" : was ? "item/updated" : "item/started", { item: next });
     return next;
   };
-  const agentText = (text) => put({ kind: "agentMessage", text, messagePhase: "finalAnswer" });
+  // Muse draws one "finalAnswer" a turn, and drops the next. Which text is a turn's last is known only when it ends, so
+  // each goes as "commentary": Muse draws every one of them, and the same way.
+  const agentText = (text) => put({ kind: "agentMessage", text, messagePhase: "commentary" });
   const note = (words) => (ready ? void agentText(words) : void early.push(words));
 
   const startTurn = (id = randomUUID()) => {
