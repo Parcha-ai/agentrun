@@ -1431,8 +1431,9 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const until = Date.now() + WAKE_MS;
         const look = () => {
           mirror();
-          if (!children!.waking || Date.now() >= until) return over(t, end);
-          t.restTimer = setTimeout(look, 50);
+          if (children!.waking && Date.now() < until) return void (t.restTimer = setTimeout(look, 50));
+          children!.unwoken();
+          over(t, end);
         };
         t.restTimer = setTimeout(look, 50);
       };

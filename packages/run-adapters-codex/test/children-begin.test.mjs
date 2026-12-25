@@ -4,17 +4,17 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { AppServer } from '../dist/app-server.js';
-import { agent, CLASSIC, CODE, lookupBy, ROOT, skip, spawn, until, words, world } from './children-world.mjs';
+import { agent, CLASSIC, CODE, lookupBy, outputs, ROOT, skip, spawn, until, words, world } from './children-world.mjs';
 
 /** Holds back what Codex says of the sub-agents' own threads while `on`, from its next app-server on. */
-const late = { on: false, held: [], order: [] };
+const late = { on: false, held: [], order: [], kinds: [] };
 const read = AppServer.prototype.read;
 AppServer.prototype.read = function () {
   const tell = this.options.onNotification;
   const kids = new Set();
   this.options = { ...this.options, onNotification: (n) => {
     const { item, threadId } = n.params ?? {};
-    if (item?.agentThreadId) kids.add(item.agentThreadId);
+    if (item?.agentThreadId) kids.add(item.agentThreadId), late.kinds.push(item.kind);
     if (n.method === 'turn/started' || n.method === 'turn/completed') late.order.push(`${kids.has(threadId) ? 'sub-agent' : 'main'} ${n.method.slice(5)}`);
     if (late.on && kids.has(threadId)) return void late.held.push(() => tell(n));
     tell(n);
@@ -22,7 +22,7 @@ AppServer.prototype.read = function () {
   return read.call(this);
 };
 const hold = (t) => {
-  Object.assign(late, { on: true, held: [], order: [] });
+  Object.assign(late, { on: true, held: [], order: [], kinds: [] });
   t.after(() => (late.on = false));
 };
 const release = () => {
@@ -74,6 +74,44 @@ for (const model of [CODE, CLASSIC]) test(`${model}: a message left for a restin
   await a.close();
 });
 
+for (const model of [CODE, CLASSIC]) test(`${model}: work given as a sub-agent's turn ends is done and its answer read too, before the session's turn ends`, { skip, timeout: 60_000 }, async (t) => {
+  // The two threads' last answers come together, so the main thread's last lines reach the log around the sub-agent's end.
+  for (let i = 0; i < 6; i++) {
+    let first;
+    let both;
+    const given = new Promise((resolve) => (first = resolve));
+    const met = new Promise((resolve) => (both = resolve));
+    const w = world(t, model, async (who, k) => {
+      if (who !== ROOT) return k === 0 ? await given : both(), [words(`answer ${k}`)];
+      if (k === 0) return [spawn('child_a')];
+      if (k === 1) {
+        await until(() => children(w).length === 1);
+        setTimeout(first, 30);
+        return [agent('followup_task', { target: 'child_a', message: 'more' })];
+      }
+      if (k === 3) await met;
+      return [words(`main ${k}`)];
+    });
+    const a = await w.open_();
+    await a.send('go');
+    assert.equal((await a.turnEnd()).status, 'completed');
+    assert.equal(children(w).length, 2);
+    for (const answer of ['answer 0', 'answer 1']) assert.ok(w.bodies.some((one) => one.who === ROOT && JSON.stringify(one.body.input).includes(answer)), `${answer}, time ${i}`);
+    await a.close();
+  }
+});
+
+test('a script reaches no tool that leaves a sub-agent a message', { skip, timeout: 60_000 }, async (t) => {
+  const w = world(t, CODE, async (who, k) => (k === 0 ? [{ type: 'custom_tool_call', name: 'exec', input: "text('TOOLS ' + Object.keys(tools).join(' '))" }] : [words('done')]));
+  const a = await w.open_();
+  await a.send('go');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  const said = outputs(w.bodies.at(-1).body).join(' ');
+  assert.match(said, /TOOLS .*lookup/);
+  assert.doesNotMatch(said, /send_message|followup_task|spawn_agent|collaboration/);
+  await a.close();
+});
+
 for (const model of [CODE, CLASSIC]) test(`${model}: work a sub-agent never begins ends the turn failed, once, naming it, and nothing of it runs after`, { skip, timeout: 60_000 }, async (t) => {
   const w = world(t, model, async (who, k) => (who === ROOT ? (k === 0 ? [spawn('child_a')] : [words('all is well')]) : new Promise(() => {})), { more: { beginMs: 1_500 } });
   hold(t);
@@ -94,6 +132,64 @@ for (const model of [CODE, CLASSIC]) test(`${model}: work a sub-agent never begi
   await a.close();
 });
 
+for (const model of [CODE, CLASSIC]) test(`${model}: a turn does not wait for a sub-agent interrupted before it is heard of`, { skip, timeout: 60_000 }, async (t) => {
+  const w = world(t, model, async (who, k) => (who === ROOT ? ([[spawn('child_a')], [agent('interrupt_agent', { target: 'child_a' })]][k] ?? [words('stopped it')]) : new Promise(() => {})));
+  hold(t);
+  const a = await w.open_();
+  await a.send('go');
+  await mainRests();
+  const from = Date.now();
+  assert.equal((await a.turnEnd()).status, 'completed');
+  assert.ok(Date.now() - from < 5_000, `${Date.now() - from} ms`);
+  assert.ok(late.kinds.includes('interrupted'), String(late.kinds));
+  release();
+  await until(() => w.open === 0, 10_000);
+  assert.deepEqual(w.ran, []);
+  await a.close();
+});
+
+for (const model of [CODE, CLASSIC]) test(`${model}: a sub-agent that has begun may be slow, in its request and in its call, past the time it had to begin`, { skip, timeout: 60_000 }, async (t) => {
+  const slow = () => new Promise((r) => setTimeout(r, 2_500));
+  const w = world(t, model, async (who, k) => {
+    if (who === ROOT) return k === 0 ? [spawn('child_a')] : [words(`main ${k}`)];
+    if (k > 0) return [words('answer')];
+    await slow();
+    return [lookupBy(model, 'x')];
+  }, { more: { beginMs: 1_000 }, call: () => slow().then(() => 'found') });
+  Object.assign(late, { on: false, held: [], order: [], kinds: [] });
+  const a = await w.open_();
+  await a.send('go');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  assert.deepEqual([w.ran, children(w).length], [['x'], 2]);
+  await a.close();
+});
+
+for (const model of [CODE, CLASSIC]) test(`${model}: a cap with no room for a sub-agent that begins late ends the turn once, in its words, and books what was sent`, { skip, timeout: 60_000 }, async (t) => {
+  let full = false;
+  const w = world(t, model, async (who, k) => (who === ROOT && k === 0 ? [spawn('child_a')] : [words(`${who} ${k}`)]), {
+    admit: async ({ conversation }) => {
+      if (conversation !== undefined) full = true;
+      if (full) throw new Error('the cap of this run is reached');
+    },
+  });
+  hold(t);
+  const a = await w.open_();
+  await a.send('go');
+  await mainRests();
+  release();
+  const end = await a.turnEnd();
+  t.diagnostic(JSON.stringify({ end, asked: w.asked.map((id) => (id ? 'sub-agent' : 'main')), sent: w.bodies.map((one) => one.who), booked: w.booked.length }));
+  assert.equal(end.status, 'failed');
+  assert.match(end.error, /the cap of this run is reached/);
+  assert.equal(w.events.filter((e) => e.type === 'turn_end').length, 1);
+  assert.ok(w.asked.some((id) => id !== undefined), 'the sub-agent asked');
+  assert.deepEqual([children(w).length, w.booked], [0, w.bodies.map(() => undefined)], 'nothing of the sub-agent is sent or booked, and each request of the main thread is booked once');
+  const asked = w.asked.length;
+  await new Promise((r) => setTimeout(r, 1_000));
+  assert.equal(w.asked.length, asked, 'nothing is asked after the end');
+  await a.close();
+});
+
 for (const model of [CODE, CLASSIC]) test(`${model}: a sub-agent given up on that works after all sends no request the host did not admit`, { skip, timeout: 60_000 }, async (t) => {
   // Its call is answered only once it was given up on: whatever it asks next comes after that.
   const w = world(t, model, async (who, k) => (who === ROOT ? (k === 0 ? [spawn('child_a')] : [words('main')]) : k === 0 ? [lookupBy(model, 'x')] : [words('late')]), { more: { beginMs: 1_500 }, call: () => new Promise((r) => setTimeout(r, 3_500, 'found')) });
@@ -106,6 +202,7 @@ for (const model of [CODE, CLASSIC]) test(`${model}: a sub-agent given up on tha
   await a.close();
   t.diagnostic(`requests of the sub-agent: ${children(w).length}`);
   assert.equal(w.asked.length, w.bodies.length, 'each request sent was admitted by the host first');
+  assert.equal(w.booked.length, w.bodies.length, 'and each is booked, once');
   const sent = w.bodies.length;
   await new Promise((r) => setTimeout(r, 500));
   assert.equal(w.bodies.length, sent);
@@ -133,6 +230,9 @@ for (const model of [CODE, CLASSIC]) test(`${model}: a stop before a sub-agent b
 /** The session's log as a crash leaves it before the sub-agent began: `kept` lines of its rollout in it, or nothing of it. */
 const cutLog = async (w, id, whole) => {
   const records = await w.store.read('s1');
+  const turnOf = (one) => (one.data.includes('"task_started"') ? JSON.parse(one.data).payload.turn_id : undefined);
+  // One started with its parent's history has the parent's turn in its own lines, under the parent's id.
+  const others = new Set(records.flatMap(({ data }) => Object.entries(data?.input?.streams ?? {})).flatMap(([name, { entries }]) => (name.startsWith('rollout:') && name !== `rollout:${id}` ? entries.flatMap((one) => turnOf(one) ?? []) : [])));
   let begun = false;
   for (const { data } of records) {
     const streams = data?.input?.streams;
@@ -140,7 +240,7 @@ const cutLog = async (w, id, whole) => {
     if (whole) delete streams['codex.child'];
     const rollout = streams[`rollout:${id}`];
     if (!rollout) continue;
-    const at = whole || begun ? 0 : rollout.entries.findIndex((one) => one.data.includes('"task_started"'));
+    const at = whole || begun ? 0 : rollout.entries.findIndex((one) => turnOf(one) !== undefined && !others.has(turnOf(one)));
     if (at < 0) continue;
     begun = true;
     rollout.entries.length = at;
@@ -149,12 +249,12 @@ const cutLog = async (w, id, whole) => {
   w.store = memorySessionStore();
   await (await w.store.open('s1')).append(records);
 };
-for (const model of [CODE, CLASSIC]) for (const whole of [false, true]) test(`${model}: a sub-agent a crash came before the start of${whole ? ', with nothing of it in the log,' : ''} is named to the main thread, and its work is given once more`, { skip, timeout: 60_000 }, async (t) => {
+for (const model of [CODE, CLASSIC]) for (const [whole, fork] of [[false], [true], [false, 'all']]) test(`${model}: a sub-agent${fork ? ' with its parent\'s history' : ''} a crash came before the start of${whole ? ', with nothing of it in the log,' : ''} is named to the main thread, and its work is given once more`, { skip, timeout: 60_000 }, async (t) => {
   let crashed = false;
   const said = (body) => JSON.stringify(body.input).includes(whole ? 'never began, and there is nothing of them to go on with: /root/child_a.' : 'did not begin the work you last gave them: /root/child_a.');
   const w = world(t, model, async (who, k, body) => {
     if (who !== ROOT) return crashed ? [words('done at last')] : new Promise(() => {});
-    if (!crashed) return k === 0 ? [spawn('child_a')] : [words('main')];
+    if (!crashed) return k === 0 ? [spawn('child_a', fork)] : [words('main')];
     if (said(body) && !w.again) return (w.again = true), [whole ? spawn('child_a') : agent('followup_task', { target: '/root/child_a', message: 'do it now' })];
     return [words('all done')];
   });
@@ -179,5 +279,30 @@ for (const model of [CODE, CLASSIC]) for (const whole of [false, true]) test(`${
   assert.equal(after.length, 1, 'one request of the sub-agent: its work was given once');
   assert.ok(JSON.stringify(w.bodies.at(-1).body.input).includes('done at last'), 'the main thread read its answer');
   assert.equal(w.bodies.filter((one) => one.who === ROOT && said(one.body)).at(-1).body.input.filter((item) => said({ input: [item] })).length, 1, 'told once');
+  await b.close();
+});
+
+for (const model of [CODE, CLASSIC]) test(`${model}: a message left as the runner is lost is not told to the main thread as work not begun`, { skip, timeout: 60_000 }, async (t) => {
+  const w = world(t, model, async (who, k) => (who !== ROOT ? [words('answer')] : ([[spawn('child_a')], [agent('wait_agent', { timeout_ms: 20_000 })], [agent('send_message', { target: 'child_a', message: 'for later' })]][k] ?? [words(`main ${k}`)])));
+  const a = await w.open_();
+  await a.send('go');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  await a.close();
+  // The log without the marks that nothing was to begin, as a crash just before them leaves it.
+  const records = await w.store.read('s1');
+  let given = 0;
+  for (const { data } of records) {
+    const marks = data?.input?.streams?.['codex.child-turn'];
+    if (!marks) continue;
+    given += marks.entries.filter((one) => one.data.given).length;
+    for (const one of marks.entries) if (one.data.told) one.data = { threadId: 'none', turn: 'none', told: true };
+  }
+  assert.equal(given, 2);
+  w.store = memorySessionStore();
+  await (await w.store.open('s1')).append(records);
+  const b = await w.open_();
+  await b.send('again');
+  assert.equal((await b.turnEnd()).status, 'completed');
+  assert.doesNotMatch(JSON.stringify(w.bodies.at(-1).body.input), /did not begin the work|never began/);
   await b.close();
 });

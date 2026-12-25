@@ -101,7 +101,7 @@ function messageIn(raw: string): { from: string; to: string; at: string } | unde
 }
 
 /** The last turn a rollout holds: its id, and how it ended, if it did. */
-function lastTurn(lines: readonly string[]): { id: string; ended?: 'completed' | 'aborted'; at: string } | undefined {
+function lastTurn(lines: readonly string[], not?: ReadonlySet<string>): { id: string; ended?: 'completed' | 'aborted'; at: string } | undefined {
   for (let i = lines.length - 1, ended: 'completed' | 'aborted' | undefined, at = ''; i >= 0; i--) {
     const line = parseLine(lines[i]!);
     if (line?.type !== 'event_msg') continue;
@@ -109,10 +109,19 @@ function lastTurn(lines: readonly string[]): { id: string; ended?: 'completed' |
     if (!ended && (type === 'task_complete' || type === 'turn_aborted')) {
       ended = type === 'task_complete' ? 'completed' : 'aborted';
       at = line.timestamp ?? '';
-    } else if (type === 'task_started') return { id: String(line.payload?.turn_id ?? i), ...(ended ? { ended } : {}), at };
+    } else if (type === 'task_started') {
+      const id = String(line.payload?.turn_id ?? i);
+      return not?.has(id) ? undefined : { id, ...(ended ? { ended } : {}), at };
+    }
   }
   return undefined;
 }
+
+/** The turns `lines` hold. A sub-agent started with its parent's history has the parent's in its own file, first. */
+const turnsIn = (lines: readonly string[]) => new Set(lines.flatMap((raw) => {
+  const line = raw.includes('"task_started"') ? parseLine(raw) : undefined;
+  return line?.type === 'event_msg' && line.payload?.type === 'task_started' ? [String(line.payload.turn_id)] : [];
+}));
 
 /** `ctx` for the sub-agent `id`: its live events say whose they are. */
 export const childContext = (ctx: DriveContext, id: string): DriveContext => Object.create(ctx, { live: { value: (event: object) => ctx.live({ ...event, conversation: id }) } });
@@ -137,7 +146,7 @@ export class Children {
   private readonly said = new Map<string, Promise<void>>();
   private root = '';
   /** The threads whose turn ended and whose parent has not read its answer yet: Codex wakes the parent for it. */
-  private readonly unread = new Set<string>();
+  private readonly unread = new Map<string, number>();
   /** The threads whose running turn took such an answer: Codex writes that down before it asks the model with it. */
   private readonly reading = new Set<string>();
 
@@ -163,6 +172,11 @@ export class Children {
     return this.unread.size + this.reading.size > 0;
   }
 
+  /** No answer is waited for any more: Codex woke nobody for those still unread. */
+  unwoken(): void {
+    this.unread.clear();
+  }
+
   /** A line of the rollout of `thread`: a sub-agent's message it now has, or the end of its turn. */
   readLine(line: string, thread = this.root): void {
     if (this.reading.has(thread) && endsTurn(line)) this.reading.delete(thread);
@@ -173,9 +187,13 @@ export class Children {
     }
     if (this.unread.size === 0) return;
     const message = messageIn(line);
-    for (const id of message ? this.unread : []) {
+    for (const [id, answers] of message ? this.unread : []) {
       const path = this.known.get(id)?.record.agentPath;
-      if (path === message!.from && message!.to === path.slice(0, path.lastIndexOf('/')) && this.unread.delete(id)) this.reading.add(thread);
+      if (path !== message!.from || message!.to !== path.slice(0, path.lastIndexOf('/'))) continue;
+      // One message is one answer: the line of an earlier one may be read only after the sub-agent's next turn has ended.
+      if (answers > 1) this.unread.set(id, answers - 1);
+      else this.unread.delete(id);
+      this.reading.add(thread);
     }
   }
 
@@ -417,7 +435,7 @@ export class Children {
         // Its calls end in the log now (Codex wrote them as aborted): a restart runs none of them. A read that fails has
         // stopped the drive already (synced).
         void this.saved().then(() => this.deps.journal.flush()).catch(() => {});
-      } else this.unread.add(id);
+      } else this.unread.set(id, (this.unread.get(id) ?? 0) + 1);
       this.sayState(id, 'idle', p.turn?.status !== 'completed');
       this.deps.changed();
     } else if (n.method === 'item/agentMessage/delta' && typeof p.delta === 'string') void this.say(id, () => ({ type: 'text', delta: p.delta, conversation: id }));
@@ -534,17 +552,26 @@ export class Children {
       if (message) heard.set(message.from, message.at);
     }
     const out = { cut: [] as Child[], unread: [] as Child[], idle: [] as string[], lost: [] as string[], turns: new Map<string, string>() };
-    // Work given last to each and never begun: the thread has no turn after the one it had then.
+    const ofRoot = turnsIn(rootLines);
+    const inherited = (child: Child) => {
+      const parent = child.record.parent === undefined ? undefined : this.known.get(child.record.parent);
+      return parent ? turnsIn(parent.lines) : ofRoot;
+    };
+    // The calls that only left a message, whether or not that was marked before the session was lost.
+    const messages = new Set([rootLines, ...[...this.known.values()].map((child) => child.lines)].flatMap((lines) => lines.flatMap((raw) => messageCall(raw) ?? [])));
+    // Work given last to each and never begun: the thread has no turn of its own after the one it had then.
     for (const { threadId, turn, given } of new Map(marks.filter((m) => m.given).map((m) => [m.threadId, m])).values()) {
       const child = this.known.get(threadId);
-      if (marked('told', threadId, turn) || lastTurn(child?.lines ?? [])?.id !== given!.last) continue;
+      const theirs = child ? inherited(child) : ofRoot;
+      const last = given!.last !== undefined && theirs.has(given!.last) ? undefined : given!.last;
+      if (messages.has(turn) || marked('told', threadId, turn) || lastTurn(child?.lines ?? [], theirs)?.id !== last) continue;
       // Codex has no thread to go on with for one whose rollout never reached the log.
       (child ? out.idle : out.lost).push(given!.path);
       out.turns.set(threadId, turn);
     }
     for (const child of this.known.values()) {
       const { threadId, parent, agentPath } = child.record;
-      const turn = lastTurn(child.lines);
+      const turn = lastTurn(child.lines, inherited(child));
       if (!turn || out.turns.has(threadId) || marked('told', threadId, turn.id)) continue;
       if (!turn.ended || marked('stopped', threadId, turn.id)) out.cut.push(child);
       else if (turn.ended === 'completed' && parent === undefined && (heard.get(agentPath) ?? '') < turn.at) out.unread.push(child);
