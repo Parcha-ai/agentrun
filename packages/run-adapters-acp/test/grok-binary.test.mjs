@@ -8,10 +8,11 @@ import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rm
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { modelPortFor } from '@parcha/agentrun-kernel';
+import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { ACP_CODES, GROK_MCP_TOOLS, grokAdapter } from '@parcha/agentrun-harness-acp';
 import { fakeAnthropic } from './fake-anthropic.mjs';
-import { scratch, until } from './helpers.mjs';
+import { openSession, scratch, until } from './helpers.mjs';
 
 const INSTALL = process.env.AGENTRUN_TEST_GROK;
 const skip = INSTALL ? false : 'AGENTRUN_TEST_GROK is not set: it names the Grok Build 2.0.25 install these tests run';
@@ -140,6 +141,95 @@ test("a turn that nears its model's window goes on from its model's own summary,
   assert.equal(asked.filter((body) => !body.tools).length, 1, 'one summary asked');
   assert.match(JSON.stringify(asked.at(-1).messages), /THE_SUMMARY/);
   assert.equal(booked, asked.length);
+});
+
+/** Messages to Grok, its context nearly full from the second on until a summary's text is in its input, up to the one after
+ *  its first summary. Each request the origin saw: whether it is a summary's (it offers no tools), which messages and
+ *  answers so far its input lacks, and whether it holds a summary's text. How each turn ended, the tools that ran, and the
+ *  most summaries asked in one message: `summaries` counts them where the origin does not see them all. */
+async function fullConversation(t, { summary, models, summaries }) {
+  const asked = [];
+  const spoken = [];
+  const origin = await fakeAnthropic({
+    step: (body, n) => {
+      const input = JSON.stringify(body.messages);
+      const kind = body.tools ? 'step' : 'summary';
+      asked.push({ kind, lacks: spoken.filter((each) => !input.includes(each)), summed: input.includes('A_SUMMARY') });
+      if (kind === 'summary') return summary(body);
+      spoken.push(`ANSWER_${n}.`);
+      return { text: `ANSWER_${n}.` };
+    },
+    usage: (body) => ({ input_tokens: /SECOND/.test(JSON.stringify(body.messages)) && !/A_SUMMARY/.test(JSON.stringify(body.messages)) ? 190_000 : 20_000, output_tokens: 100 }),
+  });
+  t.after(() => origin.close());
+  const ran = [];
+  const adapter = grokAdapter({ binary: join(INSTALL, 'grok'), runtime: join(INSTALL, 'runtime'), model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, sessionsDir: join(scratch(), 'sessions'), env: { PATH: process.env.PATH, LANG: 'C.UTF-8' } });
+  const echo = { name: 'echo', description: 'Echo the text.', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, replay: 'never', call: async (args) => (ran.push(args), { text: 'ECHO' }) };
+  const { session } = await openSession(t, undefined, { adapter, ...(models ? { models } : {}), tools: [echo], gate: async () => 'allow' });
+  const ends = [];
+  const count = summaries ?? (() => asked.filter(({ kind }) => kind === 'summary').length);
+  let most = 0;
+  for (const say of ['TASK: build the red bridge', 'SECOND', 'THIRD', 'FOURTH', 'FIFTH', 'SIXTH']) {
+    const before = count();
+    spoken.push(say);
+    await session.send(say);
+    const end = await session.turnEnd();
+    ends.push(end.status === 'completed' ? 'completed' : end.error);
+    most = Math.max(most, count() - before);
+    if (end.status !== 'completed' || before > 0) break;
+  }
+  assert.ok(most > 0, 'Grok asked for a summary');
+  t.diagnostic(`${asked.map(({ kind }) => kind).join(' ')} (most in a message: ${most}): ${ends.at(-1).slice(0, 200)}`);
+  return { asked, ends, ran };
+}
+
+const HALF = 'A_SUMMARY of';
+for (const [name, summary] of [
+  ['cut at its output limit', () => ({ text: HALF, stop: 'max_tokens' })],
+  ['stopped on safety part way', () => ({ text: HALF, stop: 'refusal' })],
+  ['ended for another reason', () => ({ text: HALF, stop: 'pause_turn' })],
+  ['broken off', () => ({ events: [{ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 190_000, output_tokens: 1 } } }, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: HALF } }], cut: true })],
+  ['refused by the provider on safety', () => ({ refused: { status: 400, error: { type: 'invalid_request_error', message: 'refused by safety' } } })],
+  ['failed with a 500', () => ({ refused: { status: 500, error: { type: 'api_error', message: 'down' } } })],
+  ['empty', () => ({ text: '' })],
+  ['a call of our tool', () => ({ tool: 'CallMcpTool', input: { server: 'agentrun', toolName: 'echo', description: 'Echo', arguments: { text: 'x' } } })],
+  ['a call of a tool not ours', () => ({ tool: 'Shell', input: { command: 'id' } })],
+]) test(`a summary that comes back ${name}: Grok goes on with its conversation whole and runs nothing`, async (t) => {
+  const { asked, ends, ran } = await fullConversation(t, { summary });
+  assert.ok(ends.every((end) => end === 'completed'), ends.join(' | '));
+  for (const [n, { kind, lacks, summed }] of asked.entries()) if (kind === 'step') assert.deepEqual([lacks, summed], [[], false], `step ${n + 1} holds the whole conversation`);
+  assert.deepEqual(ran, []);
+});
+
+test("a summary the cap has no room for is refused, unsent and unbooked: Grok goes on with its conversation whole while a step fits, else its turn ends at the step the cap refuses", async (t) => {
+  for (const { atStep, fits } of [{ atStep: 10, fits: true }, { atStep: 0.6, fits: false }]) {
+    const booked = [];
+    const asks = [];
+    const refused = [];
+    let cap = 10;
+    const booking = await modelPortFor(await memorySessionStore().open('s1'), {
+      key: 's1',
+      beforeRequest: beforeRequestOf({ capUsd: () => cap, modelOf: (id) => ({ id, api: 'anthropic-messages', price: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }, outputCeiling: 128_000, reasoning: true }) }),
+      onEvent: (event) => { if (event.type === 'request_end') booked.push(event.usage.usd); },
+    });
+    const models = { ...booking.models, beforeRequest: (request) => {
+      const summary = request.unanswered === true;
+      asks.push(summary ? 'summary' : 'step');
+      // The two answers so far cost $0.63.
+      cap = summary ? 0.6 : asks.includes('summary') ? atStep : 10;
+      return booking.models.beforeRequest(request).catch((error) => { refused.push([asks.at(-1), error.message]); throw error; });
+    } };
+    const { asked, ends } = await fullConversation(t, { summary: () => ({ text: 'A_SUMMARY' }), models, summaries: () => asks.filter((kind) => kind === 'summary').length });
+    assert.ok(asked.every(({ kind, lacks }) => kind === 'step' && lacks.length === 0), 'no summary sent, and each step holds the whole conversation');
+    assert.equal(booked.length, asked.length, 'what was sent is booked, and nothing else');
+    t.diagnostic(asks.join(' '));
+    if (fits) assert.ok(ends.every((end) => end === 'completed'), ends.join(' | '));
+    else {
+      // The host words such an end from the step's refusal (parkOf), not from what Grok says of it.
+      assert.notEqual(ends.at(-1), 'completed');
+      assert.match(refused.find(([kind]) => kind === 'step')[1], /spend_cap_reached .*Raise the cap/);
+    }
+  }
 });
 
 /** What a project would plant in Grok's work folder: rules, an agent file under our agent's name, an MCP server and a
