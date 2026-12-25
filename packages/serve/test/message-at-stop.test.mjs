@@ -243,12 +243,15 @@ const CUTS = {
   "take-back": { cuts: (writes) => writes.some((one) => one.type === "submission" && one.value?.status === "unanswered" && one.value.entry === undefined), written: true },
 };
 
-/** pi's turn ends with a message waiting in it (`ends`: it fails, is answered, or a person's stop or cancel), and each runner in turn
+/** The requests a turn makes before a refusal ends it: Claude Code asks a refused one three times more by itself. */
+const FAILS = { "claude-agent": 4 };
+
+/** A turn (pi's, or `harness`'s) ends with a message waiting in it (`ends`: it fails, is answered, or a person's stop or cancel), and each runner in turn
  *  is lost where `cut` says, before the run's end is written. `message`: none, one for that turn alone, or a free one.
  *  `more`: that many others behind it. `behind`: another message sent after the Stop. `gap`: one sent while no runner is there. Then the run rests, and a
  *  stopped one is sent "Go on." and the waiting
  *  message's words again. */
-async function cutPlay(t, { ends, cut, message, behind = false, gap = false, more = 0 }) {
+async function cutPlay(t, { ends, cut, message, behind = false, gap = false, more = 0, harness = "pi" }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-at-stop-"));
   const opened = await stores({ runners: cut.length + 1 });
   const { server } = opened;
@@ -258,11 +261,12 @@ async function cutPlay(t, { ends, cut, message, behind = false, gap = false, mor
     await release(opened);
     rmSync(dir, { recursive: true, force: true });
   });
-  const llm = await model(t, [ends === "failed" ? "fail" : ends === "answered" ? "text" : "silent"]);
+  const llm = await model(t, ends === "failed" ? Array(FAILS[harness] ?? 1).fill("fail") : [ends === "answered" ? "text" : "silent"]);
+  if (harness !== "pi") await linkHarnesses(dir);
   let released = 0;
   let made = 0;
-  await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness: "pi", tools: ["read"] } });
-  await server.runs.create({ id: RUN, agentId: "agent-2", revisionId: "rev-2" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness: "pi", model: PROGRAMS.pi.model, max_cost_usd: 5 } });
+  await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness, tools: ["read"] } });
+  await server.runs.create({ id: RUN, agentId: "agent-2", revisionId: "rev-2" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness, model: PROGRAMS[harness].model, ...(harness === "pi" ? { max_cost_usd: 5 } : {}) } });
   await server.flush?.();
   let lostLast = 0;
   const startOne = (n) => {
@@ -275,11 +279,11 @@ async function cutPlay(t, { ends, cut, message, behind = false, gap = false, mor
       startOne(n + 1);
     };
     const deps = {
-      env: { [DATA_ENV]: dir }, data: dir, store, sealKey: Buffer.alloc(32, 7), journal: (claim) => store.journal(claim),
+      env: { ...PROGRAMS[harness].env(llm.url), [DATA_ENV]: dir }, data: dir, store, sealKey: Buffer.alloc(32, 7), journal: (claim) => store.journal(claim),
       routeOf: async () => ({ model: "faux-1", provider: { api: "anthropic-messages", origin: llm.url, credential: () => `routecredential${"r".repeat(12)}` }, fetch: globalThis.fetch, price: () => 0.1, cost: { input: 0, output: 50, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 1_000 }),
       computerForClaim: async () => (made++, { release: async () => void released++ }),
     };
-    const loop = createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => PROGRAMS.pi.spec(given, run, deps, claim)) : undefined) });
+    const loop = createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === harness ? createAdapterLoop((claim, run) => PROGRAMS[harness].spec(given, run, deps, claim)) : undefined) });
     // The journal the loop itself writes: the runner hands it over.
     const createLoop = (given) => loop(at ? { ...given, journal: (claim) => lostAt(given.journal(claim), at.cuts, lose, at.written) } : given);
     runners.push(startRunner({ store, name: `runner-${n}`, leaseMs: 10_000, renewEveryMs: 1_000, stopMarginMs: 2_000, createLoop }));
@@ -323,9 +327,9 @@ async function cutPlay(t, { ends, cut, message, behind = false, gap = false, mor
     later.push({ end: end.state, words: last.split(WORDS).length - 1, last: last.includes("Go on."), booked: await booked(), sent: llm.seen.length });
   }
   // An exact figure of the clock is no part of what two rows compare.
-  t.diagnostic(`pi ${JSON.stringify({ ends, cut, message, behind, restMs, made, released, ...rest, later })}`);
+  t.diagnostic(`${harness} ${JSON.stringify({ ends, cut, message, behind, restMs, made, released, ...rest, later })}`);
   // A failed run is over for good: no later message can carry the named one along.
-  if (ends === "failed") await assert.rejects(server.runs.reopen(RUN, { kind: "steer", body: { text: "Go on.", message_id: "m-next" } }), { name: "RunFinal" });
+  if (end.state === "failed") await assert.rejects(server.runs.reopen(RUN, { kind: "steer", body: { text: "Go on.", message_id: "m-next" } }), { name: "RunFinal" });
   // The next runner waits out the lost one's claim (10 s), then the run rests by itself.
   if (lostLast) assert.ok(restMs < 30_000, `the run rests within 30 s of its last lost runner: ${restMs} ms`);
   assert.equal(released, made, "no computer is still held after the end");
@@ -480,6 +484,16 @@ async function wokenPlay(t, { lost, fails }) {
   t.diagnostic(`pi woken ${JSON.stringify({ lost, fails, runners: runners.length, ...seen })}`);
   if (lost) assert.equal(runners.length, 2, "the runner was lost");
   return seen;
+}
+
+// The other programs' turn fails with a message waiting in it, and the runner is lost as it writes the run's end.
+for (const harness of Object.keys(PROGRAMS).filter((one) => one !== "pi")) for (const message of ["alone", "free"]) {
+  test(`${harness}: the turn failed, the message ${message}, its runner lost at the end: the message is asked once, or named`, { timeout: 180_000 }, async (t) => {
+    const seen = await cutPlay(t, { harness, ends: "failed", cut: ["end"], message });
+    assert.deepEqual(seen.bodies.slice(0, FAILS[harness] ?? 1), Array(FAILS[harness] ?? 1).fill(0), "no request of the failed turn held it");
+    assert.equal(seen.booked, seen.bodies.length, "each request booked once");
+    assert.equal(seen.bodies.filter((one) => one > 0).length + seen.named.length, 1, `in one request, or named as refused: ${JSON.stringify(seen)}`);
+  });
 }
 
 // A turn of pi's is over, and its runner is lost before the run's end is written: the next one writes that end. The
