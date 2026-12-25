@@ -118,7 +118,7 @@ export type RunUsageLine = {
   absorbed?: Absorbed;
   /** On a `cut_unpriced` line: what the run's cap held for its calls, the sum of their holds. On a `tokens` line whose cost
    *  is unknown (`runusage/13`): what the cap counts for the requests its `unpriced` counts (heldForUnpriced). Null when
-   *  one was held at none (a run with no cap). Shown beside the line, never its cost: a hold is no charge. */
+   *  one was held at none (a run with no cap, or a CLI's requests that went past its proxy). Shown beside the line, never its cost: a hold is no charge. */
   held_usd?: number | null;
   /** On `tools`: its charges were sent on the run's own model key (a fal job through the model gateway, fal-gateway.ts),
    *  whose gateway bills that key for them beside its model requests: booked on the run's ledger and in `total` and
@@ -1497,13 +1497,13 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
 /** A CLI run whose model answered with no request booked (unbookedCli: its model requests went past its proxy) as its
  *  lines say it (runusage/11): what was booked, its paid calls and its computers' time, as for any run, and one `tokens`
  *  line for its model whose cost is unknown, one charge with no price (`usd` null, `so_far_usd` 0, `unpriced` 1), as its
- *  usage row says it. The total is unknown with it, beside what is known. Before, the run had no lines (`not_booked`), so
+ *  usage row says it. The cap held nothing for it (`held_usd` null). The total is unknown with it, beside what is known. Before, the run had no lines (`not_booked`), so
  *  a host waited on a figure for the calls and time that would never come. */
 function unbookedModelLine(booked: { lines: RunUsageLine[]; total: CostWords }, launch: Pick<RunLaunch, "model"> | undefined): { lines: RunUsageLine[]; total: CostWords } {
   const model = launch?.model?.modelId ?? null;
   const upstream = upstreamOf(model, launch);
   const chargedBy = chargedByOf(model, upstream, undefined, launch);
-  const line: RunUsageLine = { meter: "tokens", model, provider: upstream, charged_by: chargedBy?.provider ?? null, ...(chargedBy?.fallback ? { charged_by_fallback: true as const } : {}), quantity: null, unit: "token", basis: "unpriced", attempt: null, billable: true, usd: null, so_far_usd: 0, unpriced: 1, requests: 0 };
+  const line: RunUsageLine = { meter: "tokens", model, provider: upstream, charged_by: chargedBy?.provider ?? null, ...(chargedBy?.fallback ? { charged_by_fallback: true as const } : {}), quantity: null, unit: "token", basis: "unpriced", attempt: null, billable: true, usd: null, so_far_usd: 0, unpriced: 1, held_usd: null, requests: 0 };
   return { lines: [line, ...booked.lines], total: costWordsOf([usageParts(booked.total)], 1) };
 }
 

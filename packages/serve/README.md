@@ -8729,7 +8729,7 @@ absorbed. While the run is at work a call still out stays on its provider's line
 A model request can end with no figure too: its provider broke the answer off, or answered and reported no usage. Its
 `tokens` line stays billable, with `usd: null`, the known part in `so_far_usd` and the request in `unpriced`, and says
 `held_usd` (`runusage/13`): what the run's cap counts for the requests in `unpriced`, summed, null when one was held at
-none. `so_far_usd` and `held_usd` together are what the cap counts for the line. It is never a cost, and the run's
+none (a run with no cap, or a model whose requests were never metered). `so_far_usd` and `held_usd` together are what the cap counts for the line. It is never a cost, and the run's
 `billable_usd` stays null. A price that comes later is in `so_far_usd` or `usd`, and no longer in `held_usd`.
 
 The attempts live in the store's `run_attempts` table: one row per claim, written in the claim's own transaction. Each
