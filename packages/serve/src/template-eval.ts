@@ -2332,7 +2332,7 @@ async function ranOnce(ctx: Ctx, one: EvalCase, n: number, fakes: readonly Fake[
   const { api, options } = ctx;
   const stopped = () => options.signal?.throwIfAborted();
   const ended = await waitRun(api, runId, Date.now() + (options.runTimeoutMs ?? RUN_TIMEOUT_MS), options.signal, options.queueTimeoutMs);
-  const view = expectOk(`reading run ${runId}`, await api("GET", `/runs/${runId}`));
+  const view = await readWhole(api, runId, `reading run ${runId}`, options.signal);
   // A run that waits on a person (a question, an approval, its cap) is graded as it stands, then cancelled.
   await settle(ctx, runId, ended.status);
   // Its metrics once it has ended (a cancelled run's end writes them too), before the eval's server can go.
@@ -2402,12 +2402,25 @@ async function ranOnce(ctx: Ctx, one: EvalCase, n: number, fakes: readonly Fake[
   return { ...base, pass: graded && graders.every((g) => g.pass), ...(error ? { error } : {}), graders };
 }
 
+/** A run's read with its words: one whose words can't be shown yet is read again while the server asks for it, and is
+ *  then an error, never graded as a run that gave no answer. */
+export async function readWhole(api: Api, runId: string, what: string, signal?: AbortSignal): Promise<Json> {
+  for (;;) {
+    const view = expectOk(what, await api("GET", `/runs/${runId}`));
+    const unshown = isObject(view.text_not_ready) ? view.text_not_ready : undefined;
+    if (!unshown || view.status === "input_required") return view;
+    if (!(Number(view.poll_after_ms) > 0)) throw new ApiFailure(`${what}: ${String(unshown.message)}`);
+    signal?.throwIfAborted();
+    await sleep(Math.max(1_000, Number(unshown.retry_after_ms)));
+  }
+}
+
 /** An llm grader's verdict: a run of the grader agent on the rubric and the run, its answer read as {pass, reason}. */
 async function gradeLlm(ctx: Ctx, agentId: string, input: string): Promise<{ pass: boolean; reason: string; cost_usd: number | null; run_id?: string }> {
   const { api, options } = ctx;
   const runId = await startRun(ctx, agentId, { input: { content: input } }, "starting a grader run");
   const ended = await waitRun(api, runId, Date.now() + (options.runTimeoutMs ?? RUN_TIMEOUT_MS), options.signal, options.queueTimeoutMs);
-  const view = expectOk(`reading grader run ${runId}`, await api("GET", `/runs/${runId}`));
+  const view = await readWhole(api, runId, `reading grader run ${runId}`, options.signal);
   await settle(ctx, runId, ended.status);
   options.signal?.throwIfAborted();
   const cost = costOf(view);

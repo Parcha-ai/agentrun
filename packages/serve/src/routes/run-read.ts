@@ -110,7 +110,7 @@ export function runReadRoutes({
   };
   /** runRead for GET /runs/{id}: a run refused for its cut time after time answers without its words (`text_not_ready`). */
   const runReadInTime = (runId: string, origin: string, from: ReadSources = readSources): Promise<Record<string, unknown> | undefined> =>
-    readClock.read(runId, () => runRead(runId, origin, from), async () => runOf(await runNotReadyOverStore(from.store, runId, runReadDepsFor(origin, from)), runId, from));
+    readClock.read(runId, () => runRead(runId, origin, from), async (askAgain) => runOf(await runNotReadyOverStore(from.store, runId, runReadDepsFor(origin, from), askAgain), runId, from));
   /** The run's view with what this route adds to it. */
   const runOf = async (read: Awaited<ReturnType<typeof runViewOverStore>>, runId: string, from: ReadSources): Promise<Record<string, unknown> | undefined> => {
     if (!read) return undefined;
@@ -166,7 +166,7 @@ export function runReadRoutes({
           const budgetCut = ended ? cut : cut.admission ?? cut;
           const current = Date.now() < Date.parse(budgetCut.validUntil) ? budgetCut : { ...cut, admission: undefined, complete: false };
           // A terminal answer is still readable while its fal cost is unknown. Report no budget from a partial cut.
-          const budget = ended && run.poll_after_ms === 0 && current.falCostUnknown
+          const budget = ended && (run.poll_after_ms === 0 || run.text_not_ready !== undefined) && current.falCostUnknown
             ? { host_scope: current.hostScope, turn_budget_unavailable: {
                 reason: "fal_cost_unknown", turn_id: current.turnId, usage_sequence: current.sequence,
               } }

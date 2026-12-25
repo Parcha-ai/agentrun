@@ -260,3 +260,12 @@ describe("Race: the runs one race:<label> label groups, side by side", () => {
     expect(host.querySelector("[data-race-lane='r1']")).toBeTruthy();
   });
 });
+
+describe("Race, a lane whose words can't be shown yet", () => {
+  it("says so in the lane, never that it gave no answer", async () => {
+    const message = "The run finished. Its answer can't be shown yet.";
+    const lane = { ...run("r1", { race: "bench", lane: "1" }, "completed"), text_not_ready: { retry_after_ms: 5000, message } } as Run;
+    const host = await render(server([lane]).v2);
+    expect(host.querySelector("[data-race-lane='r1'] [data-lane-unshown]")?.textContent).toContain(message);
+  });
+});

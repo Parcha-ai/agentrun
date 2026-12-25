@@ -371,7 +371,7 @@ export function clientFile(s: Suggestion, repo: string, commit: string): NewFile
       ? [
           `export type ${input} = {\n${s.agent.inputs.map((f) => `  /** ${oneLine(f.description)} */\n  ${f.name}${f.required ? "" : "?"}: ${tsType(f)};`).join("\n")}\n};`,
           `export type ${answer} = {\n${s.agent.output.map((f) => `  /** ${oneLine(f.description)} */\n  ${f.name}: ${tsType(f)};`).join("\n")}\n};`,
-          "type Run = { run_id: string; status: string; result?: { output?: unknown } | null; error?: { message?: string } | null };",
+          "type Run = { run_id: string; status: string; result?: { output?: unknown } | null; error?: { message?: string } | null; poll_after_ms?: number; text_not_ready?: { retry_after_ms: number; message: string } };",
         ].join("\n\n")
       : [
           `/** @typedef {{ ${s.agent.inputs.map((f) => `${f.name}${f.required ? "" : "?"}: ${tsType(f)}`).join(", ")} }} ${input} */`,
@@ -408,7 +408,8 @@ ${cjs ? "async function" : "export async function"} ${fn}(input${t(`: ${input}`)
   if (!started.ok) throw new Error(\`AgentRun did not start the ${s.key} agent (HTTP \${started.status}): \${await started.text()}\`);
   let run = (await started.json())${t(" as Run")};
   const until = Date.now() + (options.timeoutMs ?? 300_000);
-  while (!ENDED.includes(run.status)) {
+  // An ended run whose words can't be shown yet is read again while the server asks for it.
+  while (!ENDED.includes(run.status) || (run.text_not_ready && (run.poll_after_ms ?? 0) > 0)) {
     if (Date.now() > until) throw new Error(\`The ${s.key} agent's run \${run.run_id} did not end in time.\`);
     await new Promise((resolve) => setTimeout(resolve, 1_500));
     const read = await fetch(\`\${base}/runs/\${encodeURIComponent(run.run_id)}\`, { headers, signal: options.signal, redirect: "manual" });

@@ -566,9 +566,12 @@ const ATTEMPT_FIELDS = {
 };
 /** On a read that answers before the run's cut is made: when to read it again. */
 const TEXT_NOT_READY: Json = {
-  type: "object", additionalProperties: false, required: ["retry_after_ms"],
-  properties: { retry_after_ms: { type: "integer", minimum: 0, description: "How long to wait before the next read." } },
-  description: "Present only while the run's words can't be shown yet: this server cuts them of the secrets the run holds first, and that has not finished. Every word of the run is empty or withheld in this answer, `result` is null whatever the run's status, and `status`, `state`, the times, the cost and an error's `code` are as always. Read again after `retry_after_ms`: the first read without this field is whole.",
+  type: "object", additionalProperties: false, required: ["retry_after_ms", "message"],
+  properties: {
+    retry_after_ms: { type: "integer", minimum: 0, description: "How long to wait before the next read." },
+    message: { type: "string", description: "What can't be shown yet, in a fixed sentence of this server's for a person to read." },
+  },
+  description: "Present only while the run's words can't be shown yet: this server cuts them of the secrets the run holds first, and that has not finished. Every word of the run is empty or withheld in this answer, `result` is null whatever the run's status, and `status`, `state`, the times, the cost and an error's `code` are as always. Read again after `retry_after_ms`: the first read without this field is whole. A finished run's `poll_after_ms` is above 0 for the first 10 minutes of such reads and 0 after them, so a caller that polls until 0 stops: this field beside it still says that the answer could not be shown, never that there is none.",
   "x-agentrun-serve": "textnotready/1",
 };
 const NAMES_NOT_READY: Json = { type: "array", items: { type: "string" }, description: "Beside `text_not_ready`: the fields of this record whose value is withheld for now, so null there says nothing of the value: it is not known yet, never absent or free. Absent when none is.", "x-agentrun-serve": "textnotready/1" };

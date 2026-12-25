@@ -17,6 +17,7 @@ import { costOf, headerStatus, type RunGraph, usd } from "@/workflow-ui/lib/runG
 import { latest } from "@/lib/viewing";
 import { useLearningSettle } from "@/lib/useLearningSettle";
 import type { ApiError, GradeBody, Run, RunFile, TimelineRow } from "@/lib/v2";
+import { useWordsReread } from "@/lib/useWordsReread";
 
 const graphCostText = (g: RunGraph) => { const c = costOf(g); return `${usd(c.usd)}${c.unknown ? ` + ${c.unknown} unknown` : ""}`; };
 
@@ -93,6 +94,8 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
     }
   };
   useLearningSettle(run, () => refresh(), () => completeReadback("restart"));
+  // Its timeline may have been refused for as long as its words were, so it is followed anew once they can be shown.
+  useWordsReread(run, () => refresh(), () => { setError(null); restartFollow(); });
   useEffect(() => { void refresh(); }, [runId]); // eslint-disable-line react-hooks/exhaustive-deps
   // Back after the server was away (a restart): the run and its files are read again, as the run may have moved on
   // meanwhile; the timeline's own read, which waited, carries on from its cursor.

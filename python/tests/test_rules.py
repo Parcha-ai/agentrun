@@ -385,6 +385,27 @@ class Rules(unittest.TestCase):
         self.assertEqual(client.runs.wait("r1", timeout=5).get("completed_turn"), "4.1234")
         self.assertEqual(reads, 2)
 
+    def test_runs_wait_returns_a_finished_run_whose_words_never_come_marked_and_one_whose_words_come_whole(self) -> None:
+        said = {"retry_after_ms": 10, "message": "The run finished. Its answer can't be shown yet."}
+        refused = json_answer(503, {"error": {"code": "unavailable", "message": "Read it again.", "retryable": True, "details": {"retry_after_ms": 10}}})
+        unshown = {"run_id": "r1", "status": "completed", "result": None, "poll_after_ms": 5000, "text_not_ready": said}
+        whole = {"run_id": "r1", "status": "completed", "result": {"final_answer": "Done."}, "poll_after_ms": 0}
+        for timeline_refused in (False, True):
+            for comes in (None, 4):
+                with self.subTest(timeline_refused=timeline_refused, comes=comes), mock.patch("agentrun._live.WORDS_WAIT", 0.5 if comes is None else 60.0):
+                    reads = 0
+
+                    def answer(request: Request, reply: Reply) -> Any:
+                        nonlocal reads
+                        if request.url.startswith("/v2/runs/r1/timeline"):
+                            return refused if timeline_refused else json_answer(200, page(status="completed", final=True))
+                        reads += 1
+                        return json_answer(200, whole if comes is not None and reads >= comes else unshown)
+
+                    client = AgentRun(base_url=Listener(self, answer).base, api_key=KEY, max_retries=0)
+                    self.assertEqual(client.runs.wait("r1", timeout=60), unshown if comes is None else whole)
+                    self.assertGreaterEqual(reads, 2)
+
     def test_runs_wait_long_polls_the_timeline_tries_a_gateways_502_again_returns_a_run_waiting_on_a_person_and_past_its_timeout_raises_with_the_run_as_it_is(self) -> None:
         # r1 ends on the server's say-so, never the clock's: its first timeline request is a gateway's 502, tried again, then
         # one more page says it still works, and the fourth request's page says it ended. So the polls are counted by what

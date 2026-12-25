@@ -17,6 +17,7 @@ import { compareHref, MIN_COMPARED } from "@/lib/traceCompare";
 import { cn } from "@/lib/utils";
 import type { Run, TimelineRow } from "@/lib/v2";
 import { latest, pause, TRIES_MS } from "@/lib/viewing";
+import { useWordsReread } from "@/lib/useWordsReread";
 
 /** How many of a lane's newest steps show; older ones fold behind "N earlier steps", so no lane grows a scroller. */
 const LANE_STEPS = 4;
@@ -155,6 +156,7 @@ export function RaceLane({ v2, first, now, answer: pinAnswer = true, onRun }: { 
     }).catch((e) => { if (!ctl.signal.aborted) setFailed(e); });
     return () => ctl.abort();
   }, [first.run_id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useWordsReread(run, () => readRun());
   const ended = runEnded(run.status);
   const stats = laneStats(run, rows, pageCost, now);
   const harness = run.labels?.harness, model = run.labels?.model;
@@ -199,6 +201,7 @@ export function RaceLane({ v2, first, now, answer: pinAnswer = true, onRun }: { 
           <ApprovalCard key={pending.id} compact pending={pending} onAnswer={(decision, note, confirmed) => answer(pending.id, decision, note, confirmed)} />
         </div>
       )}
+      {run.text_not_ready && !pending && <p role="status" data-lane-unshown className="border-b px-4 py-3 text-body text-muted-foreground">{run.text_not_ready.message}</p>}
       {pinAnswer && ended && run.result?.final_answer?.trim() && (
         <div data-lane-answer className="border-b px-4 py-3">
           <p className="caps mb-1 text-label text-muted-foreground">Final answer</p>

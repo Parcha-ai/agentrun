@@ -1504,7 +1504,7 @@ test("a usage read before the run's cut is made serves every figure, and a name 
   const whole = await runUsageOverStore(served, "run_1");
   const read = await usageNotReady({ serverSecrets: () => [] }, served, "run_1", names);
   assert.equal(JSON.stringify(read).includes(said), false, "no name of the run's own");
-  assert.deepEqual(read.text_not_ready, { retry_after_ms: 5000 });
+  assert.deepEqual(read.text_not_ready, { retry_after_ms: 5000, message: "The run's words can't be shown yet." });
   assert.deepEqual(read.total, whole.total);
   const NAMES = ["model", "provider", "charged_by", "gpu_type"];
   whole.lines.forEach((line, at) => {
@@ -1519,6 +1519,12 @@ test("a usage read before the run's cut is made serves every figure, and a name 
   assert.equal(read.lines.some((line) => line.meter === "tokens" && line.model === "anthropic/claude-sonnet-5-5"), true);
   const [session] = read.browser_sessions;
   assert.deepEqual([session.provider, session.tag, session.provider_session_id], ["browserbase", null, null]);
+  assert.deepEqual([session.started_at, session.ended_at], ["2026-11-19T10:00:00.000Z", "2026-11-19T10:01:00.000Z"], "a time is no word of the run's");
+  const figures = ({ started_at, ended_at, seconds, quantity, usd, meter }) => ({ started_at, ended_at, seconds, quantity, usd, meter });
+  assert.deepEqual(read.browser_sessions.map(figures), whole.browser_sessions.map(figures), "what a session is booked by is unchanged");
+  const odd = snapshotStore(ended(), { entries: [...keys(), e(0, "agentrun.browser_session_ended", { tag: "t", provider: "browserbase", provider_session_id: "s", started_at: `2026-11-19 ${said}`, ended_at: "2026-11-19", release_reason: "run_end" })] }).store;
+  const [oddly] = (await usageNotReady({ serverSecrets: () => [] }, new Proxy(odd, { get: (target, key) => (key === "runs" ? { get: async () => ended(), launch: async () => { throw new StoreLaunchMissing("run_1"); } } : key === "commands" ? async () => [] : target[key]) }), "run_1", names)).browser_sessions;
+  assert.deepEqual([oddly.started_at, oddly.ended_at], [null, null], "only a whole time as this server writes one is served");
   const [first, second] = read.computer_intervals;
   assert.deepEqual([first.provider, first.provider_id, first.kind, first.gpu, first.names_not_ready], ["e2b", null, "sandbox", { type: null, count: 2 }, ["provider_id", "gpu.type"]]);
   assert.deepEqual([second.kind, second.names_not_ready], [null, ["provider_id"]], "a name that isn't there is not said to be withheld");

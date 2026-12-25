@@ -1270,6 +1270,7 @@ export interface components {
     }[];
     text_not_ready?: {
       retry_after_ms: number;
+      message: string;
     };
     approvals?: "ask" | "never";
     last_progress_at?: string | null;
@@ -4850,6 +4851,7 @@ export interface operations {
       ended_at: string | null;
       text_not_ready?: {
         retry_after_ms: number;
+        message: string;
       };
       currency: "USD";
       total: {

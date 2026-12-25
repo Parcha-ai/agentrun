@@ -56,6 +56,7 @@ import {
   freeOf,
   NOT_READY_TITLE,
   NOT_READY_WORDS,
+  notReadyMessage,
   pendingWithoutWords,
   stopAsked,
   usersOf,
@@ -1372,13 +1373,15 @@ export async function runViewOverStore(store: Store, runId: string, deps: ViewDe
 
 /** runViewOverStore's answer for a run whose cut is not made yet (not-ready.ts): read with no cut at all, so every field
  *  the cut touches is withheld, with the error's code and the kind of what the run waits on kept, and `text_not_ready`. A
- *  run withheld because what it was handed can't be read back is served so, as on every read: it has no words to wait for. */
-export async function runNotReadyOverStore(store: Store, runId: string, deps: ViewDeps): Promise<{ view: Record<string, unknown>; withheld: true; absorbedAtWork?: number | null; checked?: CheckedReceipts } | undefined> {
+ *  run withheld because what it was handed can't be read back is served so, as on every read: it has no words to wait for.
+ *  `askAgain`: whether a finished run's `poll_after_ms` asks its caller back for the words, as a run still settling does. */
+export async function runNotReadyOverStore(store: Store, runId: string, deps: ViewDeps, askAgain = true): Promise<{ view: Record<string, unknown>; withheld: true; absorbedAtWork?: number | null; checked?: CheckedReceipts } | undefined> {
   const run = await storeRunOf(store, runId, deps, false, true, false, "unreadable");
   if (!run) return undefined;
   const notReady = !(await handedUnreadable(deps, store, runId));
   const view = await viewOfRun(store, runId, deps, run, { withheld: true, notReady });
-  return { view: notReady ? { ...view, text_not_ready: { retry_after_ms: CUT_RETRY_MS } } : view, withheld: true, ...(run.checked && { checked: run.checked }),
+  const asked = askAgain && view.poll_after_ms === 0 ? { poll_after_ms: CUT_RETRY_MS } : {};
+  return { view: notReady ? { ...view, ...asked, text_not_ready: { retry_after_ms: CUT_RETRY_MS, message: notReadyMessage(view.status) } } : view, withheld: true, ...(run.checked && { checked: run.checked }),
     ...(run.absorbedAtWork === undefined ? {} : { absorbedAtWork: run.absorbedAtWork }) };
 }
 

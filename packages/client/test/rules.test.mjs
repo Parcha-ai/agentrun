@@ -2,6 +2,7 @@
 // its own origin, never into a message; a key or an argument that would be wrong on the wire is refused before any
 // request; a secret body's values are cut from the answer as JSON values; only what may be tried again is; a wait ends
 // by its timeout; a dropped stream resumes where it left off; a download comes back byte for byte.
+import { fastClock } from "./fast-clock.mjs";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
@@ -272,6 +273,46 @@ test("runs.wait rechecks a completed run still looking back after the final page
   const client = new AgentRun({ baseUrl: server.base, apiKey: KEY });
   assert.equal((await client.runs.wait("r1", { timeoutMs: 5000 })).completed_turn, "4.1234");
   assert.equal(reads, 2);
+});
+
+const SAID = { retry_after_ms: 5000, message: "The run finished. Its answer can't be shown yet." };
+const refusedWords = () => json(503, { error: { code: "unavailable", message: "Read it again.", retryable: true, details: { retry_after_ms: 5000 } } }, { "retry-after": "5" });
+
+/** `runs.wait` of a run that finished, on a clock 600 times faster: its answers by the minute since the first request, and how long it waited. */
+async function waited(t, { timeline = () => json(200, page({ status: "completed", final: true })), run }) {
+  t.after(fastClock(600));
+  let began;
+  const minute = () => (Date.now() - (began ??= Date.now())) / 60_000;
+  const server = await listener(t, (req) => (req.url.startsWith("/v2/runs/r1/timeline") ? timeline(minute()) : run(minute())));
+  const at = Date.now();
+  const answer = await new AgentRun({ baseUrl: server.base, apiKey: KEY }).runs.wait("r1");
+  return { answer, minutes: (Date.now() - at) / 60_000 };
+}
+const unshownRun = (fields) => json(200, { run_id: "r1", status: "completed", result: null, poll_after_ms: 5000, text_not_ready: SAID, ...fields });
+
+test("runs.wait on a run whose words never come returns it after 10 minutes, marked, its timeline read or refused, a restart between or not", async (t) => {
+  for (const [name, server] of Object.entries({
+    "timeline read": { run: () => unshownRun() },
+    "timeline refused as long": { timeline: refusedWords, run: (minute) => (minute < 1 ? refusedWords() : unshownRun()) },
+    // A restarted server asks its readers back anew; this wait's own 10 minutes go on.
+    "a restart in minute 6": { timeline: refusedWords, run: (minute) => (minute < 1 || (minute > 6 && minute < 7) ? refusedWords() : unshownRun()) },
+    "failed": { run: () => unshownRun({ status: "failed" }) },
+  })) {
+    await t.test(name, async (t) => {
+      const { answer, minutes } = await waited(t, server);
+      assert.deepEqual([answer.result, answer.text_not_ready], [null, SAID]);
+      assert.ok(minutes >= 9.9 && minutes < 14, `${minutes} minutes`);
+    });
+  }
+});
+
+test("runs.wait returns a run's words when they come in minute 5, whole", async (t) => {
+  const { answer, minutes } = await waited(t, {
+    timeline: (minute) => (minute < 5 ? refusedWords() : json(200, page({ status: "completed", final: true }))),
+    run: (minute) => (minute < 5 ? unshownRun() : json(200, { run_id: "r1", status: "completed", result: { final_answer: "Done." }, poll_after_ms: 0 })),
+  });
+  assert.deepEqual(answer, { run_id: "r1", status: "completed", result: { final_answer: "Done." }, poll_after_ms: 0 });
+  assert.ok(minutes >= 4.9 && minutes < 9, `${minutes} minutes`);
 });
 
 test("runs.wait long-polls the timeline, tries a gateway's 502 again, returns a run waiting on a person, and past its timeout throws with the run as it is", async (t) => {

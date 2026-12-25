@@ -22,6 +22,7 @@ TERMINAL = frozenset({"completed", "failed", "cancelled"})
 PERSON = frozenset({"input_required", "paused"})
 MAX_WAIT_MS = 25_000  # the route's wait_ms maximum
 IDLE = 45.0  # three of the stream's 15 s keepalives missed: the connection is gone
+WORDS_WAIT = 600.0  # how long a wait asks again for a finished run's words (`text_not_ready`)
 LAST_READ = 1.0  # the read of the run once a wait's time is up
 RETRIES = 5  # tries in a row that get no event before follow gives up
 
@@ -45,14 +46,31 @@ def _get_json(send: Send, path: str, route: str, deadline: float) -> Dict[str, A
     raise AgentRunRefused(route, response.status, "bad_answer", None, f"The server's answer to {route} is not a JSON object.")
 
 
+def _words_refused(error: AgentRunRefused) -> bool:
+    """Whether a read was refused because the run's words can't be shown yet: a 503 `unavailable` that says when to read
+    again and names no other reason."""
+    details = (error.error or {}).get("details")
+    if error.status != 503 or error.code != "unavailable" or not isinstance(details, dict) or details.get("reason") is not None:
+        return False
+    after = details.get("retry_after_ms")
+    return isinstance(after, (int, float)) and not isinstance(after, bool)
+
+
 def wait_run(send: Send, run_id: str, timeout: Optional[float]) -> Run:
-    """Long-polls the timeline from change to change and reads the run when a page says it ended or waits on a person."""
+    """Long-polls the timeline from change to change and reads the run when a page says it ended or waits on a person. A
+    run whose words can't be shown yet is asked for again for up to WORDS_WAIT, and is then returned with
+    `text_not_ready`: its timeline may be refused all that while, so the run's own read says whether it ended."""
     run_path = segment_of(run_id, "run_id", False)
     limit = None if timeout is None else seconds_of(timeout, "timeout")
     deadline = math.inf if limit is None else time.monotonic() + limit
     after = 0
     last: Optional[Run] = None
     rechecking = False
+    words_until: Optional[float] = None  # once a read came without the run's words, or was refused for them
+
+    def words_later(seconds: float) -> None:
+        now = time.monotonic()
+        pause(min(seconds, max(0.001, deadline - now), max(0.001, (words_until or now) - now)))
 
     def late() -> NoReturn:
         nonlocal last
@@ -71,10 +89,34 @@ def wait_run(send: Send, run_id: str, timeout: Optional[float]) -> Run:
             left = deadline - time.monotonic()
             if left <= 0:
                 late()
-            wait_ms = 0 if first else MAX_WAIT_MS if math.isinf(left) else min(MAX_WAIT_MS, math.ceil(left * 1000))
+            wait_ms = 0 if first or words_until is not None else MAX_WAIT_MS if math.isinf(left) else min(MAX_WAIT_MS, math.ceil(left * 1000))
             first = False
             # The page is read in _step only: this frame, which raises, holds what it says, never what the server sent.
-            step = _step(_get_json(send, f"/runs/{run_path}/timeline?after={after}&wait_ms={wait_ms}", TIMELINE, deadline), ended)
+            try:
+                page = _get_json(send, f"/runs/{run_path}/timeline?after={after}&wait_ms={wait_ms}", TIMELINE, deadline)
+            except AgentRunRefused as refused:
+                if not _words_refused(refused):
+                    raise
+                rechecking = False
+                if words_until is None:
+                    words_until = time.monotonic() + WORDS_WAIT
+                try:
+                    last = cast(Run, _get_json(send, f"/runs/{run_path}", RUN, deadline))
+                except AgentRunRefused as again:
+                    if not _words_refused(again) or time.monotonic() >= words_until:
+                        raise
+                    words_later(again.retry_after or 1.0)
+                    continue
+                unshown = last.get("text_not_ready")
+                over = ended(last.get("status"), True)
+                if over and (not unshown or time.monotonic() >= words_until):
+                    return last
+                if not over:  # at work, it is waited for as long as its caller waits
+                    words_until = time.monotonic() + WORDS_WAIT
+                words_later(unshown["retry_after_ms"] / 1000 if unshown else refused.retry_after or 1.0)
+                continue
+            step = _step(page, ended)
+            del page
             if step is None:
                 raise AgentRunRefused(TIMELINE, 200, "bad_answer", None, f"The server's answer to {TIMELINE} is not a timeline page.")
             after, says_ended, every = step
@@ -82,6 +124,15 @@ def wait_run(send: Send, run_id: str, timeout: Optional[float]) -> Run:
                 last = cast(Run, _get_json(send, f"/runs/{run_path}", RUN, deadline))
                 # Feedback can start between reads. Long-poll immediately so settlement can wake a short wait.
                 # Back off only if the timeline and run keep disagreeing about settlement.
+                unshown = last.get("text_not_ready")
+                if unshown and ended(last.get("status"), True):
+                    rechecking = False
+                    if words_until is None:
+                        words_until = time.monotonic() + WORDS_WAIT
+                    if time.monotonic() >= words_until:
+                        return last
+                    words_later(unshown["retry_after_ms"] / 1000)
+                    continue
                 poll = last.get("poll_after_ms", 0)
                 if last.get("status") == "completed" and poll > 0:
                     if rechecking:
@@ -90,6 +141,7 @@ def wait_run(send: Send, run_id: str, timeout: Optional[float]) -> Run:
                     continue
                 if ended(last.get("status"), True):
                     return last
+            words_until = None
             rechecking = False
             if every is not None:
                 pause(min(every, max(0.001, deadline - time.monotonic())))

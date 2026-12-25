@@ -818,6 +818,12 @@ export const WITHHELD_TITLE = "Withheld: a sign-in this run used can't be read";
 /** What stands for a run's words, and its title, on a read that answers before its cut is made (`text_not_ready`). */
 export const NOT_READY_WORDS = "The run's words can't be shown yet. Read it again.";
 export const NOT_READY_TITLE = "Not ready yet";
+/** What `text_not_ready` says of a run in that status, so an empty answer never reads as a run that gave none. */
+export const notReadyMessage = (status: unknown): string =>
+  status === "completed" ? "The run finished. Its answer can't be shown yet."
+  : status === "failed" ? "The run failed. Its reason can't be shown yet."
+  : status === "input_required" ? "The run waits on a person. What it waits on can't be shown yet."
+  : "The run's words can't be shown yet.";
 
 /** What a run waits on with none of its words, for a read that answers before its cut is made: the kind, its ids, times and
  *  figures. Every field the cut touches is empty, and so is every name beside them. */

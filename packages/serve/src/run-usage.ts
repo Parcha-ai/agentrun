@@ -72,7 +72,7 @@ import { ApiError } from "./errors.js";
 import { redacted } from "./key-refusal.js";
 import type { OwnNames } from "./own-names.js";
 import { CUT_RETRY_MS, handedUnreadable, runCutValues } from "./run-cut.js";
-import { type SignInReader, WITHHELD_SIGN_IN } from "./run-view.js";
+import { notReadyMessage, type SignInReader, WITHHELD_SIGN_IN } from "./run-view.js";
 import { type ComputerIntervalRow, FINAL_STATES, type RunAttemptRow, type Store } from "./store/index.js";
 import { COMPUTE_UNITS, type ComputeResource, type ComputeUnit, computeStretchOf, computeTag, resourcesOf, unmetered } from "./compute-cost.js";
 import { type EntryLike, TOOL_UNMETERED } from "./timeline/index.js";
@@ -1579,10 +1579,16 @@ export async function servedRunUsage(deps: { serverSecrets: () => string[]; sign
  *  session or computer the fields whose name it withholds (`names_not_ready`), so a null there is never read as no name. */
 export type NamesNotReady = { names_not_ready?: string[] };
 export type NotReadyUsage = Omit<RunUsage, "lines" | "browser_sessions" | "computer_intervals"> & {
-  text_not_ready: { retry_after_ms: number };
+  text_not_ready: { retry_after_ms: number; message: string };
   lines: (RunUsageLine & NamesNotReady)[] | null;
   browser_sessions: (Omit<RunBrowserSession, "provider" | "tag"> & { provider: string | null; tag: string | null } & NamesNotReady)[] | null;
   computer_intervals: (Omit<ComputerIntervalLine, "provider" | "provider_id"> & { provider: string | null; provider_id: string | null } & NamesNotReady)[] | null;
+};
+
+/** Whether `text` is an instant and nothing else, written just as a Date writes itself. */
+const plainTime = (text: string): boolean => {
+  const at = new Date(text);
+  return Number.isFinite(at.getTime()) && at.toISOString() === text;
 };
 
 /** servedRunUsage's answer for a run whose cut is not made yet (not-ready.ts): every figure as its booking has it, and a
@@ -1599,6 +1605,8 @@ export async function usageNotReady(deps: Parameters<typeof servedRunUsage>[0], 
     withheld.add(field);
     return null;
   };
+  // A time is served when the whole of it is one instant, written as this server writes them: it can hold no other word.
+  const time = (field: string, at: string | null): string | null => (at !== null && plainTime(at) ? at : own(field, at));
   const marked = <T extends object>(one: T): T & NamesNotReady => {
     const fields = [...withheld];
     withheld.clear();
@@ -1606,15 +1614,15 @@ export async function usageNotReady(deps: Parameters<typeof servedRunUsage>[0], 
   };
   return {
     ...usage,
-    text_not_ready: { retry_after_ms: CUT_RETRY_MS },
+    text_not_ready: { retry_after_ms: CUT_RETRY_MS, message: notReadyMessage(undefined) },
     lines: usage.lines && usage.lines.map((line) => marked({
       ...line, model: own("model", line.model, names.models), provider: own("provider", line.provider, names.providers), charged_by: own("charged_by", line.charged_by, names.providers),
       ...(line.gpu_type === undefined ? {} : { gpu_type: own("gpu_type", line.gpu_type, names.gpus) }),
     })),
     browser_sessions: usage.browser_sessions && usage.browser_sessions.map((one) => marked({
       ...one, provider: own("provider", one.provider, names.providers), tag: own("tag", one.tag), provider_session_id: own("provider_session_id", one.provider_session_id),
-      started_at: own("started_at", one.started_at), ended_at: own("ended_at", one.ended_at), release_reason: own("release_reason", one.release_reason),
-      provider_record: one.provider_record && { ...one.provider_record, started_at: own("provider_record.started_at", one.provider_record.started_at), ended_at: own("provider_record.ended_at", one.provider_record.ended_at) },
+      started_at: time("started_at", one.started_at), ended_at: time("ended_at", one.ended_at), release_reason: own("release_reason", one.release_reason),
+      provider_record: one.provider_record && { ...one.provider_record, started_at: time("provider_record.started_at", one.provider_record.started_at), ended_at: time("provider_record.ended_at", one.provider_record.ended_at) },
     })),
     computer_intervals: usage.computer_intervals && usage.computer_intervals.map((one) => marked({
       ...one, provider: own("provider", one.provider, names.providers), provider_id: own("provider_id", one.provider_id), kind: own("kind", one.kind, names.kinds),

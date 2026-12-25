@@ -21,6 +21,7 @@ const { errorWithoutWords } = await import("../dist/end-evidence.js");
 const { capacityEnd } = await import("../dist/computer-capacity.js");
 const { previousResultNotReady } = await import("../dist/trigger-targets.js");
 const { readLaunchBody } = await import("../dist/run-launch.js");
+const { tasksExtension } = await import("../dist/mcp-tasks.js");
 const { NOT_READY_WORDS, pendingWithoutWords } = await import("../dist/run-view.js");
 
 const WORD = "zebrafinch";
@@ -36,7 +37,7 @@ function settings(t) {
   const back = () => {
     firstReadBudget.ms = was.first;
     rowCutBudget.ms = was.row;
-    Object.assign(notReadyAfter, { ms: was.ms, graceMs: was.graceMs, most: was.most });
+    Object.assign(notReadyAfter, { ms: was.ms, graceMs: was.graceMs, askMs: was.askMs, most: was.most });
   };
   t.after(back);
   return { whole: () => { firstReadBudget.ms = was.first; rowCutBudget.ms = was.row; } };
@@ -99,6 +100,25 @@ test("the clock holds no more runs than its bound, and never drops one being rea
   now = notReadyAfter.ms;
   await assert.rejects(clock.read("a", refuse, never), CutNotReadYet, "the oldest was dropped: its clock begins again");
   assert.equal(await clock.read("c", refuse, async () => "without"), "without");
+});
+
+test("the clock asks a reader back for `askMs` from the first refused read, then no more, and anew after a restart", async () => {
+  let now = 0;
+  const refuse = async () => { throw new CutNotReadYet(); };
+  const asks = async (askAgain) => askAgain;
+  const clock = new NotReadyClock(() => now);
+  await assert.rejects(clock.read("run-1", refuse, asks), CutNotReadYet);
+  now = notReadyAfter.askMs - 1;
+  assert.equal(await clock.read("run-1", refuse, asks), true);
+  now = notReadyAfter.askMs;
+  assert.equal(await clock.read("run-1", refuse, asks), false);
+  now += 3_600_000;
+  assert.equal(await clock.read("run-1", refuse, asks), false, "an hour on, still no more");
+  assert.equal(await clock.read("run-1", async () => "whole", asks), "whole", "words that come late are whole all the same");
+  const restarted = new NotReadyClock(() => now);
+  await assert.rejects(restarted.read("run-1", refuse, asks), CutNotReadYet);
+  now += notReadyAfter.askMs;
+  assert.equal(await restarted.read("run-1", refuse, asks), false, "one more such wait, and an end");
 });
 
 // A client that gives up on a run after 300 s without an answer, and on one read after 30 s.
@@ -167,7 +187,7 @@ for (const [name, refuse, run] of [
       const read = await api("GET", `/runs/${id}`);
       assert.equal(read.status, 200, JSON.stringify(read.body).slice(0, 300));
       const { status, state, result, error, cost, ended_at, text_not_ready, learning_receipt } = read.body;
-      assert.deepEqual({ status, state, result, error, text_not_ready, learning_receipt }, { status: "completed", state: "idle", result: null, error: null, text_not_ready: { retry_after_ms: 5000 }, learning_receipt: null });
+      assert.deepEqual({ status, state, result, error, text_not_ready, learning_receipt }, { status: "completed", state: "idle", result: null, error: null, text_not_ready: { retry_after_ms: 5000, message: "The run finished. Its answer can't be shown yet." }, learning_receipt: null });
       assert.equal(cost.usd, 0.01);
       assert.ok(ended_at);
       assert.equal(JSON.stringify(read.body).includes(WORD), false, "no word of the run");
@@ -194,17 +214,39 @@ test("over HTTP, a working run whose start was never counted keeps its status an
   await commitWrites(journal, [{ type: "entry", value: { ...user(WORD), id: await journal.mintId(), conversationId: 1 } }], context);
   notReadyAfter.ms = 0;
   const read = await api("GET", `/runs/${id}`);
-  assert.deepEqual([read.status, read.body.status, read.body.result, read.body.text_not_ready], [200, "working", null, { retry_after_ms: 5000 }]);
+  assert.deepEqual([read.status, read.body.status, read.body.result, read.body.text_not_ready], [200, "working", null, { retry_after_ms: 5000, message: "The run's words can't be shown yet." }]);
   assert.ok(read.body.claim);
   assert.equal(JSON.stringify(read.body).includes(WORD), false);
   const usage = await api("GET", `/runs/${id}/usage`);
-  assert.deepEqual([usage.status, usage.body.reason, usage.body.text_not_ready], [200, "running", { retry_after_ms: 5000 }]);
+  assert.deepEqual([usage.status, usage.body.reason, usage.body.text_not_ready], [200, "running", { retry_after_ms: 5000, message: "The run's words can't be shown yet." }]);
   whole();
   const later = (await api("GET", `/runs/${id}`)).body;
   assert.equal("text_not_ready" in later, false);
   for (const field of ["status", "state", "last_progress_at", "cost"]) assert.deepEqual(read.body[field], later[field], field);
   assert.equal(read.body.claim.runner_id, later.claim.runner_id);
   for (const path of ["", "/usage"]) assert.equal((await api("GET", `/runs/no-such-run${path}`)).status, 404);
+});
+
+test("over HTTP, a finished run without its words asks its reader back, then stops asking and still says so; a task over MCP follows", { timeout: 120_000 }, async (t) => {
+  const { whole } = settings(t);
+  const { api, store } = await serve(t, { runner: false });
+  firstReadBudget.ms = 0;
+  const id = await endedRun(api, store, { content: typed(), answer: `The ${WORD} order.` });
+  notReadyAfter.ms = 0;
+  const said = "The run finished. Its answer can't be shown yet.";
+  const asked = (await api("GET", `/runs/${id}`)).body;
+  assert.deepEqual([asked.status, asked.poll_after_ms, asked.result, asked.text_not_ready.message], ["completed", 5000, null, said]);
+  const task = async () => (await tasksExtension().answer("tasks/get", { taskId: `run:${id}` }, { tool: async () => ({ content: [], structuredContent: (await api("GET", `/runs/${id}`)).body }) }, { extensions: { "io.modelcontextprotocol/tasks": {} } })).result;
+  const working = await task();
+  assert.deepEqual([working.status, working.pollIntervalMs, working.statusMessage.startsWith(said)], ["working", 5000, true]);
+  notReadyAfter.askMs = 0;
+  const left = (await api("GET", `/runs/${id}`)).body;
+  assert.deepEqual([left.status, left.poll_after_ms, left.result, left.text_not_ready.message], ["completed", 0, null, said], "never a run that gave no answer");
+  const done = await task();
+  assert.deepEqual([done.status, done.statusMessage, done.result.content[0].text], ["completed", said, said]);
+  whole();
+  const read = (await api("GET", `/runs/${id}`)).body;
+  assert.deepEqual([read.poll_after_ms, read.result.final_answer, "text_not_ready" in read], [0, `The ${WORD} order.`, false]);
 });
 
 test("over HTTP, a failed run keeps its error's code, its message withheld", { timeout: 120_000 }, async (t) => {
@@ -292,7 +334,7 @@ test("each field the cut touches in a whole read is empty or a fixed sentence in
     const left = strings(without);
     for (const [path] of cut) assert.ok(["", undefined, "Not ready yet"].includes(left.get(path)), `${kind}${path}: ${left.get(path)}`);
     assert.deepEqual([...left].filter(([, text]) => text.includes(WORD) || text.includes(key)), [], kind);
-    assert.deepEqual(without.text_not_ready, { retry_after_ms: 5000 });
+    assert.deepEqual(without.text_not_ready, { retry_after_ms: 5000, message: entry ? "The run waits on a person. What it waits on can't be shown yet." : "The run finished. Its answer can't be shown yet." });
     for (const field of ["run_id", "status", "state", "ended_at", "last_progress_at", "cost", "claim"]) assert.deepEqual(without[field], whole[field], `${kind}.${field}`);
     assert.equal(without.pending?.kind, whole.pending?.kind);
     if (entry) assert.equal(without.pending.kind, kind);

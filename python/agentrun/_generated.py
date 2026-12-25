@@ -8242,6 +8242,7 @@ class RunRefusedMessagesItem(TypedDict):
 
 class RunTextNotReady(TypedDict):
     retry_after_ms: int
+    message: str
 
 
 class RunRecordingsItem(TypedDict):
@@ -11493,6 +11494,7 @@ class GetRunUsageResponse(_GetRunUsageResponseRequired, total=False):
 
 class GetRunUsageResponseTextNotReady(TypedDict):
     retry_after_ms: int
+    message: str
 
 
 class _GetRunUsageResponseTotalRequired(TypedDict):

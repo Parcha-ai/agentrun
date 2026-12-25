@@ -80,6 +80,10 @@ describe("rerunBody", () => {
     expect(rerunBody({ ...base, input: null })).toEqual({ refusal });
     expect(rerunBody({ ...base, input: undefined })).toEqual({ refusal });
   });
+  it("says a run whose words can't be shown yet can't be started again yet, not that its input is lost", () => {
+    const unshown = { ...base, input: null, text_not_ready: { retry_after_ms: 5000, message: "The run failed. Its reason can't be shown yet." } };
+    expect(rerunBody(unshown)).toEqual({ refusal: "This run's words can't be shown yet, so it can't be started again from here: try again in a minute" });
+  });
 });
 
 // The strip's three reads land apart: one that fails keeps what that section showed, and says so.

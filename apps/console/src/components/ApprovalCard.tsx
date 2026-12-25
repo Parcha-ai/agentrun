@@ -45,6 +45,9 @@ export function ApprovalCard({ pending, onAnswer, compact = false, heading }: Ap
     opener.current?.focus();
   }, [confirming]);
   const price = priceLine(pending.price);
+  // A call the server can't show yet (its tool is empty): nobody allows what they can't read. Deny stays, and Allow is back
+  // with the call.
+  const unshown = !pending.tool;
   // The call's arguments laid out; none at all (an ACP agent's call that gave none: its summary says what it runs) shows no box.
   const args = argsShown(pending.args_preview);
   const answer = async (decision: "allow" | "deny", confirmed?: true) => {
@@ -61,7 +64,7 @@ export function ApprovalCard({ pending, onAnswer, compact = false, heading }: Ap
     <section aria-label="Approval required" className={cn("min-w-0 border border-warning/50 bg-warning/5", compact ? "p-4" : "p-4 md:p-5")}>
       {heading}
       <p className={cn("caps flex items-center gap-2 text-label text-warning-text", heading && "mt-2")}><ShieldQuestion className="size-3.5" aria-hidden /> Approval required</p>
-      <p className="mt-2 text-prose leading-snug">{pending.child ? <>The sub-agent <span className="break-words font-semibold">{pending.child}</span></> : "The agent"} wants to run <span className="break-all font-mono text-lead">{pending.tool}</span>.{destructive && <> <Chip tone="error" title="Its server marks this tool destructive: it may delete or overwrite.">Destructive</Chip></>}</p>
+      <p className="mt-2 text-prose leading-snug">{pending.child ? <>The sub-agent <span className="break-words font-semibold">{pending.child}</span></> : "The agent"} wants to run {unshown ? "a tool call that can't be shown yet. It can be allowed once it is shown here" : <span className="break-all font-mono text-lead">{pending.tool}</span>}.{destructive && <> <Chip tone="error" title="Its server marks this tool destructive: it may delete or overwrite.">Destructive</Chip></>}</p>
       {pending.asks_because && <p className="mt-2 text-prose leading-snug">Asks because {pending.asks_because}.</p>}
       {pending.summary && <pre aria-label={`${pending.tool} does`} className={cn("mt-2 overflow-auto whitespace-pre-wrap break-all font-mono text-small leading-[1.6] text-foreground", compact ? "max-h-28" : "max-h-64")}>{pending.summary}</pre>}
       {args && <pre aria-label={`${pending.tool} arguments`} title={pending.args_preview} className={cn("mt-2 overflow-auto whitespace-pre-wrap break-all border bg-card p-3 font-mono text-small leading-[1.6]", compact ? "max-h-28" : "max-h-64")}>{args}</pre>}
@@ -76,11 +79,11 @@ export function ApprovalCard({ pending, onAnswer, compact = false, heading }: Ap
               className="mt-1 block resize-y py-2 font-sans text-lead" />
           </label>
           <div className="flex flex-wrap items-center gap-2">
-            <Button ref={opener} type="button" variant="solid" size="sm" disabled={busy || confirming} onClick={() => (destructive ? setConfirming(true) : void answer("allow"))}>Allow once</Button>
+            {!unshown && <Button ref={opener} type="button" variant="solid" size="sm" disabled={busy || confirming} onClick={() => (destructive ? setConfirming(true) : void answer("allow"))}>Allow once</Button>}
             <Button type="button" size="sm" disabled={busy} onClick={() => void answer("deny")}>Deny</Button>
             {busy && <span className="font-mono text-small text-muted-foreground">Sending…</span>}
           </div>
-          {confirming && <ConfirmDestructive tool={pending.tool} onAllow={() => void answer("allow", true)} onBack={() => { backToOpener.current = true; setConfirming(false); }} />}
+          {confirming && !unshown && <ConfirmDestructive tool={pending.tool} onAllow={() => void answer("allow", true)} onBack={() => { backToOpener.current = true; setConfirming(false); }} />}
           {!compact && <p className="text-small text-muted-foreground">or type what to do instead; sending it declines this call</p>}
           {problem && <p className="font-mono text-small text-destructive-text" role="alert">{problem}</p>}
         </div>
