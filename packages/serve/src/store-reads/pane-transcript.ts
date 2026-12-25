@@ -21,7 +21,7 @@ import { AGY_CONVERSATION, agyConversation, type Conversation } from "./agy-conv
 import { entriesOf } from "../import-entries.js";
 import { KINDS } from "../runner/journal-kinds.js";
 import { PANE_STATE, ROLLOUT } from "../runner/pane-rollout.js";
-import type { Store } from "../store/store.js";
+import type { JournalReadOptions, Store } from "../store/store.js";
 import type { EntryLike } from "../timeline/index.js";
 
 /** The importer's source that reads each pane CLI's transcript. */
@@ -215,6 +215,9 @@ export function ownTurns(turns: readonly Turn[], journaled: ReadonlySet<string>,
 export const transcriptBudget = { bytes: 32 * 2 ** 20 };
 type Read = { readonly digest: string; readonly session: Conversation | null; readonly chars: number };
 const sessionsRead = new WeakMap<Store, ByteLru<Read>>();
+/** The kept reads a read-ahead found (paneStoresAhead), by its store: its build shows these even when the budget drops one
+ *  before it runs, for its pieces were not read. */
+const foundAhead = new WeakMap<Store, Map<string, Read>>();
 /** A read's cost: its transcript's text as UTF-16, its parsed session counted as about as much again. */
 const readCost = (key: string, read: Read): number => 2 * key.length + 4 * read.chars;
 /** How many times each store's pane transcripts were forgotten (forgetPaneTranscripts): a read begun before a purge
@@ -240,8 +243,7 @@ export const paneTranscriptsKept = (store: Store): string[] => [...(sessionsRead
 async function sessionOf(store: Store, runId: string, path: string, digest: string, chars: number, read: () => Promise<Conversation | null>): Promise<Conversation | null> {
   const since = forgets.get(store.origin) ?? 0;
   const key = `${runId}\0${path}`;
-  const hit = sessionsRead.get(store.origin)?.get(key);
-  if (hit?.digest === digest) return hit.session;
+  for (const hit of [sessionsRead.get(store.origin)?.get(key), foundAhead.get(store)?.get(key)]) if (hit?.digest === digest) return hit.session;
   const session = await read().catch(() => null);
   if ((forgets.get(store.origin) ?? 0) === since) {
     let kept = sessionsRead.get(store.origin);
@@ -264,32 +266,75 @@ function transcriptSession(store: Store, runId: string, source: string, path: st
   });
 }
 
+/** How its pieces are read: the read of the journal they were left out of, so a read-ahead keys them alike. */
+const SERVED: JournalReadOptions = { withoutState: true };
 type StateRecord = Readonly<Record<string, unknown>>;
 /** What a store's piece is counted at in what the timeline keeps (readCost): a folded store's piece is 16 KiB
  *  (SQLITE_PIECE), its session much less than its pages. */
 const AGY_PIECE_CHARS = 4 * 1024;
-/** The sessions of an agy pane's conversation stores, as the runner's copy of agy's home in the journal (`records`, the
- *  ACP state mirror's) has them last: each store's last record that names its pieces, its pieces then read whole
- *  (the package's stateFiles, as a claim restores them, its last good set when the mirror stopped). In the order the
- *  records first name them. */
-async function agySessions(store: Store, runId: string, records: readonly StateRecord[]): Promise<[string, Conversation | null][]> {
+/** A state record with its entry's id, to read a piece's bytes by. */
+type StateEntry = { readonly id: number; readonly data: StateRecord };
+/** `own` with the bytes of each piece, read from the journal: the timeline's journal is read without them
+ *  (store/journal/state-record.ts), so only the pieces of a store that changed since the last read are fetched. */
+async function withPieces(store: Store, runId: string, own: readonly StateEntry[]): Promise<StateRecord[]> {
+  const bare = own.filter(({ data }) => typeof data.piece === "string" && data.data === undefined).map(({ id }) => id).sort((a, b) => a - b);
+  if (bare.length === 0) return own.map(({ data }) => data);
+  const whole = new Map((await store.readJournal(runId, SERVED).wholeEntries(bare)).map((entry) => [Number(entry.id), entry.data as StateRecord]));
+  return own.map(({ id, data }) => whole.get(id) ?? data);
+}
+
+/** One of an agy pane's conversation stores: its path, its content's digest, how many pieces hold it, and the records
+ *  that say it. */
+type AgyStore = { readonly path: string; readonly digest: string; readonly chars: number; readonly own: readonly StateEntry[] };
+
+/** An agy pane's conversation stores, as the runner's copy of agy's home in the journal (`entries`, the ACP state
+ *  mirror's) has them last: each store's last record that names its pieces. In the order the records first name them. */
+function agyStores(entries: readonly StateEntry[]): AgyStore[] {
   const files = new Map<string, { sha256: string; pieces: readonly string[] }>();
-  for (const record of records) {
+  for (const { data: record } of entries) {
     const { path, sha256, pieces, deleted } = record as { path?: unknown; sha256?: unknown; pieces?: unknown; deleted?: unknown };
     if (typeof path !== "string" || !AGY_CONVERSATION.test(path)) continue;
     if (deleted === true) files.delete(path);
     else if (typeof sha256 === "string" && Array.isArray(pieces)) files.set(path, { sha256, pieces: pieces as string[] });
   }
-  if (files.size === 0) return [];
+  return [...files].map(([path, file]) => {
+    const wanted = new Set(file.pieces);
+    const own = entries.filter(({ data: record }) => (typeof record.piece === "string" ? wanted.has(record.piece) : record.path === undefined || record.path === path));
+    return { path, digest: `agy\0${file.sha256}`, chars: AGY_PIECE_CHARS * file.pieces.length, own };
+  });
+}
+
+/** The state records among a run's entries, each with its id. */
+const statesOf = (entries: readonly Pick<EntryLike, "id" | "kind" | "data">[]): StateEntry[] => entries.filter((entry) => entry.kind === PANE_STATE).map((entry) => ({ id: Number(entry.id), data: (entry.data ?? {}) as StateRecord }));
+
+/** The reads withPaneTranscripts makes of run `runId`'s journal for the pane CLI `cli` beside `entries`, made in a
+ *  read-ahead (read-ahead.ts): the pieces of each agy store whose session is not kept as it is now. */
+export async function paneStoresAhead(store: Store, runId: string, entries: readonly Pick<EntryLike, "id" | "kind" | "data">[], cli: unknown): Promise<void> {
+  if (String(cli) !== AGY_CLI) return;
+  for (const { path, digest, own } of agyStores(statesOf(entries))) {
+    const key = `${runId}\0${path}`;
+    const hit = sessionsRead.get(store.origin)?.get(key);
+    if (hit?.digest !== digest) {
+      await withPieces(store, runId, own);
+      continue;
+    }
+    const found = foundAhead.get(store) ?? new Map<string, Read>();
+    foundAhead.set(store, found.set(key, hit));
+  }
+}
+
+/** The sessions of an agy pane's conversation stores (agyStores), each store's pieces read whole (the package's
+ *  stateFiles, as a claim restores them, its last good set when the mirror stopped). */
+async function agySessions(store: Store, runId: string, entries: readonly StateEntry[]): Promise<[string, Conversation | null][]> {
+  const stores = agyStores(entries);
+  if (stores.length === 0) return [];
   // A serve without the ACP package (an older install) reads no store.
   const acp = await import("@parcha/agentrun-harness-acp").catch(() => undefined);
   if (!acp) return [];
   const out: [string, Conversation | null][] = [];
-  for (const [path, file] of files) {
-    const wanted = new Set(file.pieces);
-    const own = records.filter((record) => (typeof record.piece === "string" ? wanted.has(record.piece) : record.path === undefined || record.path === path));
-    const session = await sessionOf(store, runId, path, `agy\0${file.sha256}`, AGY_PIECE_CHARS * file.pieces.length, async () => {
-      const bytes = acp.stateFiles(own, { lastGood: true }).get(path);
+  for (const { path, digest, chars, own } of stores) {
+    const session = await sessionOf(store, runId, path, digest, chars, async () => {
+      const bytes = acp.stateFiles(await withPieces(store, runId, own), { lastGood: true }).get(path);
       return bytes ? agyConversation(bytes) : null;
     });
     out.push([path, session]);
@@ -301,10 +346,10 @@ async function agySessions(store: Store, runId: string, records: readonly StateR
  *  first names them, and the conversation of the journal's first entry that holds them. */
 async function paneSessions(store: Store, runId: string, entries: readonly EntryLike[], cli: string): Promise<{ files: PaneFile[]; conversationId?: number }> {
   if (cli === AGY_CLI) {
-    const states = entries.filter((entry) => entry.kind === PANE_STATE);
-    if (states.length === 0) return { files: [] };
-    const read = await agySessions(store, runId, states.map((entry) => (entry.data ?? {}) as StateRecord));
-    return { files: read.map(([path, session]) => ({ path, text: "", session })), conversationId: states[0]!.conversationId };
+    const first = entries.find((entry) => entry.kind === PANE_STATE);
+    if (first === undefined) return { files: [] };
+    const read = await agySessions(store, runId, statesOf(entries));
+    return { files: read.map(([path, session]) => ({ path, text: "", session })), conversationId: first.conversationId };
   }
   const source = SOURCE_OF[cli];
   const rollouts = entries.filter((entry) => entry.kind === ROLLOUT);
