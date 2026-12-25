@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync } from "node:fs";
-import { chmod, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -174,10 +174,11 @@ test("a system error at a message's files is the server's log's alone: the refus
   const failing = (error) => Object.assign(Object.create(workspaceAt(work)), { remove: async () => { throw error; } });
   assert.match(await refusal(failing(new Error("ENOSPC: no space left on device, write '/srv/x'"))), /ENOSPC.*\/srv\/x/);
   assert.match(await refusal(failing(new ApiError("upstream_failed", "disk uploads-1 can't be read: EIO /srv/x"))), /EIO \/srv\/x/);
-  // Reading, by the runner: the upload's bytes it may not open.
+  // Reading, by the runner: a folder where the upload's bytes were (no right taken away: root reads all the same).
   const bytes = join(data, "files", file.file_id, "bytes");
-  await chmod(bytes, 0);
-  assert.ok((await refusal(workspaceAt(work))).includes(bytes));
+  await rm(bytes);
+  mkdirSync(bytes);
+  assert.match(await refusal(workspaceAt(work)), /EISDIR|not a file/);
 });
 
 test("a message's files never leave the run's folder: inputs, or the message's own folder in it, made a link to elsewhere refuses the message, and nothing there is removed or written", { timeout: 60_000 }, async () => {
