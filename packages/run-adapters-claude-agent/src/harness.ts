@@ -1429,7 +1429,7 @@ function resultsNotShown(state: SessionState): number {
 export function summaryFailed(why: unknown, over: boolean): string {
   const reason = (typeof why === 'string' && why.trim() ? why.trim() : 'no reason given').replace(/\.$/, '');
   return over
-    ? `The conversation is too long to go on and could not be summarised (${reason}), so the turn stopped here. Send a message to try again.`
+    ? `The conversation is too long to go on and could not be summarised (${reason}), so the turn stopped here.`
     : `The conversation is long and could not be summarised to make room (${reason}). It is tried again at the next step.`;
 }
 
