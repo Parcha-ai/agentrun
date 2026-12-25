@@ -50,7 +50,7 @@ describe("each model", { concurrency: 4 }, () => {
       t.after(() => provider.close());
       const tool = { name: "read", description: "Reads the next file.", inputSchema: { type: "object", properties: {} }, replay: "never", call: async () => ({ text: "word ".repeat(20_000) }) };
       const store = memorySessionStore();
-      const adapter = claudeAgentAdapter({ model, provider: { origin: provider.url, credential: () => "provider-secret" }, sessionsDir: root, log: (message) => logged.push(message) });
+      const adapter = claudeAgentAdapter({ model, provider: { origin: provider.url, credential: () => "provider-secret" }, sessionsDir: root, log: (message, detail) => logged.push(`${message} ${JSON.stringify(detail ?? {})}`) });
       const session = await adapter.open({ key: "step:models", label: "models", system: ["Answer briefly."], tools: [tool], context: "fresh", contextWindow: vendorWindow(catalog, model, "anthropic") }, { store, writer: await store.open("step:models"), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: (event) => void (event.type === "notice" && notices.push(event.text)) });
       t.after(() => session.close());
       await session.send("Read the files.");
@@ -66,7 +66,7 @@ describe("each model", { concurrency: 4 }, () => {
       assert.ok(Math.max(...sizes) < window, `${Math.max(...sizes)} tokens sent on ${window}`);
       assert.equal(withheld, 0);
       assert.deepEqual(notices, []);
-      assert.deepEqual(logged.filter((line) => /could not summarise/.test(line)), []);
+      assert.deepEqual(logged.filter((line) => /could not summarise|: refused .*v1\/messages/.test(line)), [], "no request of the CLI was refused on the way");
     });
   }
 });
