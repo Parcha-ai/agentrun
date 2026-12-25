@@ -45,18 +45,20 @@ export type ServedTimelineDeps = {
 };
 
 /** The last read of each run's rows asked of a store's readers and not over yet, by run (inTurn). */
-const reading = new WeakMap<Store, Map<string, Promise<unknown>>>();
+const reading = new WeakMap<Store, Map<string, { readonly read: Promise<unknown>; readonly calls: boolean }>>();
 /** `read` made once the read of run `runId`'s rows asked before it is over, so one read of a run at a time holds its
  *  journal and its render, however many are asked. It begins after the one before it ended, so its rows are as new as its
- *  own call. One the worker refused (RowCutUnserved) refuses those waiting too: each would wait as long for the same cut. */
-function inTurn<T>(store: Store, runId: string, read: () => Promise<T>): Promise<T> {
+ *  own call. One the worker refused (RowCutUnserved) refuses those waiting too: each would wait as long for the same cut. But a
+ *  read of the rows alone is made after a refused one of each call whole (`calls`): it cuts less, and may need none of
+ *  what was refused. */
+function inTurn<T>(store: Store, runId: string, calls: boolean, read: () => Promise<T>): Promise<T> {
   const of = store.origin ?? store;
   let runs = reading.get(of);
   if (!runs) reading.set(of, (runs = new Map()));
   const before = runs.get(runId);
-  const mine = before ? before.then(read, (error: unknown) => { if (error instanceof RowCutUnserved) throw error; return read(); }) : read();
-  runs.set(runId, mine);
-  const over = () => void (runs.get(runId) === mine && runs.delete(runId));
+  const mine = before ? before.read.then(read, (error: unknown) => { if (error instanceof RowCutUnserved && (calls || !before.calls)) throw error; return read(); }) : read();
+  runs.set(runId, { read: mine, calls });
+  const over = () => void (runs.get(runId)?.read === mine && runs.delete(runId));
   mine.then(over, over);
   return mine;
 }
@@ -65,7 +67,7 @@ function inTurn<T>(store: Store, runId: string, read: () => Promise<T>): Promise
  *  run's error's words; none for a run withheld. `calls`: each call's arguments whole and its output whole to
  *  CALL_RESULT_CHARS too (TimelineOptions.calls), through the same cut, for a reader that grades the run. */
 export function servedTimelineRows(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls = false, bookings?: (read: TimelineBookings) => void): Promise<TimelineEvent[]> {
-  return inTurn(store, runId, () => timelineRowsNow(deps, store, runId, context, calls, bookings));
+  return inTurn(store, runId, calls, () => timelineRowsNow(deps, store, runId, context, calls, bookings));
 }
 
 async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls: boolean, bookings?: (read: TimelineBookings) => void): Promise<TimelineEvent[]> {

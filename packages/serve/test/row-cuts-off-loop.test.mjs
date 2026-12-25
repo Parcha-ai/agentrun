@@ -228,6 +228,19 @@ test("a refused cut refuses the reads waiting behind it; a read asked after is m
   assert.ok((await run.rows(true)).length > 0);
 });
 
+test("a read of each call whole that is refused refuses no read of the rows alone waiting behind it, which needs none of its cuts", async (t) => {
+  const { ms } = rowCutBudget;
+  t.after(() => { rowCutBudget.ms = ms; });
+  const key = value();
+  const run = await liveRun(t, [key]);
+  await run.turn("bash", { command: "cat log" }, `use ${key} now\n${prose(4 * ROW_CUT_INLINE_CHARS)}`);
+  rowCutBudget.ms = 0;
+  const [whole, rows, next] = await Promise.allSettled([run.rows(true), run.rows(), run.rows(true)]);
+  assert.deepEqual([whole.reason?.status, rows.status, next.reason?.status], [503, "fulfilled", 503]);
+  assert.ok(JSON.stringify(rows.value).includes("cat log"));
+  assert.equal(JSON.stringify(rows.value).includes(key), false);
+});
+
 test("two views of a run at once cut its long answer once, the second waiting for the first's", async (t) => {
   const key = value();
   const run = await liveRun(t, [key]);
