@@ -634,6 +634,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         if (e?.type === "message_sent" && Array.isArray(e.ids)) for (const id of e.ids) if (typeof id === "string") sentWaiters.get(id)?.();
         // The tool bridge's `tool_end` comes once the call's outcome is in the session's records: only then does the host
         // hear the call ended, with the text recorded.
+        if (e?.type === "answer_lost" && typeof e.callId === "string") io.answerLost?.(e.callId);
         if (e?.type === "tool_end" && typeof e.callId === "string" && typeof e.name === "string") {
           calls.end(e.callId);
           io.onEvent({ type: "tool_end", callId: e.callId, name: e.name, isError: e.isError === true, ...(typeof e.result === "string" ? { result: e.result } : {}), ...(e.truncated === true ? { truncated: true as const } : {}), ...whose });
@@ -706,9 +707,15 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
                 next = holdsTurn(current.state()) ? "open_turn" : "idle";
               }
               // The provider refused the login's token: the turn resumes the same way in a CLI on the new one.
-              else if (error instanceof LoginRestart) drive = await open(attempt);
+              else if (error instanceof LoginRestart) {
+                io.answerLost?.();
+                drive = await open(attempt);
+              }
               // The CLI exited mid-turn: the drive is rebuilt from the log and the turn resumes, a few times.
-              else if (error instanceof Restart && attempt < RESTARTS) drive = await open((attempt += 1));
+              else if (error instanceof Restart && attempt < RESTARTS) {
+                io.answerLost?.();
+                drive = await open((attempt += 1));
+              }
               else outcome = { status: "failed", error: String((error as Error)?.message ?? error).slice(0, 500) };
             }
           }

@@ -393,6 +393,9 @@ export interface TurnRecordData {
   /** Where the plan the turn's model requests ran on stands, when its adapter's turn_end said (a run on its host's model
    *  login): what the run's read serves as `plan_limit`. */
   readonly planLimit?: PlanLimit;
+  /** On a `completed` turn: the background processes whose end an answer of one of its calls gave the model (HostTool's
+   *  `endsRead`), as keys. */
+  readonly endsRead?: readonly string[];
 }
 
 /** The newest plan standing a turn's end on the run's own conversation kept (TurnRecordData.planLimit). */

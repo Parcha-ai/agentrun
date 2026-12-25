@@ -21,7 +21,7 @@ const MODELS = { beforeRequest: async () => {}, afterRequest: async () => {} };
 
 /** A session on the stand-in whose turns do `script`'s steps in order across its app-servers, and the count of turns it
  *  started (the script's place, kept beside it). */
-async function session(t, script, tools = [], wrap = (writer) => writer, env = (dir) => ({})) {
+async function session(t, script, tools = [], wrap = (writer) => writer, env = (dir) => ({}), answerLost) {
   const dir = mkdtempSync(join(ROOT, 's-'));
   const file = join(dir, 'script.json');
   writeFileSync(file, JSON.stringify(script));
@@ -36,7 +36,7 @@ async function session(t, script, tools = [], wrap = (writer) => writer, env = (
   const spec = { key: 's1', label: 'root', system: [], tools, context: 'fresh' };
   const store = memorySessionStore();
   const events = [];
-  const s = await codex.open(spec, { writer: wrap(await store.open(spec.key), logs), models: MODELS, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
+  const s = await codex.open(spec, { writer: wrap(await store.open(spec.key), logs), models: MODELS, signal: new AbortController().signal, onEvent: (e) => events.push(e), ...(answerLost ? { answerLost: (callId) => answerLost(events, callId) } : {}) });
   t.after(() => s.close());
   const started = () => (existsSync(`${file}.at`) ? Number(readFileSync(`${file}.at`, 'utf8')) : 0);
   return { s, events, logs, started };
@@ -51,6 +51,15 @@ test("app-server SIGKILLed mid-turn: a new one resumes the thread and the turn c
   assert.ok(logs.some((line) => /app-server exited mid-drive; the drive is rebuilt from the log/.test(line)), logs.join('\n'));
   assert.deepEqual(events.filter((e) => e.type === 'turn_end').map((e) => e.status), ['completed']);
   assert.equal(s.state, 'idle');
+});
+
+test("the host is told every answer so far may be lost before the rebuilt drive runs a call", async (t) => {
+  const lookup = { name: "lookup", description: "Look a thing up.", inputSchema: { type: "object", properties: {} }, replay: "never", call: async () => ({ text: "found" }) };
+  const { s, events } = await session(t, ["die", "call lookup {}"], [lookup], undefined, undefined, (seen, callId) => seen.push({ type: "answer_lost", callId }));
+  await s.send("Look it up.");
+  assert.equal((await s.turnEnd()).status, "completed");
+  const said = events.filter((e) => e.type === "answer_lost" || e.type === "tool_start").map((e) => e.type);
+  assert.deepEqual(said, ["answer_lost", "tool_start"]);
 });
 
 test("a host call app-server finished before it died is answered from the log on the resume, never run again", async (t) => {
