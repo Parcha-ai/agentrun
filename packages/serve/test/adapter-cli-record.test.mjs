@@ -249,7 +249,8 @@ async function refusedRun(t, { gate, state = "ended", meanwhile }) {
     hooks: quiet,
     gate,
   }));
-  const runner = startRunner({ store: observed(opened.runners[0], recorder()), createLoop, name: "runner-a", ...STEADY });
+  const up = () => startRunner({ store: observed(opened.runners[0], recorder()), createLoop, name: "runner-a", ...STEADY });
+  let runner = up();
   t.after(async () => {
     try { await runner.close(); } finally { await release(opened); }
   });
@@ -257,7 +258,7 @@ async function refusedRun(t, { gate, state = "ended", meanwhile }) {
     const now = await opened.server.runs.get("run-1");
     return now.state === want && now.runner === null && now;
   }, `the run ${want} and released`, 10_000);
-  if (meanwhile) await meanwhile(opened.server, await rested("parked"));
+  if (meanwhile) await meanwhile(opened.server, await rested("parked"), { down: () => runner.close(), up: () => (runner = up()) });
   const records = await recordAt(opened.server, await rested(state));
   return { ran, said, records };
 }
@@ -314,7 +315,7 @@ test("a CLI call parked on its ask is on the record while it waits, its start ma
 
 test("a message sent to a run parked on an ask, its harness taking none mid-turn, wakes it once at most: it stays parked and is the next turn after the allow", async (t) => {
   let allowed = false;
-  const { said, records } = await refusedRun(t, {
+  const { ran, said, records } = await refusedRun(t, {
     gate: () => (allowed ? "allow" : "ask"),
     meanwhile: async (server, row) => {
       const told = await sendCommand(server, "run-1", { kind: "steer", body: { text: "one more thing", message_id: "m1" } });
@@ -330,6 +331,26 @@ test("a message sent to a run parked on an ask, its harness taking none mid-turn
   assert.equal(said.length, 2, `the allowed call's turn, then the message's own: ${JSON.stringify(said)}`);
   assert.match(JSON.stringify(records.entries), /one more thing/, "the message is on the record");
 });
+
+for (const [kind, first] of [["approve", { text: "found" }], ["deny", { text: deniedText("lookup", "not today"), isError: true }]]) {
+  test(`a message and the ${kind} that land in one claim of a run parked on an ask: the call is answered once, then the message is the next turn`, async (t) => {
+    let answered = false;
+    const { ran, said, records } = await refusedRun(t, {
+      gate: () => (answered ? "allow" : "ask"),
+      meanwhile: async (server, row, runner) => {
+        await runner.down();
+        await sendCommand(server, "run-1", { kind: "steer", body: { text: "one more thing", message_id: "m1" } });
+        await sendCommand(server, "run-1", { kind, body: { approval: "call-1", note: "not today" } });
+        answered = true;
+        runner.up();
+      },
+    });
+    assert.deepEqual([said.length, said[0]], [2, first], `the parked call's turn, then the message's own: ${JSON.stringify(said)}`);
+    assert.equal(ran.length, kind === "approve" ? 1 : 0, "the parked call runs exactly once on an allow, never on a deny");
+    if (kind === "approve") assert.deepEqual(startsOf(records)[0], ["call-1", true], "under the start written while it waited");
+    assert.match(JSON.stringify(records.entries), /one more thing/, "the message is on the record");
+  });
+}
 
 test("a CLI call parked on its ask that a stop withdraws reads not run on the record and never runs (#2371)", async (t) => {
   const { ran, said, records } = await refusedRun(t, { gate: () => "ask", state: "stopped", meanwhile: (server) => sendCommand(server, "run-1", { kind: "stop" }) });

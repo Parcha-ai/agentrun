@@ -23,7 +23,7 @@ import { type Conversation, type ConversationId, type ConversationRetryPolicy, t
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { heldForClients } from "../store-view.js";
-import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, loweringOf, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
+import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, finished, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, loweringOf, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
 import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
@@ -75,6 +75,34 @@ export const stoppedAtCap = (entries: readonly { readonly kind: string; readonly
     if (kind === KINDS.raise || kind === KINDS.end) return undefined;
   }
   return undefined;
+};
+
+/** The cap pause that alone holds a run on its root's `entries`, for a claim to make messages wait on: unanswered, or
+ *  answered by the raises at their very end (the pause they name, else the one the run was stopped at). Undefined while an
+ *  ask, a question, a browser hand-over or an approved call is still open: that goes first, and a message is placed as on
+ *  any park. */
+export const capHeld = (entries: readonly { readonly id?: unknown; readonly kind: string; readonly data?: unknown }[]): BudgetData | undefined => {
+  const answered = new Map<string, boolean>();
+  const handovers = new Set<string>();
+  for (const { kind, data } of entries) {
+    const at = data as { callId?: string; approved?: boolean; id?: string; state?: string };
+    if (kind === KINDS.answer) answered.set(at.callId!, at.approved!);
+    else if (kind === KINDS.handover) handovers[at.state === "waiting" ? "add" : "delete"](at.id!);
+  }
+  const open = entries.some(({ kind, data }) => {
+    const { callId } = (data ?? {}) as { callId?: string };
+    return kind === KINDS.ask && (answered.get(callId!) ?? true) && !finished(entries, callId!);
+  });
+  if (open || handovers.size > 0 || turnEndedOnAsk(entries as never) !== undefined) return undefined;
+  const unanswered = foldCapRaiseState(entries as never).budget?.data;
+  if (unanswered) return unanswered;
+  let before = entries;
+  for (let last = lastRootStep(before); last?.kind === KINDS.raise; last = lastRootStep(before)) {
+    const { pause } = last.data as { pause?: string };
+    if (pause !== undefined) return entries.find((entry) => String(entry.id) === pause)?.data as BudgetData | undefined;
+    before = before.slice(0, before.lastIndexOf(last));
+  }
+  return before === entries ? undefined : stoppedAtCap(before);
 };
 
 /** Whether a message no model request has carried waits in the session: a person's or a trigger's, the server's own
@@ -3461,8 +3489,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (paused && short(raisedCapUsd ?? paused.pending.cap_usd, paused)) heldAtCap = paused;
         }
         // Messages that wait on a raise are collected (a take is only staged, so a park leaves them untaken): a claim held,
-        // or woken by a raise, or one taking over after the raise's entry with no turn started since.
-        if (restarts === 0 && (heldAtCap || raising.resuming || lastRootStep(foundEntries)?.kind === KINDS.raise)) raiseWaiting = [];
+        // or one where the cap's pause alone holds the run.
+        const pausedAt = capHeld(foundEntries);
+        if (restarts === 0 && (heldAtCap || pausedAt)) raiseWaiting = [];
         opened();
         // A channel call a fault's restart cut off from its pass: its record is written through this one.
         settleCalls();
@@ -3492,7 +3521,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A feedback round an earlier claim took (feedbackNow): its words are this claim's turn, never the job's input.
         let followedUp = feedbackNow !== undefined;
         // So does a claim taking over after a raise's entry: its runner may have been lost before that raise was judged.
-        const waitsOn = heldAtCap ?? (raiseWaiting && !raising.resuming && lastRootStep(foundEntries)?.kind === KINDS.raise ? (foundEntries.findLast((each) => each.kind === KINDS.budget)?.data as BudgetData | undefined) : undefined);
+        const waitsOn = heldAtCap ?? (raiseWaiting && !raising.resuming ? pausedAt : undefined);
         if (waitsOn) {
           await deps.delivered;
           const { reason } = loopStop.snapshot;
@@ -3514,10 +3543,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (!first) return false;
           // As at the line's send: a CLI's paused turn, its runner closed before it wrote the end, is settled first.
           if (cliRecord && session!.state === "open_turn") await session!.settleOpenTurn();
-          raiseOpens = reopen = reopen && !reopen.sent ? reopen : {};
-          await placeSteer(first);
-          for (const next of rest) await placeSteer(next);
-          return (openedByMessage = true);
+          // Each opens the turn until one is taken: with none taken, the raise's line does.
+          for (const each of [first, ...rest]) {
+            if (!openedByMessage) raiseOpens = reopen = reopen && !reopen.sent ? reopen : {};
+            if ("taken" in (await placeSteer(each))) openedByMessage = true;
+          }
+          return openedByMessage;
         };
         if (raising.resuming) {
           // Every row that woke it has reached its command() first (deps.delivered), so raises sent together are taken

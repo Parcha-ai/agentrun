@@ -4,7 +4,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { runModels, FAUX_ENV } from "../dist/model.js";
-import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
+import { capHeld, createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { allowancesNowOf, capNowOf, ceilingNowOf, keyNowOf, KINDS } from "../dist/runner/journal-kinds.js";
 import { journalEntries } from "../dist/runner/journal-reader.js";
 import { heldRedactor } from "../dist/runner/redact.js";
@@ -31,6 +31,32 @@ const r1 = raised(5, "p1", [10], { ceilingUsd: 9, keyUsd: 8, allowances: [{ prov
 const p2 = park("p2", 5);
 const retry1 = raised(5, "p1", [11]);
 const r2 = raised(7, "p2", [12]);
+
+test("messages wait on the cap's pause only where it alone holds the run", () => {
+  const stop = { kind: KINDS.end, data: { state: "stopped" } };
+  const onRaise = (capUsd) => raised(capUsd, undefined, [13]);
+  const entry = (kind, data) => ({ kind, data });
+  const ask = entry(KINDS.ask, { callId: "c1" });
+  const answer = (approved) => entry(KINDS.answer, { callId: "c1", approved });
+  const done = entry(KINDS.callEnd, { callId: "c1", status: "done" });
+  const rows = [
+    ["unanswered", [p1], true],
+    ["raised, no turn since", [p1, r1], true],
+    ["stopped at the cap, then raised twice", [p1, stop, onRaise(4), onRaise(4.5)], true],
+    ["a raise with no pause behind it", [ask, answer(false), onRaise(4)], false],
+    ["an old raise, a turn since", [p1, stop, onRaise(4), done], false],
+    ["an ask open beside the pause, a helper's too", [p1, ask], false],
+    ["approved, the call not run yet: a claim lost in between", [ask, p1, answer(true)], false],
+    ["approved and run", [ask, p1, answer(true), done], true],
+    ["denied", [ask, p1, answer(false)], true],
+    ["a hand-over open", [p1, entry(KINDS.handover, { id: "h", state: "waiting" })], false],
+    ["no cap", [ask, answer(true), done], false],
+  ];
+  for (const [name, history, held] of rows) {
+    const entries = history.map((each, at) => ({ ...each, id: each.name ?? `e${at}` }));
+    assert.equal(capHeld(entries) !== undefined, held, name);
+  }
+});
 
 async function seededClaim(store, kind, history, waiting) {
   const agentId = `agent-${kind}`;
