@@ -1,5 +1,4 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { gatewayBudgetSpent } from "@parcha/agentrun-kernel/host";
 import type { RunnerLedger } from "./runner/runner-ledger.js";
 import { type DecisionProvider, DecisionProviderError } from "@parcha/agentrun-dsl";
 import { JEV_PUBLISHED_PRICING, jevProvider } from "@parcha/agentrun-jev";
@@ -50,10 +49,12 @@ export function jevGatewayBase(env: NodeJS.ProcessEnv): string | undefined {
   }
 }
 
-/** Whether `response` is a model gateway's refusal of a key whose budget is spent (gatewayBudgetSpent), before any upstream
- *  call. Read from a clone: the body stays the SDK's. */
+/** Whether `response` is a model gateway's refusal of a key whose budget is spent: LiteLLM answers one with a 400 (or 429)
+ *  whose body's error type is `budget_exceeded`, before any upstream call. Read from a clone: the body stays the SDK's. */
 async function budgetSpent(response: Response): Promise<boolean> {
-  return !response.ok && gatewayBudgetSpent(response.status, await response.clone().text().catch(() => ""));
+  if (response.status !== 400 && response.status !== 429) return false;
+  const body = (await response.clone().json().catch(() => undefined)) as { error?: { type?: unknown } } | undefined;
+  return body?.error?.type === "budget_exceeded";
 }
 
 /** Keep the gateway's budget refusal local to one decision, including any retry the SDK requests. */

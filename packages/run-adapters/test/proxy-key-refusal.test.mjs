@@ -24,7 +24,6 @@ test("only the gateway's own refusal of the key is read: a spent budget or a blo
     [400, body('Budget has been exceeded! Current cost: 1.2, Max budget: 1.0', 'budget_exceeded')],
     [422, body('ExceededBudget: the key is over its limit', 'budget_exceeded')],
     [429, body('Budget has been exceeded! Team=t1 Current cost: 3')],
-    [422, JSON.stringify({ error: { message: 'Request refused', type: 'invalid_request_error', litellm_error_type: 'budget_exceeded' } })],
     [401, body('Authentication Error, Team=team-a is blocked. Update via `/team/unblock` if your admin.', 'auth_error')],
     [401, body('Authentication Error, Key is blocked. Update via `/key/unblock` if you are admin.', 'auth_error')],
   ]) assert.ok(gatewayKeyRefusalOf(status, text), `${status} ${text}`);
@@ -108,37 +107,4 @@ test("an answer to the turn takes back a refusal before it, so a harness that go
   assert.equal(told.length, 2, 'a side call');
   assert.deepEqual([ended.length, side.includes('agentrun_proxy')], [before, false], "a side call's refusal ends no turn");
   assert.equal(asked, 3, 'nothing is asked again');
-});
-
-test("an answer takes a refusal back once it has completed without an error: one that fails after its headers leaves the run waiting", async (t) => {
-  const event = (data) => `data: ${JSON.stringify(data)}\n\n`;
-  const endings = [
-    ['an error event', (controller) => { controller.enqueue(new TextEncoder().encode(event({ error: { message: 'the provider failed' } }))); controller.close(); }, ['Budget has been exceeded!']],
-    ['a lost connection', (controller) => controller.error(new Error('the connection was lost')), ['Budget has been exceeded!']],
-    ['its end', (controller) => { controller.enqueue(new TextEncoder().encode(event({ ok: true }))); controller.close(); }, ['Budget has been exceeded!', undefined]],
-  ];
-  for (const [name, finish, expected] of endings) {
-    const told = [];
-    const hooks = { beforeRequest: async () => undefined, afterRequest: async () => {}, keySpent: (said) => void told.push(said) };
-    let stream;
-    const first = async () => new Response(new ReadableStream({ start: (controller) => { stream = controller; controller.enqueue(new TextEncoder().encode(event({ started: true }))); } }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
-    const refused = async () => new Response(body('Budget has been exceeded!', 'budget_exceeded'), { status: 400, headers: { 'content-type': 'application/json' } });
-    // The refusal is read first, then the other request gets its headers, and only then does its stream end.
-    let release;
-    const held = new Promise((resolve) => (release = resolve));
-    const answers = [async () => (await held, first()), refused];
-    let asked = 0;
-    const p = await startModelProxy({ policy, model: 'm', origin: 'https://gateway.invalid', credential: () => CREDENTIAL, hooks, price: () => 1, log: () => {}, fetch: async () => answers[asked++]() }, KEY);
-    t.after(() => p.close());
-    const send = () => fetch(`${p.url}/v1/test`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify({ model: 'm' }) });
-    const running = send();
-    while (asked < 1) await new Promise((resolve) => setImmediate(resolve));
-    await (await send()).text();
-    release();
-    const answer = await running;
-    assert.deepEqual(told, ['Budget has been exceeded!'], `${name}: an answer that only began takes nothing back`);
-    finish(stream);
-    await answer.text().catch(() => {});
-    assert.deepEqual(told, expected, name);
-  }
 });

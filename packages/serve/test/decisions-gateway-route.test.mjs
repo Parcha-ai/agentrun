@@ -276,8 +276,8 @@ test("7. a run whose own model key has no budget left at the gateway: its Jev de
   // The provider alone, for each status LiteLLM refuses a spent key with, on a claim environment that also holds the
   // server's gateway key. Under --faux every Jev request goes through the loopback-only fetch: a request to TypeSafe's
   // API, OpenRouter or any host but the gateway would show in `asked`.
-  for (const [status, exhaustedError] of [[400], [429], [422, { type: "invalid_request_error", litellm_error_type: "budget_exceeded" }]]) {
-    const spentGw = await gatewayFor(t, { exhausted: [RUN_KEY], exhaustedStatus: status, exhaustedError });
+  for (const status of [400, 429]) {
+    const spentGw = await gatewayFor(t, { exhausted: [RUN_KEY], exhaustedStatus: status });
     asked.length = 0;
     const env = layJevRunKey({ AGENT_MODEL_BASE_URL: `${spentGw.url}/v1`, AGENT_MODEL_API_KEY: SERVER_KEY, [FAUX_ENV]: "1", [FAUX_JEV_ENV]: LOOPBACK_ONLY }, { origin: spentGw.url, key: () => RUN_KEY });
     const built = await decisionProvidersIn(env);
