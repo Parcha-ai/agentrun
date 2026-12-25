@@ -242,6 +242,9 @@ export interface ProviderPolicy {
    *  arguments, UTF-8, never the framing around them (ids, indexes, sequence numbers). A stopped request counts what of
    *  this reached its client, as pi counts the blocks it streamed. Absent: the bytes as sent. */
   contentBytesOf?(event: string): number;
+  /** The estimated tokens of the content `contentBytesOf` counts in one event (`estimatedTokens` of the same text): what
+   *  a stopped request's own cost counts it at (`Ended.writtenTokens`). Absent beside `contentBytesOf`: no such cost. */
+  contentTokensOf?(event: string): number;
   /** The input the response reported before its end (Anthropic's message_start usage, Gemini's usageMetadata): its
    *  uncached input and its cache reads and writes, from the response's text as kept (its start and its end). A stopped
    *  request's input is priced by it (InputRead), its cache reads at the cache-read rate; none, or every count 0: its
@@ -1881,6 +1884,8 @@ function bookingEndOf(evidence: {
   noUsage: boolean;
   stoppedByClient: boolean;
   streamed: number;
+  /** The content of `streamed` as estimated tokens; undefined where no reader gives them. */
+  written: number | undefined;
   hiddenTokens: number;
   reasonedBytes: number;
   contentSeen: boolean;
@@ -1896,7 +1901,7 @@ function bookingEndOf(evidence: {
 }) {
   const {
     seen, answered, failedCode, routeAnsweredError, refusedIn, erredIn, filtered, usd, tableUsd, noUsage,
-    stoppedByClient, streamed, hiddenTokens, reasonedBytes, contentSeen, openMs, wholeBody, rate, stopInput, stoppedCachedInput, seenOnly,
+    stoppedByClient, streamed, written, hiddenTokens, reasonedBytes, contentSeen, openMs, wholeBody, rate, stopInput, stoppedCachedInput, seenOnly,
   } = evidence;
   // Only streamed answers contribute measured content. A whole JSON body keeps its budget and its hold.
   const bounded = openMs !== undefined && wholeBody !== true;
@@ -1913,7 +1918,7 @@ function bookingEndOf(evidence: {
     } : {}),
   } : {};
   const ended: Ended = refusedIn !== undefined ? { end: "nothing", label: "refused", reason: refusedIn }
-    : stoppedByClient && usd === null ? { end: "stopped", streamedTokens: streamed + (stoppedSeenOnly ? 0 : unseenCounted), ...(stopInput === undefined ? (stoppedCachedInput === undefined ? {} : { cachedInput: stoppedCachedInput }) : { input: stopInput }), ...(stoppedSeenOnly ? { seenOnly: true as const } : {}) }
+    : stoppedByClient && usd === null ? { end: "stopped", streamedTokens: streamed + (stoppedSeenOnly ? 0 : unseenCounted), ...(written === undefined ? {} : { writtenTokens: written + (stoppedSeenOnly ? 0 : unseenCounted) }), ...(stopInput === undefined ? (stoppedCachedInput === undefined ? {} : { cachedInput: stoppedCachedInput }) : { input: stopInput }), ...(stoppedSeenOnly ? { seenOnly: true as const } : {}) }
     : !seen ? (isConnectCode(failedCode) ? { end: "nothing", label: "never_left" } : { end: "lost", label: "error_before" })
     : !seen.ok ? (routeAnsweredError ? { end: "answered", usd, label: "error" as const, reason: erredIn ?? "", ...(tableUsd === undefined ? {} : { tableUsd }) } : isGatewayTimeout(seen.status) ? { end: "lost", label: "gateway_timeout" } : { end: "nothing", label: "status" })
     : !answered && usd === null ? { end: "lost", label: "error_after", began: true }
@@ -2043,7 +2048,7 @@ function initialMeasurement({ policy, body, sent, measuring, ownModel, reasoning
   let hiddenTokens = 0;
   /** The content and the reasoning the client was sent, by the policy's reading of each event (content: text,
    *  reasoning and tool arguments; reasoning: what of its reasoning streamed). */
-  const sentOf = eventCounter({ content: policy.contentBytesOf?.bind(policy), reasoning: policy.reasoningBytesOf?.bind(policy) });
+  const sentOf = eventCounter({ content: policy.contentBytesOf?.bind(policy), reasoning: policy.reasoningBytesOf?.bind(policy), tokens: policy.contentTokensOf?.bind(policy) });
   try {
     outputTokensAsked = figure(policy.outputAsked?.(body));
     outputTokensLeast = figure(ownModel ? policy.outputLeast?.(body, { most: reasoningMost() }) : policy.outputLeast?.(body));
@@ -3255,6 +3260,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // What it streamed: its content where the policy reads it, never the provider's framing; else the bytes as sent.
       const streamed = policy.contentBytesOf ? sentOf.bytes("content") : downstream.sentBytes;
       const reasonedBytes = sentOf.bytes("reasoning");
+      // The same content as estimated tokens, rounded up once; the bytes as sent count 4 a token.
+      const written = !policy.contentBytesOf ? Math.ceil(downstream.sentBytes / 4) : policy.contentTokensOf ? Math.ceil(sentOf.bytes("tokens")) : undefined;
       const stated = policy.outputTokensPerSecondMost?.(body);
       const rate = typeof stated === "number" && Number.isFinite(stated) && stated > 0 ? stated : OUTPUT_TOKENS_PER_SECOND_MOST;
       const sentAt = result?.read.sentAt;
@@ -3290,7 +3297,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const { stopped: bound, ended } = bookingEndOf({
         seen, answered: answered !== undefined, failedCode, routeAnsweredError: answeredErrorRead !== undefined,
         refusedIn, erredIn, filtered: finish.filter.kind !== "none", usd, tableUsd, noUsage,
-        stoppedByClient, streamed, hiddenTokens, reasonedBytes, contentSeen, openMs, wholeBody, rate, stopInput, stoppedCachedInput,
+        stoppedByClient, streamed, written, hiddenTokens, reasonedBytes, contentSeen, openMs, wholeBody, rate, stopInput, stoppedCachedInput,
         seenOnly: gatewayKeepsNoStop(ids, options.gateway === "litellm"),
       });
       // On an origin whose answers state their cost (OpenRouter's, a translation's), the answer's id there, from the start

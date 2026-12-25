@@ -8072,12 +8072,12 @@
                           "stopped_requests": {
                             "type": "integer",
                             "minimum": 1,
-                            "description": "On `tokens`: of `requests`, those this server stopped part way (a person's cancel or stop, the run's cap). Each is billed at an estimate at its price (its input, its output so far, a 1,024-token allowance for the stop and the reasoning budget it had not streamed), never past what was held for it, or at that hold, the most it can have cost: the provider bills a request it was streaming when the stop cut it, and on some routes a gateway's meter keeps no usage for it. Absent with none."
+                            "description": "On `tokens`: of `requests`, those this server stopped part way (a person's cancel or stop, the run's cap). Each counts in `usd` at an upper estimate at its price (its input, its output so far, a 1,024-token allowance for the stop and the reasoning budget it had not streamed), never past what was held for it, or at that hold, the most it can have cost: the provider bills a request it was streaming when the stop cut it, and on some routes a gateway's meter keeps no usage for it. Absent with none."
                           },
                           "stopped_usd": {
                             "type": "number",
                             "minimum": 0,
-                            "description": "On `tokens`: the sum of the `stopped_requests`' figures, in `usd`."
+                            "description": "On `tokens`: an estimate of what the `stopped_requests` used, at their price: their input, the tokens they had written and, where their provider hides its reasoning, the reasoning they can have done in the time they ran. `usd` counts each of them at the most it can have cost, which can be higher than this."
                           },
                           "stopped_cached_tokens": {
                             "type": "integer",

@@ -31,7 +31,8 @@
  *  `answered`'s `filtered` (a content-filter end: its reported usage, else the hold, as any answer). An answer's
  *  `tableUsd`: beside a figure the provider reported (`usd`), the price table's for the same usage. A refusal's or an
  *  error's `reason`: the provider's own words, the credential cut. A stop's `cachedInput`, with no `input`: of its
- *  input bound, what its provider was expected to read from its cache as it left, priced at the cache-read rate. */
+ *  input bound, what its provider was expected to read from its cache as it left, priced at the cache-read rate. A stop's
+ *  `writtenTokens`: `streamedTokens` with its content counted as estimated tokens (host/text-tokens.ts), not one a byte. */
 /** The input a request's answer reported before it was cut (Anthropic's message_start, Gemini's usageMetadata): its
  *  uncached input, what was read from the cache, and what was written to it, in tokens. A stop priced by it counts its
  *  input as the provider bills it, never the whole input bound uncached. */
@@ -43,7 +44,7 @@ export type Ended =
   | { end: "nothing"; label: "status" | "never_left" }
   | { end: "nothing"; label: "refused"; reason?: string }
   | { end: "lost"; label: "error_before" | "error_after" | "gateway_timeout" | "retried" | "cut"; began?: boolean }
-  | { end: "stopped"; streamedTokens: number; input?: InputRead; seenOnly?: true; cachedInput?: number };
+  | { end: "stopped"; streamedTokens: number; writtenTokens?: number; input?: InputRead; seenOnly?: true; cachedInput?: number };
 
 /** What a path prices a request with: what its cap held for it, and what it counts at when stopped having streamed
  *  `tokens` (its input, those tokens and the stop's allowance, at most its output limit, at its price; `seenOnly`: no
@@ -55,8 +56,10 @@ export type StoppedPrice = (streamedTokens: number, input?: InputRead, seenOnly?
 export type Priced = { hold?: number; stoppedPrice?: StoppedPrice; free?: boolean; noUsage?: number };
 
 /** A booked request: its figure (null when no one knows it and nothing was held), and the rule that gave it. `atMost`: a
- *  stopped request booked at its hold, the most it can have cost (turnCostOf), never less. */
-export type Booked = { usd: number | null; rule: string; atMost?: true };
+ *  stopped request booked at its hold, the most it can have cost (turnCostOf), never less. `stoppedCostUsd`: a stopped
+ *  request's estimate of what it used, its written part counted in tokens and with no allowance for the stop, at most `usd`. Only a usage line's
+ *  `stopped_usd` reads it: every limit and every cost keeps `usd`. */
+export type Booked = { usd: number | null; rule: string; atMost?: true; stoppedCostUsd?: number };
 
 const figure = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined);
 
@@ -99,10 +102,16 @@ export function bookRequest(ended: Ended, priced: Priced): Booked {
     case "lost":
       return { usd: unmetered ?? null, rule };
     case "stopped": {
-      const streamed = figure(ended.streamedTokens);
-      const stopped = unmetered !== undefined && streamed !== undefined && priced.stoppedPrice ? figure(priced.stoppedPrice(streamed, inputReadOf(ended.input), ended.seenOnly === true, figure(ended.cachedInput))) : undefined;
+      const priceOf = (tokens: unknown, seenOnly: boolean) => {
+        const counted = figure(tokens);
+        return unmetered !== undefined && counted !== undefined && priced.stoppedPrice ? figure(priced.stoppedPrice(counted, inputReadOf(ended.input), seenOnly, figure(ended.cachedInput))) : undefined;
+      };
+      const stopped = priceOf(ended.streamedTokens, ended.seenOnly === true);
       if (unmetered === undefined) return { usd: null, rule };
-      return stopped !== undefined && stopped < unmetered ? { usd: stopped, rule } : { usd: unmetered, rule, atMost: true };
+      const booked: Booked = stopped !== undefined && stopped < unmetered ? { usd: stopped, rule } : { usd: unmetered, rule, atMost: true };
+      // What it used takes no allowance for the stop on any route: those tokens were never seen.
+      const cost = priceOf(ended.writtenTokens, true);
+      return cost === undefined ? booked : { ...booked, stoppedCostUsd: Math.min(cost, booked.usd!) };
     }
   }
 }

@@ -207,6 +207,12 @@ test('under a cap, a step is sent with its output limited to what is left, and o
   assert.deepEqual(halted, [], 'the cap ends the turn in its own words, not the policy\'s');
 });
 
+test('the policy estimates the tokens of reasoning, text and tool arguments as they stream', () => {
+  const policy = musePolicy({ model: MODEL, tools: ['echo'] });
+  const tokens = (type, delta) => policy.contentTokensOf(`data: ${JSON.stringify({ type, delta })}\n\n`);
+  assert.deepEqual([tokens('response.reasoning_summary_text.delta', 'abcd'), tokens('response.output_text.delta', '漢字'), tokens('response.function_call_arguments.delta', '{"a":"b"}'), tokens('response.output_item.added', 'abcd')], [1, 1.25, 2.25, 0]);
+});
+
 test('the policy: recorded steps pass whole (a tool\'s result, a resumed history), and its usage, cut, filter, note and limit are read as the API writes them', () => {
   const policy = musePolicy({ model: MODEL, tools: ['echo'], maxOutputTokens: 64000 });
   assert.deepEqual(policy.routes.map((r) => `${r.method} ${r.path}${r.local ? ` (here, ${r.local})` : ''}`), ['GET /muse-code/models (here, 200)', 'POST /v1/responses']);

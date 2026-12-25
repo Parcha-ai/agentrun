@@ -3107,6 +3107,25 @@ test("a pane's model request its client stopped part way (the CLI gone mid-answe
   assert.equal(typeof row.costUsd, "number", `the run's cost is known: ${JSON.stringify(row)}`);
 });
 
+test("a pane's stopped request that had written words books the cap's figure and, beside it, what the words cost", { timeout: 120_000 }, async (t) => {
+  const delta = "The ledger balances once the March entries move to April. ".repeat(20);
+  const answer = (res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } })}\n\n`);
+    res.write(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", item_id: "m1", output_index: 0, content_index: 0, delta })}\n\n`);
+  };
+  const { server, requests, logged, entries } = await paneRun(t, { answer, launched: { max_cost_usd: 5 } });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(() => requests.length > 0, `the request reached the model: ${said()}`);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  const booked = (await entries()).find((e) => e.kind === "runner.turn" && e.data.rule === "stopped");
+  assert.ok(booked?.data.stoppedCostUsd > 0 && booked.data.stoppedCostUsd < booked.data.bookedUsd, JSON.stringify(booked?.data));
+  assert.equal(booked.data.usd, null);
+});
+
 test("a capped pane's request that finds the cap's room held by one in flight waits for it and is sent once it settles, never refused at once: a CLI's side request beside its answer", { timeout: 120_000 }, async (t) => {
   // The first request's answer is held open until the test lets it go; the second is sent 50 ms after it, while the
   // first holds the room.
