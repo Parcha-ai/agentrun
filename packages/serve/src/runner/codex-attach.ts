@@ -733,7 +733,11 @@ const CLIENT_DROPPED = ["service_tier"];
  *  only when the session's sub-agents are on (codexPolicy's `collaboration`). */
 export function codexPanePolicy(codexPolicy: typeof CodexPolicy, model: { readonly model: string; readonly plan?: boolean }, subagents?: SubagentPolicy): (tools: readonly string[]) => ProviderPolicy {
   const collaboration = subagents?.enabled === true;
-  return (tools) => codexPolicy({ model: model.model, tools: [...tools], ...(model.plan ? { plan: true } : {}), ...(collaboration ? { collaboration } : {}) });
+  return (tools) => {
+    // Broken tool calls are not counted in a terminal (claude-attach.ts claudePanePolicy).
+    const { brokenCalls: _, ...policy } = codexPolicy({ model: model.model, tools: [...tools], ...(model.plan ? { plan: true } : {}), ...(collaboration ? { collaboration } : {}) });
+    return policy;
+  };
 }
 
 /** The words a request refused for its sub-agent's depth starts with: what the pane shows for that sub-agent's turn. */
