@@ -150,3 +150,20 @@ export async function toolEffects(store, name, key = 's1') {
   const state = await stateOf(store, key);
   return state.effectOrder.filter((effect) => effect.name === `tool.${name}`);
 }
+
+/** `inner` as an engine leaves it that gave the session's state up at 8 MiB: that word last in its last batch, nothing of
+ *  the run's ceiling in it. What is written after it is kept as it is. */
+export async function givenUp(inner) {
+  const of = (record) => record.data?.input?.streams?.['acp.state'];
+  const last = (await inner.read('s1')).filter(of).at(-1).data.key;
+  const read = async (...asked) => (await inner.read(...asked)).map((record) => {
+    if (!of(record) || record.data.key !== last) return record;
+    const given = structuredClone(record);
+    of(given).entries.push({ data: { dropped: true, bytes: 8_400_000, limit: 8 * 1024 * 1024 } });
+    return given;
+  });
+  return { ...inner, read, open: async (...asked) => {
+    const opened = await inner.open(...asked);
+    return { ...opened, read: () => read(asked[0]), append: (records) => opened.append(records) };
+  } };
+}

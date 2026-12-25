@@ -79,16 +79,18 @@ function sweep() {
   return swept;
 }
 
-/** A new schema name for one store of this file (Postgres), counted to the test running now (its end checks it). */
-export async function freshSchema() {
+/** A new schema name for one store of this file (Postgres), counted to test `t`, else the one running now (its end checks it). */
+export async function freshSchema(t) {
   await sweep();
   const schema = `t_${fileTag}_${process.pid}_${++made}`;
-  tests.at(-1)?.schemas.push(schema);
+  scopeOf(t)?.schemas.push(schema);
   return schema;
 }
 
-/** The tests running now, innermost last: a file's tests run one at a time, and a subtest runs inside its test. */
+/** The tests running now, innermost last: a file's tests run one at a time, and a subtest runs inside its test. Tests that
+ *  run side by side name themselves (`t`), as the last one started is not theirs. */
 const tests = [];
+const scopeOf = (t) => (t ? tests.find((scope) => scope.t === t) : tests.at(-1));
 
 /** On Postgres, the server a test starts opens a schema of its own (AGENTRUN_STORE_URL and AGENTRUN_STORE_SCHEMA, as the
  *  server reads them with no launcher), dropped at the test's end; on SQLite, nothing: the server's data directory. */
@@ -111,11 +113,11 @@ export async function serverStoreOnTarget() {
  *  exit follows it) before it counts as left open. */
 const LEFT_OPEN_WAIT_MS = 5_000;
 
-/** `close` runs at the end of the test running now, after every after-hook of the test's own (a runner it closes there is
+/** `close` runs at the end of test `t`, else of the one running now, after every after-hook of the test's own (a runner it closes there is
  *  closed first). False when no test is running (a file's before-hook or top level) or on SQLite: the caller closes at
  *  the file's end then. */
-export function atTestEnd(close) {
-  const scope = tests.at(-1);
+export function atTestEnd(close, t) {
+  const scope = scopeOf(t);
   if (!scope) return false;
   scope.closers.push(close);
   return true;
@@ -163,7 +165,7 @@ async function endTest(scope) {
 // the end, after the rest of its hooks and the end have run. (beforeEach's context is the test's own.)
 if (onPostgres) {
   beforeEach((t) => {
-    const scope = { closers: [], schemas: [], hookErrors: [] };
+    const scope = { t, closers: [], schemas: [], hookErrors: [] };
     tests.push(scope);
     const after = t.after.bind(t);
     t.after = (fn, options) =>

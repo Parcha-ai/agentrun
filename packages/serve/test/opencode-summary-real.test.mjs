@@ -125,6 +125,7 @@ describe("a conversation that outgrows its window", { concurrency: 3 }, () => {
         const end = await s.ask(QUESTION);
         assert.equal(end.status, "failed", JSON.stringify(end));
         assert.match(end.error, words);
+        assert.match(end.error, /, so the run ends here\.$/, "a failed run takes no next message, so none is promised");
         assert.ok(w.seen.at(-1).summary, "nothing is asked over it");
         assert.equal(summaries(w).length, 1);
         assert.equal(w.said.join(""), "");
