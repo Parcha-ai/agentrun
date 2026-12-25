@@ -121,6 +121,41 @@ test('Muse\'s side calls as recorded (its approval judge, its goal reminder) are
   assert.deepEqual(logged.filter(([message]) => message === MUSE_SIDE_LOGGED), [[MUSE_SIDE_LOGGED, { status: 400 }], [MUSE_SIDE_LOGGED, { status: 400 }]], 'each said in the log: a Muse that asks again shows');
 });
 
+/** Muse's summary of a full conversation, as it sends one: a step's body with its request last, not streamed. */
+const summary = () => {
+  const { headers, body } = recorded('mainAfterTool');
+  const { 'x-tbh-thread-id': _thread, ...kept } = headers;
+  const { stream: _stream, ...rest } = body;
+  return { headers: { ...kept, 'x-tbh-agent-role': 'summarizer', accept: '*/*' }, body: { ...rest, input: [...body.input, { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Summarize the conversation.' }] }] } };
+};
+
+test("Muse's summary of a full conversation reaches the provider checked as a step is, and is booked at its own usage; the run goes on", async (t) => {
+  const usage = { input_tokens: 45_000, output_tokens: 900, input_tokens_details: { cached_tokens: 40_000 }, output_tokens_details: { reasoning_tokens: 0 } };
+  const { origin, post, ends, halted } = await started(t, { usage, step: () => ({ text: 'THE_SUMMARY' }) });
+  const { headers, body } = summary();
+  const answer = await post({ headers, body });
+  assert.equal(answer.status, 200);
+  assert.equal(JSON.parse(answer.text).output[0].content[0].text, 'THE_SUMMARY');
+  const [sent] = origin.responses();
+  assert.equal(sent.headers.authorization, `Bearer ${PROVIDER_KEY}`);
+  assert.equal(sent.headers['x-tbh-agent-role'], undefined);
+  assert.equal(sent.body.store, false);
+  assert.equal(sent.body.input.at(-1).content[0].text, 'Summarize the conversation.');
+  assert.deepEqual(ends.map((u) => [u.input, u.cacheRead, u.output]), [[5_000, 40_000, 900]]);
+  assert.deepEqual(halted, []);
+  // Each of a step's rules holds for it, and it may not stream.
+  for (const [name, bad] of [
+    ['a sub-agent\'s', { headers: { ...headers, 'x-tbh-parent-thread-id': 'p1' }, body }],
+    ['streamed', { headers, body: { ...body, stream: true } }],
+    ['another model', { headers, body: { ...body, model: 'another-model' } }],
+    ['a tool not ours', { headers, body: { ...body, tools: [{ type: 'namespace', name: 'muse', tools: [{ type: 'function', name: 'bash' }] }] } }],
+    ['a key Muse does not send', { headers, body: { ...body, previous_response_id: 'r1' } }],
+    ['another cache key', { headers, body: { ...body, prompt_cache_key: 'other' } }],
+  ]) assert.equal((await post(bad)).status, 403, name);
+  assert.equal(origin.responses().length, 1, 'none of them sent');
+  assert.equal(ends.length, 1, 'none of them booked');
+});
+
 test('what a step may not carry is refused before the provider is asked, and ends the run: Muse\'s own tools as recorded, a tool beside ours, another model, a key Muse does not send, a part or a part\'s key Muse does not send, a step not streamed, a role it does not send, a sub-agent\'s step', async (t) => {
   const { origin, post, key, booking, halted } = await started(t);
   const step = recorded('mainFirst');

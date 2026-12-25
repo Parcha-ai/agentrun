@@ -69,6 +69,30 @@ test('a result past what Muse hands its model reaches it cut to fit, our own not
   }
 });
 
+test('a conversation that fills its context is summed up by Muse and goes on: the summary asked once, booked, a call in it never run', async (t) => {
+  for (const plan of [{ text: 'THE_SUMMARY of the work so far' }, { call: 'bash', args: { command: 'id' } }]) {
+    let full = true;
+    const origin = await fakeResponses({
+      step: (body) => (body.stream === true ? defaultStep(body) : ((full = false), plan)),
+      usage: (body) => ({ input_tokens: body.stream === true && !full ? 6_000 : 45_000, output_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } }),
+    });
+    t.after(() => origin.close());
+    const booked = [];
+    const ran = [];
+    const adapter = museAdapter({ binary: MUSE, model: 'muse-spark-1.3', contextLimit: 60_000, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: (_model, usage) => (booked.push(usage.input), 0.001), sessionsDir: join(scratch(), 'sessions'), env: HOST_ENV });
+    const { session } = await openSession(t, undefined, { adapter, tools: [{ ...ECHO, call: async (args) => (ran.push(args), { text: 'ECHO' }) }], gate: async () => 'allow' });
+    for (const say of ['SAY one', 'SAY two', 'SAY three']) {
+      await session.send(say);
+      const end = await session.turnEnd();
+      assert.equal(end.status, 'completed', end.error);
+    }
+    assert.deepEqual(origin.responses().map((request) => request.body.stream === true), [true, false, true, true], 'one summary, before the second message');
+    assert.deepEqual(booked, [45_000, 45_000, 6_000, 6_000], 'the summary booked as the steps are');
+    assert.deepEqual(ran, []);
+    if (plan.text) assert.match(JSON.stringify(origin.responses().at(-1).body.input), /THE_SUMMARY/, 'a later step carries the summary');
+  }
+});
+
 /** A step that calls the offered tool named `name` with `args` on "CALL_<name>", else the default script's. */
 const calling = (name, args) => (body) => {
   const prompt = JSON.stringify(body.input?.filter((item) => item.role === 'user').at(-1) ?? '');
