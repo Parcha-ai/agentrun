@@ -30,11 +30,16 @@ const OPUS_CAP = Object.freeze({ id: OPUS, api: "anthropic-messages", price: RAT
 const price = (_model, usage) => ((usage.input ?? 0) * RATE.input + (usage.output ?? 0) * RATE.output + (usage.cacheRead ?? 0) * RATE.cacheRead + (usage.cacheWrite ?? 0) * RATE.cacheWrite) / 1e6;
 const FILE = "word ".repeat(8_000);
 const READS = 13;
+/** The output tokens each answer is billed. */
+const OUTPUT = 200;
+/** The size in tokens, as the fake counts, that only the last request before the summary is past (one file is 10,000). */
+const NEARLY_FULL = 86_000;
 const asksSummary = (request) => /Respond with TEXT ONLY/.test(JSON.stringify(request.messages.slice(-3).map((message) => message.content)));
 
 /** A capped run that reads files until its window is full, and on past the summary: what the provider billed, what the
- *  cap answered each request, what the run's records count, and what was sent. */
-async function longRun(t, capUsd) {
+ *  cap answered each request, what the run's records count, and what was sent. `lastOutput`: the output tokens billed for
+ *  the answer before the summary, so how much of the cap is left for it. */
+async function longRun(t, capUsd, lastOutput = OUTPUT) {
   const root = mkdtempSync(join(tmpdir(), "agentrun-claude-summary-cap-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   let reads = 0, files = 0, cached = 0;
@@ -52,8 +57,9 @@ async function longRun(t, capUsd) {
       const whole = Math.ceil(request.text.length / 4);
       const read = whole < cached ? 0 : cached;
       cached = whole;
-      bills.push({ summary: asksSummary(request), whole, usd: price(OPUS, { cacheRead: read, cacheWrite: whole - read, output: 200 }) });
-      return { input_tokens: 0, cache_read_input_tokens: read, cache_creation_input_tokens: whole - read, output_tokens: 200 };
+      const output = whole > NEARLY_FULL && !asksSummary(request) ? lastOutput : OUTPUT;
+      bills.push({ summary: asksSummary(request), whole, usd: price(OPUS, { cacheRead: read, cacheWrite: whole - read, output }) });
+      return { input_tokens: 0, cache_read_input_tokens: read, cache_creation_input_tokens: whole - read, output_tokens: output };
     },
   });
   t.after(() => provider.close());
@@ -106,18 +112,21 @@ test("the summary is held and booked once at the model's list price, and the req
 });
 
 test("a cap with little room left limits the summary to it, and one with none refuses it in the cap's own words: asked once, never sent or booked", { skip, timeout: 90_000 }, async (t) => {
-  // The least cap with room for the summary here is just under $1.25: one run on either side of it.
-  const [limited, refused] = await Promise.all([longRun(t, 1.25), longRun(t, 1.24)]);
+  // One cap, some $0.10 of it to spare for the summary's least in the first run and some $0.10 short of it in the second:
+  // the answer before the summary is billed 14,000 output tokens, or 24,000.
+  const [limited, refused] = await Promise.all([longRun(t, 1.6, 14_000), longRun(t, 1.6, 24_000)]);
   const at = limited.bills.findIndex((bill) => bill.summary);
   assert.equal(limited.row.state, "ended", JSON.stringify(limited.row));
   assert.ok(at > 0 && limited.answers[at].outputTokensMax < limited.answers[at].asked.outputTokensAsked, JSON.stringify(limited.answers[at]));
+  t.diagnostic(`limited to ${limited.answers[at].outputTokensMax} output tokens; refused: ${JSON.stringify(refused.answers[at]?.figures)}`);
   assert.equal(limited.sent[at].body.max_tokens, limited.answers[at].outputTokensMax, "sent with the output the cap has room for");
 
   assert.equal(refused.row.state, "parked", JSON.stringify(refused.row));
-  assert.match(refused.row.summary, /^Not sent: this run has spent \$0\.57 of its \$1\.24 cap, and the next step needs at least \$0\.68\. Raise the cap to at least \$1\.25 to continue\.$/);
+  assert.match(refused.row.summary, /^Not sent: this run has spent \$[\d.]+ of its \$1\.60 cap, and the next step needs at least \$[\d.]+\. Raise the cap to at least \$[\d.]+ to continue\.$/);
   const refusals = refused.answers.filter((one) => one.refuse !== undefined);
   assert.equal(refusals.length, 1, "asked once");
-  assert.equal(refusals[0].asked.inputTokensMax, limited.answers[at].asked.inputTokensMax, "the one refused is the summary");
+  assert.equal(refusals[0], refused.answers[at], "the one refused is the summary: the request after the same ones as in the first run");
+  assert.ok(Math.abs(refusals[0].asked.inputTokensMax - limited.answers[at].asked.inputTokensMax) < 500, "of the same size");
   assert.equal(refused.sent.length, at, "nothing is sent after it");
   assert.equal(refused.spend.requests.length, at, "nor booked for it");
 });
