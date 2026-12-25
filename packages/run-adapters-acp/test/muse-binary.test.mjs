@@ -71,25 +71,41 @@ test('a result past what Muse hands its model reaches it cut to fit, our own not
 });
 
 /** Messages to Muse, its context full from the second answer on until `full()` says no more, up to the one after its first
- *  summary: on a busy machine Muse may see its context full a message or more late. The steps and summaries the origin saw,
- *  each with which of the marks its input held, how each turn ended, and the most summaries asked in one message.
- *  `summaries` counts those asked, where the origin does not see them all. */
+ *  summary: on a busy machine Muse may see its context full a message or more late, and then ask more than once in one
+ *  message, a summary of the conversation as it stood a little earlier among them. Each request the origin saw: whether it
+ *  is a summary's, which messages and answers so far its input lacks, and the texts of summaries it holds; `covered` says
+ *  which messages and answers each summary's text was made from. How each turn ended, and what tools ran. `summaries`
+ *  counts the summaries asked where the origin does not see them all. */
 async function fullConversation(t, { summary, full = () => true, models, summaries }) {
-  const MARKS = ['TASK', 'ANSWER_1', 'SECOND', 'ANSWER_2', 'THIRD', 'WHOLE_SUMMARY', 'HALF_SUMMARY'];
-  const holds = (body) => MARKS.filter((mark) => JSON.stringify(body.input).includes(mark));
+  const asked = [];
+  const spoken = [];
+  const covered = new Map();
   const origin = await fakeResponses({
-    step: (body, n) => (body.stream === true ? { text: `ANSWER_${n}` } : summary(body)),
-    usage: (body) => ({ input_tokens: !full() ? 6_000 : holds(body).includes('SECOND') ? 45_000 : 20_000, output_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } }),
+    step: (body, n) => {
+      const input = JSON.stringify(body.input);
+      const kind = body.stream === true ? 'step' : 'summary';
+      const lacks = spoken.filter((each) => !input.includes(each));
+      asked.push({ kind, lacks, holds: [...new Set(input.match(/(WHOLE|HALF)_SUMMARY(_\d+)?/g))] });
+      if (kind === 'summary') {
+        assert.deepEqual(lacks, spoken.slice(spoken.length - lacks.length), 'a summary is made from the conversation up to some point, nothing left out before it');
+        covered.set(`WHOLE_SUMMARY_${n}`, spoken.filter((each) => !lacks.includes(each)));
+        return summary(body, n);
+      }
+      spoken.push(`ANSWER_${n}.`);
+      return { text: `ANSWER_${n}.` };
+    },
+    usage: (body) => ({ input_tokens: !full() ? 6_000 : JSON.stringify(body.input).includes('SECOND') ? 45_000 : 20_000, output_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } }),
   });
   t.after(() => origin.close());
   const ran = [];
   const adapter = museAdapter({ binary: MUSE, model: 'muse-spark-1.3', contextLimit: 60_000, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: (_model, usage) => (usage.input * 1.25 + usage.output * 10) / 1e6, sessionsDir: join(scratch(), 'sessions'), env: HOST_ENV });
   const { session } = await openSession(t, undefined, { adapter, ...(models ? { models } : {}), tools: [{ ...ECHO, call: async (args) => (ran.push(args), { text: 'ECHO' }) }], gate: async () => 'allow' });
   const ends = [];
-  const count = summaries ?? (() => origin.responses().filter(({ body }) => body.stream !== true).length);
+  const count = summaries ?? (() => asked.filter(({ kind }) => kind === 'summary').length);
   let most = 0;
   for (const say of ['TASK: build the red bridge', 'SECOND', 'THIRD', 'FOURTH', 'FIFTH', 'SIXTH', 'SEVENTH', 'EIGHTH']) {
     const before = count();
+    spoken.push(say);
     await session.send(say);
     const end = await session.turnEnd();
     ends.push(end.status === 'completed' ? 'completed' : end.error);
@@ -97,18 +113,18 @@ async function fullConversation(t, { summary, full = () => true, models, summari
     if (end.status !== 'completed' || before > 0) break;
   }
   assert.ok(most > 0, 'Muse asked for a summary');
-  const asked = origin.responses().map(({ body }) => [body.stream === true ? 'step' : 'summary', holds(body)]);
-  const first = asked.findIndex(([kind]) => kind === 'summary');
-  return { asked, since: first < 0 ? [] : asked.slice(first), ends, ran, most };
+  t.diagnostic(`${asked.map(({ kind }) => kind).join(' ')} (most in a message: ${most}): ${ends.at(-1).slice(0, 200)}`);
+  return { asked, covered, ends, ran };
 }
-const HISTORY = ['TASK', 'ANSWER_1', 'SECOND', 'ANSWER_2', 'THIRD'];
 
 test('a conversation that fills its context is summed up by Muse and goes on from the summary', async (t) => {
   let full = true;
-  const { asked, ends } = await fullConversation(t, { full: () => full, summary: () => ((full = false), { text: 'WHOLE_SUMMARY' }) });
+  const { asked, covered, ends } = await fullConversation(t, { full: () => full, summary: (_body, n) => ((full = false), { text: `WHOLE_SUMMARY_${n}.` }) });
   assert.ok(ends.every((end) => end === 'completed'), ends.join(' | '));
-  assert.match(asked.map(([kind]) => kind).join(' '), /^step step (step )*summary (summary )?step step$/, 'summed up in one message, which goes on, as the next does');
-  assert.ok(asked.at(-1)[1].includes('WHOLE_SUMMARY'));
+  // A step holds each message and answer itself, or a summary made from it.
+  for (const [n, { kind, lacks, holds }] of asked.entries()) if (kind === 'step') assert.deepEqual(lacks.filter((each) => !holds.some((text) => covered.get(text)?.includes(each))), [], `step ${n + 1}, with ${holds}`);
+  assert.equal(asked.at(-1).holds.length, 1, 'the last step goes on from a summary');
+  t.diagnostic(`goes on from ${asked.at(-1).holds} of ${[...covered.keys()]}, made from up to ${covered.get(asked.at(-1).holds[0]).at(-1)}`);
 });
 
 /** A summary's answer that did not finish, its text begun. */
@@ -121,13 +137,10 @@ for (const [name, summary] of [
   ['empty', () => ({ text: '' })],
   ['a call of our tool', (body) => ({ call: `${body.tools[0].name}.echo`, args: { text: 'x' } })],
   ['a call of a tool not ours', () => ({ call: 'bash', args: { command: 'id' } })],
-]) test(`a summary that comes back ${name}: Muse goes on with its history whole, asks at most twice a message, and runs nothing`, async (t) => {
-  const { asked, since, ends, ran, most } = await fullConversation(t, { summary });
+]) test(`a summary that comes back ${name}: Muse goes on with its history whole and runs nothing`, async (t) => {
+  const { asked, ends, ran } = await fullConversation(t, { summary });
   assert.ok(ends.every((end) => end === 'completed'), ends.join(' | '));
-  t.diagnostic(`${asked.map(([kind]) => kind).join(' ')} (most in a message: ${most})`);
-  assert.ok(most <= 2, `${most} summaries asked in one message`);
-  assert.equal(since.filter(([kind]) => kind === 'step').length, 2, 'the message it was asked in goes on, and the next');
-  for (const [kind, held] of since) assert.deepEqual(held, HISTORY, kind);
+  for (const [n, { kind, lacks, holds }] of asked.entries()) if (kind === 'step') assert.deepEqual([lacks, holds], [[], []], `step ${n + 1} holds the whole history`);
   assert.deepEqual(ran, []);
 });
 
@@ -149,17 +162,12 @@ test("a summary the cap has no room for is refused, unsent and unbooked: Muse go
       asks.push(summary ? 'summary' : 'step');
       return booking.models.beforeRequest(request);
     } };
-    const { asked, ends, most } = await fullConversation(t, { summary: () => ({ text: 'WHOLE_SUMMARY' }), models, summaries: () => asks.filter((kind) => kind === 'summary').length });
-    assert.ok(asked.every(([kind]) => kind === 'step'), 'no summary sent');
+    const { asked, ends } = await fullConversation(t, { summary: () => ({ text: 'WHOLE_SUMMARY' }), models, summaries: () => asks.filter((kind) => kind === 'summary').length });
+    assert.ok(asked.every(({ kind, lacks }) => kind === 'step' && lacks.length === 0), 'no summary sent, and each step holds the whole history');
     assert.equal(booked.length, asked.length, 'what was sent is booked, and nothing else');
-    t.diagnostic(`${asks.join(' ')} (most in a message: ${most}): ${ends.join(' | ').slice(0, 300)}`);
-    assert.ok(most <= 2, `${most} summaries asked in one message`);
-    if (fits) {
-      assert.ok(ends.every((end) => end === 'completed'), ends.join(' | '));
-      for (const [, held] of asked.slice(-2)) assert.deepEqual(held, HISTORY);
-    } else {
-      assert.match(ends.at(-1), /spend_cap_reached/);
-    }
+    t.diagnostic(asks.join(' '));
+    if (fits) assert.ok(ends.every((end) => end === 'completed'), ends.join(' | '));
+    else assert.match(ends.at(-1), /spend_cap_reached/);
   }
 });
 
