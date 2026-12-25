@@ -158,6 +158,8 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
     await requests(2);
     // Claude Code writes its own record of the message a moment after the request that holds it is out.
     await until(isTaken, "the row of a message the model has says taken");
+    // A cancel before the answer's first word names the message (message-at-cancel.test.mjs): here the words are read first.
+    if (kind === "cancel") await new Promise((resolve) => setTimeout(resolve, 1_500));
   }
   if (lost) {
     runners[0].kill();

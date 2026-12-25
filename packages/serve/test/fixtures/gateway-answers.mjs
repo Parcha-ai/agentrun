@@ -93,3 +93,20 @@ export function gemini(res, body, text, usage, stream) {
   if (!stream) return json(res, answer);
   sse(res, [answer]);
 }
+
+/** A streamed answer that began and never ends: its first words, on a connection the test or the client closes. */
+export function begun(res, body, text, route) {
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  const events = route === "messages"
+    ? [
+        { type: "message_start", message: { id: "msg_faux_1", type: "message", role: "assistant", model: body?.model, content: [], stop_reason: null, usage: { input_tokens: 10, output_tokens: 1 } } },
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+      ]
+    : [
+        { type: "response.created", response: { id: "resp_faux_1", object: "response", status: "in_progress", model: body?.model, output: [], usage: null } },
+        { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_faux_1", role: "assistant", status: "in_progress", content: [] } },
+        { type: "response.output_text.delta", item_id: "msg_faux_1", output_index: 0, content_index: 0, delta: text },
+      ];
+  for (const event of events) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+}

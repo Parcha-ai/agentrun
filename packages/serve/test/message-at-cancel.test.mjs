@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { RunStorage } from "../dist/store/journal/storage.js";
 import { entriesOf } from "./learn-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, serve, withEnv } from "./support.mjs";
 import { until } from "./trigger-support.mjs";
 
@@ -23,8 +23,10 @@ const all = (name, body, programs = PROGRAMS) => { for (const harness of program
 /** A run on KEY_ONE. Its first `rounds` requests each get a tool call once `letGo(n)` is called; every later one is refused
  *  for the key while that is KEY_ONE, and on KEY_TWO gets `second`: an answer, or "hold" (nothing, until the test ends).
  *  With `lost`, the runner is lost as it writes the first end; with `unlisted`, no end keeps its list, as an engine
- *  before it wrote them; with `output`, each answer reports that many tokens, at $50 a million. */
-async function running(t, harness, { lost = false, second = "answer", rounds = 1, unlisted = false, output } = {}) {
+ *  before it wrote them; with `output`, each answer reports that many tokens, at $50 a million. With `opened`, no key is
+ *  refused: request 1 is answered, and the next turn's request gets nothing ("silent"), the first words of an answer
+ *  ("words"), or a tool call whose own request then gets nothing ("call"). */
+async function running(t, harness, { lost = false, second = "answer", rounds = 1, unlisted = false, output, opened } = {}) {
   await serverStoreOnTarget();
   withEnv(t, { AGENTRUN_SERVE_HARNESSES: PROGRAMS.join() });
   const gates = Array.from({ length: rounds }, () => Promise.withResolvers());
@@ -34,16 +36,19 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
     text: "Answered.",
     ...(output ? { usage: { output } } : {}),
     wait: (request) => gates[asked.push(request) - 1]?.promise,
-    hang: (request) => second === "hold" && keyOf(request) === KEY_TWO,
-    refuse: (request) => (asked.indexOf(request) >= rounds && keyOf(request) === KEY_ONE ? SPENT : undefined),
+    hang: (request) => (opened ? asked.length === (opened === "call" ? 2 : 1) && opened !== "words" : second === "hold" && keyOf(request) === KEY_TWO),
+    begin: () => opened === "words" && asked.length === 2,
+    refuse: (request) => (!opened && asked.indexOf(request) >= rounds && keyOf(request) === KEY_ONE ? SPENT : undefined),
     call: (request) => {
-      if (asked.indexOf(request) >= rounds) return undefined;
+      if (opened ? opened !== "call" || asked.indexOf(request) !== 1 : asked.indexOf(request) >= rounds) return undefined;
       const name = (request.body.tools ?? []).flatMap((tool) => [tool, ...(tool.tools ?? [])]).map((tool) => tool.name).find((one) => /read$/i.test(one ?? ""));
-      return name && { name, input: { path: "notes.md" } };
+      assert.ok(name, "the request offers the read tool");
+      return { name, input: { path: "notes.md" } };
     },
   });
   t.after(() => gw.close());
-  withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : onPostgres && harness === "codex" ? "gpt-5.4-mini" : "gpt-6.1-terra", AGENT_MODEL_PRICE: output ? "1,50" : "1,2" }, MODEL_ENV);
+  // Codex runs the bigger models in code mode, where the read tool is not one of the request's own tools.
+  withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : harness === "codex" ? "gpt-5.4-mini" : "gpt-6.1-terra", AGENT_MODEL_PRICE: output ? "1,50" : "1,2", ...(opened ? { AGENT_MODEL_API_KEY: KEY_ONE } : {}) }, MODEL_ENV);
   const at = await serve(t, { faux: undefined, runnerTiming: TIMING });
   let armed = lost;
   if (lost) {
@@ -64,7 +69,7 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
   }
   const made = await at.api("POST", "/agents", agent("worker", { harness, max_cost_usd: 5, tools: ["read"] }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
-  const started = await at.api("POST", "/agents/worker/runs", { input: { content: "Remember the word heron." }, model_key: KEY_ONE, on_model_key_spent: "wait" });
+  const started = await at.api("POST", "/agents/worker/runs", { input: { content: "Remember the word heron." }, ...(opened ? {} : { model_key: KEY_ONE, on_model_key_spent: "wait" }) });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const id = started.body.run_id;
   const read = async () => (await at.api("GET", `/runs/${id}`)).body;
@@ -74,22 +79,43 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
     assert.equal(sent.status, 202, JSON.stringify(sent.body));
     return sent.body.message_id;
   };
+  /** The requests whose hold on the run's cap is still open: held for, and not booked yet. */
+  const held = async () => {
+    const booked = new Set((await entriesOf(at, id, ["runner.turn"])).map((one) => one.turn));
+    const requests = await entriesOf(at, id, ["runner.request"]);
+    assert.ok(requests.every((one) => one.heldUsd > 0), `each request holds its bound: ${JSON.stringify(requests)}`);
+    return requests.map((one) => one.turn).filter((turn) => !booked.has(turn));
+  };
+  /** What the run has booked: its cost per request, under the cap in all. */
+  const bookings = async () => {
+    const booked = (await entriesOf(at, id, ["runner.turn"])).map((one) => [one.turn, one.bookedUsd]);
+    assert.ok(booked.every(([, usd]) => usd >= 0) && booked.reduce((sum, [, usd]) => sum + usd, 0) <= 5, `under the cap: ${JSON.stringify(booked)}`);
+    return booked;
+  };
+  /** Each request sent is booked once, and nothing is held for one. `before`: a resting run's bookings, which its cancel
+   *  leaves as they were. */
+  const settled = async (count, before) => {
+    const now = await bookings();
+    if (before) assert.deepEqual(now, before, "the cancel booked nothing");
+    const requests = await entriesOf(at, id, ["runner.request"]);
+    const booked = await entriesOf(at, id, ["runner.turn"]);
+    assert.equal(requests.length, count);
+    assert.deepEqual(booked.map((one) => one.turn).toSorted((a, b) => a - b), requests.map((one) => one.turn).toSorted((a, b) => a - b), "each request is booked once");
+    assert.deepEqual(await held(), [], "nothing is held after the cancel");
+  };
   return {
-    ...at, id, read, say, posts,
+    ...at, id, read, say, posts, held, settled, bookings,
     letGo: (n = 1) => gates[n - 1].resolve(),
     request: (n) => until(() => posts().length >= n, 60_000, `request ${n}`),
     waiting: () => until(async () => { const run = await read(); return run.pending?.kind === "model_key_spent" && (await at.store.runs.get(id)).runner === null; }, 90_000, "the wait for a key"),
     cancel: () => at.api("POST", `/runs/${id}/cancel`, {}),
-    /** The run cancelled: exactly `named` refused with NAMED, no request since `count`, every request booked once. */
-    cancelled: async (count, named) => {
+    /** The run cancelled: exactly `named` refused with NAMED, no request since `count`, every one booked once, none held. */
+    cancelled: async (count, named, before) => {
       await until(async () => (await read()).status === "cancelled" && (await at.store.runs.get(id)).runner === null, 60_000, "the cancel");
       await sleep(1_500);
       assert.equal(posts().length, count, "a request went out after the cancel");
       assert.deepEqual(((await read()).refused_messages ?? []).map((one) => [one.message_id, one.reason]), named.map((one) => [one, NAMED]));
-      const requests = await entriesOf(at, id, ["runner.request"]);
-      const booked = await entriesOf(at, id, ["runner.turn"]);
-      assert.equal(requests.length, count);
-      assert.deepEqual(booked.map((one) => one.turn).toSorted((a, b) => a - b), requests.map((one) => one.turn).toSorted((a, b) => a - b), "each request is booked once");
+      await settled(count, before);
     },
   };
 }
@@ -112,9 +138,10 @@ for (const lost of [false, true]) {
   all(`refused for the key after a tool call${lost ? ", its runner lost at the end" : ""}, then cancelled twice at once: named once`, async (t, harness) => {
     const at = await waitingAfterACall(t, harness, { lost });
     const count = at.posts().length;
+    const before = await at.bookings();
     const answers = await Promise.all([at.cancel(), at.cancel()]);
     assert.ok(answers.some((one) => one.status === 202), JSON.stringify(answers));
-    await at.cancelled(count, [at.crane]);
+    await at.cancelled(count, [at.crane], before);
     // pi's turn picked up from a lost runner does not wait for a key yet: it has no such cancel.
   }, lost ? PROGRAMS.filter((harness) => harness !== "pi") : PROGRAMS);
 }
@@ -124,6 +151,7 @@ all("a new key, then cancelled before its request is answered: each message not 
   const count = at.posts().length;
   const stork = await at.say("Go on, stork.", KEY_TWO);
   await at.request(count + 1);
+  assert.equal((await at.held()).length, 1, "the request under way is held");
   assert.equal((await at.cancel()).status, 202);
   await at.cancelled(at.posts().length, [at.crane, stork]);
 });
@@ -162,16 +190,18 @@ all("two messages, the first in an answered request: only the second is named", 
   at.letGo(2);
   await at.waiting();
   const count = at.posts().length;
+  const before = await at.bookings();
   assert.equal((await at.cancel()).status, 202);
-  await at.cancelled(count, [stork]);
+  await at.cancelled(count, [stork], before);
   // OpenCode takes no message into a working turn: its first waits as the second does.
 }, PROGRAMS.filter((harness) => harness !== "opencode"));
 
 all("a wait whose end keeps no list, as an older engine wrote it, then cancelled: nothing is guessed", async (t, harness) => {
   const at = await waitingAfterACall(t, harness, { unlisted: true });
   const count = at.posts().length;
+  const before = await at.bookings();
   assert.equal((await at.cancel()).status, 202);
-  await at.cancelled(count, []);
+  await at.cancelled(count, [], before);
 }, ["pi", "claude-agent"]);
 
 all("resting at its cap with a message, then cancelled: named once, however far it came", async (t, harness) => {
@@ -182,10 +212,28 @@ all("resting at its cap with a message, then cancelled: named once, however far 
   at.letGo();
   await until(async () => (await at.read()).pending?.kind === "budget" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the rest at the cap");
   const count = at.posts().length;
+  const before = await at.bookings();
   assert.equal((await at.cancel()).status, 202);
   await until(async () => (await at.store.commands(at.id, 0)).every((one) => one.takenAt !== null) && (await at.store.runs.get(at.id)).runner === null && (await at.read()).status === "cancelled", 60_000, "the cancel");
   await sleep(1_000);
   assert.equal(at.posts().length, count, "a request went out after the cancel");
   const named = (await at.read()).refused_messages ?? [];
   assert.deepEqual(named.map((one) => one.message_id), [crane]);
+  await at.settled(count, before);
 });
+
+for (const [opened, when] of [["silent", "before the first word of its answer: named once"], ["words", "after its answer's first words: not named"], ["call", "after a tool call of its answer: not named"]]) {
+  all(`a message that opened a turn, cancelled ${when}`, async (t, harness) => {
+    const at = await running(t, harness, { opened });
+    at.letGo();
+    await until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the first answer");
+    assert.equal(at.posts().length, 1);
+    const crane = await at.say("Also say the word crane.");
+    const count = opened === "call" ? 3 : 2;
+    await at.request(count);
+    // The words that came are read before the cancel.
+    await sleep(1_500);
+    assert.equal((await at.cancel()).status, 202);
+    await at.cancelled(count, opened === "silent" ? [crane] : []);
+  }, opened === "words" ? PROGRAMS.filter((harness) => harness !== "opencode") : PROGRAMS);
+}

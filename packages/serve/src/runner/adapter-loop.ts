@@ -50,8 +50,7 @@ import { CONTINUE_ORIGIN, CONTINUE_REQUEST, OUTPUT_RETRY_ORIGIN, OUTPUT_RETRY_RE
 import { type CliRecord, openCliRecord } from "./loop/cli-record.js";
 import { claimMcpLifetime } from "./loop/claim-mcp.js";
 import { observeTrace } from "./loop/observe.js";
-import { journalEntries } from "./journal-reader.js";
-import { unansweredMessages } from "./loop/unanswered.js";
+import { messageEntries, unansweredMessages } from "./loop/unanswered.js";
 import { createTurnMessages, deferUntilRunEnd, deliveryRace, openAsk, steerFailure, writesCliMessage, type TurnEnd } from "./loop/turn-messages.js";
 import { foldCapRaiseState } from "./cap-raise-state.js";
 
@@ -5008,7 +5007,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const { costUsd, costUpperBound } = admissionsComplete ? patch : { costUsd: null, costUpperBound: false };
     // What a cancel, this one or one that comes while the run waits, names as not answered. Read before the late stop is
     // looked for, so no stop comes between that look and the end; a late stop's own list is read after it.
-    const notAnswered = async () => unansweredMessages(theGate.journal, conversation.id, await journalEntries(theGate.journal, context), context);
+    const notAnswered = async () => unansweredMessages(theGate.journal, conversation.id, await messageEntries(theGate.journal, context), context);
     const held = base.state === "stopped" ? await notAnswered() : undefined;
     // A person's stop that came while the end waited (its host's release, its bookings, its patch's reads, up to
     // END_PATCH_MS on a busy store) is this end's, as a stop during any earlier await of the end path is: the run ends

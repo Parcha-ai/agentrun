@@ -1,6 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { ConversationId, EntryRecord, SubmissionRecord } from "@earendil-works/pi-durable";
 import { KINDS } from "../journal-kinds.js";
+import { rawConversations } from "../journal-reader.js";
 import { commandRequest } from "../loop.js";
 
 type Entries = readonly EntryRecord[];
@@ -48,8 +49,17 @@ async function notAnsweredPi(journal: Submissions, conversationId: ConversationI
 }
 type Submissions = { scanSubmissions(where: never, limit: number, cursor: never, context: Context): Promise<{ items: readonly SubmissionRecord[]; next?: unknown }> };
 
+const READ: ReadonlySet<string> = new Set([KINDS.turnStart, KINDS.callStart, KINDS.message, KINDS.input, "runner.request", "runner.turn", "kernel.submission", "pi.assistant"]);
+
+/** The entries `unansweredMessages` reads, of every conversation: no tool's output is kept in memory. */
+export async function messageEntries(journal: Parameters<typeof rawConversations>[0], context: Context): Promise<EntryRecord[]> {
+  const entries: EntryRecord[] = [];
+  for await (const records of rawConversations(journal, context)) entries.push(...records.filter((entry) => READ.has(entry.kind)));
+  return entries;
+}
+
 /** The messages sent to the run that it took and no answered request held, for its stopped end to keep
- *  (EndData.unanswered): by their command rows' ids, or by the id their client gave. `all`: every conversation's entries,
+ *  (EndData.unanswered): by their command rows' ids, or by the id their client gave. `all`: every conversation's entries (messageEntries' at least),
  *  for a CLI's requests are in its session's own, beside the run's. */
 export async function unansweredMessages(journal: Submissions, conversationId: ConversationId, all: Entries, context: Context): Promise<readonly (number | string)[]> {
   const entries = all.toSorted((a, b) => Number(a.id) - Number(b.id));
