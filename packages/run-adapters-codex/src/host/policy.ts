@@ -622,6 +622,8 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       inputAfter: responsesInputAfter,
       // What of it OpenAI is expected to read from its cache: the earlier request's whole input, in OpenAI's steps.
       cachedAfter: responsesCachedAfter,
+      // A follow-up's earlier input is read back from the cache almost whole, in a new process too.
+      cachedAcrossTurns: 0.99,
       // A stop behind a LiteLLM gateway, whose stream gives its input only at its end: its input as the provider counts it.
       countStoppedInput: responsesStoppedCounter,
     }),

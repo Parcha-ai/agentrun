@@ -18,9 +18,10 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import { CONTENT_FILTERED, type CapCut, type CapCutAgain, type NoteRequest, type OutputShare } from "../types.js";
-import { type Ended, type InputRead, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
+import { type Ended, type InputRead, type InputSize, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
 import { CAP_FINAL, SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import { type BilledRequest, CACHE_WARM_MS } from "./overhead.js";
+import { textInputSize } from "./input-size.js";
 import type { FitReport } from "./fit.js";
 import { onOpenRouter, openRouterAttribution } from "./openrouter-attribution.js";
 import { providerRefusalOf } from "./responses-end.js";
@@ -210,6 +211,9 @@ export interface ProviderPolicy {
    *  body does not carry all of `earlier`, or the provider cached none of it). Absent: never used. The proxy asks it only
    *  within CACHE_WARM_MS of `earlier`'s answer, and hands its figure to the host (ProxyRequest.inputTokensCached). */
   cachedAfter?(earlier: BilledRequest, body: Record<string, unknown>): number | undefined;
+  /** The share of a follow-up's input its provider reads from its cache, above 0 and at most 1: what a stopped request's
+   *  own cost counts as cached when its conversation's last bill is recent (runner.ts). No hold reads it. Absent: none. */
+  cachedAcrossTurns?: number;
   /** The least output the body may be limited to and still answer: 1,024 tokens for the answer, plus the least thinking
    *  its provider takes when it thinks. Absent: 1,024. `seen`: what the session's model has reasoned in this run, given for
    *  a request on it (ReasoningSeen.most). */
@@ -726,6 +730,13 @@ export interface ProxyRequest {
   /** Of `inputTokensMax`, the tokens its provider is expected to read from its cache (the policy's `cachedAfter`), never
    *  more than it: an expectation, never a bound. Absent: none expected. */
   inputTokensCached?: number;
+  /** Its size as it left (InputSize), for a stop's own cost, and the same without the host's note; absent: unknown. */
+  inputSize?: InputSize;
+  inputSizeWithoutNote?: InputSize;
+  /** The conversation the policy tells it apart by (`conversationOf`), beside the client's own label. */
+  thread?: string;
+  /** The policy's `cachedAcrossTurns`. */
+  cachedAcrossTurns?: number;
   /** When that cache is no longer expected warm, in ms since the epoch: CACHE_WARM_MS after the earlier answer was read,
    *  told on the wall clock (Date.now) so a host that admits the request later reads it against its own. */
   inputTokensCachedUntil?: number;
@@ -1905,6 +1916,8 @@ function bookingEndOf(evidence: {
   wholeBody: boolean | undefined;
   rate: number;
   stopInput: InputRead | undefined;
+  /** `stopInput` is a count asked at the gateway. */
+  inputCounted: boolean;
   /** With no `stopInput`: of its input bound, what its provider was expected to read from its cache as it left. */
   stoppedCachedInput: number | undefined;
   /** Answered through a gateway that keeps no record of a stopped stream (gatewayKeepsNoStop): a stop counts what was
@@ -1913,7 +1926,7 @@ function bookingEndOf(evidence: {
 }) {
   const {
     seen, answered, failedCode, routeAnsweredError, refusedIn, erredIn, filtered, usd, tableUsd, noUsage,
-    stoppedByClient, streamed, written, hiddenTokens, reasonedBytes, contentSeen, openMs, wholeBody, rate, stopInput, stoppedCachedInput, seenOnly,
+    stoppedByClient, streamed, written, hiddenTokens, reasonedBytes, contentSeen, openMs, wholeBody, rate, stopInput, stoppedCachedInput, inputCounted, seenOnly,
   } = evidence;
   // Only streamed answers contribute measured content. A whole JSON body keeps its budget and its hold.
   const bounded = openMs !== undefined && wholeBody !== true;
@@ -1930,7 +1943,7 @@ function bookingEndOf(evidence: {
     } : {}),
   } : {};
   const ended: Ended = refusedIn !== undefined ? { end: "nothing", label: "refused", reason: refusedIn }
-    : stoppedByClient && usd === null ? { end: "stopped", streamedTokens: streamed + (stoppedSeenOnly ? 0 : unseenCounted), ...(written === undefined ? {} : { writtenTokens: written + (stoppedSeenOnly ? 0 : unseenCounted) }), ...(stopInput === undefined ? (stoppedCachedInput === undefined ? {} : { cachedInput: stoppedCachedInput }) : { input: stopInput }), ...(stoppedSeenOnly ? { seenOnly: true as const } : {}) }
+    : stoppedByClient && usd === null ? { end: "stopped", streamedTokens: streamed + (stoppedSeenOnly ? 0 : unseenCounted), ...(written === undefined ? {} : { writtenTokens: written + (stoppedSeenOnly ? 0 : unseenCounted) }), ...(stopInput === undefined ? (stoppedCachedInput === undefined ? {} : { cachedInput: stoppedCachedInput }) : { input: stopInput, ...(inputCounted ? { inputCounted: true as const } : {}) }), ...(stoppedSeenOnly ? { seenOnly: true as const } : {}) }
     : !seen ? (isConnectCode(failedCode) ? { end: "nothing", label: "never_left" } : { end: "lost", label: "error_before" })
     : !seen.ok ? (routeAnsweredError ? { end: "answered", usd, label: "error" as const, reason: erredIn ?? "", ...(tableUsd === undefined ? {} : { tableUsd }) } : isGatewayTimeout(seen.status) ? { end: "lost", label: "gateway_timeout" } : { end: "nothing", label: "status" })
     : !answered && usd === null ? { end: "lost", label: "error_after", began: true }
@@ -2611,6 +2624,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         boundBy = "local";
       }
     }
+    // Its size, before any earlier bill lowers its bound: the local count where that is its bound, else an estimate.
+    let inputSize: InputSize | undefined = route.free || inputTokensMax === undefined ? undefined
+      : boundBy === "local" ? { by: "local", n: inputTokensMax } : textInputSize(policy, body, sent, byteBound);
+    let inputSizeWithoutNote: InputSize | undefined;
     const { billedKey, earlier, lowerBound, afterParts } = earlierMeasurement({
       policy, route, body, host, asked, measuring, counted, inputTokensMax, billed, say,
     });
@@ -2634,6 +2651,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         outputTokensAsked, outputTokensLeast, taken, say,
       });
       if (prepared) ({ body, sent, plainPair, inputTokensMax, inputTokensMaxWithoutNote } = prepared);
+      // With a note, its size is the body's as sent; a local count grows by the bytes the note adds to the bound.
+      if (prepared && inputSize) {
+        inputSizeWithoutNote = inputSize;
+        inputSize = inputSize.by === "local" ? { by: "local", n: inputSize.n + (inputTokensMax! - inputTokensMaxWithoutNote!) } : textInputSize(policy, body, sent, byteBound! + (inputTokensMax! - inputTokensMaxWithoutNote!));
+      }
     }
     // This request's own admission, handed back to its booking (requests may be in flight together).
     let ticket: unknown;
@@ -2653,6 +2675,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         // answers) is `unanswered`: booked as any request, but no answer the host keeps its reserve back for.
         model: asked, inputTokensMax, ...(inputTokensCached === undefined ? {} : { inputTokensCached, ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }) }), ...(asked !== model || host !== undefined ? { side: true as const } : {}), ...(!answering && host === undefined ? { unanswered: true as const } : {}),
         ...(plainPair ? { noted: true as const, ...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}),
+        ...(inputSize === undefined ? {} : { inputSize }),
+        ...(plainPair && inputSizeWithoutNote ? { inputSizeWithoutNote } : {}),
+        ...(billedKey === asked ? {} : { thread: billedKey.slice(asked.length + 1) }),
+        ...(policy.cachedAcrossTurns === undefined ? {} : { cachedAcrossTurns: policy.cachedAcrossTurns }),
         ...(inputTokensAgain === undefined ? {} : { inputTokensAgain }),
         ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }),
         ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }),
@@ -3284,6 +3310,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // the stop's input is priced by it, its cache reads at their rate, never its whole bound uncached.
       let stopInput: InputRead | undefined;
       let stoppedCachedInput: number | undefined;
+      let inputCounted = false;
       if (stoppedByClient && usd === null) {
         try {
           stopInput = routeInput ?? inputReadOf(policy.inputReadOf?.(length <= window ? tail : `${head}\n${lastOf(tail)}`));
@@ -3300,7 +3327,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         // rate: of its count where one came back, else of its bound (the cap prices it, stoppedCachedInput below). Said
         // in numbers, so a stop's booking can be read back from its log.
         const cacheRead = counted === undefined ? cachedAtSend : Math.min(cachedAtSend ?? 0, counted);
-        if (counted !== undefined) stopInput = { input: counted - (cacheRead ?? 0), cacheRead: cacheRead ?? 0 };
+        if (counted !== undefined) {
+          stopInput = { input: counted - (cacheRead ?? 0), cacheRead: cacheRead ?? 0 };
+          inputCounted = true;
+        }
         if (unread) {
           stoppedCachedInput = counted === undefined ? cachedAtSend : undefined;
           say(`model proxy (${policy.id}): a stopped request's input, its answer having reported none`, { counted: counted ?? null, bound: inputTokensMax ?? null, cacheRead: cacheRead ?? 0 });
@@ -3310,7 +3340,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const { stopped: bound, ended } = bookingEndOf({
         seen, answered: answered !== undefined, failedCode, routeAnsweredError: answeredErrorRead !== undefined,
         refusedIn, erredIn, filtered: finish.filter.kind !== "none", usd, tableUsd, noUsage,
-        stoppedByClient, streamed, written, hiddenTokens, reasonedBytes, contentSeen, openMs, wholeBody, rate, stopInput, stoppedCachedInput,
+        stoppedByClient, streamed, written, hiddenTokens, reasonedBytes, contentSeen, openMs, wholeBody, rate, stopInput, stoppedCachedInput, inputCounted,
         seenOnly: gatewayKeepsNoStop(ids, options.gateway === "litellm"),
       });
       // On an origin whose answers state their cost (OpenRouter's, a translation's), the answer's id there, from the start
