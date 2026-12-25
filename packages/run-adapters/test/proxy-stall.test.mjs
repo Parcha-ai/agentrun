@@ -49,7 +49,7 @@ async function until(ready, what) {
 /** A proxy over a provider each request of which the test drives: `answers[i]` is the i-th request's, with `head()` to
  *  send its headers, `piece(text)` to send a piece, `end()` to close it, and `aborted` once the proxy stopped it before
  *  it ended. */
-async function drivenProxy(t, { onFinal, stallMs, watch } = {}) {
+async function drivenProxy(t, { onFinal, stallMs, watch, keepAlive } = {}) {
   const answers = [];
   const booked = [];
   const finals = [];
@@ -82,6 +82,7 @@ async function drivenProxy(t, { onFinal, stallMs, watch } = {}) {
     policy: watch ? { ...policy, watch } : policy,
     model: 'main-model', origin: 'https://provider.invalid', credential: () => 'provider-secret', hooks, price: () => 0.001, log: () => {}, fetch,
     ...(stallMs === undefined ? {} : { stallMs }),
+    ...(keepAlive === undefined ? {} : { keepAlive }),
     ...(onFinal ? { onFinal: (message, code) => void finals.push({ message, code }) } : {}),
   }, KEY);
   t.after(() => p.close());
@@ -312,6 +313,31 @@ test('a stream whose provider sent its headers and no event yet is kept alive fr
   assert.equal(answers[0].aborted, true);
   assert.deepEqual(eventsOf(got.body).map((event) => event.name), ['error']);
   assert.equal(eventsOf(got.body)[0].data.message, stalledWords(LONG_MS));
+  await until(() => booked.length === 1, 'the request was booked');
+  assert.deepEqual(finals.map((final) => final.code), [MODEL_STALLED]);
+});
+
+test('a client that reads no comment is written none (keepAlive: false): it has the provider\'s events alone, and the bound still ends a silent stream', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const LONG_MS = 30 * 60_000;
+  const { answers, booked, finals, send } = await drivenProxy(t, { onFinal: true, stallMs: LONG_MS, keepAlive: false });
+  const got = send();
+  await until(() => answers.length === 1, 'the request reached the provider');
+  answers[0].head();
+  for (const text of ['one', 'two']) {
+    answers[0].piece(`data: {"${text}":1}\n\n`);
+    await until(() => got.body.includes(text), `the client has event ${text}`);
+    for (let n = 0; n < 5; n++) {
+      t.mock.timers.tick(KEEPALIVE_MS);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(got.body.endsWith(`data: {"${text}":1}\n\n`), true, 'nothing after it');
+  }
+  assert.equal(keepalivesOf(got.body), 0);
+  assert.equal(answers[0].aborted, false);
+  t.mock.timers.tick(LONG_MS);
+  await until(() => got.ended || got.failed, 'the client\'s answer ended');
+  assert.equal(answers[0].aborted, true);
   await until(() => booked.length === 1, 'the request was booked');
   assert.deepEqual(finals.map((final) => final.code), [MODEL_STALLED]);
 });

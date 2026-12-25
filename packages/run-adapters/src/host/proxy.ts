@@ -1057,6 +1057,9 @@ export interface ModelProxyOptions {
    *  proxy refuses to start; otherwise it logs once that the check is off and admits on the key alone. Side keys are the
    *  host's own, never in a child's environment: not checked. */
   peers?: { mode: PeerMode; session?: string; runUid?: number };
+  /** False for a client that reads no SSE comment (Antigravity drops an answer at one): a silent stream is written no
+   *  keepalive. The stall bound still ends it. */
+  keepAlive?: false;
 }
 
 /** How long the provider may send nothing on a request before the proxy stops it: 4 minutes, under the 5 minutes Node's
@@ -3126,7 +3129,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           watcher = undefined;
         }
       };
-      downstream.startKeepAlive(eventStream);
+      downstream.startKeepAlive(eventStream && options.keepAlive !== false);
       if (upstream.body) {
         for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
           // A route's own fetch may end its answer on the stall's abort with an event of its own ("aborted"): never
