@@ -239,10 +239,10 @@ for (const cut of ['after', 'during']) {
     const a = await w.open(stop.signal);
     await a.send('go');
     await there;
-    w.crashed = true;
     stop.abort();
     await a.turnEnd().catch(() => undefined);
     await a.close();
+    w.crashed = true;
     const b = await w.open();
     await b.recover();
     await completed(b);

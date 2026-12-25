@@ -117,23 +117,41 @@ const harnesses = {
  *  reads what `between` writes. `later`: a message written once the run has ended stopped. `lostSettling`: that claim's runner is lost too, as the
  *  stopped turn is settled for the message. `approval`: a real CLI adapter's call waits for a person's approval.
  *  `capped`: the run has a cap, its requests held at their worst case. `onRelease(store, n)`: as that claim lets go of what
- *  it held. */
-async function afterLoss(t, { lost = true, lostSettling = false, asking = false, approval = false, capped = false, onRelease, stopTakes = 0, commandPollMs = STEADY.commandPollMs, harness = "CLI", child = false, between, want, later, reads = async (n, read) => (n === 0 && (await sleep(1_000)), read()) }) {
+ *  it held. `shutDown`: that claim's runner shuts down before the run's session opens ("opening"), or as it lets go of a
+ *  claim whose stop it could not read ("releasing"), and a third runner claims the run. As a browser's release does, its
+ *  release waits for pi's work, which sets the open turn going. */
+async function afterLoss(t, { lost = true, shutDown, lostSettling = false, asking = false, approval = false, capped = false, onRelease, stopTakes = 0, commandPollMs = STEADY.commandPollMs, harness = "CLI", child = false, between, want, later, reads = async (n, read) => (n === 0 && (await sleep(1_000)), read()) }) {
   const all = await stores({ runners: 3 });
   await queue(all.server, "run-1");
   const [ran, seen, events] = [[], { recovered: 0, requests: [], sent: [], released: 0, settled: [], settling: async (options) => void seen.settled.push(options) }, []];
   let begun;
   const open = new Promise((resolve) => (begun = resolve));
   const specOf = harnesses[harness]({ asking, approval, child, opened: () => begun(), ran, seen });
+  let next;
+  let closing;
+  const shut = () => void (closing ??= next.close());
+  let toldShutdown;
+  const shuttingDown = new Promise((resolve) => (toldShutdown = resolve));
+  const beforeResume = async () => void (shutDown === "opening" && (shut(), await shuttingDown));
+  const beforeRelease = async (harness) => {
+    if (shutDown === "releasing") shut(), await shuttingDown;
+    await Promise.race([harness.waitForIdle(BACKGROUND_CONTEXT).catch(() => {}), sleep(500)]);
+  };
   const loops = createAdapterLoop(async (claim, run) => ({
     ...(await specOf(claim, run)),
+    ...(shutDown && claim.runner === "runner-b" ? { retry: { baseDelayMs: 1 }, lifecycle: { onConversation: [], beforeResume: [beforeResume], beforeRelease: [beforeRelease] } } : {}),
     ...(capped ? { runCap: { capUsd: () => 10, modelOf: () => PRICED } } : {}),
     release: async () => void (claim.runner === "runner-b" && (await onRelease?.(all.runners[1], seen.released), (seen.released += 1))),
   }));
   const createLoop = (deps) => {
     const loop = loops(deps);
     const stop = loop.stop.bind(loop);
-    return Object.assign(loop, { stop: async (reason) => (stopTakes && (await sleep(stopTakes)), stop(reason)) });
+    return Object.assign(loop, { stop: async (reason) => {
+      if (stopTakes) await sleep(stopTakes);
+      const ending = stop(reason);
+      if (reason.kind === "shutdown") toldShutdown();
+      return ending;
+    } });
   };
   const gone = recorder();
   const first = startRunner({ store: observed(all.runners[0], gone), createLoop, name: "runner-a", ...STEADY });
@@ -145,13 +163,24 @@ async function afterLoss(t, { lost = true, lostSettling = false, asking = false,
     first.kill();
     gone.dead = true;
     seen.requests.length = seen.sent.length = 0;
-    await between?.(all.server);
+    if (shutDown !== "releasing") await between?.(all.server);
     all.clock.skewMs += STEADY.leaseMs + 1;
     const store = Object.assign(observed(all.runners[1], recorder()), { computerIntervals: all.runners[1].computerIntervals });
     let count = 0;
     const commands = store.commands;
     store.commands = (...args) => reads(count++, () => commands(...args));
-    const next = startRunner({ store, createLoop, name: "runner-b", ...STEADY, commandPollMs, onEvent: (event) => events.push(event) });
+    if (shutDown === "releasing") {
+      // `between` is written right after the claim's own read of the run's rows; no later read answers.
+      const claimed = store.commandsOf;
+      store.commands = down;
+      store.commandsOf = async (...args) => {
+        const rows = await claimed(...args);
+        store.commandsOf = down;
+        await between?.(all.server);
+        return rows;
+      };
+    }
+    next = startRunner({ store, createLoop, name: "runner-b", ...STEADY, commandPollMs, onEvent: (event) => events.push(event) });
     let third;
     t.after(async () => { try { await next.close(); await third?.close(); } finally { await release(all); } });
     if (lostSettling) {
@@ -159,6 +188,13 @@ async function afterLoss(t, { lost = true, lostSettling = false, asking = false,
       next.kill();
       seen.settling = async (options) => void seen.settled.push(options);
       all.clock.skewMs += STEADY.leaseMs + 1;
+      third = startRunner({ store: observed(all.runners[2], recorder()), createLoop, name: "runner-c", ...STEADY });
+    }
+    if (shutDown) {
+      await until(() => closing !== undefined, "runner-b told to shut down", 10_000);
+      await closing;
+      const now = await all.server.runs.get("run-1");
+      assert.deepEqual([now.state, now.runner, seen.requests.length], ["running", null, 0], "handed back, nothing asked of the model");
       third = startRunner({ store: observed(all.runners[2], recorder()), createLoop, name: "runner-c", ...STEADY });
     }
   }
@@ -317,5 +353,18 @@ for (const [failing, what] of [[3, "in time"], [9, "only in a later claim"]]) fo
     const { ran, events } = await afterLoss(t, { want: kind ? "stopped" : "ended", between: kind && stopping(kind), commandPollMs: 60_000, reads: (n, read) => (n < failing ? down() : read()) });
     assert.deepEqual(ran, kind ? [] : ["x"]);
     assert.equal(events.some((event) => event.type === "handed-back"), failing === 9, "handed back only when no try was answered");
+  });
+}
+
+// The runner that claims the run next shuts down before the run's session is open again: the open turn is the next
+// claim's, whole, never ended as failed by a release that finds no model yet.
+for (const [shutDown, when, kind] of [["opening", "before its session opens"], ...[undefined, "stop", "cancel"].map((kind) => ["releasing", "as it lets go of a claim whose stop it could not read", kind])]) {
+  test(`a runner that shuts down ${when}: ${kind ? `a ${kind} still counts in the next claim, and nothing of the open turn runs` : "the next claim goes on with the open turn"}`, async (t) => {
+    const { ran, seen, row, entries } = await afterLoss(t, { harness: "pi", asking: true, capped: true, shutDown, between: kind && stopping(kind), want: kind ? "stopped" : "ended" });
+    assert.deepEqual([ran, seen.requests.length, ends(entries)], kind ? [[], 0, ["stopped"]] : [[], 1, ["ended"]]);
+    if (kind) assert.equal(row.outcome, kind === "stop" ? "stopped" : "cancelled");
+    assert.deepEqual(booked(entries), kind ? [null] : [null, 0.125], "each request booked once, the lost runner's as cut");
+    const settled = entries.filter((entry) => entry.kind === "runner.turn").map((entry) => entry.data.turn);
+    assert.deepEqual(entries.filter((entry) => entry.kind === "runner.request" && !settled.includes(entry.data.turn)), [], "no hold left open");
   });
 }

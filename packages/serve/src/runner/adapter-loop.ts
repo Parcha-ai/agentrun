@@ -978,6 +978,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** Whether the computers' settle is still owed: the run's end let the tool hosts go and left it for after the project
    *  capture (settleHost). A release that comes first (the end path cut, a shutdown, a lost claim) runs it then. */
   let settleOwed = false;
+  /** Whether pi has its models (set as its session opens). Before that a shutdown's release is not let through the seal: it
+   *  sets pi's tasks running, and with no model found pi would write the run's open turn failed. */
+  let modelsSet = false;
   const releaseHostNow = async (on: Harness | undefined, how: { readonly end?: true }): Promise<void> => {
     endWait();
     if (!on) return;
@@ -989,7 +992,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (how.end) settleOwed = true;
     const release = releaseWindow.hooksFor(on, how.end ? "end" : "release");
     const journal = gate;
-    await (journal ? journal.through(release, shutDown) : release());
+    const letThrough = modelsSet || specNow?.record === "loop";
+    if (!letThrough) releaseWindow.releaseHold?.();
+    await (journal ? journal.through(release, () => shutDown() && letThrough) : release());
   };
   /** The computers' settle the run's end left owed (releaseHost's `end`): their time booked up to now, under the same
    *  bound and through the same gate as the tool hosts' release. Once. */
@@ -1994,7 +1999,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await deps.flush();
           },
         });
-        const runOf: AdapterRun = { harness, falDelivery, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, sandbox, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), ...(deps.claimGone ? { claimGone: deps.claimGone } : {}), shutDown, ...(deps.clientsAttached ? { clientsAttached: deps.clientsAttached } : {}), endCut };
+        const runOf: AdapterRun = { harness, falDelivery, registry, setModels: (given) => void ([models, modelsSet] = [given, true]), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, sandbox, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), ...(deps.claimGone ? { claimGone: deps.claimGone } : {}), shutDown, ...(deps.clientsAttached ? { clientsAttached: deps.clientsAttached } : {}), endCut };
         // The spec, its MCP claim step among it (mcpForClaim, before the session opens). A refusal there ends the run in its
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.
@@ -3267,8 +3272,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // In a run's own process the stop itself may come after this answer.
             if (await deps.stopFirst()) await Promise.race([stopping, gone]);
           } catch {
-            await interrupted("its stop could not be read");
-            return { state: "interrupted", unstarted: true };
+            // A shutdown ends the read too: the claim goes on to the open, as below.
+            if (!leftForNextClaim()) {
+              await interrupted("its stop could not be read");
+              return { state: "interrupted", unstarted: true };
+            }
           }
           const cut = loopStop.snapshot.reason as StopReason | undefined;
           if (cut?.kind === "command" && !pendingLookBack) {
@@ -3286,7 +3294,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             }
             return await writeEnd(harness, stopped, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
           }
-          if ((cut && cut.kind !== "command") || deps.signal.aborted) return await interrupted(cut?.kind ?? "its claim's signal aborted");
+          // A shutdown or a lost claim goes on to the open, as with no stop to read: once pi has its models, the release's
+          // records are let through and the open turn is held for the next claim (leftForNextClaim).
         }
         // The MCP tools are host tools like any other (mcp.tools, wrapped above): every harness gets them on its own channel
         // for host tools, each call through the gate before its intent.
