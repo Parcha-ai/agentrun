@@ -133,3 +133,58 @@ test("a host that names a refusal is asked for the turn's own, on a LiteLLM gate
   await gateway('m', { 'x-agentrun-conversation': 'child-1' });
   assert.deepEqual(conversations, ['child-1', 'child-1'], 'told whose conversation it is');
 });
+
+/** A proxy on a LiteLLM gateway that refuses a spent key each time, on a host that keeps the refusal as data. */
+async function refusing(t, { onKeyRefused, admit = async () => undefined } = {}) {
+  const sent = [];
+  const booked = [];
+  const hooks = { beforeRequest: admit, afterRequest: async (usage) => void booked.push(usage), refusalWords: (said) => (said === undefined ? undefined : 'the sentence') };
+  const fetch = async () => (sent.push(1), new Response(body('Budget has been exceeded!', 'budget_exceeded'), { status: 400, headers: { 'content-type': 'application/json' } }));
+  const p = await startModelProxy({ policy, model: 'm', origin: 'https://gateway.invalid', credential: () => CREDENTIAL, gateway: 'litellm', hooks, price: () => 1, log: () => {}, fetch, ...(onKeyRefused ? { onKeyRefused } : {}) }, KEY);
+  t.after(() => p.close());
+  const post = () => globalThis.fetch(`${p.url}/v1/test`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify({ model: 'm' }) }).then(async (r) => ({ status: r.status, text: await r.text() }));
+  return { p, sent, booked, post };
+}
+
+test('a host whose harness is told nothing answers a refused key as before, byte for byte, and asks the gateway again', async (t) => {
+  const { sent, post } = await refusing(t);
+  const expected = { status: 400, text: JSON.stringify({ type: 'error', error: { type: 'budget_exceeded', message: 'the sentence' } }) };
+  assert.deepEqual(await post(), expected);
+  assert.deepEqual(await post(), expected);
+  assert.equal(sent.length, 2);
+});
+
+test('a request admitted while another is refused for the key is not sent and is booked at nothing; the next turn asks again', async (t) => {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  let asked = 0;
+  const told = [];
+  const { p, sent, booked, post } = await refusing(t, { onKeyRefused: (words) => told.push(words), admit: async () => (++asked === 1 ? held : undefined) });
+  const first = post();
+  while (asked < 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  await post();
+  release();
+  assert.match((await first).text, /the gateway refused the run's key/);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(told, ['the sentence']);
+  assert.deepEqual(booked.map((usage) => usage.usd), [0, 0]);
+  p.openTurn();
+  await post();
+  assert.equal(sent.length, 2);
+});
+
+test('a side call refused for the key is answered and asked again as before, on a host whose harness is told nothing', async (t) => {
+  let n = 0;
+  const heard = [];
+  const spent = body('Budget has been exceeded!', 'budget_exceeded');
+  const fetch = async () => (n++, new Response(spent, { status: 400, headers: { 'content-type': 'application/json' } }));
+  const hooks = { beforeRequest: async () => undefined, afterRequest: async () => {}, refusalWords: (said) => void (said !== undefined && heard.push(said)) };
+  const p = await startModelProxy({ policy: { ...policy, answers: () => false }, model: 'm', origin: 'https://gateway.invalid', credential: () => CREDENTIAL, gateway: 'litellm', hooks, price: () => 1, log: () => {}, fetch }, KEY);
+  t.after(() => p.close());
+  for (const _ of [1, 2]) {
+    const got = await globalThis.fetch(`${p.url}/v1/test`, { method: 'POST', headers: { authorization: `Bearer ${KEY}` }, body: JSON.stringify({ model: 'm' }) });
+    assert.deepEqual([got.status, await got.text()], [400, spent]);
+  }
+  assert.equal(n, 2);
+  assert.deepEqual(heard, []);
+});

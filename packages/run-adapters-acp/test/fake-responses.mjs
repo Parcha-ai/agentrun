@@ -68,6 +68,12 @@ export async function fakeResponses({ step = defaultStep, usage: usageOf = { inp
       if (req.method !== 'POST' || req.url !== '/v1/responses') { res.writeHead(404, { 'content-type': 'application/json' }); res.end('{}'); return; }
       const id = String(++n).padStart(3, '0');
       const plan = await step(body, n);
+      // A step may refuse the request: a status and an error body, as a gateway answers one it will not take.
+      if (plan.refusal) {
+        res.writeHead(plan.refusal.status, { 'content-type': 'application/json' });
+        res.end(plan.refusal.body);
+        return;
+      }
       const usage = typeof usageOf === 'function' ? usageOf(body, n) : usageOf;
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       res.end(plan.raw ?? sse(plan.events ?? answerEvents(id, plan, { usage, status, model: body.model })));

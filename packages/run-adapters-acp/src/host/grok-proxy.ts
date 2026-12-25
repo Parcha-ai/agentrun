@@ -619,6 +619,7 @@ export function grokProxy(options: GrokProxyOptions): AcpProxy {
       fetch: checkGrokCalls({ server, tools: new Set(session.tools) }, refused, options.fetch),
       onFiltered: (message) => session.halt(new Error(message)),
       onFinal: (message) => session.halt(new Error(message)),
+      onKeyRefused: (words) => session.halt(new Error(words)),
       // The key is in Grok's environment, which every process of its user can read: the proxy checks that it comes from
       // the process that sends Grok's requests (caller), never another. Enforced, unless the host's environment asks
       // for log only or off (PEER_CHECK_ENV).
