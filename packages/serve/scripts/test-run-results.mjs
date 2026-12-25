@@ -1,4 +1,4 @@
-// What the results file of `npm run test:pg` says (scripts/test-pg-reporter.mjs writes it).
+// What the results file of scripts/test-run.mjs says (scripts/test-run-reporter.mjs writes it).
 
 /**
  * `text` as the run of `files` (their absolute paths): the failed tests, the totals, and `missing`, what the file lacks of
@@ -16,7 +16,7 @@ export function readResults(text, files) {
       else totals = entry.counts;
       continue;
     }
-    if (!entry.suite) rows.set(entry.file, (rows.get(entry.file) ?? 0) + 1);
+    if (!entry.suite) rows.set(entry.of, (rows.get(entry.of) ?? 0) + 1);
     // A test that failed only because one inside it did is not named beside it.
     if (entry.type === "fail" && entry.todo === undefined && entry.failure !== "subtestsFailed") failed.push(entry);
   }
@@ -32,9 +32,9 @@ export function readResults(text, files) {
 /** The end of the log: each failed test with its error, what is missing, and the totals last. */
 export function describeResults({ failed, missing, totals, ended }, files) {
   const lines = [];
-  for (const { name, file, line, error } of failed) lines.push(`test-pg: FAILED ${name} (${file}:${line})`, ...(error ?? "").split("\n").map((text) => `    ${text}`));
-  for (const text of missing) lines.push(`test-pg: INCOMPLETE ${text}`);
+  for (const { name, file, line, error } of failed) lines.push(`test-run: FAILED ${name} (${file}:${line})`, ...(error ?? "").split("\n").map((text) => `    ${text}`));
+  for (const text of missing) lines.push(`test-run: INCOMPLETE ${text}`);
   const counts = totals ? `${totals.tests} tests, ${totals.passed} passed, ${totals.failed} failed, ${totals.cancelled} cancelled, ${totals.skipped} skipped, ${totals.todo} todo` : "no totals";
-  lines.push(`test-pg: ${ended} of ${files.length} files ended; ${counts}`);
+  lines.push(`test-run: ${ended} of ${files.length} files ended; ${counts}`);
   return `${lines.join("\n")}\n`;
 }

@@ -1,4 +1,4 @@
-// scripts/test-pg-run.mjs, the runner under `npm run test:pg`, on small test files of its own (no Postgres): the log ends
+// scripts/test-run.mjs, the runner of CI's Postgres and Codex suites, on small test files of its own: the log ends
 // with the failed tests and the totals however slowly it is read, and tests that did not run are no pass.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -9,11 +9,11 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const runner = new URL("../scripts/test-pg-run.mjs", import.meta.url).href;
+const runner = new URL("../scripts/test-run.mjs", import.meta.url).href;
 
 /** Runs `sources` (name to text) as test files, reading the log `pause` ms after each piece: the exit code, the log, the results kept. */
 async function run(t, sources, { pause = 0 } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "pg-run-"));
+  const dir = mkdtempSync(join(tmpdir(), "test-run-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const files = Object.entries(sources).map(([name, text]) => {
     const file = join(dir, `${name}.test.mjs`);
@@ -45,8 +45,8 @@ test("a log read slowly still ends with the failed test, its error and the total
     b: many("b"), c: many("c"), d: many("d"), e: many("e", 'if (i === 399) throw new Error("the last one failed");'),
   }, { pause: 5 });
   assert.equal(code, 1);
-  assert.equal(last(log), "test-pg: 5 of 5 files ended; 1601 tests, 1600 passed, 1 failed, 0 cancelled, 0 skipped, 0 todo");
-  assert.match(log, /^test-pg: FAILED e 399 x+ \(.*e\.test\.mjs:3\)\n {4}Error: the last one failed$/m);
+  assert.equal(last(log), "test-run: 5 of 5 files ended; 1601 tests, 1600 passed, 1 failed, 0 cancelled, 0 skipped, 0 todo");
+  assert.match(log, /^test-run: FAILED e 399 x+ \(.*e\.test\.mjs:3\)\n {4}Error: the last one failed$/m);
   assert.doesNotMatch(log, /INCOMPLETE/);
   assert.equal(log.match(/^✔ [b-e] \d+ x/gm).length, 1599, "each passed test is in the log");
   assert.equal(kept.match(/"type":"(?:pass|fail)"/g).length, 1601, "and each result in the kept file");
@@ -58,16 +58,16 @@ test("a file that ends before its last test, with exit code 0, fails the run and
     cut: 'test("ran", () => {});\ntest("ends the process", async () => { await new Promise((resolve) => setTimeout(resolve, 50)); process.exit(0); });\ntest("never ran", () => {});',
   });
   assert.equal(code, 1);
-  assert.match(log, /^test-pg: INCOMPLETE .*cut\.test\.mjs /m);
+  assert.match(log, /^test-run: INCOMPLETE .*cut\.test\.mjs /m);
   assert.doesNotMatch(log, /INCOMPLETE .*whole\.test\.mjs/);
-  assert.match(last(log), /^test-pg: 1 of 2 files ended; /);
+  assert.match(last(log), /^test-run: 1 of 2 files ended; /);
 });
 
 test("a file that ends before its first test, which node's runner counts as one passed test, fails the run and is named", { timeout: 60_000 }, async (t) => {
   const { code, log } = await run(t, { early: 'process.exit(0);\ntest("never ran", () => {});', whole: 'test("one", () => {});' });
   assert.equal(code, 1);
-  assert.match(log, /^test-pg: INCOMPLETE .*early\.test\.mjs has no end/m);
-  assert.match(last(log), /^test-pg: 1 of 2 files ended; 2 tests, 2 passed, 0 failed/);
+  assert.match(log, /^test-run: INCOMPLETE .*early\.test\.mjs has no end/m);
+  assert.match(last(log), /^test-run: 1 of 2 files ended; 2 tests, 2 passed, 0 failed/);
 });
 
 test("suites, subtests, skipped and todo tests are a whole run", { timeout: 60_000 }, async (t) => {
@@ -79,7 +79,19 @@ test("known open", { todo: "open" }, () => { throw new Error("not a failure"); }
   });
   assert.doesNotMatch(log, /INCOMPLETE|FAILED/);
   assert.equal(code, 0, log);
-  assert.match(last(log), /^test-pg: 1 of 1 files ended; 6 tests, 2 passed, 0 failed, 0 cancelled, 2 skipped, 2 todo$/);
+  assert.match(last(log), /^test-run: 1 of 1 files ended; 6 tests, 2 passed, 0 failed, 0 cancelled, 2 skipped, 2 todo$/);
+});
+
+test("a test a shared helper defines counts for the file that ran it, and is named at the helper's line when it fails", { timeout: 60_000 }, async (t) => {
+  const helper = 'data:text/javascript,import { test } from "node:test"; export const row = (name, run = () => {}) => test(name, run);';
+  const { code, log } = await run(t, {
+    one: `import { row } from ${JSON.stringify(helper)};\nrow("from the helper"); test("its own", () => {});`,
+    two: `import { row } from ${JSON.stringify(helper)};\nrow("fails there", () => { throw new Error("no"); });`,
+  });
+  assert.equal(code, 1);
+  assert.doesNotMatch(log, /INCOMPLETE/);
+  assert.match(log, /^test-run: FAILED fails there \(/m);
+  assert.equal(last(log), "test-run: 2 of 2 files ended; 3 tests, 2 passed, 1 failed, 0 cancelled, 0 skipped, 0 todo");
 });
 
 test("a failed subtest is named once, not its parent too", { timeout: 60_000 }, async (t) => {
