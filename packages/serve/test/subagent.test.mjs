@@ -20,6 +20,7 @@ import { NO_WEB, agent, follow, runRecordOf, serve, startInProcessRunner, withEn
 
 const { runFolder } = await import("../dist/workspace/paths.js");
 const { chosenTools } = await import("../dist/runner/subagent.js");
+const { TOO_LONG } = await import("../dist/too-long.js");
 
 const FAUX_SUBAGENT = new URL("./fixtures/faux-subagent.mjs", import.meta.url).pathname;
 /** What each request costs under the fixture: 1,000 input and 100 output tokens at $1 and $10 a million. */
@@ -309,6 +310,13 @@ test("a child's answer cut at its model's output limit fails its call, saying so
   const [result] = resultsOf(cut.rows);
   assert.equal(result?.tool_status, "failed", JSON.stringify(cut.rows.map((row) => [row.kind, row.tool_name, row.tool_status])));
   assert.match(cut.answer, /^Results: subagent: its answer is unfinished: [^\n]+\nWhat it wrote before the cut:\nhalf an ans$/);
+});
+
+test("a child refused by its provider for its length fails its call in plain words, without the provider's", { timeout: 240_000 }, async (t) => {
+  const { run } = await setup(t);
+  const done = await run("too-long", { tools: ["read", "subagent"] }, delegate([{ prompt: "Too long" }]));
+  assert.equal(done.answer, `Results: subagent: it stopped before it answered: ${TOO_LONG}`);
+  assert.doesNotMatch(JSON.stringify([done.rows, done.view]), /raw provider detail/);
 });
 
 test("a tier with no model of its own (no model_tiers, no AGENT_MODEL_STRONG) runs its child on the agent's own model", { timeout: 240_000 }, async (t) => {

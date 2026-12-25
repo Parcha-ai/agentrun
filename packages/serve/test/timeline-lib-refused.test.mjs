@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { answeredRequests, REQUEST_STARTED, timelineOf } from "../dist/timeline/index.js";
+import { TOO_LONG } from "../dist/too-long.js";
 import { assistant, custom, user } from "./timeline-lib-support.mjs";
 
 const rowsOf = (entries) => timelineOf(entries, { settled: true });
@@ -107,4 +108,17 @@ test("a refusal in a computer end's words shows those words without its code, it
   const rows = rowsOf([user("go"), custom(REQUEST_STARTED, { capRefused: true }), assistant([], 0, { stopReason: "error", errorMessage: error, usage: { input: 0, output: 0, cost: { total: 0 } } })]);
   const shown = rows.filter((row) => row.kind === "error");
   assert.deepEqual(shown.map((row) => [row.summary, row.text]), [[`Not sent: ${END}`, error]], JSON.stringify(rows.map((row) => [row.kind, row.summary])));
+});
+
+test("a request the provider refused for its length reads in plain words, without the provider's; one the host did not send keeps its own", () => {
+  const raw = `agentrun-session API error (400): ${JSON.stringify({ message: "Context Window exceeded for given call.\nraw provider detail" })}`;
+  const refused = (errorMessage, more = {}) => assistant([], 0, { stopReason: "error", errorMessage, usage: { input: 0, output: 0, cost: { total: 0 } }, ...more });
+  const [row, ...rest] = failedRows(rowsOf([user("go"), started(), refused(raw)]));
+  assert.deepEqual([rest.length, row.text], [0, TOO_LONG]);
+  assert.ok(row.summary.startsWith(`Model request failed: ${TOO_LONG.slice(0, 40)}`), row.summary);
+  assert.doesNotMatch(JSON.stringify(row), /raw provider detail/);
+  const [own] = failedRows(rowsOf([user("go"), started(), refused("Not sent: maximum context length is 9000 tokens.", { refusal: "context_window" })]));
+  assert.match(own.text, /^Not sent: /);
+  const [other] = failedRows(rowsOf([user("go"), started(), refused("429 Too many requests, please wait before trying again.")]));
+  assert.match(other.text, /^429 Too many requests/);
 });

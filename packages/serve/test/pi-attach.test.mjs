@@ -13,6 +13,7 @@ const { piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { piAttachHub, EMPTY, NEW_RUN, NOT_OFFERED, TEXT_ONLY, UNREAD } = await import("../dist/runner/adapters/pi-attach.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
+const { TOO_LONG } = await import("../dist/too-long.js");
 
 const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
@@ -575,4 +576,20 @@ test("a stop also stops the turns its client sent before it that the door takes 
   stop();
   await until(() => two.acks().length === 2, "both answers");
   assert.deepEqual(slow.calls.map(shape), ["interrupt", "submit next"]);
+});
+
+test("a request the provider refused for its length reaches a client in plain words, in the history and live; any other failure in its own", async (t) => {
+  const failed = (id, errorMessage) => ({ id, kind: "pi.assistant", model: [{ role: "assistant", content: [], stopReason: "error", errorMessage }] });
+  const long = "400 This model's maximum context length is 128000 tokens. raw provider detail";
+  const old = [failed(1, long), failed(2, "500 The provider is away.")];
+  const root = fakeRoot({ store: [...old], first: { entries: [], before: 2, docs: {} } });
+  const hub = await piAttachHub(root, ctx);
+  t.after(() => hub.close());
+  const one = client();
+  hub.attach(one, door());
+  await until(() => one.frames.length === 1, "the history");
+  assert.deepEqual(one.frames[0].history.map((message) => message.errorMessage), [TOO_LONG, "500 The provider is away."]);
+  await root.emit({ entries: [failed(3, long)], docs: {} });
+  assert.deepEqual(one.events().filter((event) => event.type === "message_end").map((event) => event.message.errorMessage), [TOO_LONG]);
+  assert.equal(root.store[0].model[0].errorMessage, long, "the journal keeps the provider's words");
 });

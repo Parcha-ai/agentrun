@@ -60,6 +60,7 @@ export default async function reply(context, faux) {
   // "Cut <text>": an answer its provider cut at the output limit.
   const cut = /^Cut (.*)$/.exec(asked);
   if (cut) return faux.message(cut[1], { stopReason: "length" });
+  if (/^Too long$/m.test(asked)) return faux.message("", { stopReason: "error", errorMessage: "400 This model's maximum context length is 128000 tokens. raw provider detail" });
   const hold = /^Hold (.*)$/.exec(asked);
   if (hold) {
     note({ held: hold[1] });

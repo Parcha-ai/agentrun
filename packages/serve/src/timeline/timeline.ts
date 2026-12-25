@@ -1,3 +1,4 @@
+import { tooLongWords } from "../too-long.js";
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
@@ -1268,7 +1269,7 @@ function createProjector(options: TimelineOptions) {
         // words alone.
         const proxied = proxyAnswerOf(message.errorMessage);
         const own = proxied?.code === PLAN_LIMIT_CODE || proxied?.code === MODEL_STALLED_CODE || proxied?.code === MODEL_REFUSED_CODE || proxied?.code === CONTENT_FILTER_CODE ? proxied.message : undefined;
-        const why = redactedWhy(own || (str(message.errorMessage) ?? "unknown error"));
+        const why = redactedWhy(own || (tooLongWords(message) ?? str(message.errorMessage) ?? "unknown error"));
         // One with no price of its own (a provider's refusal sends none) is a cost unknown, never $0: the provider may
         // still bill it (run-adapters answeredUnpriced). Its row says so, as the usage row counts it "not priced".
         const priced = Number.isFinite(obj(obj(message.usage)?.cost)?.total);
