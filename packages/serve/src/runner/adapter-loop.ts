@@ -59,6 +59,9 @@ import { foldCapRaiseState } from "./cap-raise-state.js";
  *  run's root ends on its end (a fresh reopen). */
 const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED, USER_SHELL, HOLD_TURN, KINDS.messageSending]);
 
+/** A pause for fresh usage, in the words its phase row carries: the turn is over and the run is not. */
+const STALE_USAGE = "Usage is stale. Send a message after usage refreshes to continue.";
+
 /** The root's last entry a reopen reads (`entries`, the root's, oldest first): past the bookkeeping any claim writes before
  *  its turn and a person's own command's row, none of them a turn of the follow-up's. A root whose last such entry is its
  *  end is a fresh reopen. */
@@ -2226,9 +2229,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // retrying on the third consecutive stale read, even for clients
         // willing to retry a 503 forever. A fresh admission resets the count.
         let staleReads = 0;
-        const staleUsage = "Usage is stale. Send a message after usage refreshes to continue.";
         const checkUsage: BeforeRequest = async request => {
-          if (staleReads >= 3) throw new Error(staleUsage);
+          if (staleReads >= 3) throw new Error(STALE_USAGE);
           try {
             const answer = await theCap().before(request);
             staleReads = 0;
@@ -2240,7 +2242,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               return terminal;
             }
             if (spec.runCap.turnBudget && error instanceof Error && error.name === "UsageCutUnavailable" && ++staleReads >= 3) {
-              throw new Error(staleUsage);
+              throw new Error(STALE_USAGE);
             }
             throw error;
           }
@@ -3269,7 +3271,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const last = await takeBackQueued(harness, rootFound, resumes);
           // The turn this claim picks up ended with no answer and its runner was lost before the run's end: that end is all
           // that is left to write, and a message waits for it. A client's stop ends its turn alone, never the run.
-          if (claim.from === "running" && lastRootStep(rootEntries)?.kind !== KINDS.end && (last === "failed" || (last === "aborted" && !spec.attached))) turnsOver = true;
+          // A turn the run paused after, for fresh usage, is not the run's last: the message that woke it is the next.
+          const step = lastRootStep(rootEntries);
+          const paused = rootEntries.slice(step ? rootEntries.indexOf(step) + 1 : 0).some((one) => one.kind === HOST_PHASE && (one.data as { summary?: string } | undefined)?.summary === STALE_USAGE);
+          if (claim.from === "running" && step?.kind !== KINDS.end && !paused && (last === "failed" || (last === "aborted" && !spec.attached))) turnsOver = true;
         }
         // The MCP tools are host tools like any other (mcp.tools, wrapped above): every harness gets them on its own channel
         // for host tools, each call through the gate before its intent.
@@ -3962,10 +3967,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // A client can also give up before the retry limit. This pause
             // needs fresh usage, so it must not ask for a cap raise.
             closeParkAdmission(gate);
-            const parked = gate.expect(writesEntry(HOST_PHASE), { run: { state: "parked", summary: staleUsage } });
+            const parked = gate.expect(writesEntry(HOST_PHASE), { run: { state: "parked", summary: STALE_USAGE } });
             parked.catch(() => undefined);
             await harness.commit(tx => tx.appendEntry(ROOT_CONVERSATION_ID, {
-              kind: HOST_PHASE, data: { summary: staleUsage, at: now() },
+              kind: HOST_PHASE, data: { summary: STALE_USAGE, at: now() },
             }), context);
             await parked;
             return await parkClaim(harness, gate, "stale");

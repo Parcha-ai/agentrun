@@ -390,6 +390,62 @@ test("codex: a message waiting in a turn that fails by itself is not sent past t
   assert.match(seen.summary, /this run's cap is \$0\.15/, "refused at the cap, for no other reason");
 });
 
+/** pi's request finds no fresh usage and the run pauses for it; a person's message wakes it, and with `lost` the runner
+ *  that woke is lost as it places that message. */
+async function wokenPlay(t, lost) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-at-stop-"));
+  const opened = await stores({ runners: 3 });
+  const { server } = opened;
+  const runners = [];
+  t.after(async () => {
+    for (const runner of runners) await runner.close().catch(() => {});
+    await release(opened);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const llm = await model(t, []);
+  llm.go();
+  await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness: "pi", tools: ["read"] } });
+  await server.runs.create({ id: RUN, agentId: "agent-2", revisionId: "rev-2" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness: "pi", model: PROGRAMS.pi.model, max_cost_usd: 5 } });
+  await server.flush?.();
+  let stale = true;
+  let armed = false;
+  const startOne = (n) => {
+    const store = opened.runners[n];
+    const deps = {
+      env: { [DATA_ENV]: dir }, data: dir, store, sealKey: Buffer.alloc(32, 7), journal: (claim) => store.journal(claim),
+      routeOf: async () => ({ model: "faux-1", provider: { api: "anthropic-messages", origin: llm.url, credential: () => `routecredential${"r".repeat(12)}` }, fetch: globalThis.fetch, price: () => 0.1, cost: { input: 0, output: 50, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 1_000 }),
+      computerForClaim: async () => ({ release: async () => {} }),
+    };
+    const loop = createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === "pi" ? createAdapterLoop(async (claim, run) => {
+      const spec = await PROGRAMS.pi.spec(given, run, deps, claim);
+      return { ...spec, runCap: { ...spec.runCap, async turnBudget() {
+        if (stale) throw Object.assign(new Error("no fresh cut"), { name: "UsageCutUnavailable" });
+        return { spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0, guardUsd: 1000 };
+      } } };
+    }) : undefined) });
+    const lose = () => {
+      runners[n].kill();
+      startOne(n + 1);
+    };
+    const places = (writes) => armed && writes.some((one) => one.type === "submission" && String(one.value?.requestId ?? "").startsWith("agentrun:command:"));
+    const createLoop = (given) => loop(lost && n === 0 ? { ...given, journal: (claim) => lostAt(given.journal(claim), places, lose) } : given);
+    runners.push(startRunner({ store, name: `runner-${n}`, leaseMs: 10_000, renewEveryMs: 1_000, stopMarginMs: 2_000, createLoop }));
+  };
+  startOne(0);
+  const parked = await until(async () => { const now = await server.runs.get(RUN); return now.state === "parked" && now.runner === null && now; }, "the run pauses for fresh usage", 60_000);
+  assert.match(parked.summary, /usage.*stale/i);
+  stale = false;
+  armed = true;
+  await server.command(RUN, { kind: "steer", body: { text: WORDS, message_id: "m-waiting" } });
+  await server.flush?.();
+  let last;
+  const end = await until(async () => { last = await server.runs.get(RUN); return ["ended", "failed", "stopped"].includes(last.state) && last.runner === null && last; }, () => `the woken run rests: ${JSON.stringify([last.state, last.summary])}`, 60_000);
+  const seen = { end: end.state, summary: end.summary, bodies: llm.seen.map((body) => body.split(WORDS).length - 1), booked: end.metrics?.requests ?? 0, named: (await server.commands(RUN, 0)).filter((one) => one.refused !== null).map((one) => one.refused) };
+  t.diagnostic(`pi woken ${JSON.stringify({ lost, runners: runners.length, ...seen })}`);
+  if (lost) assert.equal(runners.length, 2, "the runner was lost");
+  return seen;
+}
+
 // A turn of pi's is over, and its runner is lost before the run's end is written: the next one writes that end. The
 // message that waited is the row's to say, never pi's to ask, and the run rests as it does with no message.
 describe("pi: a runner lost before the end of a turn a message waited in", { concurrency: 4 }, () => {
@@ -439,6 +495,11 @@ describe("pi: a runner lost before the end of a turn a message waited in", { con
   test("the turn failed, another message sent while no runner is there: no request, both named", { timeout: 180_000 }, async (t) => {
     const seen = await cutPlay(t, { ends: "failed", cut: ["end"], message: "alone", gap: true });
     assert.deepEqual([seen.end, seen.bodies, seen.second, seen.booked, seen.named.map(([id]) => id)], ["failed", [0], [0], 1, ["m-waiting", "m-gap"]]);
+  });
+
+  test("a run paused for fresh usage is woken by a message, its runner lost as it places it: as with no runner lost", { timeout: 180_000 }, async (t) => {
+    const [seen, twin] = await Promise.all([wokenPlay(t, true), wokenPlay(t, false)]);
+    assert.deepEqual(seen, twin);
   });
 
   for (const cut of [["end"], ["end", "end"]]) test(`a cancel, lost at ${cut.join(" and ")}: nothing is asked, the message is named`, { timeout: 180_000 }, async (t) => {
