@@ -24,8 +24,13 @@ import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { childLoops } from "../dist/runner/run-child-host.js";
 import { writeHeapSnapshot } from "node:v8";
 import { raw } from "./store-target.mjs";
-import { agent, client, follow, linkHarnesses, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
+import { endsWith } from "./fixtures/endings.mjs";
+import { agent, client, follow, linkHarnesses, startInProcessRunner, startServe, whenFree, withEnv as setEnv, writableTree } from "./support.mjs";
 import { ofType, PRIVATE_OK, receiver } from "./webhook-support.mjs";
+
+// A test here ends its runner before the server and the folder that runner works in (fixtures/endings.mjs), its
+// environment put back among them.
+const withEnv = (t, vars, names) => setEnv({ after: (step) => endsWith(t, step) }, vars, names);
 
 const envelope = await import("../dist/model-login-envelope.js");
 const { modelAccessOf, modelLoginStop, MODEL_LOGIN_FAILURES: F } = await import("../dist/model-access.js");
@@ -119,8 +124,8 @@ async function fakeHost(t, secret, markers) {
     });
     child.once("exit", (code) => reject(new Error(`the fake host exited ${code}`)));
   });
-  t.after(() => new Promise((resolve) => {
-    if (child.exitCode !== null) return resolve();
+  endsWith(t, () => new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) return resolve();
     child.once("exit", resolve);
     child.kill("SIGTERM");
   }));
@@ -152,7 +157,7 @@ async function relayed(t, { hook = true } = {}) {
   const store = await openSqliteStore({ dataDir: data, role: "runner" });
   const rows = [];
   const poll = setInterval(() => void store.settings.all({ prefix: LEARNING_ASK_PREFIX }).then((all) => rows.push(...all.map((row) => JSON.stringify(row.value))), () => {}), 5);
-  t.after(async () => {
+  endsWith(t, async () => {
     clearInterval(poll);
     await store.close().catch(() => {});
     await server.close();
@@ -457,13 +462,13 @@ test("a host login reaches the local Messages fake through the pinned CLI and re
 }, async t => {
   const { api, runId, data, runnerData, host, dir } = await loginRun(t, "conn-ok");
   const fake = await fakeAnthropic({ reply: () => ({ text: "done" }) });
-  t.after(() => fake.close());
+  endsWith(t, () => fake.close());
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: {
     isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 },
     testModelLoginBaseUrl: fake.url,
   } });
-  t.after(() => close());
+  endsWith(t, () => close());
   await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
   assert.equal(view.status, "completed", JSON.stringify(view.error));
@@ -507,10 +512,10 @@ test("a server with no runner of its own takes a start with model_access while i
 }, async (t) => {
   const { api, start, data, runnerData, host, dir } = await apartServer(t);
   const fake = await fakeAnthropic({ reply: () => ({ text: "done" }) });
-  t.after(() => fake.close());
+  endsWith(t, () => fake.close());
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 }, testModelLoginBaseUrl: fake.url } });
-  t.after(() => close());
+  endsWith(t, () => close());
   const runId = await start();
   await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
@@ -521,12 +526,12 @@ test("a server with no runner of its own takes a start with model_access while i
 test("a runner that runs its runs as one user, there only after the start was taken, refuses the run at its claim and asks for no login", { timeout: 120_000 }, async (t) => {
   const { api, start, store, data, runnerData, host } = await apartServer(t);
   const before = keepPresence(store.runners, "before", null, { settings: store.settings, isolation: "uid" });
-  t.after(() => before.close());
+  endsWith(t, () => before.close());
   const runId = await start();
   await before.close();
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "process", why: "a test's runner" } } });
-  t.after(() => close());
+  endsWith(t, () => close());
   await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
   assert.equal(view.status, "failed", JSON.stringify(view));
@@ -541,7 +546,7 @@ async function refusedRun(t, connection, refuses, { status = 401, type = "authen
   const run = await loginRun(t, connection, tools, start);
   const helper = (await before(run)) ?? standInHelper(run.dir);
   const fake = await fakeAnthropic({ reply });
-  t.after(() => fake.close());
+  endsWith(t, () => fake.close());
   const reached = [];
   const gate = createServer((req, res) => {
     const token = /-login-([ab])-/.exec(req.headers.authorization ?? "")?.[1];
@@ -555,14 +560,14 @@ async function refusedRun(t, connection, refuses, { status = 401, type = "authen
     req.pipe(forward(new URL(req.url, fake.url), { method: req.method, headers: req.headers }, (answer) => answer.pipe(res.writeHead(answer.statusCode, answer.headers))));
   });
   await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
-  t.after(() => { gate.closeAllConnections(); gate.close(); });
+  endsWith(t, () => { gate.closeAllConnections(); gate.close(); });
   for (const folder of [run.data, run.runnerData]) await linkHarnesses(folder, { codex: false });
   const startRunner = async () => {
     const close = await startInProcessRunner(run.data, { ownData: run.runnerData, childRuns: {
       isolation: { kind: "uid", helper, first: 0, slots: 1 },
       testModelLoginBaseUrl: `http://127.0.0.1:${gate.address().port}`,
     } });
-    t.after(() => close());
+    endsWith(t, () => close());
     return close;
   };
   const stopRunner = await startRunner();
@@ -644,10 +649,10 @@ for (const [where, set, kept] of [["under AGENTRUN_LOGIN_EGRESS=required", { AGE
   let heard = 0;
   const gate = createServer((_req, res) => res.writeHead(500).end()).on("connection", () => heard++);
   await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
-  t.after(() => { gate.closeAllConnections(); gate.close(); });
+  endsWith(t, () => { gate.closeAllConnections(); gate.close(); });
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 }, testModelLoginBaseUrl: `http://127.0.0.1:${gate.address().port}` } });
-  t.after(() => close());
+  endsWith(t, () => close());
   const found = await jailedCli(runnerData);
   assert.ok(found, "the CLI started in the jail");
   assert.match(found.argv[found.argv.indexOf("--") + 1], /\/claude$/);
@@ -754,13 +759,18 @@ function keepingHelper(dir) {
   return { helper, handed: () => readFileSync(keys, "utf8") };
 }
 
-/** The host's model gateway: it lists the pinned model and answers on made-up keys, `keys` those its model requests came with.
+/** The host's model gateway: it lists the pinned model and answers on made-up keys, `keys` those its model requests came with
+ *  and `seen` every request as it came, without its key: when, what it asked, and the status it was answered (null: none).
  *  `saved`: a gateway for the test to save in Settings, which the environment names for Claude's requests alone. */
 async function keyGateway(t, reply = () => ({ text: "done on the key" }), { saved = false } = {}) {
   const fake = await fakeAnthropic({ reply });
-  t.after(() => fake.close());
+  endsWith(t, () => fake.close());
   const keys = [];
+  const seen = [];
   const server = createServer((req, res) => {
+    const one = { at: new Date().toISOString(), method: req.method, path: req.url, answered: null };
+    seen.push(one);
+    res.on("finish", () => { one.answered = res.statusCode; });
     if (req.method === "GET" && req.url === "/v1/models") {
       req.resume();
       return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: "claude-haiku-5-5" }] }));
@@ -770,10 +780,10 @@ async function keyGateway(t, reply = () => ({ text: "done on the key" }), { save
     req.pipe(forward(new URL(req.url, fake.url), { method: req.method, headers: req.headers }, (answer) => answer.pipe(res.writeHead(answer.statusCode, answer.headers))));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => { server.closeAllConnections(); server.close(); });
+  endsWith(t, () => { server.closeAllConnections(); server.close(); });
   const url = `http://127.0.0.1:${server.address().port}`;
   withEnv(t, { ...(saved ? {} : { AGENT_MODEL_BASE_URL: url }), ANTHROPIC_BASE_URL: url }, ["AGENT_MODEL_API_KEY", ...(saved ? ["AGENT_MODEL_BASE_URL"] : [])]);
-  return { keys, fake, url };
+  return { keys, seen, fake, url };
 }
 
 /** Every runner there says a build that knows a host's login: this checkout's version is the last release's, one before it. */
@@ -908,7 +918,7 @@ for (const moves of [true, false]) test(`where the network of a login's CLI must
   // As a server set `required` keeps it, before a runner with no jail to start a CLI in.
   withEnv(t, { AGENTRUN_LOGIN_EGRESS: "required", AGENTRUN_SCRIPT_JAIL_PATH: "/nonexistent/agentrun-jail" });
   const db = new DatabaseSync(join(run.data, "store.sqlite"), { timeout: 5_000 });
-  t.after(() => db.close());
+  endsWith(t, () => db.close());
   db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access.egress', 'required') WHERE run_id = ?").run(run.runId);
   const key = `not-a-secret-key-${randomBytes(4).toString("hex")}`;
   const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", ...(moves ? { model_access: { kind: "model_key" }, model_key: key } : {}) });
@@ -933,7 +943,7 @@ for (const [what, stop, code, generation] of [
   await run.stopRunner();
   // As a server set `required` keeps it; neither the server nor the runner is by now.
   const db = new DatabaseSync(join(run.data, "store.sqlite"), { timeout: 5_000 });
-  t.after(() => db.close());
+  endsWith(t, () => db.close());
   db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access.egress', 'required') WHERE run_id = ?").run(run.runId);
   const access = generation && { model_access: { kind: "host_login", provider: "claude", connection_id: "conn-again", generation } };
   const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", ...access });
@@ -959,8 +969,8 @@ test("a run's cap holds the key it moved to: the turn its login ran took none of
   const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", model_access: { kind: "model_key" }, model_key: `not-a-secret-key-${randomBytes(4).toString("hex")}` });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   const view = await run.settled();
-  assert.match(JSON.stringify([view.status, view.pending, view.error]), /cap/, JSON.stringify(view));
-  assert.deepEqual(gateway.keys, [], "nothing was spent past the cap");
+  assert.match(JSON.stringify([view.status, view.pending, view.error]), /cap/, `${JSON.stringify(view)}; the gateway saw ${JSON.stringify(gateway.seen)}`);
+  assert.deepEqual(gateway.keys, [], `nothing was spent past the cap; the gateway saw ${JSON.stringify(gateway.seen)}`);
 });
 
 test("beside a server's Anthropic key and a gateway saved in Settings, a run's process is handed neither key on its host's login, and a move gives it its model key from the next turn on", { timeout: 300_000, skip: noPinnedCli }, async (t) => {
@@ -1002,7 +1012,7 @@ for (const connection of ["conn-ok", "conn-revoked"]) {
     const lines = [];
     const helper = standInHelper(dir);
     const close = await startInProcessRunner(data, { ownData: runnerData, log: (line) => void lines.push(line), childRuns: { isolation: { kind: "uid", helper, first: 0, slots: 1 }, log: (line) => void lines.push(line) } });
-    t.after(() => close());
+    endsWith(t, () => close());
     const { rows: timeline } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
     const view = (await api("GET", `/runs/${runId}`)).body;
     assert.equal(view.status, "failed", JSON.stringify(view));
@@ -1055,7 +1065,7 @@ test("positive control at the upstream: the token a host sealed reaches the CLI'
   const { runWorkflow } = await import("@parcha/agentrun-dsl");
   withEnv(t, { AGENTRUN_CLAUDE_AGENT_STANDIN: "1" });
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "host-login-upstream-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  endsWith(t, () => rm(dir, { recursive: true, force: true }));
   // The upstream: what the CLI sends its token to.
   const seen = [];
   const upstream = createServer((req, res) => {
@@ -1063,7 +1073,7 @@ test("positive control at the upstream: the token a host sealed reaches the CLI'
     res.writeHead(200).end("{}");
   });
   await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => upstream.close(resolve)));
+  endsWith(t, () => new Promise((resolve) => upstream.close(resolve)));
   const recorder = join(dir, "record.mjs");
   writeFileSync(recorder, `await fetch(${JSON.stringify(`http://127.0.0.1:${upstream.address().port}/v1/messages`)}, { method: "POST", headers: { authorization: \`Bearer \${process.env.CLAUDE_CODE_OAUTH_TOKEN}\` }, body: "{}" });\n`);
   const cli = join(dir, "claude");
@@ -1167,7 +1177,7 @@ async function printingRun(t, script, { chunk, pieces } = {}) {
     const one = said[Math.min(turn++, said.length - 1)];
     return typeof one === "function" ? one(request) : typeof one === "string" ? { text: one } : one;
   } });
-  t.after(() => fake.close());
+  endsWith(t, () => fake.close());
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const lines = [];
   const close = await startInProcessRunner(data, { ownData: runnerData, log: (line) => void lines.push(line), childRuns: {
@@ -1175,7 +1185,7 @@ async function printingRun(t, script, { chunk, pieces } = {}) {
     testModelLoginBaseUrl: fake.url,
     log: (line) => void lines.push(line),
   } });
-  t.after(() => close());
+  endsWith(t, () => close());
   const { pages } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
   assert.equal(view.status, "completed", JSON.stringify(view.error));
@@ -1246,10 +1256,10 @@ async function scriptedRun(t) {
     const input = scripts[turn++];
     return input ? { tool: { name: request.tools.find((name) => name.endsWith("__codemode")), input } } : { text: "done" };
   } });
-  t.after(() => fake.close());
+  endsWith(t, () => fake.close());
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 }, testModelLoginBaseUrl: fake.url } });
-  t.after(() => close());
+  endsWith(t, () => close());
   await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
   assert.equal(view.status, "completed", JSON.stringify(view.error));
