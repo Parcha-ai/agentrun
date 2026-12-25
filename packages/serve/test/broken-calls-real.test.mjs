@@ -23,6 +23,7 @@ const { journalSessions } = await import("../dist/runner/sessions.js");
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { subagentTool } = await import("../dist/runner/subagent.js");
 const { openCodeAdapter } = await import("../dist/harness-opencode/index.js");
+const { brokenRow, UNRUN_CALLS } = await import("../dist/harness-opencode/host/policy.js");
 const { findOpenCode } = await import("../dist/harness-opencode/binary.js");
 const { verifyOpenCodeBinary } = await import("../dist/harness-opencode/verify.js");
 const { runViewOverStore } = await import("../dist/store-view.js");
@@ -140,6 +141,28 @@ for (const program of Object.keys(PROGRAMS)) {
     assert.equal(wrong.sent, 11, wrong.summary.slice(0, 600));
   });
 }
+
+test("opencode: a call of its own tool \"invalid\", five in a row: none run, the run ends and does not call them incomplete", { timeout: 90_000, skip: skipOpenCode }, async (t) => {
+  const got = await runOf(t, "opencode", (n) => (n > 20 ? { words: "Gave up." } : { tool: "invalid", args: n % 2 ? "{}" : '{"tool":"hands_bash","error":"x"}' }));
+  assert.deepEqual({ ...got, summary: got.summary.includes(UNRUN_CALLS) }, { sent: 5, ran: 0, released: 1, sentAfterStop: 0, booked: 5, open: 0, state: "failed", summary: true }, got.summary.slice(0, 600));
+});
+
+// The forms OpenCode 1.19.5 sends such calls back in: under the tool's name, or, allowed its tool `invalid`, as a call of that.
+test("opencode: both forms of a broken call count as one row, and a call that ran ends it", () => {
+  const cutText = `JSON parsing failed: Text: ${CUT}.\nError message: JSON Parse error: Unterminated string`;
+  const FORMS = {
+    value: ["hands_bash", { value: CUT }], cut: ["invalid", { tool: "hands_bash", error: `Invalid input for tool hands_bash: ${cutText}` }],
+    unknown: ["invalid", { tool: "hands_nosuch", error: "Model tried to call unavailable tool 'hands_nosuch'. Available tools: hands_bash, invalid." }],
+    own: ["invalid", {}], ran: ["hands_bash", { command: "echo a" }], wrong: ["hands_bash", { wrong: "echo a" }], text: ["hands_bash", { value: "abc" }],
+  };
+  const bash = { type: "function", name: "hands_bash", parameters: { properties: { command: {} } } };
+  const rowOf = (forms, more = []) => brokenRow({ tools: [bash, ...more], input: [{ role: "user", content: "go" }, ...forms.flatMap((form, i) => [{ type: "function_call", call_id: `c${i}`, name: FORMS[form][0], arguments: JSON.stringify(FORMS[form][1]) }, { type: "function_call_output", call_id: `c${i}`, output: "not run" }])] });
+  assert.deepEqual(rowOf(["value", "cut", "value", "cut"]), { row: 4, cut: true });
+  assert.deepEqual(rowOf(["cut", "unknown", "value"]), { row: 3, cut: false });
+  assert.deepEqual(rowOf(["own", "cut"]), { row: 2, cut: false });
+  for (const whole of ["ran", "wrong", "text"]) assert.deepEqual(rowOf(["unknown", "cut", whole, "cut", "value"]), { row: 2, cut: true }, whole);
+  assert.equal(rowOf(["own", "own"], [{ type: "function", name: "invalid" }]).row, 0, "a tool of that name the request offers");
+});
 
 // pi's own message alone says which call was broken, by an id the model chose: one it uses again makes no whole call broken.
 for (const program of ["pi on Messages", "pi on Responses"]) {

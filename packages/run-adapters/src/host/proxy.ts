@@ -141,6 +141,8 @@ export interface ProviderPolicy {
    *  (broken-calls.ts): past BROKEN_CALLS_MOST the request is refused unsent, and a turn's ends in BROKEN_CALLS. Absent:
    *  the client does not say which of its calls broke off, and none is counted. */
   brokenCalls?(body: Record<string, unknown>): number;
+  /** What that refusal says, where its client's calls were not all broken off. Absent: BROKEN_CALLS. */
+  brokenWords?(body: Record<string, unknown>): string;
   /** The work a sub-agent does now, as its client names it in each request it asks for it. Absent: the harness says when
    *  one is given new work (ModelProxy.message). */
   taskOf?(context: ProxyRequestContext): string | undefined;
@@ -2648,8 +2650,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // admitted or booked. The main conversation's ends the turn; a sub-agent's is its own, and the turn goes on.
     if (policy.brokenCalls && host === undefined && !route.free && (answering || ofChild)) {
       let over = false;
+      let words = BROKEN_CALLS;
       try {
         over = brokenCalls.refuses(conversation, policy.brokenCalls(sentBody as Record<string, unknown>), ofChild ? policy.taskOf?.({ headers: req.headers }) : undefined);
+        if (over) words = policy.brokenWords?.(sentBody as Record<string, unknown>) ?? words;
       } catch (error) {
         say(`model proxy (${policy.id}): the broken tool calls could not be counted; the request goes on`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
       }
@@ -2658,12 +2662,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         if (answering && options.onFinal) {
           stopTold = "a broken tool call, again and again";
           try {
-            options.onFinal(BROKEN_CALLS, BROKEN_CALLS_CODE);
+            options.onFinal(words, BROKEN_CALLS_CODE);
           } catch (error) {
             say(`model proxy (${policy.id}): onFinal threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
           }
         }
-        return refuse(res, refusedStatus, BROKEN_CALLS, req, BROKEN_CALLS_CODE);
+        return refuse(res, refusedStatus, words, req, BROKEN_CALLS_CODE);
       }
     }
     // An answer request on an upstream that is its provider's own (policy.countInput): its input bound is the provider's

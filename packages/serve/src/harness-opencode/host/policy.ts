@@ -16,7 +16,7 @@
 // `input_tokens`; they are booked apart. The watch reads each `function_call` item of an answer before OpenCode has it:
 // its call id, name and arguments, which tie the MCP call OpenCode makes next (it carries no call id) to the model's own.
 import type { IncomingHttpHeaders } from "node:http";
-import { addResponsesNote, lastObjectOf, limitResponsesOutput, ProxyRefusal, responsesBrokenRow, responsesContentBytes, responsesContentTokens, responsesEffort, responsesFiltered, responsesInputOverhead, responsesLocalInputTokens, responsesOutputAsked, responsesOutputLeast as responsesOutputLeastFor, responsesReasoningBytes, responsesReasoningHidden, responsesReportedCachedAfter, type ProviderPolicy, type ProxyRoute, type ProxyUsage, unparsed } from "@parcha/agentrun-kernel/host";
+import { addResponsesNote, BROKEN_CALLS, lastObjectOf, limitResponsesOutput, ProxyRefusal, responsesBrokenRow, responsesContentBytes, responsesContentTokens, responsesEffort, responsesFiltered, responsesInputOverhead, responsesLocalInputTokens, responsesOutputAsked, responsesOutputLeast as responsesOutputLeastFor, responsesReasoningBytes, responsesReasoningHidden, responsesReportedCachedAfter, type ProviderPolicy, type ProxyRoute, type ProxyUsage, unparsed } from "@parcha/agentrun-kernel/host";
 
 /** The prefix OpenCode gives the adapter's MCP tools: the server is `hands`. */
 export const TOOL_PREFIX = "hands_";
@@ -122,18 +122,31 @@ const PAID_END = new Set(["response.completed", "response.incomplete"]);
  *  answer's end, the one codex's policy uses too (responsesFiltered). */
 export const filtered = responsesFiltered;
 
-/** The row of broken calls at a request's end (ProviderPolicy.brokenCalls). OpenCode sends a call whose arguments did not
- *  parse back with their text as its one field, `value`, whatever the tool: broken when that is a cut object and the
- *  request's own definition of the tool has no such field. */
-export function brokenRow(body: Record<string, unknown>): number {
+/** What a turn ends in when some of its last calls were not broken off but could not run for another reason. */
+export const UNRUN_CALLS = "The model kept sending tool calls that can't be run. None of these calls was run. Try again in a few minutes.";
+
+/** The row of broken calls at a request's end (ProviderPolicy.brokenCalls), and whether each of them was `cut` off.
+ *  OpenCode sends a call whose arguments did not parse back in one of two forms. Denied its own tool `invalid`: under the
+ *  tool's name, with their text as its one field, `value`; broken when that is a cut object and the request's own
+ *  definition of the tool has no such field. Allowed it: as a call of `invalid`, with the tool and what was wrong. A call of
+ *  a tool there is none of, or the model's own call of `invalid`, comes back so too. None of them runs anything, so the name
+ *  counts, unless the request offers a tool of that name. A call with a wrong field keeps its tool's name, and is whole. */
+export function brokenRow(body: Record<string, unknown>): { row: number; cut: boolean } {
   const tools = Array.isArray(body.tools) ? (body.tools as { name?: unknown; parameters?: { properties?: Record<string, unknown> } }[]) : [];
-  return responsesBrokenRow(body, (call) => {
+  let cut = true;
+  const row = responsesBrokenRow(body, (call) => {
+    const tool = tools.find((one) => one.name === call.name);
     if (typeof call.arguments !== "string" || unparsed(call.arguments)) return false;
     const args = (call.arguments.trim() === "" ? {} : JSON.parse(call.arguments)) as Record<string, unknown> | null;
+    if (call.name === "invalid" && tool === undefined) {
+      // OpenCode's own words, and only for what the turn's end says: any others read as a call that could not run.
+      cut &&= /^Invalid input for tool \S+: JSON parsing failed/.test(String(args?.error));
+      return true;
+    }
     if (typeof args !== "object" || args === null || Object.keys(args).join() !== "value") return false;
-    const tool = tools.find((one) => one.name === call.name);
     return tool !== undefined && !Object.hasOwn(tool.parameters?.properties ?? {}, "value") && String(args.value).trimStart().startsWith("{") && unparsed(args.value);
   });
+  return { row, cut };
 }
 
 /** The usage of the response an answer ends with: its `response.completed` (or `response.incomplete`) event, each `data:`
@@ -278,7 +291,8 @@ export function openCodePolicy(options: OpenCodePolicyOptions): ProviderPolicy {
     },
     usageOf,
     filtered,
-    brokenCalls: brokenRow,
+    brokenCalls: (body) => brokenRow(body).row,
+    brokenWords: (body) => (brokenRow(body).cut ? BROKEN_CALLS : UNRUN_CALLS),
     watch: options.onCall ? () => watchCalls(options.onCall!) : undefined,
     modelOf: () => options.model,
     // Under a spend cap the host admits each request with what is left can buy, which goes into max_output_tokens.
