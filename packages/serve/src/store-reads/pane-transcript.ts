@@ -270,7 +270,7 @@ function transcriptSession(store: Store, runId: string, source: string, path: st
 const SERVED: JournalReadOptions = { withoutState: true };
 type StateRecord = Readonly<Record<string, unknown>>;
 /** What a store's piece is counted at in what the timeline keeps (readCost): a folded store's piece is 16 KiB
- *  (SQLITE_PIECE), its session much less than its pages. */
+ *  (PANE_SQLITE_PIECE), its session much less than its pages. */
 const AGY_PIECE_CHARS = 4 * 1024;
 /** A state record with its entry's id, to read a piece's bytes by. */
 type StateEntry = { readonly id: number; readonly data: StateRecord };

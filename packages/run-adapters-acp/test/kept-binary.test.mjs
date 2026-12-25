@@ -37,6 +37,9 @@ async function rewrite(store, change) {
 const GIVEN_UP = () => [{ dropped: true, bytes: STATE_BUDGET + 1, limit: STATE_BUDGET }];
 const GONE = (records) => [...new Set(records.flatMap(({ path }) => path ?? []))].map((path) => ({ path, deleted: true }));
 
+/** How many sessions its records name, each once. */
+const sessionsOf = async (store) => new Set((await streamRecords(store, 'acp.session')).map(({ sessionId }) => sessionId)).size;
+
 for (const [name, installed, serve, asked, adapterOf] of HARNESSES) {
   for (const [what, change, refused] of [['given up', GIVEN_UP, false], ['gone', GONE, true]]) {
     nodeTest(`${name}: a long conversation whose store is ${what} goes on in one new session, told its first message and the newest`, { skip: installed ? false : `no install of ${name} is named`, timeout: 180_000 }, async (t) => {
@@ -61,14 +64,14 @@ for (const [name, installed, serve, asked, adapterOf] of HARNESSES) {
       for (let turn = 1; turn <= 30; turn++) await say(first, `MESSAGE_${turn}. ${LONG}`);
       await first.session.close();
       await rewrite(store, change);
-      const [requests, sessions] = [asked(origin).length, (await streamRecords(store, 'acp.session')).length];
+      const [requests, sessions] = [asked(origin).length, await sessionsOf(store)];
       logs.length = 0;
       const next = await open();
       await say(next, NEWEST);
       const sent = asked(origin).slice(requests);
       assert.equal(sent.length, 1);
       assert.equal(next.booked.length, 1);
-      assert.equal((await streamRecords(store, 'acp.session')).length, sessions + 1);
+      assert.equal(await sessionsOf(store), sessions + 1);
       assert.equal(logs.some((line) => /did not load its session/.test(line)), refused, logs.join('\n'));
       const { messages, input } = sent[0].body;
       const text = JSON.stringify(messages ?? input);
