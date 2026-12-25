@@ -269,6 +269,47 @@ export class TurnBudget {
   }
 }
 
+/**
+ * A turn budget for each sub-agent at work, by its conversation's id: what one reads fills its own context, never the main
+ * conversation's or another's. The session's model proxy begins a sub-agent's from each of its answers
+ * (ModelProxyOptions.childTurns), and the harness lets it go when the sub-agent ends. Kept in this process only: after a
+ * restart a sub-agent has none until its next answer, and each of its results is held to its share of the window alone.
+ */
+export class ChildTurns {
+  readonly #share: number;
+  readonly #turns = new Map<string, TurnBudget>();
+
+  /** `share`: as a TurnBudget's, for each. */
+  constructor(share = 1) {
+    this.#share = share;
+  }
+
+  /** An answer of sub-agent `id`'s is being read. */
+  begin(id: string): TurnSpan {
+    let turn = this.#turns.get(id);
+    if (!turn) this.#turns.set(id, (turn = new TurnBudget([], this.#share)));
+    return turn.begin();
+  }
+
+  /** Sub-agent `id`'s budget; none before its first answer or once it ended. */
+  get(id: string): TurnBudget | undefined {
+    return this.#turns.get(id);
+  }
+
+  end(id: string): void {
+    this.#turns.delete(id);
+  }
+
+  /** Every sub-agent's let go: a new drive, whose sub-agents of before no longer work. */
+  clear(): void {
+    this.#turns.clear();
+  }
+
+  get size(): number {
+    return this.#turns.size;
+  }
+}
+
 /** The journal stream of a session's turn budget (TurnRecord). */
 export const TURN_STREAM = 'kernel.turn';
 

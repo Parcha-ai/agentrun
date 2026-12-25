@@ -82,6 +82,9 @@ export interface ToolBridgeOptions {
   /** What the harness's model can take of one result (its context window): every result is held to `resultMaxChars` of
    *  it, and, with its turn, a call the model made to its share of what the turn has left. Absent: HOST_RESULT_MAX_CHARS alone. */
   budget?: ResultBudget;
+  /** The turn budget a call claims on, read at each call, in place of `budget.turn`: a sub-agent's own (ChildTurns), which
+   *  comes with its first answer. None at a call: the per-result bound alone. */
+  turnNow?: () => TurnBudget | undefined;
   /** A call whose result goes to something of the harness's own, not to the model (a code-mode script's call, which the
    *  script reads): held to the per-result bound alone, never a claim on the turn, whose split is the model's calls'. */
   outsideTurn?: (callId: string) => boolean;
@@ -174,7 +177,7 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
     // A call a script made (nested in a tool's, or one the harness says is outside the model's turn): what it is handed is
     // the script's to compute on, not the model's to read.
     const script = Boolean(nested || options.outsideTurn?.(callId));
-    const claims = known || script ? undefined : turn;
+    const claims = known || script ? undefined : options.turnNow ? options.turnNow() : turn;
     if (claims) await claims.ready();
     const max = known ? known.max : Math.min(resultMaxChars(options.budget), script ? Infinity : charsWithin(whole, options.budget?.maxBytes), claims ? claims.claim(callId, options.budget?.contextWindow) : HOST_RESULT_MAX_CHARS);
     const { text, truncated, bound } = boundTo(whole, max, { script, error: Boolean(error) });
