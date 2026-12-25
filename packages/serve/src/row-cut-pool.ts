@@ -8,9 +8,11 @@ import { fork } from "node:child_process";
 import { totalmem } from "node:os";
 import { fileURLToPath } from "node:url";
 import { ApiError } from "./errors.js";
+import { SERVER_MIB } from "./host.js";
 import { answerPasses, cutPasses } from "./key-refusal.js";
 import type { RowCutAsk } from "./row-cut.js";
 import type { RowCutReply } from "./row-cut-worker.js";
+import { containerMemory } from "./runner/memory-pressure.js";
 import { serveFile } from "./serve-file.js";
 import { type PoolOptions, type PoolWorker, WorkerPool } from "./worker-pool.js";
 
@@ -44,19 +46,32 @@ const HEAP = { maxOldGenerationSizeMb: 384, maxYoungGenerationSizeMb: 8 };
 /** The longest text the thread cuts. A longer one is cut in a process of its own, which ends alone when it runs out. */
 export const ROW_CUT_THREAD_CHARS = 1024 * 1024;
 const MIB = 1024 * 1024;
-/** The most heap that process gets, the least it is worth starting with, what it takes beside its heap, and what is left
- *  free: the thread at its own limit, and room for the server to grow (MiB). */
-const APART = { most: 1536, least: 192, beside: 400, spare: 448 + 256 };
-/** The heap that process may have now (MiB): what the server's memory limit (its container's, else the machine's) leaves
- *  beside what the server itself holds; undefined when that is too little to cut in. */
-export function apartHeapMb(limit = Math.min(process.constrainedMemory() || Infinity, totalmem()), held = process.memoryUsage.rss()): number | undefined {
-  const heap = Math.min(APART.most, Math.floor((limit - held) / MIB) - APART.spare - APART.beside);
-  return heap >= APART.least ? heap : undefined;
+/** The longest text cut at all: what one frame of a run's channel holds (run-channel.ts MAX_FRAME), so more than a run
+ *  can write as one text, and what the process cuts well within ROW_CUT_MS. */
+export const ROW_CUT_MOST_CHARS = 32 * MIB;
+/** What that process needs for a text of `chars` characters (MiB): its heap, and all it takes with it. Measured from 2M
+ *  to 32M characters, one and two bytes each, and rounded up. */
+const heapFor = (chars: number): number => Math.ceil(96 + (40 * chars) / MIB);
+const roomFor = (chars: number): number => Math.ceil(130 + (56 * chars) / MIB);
+/** What is left free beside it, for the server and its thread to grow (MiB). */
+const SPARE = 256;
+/** The memory this server shares: its container's limit and what the container holds, its runs' processes included; the
+ *  machine's memory and the server's own where no limit is set. */
+export function memoryNow(): { readonly limitBytes: number; readonly usedBytes: number } {
+  const container = containerMemory();
+  return container && container.limitBytes < totalmem() ? container : { limitBytes: totalmem(), usedBytes: process.memoryUsage.rss() };
 }
-/** The room in force (apartHeapMb; a test sets another). */
-export const apartHeap = { mb: apartHeapMb as () => number | undefined };
-/** A read that sent more characters than this lets the workers go once nothing waits for them, their heap with them. */
+/** The memory and the heap in force (memoryNow, heapFor; a test sets others). */
+export const rowCutMemory = { now: memoryNow, heapMb: heapFor };
+/** Whether a text of `chars` characters is never cut here: longer than any a run writes, or than this server's memory
+ *  could hold the cut of with nothing else running. It would be refused on every read, so it reads withheld whole. */
+const neverCut = (chars: number): boolean =>
+  chars > ROW_CUT_MOST_CHARS || (chars > ROW_CUT_THREAD_CHARS && roomFor(chars) > rowCutMemory.now().limitBytes / MIB - SERVER_MIB - SPARE);
+/** A read that sent more characters than this lets the thread go once nothing waits for it, its heap with it. */
 const REST_CHARS = 1024 * 1024;
+
+/** What a text that is never cut reads as. */
+const WITHHELD = "[redacted]";
 
 type Job = { asks: readonly RowCutAsk[]; values: readonly string[] };
 type Made = readonly (string | boolean)[];
@@ -71,11 +86,13 @@ const OPTIONS: PoolOptions<Made> = {
 let pool: WorkerPool<Job, Made> | undefined;
 const poolOf = () => (pool ??= new WorkerPool<Job, Made>(serveFile("dist/row-cut-worker.js"), { ...OPTIONS, resourceLimits: HEAP }));
 
-/** The worker's own code in a process of its own, with the heap there is room for now. It gets no environment and none of
- *  the server's flags: it needs none, and one could set another heap. */
-function processOf(url: URL): PoolWorker {
-  const heap = apartHeap.mb();
-  if (heap === undefined) throw Object.assign(new Error(), { name: "NoMemory" });
+/** The worker's own code in a process of its own, for the one text of `job`: refused while the memory left does not hold
+ *  it. It gets no environment and none of the server's flags: it needs none, and one could set another heap. */
+function processOf(url: URL, job: object): PoolWorker {
+  const chars = (job as Job).asks.reduce((sum, ask) => sum + ask.text.length, 0);
+  const { limitBytes, usedBytes } = rowCutMemory.now();
+  if (roomFor(chars) + SPARE > (limitBytes - usedBytes) / MIB) throw Object.assign(new Error(), { name: "NoMemory" });
+  const heap = rowCutMemory.heapMb(chars);
   const child = fork(fileURLToPath(url), [], { execArgv: [`--max-old-space-size=${heap}`, "--max-semi-space-size=4"], env: {}, serialization: "advanced", stdio: ["ignore", "ignore", "ignore", "ipc"] });
   return {
     on: (event: string, listener: (value: never) => void) => child.on(event, listener as (value: unknown) => void),
@@ -89,12 +106,17 @@ function processOf(url: URL): PoolWorker {
   };
 }
 let apart: WorkerPool<Job, Made> | undefined;
-const apartPool = () => (apart ??= new WorkerPool<Job, Made>(serveFile("dist/row-cut-worker.js"), { ...OPTIONS, make: processOf }));
+const apartPool = () => (apart ??= new WorkerPool<Job, Made>(serveFile("dist/row-cut-worker.js"), { ...OPTIONS, make: processOf, once: true }));
 
 /** `asks` cut under `values` in the thread or the process, each told to `made` as its job ends: jobs are sent one after
- *  another, so another run's wait between them, and what an earlier job made stands when a later one is refused. A
- *  refusal is said once, by how many characters its job held and why, never a word of them. */
-export async function cutRowsOffLoop(asks: readonly RowCutAsk[], values: readonly string[], made: (ask: RowCutAsk, cut: string | boolean) => void): Promise<void> {
+ *  another, so another run's wait between them, and what an earlier job made stands when a later one is refused. A text
+ *  that is never cut (neverCut) is told withheld whole. A refusal is said once, by how many characters its job held and why, never a word of them. */
+export async function cutRowsOffLoop(given: readonly RowCutAsk[], values: readonly string[], made: (ask: RowCutAsk, cut: string | boolean) => void): Promise<void> {
+  const asks: RowCutAsk[] = [];
+  for (const ask of given) {
+    if (neverCut(ask.text.length)) made(ask, ask.how === "holds" ? true : WITHHELD);
+    else asks.push(ask);
+  }
   let sent = 0;
   let job = 0;
   try {
@@ -125,7 +147,6 @@ export async function cutRowsOffLoop(asks: readonly RowCutAsk[], values: readonl
   } finally {
     if (sent > REST_CHARS) {
       pool?.rest();
-      apart?.rest();
     }
   }
 }

@@ -3,6 +3,7 @@
 // which may quote a text).
 import { parentPort } from "node:worker_threads";
 import { rowCut, type RowCutAsk } from "./row-cut.js";
+import { OOM_SCORE_MAX, raiseOomScore } from "./runner/oom-score.js";
 
 export type RowCutJob = { readonly id: number; readonly asks: readonly RowCutAsk[]; readonly values: readonly string[] };
 export type RowCutReply = { readonly id: number; readonly made: readonly (string | boolean)[] } | { readonly id: number; readonly failed: string };
@@ -24,4 +25,8 @@ const answer = (job: RowCutJob): RowCutReply => {
 
 // A thread's port, or the channel to the process that made this one (row-cut-pool.ts processOf).
 if (parentPort) parentPort.on("message", (job: RowCutJob) => parentPort!.postMessage(answer(job)));
-else process.on("message", (job: RowCutJob) => void process.send?.(answer(job)));
+else {
+  // Taken first should the container run out of memory: before the server, and before any run.
+  raiseOomScore(OOM_SCORE_MAX);
+  process.on("message", (job: RowCutJob) => void process.send?.(answer(job)));
+}

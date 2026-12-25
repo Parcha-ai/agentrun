@@ -2866,7 +2866,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     cutHeld: (runId, text, handed) => cutHeld(runId, text, handed),
     runStatus: async (runId: string) => ((await viewOverStore(store, runId, viewDepsFor(ownOriginOf())))?.status as string | undefined) ?? null,
     completedOutput: async (runId: string) => {
-      const view = await viewOverStore(store, runId, viewDepsFor(ownOriginOf()));
+      // Its rows' cut refused is a 503, so the firing is tried again: never a run started with nothing handed to it.
+      const view = await viewOverStore(store, runId, viewDepsFor(ownOriginOf()), true);
       if (view?.status !== "completed") return undefined;
       // The fields its next run is handed when the whole result is too large: its own revision's output schema's, the one
       // its result.output was checked against (store-view.ts), never the agent's current one.
@@ -4193,7 +4194,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const computerHttp = computerHttpRoutes({
     attach, bodyOf, clientOf, authFailed, computersOf, boxesAgain, linkOrigin,
-    running: (origin) => runningComputers(store, (runId) => runRead(runId, origin), scopeOf()),
+    // It lists by each run's computer: a run whose rows' cut is refused is listed withheld, never the whole list refused.
+    running: (origin) => runningComputers(store, (runId) => runRead(runId, origin, undefined, false), scopeOf()),
   });
   const unseenMcp = (server: string) => typeof workspaceNow() === "string" && !metaPackaged().has(server);
   const validateWorkflow = workflowValidation({

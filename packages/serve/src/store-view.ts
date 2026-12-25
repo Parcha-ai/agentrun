@@ -1314,9 +1314,11 @@ export async function healedOverStore(store: Store, runId: string): Promise<bool
   return heal !== undefined && (await store.runs.healCost(runId, heal, heal));
 }
 
-/** GET /runs/{id}'s answer from the store, byte-identical to runs.ts's view for the same run. Undefined for an unknown run. */
-export async function viewOverStore(store: Store, runId: string, deps: ViewDeps): Promise<Record<string, unknown> | undefined> {
-  const run = await storeRunOf(store, runId, deps);
+/** GET /runs/{id}'s answer from the store, byte-identical to runs.ts's view for the same run. Undefined for an unknown run.
+ *  `readAgain`, for a reader that takes the run's result from it: a refused row cut is thrown (503), never a view with no
+ *  result in it. */
+export async function viewOverStore(store: Store, runId: string, deps: ViewDeps, readAgain = false): Promise<Record<string, unknown> | undefined> {
+  const run = await storeRunOf(store, runId, deps, false, false, readAgain);
   return run && viewOfRun(store, runId, deps, run);
 }
 
@@ -1343,9 +1345,10 @@ export async function statusOverStore(store: Store, runId: string, deps: ViewDep
 /** viewOverStore's answer with, while the run is at work, the non-billable cost as that read found it
  *  (StoreRun.absorbedAtWork), for the run read's cost (runCostOverStore), and whether it withholds the run (its sign-in
  *  can't be read back here), so nothing of its learning is said beside it. Rows whose cut is refused answer 503, read it
- *  again (row-cut-pool.ts RowCutUnserved): a run that ended is never read as ended with no answer for it. */
-export async function runViewOverStore(store: Store, runId: string, deps: ViewDeps): Promise<{ view: Record<string, unknown>; withheld: boolean; absorbedAtWork?: number | null; checked?: CheckedReceipts } | undefined> {
-  const run = await storeRunOf(store, runId, deps, false, true, true);
+ *  again (row-cut-pool.ts RowCutUnserved): a run that ended is never read as ended with no answer for it. `readAgain`
+ *  false: the run is withheld instead, for a reader that takes no result from it. */
+export async function runViewOverStore(store: Store, runId: string, deps: ViewDeps, readAgain = true): Promise<{ view: Record<string, unknown>; withheld: boolean; absorbedAtWork?: number | null; checked?: CheckedReceipts } | undefined> {
+  const run = await storeRunOf(store, runId, deps, false, true, readAgain);
   if (!run) return undefined;
   const read = { withheld: false };
   const view = await viewOfRun(store, runId, deps, run, read);

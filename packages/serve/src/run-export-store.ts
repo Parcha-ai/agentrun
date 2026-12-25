@@ -22,7 +22,7 @@ export interface ExportStoreDeps {
 /** Run `runId`'s export reads over `store`; `context` carries the journal reads (a request's, or the background's). */
 export function exportReadsOverStore(store: Store, runId: string, deps: ExportStoreDeps, context: Context): ExportReads {
   return {
-    view: () => viewOverStore(store, runId, deps.view),
+    view: () => viewOverStore(store, runId, deps.view, true),
     withheld: () => withheldOverStore(store, runId, deps.view),
     // The rows as GET /runs/{id}/timeline serves them, under the run's one cut; a workflow's graph as its route.
     rows: () => servedTimelineRows(deps.timeline, store, runId, context, false),

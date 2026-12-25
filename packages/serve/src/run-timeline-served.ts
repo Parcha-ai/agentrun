@@ -18,6 +18,7 @@ import { currentLearning, holdsForOk, type ItemStatus, type Learning, secretsSho
 import { withDroppedWork, withLearning } from "./learning-run.js";
 import { droppedWorkOf, learningChildrenOf } from "./learning-work.js";
 import { runLearningEnd } from "./store-reads/learning.js";
+import { RowCutUnserved } from "./row-cut-pool.js";
 import { widestForm } from "./held-form.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
 import { answersOf, asksOf, CANCEL_PHASE_ID, type SignInReader, shownOf, stopAsked, withApprovalRows, withAsks, withBudgetRows, withOverCap } from "./run-view.js";
@@ -43,10 +44,30 @@ export type ServedTimelineDeps = {
   readonly costWords?: boolean;
 };
 
+/** The last read of each run's rows asked of a store's readers and not over yet, by run (inTurn). */
+const reading = new WeakMap<Store, Map<string, Promise<unknown>>>();
+/** `read` made once the read of run `runId`'s rows asked before it is over, so one read of a run at a time holds its
+ *  journal and its render, however many are asked. It begins after the one before it ended, so its rows are as new as its
+ *  own call. One the worker refused (RowCutUnserved) refuses those waiting too: each would wait as long for the same cut. */
+function inTurn<T>(store: Store, runId: string, read: () => Promise<T>): Promise<T> {
+  let runs = reading.get(store.origin);
+  if (!runs) reading.set(store.origin, (runs = new Map()));
+  const before = runs.get(runId);
+  const mine = before ? before.then(read, (error: unknown) => { if (error instanceof RowCutUnserved) throw error; return read(); }) : read();
+  runs.set(runId, mine);
+  const over = () => void (runs.get(runId) === mine && runs.delete(runId));
+  mine.then(over, over);
+  return mine;
+}
+
 /** Run `runId`'s Timeline rows as served: cut by its one cut set, its decision rows among them, its error rows in the
  *  run's error's words; none for a run withheld. `calls`: each call's arguments whole and its output whole to
  *  CALL_RESULT_CHARS too (TimelineOptions.calls), through the same cut, for a reader that grades the run. */
-export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls = false, bookings?: (read: TimelineBookings) => void): Promise<TimelineEvent[]> {
+export function servedTimelineRows(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls = false, bookings?: (read: TimelineBookings) => void): Promise<TimelineEvent[]> {
+  return inTurn(store, runId, () => timelineRowsNow(deps, store, runId, context, calls, bookings));
+}
+
+async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls: boolean, bookings?: (read: TimelineBookings) => void): Promise<TimelineEvent[]> {
   // The run's rows, its decisions, its learning end and the triggers' names, all read in one snapshot of the store (one
   // moment, whatever the run's runner writes meanwhile): a row from before an answer never sits beside one from after it.
   // The snapshot makes the reads alone (timelineReadsAhead) and commits; the rows render after it, over the reads it kept

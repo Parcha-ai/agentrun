@@ -22,7 +22,9 @@ export type PoolOptions<Value> = {
   resourceLimits?: ResourceLimits;
   /** What runs the pool's file when it is no thread of this process: a process of its own (row-cut-pool.ts). One that
    *  throws refuses the job. */
-  make?: (url: URL) => PoolWorker;
+  make?: (url: URL, job: object) => PoolWorker;
+  /** Each job gets a worker of its own, let go when the job is settled: one made to the job's measure (make). */
+  once?: boolean;
 };
 
 /** What a pool asks of the worker it posts its jobs to: a Worker's own, or a child process's in its shape. */
@@ -58,7 +60,7 @@ export class WorkerPool<Job extends object, Value> {
   /** Load the same unref'd worker a job would use, without posting a job or waiting for imports. */
   warm(): void {
     try {
-      this.#worker ??= this.#make();
+      this.#worker ??= this.#make({});
     } catch {
       // A real job still creates its worker and reports any failure through the usual path.
     }
@@ -102,7 +104,7 @@ export class WorkerPool<Job extends object, Value> {
     const pending = this.#queue.shift()!;
     this.#running = pending;
     try {
-      this.#worker ??= this.#make();
+      this.#worker ??= this.#make(pending.job);
       this.#worker.postMessage(pending.job);
     } catch (error) {
       // A worker that can't be made (no thread left to start one), or a job it can't be handed: the job is refused now,
@@ -117,14 +119,19 @@ export class WorkerPool<Job extends object, Value> {
     const done = this.#running!;
     this.#running = undefined;
     clearTimeout(done.timer);
+    if (this.#options.once) {
+      const spent = this.#worker;
+      this.#worker = undefined;
+      void spent?.terminate();
+    }
     if ("failed" in answer) done.reject(this.#options.unserved(answer.failed));
     else done.resolve(answer.value);
     this.#pump();
   }
 
-  #make(): PoolWorker {
+  #make(job: object): PoolWorker {
     // No process flags: the worker needs none, and some it would inherit refuse a worker started from a file.
-    const made: PoolWorker = this.#options.make?.(this.#url) ?? new Worker(this.#url, { execArgv: [], ...(this.#options.resourceLimits ? { resourceLimits: this.#options.resourceLimits } : {}) });
+    const made: PoolWorker = this.#options.make?.(this.#url, job) ?? new Worker(this.#url, { execArgv: [], ...(this.#options.resourceLimits ? { resourceLimits: this.#options.resourceLimits } : {}) });
     made.on("message", (reply: { id: number }) => {
       if (made !== this.#worker || this.#running?.job.id !== reply.id) return;
       // A reply its pool can't read is the job's failure, never thrown out of this listener, where it would end the server.

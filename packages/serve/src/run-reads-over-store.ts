@@ -420,6 +420,32 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
       return begin(key, waiting, store, runId, calls);
     }));
   };
+  // One build of a run's view at a time too, for the same reason: it reads the run's journal as the rows do. A request
+  // that comes while one is under way waits for the next, which begins once that one ends, so the view it takes was read
+  // after it asked, and which every request arriving meanwhile shares. `at`: the tick it was read by (rowsOf's `viewed`).
+  type Viewed = { readonly view: Record<string, unknown> | undefined; readonly at: number };
+  const views = new WeakMap<Store, Map<string, { current?: Promise<Viewed>; next?: Promise<Viewed> }>>();
+  const viewOf = (store: Store, runId: string): Promise<Viewed> => {
+    let runs = views.get(store.origin);
+    if (!runs) views.set(store.origin, (runs = new Map()));
+    const under = runs;
+    let flight = under.get(runId);
+    if (!flight) under.set(runId, (flight = {}));
+    const waiting = flight;
+    const start = (): Promise<Viewed> => {
+      const current: Promise<Viewed> = deps.runView(store, runId).then((view) => ({ view, at: ++ticks })).finally(() => {
+        waiting.current = undefined;
+        if (!waiting.next) under.delete(runId);
+      });
+      return (waiting.current = current);
+    };
+    if (waiting.next) return waiting.next;
+    if (!waiting.current) return start();
+    return (waiting.next = waiting.current.then(() => undefined, () => undefined).then(() => {
+      waiting.next = undefined;
+      return start();
+    }));
+  };
   const pollMs = deps.pollMs ?? 1_000;
 
   async function once(store: Store, runId: string, after: number, limit: number, calls: boolean): Promise<TimelinePage | undefined> {
@@ -427,10 +453,10 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     // every entry its status was read from. Read together, a message committed between the two reads gave a page that
     // said working before the message row it works on (#2307), or a waiting status with its parked call's row still
     // missing. The rows may run ahead of the status, never behind it.
-    const view = await deps.runView(store, runId);
+    const { view, at } = await viewOf(store, runId);
     if (!view) throw new ApiError("not_found", `There is no run ${runId}.`);
     const key = calls ? `${runId}\0calls` : runId;
-    const build = await rowsOf(key, store, runId, calls, ++ticks);
+    const build = await rowsOf(key, store, runId, calls, at);
     const { rows, apply, bookings } = await build.rows;
     await tookBuild(store, build.store);
     // A follower closes a stretch at a question. If cancellation committed between the reads, letting the

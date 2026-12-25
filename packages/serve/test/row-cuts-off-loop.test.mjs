@@ -6,11 +6,12 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { storeOn } from "./store-helpers.mjs";
-import { serve } from "./support.mjs";
+import { agent, serve } from "./support.mjs";
 import { assistant, call, result, user } from "./timeline-lib-support.mjs";
+import { fakeClock, schedule, until } from "./trigger-support.mjs";
 
 const { redacted, redactedAnswer, redactedCall, withheldWhole, heldNumber } = await import("../dist/key-refusal.js");
-const { apartHeap, apartHeapMb, cutRowsOffLoop, ROW_CUT_INLINE_CHARS, ROW_CUT_THREAD_CHARS, rowCutBudget, rowCutsSent } = await import("../dist/row-cut-pool.js");
+const { cutRowsOffLoop, memoryNow, ROW_CUT_INLINE_CHARS, ROW_CUT_MOST_CHARS, ROW_CUT_THREAD_CHARS, rowCutBudget, rowCutMemory, rowCutsSent } = await import("../dist/row-cut-pool.js");
 const { listingOverStore, momentOverStore, runViewOverStore, viewOverStore } = await import("../dist/store-view.js");
 const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 const { cutsKeptOf, forgetServedAnswers, runTimeline } = await import("../dist/store-reads/journal.js");
@@ -182,6 +183,40 @@ test("two reads of a run at once cut each text once, the second waiting for the 
   assert.equal(texts, 2);
 });
 
+test("reads of one run at once are made one after another, each as new as its own call; another run's is not kept waiting", async (t) => {
+  const [run, other] = [await liveRun(t, []), await liveRun(t, [])];
+  await run.turn("bash", { command: "cat log" }, prose(8 * ROW_CUT_INLINE_CHARS));
+  await other.turn("bash", { command: "ls" }, "notes");
+  let open = 0, most = 0;
+  t.mock.method(run.store, "snapshot", ((snapshot) => async function (...args) {
+    most = Math.max(most, ++open);
+    try { return await snapshot.apply(this, args); } finally { open--; }
+  })(run.store.snapshot));
+  const done = [];
+  const reads = [1, 2, 3].map((n) => run.rows(true).then((rows) => { done.push(n); return rows; }));
+  const beside = other.rows().then(() => done.push("other"));
+  await run.turn("bash", { command: "date" }, "added while they wait");
+  const last = await run.rows(true);
+  await Promise.all([...reads, beside]);
+  assert.equal(most, 1);
+  assert.equal(done[0], "other");
+  assert.deepEqual(done.slice(1), [1, 2, 3]);
+  assert.ok(JSON.stringify(last).includes("added while they wait"));
+});
+
+test("a refused cut refuses the reads waiting behind it; a read asked after is made", async (t) => {
+  const { ms } = rowCutBudget;
+  t.after(() => { rowCutBudget.ms = ms; });
+  const run = await liveRun(t, [value()]);
+  await run.turn("bash", { command: "cat log" }, prose(4 * ROW_CUT_INLINE_CHARS));
+  rowCutBudget.ms = 0;
+  const { value: settled, texts } = await sentBy(() => Promise.allSettled([1, 2, 3].map(() => run.rows(true))));
+  assert.deepEqual(settled.map((read) => read.reason?.status), [503, 503, 503]);
+  assert.equal(texts, 1, "asked of the worker once");
+  rowCutBudget.ms = ms;
+  assert.ok((await run.rows(true)).length > 0);
+});
+
 test("two views of a run at once cut its long answer once, the second waiting for the first's", async (t) => {
   const key = value();
   const run = await liveRun(t, [key]);
@@ -254,6 +289,16 @@ test("a run whose cut is refused is viewed withheld: its view, its moment and it
   assert.equal(JSON.stringify(shown.view).includes(key), false);
 });
 
+/** Run `id`, which no runner has, ended completed with `answer`. */
+async function completeWith(store, id, answer, endedAt = Date.now()) {
+  const claim = await store.claim(id, "runner-a", { leaseMs: 600_000 });
+  const journal = store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], context);
+  for (const entry of [user("Read the notes."), assistant([{ type: "text", text: answer }])]) await commitWrites(journal, [{ type: "entry", value: { ...entry, id: await journal.mintId(), conversationId: 1 } }], context);
+  await journal.close();
+  await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Read.", costUsd: 0.01, endedAt });
+}
+
 test("over HTTP with every cut refused: a start, a start sent again and a message are answered, the message written once; the run's read and its timeline are 503, and the next reads are whole", { timeout: 120_000 }, async (t) => {
   const { ms } = rowCutBudget;
   t.after(() => { rowCutBudget.ms = ms; });
@@ -279,6 +324,8 @@ test("over HTTP with every cut refused: a start, a start sent again and a messag
   assert.deepEqual([read.status, read.body.error.code, read.headers.get("retry-after")], [503, "unavailable", "5"]);
   const timeline = await api("GET", `/runs/${id}/timeline`);
   assert.deepEqual([timeline.status, timeline.body.error.code], [503, "unavailable"]);
+  const stream = await api("GET", `/runs/${id}/timeline`, undefined, { accept: "text/event-stream" });
+  assert.deepEqual([stream.status, stream.headers.get("retry-after")], [503, "5"], "never an empty stream");
   rowCutBudget.ms = ms;
   const whole = await api("GET", `/runs/${id}`);
   assert.equal(whole.status, 200);
@@ -292,14 +339,9 @@ test("a completed run with a long answer whose cut is refused reads 503, never c
   const { api, store } = await serve(t, { runner: false });
   assert.equal((await api("POST", "/agents", { definition: { id: "reader", name: "reader", instructions: "Answer.", tools: [] } })).status, 201);
   const id = (await api("POST", "/agents/reader/runs", { input: { content: "Read the notes." } })).body.run_id;
-  const claim = await store.claim(id, "runner-a", { leaseMs: 600_000 });
-  const journal = store.journal(claim);
   const answer = prose(4 * ROW_CUT_INLINE_CHARS).trimEnd();
-  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], context);
-  for (const entry of [user("Read the notes."), assistant([{ type: "text", text: answer }])]) await commitWrites(journal, [{ type: "entry", value: { ...entry, id: await journal.mintId(), conversationId: 1 } }], context);
-  await journal.close();
   rowCutBudget.ms = 0;
-  await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Read.", costUsd: 0.01, endedAt: Date.now() });
+  await completeWith(store, id, answer);
   const refused = await api("GET", `/runs/${id}`);
   assert.deepEqual([refused.status, refused.headers.get("retry-after")], [503, "5"]);
   assert.equal(JSON.stringify(refused.body).includes("widget"), false);
@@ -307,6 +349,84 @@ test("a completed run with a long answer whose cut is refused reads 503, never c
   const read = await api("GET", `/runs/${id}`);
   assert.deepEqual([read.status, read.body.status], [200, "completed"]);
   assert.equal(read.body.result.final_answer, answer);
+});
+
+test("a trigger whose last run's cut is refused starts no run; its firing is tried again and starts one run, handed that run's result", { timeout: 120_000 }, async (t) => {
+  const { ms } = rowCutBudget;
+  t.after(() => { rowCutBudget.ms = ms; });
+  const clock = fakeClock("2026-06-01T00:00:00Z");
+  const { api, store } = await serve(t, { runner: false, triggerClock: clock });
+  const schema = { type: "object", required: ["items"], properties: { items: { type: "array", items: { type: "string" } } } };
+  assert.equal((await api("POST", "/agents", agent("digest", { output_schema: schema }))).status, 201);
+  const made = await api("POST", "/triggers", schedule("digest", { every_s: 600, start_at: "2026-06-01T00:10:00Z" }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const firings = async () => (await api("GET", `/triggers/${made.body.id}/firings`)).body.firings;
+  const runs = async () => (await store.runs.list({ agentId: "digest" })).map((run) => run.id);
+  clock.to("2026-06-01T00:10:00Z");
+  const first = await until(async () => (await firings())[0]?.run_id, 30_000, "the first firing's run");
+  await completeWith(store, first, `${prose(4 * ROW_CUT_INLINE_CHARS)}\n\`\`\`json\n{"items":["Pulse launched"]}\n\`\`\``, clock.now());
+  rowCutBudget.ms = 0;
+  clock.to("2026-06-01T00:20:00Z");
+  const waiting = await until(async () => (await firings()).find((firing) => firing.attempts === 1), 30_000, "the second firing's failed try");
+  assert.deepEqual([waiting.status, waiting.run_id], ["due", null], JSON.stringify(waiting));
+  assert.deepEqual(await runs(), [first], "no run started");
+  rowCutBudget.ms = ms;
+  clock.to("2026-06-01T00:20:10Z");
+  const second = await until(async () => (await firings()).find((firing) => firing.status === "started" && firing.run_id !== first)?.run_id, 30_000, "the second firing's run");
+  assert.deepEqual((await runs()).sort(), [first, second].sort(), "one run, once");
+  assert.match(JSON.stringify((await store.runs.launch(second)).body), /Pulse launched/);
+});
+
+test("a run's export is refused when its cut is, never made without its answer; the next one holds it", { timeout: 120_000 }, async (t) => {
+  const { ms } = rowCutBudget;
+  t.after(() => { rowCutBudget.ms = ms; });
+  const { api, store } = await serve(t, { runner: false });
+  assert.equal((await api("POST", "/agents", agent("reader"))).status, 201);
+  const id = (await api("POST", "/agents/reader/runs", { input: { content: "Read the notes." } })).body.run_id;
+  await completeWith(store, id, prose(4 * ROW_CUT_INLINE_CHARS));
+  rowCutBudget.ms = 0;
+  const refused = await api("GET", `/runs/${id}/export`);
+  assert.deepEqual([refused.status, JSON.stringify(refused.body).includes("widget")], [503, false]);
+  rowCutBudget.ms = ms;
+  const made = await api("GET", `/runs/${id}/export`);
+  assert.equal(made.status, 200, JSON.stringify(made.body).slice(0, 300));
+  assert.ok(JSON.stringify(made.body).includes("widget"));
+});
+
+test("a run whose cut is refused is still listed among the running computers, withheld, beside the others", { timeout: 120_000 }, async (t) => {
+  const { ms } = rowCutBudget;
+  const FIRST = Symbol.for("agentrun.test.first");
+  const HELD = Symbol.for("agentrun.test.held");
+  let letGo;
+  let looks = 0;
+  globalThis[HELD] = new Promise((resolve) => (letGo = resolve));
+  globalThis[FIRST] = () => { looks += 1; };
+  t.after(() => {
+    rowCutBudget.ms = ms;
+    letGo();
+    delete globalThis[FIRST];
+    delete globalThis[HELD];
+  });
+  const { api } = await serve(t, { faux: new URL("./fixtures/faux-desktop-long.mjs", import.meta.url).pathname });
+  assert.equal((await api("POST", "/agents", agent("desk", { computer: { kind: "desktop", provider: "faux-desktop" } }))).status, 201);
+  rowCutBudget.ms = 0;
+  const start = async (content) => (await api("POST", "/agents/desk/runs", { input: { content } })).body.run_id;
+  const ids = [await start("[take-notes] Look at the desktop."), await start("Look at the desktop.")];
+  await until(() => looks >= 2, 30_000, "both runs took their first look");
+  assert.deepEqual(await Promise.all(ids.map(async (id) => (await api("GET", `/runs/${id}`)).status)), [503, 200], "one is refused");
+  const { status, body } = await api("GET", "/computers/running");
+  assert.equal(status, 200);
+  assert.deepEqual(body.runs.map((run) => run.run_id).sort(), [...ids].sort());
+  assert.equal(JSON.stringify(body).includes("widget"), false, "no word of it");
+});
+
+test("a text longer than any a run writes is withheld whole and never sent, so its read ends", async () => {
+  const over = "a ".repeat(ROW_CUT_MOST_CHARS / 2 + 1);
+  const told = [];
+  const before = { ...rowCutsSent };
+  await cutRowsOffLoop(["holds", "answer", "redact"].map((how) => ({ how, text: over })), [value()], (_, cut) => told.push(cut));
+  assert.deepEqual(told, [true, "[redacted]", "[redacted]"]);
+  assert.deepEqual({ ...rowCutsSent }, before, "none sent");
 });
 
 test("a run forgotten while its texts are cut leaves nothing kept", async (t) => {
@@ -335,27 +455,35 @@ test("a text longer than the thread takes is cut in a process of its own: the sa
   assert.ok(heldMs < ms / 4, `the loop was held ${Math.round(heldMs)} ms of ${Math.round(ms)} ms`);
 });
 
-test("with no memory for that process, or too little, the text is refused and the server goes on; with room again it is cut", { timeout: 120_000 }, async (t) => {
-  const { mb } = apartHeap;
-  t.after(() => { apartHeap.mb = mb; });
-  const holds = async () => {
-    let cut;
-    await cutRowsOffLoop([{ how: "holds", text: prose(4 * ROW_CUT_THREAD_CHARS) }], [value()], (_, made) => { cut = made; });
-    return cut;
-  };
-  for (const heap of [undefined, 48]) {
-    apartHeap.mb = () => heap;
-    await assert.rejects(holds(), (error) => error.status === 503, `with ${heap} MiB`);
-  }
-  apartHeap.mb = mb;
-  assert.equal(await holds(), false);
+/** The memory `limit` MiB of which `held` are held, in force until the test ends. */
+function withMemory(t, limit, held) {
+  t.after(() => { rowCutMemory.now = memoryNow; });
+  rowCutMemory.now = () => ({ limitBytes: limit * MIB, usedBytes: held * MIB });
+}
+const holdsIn = async (chars) => {
+  let cut;
+  await cutRowsOffLoop([{ how: "holds", text: prose(chars) }], [value()], (_, made) => { cut = made; });
+  return cut;
+};
+
+test("with no memory left for that process, or a heap it outgrows, the text is refused and the server goes on; with room again it is cut", { timeout: 120_000 }, async (t) => {
+  const { heapMb } = rowCutMemory;
+  t.after(() => { rowCutMemory.heapMb = heapMb; });
+  withMemory(t, 4096, 3600);
+  await assert.rejects(holdsIn(4 * ROW_CUT_THREAD_CHARS), (error) => error.status === 503, "what the container holds counts, not this server's memory alone");
+  withMemory(t, 4096, 1024);
+  rowCutMemory.heapMb = () => 48;
+  await assert.rejects(holdsIn(4 * ROW_CUT_THREAD_CHARS), (error) => error.status === 503, "its heap too small");
+  rowCutMemory.heapMb = heapMb;
+  assert.equal(await holdsIn(4 * ROW_CUT_THREAD_CHARS), false);
 });
 
-test("that process's heap is what the memory limit leaves beside the server, and none when that is too little", () => {
-  const gib = 1024 * MIB;
-  assert.equal(apartHeapMb(8 * gib, 1 * gib), 1536);
-  assert.equal(apartHeapMb(2.5 * gib, 1 * gib), 1536 - 1104);
-  assert.equal(apartHeapMb(2 * gib, 1 * gib), undefined);
+test("on a server of 1 GiB a text of some millions of characters is cut, and one no memory of its could hold reads withheld whole, never refused for good", { timeout: 120_000 }, async (t) => {
+  withMemory(t, 1024, 300);
+  assert.equal(await holdsIn(2 * ROW_CUT_THREAD_CHARS), false);
+  const before = { ...rowCutsSent };
+  assert.equal(await holdsIn(12 * ROW_CUT_THREAD_CHARS), true);
+  assert.deepEqual({ ...rowCutsSent }, before, "none sent");
 });
 
 test("two runs read at once are both served, each text once cut", { timeout: 120_000 }, async (t) => {
