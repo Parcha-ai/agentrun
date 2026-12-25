@@ -519,8 +519,8 @@ export class StateMirror {
     return { records, known, plain, packed };
   }
 
-  /** Whether the newest take left nothing for the next: no store that kept changing, and no bound passed. A file too large
-   *  to mirror is left out of every take, so it is not waited for. */
+  /** Whether the newest take was written with no store left for the next one to take because it kept changing. What was
+   *  too large to mirror stays as last recorded and is not waited for: it may be so at every take. */
   settled = false;
 
   /** Append what changed to `journal` (the caller flushes): a run's NativeJournal, or anything that takes records in
