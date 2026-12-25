@@ -121,7 +121,7 @@ const until = async (done, what, ms = 40_000) => {
  *  the run's cap; `settleOn`: the run states it is read at once its runner lets it go (a park for a raise is "parked").
  *  `crashInCall`: the first runner is lost while the workflow's node request is out (nothing more it writes lands), and a
  *  second runner takes the run. `origin`: the job is a trigger's, not a person's. */
-async function piRun(t, { operatorSystem, input = { content: `${QUESTION}?`, question: QUESTION }, sure = true, learned = true, workflowFirst, toolSettings, approve = false, past = [], promotions, keptBefore: earlier = [], followUp, thenSend, mcpOf, personOnly, flows = FLOWS, saved = {}, answer, submitted, outputSchema, crashOnHandback = false, pastFromSecondClaim = false, pastUnreadFromSecondClaim = false, origin, agentCall, holdNode: givenHold, agentText, beforeRun, crashBeforeEnd, crashInCall = false, onCompileAsk, maxCostUsd, settleOn = ["ended", "failed", "stopped"] } = {}) {
+async function piRun(t, { operatorSystem, input = { content: `${QUESTION}?`, question: QUESTION }, sure = true, learned = true, workflowFirst, toolSettings, approve = false, waiting, past = [], promotions, keptBefore: earlier = [], followUp, thenSend, mcpOf, personOnly, flows = FLOWS, saved = {}, answer, submitted, outputSchema, crashOnHandback = false, pastFromSecondClaim = false, pastUnreadFromSecondClaim = false, origin, agentCall, holdNode: givenHold, agentText, beforeRun, crashBeforeEnd, crashInCall = false, onCompileAsk, maxCostUsd, settleOn = ["ended", "failed", "stopped"] } = {}) {
   const holdNode = givenHold ?? (crashInCall ? async () => crash() : undefined);
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-workflow-first-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -285,6 +285,12 @@ async function piRun(t, { operatorSystem, input = { content: `${QUESTION}?`, que
       return entries.find((entry) => entry.kind === "agentrun.ask")?.data?.callId;
     }, "the step's ask", 10_000);
     parked = { ...parked, callId, requestsWhileParked: gw.requests.length };
+    // `waiting`: a person's message that comes while the step waits for its approval.
+    if (waiting !== undefined) {
+      await sendCommand(server, RUN, { kind: "steer", body: { text: waiting } });
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      parked = { ...parked, claimsWhileParked: claims, requestsWhileParked: gw.requests.length };
+    }
     await sendCommand(server, RUN, approve === "stop" ? { kind: "stop" } : approve === "deny" ? { kind: "deny", body: { approval: callId, note: "Not now." } } : { kind: "approve", body: { approval: callId } });
   }
   let row = await settled(settleOn);
@@ -876,6 +882,13 @@ test("learned_workflow set to ask: the step parks before any node runs; approved
   assert.equal(row.metrics?.path, "workflow", JSON.stringify(row.metrics));
   assert.ok(gateway.requests.every(isNode), "approved, it ran the workflow alone");
   assert.ok(requests.every((request) => request.host === LEARNED_WORKFLOW_TOOL));
+});
+
+for (const approve of [true, "deny", "stop"]) test(`learned_workflow set to ask: a message while the step waits wakes the run once at most, and ${approve === true ? "an approval" : `a ${approve}`} is still carried out`, async (t) => {
+  const { row, parked, gateway, server } = await piRun(t, { toolSettings: { [LEARNED_WORKFLOW_TOOL]: { permission: "ask" } }, approve, waiting: "Also show your work." });
+  t.diagnostic(JSON.stringify([approve, row.state, row.summary, row.metrics?.path, parked.claimsWhileParked, gateway.requests.length, (await server.commands(RUN, 0)).map((one) => [one.kind, one.takenAt !== null, one.refused])]));
+  assert.ok(parked.claimsWhileParked <= 2, `the run woke again and again: ${parked.claimsWhileParked} claims`);
+  assert.equal(parked.requestsWhileParked, 0, "nothing was asked before the approval");
 });
 
 test("learned_workflow set to ask: a stop while the step waits ends the run stopped, the workflow never run", async (t) => {

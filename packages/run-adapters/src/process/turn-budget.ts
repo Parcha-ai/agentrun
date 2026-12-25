@@ -222,6 +222,13 @@ export class TurnBudget {
     await this.#counting;
   }
 
+  /** The characters the window has left for every result since the last answer read, together (before `share`): what is
+   *  between that answer and resultsEnd. Undefined with no answer read, or no usable window. */
+  room(contextWindow: number | undefined): number | undefined {
+    if (!this.#facts || !usableWindow(contextWindow)) return undefined;
+    return Math.max(0, resultsEnd(contextWindow) - this.#facts.inputTokens - this.#facts.outputTokens) * RESULT_CHARS_PER_TOKEN;
+  }
+
   /**
    * The most characters call `callId`'s result may reach the model with, on a window of `contextWindow` tokens: its share
    * of the window left after what the context holds, and, in a turn whose answer was read, at most what is left of the
@@ -236,12 +243,12 @@ export class TurnBudget {
     const held = facts ? facts.inputTokens : (this.#fixedTokens ?? 0);
     const share = resultMaxChars({ contextWindow, baseInputTokens: held });
     if (!facts) return share;
-    const room = resultsEnd(contextWindow) - facts.inputTokens - facts.outputTokens;
-    const left = Math.max(0, room * this.#share * RESULT_CHARS_PER_TOKEN - this.#held);
+    const room = this.room(contextWindow)!;
+    const left = Math.max(0, room * this.#share - this.#held);
     const counted = (facts.calls ?? 0) - this.#claims.size;
     const unanswered = Math.max(1, counted);
     // The answer's calls are so many that a part of the share would show each nothing: each has a start out of all that is left.
-    const start = counted < 1 ? 0 : Math.min(RESULT_ALWAYS_WHOLE_CHARS + RESULT_LEAST_KEPT_CHARS, Math.floor(Math.max(0, room * RESULT_CHARS_PER_TOKEN - this.#held) / counted));
+    const start = counted < 1 ? 0 : Math.min(RESULT_ALWAYS_WHOLE_CHARS + RESULT_LEAST_KEPT_CHARS, Math.floor(Math.max(0, room - this.#held) / counted));
     const max = Math.min(share, Math.max(Math.floor(left / unanswered), start));
     this.#claims.set(callId, { max, settled: false });
     this.#held += max;

@@ -4,9 +4,10 @@
 import { ApiError } from "./errors.js";
 
 function cursorOf(value: string | null): number {
-  if (value === null) return 0;
-  const offset = Number(Buffer.from(value, "base64url").toString("utf8"));
-  if (!Number.isSafeInteger(offset) || offset < 0) throw new ApiError("bad_request", "cursor is not one this server gave");
+  if (value === null || value === "") return 0;
+  const decoded = Buffer.from(value, "base64url").toString("utf8");
+  const offset = Number(decoded);
+  if (!/^\d+$/.test(decoded) || !Number.isSafeInteger(offset)) throw new ApiError("bad_request", "cursor is not one this server gave");
   return offset;
 }
 

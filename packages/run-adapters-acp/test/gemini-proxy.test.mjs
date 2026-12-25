@@ -8,7 +8,7 @@ import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { GEMINI_VISIBLE_MARGIN, geminiImageTokens, KEEPALIVE_MS, OPENAI_IMAGE_TOKENS_MAX, startModelProxy } from '@parcha/agentrun-kernel/host';
-import { AGY_OUTPUT_SHARE, AGY_PIN, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiAnswer, GEMINI_THINKING_ALLOWED, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, interruptedReplies, limitGeminiOutput, streamFailureOf, toldFull } from '@parcha/agentrun-harness-acp';
+import { AGY_OUTPUT_SHARE, AGY_PIN, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiAnswer, GEMINI_THINKING_ALLOWED, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, interruptedReplies, limitGeminiOutput, STEP_FAILED, STEP_FAILED_CODE, STEP_TRIES_MOST, streamFailureOf, toldFull } from '@parcha/agentrun-harness-acp';
 import { withoutComments } from '../dist/host/gemini-proxy.js';
 
 // Every request here comes from this test's own process, never agy's: the peer check (PEER_CHECK_ENV), which enforces by
@@ -572,15 +572,30 @@ test("a side call's answer does not start the turn's count again: only the turn'
   assert.equal(halted.length, 1, `the turn's ${AGY_TRIES}th failure in a row, a side call's answer between`);
 });
 
-test(`a gateway that drops the connection is the proxy's 502 to agy, which it asks again: the ${AGY_TRIES}th in a row ends the run`, async (t) => {
-  const { post, turn, halted } = await started(t, { origin: { fail: Array(AGY_TRIES).fill('reset') } });
-  for (let i = 1; i < AGY_TRIES; i++) {
-    assert.equal((await post(turn, agyBody())).status, 502);
+/** Each of `n` tries of the turn's step gets `status`; its next is refused unsent, and the run ends saying so. */
+async function endsAfter(t, n, fail, status) {
+  const { origin, post, turn, halted } = await started(t, { origin: { fail: Array(n).fill(fail) } });
+  for (let i = 1; i <= n; i++) {
+    assert.equal((await post(turn, agyBody())).status, status);
     assert.equal(halted.length, 0, `#${i}: agy asks again`);
   }
-  assert.equal((await post(turn, agyBody())).status, 502);
+  assert.equal((await post(turn, agyBody())).status, 402);
+  assert.equal(origin.requests.length, n, 'the next one is never sent');
+  assert.equal(String(halted[0]?.message), `${STEP_FAILED_CODE}: ${STEP_FAILED}`);
+}
+
+test(`a connection dropped once the request was sent may be paid: ${STEP_TRIES_MOST} in a row, and the run ends`, (t) => endsAfter(t, STEP_TRIES_MOST, 'reset', 502));
+
+test("a side call's or a summary's broken answers are none of the turn's tries", async (t) => {
+  const n = 6;
+  const { origin, post, turn, halted } = await started(t, { origin: { fail: [...Array(STEP_TRIES_MOST - 1).fill('stream-late-500'), ...Array(n).fill('stream-late-500'), 'stream-late-500'] } });
+  const summary = agyBody({ extra: { contents: [{ role: 'user', parts: [{ text: 'Write a continuation summary' }] }] } });
+  for (let i = 1; i < STEP_TRIES_MOST; i++) await post(turn, agyBody());
+  for (let i = 0; i < n; i++) assert.equal((await post(turn, i ? sideBody() : summary)).status, 200);
+  assert.equal((await post(turn, agyBody())).status, 200, 'the last try of its own');
+  assert.equal((await post(turn, agyBody())).status, 402);
+  assert.equal(origin.requests.length, STEP_TRIES_MOST + n);
   assert.equal(halted.length, 1);
-  assert.match(String(halted[0]?.message), new RegExp(`${AGY_TRIES} times in a row \\(502\\)`));
 });
 
 test("an error on a side call (no tools) ends nothing: agy gets it as it came", async (t) => {
@@ -630,16 +645,7 @@ test("a stream's end read for its error: the error's code, else 500; whether the
   assert.equal(streamFailureOf(''), undefined);
 });
 
-test(`an error after the model's words in a turn's stream is asked again whatever its code: the ${AGY_TRIES}th in a row ends the run`, async (t) => {
-  const { post, turn, halted } = await started(t, { origin: { fail: Array(AGY_TRIES).fill('stream-late-500') } });
-  for (let i = 1; i < AGY_TRIES; i++) {
-    assert.equal((await post(turn, agyBody())).status, 200);
-    assert.equal(halted.length, 0, `#${i}: agy asks again`);
-  }
-  await post(turn, agyBody());
-  assert.equal(halted.length, 1);
-  assert.match(String(halted[0]?.message), new RegExp(`${AGY_TRIES} times in a row \\(500 inside its answer\\)`));
-});
+test(`an error after the model's words in a turn's stream may be paid, whatever its code: ${STEP_TRIES_MOST} in a row, and the run ends`, (t) => endsAfter(t, STEP_TRIES_MOST, 'stream-late-500', 200));
 
 test("a turn's stream that ends clean starts the count again; a side call's stream error ends nothing", async (t) => {
   const fails = Array(AGY_TRIES - 1).fill('stream-503');
