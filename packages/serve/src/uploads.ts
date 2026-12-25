@@ -70,7 +70,7 @@ export const uploadUrl = (id: string): string => `/v2/files/${id}`;
 
 /** Test seams, tests only: as a run's copy starts, with the run's Workspace, before any file is copied; and as a file
  *  sent in one call writes its record, with the file's folder, its bytes in place. */
-export const uploadTestHooks: { beforeCopy?: (workspace: Workspace) => Promise<void> | void; beforeRecord?: (dir: string) => Promise<void> | void } = {};
+export const uploadTestHooks: { beforeCopy?: (workspace: Workspace) => Promise<void> | void; beforeRecord?: (dir: string) => Promise<void> | void; messageFilesMs?: number } = {};
 
 /** The contract's FileUpload: the file, and where to send its bytes (for a file sent in one call, ready, a PUT of the
  *  same bytes, which changes nothing). */

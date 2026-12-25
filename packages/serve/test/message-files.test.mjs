@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { agent, client, FAUX, follow, runDir, serve, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
@@ -17,7 +18,7 @@ import { agent, client, FAUX, follow, runDir, serve, startInProcessRunner, start
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { saveArchilSettings } = await import("../dist/archil-settings.js");
 const { ApiError } = await import("../dist/errors.js");
-const { MAX_FILES_PER_RUN } = await import("../dist/uploads.js");
+const { MAX_FILES_PER_RUN, Uploads, uploadTestHooks } = await import("../dist/uploads.js");
 const { messageFileIds, placeMessageFiles, runnerMessageFiles } = await import("../dist/runner/message-files.js");
 const { workspaceAt } = await import("../dist/workspace/index.js");
 
@@ -249,4 +250,82 @@ test("a message that declines a waiting call brings its files; refused for a fil
   const path = `inputs/${sent.body.message_id}/cached.txt`;
   assert.ok(text.includes(path), text);
   assert.equal(await readFile(join(await runDir(server.data, runId), "work", path), "utf8"), "cached");
+});
+
+/** A run whose turn stays open until \`release\` exists, and a message to it whose file never finishes copying. */
+async function copyingForever(t, id, more = {}) {
+  const fixture = (name) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-files-held-"));
+  const [release, noted] = [join(dir, "release"), join(dir, "requests")];
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  withEnv(t, { [REQUESTS_ENV]: noted });
+  const server = await serve(t, { faux: fixture("faux-gate.mjs"), harnessTable: fauxTable(fixture("faux-gate.mjs")), fauxWeb: fixture("faux-gate-web.mjs"), ...more });
+  const { api } = server;
+  // The runner reads the bytes, for a run in a process of its own too.
+  let begun = () => {};
+  const copying = new Promise((resolve) => (begun = resolve));
+  t.mock.method(Uploads.prototype, "piece", () => (begun(), new Promise(() => {})));
+  const ask = `Fetch http://public.example/ once ${release} exists.`;
+  assert.equal((await whenFree(() => api("POST", "/agents", agent(id, { harness: "pi", instructions: ask, tools: ["web_fetch", "read"] })))).status, 201);
+  const runId = (await api("POST", `/agents/${id}/runs`, { input: { content: ask } })).body.run_id;
+  for (const end = Date.now() + 30_000; !notedRequests(noted).length; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, "the turn runs");
+  await follow(api, runId, ["working"]);
+  const file = await upload(server, "a.txt", Buffer.from("a"));
+  const sent = await whenFree(() => api("POST", `/runs/${runId}/messages`, { content: "Read what never comes.", file_ids: [file.file_id] }));
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await copying;
+  return { ...server, runId, release, messageId: sent.body.message_id, requests: () => notedRequests(noted) };
+}
+
+for (const [where, more] of [["in the runner's process", {}], ["in the run's own process", { childRuns: {} }]]) {
+  for (const [what, status] of [["stop", "input_required"], ["cancel", "cancelled"]]) {
+    test(`a ${what} sent while a message's files are copied ends the run at once, its message refused in words, and no model request follows, ${where}`, { timeout: 90_000 }, async (t) => {
+      const { api, runId, messageId, requests } = await copyingForever(t, `message-files-${what}`, more);
+      const before = requests().length;
+      const at = Date.now();
+      const ended = await api("POST", `/runs/${runId}/${what}`, {});
+      assert.ok(ended.status < 300, JSON.stringify(ended.body));
+      const view = await refusedBy(api, runId);
+      await follow(api, runId, [status], { deadlineMs: 15_000 });
+      t.diagnostic(`over after ${Date.now() - at} ms`);
+      assert.ok(Date.now() - at < 15_000, "in the usual time");
+      assert.deepEqual(view.refused_messages.map((one) => one.message_id), [messageId]);
+      assert.match(view.refused_messages[0].reason, /^The message was not delivered: .*stopped/);
+      assert.equal(requests().length, before, "no request after it");
+      assert.equal((await api("GET", `/runs/${runId}`)).body.cost.tokens.requests, 1, "the request it cut is booked once");
+    });
+  }
+}
+
+test("a copy that never ends refuses its message at the limit, and the next message goes on", { timeout: 90_000 }, async (t) => {
+  uploadTestHooks.messageFilesMs = 1_000;
+  t.after(() => delete uploadTestHooks.messageFilesMs);
+  const { api, runId, release, messageId } = await copyingForever(t, "message-files-limit");
+  const next = await api("POST", `/runs/${runId}/messages`, { content: "Go on without it." });
+  assert.equal(next.status, 202, JSON.stringify(next.body));
+  const view = await refusedBy(api, runId);
+  assert.deepEqual(view.refused_messages.map((one) => one.message_id), [messageId]);
+  assert.match(view.refused_messages[0].reason, /^The message was not delivered: .*longer than 1 s/);
+  await writeFile(release, "");
+  await said(api, runId, "Go on without it.");
+});
+
+test("a completed run opened by a message whose file went asks no model and is at rest again", { timeout: 90_000 }, async (t) => {
+  const noted = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-files-rest-")), "requests");
+  withEnv(t, { [REQUESTS_ENV]: noted });
+  const server = await serve(t, { faux: fileURLToPath(new URL("./fixtures/faux-gate.mjs", import.meta.url)) });
+  const { api, store } = server;
+  const runId = await finished(api, "message-files-rest");
+  const cost = async () => JSON.stringify((await api("GET", `/runs/${runId}`)).body.cost);
+  const [asked, spent] = [notedRequests(noted).length, await cost()];
+  // Its file is gone by the delivery: the delete lands between the server's check and the runner's read.
+  t.mock.method(Uploads.prototype, "piece", async () => { throw new ApiError("not_found", "There is no file f1."); });
+  const file = await upload(server, "a.txt", Buffer.from("a"));
+  const sent = await whenFree(() => api("POST", `/runs/${runId}/messages`, { content: "Read what went.", file_ids: [file.file_id] }));
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.deepEqual((await refusedBy(api, runId)).refused_messages.map((one) => one.message_id), [sent.body.message_id]);
+  await follow(api, runId, ["completed"]);
+  assert.equal(notedRequests(noted).length, asked, "no request");
+  assert.equal(await cost(), spent);
+  assert.equal((await store.commands(runId, 0)).filter((row) => row.takenAt === null).length, 0, "nothing left to do");
 });

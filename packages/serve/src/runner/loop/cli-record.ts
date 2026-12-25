@@ -60,8 +60,8 @@ export interface CliRecord {
   followUp(text: string, requestId: string, origin?: MessageOrigin): Promise<void>;
   /** A message the run took after its first input (one a CLI harness could not take mid-turn, sent as a turn of its own
    *  once the turn in flight ended): the person's message, or, with `origin`, the host's input entry naming who wrote it.
-   *  Written every time, never once for the run as the first input is. */
-  message(text: string, origin?: MessageOrigin): Promise<void>;
+   *  Written every time, never once for the run as the first input is, with its request id when it has one. */
+  message(text: string, origin?: MessageOrigin, requestId?: string): Promise<void>;
   /** A message steered into the turn in flight, once the model took it (its adapter's message_taken): the person's steer
    *  entry, or, with `origin`, the host's input entry naming who wrote it, carrying the request id, once per request id. Its
    *  commit is the one the steer's command row is taken in. It opens a turn on the record only when none is open (a steer
@@ -435,10 +435,10 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
         else await append(entry.kind, entry.data);
         followUps.add(requestId);
       }),
-    message: (input, origin) =>
+    message: (input, origin, requestId) =>
       inTurn(async () => {
-        if (origin) await startsTurn({ entry: { kind: KINDS.input, data: { origin } as unknown as JsonValue, model: [{ role: "user", content: input, timestamp: now() }] } });
-        else await startsTurn({ kind: KINDS.message, data: { role: "person", text: input } });
+        if (origin) await startsTurn({ entry: { kind: KINDS.input, data: { origin, ...(requestId ? { requestId } : {}) } as unknown as JsonValue, model: [{ role: "user", content: input, timestamp: now() }] } });
+        else await startsTurn({ kind: KINDS.message, data: { role: "person", text: input, ...(requestId ? { requestId } : {}) } as MessageData });
       }),
     turnEnded: (status, error, unread) => {
       // Taken now, as the turn ends: a request admitted after this is the next turn's.

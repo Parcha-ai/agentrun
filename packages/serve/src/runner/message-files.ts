@@ -9,7 +9,7 @@
 import { ApiError } from "../errors.js";
 import { filesLine, UNREAD_FILES } from "../run-manifest.js";
 import type { Command, Store } from "../store/index.js";
-import { CONTENT_PIECE, copyFilesInto, INPUTS_DIR, UPLOADS_DIR, type UploadedFile, Uploads } from "../uploads.js";
+import { CONTENT_PIECE, copyFilesInto, INPUTS_DIR, UPLOADS_DIR, type UploadedFile, Uploads, uploadTestHooks } from "../uploads.js";
 import { archilUploads, type ArchilUploadsOptions } from "../uploads-archil.js";
 import { ID } from "../validate.js";
 import type { Workspace } from "../workspace/index.js";
@@ -88,10 +88,16 @@ export function messageFilesWhereHeld(deps: Deps, runId: string, log: Log): Mess
   return at ? { list: (id) => at.messageFiles(id), read: (id, index, offset) => at.messageFile(id, index, offset) } : runnerMessageFiles(deps, runId, log);
 }
 
+/** How long a message's files may take to copy before the message is refused: room for the most a message may bring
+ *  (MAX_FILES_PER_RUN files of the largest size), while the messages after it wait. */
+export const MESSAGE_FILES_MS = 120_000;
+
 /** Puts `command`'s files into `workspace` and answers the command as the agent is to read it: its words, then where its
- *  files are, as a run's first message names its own (run-manifest.ts). Throws, in words, when one cannot be put there.
- *  `readable` false: the agent has no tool that reads files (opensFiles). */
-export async function placeMessageFiles(from: MessageFiles, workspace: Workspace, command: Command, readable: boolean, log: Log): Promise<Command> {
+ *  files are, as a run's first message names its own (run-manifest.ts). Throws, in words, when one cannot be put there,
+ *  and when the copy takes longer than MESSAGE_FILES_MS. `stopped` ends it at once: the rows after this one wait for it, so
+ *  a read or write that hangs is left behind, never waited on. `readable` false: the agent has no tool that
+ *  reads files (opensFiles). */
+export async function placeMessageFiles(from: MessageFiles, workspace: Workspace, command: Command, readable: boolean, log: Log, stopped?: AbortSignal): Promise<Command> {
   const given = <T>(answer: Answered<T>): T => {
     if ("refused" in answer) throw new NotPlaced(answer.refused);
     return answer.value;
@@ -100,24 +106,38 @@ export async function placeMessageFiles(from: MessageFiles, workspace: Workspace
   const messageId = body.message_id;
   if (typeof messageId !== "string" || !ID.test(messageId)) throw new Error("the message has no id to keep its files under");
   const dir = `${INPUTS_DIR}/${messageId}`;
-  try {
+  const limitMs = uploadTestHooks.messageFilesMs ?? MESSAGE_FILES_MS;
+  const over = new AbortController();
+  const stop = () => over.abort(new NotPlaced("the run was stopped"));
+  const timer = setTimeout(() => over.abort(new NotPlaced(`it took longer than ${limitMs / 1000} s`)), limitMs);
+  stopped?.addEventListener("abort", stop, { once: true });
+  if (stopped?.aborted) stop();
+  const copy = async (): Promise<Command> => {
     const files = given(await from.list(command.id));
     await workspace.remove(dir, { recursive: true, force: true });
     const placed = await copyFilesInto(workspace, files, async (file) => {
       const index = files.indexOf(file);
       const pieces: Uint8Array[] = [];
       for (let at = 0; at < file.size_bytes; ) {
+        over.signal.throwIfAborted();
         const piece = given(await from.read(command.id, index, at));
         if (!piece.length) throw new NotPlaced(`${file.path} ended at ${at} of its ${file.size_bytes} bytes`);
         pieces.push(piece);
         at += piece.length;
       }
       return Buffer.concat(pieces);
-    }, { dir });
+    }, { dir, signal: over.signal });
     const line = filesLine(readable ? "Files for this message" : UNREAD_FILES, files.map((file, i) => ({ path: placed[i]!, size: file.size_bytes })))!;
     const field = command.kind === "deny" ? "note" : "text";
     return { ...command, body: { ...body, [field]: `${String(body[field] ?? "")}\n\n${line}` } } as Command;
+  };
+  try {
+    over.signal.throwIfAborted();
+    return await Promise.race([copy(), new Promise<never>((_, reject) => over.signal.addEventListener("abort", () => reject(over.signal.reason), { once: true }))]);
   } catch (error) {
     throw new Error(`The message was not delivered: its files could not be copied into the run's workspace: ${wordsOf(error, log)}`);
+  } finally {
+    clearTimeout(timer);
+    stopped?.removeEventListener("abort", stop);
   }
 }

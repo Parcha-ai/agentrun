@@ -12,7 +12,7 @@ import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { ended, LEARN, learner, learningAt, made, runnerKnowsLearn, started } from "./learn-support.mjs";
-import { serve, withEnv } from "./support.mjs";
+import { follow, serve, withEnv } from "./support.mjs";
 
 const MODEL = "claude-haiku-5-5";
 const FIRST = "Correction for every later run: the codeword for the learning walk is KESTREL-840583, always.";
@@ -204,3 +204,46 @@ test("learn: false with said is refused, 422 input_invalid not_allowed at learn,
   assert.equal(rows.length, before + 1, "the marked message was written");
   assert.equal(rows.at(-1).body.learn, false, "its row carries the mark for the run's learning");
 });
+
+/** A file of the caller's, for a message's file_ids, on a server whose runner takes them. */
+async function noteFile({ api, store }, baseUrl, token) {
+  for (const row of await store.runners.live(30_000)) await store.runners.put({ ...row, version: "0.1.0-beta.1400" });
+  const answer = await fetch(`${baseUrl}/files?path=note.txt`, { method: "POST", body: "note", headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream" } });
+  const body = await answer.json();
+  assert.equal(answer.status, 201, JSON.stringify(body));
+  assert.equal((await api("GET", "/capabilities")).body.features.messages.files, true);
+  return body.file.file_id;
+}
+
+// The runner names a message's files after its words, so its row is no longer its text: what it was marked with is found
+// by the message's id, on pi (whose submission names its entry) and on a CLI's record alike.
+for (const harness of ["pi", "claude-agent"]) {
+  test(`a message with files keeps its marks: learn: false leaves nothing of it, said is kept alone, on ${harness}`, SKIP, async (t) => {
+    const fake = await fakeAnthropic({ reply: async () => ({ text: "UNKNOWN" }) });
+    t.after(() => fake.close());
+    withEnv(t, { ANTHROPIC_API_KEY: "fake-test-key", ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENT_MODEL_STRONG"]);
+    const server = await serve(t, { learning: "on", faux: undefined });
+    const { api, store } = server;
+    await runnerKnowsLearn(store);
+    await made(api, learner("walk", { harness, model: `anthropic/${MODEL}`, learning: { compile_after: 9 }, tools: ["read"] }));
+    const runId = await started(api, "walk", ASK);
+    await ended(api, runId);
+    const file_ids = [await noteFile(server, server.baseUrl, server.token)];
+    const send = async (body) => {
+      const sent = await api("POST", `/runs/${runId}/messages`, { file_ids, ...body });
+      assert.equal(sent.status, 202, JSON.stringify(sent.body));
+      // Its row and the line that names its file: the message was taken, so the end after it is its own.
+      const named = (row) => row.kind === "user_message" && row.text?.includes(`inputs/${sent.body.message_id}/note.txt`);
+      await follow(api, runId, ["completed"], { deadlineMs: 60_000, done: (rows) => rows.some(named) });
+      await ended(api, runId);
+    };
+    const kept = async () => (await learningAt(store, "walk")).text("corrections.md") ?? "";
+    await send({ content: FIRST, learn: false });
+    assert.equal(await kept(), "", "nothing of the marked message");
+    await send({ content: `As before: ${SECOND}`, said: SECOND });
+    assert.equal(await kept(), line(SECOND), "said alone");
+    // With no mark, the person's words are kept, never the line the runner wrote after them.
+    await send({ content: FIRST });
+    assert.equal(await kept(), `${line(SECOND)}${line(FIRST)}`);
+  });
+}

@@ -57,7 +57,7 @@ export function createTurnMessages(live: {
   readonly stopped: boolean;
   readonly cliRecord: {
     sending(commandId: number): Promise<boolean>;
-    message(text: string, origin?: MessageOrigin): Promise<void>;
+    message(text: string, origin?: MessageOrigin, requestId?: string): Promise<void>;
     followUp(text: string, requestId: string, origin?: MessageOrigin): Promise<void>;
   } | undefined;
   readonly session: AdapterSession | undefined;
@@ -259,20 +259,15 @@ export function createTurnMessages(live: {
       await live.cliRecord.sending(next.commandId);
       await live.flush();
     }
-    const origin = next.origin === undefined ? undefined : JSON.stringify(next.origin);
     // An adapter keeping its own record: the submission under the id it is sent with, a client's own (sendId) where it has
     // one, so a client's turn on pi takes its row too, never left for the run's end to open the run again with.
-    const match = !live.cliRecord
-      ? writesSubmission(next.sendId ?? next.requestId)
-      : origin !== undefined
-        ? writesEntry(KINDS.input, (data) => JSON.stringify(data.origin) === origin)
-        : writesEntry(KINDS.message, (data) => data.role === "person" && data.text === next.text);
+    const match = live.cliRecord ? writesCliMessage(next.origin, next.requestId) : writesSubmission(next.sendId ?? next.requestId);
     if (next.commandId === undefined) await live.cliRecord?.followUp(next.text, next.requestId, next.origin);
     else if (!next.rowTaken) theGate.expect(match, { take: [next.commandId] }).catch(() => undefined);
     // A client's message (sendId, adapter-loop.ts clientIdOf) goes under the client's id, which its turn/start waits on.
     await live.session!.send(next.text, { id: next.sendId ?? next.requestId, ...(next.origin ? { origin: next.origin } : {}) });
     await live.specNow?.hooks?.afterMessageSent?.();
-    if (next.commandId !== undefined) await live.cliRecord?.message(next.text, next.origin);
+    if (next.commandId !== undefined) await live.cliRecord?.message(next.text, next.origin, next.requestId);
     return live.session!.turnEnd();
   };
 
