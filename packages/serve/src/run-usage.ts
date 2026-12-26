@@ -1455,7 +1455,12 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   const job = records.entries.filter((entry) => !inReflect(turns, Number(entry.id))) as EntryLike[];
   // An active sample keeps its original mismatch-only read and failure semantics.
   const reports = ended ? await usageReports(snapshot, runId, job, boundaries !== undefined) : undefined;
-  const entries = reports !== undefined ? await billedEntries(snapshot, runId, job, reports)
+  // As on the run read (store-view.ts paidPartsOverStore): a same-receipt amount disagreement keeps the journal
+  // booking, unless a paid call has no price but the runner's: one of the job's, or of the whole run (learning turns
+  // included) when its cost is stored as an upper bound, as that bound prices them. The live sample (boundaries) keeps
+  // the runner's amounts: hosts meter from it, and this changes only what /usage shows.
+  const entries = reports !== undefined ? await billedEntries(snapshot, runId, job, reports, boundaries !== undefined
+    || unpricedPaidCalls(run.costAtMostUsd !== null ? records.entries as unknown as readonly EntryLike[] : job).size > 0)
     : reportedTools(job, hasReceipts(job) ? (await receiptReports(snapshot.settings, runId)).mismatches : []);
   if (pending) {
     const paid = entries.find(e => e.kind === KINDS.sessionKey && (e.data as { key?: string })?.key === TOOL_SESSION);
