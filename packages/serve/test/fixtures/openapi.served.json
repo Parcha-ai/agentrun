@@ -613,6 +613,7 @@
         "Features.runs.graph",
         "Features.runs.list",
         "Features.runs.kinds",
+        "Features.messages.durable_after_message",
         "Features.messages.durable_answer",
         "Features.messages.durable_follow_up",
         "Features.messages.durable_steer",
@@ -2090,7 +2091,7 @@
           "runs"
         ],
         "summary": "Send the run a message",
-        "description": "One route for every message a person or a program sends a run. The run's state decides what it does, and\nthe answer says which (`mode`):\n\n| Run | `mode` | What happens |\n| --- | --- | --- |\n| `queued`, or `working` with state `working` | `steer` | Lands after the current tool round. |\n| `input_required` with state `waiting` | `answer` | Answers what the agent asked; the run goes back to work. |\n| `input_required` with state `idle` (stopped), `working` with state `idle` (parked), `completed` | `follow_up` | Starts a new turn of the same run, under the same cap. |\n| `failed`, `cancelled` | none | `409 not_continuable`. |\n\nEach mode is gated by `features.messages`: an off mode answers `501 unsupported_here` naming\n`messages.<mode>`. A steer to a workflow run where `features.messages.steer_workflow_runs` is false answers\n`501 unsupported_here` naming `messages.steer_workflow_runs`. A local run whose sign-ins already went back to\nits agent is finished: `409 not_continuable`.\n",
+        "description": "One route for every message a person or a program sends a run. The run's state decides what it does, and\nthe answer says which (`mode`):\n\n| Run | `mode` | What happens |\n| --- | --- | --- |\n| `queued`, or `working` with state `working` | `steer` | Lands after the current tool round. |\n| `input_required` with state `waiting` | `answer` | Answers what the agent asked; the run goes back to work. |\n| `input_required` with state `idle` (stopped), `working` with state `idle` (parked), `completed` | `follow_up` | Starts a new turn of the same run, under the same cap. |\n| `failed`, `cancelled` | none | `409 not_continuable`. |\n\nEach mode is gated by `features.messages`: an off mode answers `501 unsupported_here` naming\n`messages.<mode>`. A steer to a workflow run where `features.messages.steer_workflow_runs` is false answers\n`501 unsupported_here` naming `messages.steer_workflow_runs`. A local run whose sign-ins already went back to\nits agent is finished: `409 not_continuable`.\nHere a hosted server (`features.messages.durable_after_message`) keeps a message's `Idempotency-Key` for seven days, not `limits.idempotency_ttl_s`: the same key and body answers the first message, and another body is `409 idempotency_mismatch`.\n",
         "x-agentrun-backends": [
           "hosted",
           "local"
@@ -2164,6 +2165,7 @@
           }
         },
         "x-agentrun-serve-changed": {
+          "description": "durablemessage/1",
           "responses": "messagequestion/1"
         },
         "x-agentrun-audience": "customer"
@@ -65619,6 +65621,11 @@
                 "type": "boolean",
                 "description": "Whether a steer reaches a run of a definition with a `workflow`. Hosted false today."
               },
+              "durable_after_message": {
+                "type": "boolean",
+                "description": "Keyed messages with after_message_id (null included) support resolve_only for seven days, with no expect_mode needed.",
+                "x-agentrun-serve": "durablemessage/1"
+              },
               "durable_answer": {
                 "type": "boolean",
                 "description": "Keyed messages with expect_mode answer and question_asked_at support atomic admission and resolve_only for seven days.",
@@ -76261,7 +76268,7 @@
           },
           "resolve_only": {
             "const": true,
-            "description": "With an Idempotency-Key and expect_mode steer, expect_mode answer with question_asked_at, or follow_up_after, return the original receipt, or refuse and prevent a delayed send under this key. Seven-day recovery requires the corresponding durable_steer, durable_answer or durable_follow_up capability.",
+            "description": "With an Idempotency-Key and expect_mode steer, expect_mode answer with question_asked_at, follow_up_after, or after_message_id (null included), return the original receipt, or refuse and prevent a delayed send under this key. Seven-day recovery requires the corresponding durable_steer, durable_answer, durable_follow_up or durable_after_message capability.",
             "x-agentrun-serve": "durablesteer/1"
           },
           "expect_mode": {
