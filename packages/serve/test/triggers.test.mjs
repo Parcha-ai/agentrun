@@ -380,7 +380,7 @@ test("a run now's key retried after its firing left the history answers that fir
   assert.equal((await api("POST", `/runs/${c.body.run_id}/cancel`)).status, 202);
 });
 
-test("the runs lists name the trigger that started a run, while it works, once it ended, and after a restart reads it from its row; a run a caller started names none", { timeout: 180_000, skip: RUN_EXEC }, async (t) => {
+test("the runs lists name the trigger that started a run, while it works, once it ended, and after a restart reads it from its row; a run a caller started names none", { timeout: 180_000 }, async (t) => {
   const data = join(await scratch(t), "agents");
   const clock = fakeClock("2026-06-01T00:00:00Z");
   const first = await serve(t, { data, triggerClock: clock });
