@@ -5,6 +5,7 @@ import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import { AppServer } from '../dist/app-server.js';
 import { foldSession } from '@parcha/agentrun-kernel/kernel';
 import { journalRecords } from '@parcha/agentrun-kernel/process';
@@ -694,19 +695,30 @@ test('a main conversation that keeps sending a broken call ends its turn after f
     return [{ type: 'function_call', name: 'lookup', arguments: '{"q":"never' }];
   });
   const session = await w.open_();
-  const failed = async (count) => {
+  // A message that comes as Codex sends a request cuts it: Codex asks it again, the message added. Both are sent and booked.
+  const said = ({ body }) => JSON.stringify(body).split('a waiting message').length - 1;
+  const cuts = () => w.bodies.filter((one, i) => {
+    const next = w.bodies[i + 1];
+    const more = next?.body.input.slice(one.body.input.length);
+    return more?.length === 1 && more[0].role === 'user' && said(one) === 0 && said(next) === 1
+      && isDeepStrictEqual(next.body.input.slice(0, one.body.input.length), one.body.input);
+  }).length;
+  const failed = async (count, cut = 0) => {
     const end = await session.turnEnd();
     assert.equal(end.status, 'failed', JSON.stringify(end));
     assert.ok(end.error.includes(BROKEN_CALLS), end.error);
     await new Promise((r) => setTimeout(r, 1_000));
-    assert.deepEqual([w.bodies.length, w.asked.length], [count, count], 'five sent and booked for each message, and none after the refusal');
+    const sent = cut === 1 && w.bodies.length === count + 1 && cuts() === 1 ? count + 1 : count;
+    assert.deepEqual([w.bodies.length, w.asked.length, w.booked.length], [sent, sent, sent], 'five for each message, one more only for a request the message cut, each booked and settled once, and none after the refusal');
   };
   await session.send('go');
   await failed(5);
   w.waiting = () => session.steer('a waiting message', 'steer-1');
   await session.send('again');
-  await failed(15);
-  assert.equal(JSON.stringify(w.bodies.at(-1).body).split('a waiting message').length - 1, 1, 'the waiting message is there once');
+  await failed(15, 1);
+  const first = w.bodies.findIndex((one) => said(one) > 0);
+  assert.ok(first >= 0, 'the model has the waiting message');
+  assert.ok(w.bodies.slice(first).every((one) => said(one) === 1), 'and has it once, in every request from there on');
   assert.deepEqual(w.ran, []);
   await session.close();
 });
