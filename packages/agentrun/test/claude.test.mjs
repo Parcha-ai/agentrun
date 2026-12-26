@@ -29,7 +29,7 @@ const quiet = { stderr: { write: () => true } };
  *  ($TMPDIR/claude-<uid>), stays FAKE_STAY_MS (FAKE_LEAVES: having left its session at once), and on SIGTERM or SIGHUP
  *  writes there again a moment before it exits. */
 const FAKE_CLAUDE = `#!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { connect as connectTls } from "node:tls";
@@ -50,7 +50,8 @@ setTimeout(() => process.exit(0), Number(process.env.FAKE_STAY_MS || 0));
 // Left as the TUI leaves a session: said to the shim through the proxy, and the program goes on (to its agents screen).
 if (process.env.FAKE_LEAVES) ask("POST", "/client/presence", '{"client_id":"c","clear":true}');
 // FAKE_READS: the session's events read as the TUI reads them, again and again, the last answer kept in that file.
-if (process.env.FAKE_READS) setInterval(() => ask("GET", "/events?limit=500&sort_order=desc", "", (text) => text && writeFileSync(process.env.FAKE_READS, text)), 500);
+// Each answer is written beside it and renamed onto it, so a look from another process always finds a whole answer.
+if (process.env.FAKE_READS) setInterval(() => ask("GET", "/events?limit=500&sort_order=desc", "", (text) => text && (writeFileSync(process.env.FAKE_READS + ".next", text), renameSync(process.env.FAKE_READS + ".next", process.env.FAKE_READS))), 500);
 // FAKE_SENDS: a message typed, under the id typed-1, once the TUI is up; the file it names is written then.
 if (process.env.FAKE_SENDS) setTimeout(() => (ask("POST", "/events", JSON.stringify({ events: [{ payload: { type: "user", uuid: "typed-1", message: { role: "user", content: "fix the tests" } } }] })), setTimeout(() => writeFileSync(process.env.FAKE_SENDS, "x"), 500)), 500);
 function ask(method, path, body, answered = () => {}) {
@@ -436,8 +437,11 @@ test("a call a stop cut is drawn as interrupted once the run reads idle, and not
     Object.assign(run, then);
     const before = seen.requests.length;
     await until(() => seen.requests.length > before + (then ? 0 : 1));
-    await sleep(1_000);
-    assert.equal(readFileSync(reads, "utf8").includes('"non_execution_kind":"cancelled"'), state === "idle", then ? "ended" : state);
+    const marked = () => readFileSync(reads, "utf8").includes('"non_execution_kind":"cancelled"');
+    // The mark is waited for where it must come; where it must not, one look after a fixed pause. The assertion names the case.
+    if (state === "idle") await until(marked, 10_000).catch(() => {});
+    else await sleep(1_000);
+    assert.equal(marked(), state === "idle", then ? "ended" : state);
     job.kill("SIGTERM");
     await closed;
   };

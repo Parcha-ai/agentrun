@@ -1431,35 +1431,60 @@ test("an end whose memory the reads after it saw freed ends the pace: a burst st
   assert.equal(fieldsOf(lines.at(-1)).why, "not_freed");
 });
 
-test("startMemoryEnder reads every 250 ms, and at once when the kernel changes a memory.events file it watches", async () => {
+test("startMemoryEnder reads every 250 ms, and at once when the kernel changes a memory.events file it watches", async (t) => {
   const { MEMORY_END_EVERY_MS, startMemoryEnder, memoryEventFiles } = await import("../dist/runner/memory-pressure.js");
   assert.equal(MEMORY_END_EVERY_MS, 250);
   let reads = 0;
   let poke;
   const watched = [];
-  const running = startMemoryEnder({
-    read: () => (reads++, at(14)),
-    runs: () => [],
-    write: () => {},
-    runner: "runner-1",
-    events: ["/cg/memory.events"],
-    watcher: (files, changed) => (watched.push(...files), (poke = changed), { close: () => watched.splice(0) }),
-  });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  // Moves the mocked clock, then lets the pending promises settle: setImmediate is not mocked, and runs after them.
+  const pass = async (ms) => {
+    t.mock.timers.tick(ms);
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  let running;
   try {
+    running = startMemoryEnder({
+      read: () => (reads++, at(14)),
+      runs: () => [],
+      write: () => {},
+      runner: "runner-1",
+      events: ["/cg/memory.events"],
+      watcher: (files, changed) => (watched.push(...files), (poke = changed), { close: () => watched.splice(0) }),
+    });
     assert.deepEqual(watched, ["/cg/memory.events"]);
-    await new Promise((resolve) => setTimeout(resolve, 2_000));
-    assert.ok(reads >= 4 && reads <= 8, `at 14% of the limit: a read each 250 ms, ${reads} in 2 s`);
-    const before = reads;
+    for (let n = 1; n <= 8; n++) {
+      await pass(249);
+      assert.equal(reads, n - 1, `no read before ${n * 250} ms`);
+      await pass(1);
+      assert.equal(reads, n, `one read at ${n * 250} ms`);
+    }
     poke();
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.equal(reads, before + 1, "a memory.events change reads at once");
+    await pass(0);
+    assert.equal(reads, 9, "a memory.events change reads at once");
     poke();
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.equal(reads, before + 1, "a second change within 100 ms reads nothing more");
-  } finally {
+    await pass(0);
+    assert.equal(reads, 9, "a second change at the same time reads nothing more");
+    await pass(99);
+    poke();
+    await pass(0);
+    assert.equal(reads, 9, "nor does a change 99 ms after the first");
+    await pass(1);
+    assert.equal(reads, 9, "the 100 ms passing reads nothing by itself");
+    poke();
+    await pass(0);
+    assert.equal(reads, 10, "a change 100 ms after the first reads at once again");
     running.stop();
+    assert.deepEqual(watched, [], "stopped: the watch is closed");
+    await pass(1_000);
+    poke();
+    await pass(0);
+    assert.equal(reads, 10, "stopped: no read follows, by time or by a change");
+  } finally {
+    running?.stop();
+    t.mock.timers.reset();
   }
-  assert.deepEqual(watched, [], "stopped: the watch is closed");
   // The files watched: the runner's own cgroup's memory.events, and each parent's with a limit; none under cgroup v1.
   const files = { "/cg/a/b/memory.events": "max 0\noom_kill 0\n", "/cg/a/b/memory.max": "max\n", "/cg/a/memory.events": "max 3\n", "/cg/a/memory.max": `${1024 * MIB}\n`, "/cg/memory.events": "max 0\n", "/cg/memory.max": "max\n" };
   const read = (path) => {
