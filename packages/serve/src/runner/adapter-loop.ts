@@ -23,6 +23,7 @@ import { type Conversation, type ConversationId, type ConversationRetryPolicy, t
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { heldForClients } from "../store-view.js";
+import type { FailureCause } from "./failure-cause.js";
 import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, loweringOf, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
@@ -32,7 +33,8 @@ import { armBackground, backgroundAlive, type Hands, lookBackground, onBackgroun
 import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundAhead, backgroundIn, backgroundKeys, backgroundRequest, backgroundWords, commandLine, TOLD_AT_END } from "./loop/background-ended.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
-import { computerStartRefused } from "../run-failure.js";
+import { saysCause } from "../end-evidence.js";
+import { computerStartRefused, errorOfRow } from "../run-failure.js";
 import { raisedAllowancesOf, runLimitsOf, type RunLimits } from "../run-limits.js";
 import { claimAbsorbed } from "../absorbed.js";
 import { absorbedOffKey, capAbsorbs } from "../prices.js";
@@ -746,11 +748,12 @@ const piRefused = (entries: readonly unknown[]): boolean => {
   return answer?.stopReason === "error" && answer.rawStopReason === "refusal";
 };
 
-/** A CLI turn's error as pi's own error answer, the one main's harness writes for it (harness-app.ts assistantMessage):
- *  the harness for provider and model, the error's words, $0, so the timeline shows its error row in those words. */
-const cliErrorAnswer = (harness: string, error: string, at: number) => ({
+/** A CLI turn's error as pi's own error answer: the harness for provider and model, the error's words, $0, so the timeline
+ *  shows its error row in those words, with the class of the run's end it is (`cause`), where the run ends on it. */
+const cliErrorAnswer = (harness: string, error: string, at: number, cause?: FailureCause) => ({
   role: "assistant",
   agentrunRequestOutcome: { kind: "answer" },
+  ...(cause === undefined ? {} : { agentrunFailureCause: cause }),
   content: [],
   api: ADAPTER_API,
   provider: harness,
@@ -5161,7 +5164,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A turn the run's end cut before it could end in its error says it here, once.
         const cutError = cliRecord?.cutError();
         const why = failedWith ?? (cutError === undefined ? undefined : cutWhole(deps.redact(cutError), TURN_ERROR_MAX));
-        if (why !== undefined) await tx.appendEntry(conversation.id, { kind: PI_ASSISTANT, model: [cliErrorAnswer(specNow?.adapter.id ?? "cli", why, now())] as never });
+        // Its class only where the run's own error says it: a moderated run's, say, has a code of its own.
+        const cause = data.state === "failed" && saysCause(errorOfRow(data.summary ?? null, data.stop, data.cause)) ? data.cause : undefined;
+        if (why !== undefined) await tx.appendEntry(conversation.id, { kind: PI_ASSISTANT, model: [cliErrorAnswer(specNow?.adapter.id ?? "cli", why, now(), cause)] as never });
         return tx.appendEntry(conversation.id, { kind: KINDS.end, data: data as unknown as JsonValue });
       }, context);
     } catch (error) {

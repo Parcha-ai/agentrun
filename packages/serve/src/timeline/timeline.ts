@@ -4,6 +4,7 @@ import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, input
 import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
 import { BESIDE_SUFFIX, isPersonShellRow, NOTE_SUFFIX, originMatcher, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
+import { type FailureCause, isFailureCause } from "../runner/failure-cause.js";
 import { webHeld, webShownOf, webWithin } from "./web-calls.js";
 import { moveRequestUsage, usageRead, type Clamp, type RequestCostEvent, type RequestPrice, type RequestUsageState, type Tokens, type UsageRead } from "./request-usage.js";
 
@@ -62,6 +63,8 @@ export type TimelineEvent = {
    *  server and its id ending NOTE_SUFFIX: the request was not sent and the run paused for a raise; a pause, never a
    *  failure, whether the run waits on its cap now or was raised since. */
   paused?: true;
+  /** On the `error` row of the turn a CLI harness's run failed in, the class of its failure, as the run's own error says it. */
+  reason?: FailureCause;
   /** `true` on a `phase` row that is a turn's error: what a harness reported as one, on a run or sub-agent that went on. */
   turn_error?: true;
   /** On a `phase` row, what it tells, for the ones a client needs to know without reading the summary: `runner_claimed`,
@@ -1298,7 +1301,8 @@ function createProjector(options: TimelineOptions) {
         const priced = Number.isFinite(obj(obj(message.usage)?.cost)?.total);
         // The note is ours, so it stays whole: only the provider's words give way when the summary's cap (make) would cut it.
         const [head, note] = ["Model request failed: ", priced ? "" : UNPRICED_FAILURE];
-        add(make("error", conv, base, { summary: `${head}${cut(firstLine(why), Math.max(0, caps.summary - head.length - note.length))}${note}`, text: why }));
+        add(make("error", conv, base, { summary: `${head}${cut(firstLine(why), Math.max(0, caps.summary - head.length - note.length))}${note}`, text: why,
+          ...(isFailureCause(message.agentrunFailureCause) ? { reason: message.agentrunFailureCause } : {}) }));
       } else if (message.stopReason !== "aborted") {
         const blocks = blocksOf(message);
         const settled = provisional.get(conv);

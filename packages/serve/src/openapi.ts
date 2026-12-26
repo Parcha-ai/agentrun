@@ -6219,6 +6219,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "On the `tool_result` row of a call that was cut off before it ended: the run was stopped or cancelled, or the process running it ended. The call may have done none or part of its work, and it did not fail by itself. Its `summary` ends \"interrupted\", with what it had put out in `tool_result_preview`. Its `tool_status` stays `failed`, or is null on one the run's end closed: a client shows it apart from a call that ran and failed. Never on a call that ended with an error of its own, nor beside `refused`. Absent on every other row.",
       "x-agentrun-serve": "interrupted/1",
     },
+    reason: {
+      enum: [...FAILURE_CAUSES],
+      description: "On the `error` row of the turn a coding agent's run failed in (every harness but pi, whose row is its model's own answer): the class of its failure, the one the run's own error carries as `details.reason`, so a client can word the row without reading the harness's own words in it. Absent on every other row, on an error the run went on from, on a run whose error has a code or a reason of its own instead (`moderated`, `spend_cap_reached`, `output_limit`), and on a run an earlier version ended.",
+      "x-agentrun-serve": "errorrowreason/1",
+    },
     turn_error: {
       const: true,
       description: "On a `phase` row that is a turn's error: what the harness reported as an error in a turn of the run or of a sub-agent, where no `error` row says it because what it ran in went on. A reader that counts errors counts it too. Absent on every other row.",

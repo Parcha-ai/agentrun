@@ -139,8 +139,12 @@ test("a run whose Muse Code turn ended because its model's service did not answe
     ["muse-quoted-silence", "muse", `the tool said: it failed as ${stalledWords(240_000)}`, "harness_error"],
     ["codex-same-words", "codex", kept, "harness_error"],
   ]) {
-    const { line, error } = await failed(server, lines, id, "hi", { harness, instructions: `Fail with: ${words}` });
+    const { line, error, runId } = await failed(server, lines, id, "hi", { harness, instructions: `Fail with: ${words}` });
     assert.equal(line.cause, reason, `${id}: ${JSON.stringify(line)}`);
+    // The timeline's row for the turn it failed in says the same class as data, on that row alone.
+    const { rows: items } = (await server.api("GET", `/runs/${runId}/timeline`)).body;
+    assert.deepEqual(items.filter((row) => row.kind === "error").map((row) => row.reason), [reason], JSON.stringify(items));
+    assert.ok(items.every((row) => row.kind === "error" || !Object.hasOwn(row, "reason")), JSON.stringify(items));
     assert.ok(error.message.includes(words), JSON.stringify(error));
     assert.equal(error.details?.reason, reason, JSON.stringify(error));
     assert.match(error.details?.model ?? "", /^[^/]+\/.+/, `it names the run's model: ${JSON.stringify(error)}`);

@@ -167,6 +167,11 @@ function modelFailureOf(run: FailedRun, said: string | null): { model?: string; 
 export const keptFailureCause = (workflow: boolean, errorRow: TimelineEvent | undefined, run: FailedRun): FailureCause | undefined =>
   workflow && errorRow === undefined ? undefined : run.failureCause;
 
+/** Whether a failed run's error (errorOfRow) says its end's class as its reason: a plain run_failed with no reason of its
+ *  own. A moderated run, one its cap ended or one whose answer was cut says its own code or reason, never the class. The
+ *  timeline's error row asks the same (adapter-loop.ts writeEnd), so the two never differ. */
+export const saysCause = (rowError: RowError): boolean => rowError.code === "run_failed" && rowError.details === undefined;
+
 /** A workflow has its own reason only when its own summary supplied the words.
  *  Other generic failures can carry the cause recorded at the end of the run. */
 export function withFailureReason(
@@ -176,7 +181,7 @@ export function withFailureReason(
   run: FailedRun,
   failedReason: string | null,
 ): RowError {
-  if (rowError.code !== "run_failed" || rowError.details !== undefined) return rowError;
+  if (!saysCause(rowError)) return rowError;
   if (workflow && errorRow === undefined) return { ...rowError, details: { reason: WORKFLOW_FAILED_REASON } };
   if (!run.failureCause) return rowError;
   return { ...rowError, details: { reason: run.failureCause, ...modelFailureOf(run, failedReason) } };
