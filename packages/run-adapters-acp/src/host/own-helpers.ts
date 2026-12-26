@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { isAbsolute, normalize } from "node:path";
-import { endedSince, environOf, readAgain, type FileId, type Origin, type OwnProcess } from "./own-processes.js";
+import { endedSince, environOf, EXEC_GRACE_MS, readAgain, type FileId, type Origin, type OwnProcess } from "./own-processes.js";
 
 /** One of a helper's arguments, in order:
  *  - a string: matched as written but for its holes, each in braces, a brace never anything else: `{home}` the private
@@ -253,7 +253,7 @@ export function helpersAmong(below: readonly OwnProcess[], way: ReadonlySet<numb
   };
   const keep = (p: OwnProcess, parents: readonly string[]) => {
     const was = origins.get(p.pid);
-    if (p.start !== undefined && !(was?.start === p.start && was.parent !== p.parent)) origins.set(p.pid, { start: p.start, parent: p.parent, parents, ...(was?.start === p.start && was.names ? { names: was.names } : {}) });
+    if (p.start !== undefined && !(was?.start === p.start && was.parent !== p.parent)) origins.set(p.pid, { start: p.start, parent: p.parent, parents, ...(was?.start === p.start && was.names ? { names: was.names } : {}), ...(was?.start === p.start && p.pending && was.leftAt !== undefined ? { leftAt: was.leftAt } : {}) });
   };
   for (const p of below) {
     if (way.has(p.pid)) continue;
@@ -261,9 +261,14 @@ export function helpersAmong(below: readonly OwnProcess[], way: ReadonlySet<numb
     if (parents === undefined) continue;
     keep(p, parents);
     if (p.pending) {
-      // One matched while it ran, that has ended and that its parent has not reaped, shows no program: it is what it was.
+      // One matched while it ran shows no program once it is on its way out, before the kernel calls it ended and until
+      // its parent reaps it: it is what it was, as it runs nothing more. With other threads still there it is let be for
+      // as long as a fork is (EXEC_GRACE_MS), then judged as it reads. One never matched is no helper, ended or not.
       const was = origins.get(p.pid);
-      if (was?.names && was.start === p.start && reads.ended(p.pid, p.start)) found.set(p.pid, [...was.names]);
+      if (!was?.names || was.start !== p.start) continue;
+      const now = performance.now();
+      if (p.leaving === "threads" && was.leftAt === undefined) origins.set(p.pid, { ...was, leftAt: now });
+      if (p.leaving === "alone" || (p.leaving === "threads" && now - (was.leftAt ?? now) < EXEC_GRACE_MS) || reads.ended(p.pid, p.start)) found.set(p.pid, [...was.names]);
       continue;
     }
     let names = helpersOf(p, parents);
