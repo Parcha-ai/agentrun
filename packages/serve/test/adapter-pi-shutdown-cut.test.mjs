@@ -1,7 +1,8 @@
 // pi through the adapter loop: a runner told to stop (a deploy) while a tool runs. The run's journal stays open until its
 // computer is let go, so a call that the stop cut could still be written, with the stop's own words, as if the tool had
-// answered. It is left open instead, as a killed runner leaves it: the next claim's pi finds it, says that it was
-// interrupted and may have partially run, and never runs it again. A call that ended well beside the stop keeps its answer.
+// answered. A tool that acts is left open instead, as a killed runner leaves it: the next claim's pi finds it, says that it
+// was interrupted and may have partially run, and never runs it again. A tool that only reads isn't run again either: the
+// model reads that it has no result. A call that ended well beside the stop keeps its answer.
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
@@ -16,14 +17,16 @@ const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 const aborted = (signal) => new Promise((resolve) => (signal.aborted ? resolve() : signal.addEventListener("abort", resolve, { once: true })));
 
-/** What the tool does of its stop, and what the model is told of the call by the next claim. */
+/** What the tool does of its stop, what the model is told of the call by the next claim, and whether it only reads: it
+ *  runs once either way. */
 const CASES = [
   ["throws the stop's error", async (signal) => { await aborted(signal); throw signal.reason; }, /interrupted and may have partially run/],
   ["answers with an error of its own", async (signal) => { await aborted(signal); return { text: "the command was cut off", isError: true }; }, /interrupted and may have partially run/],
   ["ended well as the stop came", async (signal) => { await aborted(signal); return { text: "42 rows written" }; }, /42 rows written/],
+  ["only reads", async (signal) => { await aborted(signal); throw signal.reason; }, /"content":"This call was interrupted because the server stopped\. It has no result\. Call it again if you still need it\."/, true],
 ];
 
-for (const [label, answer, told] of CASES) {
+for (const [label, answer, told, reads = false] of CASES) {
   test(`pi: a runner's stop in a tool call that ${label}: the next claim's model is told the truth of it, and it ran once`, { timeout: 60_000 }, async (t) => {
     const opened = await stores({ runners: 2 });
     await queue(opened.server, RUN);
@@ -31,7 +34,7 @@ for (const [label, answer, told] of CASES) {
     let ran = 0;
     let started = () => {};
     const running = new Promise((resolve) => (started = resolve));
-    const tools = { work: { name: "work", replaySafe: false, ask: false, run: async () => "" } };
+    const tools = { work: { name: "work", replaySafe: reads, ask: false, run: async () => "" } };
     const spec = piAdapterSpec({ script: [{ call: "work" }, { say: "done" }], tools, hooks: quiet }, { requests });
     const createLoop = createAdapterLoop(async (claim, run) => {
       const made = await spec(claim, run);
