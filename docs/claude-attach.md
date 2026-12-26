@@ -22,8 +22,9 @@ stand-in session with the CLI's own recorded output:
   back under the client's own id, live and in the history.
 - `!command` is refused by the TUI itself in this mode. `@file` asks the session for suggestions and sends the text
   plain: no file of the person's machine is attached. `/model` asks the session (`list_models`, `set_model`): refused,
-  the run's model is set at its start. `/clear` and `/compact` arrive as plain text, and the harness sends its turns as
-  typed text (`client_composed`), so the CLI in the run reads them as words, never as commands. Esc is an `interrupt`.
+  the run's model is set at its start. `/compact`, `/mcp` and `/agents` arrive as plain text and are refused in words: none
+  reaches the run. `/clear` arrives as plain text too, and the harness sends its turns as typed text (`client_composed`),
+  so the CLI in the run reads it as words, never as a command. Esc is an `interrupt`.
 
 ## Step 1: the attach point (this package)
 

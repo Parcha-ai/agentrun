@@ -76,6 +76,9 @@ const SHOWN = new Set(['user', 'assistant', 'result']);
 export const STOP_TASK_REFUSED = 'agentrun: ask the agent to stop it';
 export const NOT_OFFERED = 'agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc';
 export const TEXT_ONLY = 'agentrun: the run takes text alone from a terminal: no image or file is sent';
+export const COMPACT_REFUSED = 'agentrun: the run shortens its conversation by itself when it gets long, so /compact does nothing here. Nothing was sent';
+export const MCP_REFUSED = "agentrun: the run's tools are set on its agent, so /mcp does nothing here. Nothing was sent";
+export const AGENTS_REFUSED = 'agentrun: /agents does nothing here. Nothing was sent';
 
 /** The session's side of the hub: its transcript as the journal holds it, whether a turn runs, and the ids it holds. */
 export interface AttachSource {
@@ -178,6 +181,15 @@ function textOf(content: unknown): string {
       return one.text;
     })
     .join('\n');
+}
+
+/** The words that answer a terminal command the run does not carry out, or undefined for a message. Only the whole text
+ *  counts, the space around it cut: `/mcp`, `/agents`, `/compact`, or `/compact` with words on its line. */
+function commandRefusal(text: string): string | undefined {
+  const whole = text.trim();
+  if (whole === '/mcp') return MCP_REFUSED;
+  if (whole === '/agents') return AGENTS_REFUSED;
+  return /^\/compact(?: .+)?$/.test(whole) ? COMPACT_REFUSED : undefined;
 }
 
 /** A refusal in words for the client, whole: the host redacts the frame, and a cut made before that could leave part of a
@@ -391,6 +403,8 @@ export class ClaudeAttachHub implements AttachTap {
     if (event.type === 'user') {
       try {
         const text = textOf((event.message as { content?: unknown } | undefined)?.content);
+        const refusal = commandRefusal(text);
+        if (refusal !== undefined) throw new Error(refusal);
         const given = event.uuid;
         const id = typeof given === 'string' && UUID.test(given) && !this.wire.has(given) && !this.source.used(given) ? given : randomUUID();
         // Taken before the door answers: another client's turn under the same id gets one of its own.
