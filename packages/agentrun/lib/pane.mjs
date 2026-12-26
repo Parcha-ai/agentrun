@@ -259,15 +259,16 @@ const boundTo = (agents, repo) => agents.filter((agent) => typeof agent?.definit
 
 /** Agent `agent`, read before a run of it is started (`say`), and refused in words unless its definition passes
  *  paneAgentRefusal for `harness`. Fails closed: any read that is not a 2xx with a definition refuses, and no run is
- *  started. A 404 says what a start's 404 says (`missing`, the next step when the agent was the default one). Answers
- *  the agent as read. */
+ *  started. A `not_found` says first that no agent has this id there, since the server's words may name none (a front
+ *  door's own), then those words, then the next step: `missing` when the agent was the default one, else how to find an
+ *  id. Any other 404 (a wrong address) says only that the agent was not read. Answers the agent as read. */
 export async function checkPaneAgent({ cli, target, io, say, agent, harness = "codex", missing }) {
   const read = await call(cli, target, io, "GET", `/agents/${encodeURIComponent(agent)}`);
   const what = PANE_HARNESSES[harness].sandbox ? "its harness and sandbox" : "its harness";
   if (read.refused) {
     const words = `${printable(read.refused.code)}: ${printable(read.refused.message)}`;
     const end = /[.!?]$/.test(words) ? "" : ".";
-    if (read.refused.status === 404) throw cli.fail(1, `${say}: the run was not started: ${words}${missing ? `${end} ${missing}` : ""}`);
+    if (read.refused.status === 404 && read.refused.code === "not_found") throw cli.fail(1, `${say}: there is no agent ${printable(agent)} on this server, so no run was started. ${words}${end} ${missing ?? "`agentrun agents list` shows the ids, or name another with --agent AGENT_ID."}`);
     if (read.refused.status === 403) throw cli.fail(refusalExit(403), `${say}: this key can't read agent ${printable(agent)} (${words}), so ${what} can't be checked, and no run was started. Use a key that may read the agent.`);
     throw cli.fail(refusalExit(read.refused.status), `${say}: agent ${printable(agent)} was not read (${words}), so ${what} can't be checked, and no run was started.`);
   }
