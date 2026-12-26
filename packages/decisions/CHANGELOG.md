@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.1205 (2026-12-23)
+
+- The pi packages move from 1.8.0 to 1.11.0: pi-coding-agent, pi-agent-core, pi-ai, pi-codemode, pi-tui, pi-mcp, pi-durable and chord. A host that gives serve or pi-browser its own pi-durable and chord now gives 1.11.0 of both. This also moves minimatch under pi-coding-agent past GHSA-3924-r96c-gp9w. The images also run semver 7.8.6, past GHSA-rfgr-cjwv-66j6; pi-coding-agent still requires exactly 7.8.5, so an install of the published packages keeps that one unless it overrides it. pi-durable 1.11.0 stores a conversation's live state and its tool calls in a newer format. To go back, go to a release that reads it ("A server on pi 1.8.0 now opens and continues conversations that pi 1.11.0 stored"); an earlier one refuses those conversations. Models: pi-ai now lists GPT-6.3 Astra, Claude Opus 5.6 and Sonnet 5.6, Muse Ember 1.1 and DeepSeek V4.1 Flash 1214 itself, at the prices AgentRun already had, so AgentRun's own rows for them go. It no longer lists 77 ids, among them OpenAI's `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5-pro`, `o3` and `o3-pro` and OpenRouter's `baidu/ernie-5.5-flash-preview:free`: a run on one through its provider's key is refused by name. No price a model gateway's run is held or booked at changes for the models AgentRun checked: Gemini 3.6, 3.7 and 3.8 Flash, 2.5 Pro and Robotics ER 2 (half of what pi-ai now lists), Gemini 4 Carbon, Neon and Hydrogen, DeepSeek V4.1 Flash and V4 Pro, GPT-5.6 Sol on Amazon Bedrock, `gpt-5-mini`, `glm-5.1`, `glm-5.2`, `claude-sonnet-4.5` and Inkling keep what pi-ai 1.8.0 listed. `o4-mini`, `muse-spark-1.3-contributor` and `claude-sonnet-4.5` also keep their price, output ceiling and thinking levels through a model gateway, though pi-ai dropped entries for them. Prices AgentRun does not set for other models follow pi-ai's catalog, most of them OpenRouter's. The `read` tool names the image file it read in its answer. The permission gate checks every spelling of a path that pi's `read` and `edit` now look for. A gateway's `fireworks/deepseek-v4.1-flash` and `fireworks/inkling-2-small` are priced from Fireworks' own entries. <!-- changes/pi-1-11-0.md -->
+
+## 0.1.0-beta.588 (2026-12-11)
+
+- Internal restructuring of the Web hold handoff, workflow call-effect settlement, connector edits, Decisions provider retries and source authority access, with no change in behaviour. <!-- changes/internal-restructuring-no-behaviour-change.md -->
+
+## 0.1.0-beta.432 (2026-12-08)
+
+- The Anthropic decision provider reads which Claude models refuse a temperature and take an effort from pi-ai's catalog (`compat.supportsTemperature`, `compat.forceAdaptiveThinking`) when `@earendil-works/pi-ai` is installed. A Claude model that pi-ai lists but the family rules don't name now gets the right request: no temperature where the catalog says it refuses one, and an effort where the catalog says it takes one. Before, it got temperature 0 and no effort until the rules were updated by hand. The family rules still answer for every id. A refusal or an effort from either source stands, because the catalog lacks Fable's temperature refusal and Opus 4.5's effort. `claudeFacts(model)` returns what the catalog says. `temperatureFor` and `takesEffort` take those facts as an optional second argument. pi-ai is an optional peer: without it, the family rules alone answer, as before. <!-- changes/claude-catalog-facts.md -->
+
+## 0.1.0-beta.245 (2026-12-04)
+
+- `openrouterProvider` now lists the Decisions models in OpenRouter's public catalog. `listedModels()` returns the ids from the last successful read and never waits or sends a request; before a read succeeds it returns undefined. `readCatalog()` starts that read, or joins the one in progress, and returns the ids, or null when the catalog can't be read. Listing and `priceOf` share one read, so listing a model and pricing it cost a single catalog request. <!-- changes/decisions-openrouter-listed-models.md -->
+
 ## 0.1.0-beta.60 (2026-11-26)
 
 - OpenRouter, Anthropic and Parallel now map a 402 (the account is out of credit) to `payment_required`, as Jev does. It was `http`. A workflow decision on an out-of-credit account is now booked at $0, and serve's run cost says $0, where it booked the hold. <!-- changes/decisions-payment-required.md -->
