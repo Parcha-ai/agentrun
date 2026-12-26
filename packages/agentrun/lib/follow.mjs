@@ -10,6 +10,9 @@ const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 const PERSON = new Set(["input_required", "paused"]);
 /** Exit codes, gh's: 8 is its "pending". */
 const EXIT = { completed: 0, failed: 1, cancelled: 1, person: 8 };
+/** The exit code of a wait whose message the run refused (`refused_messages`), and of `runs wait` on a completed run that
+ *  refused one after its answer. */
+const REFUSED = 6;
 const MAX_WAIT_MS = 25_000; // the route's wait_ms maximum
 /** How a wait paces its reads of one run: up to READ_BURST at once, then one every READ_EVERY_MS. In any minute that is
  *  at most READ_BURST + 60 s / READ_EVERY_MS = 11 reads, under the lowest per-run read limit a hosted server sets (12 reads
@@ -18,6 +21,9 @@ const MAX_WAIT_MS = 25_000; // the route's wait_ms maximum
 const READ_BURST = 6;
 const READ_EVERY_MS = 12_000;
 const READS_PER_MINUTE = READ_BURST + 60_000 / READ_EVERY_MS;
+/** How often a wait for a message reads the run itself while its pages say only that it ended, or is between turns: once
+ *  in so many, and at once when a page's status changed (phaseOf). More would take the reads that see the turn start. */
+const LOOK_EVERY = 4;
 const RETRIES = 5; // tries in a row that get nothing before giving up, exit 3
 const BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 30_000;
@@ -54,7 +60,7 @@ export const FLAGS = {
   sendMessage: {
     options: { wait: { type: "boolean" }, timeout: { type: "string" } },
     help: [
-      ["--wait", "then wait for this message's turn to end (or the run to end or wait on a person), and print the run as runs wait does. The timeline is read before the message is sent, so the turn before it never counts, on a server that still answers the ended run for a while too. A retry the server replays (Idempotent-Replayed) is waited for as runs wait --message waits"],
+      ["--wait", "then wait for this message's turn to end (or the run to end or wait on a person), and print the run as runs wait does. The timeline is read before the message is sent, so the turn before it never counts, on a server that still answers the ended run for a while too. A retry the server replays (Idempotent-Replayed) is waited for as runs wait --message waits. A message the run refused ends the wait: its reason on stderr, no answer printed, exit 6"],
       ["--timeout SECONDS", "with --wait: stop waiting after this long, exit 1 (the run goes on)"],
     ],
   },
@@ -87,7 +93,7 @@ export const WAIT = {
   route: "GET /runs/{run_id}/timeline, long-polled, then GET /runs/{run_id}",
   help: [
     ["--timeout SECONDS", `stop waiting after this long, exit 1 (the run goes on). With or without it, the wait reads the run at most ${READS_PER_MINUTE} times a minute, and a read refused for now (a 429 marked retryable: a read limit) is read again after the wait it names`],
-    ["--message MESSAGE_ID", "wait for that message's turn (the message_id runs message answers): its row on the timeline, then the run's end or wait on a person after it. A person's message row whose id is MESSAGE_ID or ends :MESSAGE_ID is its row; with none, the first one after the run's end as the wait first reads it, or on a run already working, the one its turn took. So a turn that ended before the wait started counts only on a server whose rows carry the id: runs message --wait has no such gap"],
+    ["--message MESSAGE_ID", "wait for that message's turn (the message_id runs message answers): its row on the timeline, then the run's end or wait on a person after it. A person's message row whose id is MESSAGE_ID or ends :MESSAGE_ID is its row; with none, the first one after the run's end as the wait first reads it, or on a run already working, the one its turn took. So a turn that ended before the wait started counts only on a server whose rows carry the id: runs message --wait has no such gap. A message the run refused ends the wait: its reason on stderr, no answer printed, exit 6"],
   ],
 };
 
@@ -153,8 +159,9 @@ function refusalWords(bytes) {
   return message ?? (typeof error?.code === "string" && /^[a-z_]{1,64}$/.test(error.code) ? error.code : "refused for now");
 }
 
-/** GET `path` as JSON: `{ value }`, `{ code }` once the server refused (its error on stderr), or `{ late: true }` once
- *  `deadline` passed: every try and every wait between tries ends by it. Once the server answered (`reached`), a dropped
+/** GET `path` as JSON: `{ value, at }` (`at`: the server's clock at its answer, NaN when it names no Date), `{ code }`
+ *  once the server refused (its error on stderr), or `{ late: true }` once `deadline` passed: every try and every wait
+ *  between tries ends by it. Once the server answered (`reached`), a dropped
  *  connection, a gateway's 502/503/504 or a 5xx marked retryable is tried again a few times with backoff (never under its
  *  retry_after_ms), then exit 3 (a 5xx, 1); a server never reached is exit 3 at once. A 429 marked retryable (a read
  *  limit) is read again after its retry_after_ms, said on stderr, for as long as it takes: it is the server asking for
@@ -193,7 +200,7 @@ async function getJson(client, path, reached, deadline, pace) {
     }
     if (!response.ok) return { code: client.refused(response, bytes) };
     try {
-      return { value: JSON.parse(bytes.toString("utf8")) };
+      return { value: JSON.parse(bytes.toString("utf8")), at: Date.parse(response.headers.get("date")) };
     } catch {
       client.io.stderr.write(`The server's answer to GET ${path.split("?")[0]} is not JSON.\n`);
       return { code: 1 };
@@ -236,12 +243,16 @@ function applyPage(rows, page) {
   for (const id of Array.isArray(page.drop) ? page.drop : []) rows.delete(id);
 }
 
+/** Where a page says its run is. */
+const phaseOf = (page) => `${page.status} ${page.state}`;
+
 /** The ids of the person's message rows among `rows`. */
 const messageIds = (rows) => [...rows.values()].filter(isMessage).map((row) => row.id);
 
-/** The timeline before a message is sent (`runs message --wait`): `{ value: { after, ids } }`, the cursor to wait from
- *  and the ids of the person's message rows already there, every page read; or `{ code }` once refused, `{ late: true }`
- *  once `deadline` passed. Ids, not places: a row keeps its id when the server restarts and numbers its places anew. */
+/** The timeline before a message is sent (`runs message --wait`): `{ value: { after, ids, phase, status, ended_at } }`, the
+ *  cursor to wait from, the ids of the person's message rows already there, every page read, and where the run is, with
+ *  its end when it had failed or been cancelled (endedSince); or `{ code }` once refused, `{ late: true }` once `deadline`
+ *  passed. Ids, not places: a row keeps its id when the server restarts and numbers its places anew. */
 export async function timelineMark(client, runId, deadline) {
   const id = encodeURIComponent(runId);
   const reached = { yes: false };
@@ -253,7 +264,11 @@ export async function timelineMark(client, runId, deadline) {
     const page = got.value;
     after = page.next_after;
     applyPage(rows, page);
-    if (!page.has_more) return { value: { after, ids: messageIds(rows) } };
+    if (page.has_more) continue;
+    const mark = { after, ids: messageIds(rows), phase: phaseOf(page), status: page.status };
+    if (EXIT[page.status] !== 1) return { value: mark };
+    const run = await getJson(client, `/runs/${id}`, reached, deadline);
+    return run.value === undefined ? run : { value: { ...mark, status: run.value.status, ended_at: run.value.ended_at } };
   }
 }
 
@@ -281,33 +296,53 @@ function turnOf({ message, mark }) {
   };
 }
 
-/** What a run that ended or waits on a person says of a message it took before (a replayed send), for a timeline no row
- *  of which names the message: `refused`, the run never ran it (`refused_messages`); `over`, its turn is over; undefined,
- *  the read does not say. The turn is over once `after_message_id`, the newest message the run took, is this one: a read
- *  from before the message cannot name it, and one after it reads the run as working until the turn ends. (Or as waiting
- *  on a person, where the turn before parked for an approval or its cap with this message still behind it: nothing moves
- *  until they answer, so the wait ends there too, exit 8.) A failed or cancelled run takes no message, so one that took
- *  this message ended after it. An `after_message_id` that is absent,
- *  null or another's says nothing: a server may go on answering the ended run until the message's turn starts. */
-function placeOf(run, message) {
-  if (message === undefined) return EXIT[run.status] === 1 ? "over" : undefined;
-  if (Array.isArray(run.refused_messages) && run.refused_messages.some((one) => one?.message_id === message)) return "refused";
-  return run.after_message_id === message || EXIT[run.status] === 1 ? "over" : undefined;
+/** Whether a failed or cancelled `run` ended after the message of a wait was sent. A server may go on answering the end
+ *  before the message for a while, and that message may open the run again, so an end that may be the older one is none.
+ *  Against the run as it was before the send (`mark`): one that was completed fails only on a later turn, and one that
+ *  had failed or been cancelled has ended again once its end is a later one. Else the end is later than `since`, the
+ *  server's clock at the wait's first read, which comes after the send. */
+function endedSince(run, mark, since) {
+  if (EXIT[run.status] !== 1) return false;
+  if (mark?.status === "completed") return true;
+  return Date.parse(run.ended_at) > (EXIT[mark?.status] === 1 ? Date.parse(mark.ended_at) : since);
 }
 
-/** The exit code of a wait for a replayed message that ends on `run` with `code`, and on stderr what keeps the answer
- *  printed from being this message's: the run refused it (never exit 0), or its newest message is not known to be this. */
+/** The run's entry for a message it refused (`refused_messages`), undefined when it lists none. */
+const refusalOf = (run, message) =>
+  message !== undefined && Array.isArray(run.refused_messages) ? run.refused_messages.find((one) => one?.message_id === message) : undefined;
+/** Why a message was refused, in the server's words, on one line. */
+const whyRefused = (refusal) => `${wordsOf(refusal.reason) ?? "the server gives no reason"}.`;
+
+/** Whether a run that ended or waits on a person is past a message no row of its timeline names: it refused the message
+ *  (refusalOf), or its turn is over. The turn is over once `after_message_id`, the newest message the run took, is this
+ *  one: a read from before the message cannot name it, and one after it reads the run as working until the turn ends. (Or
+ *  as waiting on a person, where the turn before parked for an approval or its cap with this message still behind it:
+ *  nothing moves until they answer, so the wait ends there too, exit 8.) So is it once the run failed or was cancelled
+ *  after the message (endedSince), or at all for a replayed send, whose message the run had taken. An `after_message_id`
+ *  that is absent, null or another's says nothing: a server may go on answering the ended run until the turn starts. */
+function isPast(run, { message, mark, replayed }, since) {
+  if (refusalOf(run, message) !== undefined || (message !== undefined && run.after_message_id === message)) return true;
+  return replayed ? EXIT[run.status] === 1 : endedSince(run, mark, since);
+}
+
+/** The exit code of a wait for a replayed message that ends on `run` with `code`, and on stderr that the answer printed
+ *  is not known to be this message's, when the run's newest message is not known to be this one. */
 function replayEnd(client, run, runId, message, code) {
-  if (placeOf(run, message) === "refused") {
-    client.io.stderr.write(`Run ${runId} refused this message, so no turn ran it: what is printed is the run as it is, not its answer.\n`);
-    return code || 1;
-  }
   if (message === undefined || run.after_message_id !== message) {
     const newest = typeof run.after_message_id === "string";
     // A server that names no newest message says nothing against the turn the wait found, as before.
     if (newest || EXIT[run.status] === 1) client.io.stderr.write(`The command cannot tell which answer is this message's: ${newest ? "the newest message the run took is another one" : "the server does not say which message the run took last"}. What is printed is run ${runId} as it is; read \`agentrun runs timeline ${runId}\`.\n`);
   }
   return code;
+}
+
+/** On stderr, each message the run refused since it ended, or as it did: the exit code of `runs wait`, REFUSED in place of
+ *  0. One refused before the run's answer is behind it, as is any on a run with no end (it waits on a person). */
+function refusedSince(client, run, runId, code) {
+  const refused = Array.isArray(run.refused_messages) ? run.refused_messages.filter((one) => Date.parse(one?.refused_at) >= Date.parse(run.ended_at)) : [];
+  const when = code === 0 ? "after the answer printed here" : "once it ended";
+  for (const one of refused) client.io.stderr.write(`Run ${runId} refused message ${printable(one.message_id)} ${when}: ${whyRefused(one)}\n`);
+  return refused.length ? code || REFUSED : code;
 }
 
 /** Waits until the run ends (completed, failed or cancelled, with every row in) or waits on a person, and prints it: exit
@@ -317,23 +352,25 @@ function replayEnd(client, run, runId, message, code) {
  *  prints the run as it is (read once more, briefly; else as last read, if it was) and exits 1, the run going on.
  *  With `turn` (`{ message, mark }`, turnOf), only an end or a wait on a person that comes with or after that message's
  *  row counts: a server that took a message may go on answering the ended run, its last answer final, until the
- *  message's turn starts. With `turn.replayed` too (a send the server answered as one before), an ended run no row of
- *  which names the message is read for what it says of it (placeOf), and the wait ends at once when that turn is over.
+ *  message's turn starts. An ended run no row of which names the message is read for what it says of it (isPast), and the
+ *  wait ends at once when it is past it. A message the run refused ends the wait with its reason on stderr, nothing
+ *  printed, exit 6. `turn.replayed`: a send the server answered as one before. With `refusals` (runs wait alone), a
+ *  message refused after the run's answer is said on stderr too (refusedSince).
  *  With `unnamed` (a function), the caller holds a run it has not named (a start's): it is
  *  called before a read the server refuses, or one that reaches no server, ends the wait, so the run is named.
  *  A run that stays open for an attached terminal reads working and idle between turns: once it serves the turn's answer
  *  (a `result`) with the page ours, the wait ends there, exit 0, unless `turnEnd` is false (a caller that wants the run's own
  *  end: race, team). A server that serves no such result changes nothing. */
-export async function waitRun(client, runId, timeoutMs, turn, unnamed, { turnEnd = true } = {}) {
+export async function waitRun(client, runId, timeoutMs, turn, unnamed, { turnEnd = true, refusals = false } = {}) {
   try {
-    return await waitFor(client, runId, timeoutMs, turn, (code) => (unnamed?.(), code), turnEnd);
+    return await waitFor(client, runId, timeoutMs, turn, (code) => (unnamed?.(), code), turnEnd, refusals);
   } catch (error) {
     unnamed?.();
     throw error;
   }
 }
 
-async function waitFor(client, runId, timeoutMs, turn, failed, turnEnd = true) {
+async function waitFor(client, runId, timeoutMs, turn, failed, turnEnd, refusals) {
   const id = encodeURIComponent(runId);
   const deadline = timeoutMs === undefined ? Infinity : Date.now() + Math.ceil(timeoutMs);
   const reached = { yes: false };
@@ -344,10 +381,22 @@ async function waitFor(client, runId, timeoutMs, turn, failed, turnEnd = true) {
   // A pause for funds said (fundsPaused): the wait stays with the run, which resumes by itself once the workspace is
   // funded, and reads the run again only when its timeline changes.
   let funds = false;
-  // A replayed message's turn found over by the run's read (placeOf), and whether a read that does not say was told.
+  // The message found behind the run by its read (isPast), and whether a read that does not say was told.
   let over = false;
   let told = false;
-  const finish = (run, code) => (turn?.replayed ? replayEnd(client, run, runId, turn.message, code) : code);
+  // The server's clock past this wait's first read; and where the last page said the run is, and how many such pages came
+  // since the run was read for the message (LOOK_EVERY).
+  let since;
+  let phase = turn?.mark?.phase;
+  let unread = 0;
+  const finish = (run, code) => (turn?.replayed ? replayEnd(client, run, runId, turn.message, code) : refusals ? refusedSince(client, run, runId, code) : code);
+  // The end of a wait for a message the run refused: the run's answer is another message's, so none is printed.
+  const refusedNow = (run) => {
+    const refusal = refusalOf(run, turn?.message);
+    if (refusal === undefined) return undefined;
+    client.io.stderr.write(`Run ${runId} refused message ${turn.message}: ${whyRefused(refusal)} No answer to it is printed; \`agentrun runs get ${runId}\` prints the run as it is.\n`);
+    return REFUSED;
+  };
   const late = async () => {
     // One read, bounded, past the wait's end: not held for the pace, which could hold it past its bound.
     const run = await getJson(client, `/runs/${id}`, reached, Date.now() + LAST_READ_MS);
@@ -367,20 +416,28 @@ async function waitFor(client, runId, timeoutMs, turn, failed, turnEnd = true) {
     if (got.code !== undefined) return failed(got.code);
     const page = got.value;
     after = page.next_after;
+    // The answer's Date is cut to the second: the next one is past the read.
+    since ??= got.at + 1000;
     if (funds && !PERSON.has(page.status)) {
       funds = false;
       client.io.stderr.write(`Run ${runId} resumed.\n`);
     }
     const ended = (status) => (TERMINAL.has(status) && page.final) || PERSON.has(status);
+    // Between turns of a run held open for an attached terminal.
+    const idle = page.status === "working" && page.state === "idle";
     let mine = ours(page, ended(page.status)) || over;
-    if (turn?.replayed && !mine && !page.has_more && ended(page.status)) {
+    const moved = phase !== undefined && phase !== phaseOf(page);
+    phase = phaseOf(page);
+    const quiet = turn !== undefined && !mine && !page.has_more && (ended(page.status) || idle);
+    if (quiet && (moved || ++unread === LOOK_EVERY || (turn.replayed && ended(page.status)))) {
+      unread = 0;
       const run = await getJson(client, `/runs/${id}`, reached, deadline, pace);
       if (run.late) return late();
       if (run.code !== undefined) return failed(run.code);
       last = run.value;
-      if (ended(run.value.status)) {
-        mine = over = placeOf(run.value, turn.message) !== undefined;
-        if (!over && !told) {
+      if (ended(run.value.status) || refusalOf(run.value, turn.message)) {
+        mine = over = isPast(run.value, turn, since);
+        if (!over && !told && (turn.replayed || EXIT[run.value.status] === 1)) {
           told = true;
           client.io.stderr.write(`Run ${runId} is ${run.value.status}, but the server does not say whether this message's turn is over: no timeline row names the message, nor does the run's after_message_id. The turn may not have started yet, so the wait goes on; \`agentrun runs get ${runId}\` prints the run as it is.\n`);
         }
@@ -396,16 +453,18 @@ async function waitFor(client, runId, timeoutMs, turn, failed, turnEnd = true) {
       if (fundsPaused(run.value)) {
         if (!funds) client.io.stderr.write(`${fundsPauseLines(runId, run.value.pending).join("\n")}\n`);
         funds = true;
-      } else if (ended(run.value.status)) return finish(run.value, settle(client, run.value, runId));
+      } else if (ended(run.value.status)) return refusedNow(run.value) ?? finish(run.value, settle(client, run.value, runId));
     }
     // Between turns of a run held open for an attached terminal (working, idle): its turn's answer, when the server serves
     // it, is what this wait is for. A message the server accepted keeps the run's state working until its row and its turn's
     // start are in, so an idle page never lacks it.
-    if (turnEnd && mine && !page.has_more && page.status === "working" && page.state === "idle") {
+    if (turnEnd && mine && !page.has_more && idle) {
       const run = await getJson(client, `/runs/${id}`, reached, deadline, pace);
       if (run.late) return late();
       if (run.code !== undefined) return failed(run.code);
       last = run.value;
+      const refused = refusedNow(run.value);
+      if (refused !== undefined) return refused;
       if (run.value.status === "working" && run.value.state === "idle" && run.value.result != null) {
         client.print(run.value);
         client.io.stderr.write(`Run ${runId} ended its turn and stays open for its attached terminal.\n`);

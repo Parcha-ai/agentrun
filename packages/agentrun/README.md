@@ -240,7 +240,9 @@ goes on. `runs message RUN_ID --content "..." --wait` sends a message and waits 
 way: it reads the timeline before it sends, so the turn before the message never counts, even on a server that goes on
 answering the ended run for a few seconds after it takes a message. `runs wait RUN_ID --message MESSAGE_ID` waits for
 the turn of a message already sent (the `message_id` `runs message` answered): run right after the message, it skips
-the run's end as it finds it and waits for the message's row and the end after it. `runs timeline RUN_ID --follow` prints the timeline as it changes. On a terminal it prints one line per row
+the run's end as it finds it and waits for the message's row and the end after it. A message the run refused ends both
+waits: its reason goes to stderr, no answer is printed, and the exit code is 6. `runs wait RUN_ID` alone prints the run's
+answer and exits 6 too, with the reason on stderr, when the run refused a message after that answer. `runs timeline RUN_ID --follow` prints the timeline as it changes. On a terminal it prints one line per row
 (its time, kind and what it says, the run's text without control characters) and the run's status as it changes. Piped,
 it prints one page per line (NDJSON): upsert its `rows` by `id`, delete its `drop` ids, and drop everything first on a
 page with `reset: true`. It resumes a dropped connection where it left off and ends when the run ends, 0 completed, 1

@@ -108,7 +108,8 @@ const HELP = ({ keep = () => true, note } = {}) => {
     "runs wait, runs start --wait and runs message --wait",
     "print the run once it ends or waits on a person (runs message --wait and runs wait --message MESSAGE_ID once the",
     "message's own turn does), or once a turn ends on a run a terminal attached to it keeps open: 0 completed or that",
-    "turn ended, 1 failed, cancelled or --timeout passed (it goes on),",
+    "turn ended, 1 failed, cancelled or --timeout passed (it goes on), 6 the run refused the message waited for (nothing is",
+    "printed; the reason is on stderr), or runs wait alone printed an answer older than a message the run refused,",
     "8 it waits on a person (a question, its spend cap, a stopped turn, a paused workflow). runs timeline --follow prints",
     "the timeline's pages as they come, one JSON object per line, until the run ends: 0 completed, 1 failed or cancelled.",
   ].join("\n");
@@ -620,7 +621,7 @@ async function wait(argv, env, io) {
   if (!runIdOk(args[0])) throw usageError(`${usageOf(WAIT)}: RUN_ID may not be empty, . or ..`);
   if (values.message !== undefined && !messageIdOk(values.message)) throw usageError(`${usageOf(WAIT)}: --message takes a message id, the message_id runs message answers.`);
   const timeout = timeoutOf(values.timeout);
-  return waitRun(clientOf(targetOf(values, env), io), args[0], timeout, values.message === undefined ? undefined : { message: values.message });
+  return waitRun(clientOf(targetOf(values, env), io), args[0], timeout, values.message === undefined ? undefined : { message: values.message }, undefined, { refusals: values.message === undefined });
 }
 
 /** `runs message RUN_ID ... --wait`: the timeline read to its end first (timelineMark), then the message sent, then its
