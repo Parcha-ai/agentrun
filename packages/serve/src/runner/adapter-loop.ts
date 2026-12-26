@@ -23,6 +23,7 @@ import { type Conversation, type ConversationId, type ConversationRetryPolicy, t
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { heldForClients } from "../store-view.js";
+import type { FailureCause } from "./failure-cause.js";
 import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, loweringOf, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
@@ -747,10 +748,12 @@ const piRefused = (entries: readonly unknown[]): boolean => {
 };
 
 /** A CLI turn's error as pi's own error answer, the one main's harness writes for it (harness-app.ts assistantMessage):
- *  the harness for provider and model, the error's words, $0, so the timeline shows its error row in those words. */
-const cliErrorAnswer = (harness: string, error: string, at: number) => ({
+ *  the harness for provider and model, the error's words, $0, so the timeline shows its error row in those words, with
+ *  the class of the run's end it is (`cause`), where the run ends on it. */
+const cliErrorAnswer = (harness: string, error: string, at: number, cause?: FailureCause) => ({
   role: "assistant",
   agentrunRequestOutcome: { kind: "answer" },
+  ...(cause === undefined ? {} : { agentrunFailureCause: cause }),
   content: [],
   api: ADAPTER_API,
   provider: harness,
@@ -5161,7 +5164,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A turn the run's end cut before it could end in its error says it here, once.
         const cutError = cliRecord?.cutError();
         const why = failedWith ?? (cutError === undefined ? undefined : cutWhole(deps.redact(cutError), TURN_ERROR_MAX));
-        if (why !== undefined) await tx.appendEntry(conversation.id, { kind: PI_ASSISTANT, model: [cliErrorAnswer(specNow?.adapter.id ?? "cli", why, now())] as never });
+        if (why !== undefined) await tx.appendEntry(conversation.id, { kind: PI_ASSISTANT, model: [cliErrorAnswer(specNow?.adapter.id ?? "cli", why, now(), data.state === "failed" ? data.cause : undefined)] as never });
         return tx.appendEntry(conversation.id, { kind: KINDS.end, data: data as unknown as JsonValue });
       }, context);
     } catch (error) {

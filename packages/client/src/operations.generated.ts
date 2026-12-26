@@ -1616,6 +1616,7 @@ export type TimelineRow = {
   paused?: true;
   refused?: true;
   interrupted?: true;
+  reason?: "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "model_not_answering" | "workflow_failed" | "internal";
   turn_error?: true;
   phase?: "runner_claimed" | "model_note";
   origin?: "server" | "trigger";

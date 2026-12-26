@@ -11278,6 +11278,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     paused: Literal[True]
     refused: Literal[True]
     interrupted: Literal[True]
+    reason: Literal["model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "model_not_answering", "workflow_failed", "internal"]
     turn_error: Literal[True]
     phase: Literal["runner_claimed", "model_note"]
     origin: Literal["server", "trigger"]
