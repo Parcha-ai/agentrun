@@ -1,6 +1,6 @@
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
-import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
+import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
 import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
 import { BESIDE_SUFFIX, isPersonShellRow, NOTE_SUFFIX, originMatcher, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
@@ -1102,11 +1102,11 @@ function createProjector(options: TimelineOptions) {
     script.use.tool_input_preview = cut(called.map((tool) => `tools.${tool}`).join(", "), caps.preview);
     return script.use;
   };
-  /** The `tool_use` row of a call: its summary and preview from `args`, as its rows show them (argsOf), and a `calls`
+  /** The `tool_use` row of a call, its result not in yet: its summary (as a call at work reads) and preview from `args`, as its rows show them (argsOf), and a `calls`
    *  read's `tool_input` from `raw`, the arguments as the call came; `fields` is what differs between a stored call and
    *  a nested one. */
   const useRow = (conv: number, rowId: string, callId: string, name: string, args: Obj, raw: Obj, fields: Partial<TimelineEvent>) =>
-    make("tool_use", conv, rowId, { summary: label(name, args), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...inputOf(args, raw), ...fields });
+    make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), shown(args), options.labels), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...inputOf(args, raw), ...fields });
   /** A call's input preview from `args`, as its rows show them (argsOf): "[redacted]" for arguments argsOf withholds whole;
    *  else the value of the first key a preview reads (inputPreview); else, for a catalog tool's call (an MCP server's,
    *  monid's), whose arguments are its own, the arguments as compact JSON, `{}` for none, read as a `calls` read's
@@ -1560,15 +1560,18 @@ function createProjector(options: TimelineOptions) {
   /** A call with no result that will never get one. Its row takes the call's place, right after it, whenever the
    *  interruption is found: at this turn's end, or at a later process's (a call a stop or a crash cut off, which the next
    *  process resumes past) or a settled read. What came after the call, such as that process's answer, stays after it. */
-  function interrupt(call: OpenCall, id: string): TimelineEvent {
+  function interrupt(call: OpenCall, id: string): TimelineEvent[] {
     call.done = true;
+    // Nothing is at work any more: the call's row says what it was, as one with a result does.
+    const named = label(call.name, call.args);
+    call.use.summary = clean(named, caps.summary);
     const row = make("tool_result", call.conv, `${call.conv}:interrupted:${id}`, {
-      summary: `${label(call.name, call.args)} interrupted`, tool_name: call.name, tool_use_id: id, tool_status: "failed", interrupted: true, round: call.round,
+      summary: `${named} interrupted`, tool_name: call.name, tool_use_id: id, tool_status: "failed", interrupted: true, round: call.round,
       parent_tool_use_id: call.use.parent_tool_use_id, seq: call.use.seq,
     });
     const at = rows.indexOf(call.use);
     rows.splice(at < 0 ? rows.length : at + 1, 0, row);
-    return row;
+    return [call.use, row];
   }
 
   function open(conv?: number): Array<[string, OpenCall]> {
@@ -1907,7 +1910,7 @@ export function timelineReducer(options: TimelineOptions = {}) {
           else if (obj(event.result)) for (const row of projector.nestedEnd(conv(), id, str(event.parentToolCallId), obj(event.result)!)) put(row);
           else {
             const call = projector.call(conv(), id);
-            if (call && !call.done) put(projector.interrupt(call, id));
+            if (call && !call.done) for (const row of projector.interrupt(call, id)) put(row);
           }
           break;
         }
@@ -1915,7 +1918,7 @@ export function timelineReducer(options: TimelineOptions = {}) {
           live("phase", `${conv()}:run:start`, "Run started");
           break;
         case "run_end":
-          for (const [id, call] of projector.open(conv())) put(projector.interrupt(call, id));
+          for (const [id, call] of projector.open(conv())) for (const row of projector.interrupt(call, id)) put(row);
           wait("poll", undefined);
           wait("retry", undefined);
           live("phase", `${conv()}:run:end`, "Run finished");
