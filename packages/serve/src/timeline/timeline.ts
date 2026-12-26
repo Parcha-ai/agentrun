@@ -1274,7 +1274,8 @@ function createProjector(options: TimelineOptions) {
         // words alone.
         const proxied = proxyAnswerOf(message.errorMessage);
         const own = proxied?.code === PLAN_LIMIT_CODE || proxied?.code === MODEL_STALLED_CODE || proxied?.code === MODEL_REFUSED_CODE || proxied?.code === CONTENT_FILTER_CODE ? proxied.message : undefined;
-        const why = redactedWhy(own || (str(message.errorMessage) ?? "unknown error"));
+        // The server may hand a refusal in a person's words beside the provider's (too-long.ts withTooLongWords).
+        const why = redactedWhy(own || (str(message.shownError) ?? str(message.errorMessage) ?? "unknown error"));
         // One with no price of its own (a provider's refusal sends none) is a cost unknown, never $0: the provider may
         // still bill it (run-adapters answeredUnpriced). Its row says so, as the usage row counts it "not priced".
         const priced = Number.isFinite(obj(obj(message.usage)?.cost)?.total);

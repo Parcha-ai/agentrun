@@ -36,7 +36,7 @@ async function failed(server, lines, id, content, extra = {}) {
   await follow(api, run.body.run_id, ["failed"], { deadlineMs: 55_000 });
   const line = await endedLine(lines, run.body.run_id);
   const view = (await api("GET", `/runs/${run.body.run_id}`)).body;
-  return { line, error: view.error };
+  return { line, error: view.error, runId: run.body.run_id };
 }
 
 test("a scoped run logs start and terminal outcome labels without workspace or failure text", { timeout: 90_000 }, async (t) => {
@@ -99,6 +99,19 @@ test("a run whose provider refused it in the runner's own store-fault words: its
   assert.equal(error.message, words, JSON.stringify(error));
   // The class the run's end kept comes first; the runner's end words are read for a class only when its end kept none.
   assert.deepEqual(error.details, { reason: "model_error", model: MODEL }, JSON.stringify(error));
+});
+
+test("a pi run whose provider refused it for its length: its error says so in plain words before the provider's own, keeps the status as data, and the live timeline says the same", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { log: (line) => lines.push(line) });
+  const { TOO_LONG } = await import("../dist/too-long.js");
+  const { line, error, runId } = await failed(server, lines, "pi-too-long", "Fail in these words: 400 This model's maximum context length is 128000 tokens. raw provider detail");
+  assert.equal(line.cause, "model_error", JSON.stringify(line));
+  assert.equal(error.message, `400: ${TOO_LONG} The provider's words: This model's maximum context length is 128000 tokens. raw provider detail`, JSON.stringify(error));
+  assert.deepEqual(error.details, { reason: "model_error", model: MODEL, status: 400 }, JSON.stringify(error));
+  const stream = await fetch(`${server.baseUrl}/runs/${runId}/timeline`, { headers: { authorization: `Bearer ${server.token}`, accept: "text/event-stream" }, signal: AbortSignal.timeout(20_000) });
+  assert.match(stream.headers.get("content-type"), /^text\/event-stream/);
+  assert.ok((await stream.text()).includes(TOO_LONG), "the live stream's row says it in the same words");
 });
 
 test("a run whose Claude Code turn refused its input as too long for its window: run_ended says limit, not harness_error", { timeout: 90_000 }, async (t) => {
