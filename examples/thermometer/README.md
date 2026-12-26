@@ -9,7 +9,7 @@ on a separate board after a crossing.
 
 ## Try it
 
-Use Node 24.22.3 or newer. From the repository root install with
+Use Node 24.24.0 or newer. From the repository root install with
 `pnpm install --frozen-lockfile`. To use just the example in an empty private
 folder, copy `bridge.mjs` there and install `ws@8.23.1`.
 

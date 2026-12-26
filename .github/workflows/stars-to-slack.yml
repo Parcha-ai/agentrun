@@ -101,7 +101,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - name: Announce a new milestone in Discord
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_MILESTONES_WEBHOOK_URL }}
@@ -120,7 +120,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - name: Verify release notes webhook
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_RELEASES_WEBHOOK_URL }}

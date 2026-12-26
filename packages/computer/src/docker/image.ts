@@ -40,11 +40,11 @@ export const DOCKER_RECIPE_HAS = "python, git, curl, node, npm, rg";
 export const DOCKER_BASE = "python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30";
 /** The Node release the default image runs, the server image's (packages/serve/docker/Dockerfile): Debian's nodejs
  *  comes with npm 9, older than the npm current packages are published for. */
-export const DOCKER_NODE_VERSION = "24.22.3";
+export const DOCKER_NODE_VERSION = "24.24.0";
 /** The sha256 of that release's Linux tarball for each Debian architecture, from its signed SHASUMS256.txt. */
 export const DOCKER_NODE_SHA256: Readonly<Record<"amd64" | "arm64", string>> = {
-	amd64: "4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb",
-	arm64: "6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c",
+	amd64: "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17",
+	arm64: "1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31",
 };
 /** The default image's recipe: python with git, curl and rg for a model's tools, Node (node, npm and npx) from
  *  nodejs.org checked against its sha256 before it is unpacked, and socat, the relay to a computer's egress proxy when it

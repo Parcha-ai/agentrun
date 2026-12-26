@@ -74,7 +74,7 @@ export function seedBytesWhy(files: readonly CacheFile[]): string | undefined {
       // COPY_SQL), and it is a copy, so the bytes handed on are never the ones it opens.
       const db = new DatabaseSync(':memory:', { readOnly: true });
       try {
-        // node:sqlite's deserialize (in every Node this package runs on, >= 24.22.3; not yet in its types).
+        // node:sqlite's deserialize (in every Node this package runs on, >= 24.24.0; not yet in its types).
         (db as DatabaseSync & { deserialize(bytes: Uint8Array): void }).deserialize(Uint8Array.from(files.find((f) => f.path === name)!.bytes));
       } catch (error) {
         db.close();

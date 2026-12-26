@@ -28,7 +28,7 @@ verified and versioned like the rest, never published; removing the flag lifts a
 
 ## Toolchain and dependencies
 
-Use Node 24.22.3 or newer (the packages' `engines`, Node's November 2026 security release; `.nvmrc` pins 24.22.3)
+Use Node 24.24.0 or newer (the packages' `engines`, Node's December 2026 security release; `.nvmrc` pins 24.24.0)
 pnpm 12.22.0 installs the repository (package.json's `packageManager`; `corepack enable` or
 `npm install --global pnpm@12.22.0` puts it on PATH), and npm 11 (CI pins 11.21.0) is the consumer the package checks
 install into. `scripts/check-node.mjs` refuses anything older, patch included, which covers Node 23 and

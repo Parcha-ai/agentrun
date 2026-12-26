@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 
 // The engines floor, read from the root package.json (">=MAJOR.MINOR.PATCH") so this line never names another version
-// than npm's. The patch counts: 24.22.3 is Node's November 2026 security release, and 24.22.0-24.22.2 are not patched.
+// than npm's. The floor is a security release: 24.24.0 is Node's December 2026 security release, and every 24 before it,
+// 24.23.0 included, lacks its fixes. The patch counts when a floor's patch is above 0.
 // Node has set import.meta.main since 24.2, well inside the floor, so every supported runtime has it.
 const floor = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).engines.node.replace(/^>=/, '');
 const need = floor.split('.').map(Number);
