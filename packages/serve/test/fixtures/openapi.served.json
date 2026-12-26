@@ -65608,7 +65608,7 @@
               },
               "files": {
                 "type": "boolean",
-                "description": "Whether `POST /runs/{run_id}/messages` takes `file_ids`: files copied into the run's `inputs/` before the message is delivered. False unless the server was started with AGENTRUN_MESSAGE_FILES=1. The runner copies them, not the server: true only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1400 or later or is this server's own, or while none is there.",
+                "description": "Whether `POST /runs/{run_id}/messages` takes `file_ids`: files copied into the run's `inputs/` before the message is delivered. False unless the server was started with AGENTRUN_MESSAGE_FILES=1. While `features.message_check` is true they are taken from a server token alone, and refused (501) to anyone else. The runner copies them, not the server: true only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1400 or later or is this server's own, or while none is there.",
                 "x-agentrun-serve": "messagefiles/1"
               },
               "durable_answer": {
@@ -76226,7 +76226,7 @@
             "items": {
               "$ref": "#/components/schemas/Id"
             },
-            "description": "Uploaded files (POST /files) sent with this message, checked as a run's own `file_ids` are at its start: ready ones of this workspace, each once, and as many in all as a start takes; 422 at `file_ids` or `file_ids[i]` otherwise, nothing written. Before the message reaches the agent, each file is copied into the run's workspace at `inputs/<message_id>/<path>`, and the message the agent reads, and the timeline shows, ends with their paths and sizes. A file that can't be copied by then (it was deleted meanwhile) refuses the message: the run's `refused_messages` says why, and the agent gets none of it. `content` is required as always; an empty list is none. 503 `unavailable`, retryable, nothing written, while a runner of a release before 0.1.0-beta.1400 is there (`features.messages.files` false). 501 `unsupported_here`, nothing written, unless the server was started with AGENTRUN_MESSAGE_FILES=1, and for a message the message check (`features.message_check`) asks its host about. Not with `trigger_firing`.",
+            "description": "Uploaded files (POST /files) sent with this message, checked as a run's own `file_ids` are at its start: ready ones of this workspace, each once, and as many in all as a start takes; 422 at `file_ids` or `file_ids[i]` otherwise, nothing written. Before the message reaches the agent, each file is copied into the run's workspace at `inputs/<message_id>/<path>`, and the message the agent reads, and the timeline shows, ends with their paths and sizes. A file that can't be copied by then (it was deleted meanwhile) refuses the message: the run's `refused_messages` says why, and the agent gets none of it. `content` is required as always; an empty list is none. 503 `unavailable`, retryable, nothing written, while a runner of a release before 0.1.0-beta.1400 is there (`features.messages.files` false). 501 `unsupported_here`, nothing written, unless the server was started with AGENTRUN_MESSAGE_FILES=1, and while `features.message_check` is true, unless a server token sends it. Not with `trigger_firing`.",
             "x-agentrun-serve": "messagefiles/1"
           },
           "max_cost_usd": {

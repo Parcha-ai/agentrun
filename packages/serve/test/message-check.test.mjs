@@ -262,10 +262,14 @@ test("POST /runs/{id}/messages: a server token's message is never asked, with or
 for (const [what, check, host] of [["on", true], ["on, its host out of reach", true, () => ({ status: 500, body: {} })], ["off", false]]) {
   test(`files on a message with the check ${what}: ${check ? "taken from a server token alone, refused (501) to a console key and a console session, and no way in for the run's own model key, before anything is asked or written" : "taken from each of them"}`, { timeout: 60_000 }, async (t) => {
     const hook = await hookServer(t, (res) => { const said = host?.() ?? { status: 200, body: { verdict: "allow" } }; answer(res, said.status, said.body); });
-    const server = await serve(t, { runner: false, accounts: true, openSetup: true, messageFiles: true, launchHook: { url: hook.url, secret: mintSecret() }, ...(check ? { messageCheck: true } : {}) });
+    withEnv(t, { AGENT_MODEL_BASE_URL: (await gateway(t)).origin, AGENT_MODEL: "gpt-test", AGENT_MODEL_PRICE: "1,2,0.5" }, ["AGENT_MODEL_API_KEY"]);
+    const server = await serve(t, { runner: false, faux: undefined, accounts: true, openSetup: true, messageFiles: true, launchHook: { url: hook.url, secret: mintSecret() }, ...(check ? { messageCheck: true } : {}) });
     const { api, store, baseUrl, port } = server;
     assert.equal((await api("POST", "/agents", agent("files"))).status, 201);
-    const id = (await api("POST", "/agents/files/runs", { input: { content: "Hello." }, model_key: "sk-the-run-holds" })).body.run_id;
+    const ownKey = "not-a-secret-the-run-holds-4f1d2c";
+    const started = await api("POST", "/agents/files/runs", { input: { content: "Hello." }, model_key: ownKey });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    const id = started.body.run_id;
     const up = await fetch(`${baseUrl}/files?path=a.txt`, { method: "POST", body: "a", headers: { authorization: `Bearer ${server.token}`, "content-type": "application/octet-stream" } });
     const file_ids = [(await up.json()).file.file_id];
     const origin = `http://127.0.0.1:${port}`;
@@ -274,7 +278,7 @@ for (const [what, check, host] of [["on", true], ["on, its host out of reach", t
     assert.equal(made.status, 201, JSON.stringify(made.body));
     const callers = { token: { authorization: `Bearer ${server.token}` }, key: { authorization: `Bearer ${made.body.api_key}` }, session: { origin, cookie } };
     const none = await store.commands(id, 0);
-    const own = await call(port, { method: "POST", path: `/v2/runs/${id}/messages`, headers: { authorization: "Bearer sk-the-run-holds", ...json }, body: { content: "From the run.", file_ids } });
+    const own = await call(port, { method: "POST", path: `/v2/runs/${id}/messages`, headers: { authorization: `Bearer ${ownKey}`, ...json }, body: { content: "From the run.", file_ids } });
     assert.equal(own.status, 401, own.text);
     assert.deepEqual(await store.commands(id, 0), none, "the run's own key: nothing written");
     for (const [who, headers] of Object.entries(callers)) {
