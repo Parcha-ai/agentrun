@@ -331,7 +331,7 @@ for (const [label, id, parent, expected] of [
   assert.deepEqual(rows.map(row => [row.kind, row.parent_tool_use_id]), [["tool_use", expected], ["tool_result", expected]]);
 });
 
-test("a recorded call the run's end closed (withRun) reads interrupted with no status, never failed; one a crash cut keeps reading failed", () => {
+test("a recorded call the run's end closed (withRun) reads interrupted with no status, never failed; one a crash cut reads interrupted too and keeps its status, failed", () => {
   const shaped = piShaped([
     { kind: JOURNAL.callStart, data: { callId: "exec", tool: "exec", input: {}, nests: true } },
     { kind: JOURNAL.callEnd, data: { callId: "exec", status: "interrupted", withRun: true } },
@@ -343,7 +343,7 @@ test("a recorded call the run's end closed (withRun) reads interrupted with no s
   assert.deepEqual([end.tool_status, end.summary, end.refused], [null, "Using tool: exec interrupted", undefined]);
   assert.match(end.tool_result_preview, /^interrupted: /);
   assert.equal(rows.find((row) => row.kind === "tool_result" && row.tool_use_id === "cut").tool_status, "failed");
-  assert.match(text(rows), /Using tool: exec +interrupted\n.*Read x +failed/);
+  assert.match(text(rows), /Using tool: exec +interrupted\n.*Read x +interrupted/);
 });
 
 test("a subagent's rows sit under the call that spawned it", () => {
