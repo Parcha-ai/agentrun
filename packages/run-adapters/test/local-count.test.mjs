@@ -281,7 +281,7 @@ async function sealedSession(t, { policy = {}, ...host } = {}) {
       usageOf: (text) => { const usage = lastObjectOf(text, 'usage'); return usage && { input: usage.input_tokens, output: usage.output_tokens, cacheRead: 0 }; },
       ...policy,
     }),
-    model: MODEL, origin: 'https://gateway.example/openai', credential: () => 'provider-secret', log: host.log ?? (() => {}),
+    model: MODEL, origin: 'https://gateway.example/openai', credential: () => 'not-a-secret', log: host.log ?? (() => {}),
     hooks: { beforeRequest: async (r) => { asked.push(r); }, afterRequest: async () => {}, ...(host.note ? { note: host.note } : {}) },
     fetch: async () => {
       const events = next.items.map((item) => ({ type: 'response.output_item.done', item }));
@@ -394,6 +394,19 @@ test("a sealed item still counts at its answer's output when the tool list chang
   assert.equal(await held([user, item], fields), await unsealed([user, item], fields) + 300);
 });
 
+test('the count says how many sealed reasoning items the body carried and how many it counted at their output', async () => {
+  const [known, unknown] = [reasoningItem(sealedText(), 1), reasoningItem(sealedText(), 2)];
+  const sealedOf = (content) => (content === known.encrypted_content ? { outputTokens: 300 } : undefined);
+  const compaction = { type: 'compaction', encrypted_content: known.encrypted_content };
+  const counted = [];
+  for (const carried of [[known, unknown], [known, known], [compaction]]) {
+    const tally = {};
+    await responsesLocalInputTokens({ model: MODEL, input: [user, ...carried] }, sealedOf, tally);
+    counted.push(tally);
+  }
+  assert.deepEqual(counted, [{ sealed: 2, matched: 1 }, { sealed: 2, matched: 1 }, { sealed: 0, matched: 0 }]);
+});
+
 test("the input bound's log line says the local count beside the bound and the bill, with a note's bytes where one went", async (t) => {
   const lines = [];
   const notes = [undefined, undefined, 'Wrap up.'];
@@ -408,7 +421,7 @@ test("the input bound's log line says the local count beside the bound and the b
   const bound = await answer(second, [], 10, 1_100);
   const local = await unsealed(second) + 100;
   assert.ok(bound < local, `${bound} from the earlier bill, ${local} counted`);
-  assert.deepEqual(lines[1], { request: 2, bound, by: 'earlier', billed: 1_100, local });
+  assert.deepEqual(lines[1], { request: 2, bound, by: 'earlier', billed: 1_100, local, sealed: 1, matched: 1 });
   const noted = await answer(second, [], 10, 1_100);
   const note = lines[2].local - local;
   assert.ok(note > 0, 'the note is in the local figure');

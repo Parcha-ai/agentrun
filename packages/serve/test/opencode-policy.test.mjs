@@ -290,7 +290,7 @@ test("a carried reasoning item counts at the output of the answer that made it, 
   const events = [{ type: "response.output_item.done", item }, { type: "response.completed", response: { usage: { input_tokens: 500_000, output_tokens: 250 } } }];
   const asked = [];
   const p = await startModelProxy({
-    policy: openCodePolicy({ model: body.model, tools: toolsOf(body) }), model: body.model, origin: "https://provider.invalid", credential: () => "provider-secret", price: () => 0.001, log: () => {},
+    policy: openCodePolicy({ model: body.model, tools: toolsOf(body) }), model: body.model, origin: "https://provider.invalid", credential: () => "not-a-secret", price: () => 0.001, log: () => {},
     hooks: { beforeRequest: async (r) => { asked.push(r); return { turn: 1 }; }, afterRequest: async () => {} },
     fetch: async () => new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } }),
   }, KEY);

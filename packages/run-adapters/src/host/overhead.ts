@@ -375,6 +375,10 @@ const withMargin = (tokens: number, items: number, opaque: number): number => Ma
 /** The output tokens the provider billed for one answer: one object for all the sealed reasoning that answer made. */
 export interface SealedAnswer { readonly outputTokens: number }
 
+/** What one local count says of the reasoning items with `encrypted_content` its body carried: how many there were
+ *  (`sealed`), and how many of them it counted at their answer's output (`matched`). */
+export interface SealedTally { sealed?: number; matched?: number }
+
 /** The most sealed items remembered: past it the oldest is let go, and counts at its bytes again. */
 const SEALED_KEPT = 4_096;
 
@@ -422,9 +426,10 @@ export function responsesSealedIn(data: string): string | undefined {
  * The local count of a Responses `body`'s input tokens, margin included (`LOCAL_COUNT_MARGIN`): its JSON as sent, counted
  * with o200k_base, with each `encrypted_content` at its bytes (a reasoning item's at its answer's output where `sealedOf`
  * knows it: `sealedMemory`) and each image at what it is billed as in place of their text. Undefined (the body keeps its byte bound) for a model whose tokenizer is not o200k_base (`o200kModel`), for a body
- * with a file input (billed by its pages, with no stated bound), and for a body that is not an object.
+ * with a file input (billed by its pages, with no stated bound), and for a body that is not an object. A `tally` given
+ * is filled with the numbers of its sealed reasoning items.
  */
-export async function responsesLocalInputTokens(body: Record<string, unknown>, sealedOf?: (content: string) => SealedAnswer | undefined): Promise<number | undefined> {
+export async function responsesLocalInputTokens(body: Record<string, unknown>, sealedOf?: (content: string) => SealedAnswer | undefined, tally: SealedTally = {}): Promise<number | undefined> {
   if (!plain(body) || !o200kModel(body.model)) return undefined;
   const model = body.model as string;
   if (itemsIn(body.input, "input_file") > 0) return undefined;
@@ -441,10 +446,13 @@ export async function responsesLocalInputTokens(body: Record<string, unknown>, s
   // counts at its bytes.
   const carried = new Set<string>();
   const answers = new Map<SealedAnswer, number>();
+  let sealed = 0;
   // The body as sent, with what the tokenizer cannot count left out of the text and counted on its own.
   const text = JSON.stringify(body, function (this: unknown, key: string, value: unknown) {
     if (key === "encrypted_content" && typeof value === "string") {
-      const answer = (this as { type?: unknown }).type === "reasoning" && !carried.has(value) ? sealedOf?.(value) : undefined;
+      const reasoning = (this as { type?: unknown }).type === "reasoning";
+      if (reasoning) sealed += 1;
+      const answer = reasoning && !carried.has(value) ? sealedOf?.(value) : undefined;
       if (answer === undefined) opaque += Buffer.byteLength(value, "utf8");
       else {
         carried.add(value);
@@ -460,6 +468,8 @@ export async function responsesLocalInputTokens(body: Record<string, unknown>, s
   const outputParts = list(body.input).reduce<number>((sum, item) => sum + (plain(item) && item.type === "function_call_output" ? list(item.output).filter(plain).length : 0), 0);
   const items = list(body.input).length + outputParts + list(body.tools).length + (typeof body.instructions === "string" && body.instructions !== "" ? 1 : 0);
   for (const [answer, bytes] of answers) opaque += Math.min(answer.outputTokens, bytes);
+  tally.sealed = sealed;
+  tally.matched = carried.size;
   return withMargin(await o200kTokens(text), items, opaque);
 }
 
