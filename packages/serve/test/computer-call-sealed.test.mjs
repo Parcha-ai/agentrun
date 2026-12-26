@@ -72,8 +72,8 @@ test("a call whose runner was lost before it answered is settled by the run's ne
   assert.deepEqual((await rowsOf(store))[0].body, { method: "exec.run", answers: false });
 });
 
-test("sealed_as is a text of 1 to its most characters", () => {
+test("sealed_as is a text of 1 to its most printable ASCII characters, so that its row can be read as JSON", () => {
   const said = (sealed_as) => callIssues({ method: "ping", sealed_as }).map((one) => one.field);
   assert.deepEqual([said("a"), said("a".repeat(SEALED_AS_MAX))], [[], []]);
-  for (const wrong of ["", "a".repeat(SEALED_AS_MAX + 1), 3, null]) assert.deepEqual(said(wrong), ["sealed_as"], JSON.stringify(wrong));
+  for (const wrong of ["", "a".repeat(SEALED_AS_MAX + 1), "a b", "a\n", "a\u0000b", "a\ud800", "é", 3, null]) assert.deepEqual(said(wrong), ["sealed_as"], JSON.stringify(wrong));
 });

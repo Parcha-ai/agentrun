@@ -82,6 +82,10 @@ export type ComputerCall = { readonly method: string; readonly params: Record<st
 
 /** The most characters a call's `sealed_as` has. */
 export const SEALED_AS_MAX = 200;
+/** What a call's `sealed_as` is made of: printable ASCII with no space. The name stands in the row as it came, and the
+ *  row is read as JSON when the call settles, where an escaped NUL or half of a surrogate pair is refused. */
+export const SEALED_AS_PATTERN = `^[!-~]{1,${SEALED_AS_MAX}}$`;
+const SEALED_AS = new RegExp(SEALED_AS_PATTERN, "u");
 /** What a sealed call's params are bound to: its run, its method and the caller's name for it, so one call's params never
  *  open as another's. */
 const sealedFor = (runId: string, method: string, name: string): string => JSON.stringify(["computer_call", runId, method, name]);
@@ -112,7 +116,7 @@ export function openedCall<Row extends { readonly kind: string; readonly body: u
   }
 }
 
-/** A call body's issues: `method` one of CHANNEL_METHODS, `params` an object and `sealed_as` a short text when given, no
+/** A call body's issues: `method` one of CHANNEL_METHODS, `params` an object and `sealed_as` a short plain name when given, no
  *  other field. */
 export function callIssues(body: Record<string, unknown>): InputIssue[] {
   const issues = unknownFields(body, BODY_FIELDS.callRunComputer);
@@ -122,8 +126,8 @@ export function callIssues(body: Record<string, unknown>): InputIssue[] {
   if (body.params !== undefined && (typeof body.params !== "object" || body.params === null || Array.isArray(body.params))) {
     issues.push({ field: "params", reason: "wrong_type", message: "params is an object: the method's params" });
   }
-  if (body.sealed_as !== undefined && (typeof body.sealed_as !== "string" || body.sealed_as.length < 1 || body.sealed_as.length > SEALED_AS_MAX)) {
-    issues.push({ field: "sealed_as", reason: "wrong_type", message: `sealed_as is a text of 1 to ${SEALED_AS_MAX} characters: the call's name, when its params are to be kept sealed` });
+  if (body.sealed_as !== undefined && (typeof body.sealed_as !== "string" || !SEALED_AS.test(body.sealed_as))) {
+    issues.push({ field: "sealed_as", reason: "wrong_type", message: `sealed_as is a text of 1 to ${SEALED_AS_MAX} printable ASCII characters with no space: the call's name, when its params are to be kept sealed` });
   }
   return issues;
 }

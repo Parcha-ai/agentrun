@@ -9458,7 +9458,8 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 200,
-                    "description": "A name for this call. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call."
+                    "pattern": "^[!-~]{1,200}$",
+                    "description": "A name for this call, in printable ASCII with no space. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call."
                   }
                 }
               }
@@ -16150,7 +16151,8 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 200,
-                    "description": "A name for this call. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call."
+                    "pattern": "^[!-~]{1,200}$",
+                    "description": "A name for this call, in printable ASCII with no space. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call."
                   }
                 }
               }
