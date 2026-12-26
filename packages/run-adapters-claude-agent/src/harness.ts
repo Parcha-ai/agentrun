@@ -791,6 +791,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
                     if (children?.stopped(hook.tool_use_id)) return deny('the sub-agent that made this call was stopped');
                     if (children && AGENT_TOOLS.includes(hook.tool_name)) {
                       const refused = ctx.signal.aborted ? 'the session stopped' : children.refusal(hook.tool_name, hook.tool_use_id, (hook.tool_input ?? {}) as Record<string, unknown>);
+                      const to = refused || hook.tool_name !== 'SendMessage' ? undefined : children.named(String((hook.tool_input as { to?: unknown }).to));
+                      if (to !== undefined) machine.message?.(to);
                       return refused ? deny(refused) : allow();
                     }
                     // A skill only loads text into the conversation: one of the session's own, by its plugin-qualified
@@ -1084,6 +1086,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // On a login, the request this message makes is admitted before the CLI has it (loginBooking).
           await booking?.sending();
           outstanding.add(uuid);
+          machine.message?.();
           input.push(cliUserMessage(text, uuid, how.priority));
           // Its clients see the turn's user message as the CLI got it, whoever sent it (the CLI does not echo it).
           options.attach?.message({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, session_id: sessionId }, first ?? (how.synthetic ? NOTE : undefined), carried);

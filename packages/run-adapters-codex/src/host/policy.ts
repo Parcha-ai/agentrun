@@ -36,7 +36,7 @@ import type { IncomingHttpHeaders } from "node:http";
 import { catalogParameters } from "../schema.js";
 import { HELD_MOST, heldScript, isHeld, lostScript } from "../scripts.js";
 import { isCatalogWire, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
-import { addResponsesNote, fitResponsesBody, fitResponsesResults, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesContentTokens, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, type ModelProxyOptions, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { addResponsesNote, fitResponsesBody, fitResponsesResults, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesBrokenRow, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesContentTokens, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, type ModelProxyOptions, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 export const CODEX_RESPONSES_ROUTES: readonly ProxyRoute[] = Object.freeze([
   { method: "GET", path: "/", local: 404 },
@@ -496,6 +496,16 @@ function childThread(context: ProxyRequestContext | undefined): string | undefin
   return id;
 }
 
+/** The turn a request is asked in, as Codex's client names it. A sub-agent has a new one for each task it is given. */
+function turnOf(context: ProxyRequestContext): string | undefined {
+  try {
+    const { turn_id } = JSON.parse(String(context.headers?.["x-codex-turn-metadata"])) as { turn_id?: unknown };
+    return typeof turn_id === "string" ? turn_id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Whether a request asks for the summary Codex goes on from, as its client says of each request it sends
  *  (`client_metadata`, 0.179: the turn's metadata, JSON, whose `request_kind` is `compaction`). */
 export function isSummary(body: Record<string, unknown>): boolean {
@@ -658,6 +668,9 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       return usage && { ...usage, billing: "plan" as const };
     } : tokensOf,
     ended,
+    // Codex sends a call's arguments back as the model sent them. A script (its exec) is plain text: never counted.
+    brokenCalls: (body) => responsesBrokenRow(body),
+    taskOf: turnOf,
     ...(plan ? { finalError: planLimitOf } : {}),
     filtered,
     cut,

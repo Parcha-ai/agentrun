@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { AppServer } from '../dist/app-server.js';
 import { foldSession } from '@parcha/agentrun-kernel/kernel';
 import { journalRecords } from '@parcha/agentrun-kernel/process';
+import { BROKEN_CALLS } from '@parcha/agentrun-kernel/host';
 import { agent, binary, CLASSIC, CODE, kept, lookupBy, outputs, ROOT, skip, spawn, until, words, world } from './children-world.mjs';
 
 for (const model of [CODE, CLASSIC]) {
@@ -587,4 +588,45 @@ test("a sub-agent started with a history that holds a script a restart answered 
   assert.equal(end.status, 'completed', JSON.stringify(end));
   assert.ok(outputs(w.bodies.find((one) => one.who !== ROOT).body).some((o) => o.includes('cut short')), 'its history holds the script');
   await b.close();
+});
+
+test('a sub-agent that keeps sending a broken call is refused after five, the main conversation goes on, and its next task has five tries again', { skip, timeout: 60_000 }, async (t) => {
+  const w = world(t, CLASSIC, async (who, k) => {
+    if (who !== ROOT) return [{ type: 'function_call', name: 'lookup', arguments: '{"q":"never' }];
+    return [[spawn('child_a')], [agent('wait_agent', { timeout_ms: 20_000 })], [agent('followup_task', { target: 'child_a', message: 'go on' })], [agent('wait_agent', { timeout_ms: 20_000 })]][k] ?? [words('main done')];
+  });
+  const session = await w.open_();
+  await session.send('go');
+  const ended = await session.turnEnd();
+  assert.equal(ended.status, 'completed', JSON.stringify(ended));
+  const child = w.children().get('child_a').id;
+  await new Promise((r) => setTimeout(r, 3_000));
+  assert.equal(w.bodies.filter(({ who }) => who !== ROOT).length, 10, 'five for each task, and none after a refusal');
+  assert.equal(w.asked.filter((id) => id === child).length, 10, 'and as many booked');
+  assert.equal(w.asked.filter((id) => id === undefined).length, w.bodies.filter(({ who }) => who === ROOT).length, 'each of the main one\'s is sent and booked once');
+  assert.deepEqual(w.ran, []);
+  await session.close();
+});
+
+test('a main conversation that keeps sending a broken call ends its turn after five, a message waiting then is taken once, and the next one has five tries again', { skip, timeout: 60_000 }, async (t) => {
+  const w = world(t, CLASSIC, async (_who, k) => {
+    if (w.waiting && k === 9) await w.waiting();
+    return [{ type: 'function_call', name: 'lookup', arguments: '{"q":"never' }];
+  });
+  const session = await w.open_();
+  const failed = async (count) => {
+    const end = await session.turnEnd();
+    assert.equal(end.status, 'failed', JSON.stringify(end));
+    assert.ok(end.error.includes(BROKEN_CALLS), end.error);
+    await new Promise((r) => setTimeout(r, 1_000));
+    assert.deepEqual([w.bodies.length, w.asked.length], [count, count], 'five sent and booked for each message, and none after the refusal');
+  };
+  await session.send('go');
+  await failed(5);
+  w.waiting = () => session.steer('a waiting message', 'steer-1');
+  await session.send('again');
+  await failed(15);
+  assert.equal(JSON.stringify(w.bodies.at(-1).body).split('a waiting message').length - 1, 1, 'the waiting message is there once');
+  assert.deepEqual(w.ran, []);
+  await session.close();
 });
