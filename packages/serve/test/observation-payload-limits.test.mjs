@@ -64,7 +64,9 @@ for (const encoding of ["identity", "gzip"]) {
     if (reply.status !== 200) assert.deepEqual(overHTTP, before, "the old HTTP refusal saved no record before the independent parser oracle");
     // Real parser, validation and CAS, over the same real SQLite row. On the old transport all 100 pass here;
     // after the repair this is a replay of the HTTP commit, so it must not add another token or receipt.
-    assert.deepEqual(await new Observations(s.store).otlp(s.connector.id, s.credential, body, 1), {});
+    // The replay's clock stands at the HTTP commit: `count` belongs to one minute and starts at 0 in the next.
+    const atCommit = () => Date.parse(overHTTP.updated_at);
+    assert.deepEqual(await new Observations(s.store, atCommit).otlp(s.connector.id, s.credential, body, 1), {});
     const validated = await s.stored();
     assert.equal(Object.keys(validated.receipts).length, 100, "every record passes the receiver's existing checks");
     assert.equal(Object.keys(validated.sessions).length, 100);
