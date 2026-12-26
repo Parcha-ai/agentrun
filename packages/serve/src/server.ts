@@ -2874,6 +2874,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
   const triggerDeps: TriggerTargetDeps = {
     ...(options.beforeSubmit ? { beforeSubmit: options.beforeSubmit } : {}),
+    env,
     start: startDeps,
     // A scoped request's trigger names its own workspace's agent or run: another's reads as unknown (workspace-scope.ts).
     getAgent: async (agentId: string) => ((await agentOutOfScope(agentId)) ? undefined : ((await getAgent(store, agentId)) ?? undefined)),
@@ -4289,6 +4290,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return true;
     },
     beforeSubmit: () => options.beforeSubmit,
+    env,
     purgeInTurn: (agentId, id) => deleteInTurn(agentId, () => purgeRun(agentDeleteHost, id)),
     readView: (req, id) => viewOverStore(store, id, runReadDepsFor(linkOrigin(req))),
   });

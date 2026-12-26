@@ -65,7 +65,7 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
     door: {
       // A client's words are cut of what the run holds, as a console message's are, before they are written.
       // The person the server named at the client's attach (caller) is whom the turn is checked for (message-check.ts).
-      submit: (text, id, caller) => (sealKey ? attachMessage(deps.store, sealKey, claim.runId, redact(text), id, refuseHarnessOff, caller, deps.data) : heldDoor(() => heldOrThrow("a Codex client's turn").codexAttachMessage(redact(text), id, caller), DOOR_FAILED)),
+      submit: (text, id, caller) => (sealKey ? attachMessage(deps.store, sealKey, claim.runId, redact(text), id, refuseHarnessOff, caller, deps.data, deps.env) : heldDoor(() => heldOrThrow("a Codex client's turn").codexAttachMessage(redact(text), id, caller), DOOR_FAILED)),
       // A person's `!command`, held to the checks a turn of theirs is (the message check for the person named at its
       // attach among them), cut as its words would be, before it runs.
       check: (text, caller) => (sealKey ? attachCheck(deps.store, sealKey, claim.runId, redact(text), refuseHarnessOff, caller, deps.data) : heldDoor(() => heldOrThrow("a Codex client's command").codexAttachCheck(redact(text), caller), CHECK_FAILED)),
