@@ -243,6 +243,18 @@ test('Antigravity: answers that give nothing count together whatever the step, i
   }
 });
 
+for (const [what, finish, parts, answered, limits] of [
+  ["a whole call whose own argument is named as the limit's finish is answered", '"finishReason":"STOP"', [{ functionCall: { name: 'echo', args: { finishReason: 'MAX_TOKENS' } } }], true, 0],
+  ["a call in an answer at its limit is not, however its JSON is spaced", '"finishReason" :  "MAX_TOKENS"', [{ functionCall: { name: 'echo', args: {} } }], false, 1],
+  ["words that quote the limit's finish are answered", '"finishReason":"STOP"', [{ text: '"finishReason":"MAX_TOKENS"' }], true, 0],
+])
+  test(`Antigravity: why an answer finished is read by its place: ${what}`, () => {
+    let told = 0;
+    const read = AGY_STEPS.reads({ tools: [{ functionDeclarations: [{ name: 'echo' }] }] }, () => told++);
+    read(`data: {"candidates":[{"content":{"parts":${JSON.stringify(parts)}},${finish}}]}`);
+    assert.deepEqual([read('data: {"usageMetadata":{}}'), told], [answered, limits]);
+  });
+
 /** An answer with words, cut at its output limit; Antigravity's in a call, for its words alone would end the turn. */
 const CUT = {
   Muse: 'data: {"type":"response.output_text.delta","delta":"x"}\n\nevent: response.incomplete\ndata: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}\n\n',

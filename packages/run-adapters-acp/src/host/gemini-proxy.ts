@@ -226,18 +226,23 @@ const outputAsked = (body: Record<string, unknown>): number | undefined => {
  *  it was open (ProviderPolicy.outputTokensPerSecondMost). */
 export const GEMINI_OUTPUT_TOKENS_PER_SECOND_MOST = 1_000;
 
-/** The parts of one server-sent event's first candidate (its data, JSON), or none. */
-function eventParts(event: string): Record<string, unknown>[] {
+/** One server-sent event's first candidate (its data, JSON), or none. */
+function eventCandidate(event: string): Record<string, unknown> | undefined {
   const data = event.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n");
-  if (!data) return [];
+  if (!data) return undefined;
   let object: unknown;
   try {
     object = JSON.parse(data);
   } catch {
-    return [];
+    return undefined;
   }
   const candidate = isPlain(object) && Array.isArray(object.candidates) ? object.candidates[0] : undefined;
-  const content = isPlain(candidate) ? candidate.content : undefined;
+  return isPlain(candidate) ? candidate : undefined;
+}
+
+/** The parts of one server-sent event's first candidate, or none. */
+function eventParts(event: string, candidate = eventCandidate(event)): Record<string, unknown>[] {
+  const content = candidate?.content;
   return isPlain(content) && Array.isArray(content.parts) ? content.parts.filter(isPlain) : [];
 }
 
@@ -860,11 +865,12 @@ export const AGY_STEPS: StepApi = {
     let lost = false;
     let cut = false;
     return (event) => {
-      for (const part of eventParts(event)) {
+      const candidate = eventCandidate(event);
+      for (const part of eventParts(event, candidate)) {
         if (isPlain(part.functionCall)) given.has(part.functionCall.name) ? (runs = true) : (lost = true);
         else if (part.thought !== true && typeof part.text === "string" && part.text !== "") words = true;
       }
-      if (!cut && /"finishReason": ?"MAX_TOKENS"/.test(event)) {
+      if (!cut && candidate?.finishReason === "MAX_TOKENS") {
         cut = true;
         limit();
       }
