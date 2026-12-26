@@ -11852,6 +11852,7 @@ class Features(_FeaturesRequired, total=False):
     tool_quota_check: bool
     message_check: bool
     run_onepassword: bool
+    empty_run_secrets: bool
     github_operator: bool
     model_login: bool
     model_login_move: bool

@@ -27,12 +27,14 @@ export const RUN_TOKEN_FIELD = "onepassword_token";
 export const RUN_TOKEN_MAX = 4096;
 
 /** `value` as a body gives it, checked as every handed secret is (handed-secret.ts): MIN_SECRET to RUN_TOKEN_MAX
- *  characters of visible ASCII. A problem goes to `issues` at the field, never with the value. */
+ *  characters of visible ASCII. Empty text is taken as no token: on a message it leaves the run with none, on a start
+ *  it is as absent. A problem goes to `issues` at the field, never with the value. */
 export function runTokenOf(value: unknown, issues: InputIssue[]): string | undefined {
   if (typeof value !== "string") {
     issues.push({ field: RUN_TOKEN_FIELD, reason: "wrong_type", message: `${RUN_TOKEN_FIELD} is a 1Password service account token, as text.` });
     return undefined;
   }
+  if (value === "") return value;
   const wrong = handedSecretOf(value, RUN_TOKEN_FIELD, RUN_TOKEN_MAX);
   if (wrong) {
     issues.push(wrong);
