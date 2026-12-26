@@ -25,7 +25,7 @@ import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { heldForClients } from "../store-view.js";
 import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, loweringOf, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
-import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
+import { openRound, piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
 import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
 import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
 import { armBackground, backgroundAlive, type Hands, lookBackground, onBackgroundChange } from "@parcha/agentrun-kernel/kernel";
@@ -1125,6 +1125,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   });
   /** A CLI's turn cut at its question to the person (TurnCut): armed by the call's end, asked for by the next request. */
   const askCut = turnCut();
+  /** This claim's program sent a main request the loop saw: none leaves while the cut is armed, so a call that comes then
+   *  is of the same answer as the question. */
+  let mainAsked = false;
   /** Whether this loop sent the run its output retry (sendOutputRetry): never a second, even when its turn gave no answer. */
   let outputRetrySent = false;
   /** Whether this loop asked the run to go on (sendContinue): never a second time. */
@@ -2827,10 +2830,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // permission that came after it, and the call is never started.
               if (stopAbort.signal.aborted || toolContext.signal?.aborted) return { text: STOPPED_WHILE_WAITING, isError: true };
             }
-            // Another call after a turn-ending one: the turn goes on (TurnCut). A sub-agent's call, or its question, is none
-            // of the main conversation's turn.
+            // Another call after a turn-ending one, where no main request was seen: the turn goes on (TurnCut). A sub-agent's
+            // call, or its question, is none of the main conversation's turn.
             const ofMain = record !== undefined && record.within(toolContext.callId).length === 0;
-            if (ofMain) askCut.disarm();
+            if (ofMain && !mainAsked) askCut.disarm();
             if (record) await record.start(toolContext.callId, tool.name, args ?? {}, tool.replay === "safe", tool.nests);
             try {
               const answer = await sideEffect({
@@ -2868,9 +2871,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // A nesting tool that ended at a refused nested call (a script stopped there) ends refused, as that call did.
               if (record) await record.end(toolContext.callId, stopAbort.signal.aborted ? "interrupted" : answer.refused && answer.isError ? "refused" : answer.isError ? "failed" : "done", answer.text, answer.endsRead && !spec.adapter.answersScript?.(toolContext.callId) ? { ends: answer.endsRead, signal: toolContext.signal } : undefined);
               // A CLI's question to the person (a turn-ending tool's call, answered): its turn is cut at its next request,
-              // as pi's ends here (TurnCut). Any other call's end after it lets the turn go on.
+              // as pi's ends here (TurnCut), once the other calls of the same answer have finished.
               if (ofMain && endsTurn(tool.name) && !answer.isError && !stopAbort.signal.aborted) askCut.arm(toolContext.callId);
-              else if (ofMain) askCut.disarm();
+              else if (ofMain && !mainAsked) askCut.disarm();
               if (marking) observation.toolReturned();
               return answer;
             } catch (error) {
@@ -3016,6 +3019,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                   }
                 }
                 observation.markResult();
+                // The calls that come now are this request's answer's (CliRecord.requested).
+                mainAsked = true;
+                cliRecord?.requested(ticket.turn);
               }
               if (ticket) {
                 booking.requestReady(ticket.turn);
@@ -3197,7 +3203,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           : gateOf;
         const bridgeGate: typeof gateOf = record
           ? async (call, hookContext) => {
-              if (call.conversation === undefined) askCut.disarm();
+              if (call.conversation === undefined && !mainAsked) askCut.disarm();
               // An MCP call is on the record before its gate answers, its start marked parked (once per call id), so its
               // sent mark is committed before it is sent. A fault before the bridge writes its intent leaves no intent: the
               // CLI's re-issue asks again and sends it once. One after the intent is any bridged host tool's: told interrupted,
@@ -3266,7 +3272,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (event.type === "message_taken") return tookNow(event.ids);
           const ofMain = !("conversation" in event) || event.conversation === undefined;
           if (askCut.armed && ofMain && event.type === "text") return;
-          if (askCut.armed && ofMain && event.type === "tool_start") askCut.disarm();
+          if (askCut.armed && ofMain && event.type === "tool_start" && !mainAsked) askCut.disarm();
           record.onEvent(event);
         };
         const ownCalls: OwnCalls | undefined = ownCallsOf(record, unlessSealed);
@@ -3831,7 +3837,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           markOnce("loop.user_message", inputAt);
           await session!.send(spec.input, spec.inputOrigin ? { origin: spec.inputOrigin } : undefined);
         }
-        else if (session!.state === "open_turn") await session!.recover();
+        else if (session!.state === "open_turn") {
+          // The calls the program runs now are of the answer its last claim had. One that asked the person cuts the turn at
+          // its next main request, whichever of the answer's calls ends last.
+          const round = spec.record === "loop" ? openRound(foundEntries as never) : undefined;
+          if (round) {
+            mainAsked = true;
+            cliRecord?.requested(round.request);
+            if (round.asked !== undefined) askCut.arm(round.asked);
+          }
+          await session!.recover();
+        }
         // Read before inputSent: from there to the hold for a first client nothing may wait, or a message placed between the
         // two is steered into a session with no turn, and the hold ends as if none had come.
         const background = spec.hands ? backgroundIn(await entriesOf(gate.journal, root.id, context)) : undefined;
