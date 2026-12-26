@@ -15,7 +15,7 @@
 // per run. Every wait and hold of a run is let go when its channel ends (save-slots.ts does the same for its slots). The
 // runner only copies bytes and calls the Workspace: it reads nothing of them and dials nothing.
 import { ClaimRefused } from "./loop-contract.js";
-import { ChannelClosed } from "./run-channel.js";
+import { ChannelClosed, MAX_FRAME } from "./run-channel.js";
 import { until } from "../until.js";
 import { saveSlots, SAVE_MAX_BYTES, type SaveSlots } from "../web-save.js";
 import type { Pieces, PullPiece } from "../workspace/pieced.js";
@@ -28,6 +28,9 @@ const MIB = 1024 * 1024;
 /** The most bytes one piece carries over the channel: well under its MAX_FRAME (32 MiB). A write of at most this many
  *  bytes crosses as one call, as before. */
 export const PIECE_BYTES = 8 * MIB;
+/** The most bytes one read's answer carries over the channel: its MAX_FRAME, less room for the frame's own words. A read
+ *  of more is made in pieces by the run's process (pieced.ts). */
+export const ANSWER_BYTES = MAX_FRAME - 64 * 1024;
 /** The most bytes one pieced write may have: web_save's cap. */
 export const BIG_WRITE_MAX = SAVE_MAX_BYTES;
 /** How long the runner waits for one piece before the write fails. */
@@ -112,6 +115,7 @@ export function runBigWrites(options: BigWritesOptions = {}): RunBigWrites {
         return { workspace, pieces: piecesOf(workspace) };
       },
       piece,
+      answer: ANSWER_BYTES,
     };
   };
   return {
