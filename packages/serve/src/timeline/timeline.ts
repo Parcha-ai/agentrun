@@ -1666,9 +1666,22 @@ export async function timelineOfYielding(entries: readonly EntryLike[], options:
 export const sameRound = (a: Pick<TimelineEvent, "round" | "conversation_id">, b: Pick<TimelineEvent, "round" | "conversation_id">): boolean =>
   a.round !== undefined && a.round === b.round && a.conversation_id === b.conversation_id;
 
-/** The id of the call a run's turn ended waiting on a person by, or undefined: its last meaningful row is a tool result
- *  whose round holds a successful one for a tool that ends its turn (registerTurnEnding — ask_person is serve's), with
- *  every call of the round answered. The round's last such call is the one named. This is the one rule the view reads a
+/** Where the round of `result` (a call's result row) ends in `rows`: its last row, once each of its calls has a result;
+ *  undefined while one has none. A row the timeline adds to a call's result (its sub-agent's start and end, a sign-in it
+ *  waits for: the result's id with a suffix, or the call's own) is that call's, never something that came after it. */
+export function roundEnd(rows: readonly TimelineEvent[], result: TimelineEvent): number | undefined {
+  const calls = rows.filter((row) => row === result || ((row.kind === "tool_use" || row.kind === "tool_result") && sameRound(row, result)));
+  const results = calls.filter((row) => row.kind === "tool_result");
+  const answered = new Set(results.map((row) => row.tool_use_id));
+  if (calls.some((row) => row.kind === "tool_use" && row.tool_use_id && !answered.has(row.tool_use_id))) return undefined;
+  const added = (row: TimelineEvent) => row.kind !== "tool_use" && row.conversation_id === result.conversation_id
+    && ((row.tool_use_id !== null && answered.has(row.tool_use_id)) || results.some((one) => row.id.startsWith(`${one.id}:`)));
+  return rows.findLastIndex((row) => calls.includes(row) || added(row));
+}
+
+/** The id of the call a run's turn ended waiting on a person by, or undefined: the last successful call of a tool that
+ *  ends its turn (registerTurnEnding — ask_person is serve's), once every call of its round has its result, with nothing
+ *  the model or a person said or did after that round (roundEnd). This is the one rule the view reads a
  *  run `input_required` on a question by (the waiting rows withAsks adds sit right after that round), so the
  *  runner's loop parks on exactly the turn ends the view would call waiting, and the two can never disagree; the id is the
  *  call the park entry names. Truthy when it waits, undefined when it does not. */
@@ -1677,12 +1690,10 @@ export function endedOnTurnEndingTool(entries: readonly EntryLike[]): string | u
   const rows = timelineOf(entries, { settled: false });
   // A person's own command (isPersonShellRow) is no step of the turn's: one run after the turn ended on a person's
   // question leaves it ended there, its question still the person's to answer.
-  const last = rows.findLast((row) => row.kind !== "usage" && row.kind !== "phase" && !isPersonShellRow(row));
-  if (last?.kind !== "tool_result") return undefined;
-  const round = rows.filter((row) => row === last || sameRound(row, last));
-  const answered = new Set(round.flatMap((row) => (row.kind === "tool_result" && row.tool_use_id ? [row.tool_use_id] : [])));
-  if (round.some((row) => row.kind === "tool_use" && row.tool_use_id && !answered.has(row.tool_use_id))) return undefined;
-  return round.findLast((row) => row.kind === "tool_result" && row.tool_name !== null && row.tool_status === "success" && endsTurn(row.tool_name))?.tool_use_id ?? undefined;
+  const asked = rows.findLast((row) => row.kind === "tool_result" && row.tool_name !== null && row.tool_status === "success" && endsTurn(row.tool_name));
+  const end = asked && roundEnd(rows, asked);
+  if (end === undefined || rows.slice(end + 1).some((row) => row.kind !== "usage" && row.kind !== "phase" && !isPersonShellRow(row))) return undefined;
+  return asked?.tool_use_id ?? undefined;
 }
 
 /** A workflow's decision receipt as its run's store keeps it (workflow/decisions.ts's DecisionRow): the fields

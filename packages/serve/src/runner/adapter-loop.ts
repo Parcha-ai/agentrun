@@ -25,7 +25,7 @@ import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { heldForClients } from "../store-view.js";
 import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, loweringOf, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
-import { askedInOpenTurn, piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
+import { openRound, piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
 import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
 import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
 import { armBackground, backgroundAlive, type Hands, lookBackground, onBackgroundChange } from "@parcha/agentrun-kernel/kernel";
@@ -3838,11 +3838,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           await session!.send(spec.input, spec.inputOrigin ? { origin: spec.inputOrigin } : undefined);
         }
         else if (session!.state === "open_turn") {
-          // The turn asked the person before its runner was lost, beside a call still open: cut at its next main request.
-          const asked = spec.record === "loop" ? askedInOpenTurn(foundEntries as never) : undefined;
-          if (asked !== undefined) {
+          // The calls the program runs now are of the answer its last claim had. One that asked the person cuts the turn at
+          // its next main request, whichever of the answer's calls ends last.
+          const round = spec.record === "loop" ? openRound(foundEntries as never) : undefined;
+          if (round) {
             mainAsked = true;
-            askCut.arm(asked);
+            cliRecord?.requested(round.request);
+            if (round.asked !== undefined) askCut.arm(round.asked);
           }
           await session!.recover();
         }

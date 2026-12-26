@@ -257,6 +257,20 @@ export function askedInOpenTurn(entries: readonly EntryLike[]): string | undefin
   return (entries[at]!.data as { callId: string }).callId;
 }
 
+/** The round a CLI's open turn stands in, for the claim that takes the turn over: the program's last main request, by its
+ *  turn in the booking, and the question it already asked (askedInOpenTurn). A question whose runner was gone before its
+ *  end was written has none yet: the program's resume runs it again, and it cuts the turn as it ends (TurnCut). Undefined
+ *  where the record names no request, or something was said after its calls. */
+export function openRound(entries: readonly EntryLike[]): { request: number; asked?: string } | undefined {
+  const requestOf = (entry: EntryLike) => (entry.kind === KINDS.callStart ? (entry.data as { request?: number }).request : undefined);
+  const at = entries.findLastIndex((entry) => requestOf(entry) !== undefined);
+  if (at < 0) return undefined;
+  const request = requestOf(entries[at]!)!;
+  const asked = askedInOpenTurn(entries);
+  if (asked !== undefined) return { request, asked };
+  return entries.slice(at + 1).some((entry) => entry.kind === KINDS.message) ? undefined : { request };
+}
+
 /** A path as a run's rows name it, for a harness working in `cwd`: one under `cwd` by its name there (`hello.md`), any
  *  other as given. */
 const inWorkspace = (cwd: string) => (path: string): string => {

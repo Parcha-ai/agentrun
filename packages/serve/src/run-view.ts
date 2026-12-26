@@ -7,7 +7,7 @@
 // far when the total is unknown) and the served row transforms a view applies to the timeline (the over-cap row, the
 // paused run's waiting row). All read the same rows the timeline renders.
 import { approvalCardDigest } from "./approval-card.js";
-import { type TimelineEvent, FOLDER_SYNC_FAILED, PAID_CALL_REFUSED, chargedTool, isMessageRow, isPersonShellRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, sameRound, scrubUrls } from "./timeline/index.js";
+import { type TimelineEvent, FOLDER_SYNC_FAILED, PAID_CALL_REFUSED, chargedTool, isMessageRow, isPersonShellRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, roundEnd, sameRound, scrubUrls } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
 import { CAP_TOLERANCE, FIT_TOLERANCE, roomRefusal, SPEND_CAP_REACHED } from "./cap.js";
 import { coveringRaise, overCapFigures } from "@parcha/agentrun-kernel/kernel/cap";
@@ -160,19 +160,19 @@ registerLabel(ASK_TOOL, (args) => `${ASKED}${typeof args.question === "string" ?
 registerTurnEnding(ASK_TOOL);
 
 /** The waiting row of each answered `ask_person` call, which the timeline module does not know, after the last row of the
- *  round that asked: the run waits once the round's other calls have their results (endedOnTurnEndingTool), so none shows
+ *  round that asked (roundEnd): the run waits once the round's other calls have their results (endedOnTurnEndingTool), so none shows
  *  while one still runs. The question comes from the call's row, whose label this module registers. The server fed its rows
  *  through this; the store-backed view feeds the same rows through it, so a run waiting on a question reads the same
  *  pending. */
 export function withAsks(rows: readonly TimelineEvent[]): TimelineEvent[] {
   const questions = new Map<string, string>();
   const after = new Map<number, TimelineEvent[]>();
-  for (const [at, row] of rows.entries()) {
-    if (row.kind === "tool_use" && row.tool_name === ASK_TOOL && row.tool_use_id && row.summary?.startsWith(ASKED)) questions.set(row.tool_use_id, row.summary.slice(ASKED.length));
-    if (row.kind !== "tool_result" || row.tool_name !== ASK_TOOL || row.tool_status !== "success") continue;
-    const answered = new Set(rows.flatMap((one) => (one.kind === "tool_result" && one.tool_use_id && sameRound(one, row) ? [one.tool_use_id] : [])));
-    if (rows.some((one) => one.kind === "tool_use" && one.tool_use_id && sameRound(one, row) && !answered.has(one.tool_use_id))) continue;
-    const end = Math.max(at, rows.findLastIndex((one) => (one.kind === "tool_use" || one.kind === "tool_result") && sameRound(one, row)));
+  for (const row of rows) if (row.kind === "tool_use" && row.tool_name === ASK_TOOL && row.tool_use_id && row.summary?.startsWith(ASKED)) questions.set(row.tool_use_id, row.summary.slice(ASKED.length));
+  // One round's questions stand in the order it asked them, whichever call ended first.
+  const askedAt = (result: TimelineEvent) => rows.findIndex((row) => row.kind === "tool_use" && row.tool_use_id === result.tool_use_id);
+  for (const row of rows.filter((one) => one.kind === "tool_result" && one.tool_name === ASK_TOOL && one.tool_status === "success").sort((a, b) => askedAt(a) - askedAt(b))) {
+    const end = roundEnd(rows, row);
+    if (end === undefined) continue;
     const question = questions.get(row.tool_use_id ?? "") || "the agent asked you a question";
     const last = rows[end]!;
     const waiting: TimelineEvent = { ...row, ...(last.seq === undefined ? {} : { seq: last.seq }), id: `${row.id}:waiting`, kind: "waiting", summary: `Waiting for you: ${clip(question, 480)}`, text: clip(question, 2000), tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null };
