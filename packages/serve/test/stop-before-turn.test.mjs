@@ -164,9 +164,9 @@ const CASES = [
     run: "stopped", outcome: "cancelled", fates: { m1: "refused" },
   },
   {
-    name: "a message that is not a person's keeps today's handling: a trigger's, a grade's feedback, one that never reopens",
+    name: "a stop withdraws a trigger's event too; a grade's feedback and one that never reopens keep today's handling",
     steps: [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { steer: "t1", body: { origin: { kind: "trigger", trigger_id: "t" } } }, { steer: "f1", body: { feedback: { round: 1 } } }, { steer: "n1", body: { reopens: false } }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }],
-    run: "running", fates: { m1: "withdrawn", t1: "waiting", f1: "waiting", n1: "waiting" },
+    run: "running", fates: { m1: "withdrawn", t1: "refused", f1: "waiting", n1: "waiting" },
   },
   {
     name: "only a message that never reopens is refused as before when no other message opens the run",

@@ -6,10 +6,10 @@
 // trigger may touch and what each refusal answers with.
 import { ApiError, type InputIssue, unsupported } from "./errors.js";
 import { RUN_EGRESS_OPEN } from "./run-egress.js";
-import { heldEgressOf, message, type MessageMode, modeNotExpected, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, WAITS_ON_A_PERSON } from "./runs-over-store.js";
+import { heldEgressOf, message, type MessageMode, modeNotExpected, modeOf, type RunMoment, takesAs, type RunsStore, refuseCancelled, startRun, type StartDeps, type StartOptions, type SteerCommand, WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { runOfOrigin } from "./store-reads/runs.js";
 import { WITHHELD_MESSAGE } from "./handed-values.js";
-import { RunKeyNeeded, type FiringHooked, type LaunchSealed, RunFinal, type Store } from "./store/index.js";
+import { RunKeyNeeded, type FiringHooked, type LaunchSealed, RunFinal, RunStopped, type Store } from "./store/index.js";
 import type { AgentEntry } from "./agents-store.js";
 import { NATIVE_CAP_UNSUPPORTED, NATIVE_RUN_OVERRIDES_UNSUPPORTED, nativeOf, nativeRunOverrides } from "./native/binding.js";
 import { toldCap } from "./trigger-launch-hook.js";
@@ -21,6 +21,9 @@ import { DEFAULT_HARNESS } from "./harness.js";
 
 /** Why a trigger may not message a run with no cap (server.ts NO_CAP). */
 const NO_CAP = "The run has no spend cap: a trigger only messages a run with one, as every turn it drives is capped.";
+
+/** Why an event reaches a run a person stopped no more: only a message opens it. */
+const STOPPED_EVENT = "This run was stopped. Send it a message to continue it. This event was not sent.";
 
 /** Why a trigger may not message a run on a harness recipe billed to its vendor's plan while not every key it runs on is
  *  saved for that harness (harness-keys.ts): the turn would run as that run does, on its owner's own sign-in, which runs
@@ -203,7 +206,7 @@ export type TriggerTargets = {
   targetIssues(target: Target, options?: { readonly awaitsEvent?: boolean }): Promise<InputIssue[]>;
   targetRefusal(target: Target): Promise<ApiError | undefined>;
   start(target: Extract<Target, { kind: "start_run" }>, input: unknown, origin: RunTrigger, from: MessageOrigin, title: string | undefined, previous: boolean, host?: HostStart): Promise<{ run_id: string }>;
-  message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string; handed?: MessageHanded; expectMode?: MessageMode }): Promise<void | { skipped: string }>;
+  message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string; handed?: MessageHanded; expectMode?: MessageMode }): Promise<void | { skipped: string; reason?: "stopped" }>;
   statusOf(runId: string): Promise<string | null>;
   runOf(key: string): Promise<{ run_id: string } | null>;
 };
@@ -229,7 +232,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
   /** A conversation's event, its message to `run`, the conversation's run (TriggerTargets.message `conversation`): sent as
    *  a person's message is (runs-over-store message, answers "question": a steer, the answer to its question, a
    *  follow-up), from the trigger. A run that has not ended takes it through the trigger's door (store.triggers.message:
-   *  its row and the firing marked sent in one write, within `bound`); one that completed, or that a person stopped, opens
+   *  its row and the firing marked sent in one write, within `bound`); one that completed opens
    *  again with it as a person's follow-up does, the firing marked sent in the reopen's own write (store.runs.reopen
    *  `firing`), so a firing driven again after a stop between the two never opens it twice. */
   /** `run` read again inside its write turn when the delivery names the mode it is sent as (expect_mode): another message
@@ -242,7 +245,17 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     return now;
   }
 
-  async function conversationMessage(run: RunMoment, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, conversation: string, handed?: MessageHanded, expected?: MessageMode): Promise<void | { skipped: string }> {
+  /** An event's message to a run a person stopped: nothing was written (RunStopped, from the store). Skipped,
+   *  never a failure of the trigger's; a host that delivered it is refused in these words (handedMessage). Any other
+   *  failure stands. */
+  function stoppedRefusal(error: unknown, run: RunMoment): { skipped: string; reason: "stopped" } {
+    // A cancel is refused as any cancelled run is, whether or not its end is written.
+    if (error instanceof RunStopped && error.reason === "cancelled") refuseCancelled({ ...run, cancelled: true });
+    if (!(error instanceof RunStopped)) throw error;
+    return { skipped: STOPPED_EVENT, reason: "stopped" };
+  }
+
+  async function conversationMessage(run: RunMoment, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, conversation: string, handed?: MessageHanded, expected?: MessageMode): Promise<void | { skipped: string; reason?: "stopped" }> {
     const steerOnly = expected === "steer" || expected === "answer";
     const triggerId = (from as { trigger_id: string }).trigger_id;
     // Either write reads the conversation again under its trigger's lock: one that no longer reaches the run (its trigger
@@ -253,6 +266,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       const done = await store.triggers.message(firing, run.id, command, bound, handed?.sealed);
       return done && "skipped" in done ? { skipped: done.skipped } : undefined;
     };
+    // A run that ended, or one that waits on its spent key: a message opens it again, by the firing's own write.
+    const opens = (at: RunMoment): boolean => at.terminal || at.waitsOnKey === true;
     // The run as the write turn last read it: what the catch below decides on, since the door it took was read off it.
     let seen = run;
     try {
@@ -267,14 +282,15 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         requestId: key,
         ...(handed?.sealed ? { launchSealed: handed.sealed } : {}),
         ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
-        // A completed run opens again with it (`firing`); a run running takes it through `queue`, whichever door it reaches.
+        // A completed run, or one that waits on its key, opens again with it (`firing`); a run running takes it through `queue`, whichever door it reaches.
         // A steer alone (steerOnly) never opens one again.
-        queue, ...(now.terminal && !steerOnly ? { firing } : {}),
+        queue, ...(opens(now) && !steerOnly ? { firing } : {}),
         ...(steerOnly ? { steerOnly: true } : {}),
       });
       });
       if (sent.skipped !== undefined) return { skipped: sent.skipped };
     } catch (error) {
+      if (error instanceof RunStopped) return stoppedRefusal(error, run);
       if (error instanceof ApiError && error.message === WAITS_ON_A_PERSON) return { skipped: WAITS_ON_A_PERSON };
       if (error instanceof ApiError && error.message === WITHHELD_MESSAGE) return { skipped: WITHHELD_MESSAGE };
       // A run that waits for its caller's own key is none of the install's firings' to open: skipped, once, in the refusal's
@@ -284,9 +300,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // message; a steer alone is refused instead, nothing written. The read is the write turn's (`seen`), never the one
       // before it: a run read completed, opened again since, took the queue's door and may have ended once more.
       if (error instanceof RunFinal && !seen.terminal && steerOnly) throw modeNotExpected("follow_up");
-      if (error instanceof RunFinal && !seen.terminal) {
+      if (error instanceof RunFinal && !opens(seen)) {
         const again = await deps.momentOf(run.id);
-        if (again?.terminal) return conversationMessage(again, input, key, from, bound, conversation, handed, expected);
+        if (again && opens(again)) return conversationMessage(again, input, key, from, bound, conversation, handed, expected);
       }
       throw error;
     }
@@ -416,6 +432,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         if (error instanceof ApiError && error.message === WITHHELD_MESSAGE) return { skipped: WITHHELD_MESSAGE };
         // It ended between its write turn's read and its door: a delivery sent as a steer or an answer is refused as the
         // follow-up it would be now (412 mode_not_expected), nothing written, as a conversation's is.
+        if (error instanceof RunStopped) return stoppedRefusal(error, run);
         if (error instanceof RunFinal && (expected === "steer" || expected === "answer")) throw modeNotExpected("follow_up");
         throw error;
       }

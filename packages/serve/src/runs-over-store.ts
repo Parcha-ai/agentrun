@@ -59,7 +59,7 @@ import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } 
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
 import { type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseLowerCapWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, RunKeyNeeded, lastMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type Relaunch, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, RunKeyNeeded, RunStopped, lastMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type Relaunch, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { CommandReceipt } from "./store/mutation-receipt.js";
 import type { FiringStart } from "./store/store.js";
@@ -132,6 +132,7 @@ function finished(moment: RunMoment): ApiError {
   const status = moment.cancelled ? "cancelled" : moment.terminalKind;
   const why = status === "completed" ? "This run is finished." : `This run ${status === "failed" ? "failed" : "was cancelled"}.`;
   return new ApiError("not_continuable", `${why} Start a new run of the agent.`, {
+    ...(status === "cancelled" ? { details: { reason: status } } : {}),
     next_action: { type: "request", method: "POST", path: `/agents/${moment.agentId}/runs`, caller_supplies: ["input", "Idempotency-Key"] },
   });
 }
@@ -195,8 +196,20 @@ async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "canc
 export async function stop(store: RunsStore, moment: RunMoment, request: EndRequest = {}): Promise<{ stopped: boolean; replayed?: true }> {
   if (moment.importedSource !== undefined) return { stopped: false };
   await refuseSdkStop(store, moment.id);
-  const sent = await sendEnd(store, moment, "stop", request);
-  return { stopped: sent === "written" || sent === "replayed", ...(sent === "replayed" ? { replayed: true as const } : {}) };
+  for (let tries = 1; ; tries++) {
+    // The newest message before the stop's condition is checked (sendEnd): a later one makes the write below write nothing.
+    const after = (await store.commands(moment.id, 0)).findLast((command) => command.kind === "steer")?.id ?? 0;
+    const sent = await sendEnd(store, moment, "stop", request);
+    // A run that waits on its spent key is final, so no command reaches it: the store keeps the stop on it (stopKeyWait),
+    // which judges that itself, since the wait may have begun after `moment` was read.
+    if (sent === "final") {
+      const kept = await store.runs.stopKeyWait(moment.id, request.key === undefined ? {} : { key: request.key }, after);
+      // A message opened it between the two writes: this stop comes after that message, and ends its turn.
+      if (kept === undefined && tries < PAUSE_TRIES) continue;
+      return { stopped: kept === true };
+    }
+    return { stopped: sent === "written" || sent === "replayed", ...(sent === "replayed" ? { replayed: true as const } : {}) };
+  }
 }
 
 /** Cancels the run: one cancel command row, which the run's runner reads and applies (it ends the run cancelled, aborting
@@ -525,7 +538,8 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
   try {
     return await sent();
   } catch (error) {
-    if (!(error instanceof RunFinal)) throw error;
+    // An event's, the store's refusal: the trigger's door words it.
+    if (!(error instanceof RunFinal) || error instanceof RunStopped) throw error;
     if (questionMark !== undefined) throw new CommandRaced(moment.id, command.kind);
     // A message sent as a steer alone (expect_mode steer) never opens again a run that ended since it was read.
     if (steerOnly) throw modeNotExpected("follow_up");
@@ -533,6 +547,8 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
       await store.runs.reopen(moment.id, command, { ...sealedAs("follow_up"), ...(firing ? { firing } : {}) });
       return { reopened: true };
     } catch (again) {
+      // A firing's alone, and the trigger's door words it (stoppedRefusal): sent again it would read as cancelled.
+      if (again instanceof RunStopped) throw again;
       if (again instanceof TurnConflict) throw staleTurn();
       if (again instanceof RunKeyNeeded) throw new ApiError("model_key_required", again.message, { fields: [{ field: "model_key", reason: "missing", message: again.message }] });
       if (!(again instanceof RunFinal)) throw again;

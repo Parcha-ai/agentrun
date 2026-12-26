@@ -12,12 +12,14 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
+import { raw } from "./store-target.mjs";
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
+const { RunStopped } = await import("../dist/store/store.js");
 const { viewOverStore } = await import("../dist/store-view.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 
@@ -152,7 +154,7 @@ async function askRun(t, { tools, personWait, beforeRelease, settled, loopOption
     const now = await server.runs.get(RUN);
     return ["parked", "ended", "failed", "stopped"].includes(now.state) && now.runner === null && now;
   }, "the run's park or end");
-  return { row, server, store, gw, restart, outcomes, polls };
+  return { row, server, store, gw, restart, outcomes, polls, dir };
 }
 
 test("park: a pi run that calls ask_person parks on its question, input_required with the question pending, claim released, one request and no re-run", async (t) => {
@@ -586,12 +588,10 @@ const JOB = "Pick a region.";
  *  or not. */
 const REOPEN_POLLS = 1_000;
 
-/** A run stopped before its first input, then reopened (no runner up meanwhile) by the trigger's message, settled once
- *  the reopen's claim let it go (and `done(server, rows)` holds): its row when it stopped, its row now, the model
- *  requests, each text a claim's session was sent or steered (with the claim's number), and the loop's answers to the
- *  rows. The stop comes while the first claim's install waits; with `early`, before any claim, so it is read before a
- *  spec is asked for. */
-async function stoppedThenReopened(t, { done, outcomes = [], early = false, ...options } = {}) {
+/** A run stopped before its first input, its runner still up: its row, and each text a claim's session was sent or steered
+ *  (with the claim's number). The stop comes while the first claim's install waits; with `early`, before any claim, so it
+ *  is read before a spec is asked for. */
+async function stoppedBeforeFirstInput(t, { outcomes = [], early = false, ...options } = {}) {
   const placed = [];
   const sessionOf = (session, claim) => new Proxy(session, {
     get: (target, key) => {
@@ -602,7 +602,7 @@ async function stoppedThenReopened(t, { done, outcomes = [], early = false, ...o
   });
   let stopSent = early;
   const stop = (s) => sendCommand(s, RUN, { kind: "stop", body: {} });
-  const { row: stopped, server, gw, restart, polls } = await askRun(t, { tools: ["ask_person"], stoppedBeforeInput: true, personOnly: SIGN_IN_ONLY, sessionOf, outcomes, ...(early ? { beforeStart: stop } : {}), ...options, settled: async (s, { installing }) => {
+  const { row: stopped, ...run } = await askRun(t, { tools: ["ask_person"], stoppedBeforeInput: true, personOnly: SIGN_IN_ONLY, sessionOf, outcomes, ...(early ? { beforeStart: stop } : {}), ...options, settled: async (s, { installing }) => {
     const now = await s.runs.get(RUN);
     if (!stopSent && installing) {
       stopSent = true;
@@ -611,9 +611,29 @@ async function stoppedThenReopened(t, { done, outcomes = [], early = false, ...o
     return now.state === "stopped" && now.runner === null && now;
   } });
   assert.deepEqual(placed, [], "nothing was sent before the stop");
+  return { ...run, stopped, placed, outcomes };
+}
+
+/** The trigger's message and the reopen as an older server writes them during a release: its reopen reads no stop. */
+async function olderServerReopen(server, dir) {
+  const sent = await server.runs.reopen(RUN, { kind: "steer", body: { text: TRIGGER_BODY.text, answers: TRIGGER_BODY.answers } });
+  const db = await raw(join(dir, "store.sqlite"));
+  try {
+    assert.equal((await db.run("UPDATE commands SET body = ? WHERE id = ?", JSON.stringify(TRIGGER_BODY), sent.id)).changes, 1);
+  } finally {
+    await db.close();
+  }
+  return sent;
+}
+
+/** A run stopped before its first input, then reopened (no runner up meanwhile) by the trigger's message as an older server
+ *  leaves it, settled once the reopen's claim let it go (and `done(server, rows)` holds): its row when it stopped, its row
+ *  now, the model requests, the texts sent and the loop's answers to the rows. */
+async function stoppedThenReopened(t, { done, ...options } = {}) {
+  const { stopped, server, gw, restart, polls, placed, outcomes, dir } = await stoppedBeforeFirstInput(t, options);
   let trigger;
   await restart(async () => {
-    trigger = await server.runs.reopen(RUN, { kind: "steer", body: TRIGGER_BODY });
+    trigger = await olderServerReopen(server, dir);
   });
   const row = await untilPolls(async () => {
     const now = await server.runs.get(RUN);
@@ -623,6 +643,24 @@ async function stoppedThenReopened(t, { done, outcomes = [], early = false, ...o
   }, "the reopen's claim let the run go", polls, REOPEN_POLLS);
   return { stopped, row, server, gw, placed, outcomes, trigger };
 }
+
+test("a trigger's message does not reopen a run stopped before its first input: nothing written, and a person's message then opens it and is asked once", async (t) => {
+  const PERSON = "Use the cheapest region.";
+  const { stopped, server, gw, restart, placed } = await stoppedBeforeFirstInput(t, { drive: () => undefined });
+  const before = await server.commands(RUN, 0);
+  await assert.rejects(server.runs.reopen(RUN, { kind: "steer", body: TRIGGER_BODY }), (error) => error instanceof RunStopped && error.reason === "stopped");
+  assert.deepEqual(await server.commands(RUN, 0), before, "no command row");
+  assert.deepEqual(await server.runs.get(RUN), stopped, "the run is still at its stop");
+  assert.equal(modelCalls(gw).length, 0, "no model request");
+  await restart(async () => void (await server.runs.reopen(RUN, { kind: "steer", body: { text: PERSON } })));
+  const ended = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.state === "ended" && now.runner === null && now;
+  }, "the person's message runs and the run ends");
+  assert.equal(modelCalls(gw).length, 1, "one model request");
+  assert.equal(placed.filter((one) => one.text.includes(PERSON)).length, 1, JSON.stringify(placed));
+  assert.equal(JSON.stringify(modelCalls(gw)[0].body.messages).split(PERSON).length - 1, 1, "the message is asked once");
+});
 
 test("reopen of a run stopped before its first input, by a trigger's message its session refuses: the run is back at its stop, nothing sent and no model request", async (t) => {
   const { stopped, row, gw, placed, outcomes, trigger } = await stoppedThenReopened(t);

@@ -15,7 +15,7 @@ import { HOST_LOGIN_KEY, type ModelKeyTarget, modelKeyMisfit, modelKeyOf, modelK
 import { MODEL_ACCESS_CODES } from "../model-access.js";
 import { runTokenOf } from "../onepassword/run-token.js";
 import type { StartOptions } from "../runs-over-store.js";
-import { type LaunchSealed, openRunLaunch, type RunMcpAuth, sealRunLaunch, type Store } from "../store/index.js";
+import { type LaunchSealed, openRunLaunch, type RunMcpAuth, RunKeyNeeded, sealRunLaunch, type Store } from "../store/index.js";
 import type { Json } from "../validate.js";
 import { inWorkspace, outsideWorkspace, workspaceNow } from "../workspace-scope.js";
 
@@ -39,7 +39,7 @@ interface LaunchSecretDeps {
   refuseRunOnePassword?(): Promise<void>;
 }
 
-const NEEDS_KEY = "This run was started with on_model_key_spent \"wait\": it spends only its caller's model keys, so send model_key with a message that starts a turn.";
+const NEEDS_KEY = new RunKeyNeeded().message;
 
 export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stopping, sealKey, getEnv, refuseRunOnePassword }: LaunchSecretDeps) {
   /** A run body's launch secrets taken out of it, before anything else reads the body: `mcp_auth`, the credentials a run's

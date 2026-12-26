@@ -31,7 +31,7 @@ import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evid
 import { requireFinalUsage, usageSnapshots } from "../usage-snapshots.js";
 import { AGENT_ATTACHES, AGENT_NAMED_PANES, TRIGGER_HOLDS, USAGE_CUTS, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
-  ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CapFenced, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, ExternalWorkspaceConflict, Fenced, FiringMoved, PaneLimit, PaneLive, PaneStopping, PANE_MAIN, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, RunKeyNeeded, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
+  ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CapFenced, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, ExternalWorkspaceConflict, Fenced, FiringMoved, PaneLimit, PaneLive, PaneStopping, PANE_MAIN, RunFinal, RunPurged, RunStopped, RunnerBelowFloor, RunsMadeFromLeft, RunKeyNeeded, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
   type AttemptDeath, type LivePane, type AttemptFault, type Claim, type Command, type DeviceAdmission, type NewFiring, type FiringChange, type FiringHold, type FiringHooked, type FiringStart, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
   type CommandWrite, type JournalReadOptions, type KeptListing, type LaunchSealedWrite, type RootMarks, type RunBookings, type RunLabels, type ServedJournalReads, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
@@ -41,7 +41,7 @@ import {
   type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type ComputerOwedRow, type OwedPrice, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
   OBSERVATION_MEASUREMENT_PREFIX, type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
   DRAIN_HAND_BACK_HELD_MS, KEPT_PREFIX, RUNNER_ROWS_KEPT_MS, RUNNER_STALE_MS, type RunnerRow, type Runners, tombstoneMetrics,
-  type RenewResult, agentComputerHoldKey, agentComputerRecordKey,
+  type RenewResult, agentComputerHoldKey, agentComputerRecordKey, endedReason, eventsRefused, stopHolds,
 } from "../store.js";
 import { dropToolContent, toolAdmissions } from "../tool-admission.js";
 import { replayRecords } from "../replay-records.js";
@@ -1098,6 +1098,26 @@ function readOnly(tx: Tx): Tx {
   };
 }
 
+/** Whether run `runId`, stopped and idle, is one that waits on its spent key: its launch says so and its newest end has
+ *  the refusal. */
+async function waitsOnKey(tx: Pick<StoreConnection, "get">, d: Dialect, runId: string): Promise<boolean> {
+  if (JSON.parse((await tx.get<{ body: string }>("SELECT body FROM run_launch WHERE run_id = ?", runId))?.body ?? "null")?.on_model_key_spent !== "wait") return false;
+  const kind = d.jsonText(readableJson(d, "record"), ["kind"]);
+  const end = await tx.get<{ record: string }>(`SELECT record FROM pi_entries WHERE run_id = ? AND conversation_id = 1 AND ${kind} = ? ORDER BY id DESC LIMIT 1`, runId, KINDS.end);
+  return end !== undefined && JSON.parse(end.record).data?.modelKeySpent !== undefined;
+}
+
+/** stopHolds over run `runId`'s commands as `tx` reads them. */
+async function stopHeld(tx: Pick<StoreConnection, "all">, runId: string): Promise<boolean> {
+  return stopHolds(await tx.all<{ kind: string; refused: string | null }>("SELECT kind, refused FROM commands WHERE run_id = ? AND kind IN ('stop', 'steer') ORDER BY id", runId));
+}
+
+/** An event's write to run `runId`, under its commands' lock: RunStopped where eventsRefused says so. */
+async function refuseStoppedEvent(tx: Pick<StoreConnection, "all">, runId: string): Promise<void> {
+  const why = eventsRefused(await tx.all<{ kind: string; refused: string | null }>("SELECT kind, refused FROM commands WHERE run_id = ? AND kind IN ('stop', 'steer', 'cancel') ORDER BY id", runId));
+  if (why) throw new RunStopped(runId, why);
+}
+
 /** The Store over `connection`, on whichever database it is (SQLite here, Postgres in postgres/store.ts), on the store's
  *  clock `now` (ms), its identity `where` (Store.where). The opener sets the schema up and checks its version first.
  *  `knows`: the schema version this build knows on that database (Runners.knows). `file`: a SQLite store's database
@@ -1766,6 +1786,7 @@ class SqliteStore implements Store, LeaseStore {
           // As command(): the run row read under the share lock, so a message never lands on a run whose end is in flight
           // or written, where it would wait untaken; a final run takes none (RunFinal) and the firing stays as it was.
           await lockCommandsOf(tx, runId);
+          await refuseStoppedEvent(tx, runId);
           const row = await tx.get<{ id: number }>(`INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND state NOT IN (${FINAL_SQL})${d.shareLock} RETURNING id`, command.kind, json(command.body), at, runId);
           if (!row) throw new RunFinal(runId);
           await this.#waitForNewRunner(tx, runId, { kind: command.kind, body: command.body });
@@ -2646,6 +2667,8 @@ class SqliteStore implements Store, LeaseStore {
           await d.lockRow(tx, "runs", "id", runId, "update");
           const head = await readUsageHead(tx, runId);
           await refuseMovedOn(tx, runId, afterMessageId);
+          // A stop or cancel since the event was read holds: no trigger's message opens the run.
+          if (firing || (body as { origin?: { trigger_id?: string } } | null)?.origin?.trigger_id) await refuseStoppedEvent(tx, runId);
           // The one door every reopen goes through, a grade's, a trigger's and an attached client's with a message's.
           if (!launchSealed && JSON.parse((await tx.get<{ body: string }>("SELECT body FROM run_launch WHERE run_id = ?", runId))?.body ?? "null")?.on_model_key_spent === "wait") throw new RunKeyNeeded();
           // Only the grading service supplies feedbackEpoch. Its steer continues the
@@ -2704,6 +2727,23 @@ class SqliteStore implements Store, LeaseStore {
           // The run-change feed (runs_changed) records a move of the state or the runner, and the state stays stopped: the
           // change is written here, so the follower reads the run again and tells its end (run.ended) as any cancel's.
           // On Postgres under the lock that trigger takes, so the feed's seq still follows commit order.
+          if (d.name === "postgres") await tx.run("SELECT pg_advisory_xact_lock(hashtext(current_schema() || '.run_changes'))");
+          await tx.run("INSERT INTO run_changes (run_id, state, ended_at, epoch, runner) SELECT id, state, ended_at, epoch, runner FROM runs WHERE id = ?", runId);
+          return true;
+        });
+      },
+      stopKeyWait: async (runId, body, after) => {
+        return await db.transaction(async (tx) => {
+          // Under the command lock a reopen takes, so a message's opening is wholly before this or after it.
+          await lockCommandsOf(tx, runId);
+          // The run under way again reads as moved; any other that waits on no key has nothing to keep a stop on.
+          if (!(await tx.get(`SELECT 1 FROM runs WHERE id = ? AND ${idleStoppedTurn}`, runId))) return (await tx.get("SELECT 1 FROM runs WHERE id = ? AND state IN ('queued', 'running', 'parked')", runId)) ? undefined : false;
+          if (!(await waitsOnKey(tx, d, runId))) return false;
+          if (await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'steer' AND id > ?", runId, after)) return undefined;
+          if (await stopHeld(tx, runId)) return true;
+          const written = now();
+          await tx.run("INSERT INTO commands (run_id, kind, body, created_at, taken_at, refused) VALUES (?, 'stop', ?, ?, ?, ?)", runId, json(body), written, written, endedReason("stopped"));
+          // As cancelStopped's: the row's state does not move, so the change the followers read it again by is written here.
           if (d.name === "postgres") await tx.run("SELECT pg_advisory_xact_lock(hashtext(current_schema() || '.run_changes'))");
           await tx.run("INSERT INTO run_changes (run_id, state, ended_at, epoch, runner) SELECT id, state, ended_at, epoch, runner FROM runs WHERE id = ?", runId);
           return true;

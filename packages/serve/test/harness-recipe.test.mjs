@@ -2014,6 +2014,7 @@ test("reopening a queued stop on the owner's sign-in never sends the stopped lau
   const { commitWrites } = await import("@earendil-works/pi-durable/testing");
   const { RECIPE_TURN_PERSON_ONLY } = await import("../dist/harness-keys.js");
   const { sendCommand } = await import("../dist/runner/commands.js");
+  const { RunFinal } = await import("../dist/store/store.js");
   const { journalEntries } = await import("../dist/runner/journal-reader.js");
   const { raw } = await import("./store-target.mjs");
   const { until } = await import("./runner-support.mjs");
@@ -2109,11 +2110,25 @@ test("reopening a queued stop on the owner's sign-in never sends the stopped lau
       assert.deepEqual([run.state, run.outcome], ["stopped", "stopped"]);
     });
     for (const [layout, runs] of Object.entries({ fresh, old })) {
-      await t.test(`${layout} layout, a refused trigger sends no request and restores the stop`, async () => {
-        const { row, run, messages } = await commandAndRequests(runs.trigger, TRIGGER_MESSAGE);
-        assert.equal(row?.refused, RECIPE_TURN_PERSON_ONLY, JSON.stringify(row));
-        assert.deepEqual(messages, [], "the refused reopen sent no request to the vendor");
-        assert.deepEqual([run.state, run.outcome], ["stopped", "stopped"]);
+      // The fresh layout's stop is a command on the run, which holds it shut to a trigger's message. The old layout's is
+      // its end alone: the message is written, and refused in the sign-in's words.
+      await t.test(layout === "fresh" ? "fresh layout, a trigger's message does not reopen the stopped run: nothing written, claimed or sent" : "old layout, a refused trigger sends no request and restores the stop", async () => {
+        if (layout === "old") {
+          const { row, run, messages } = await commandAndRequests(runs.trigger, TRIGGER_MESSAGE);
+          assert.equal(row?.refused, RECIPE_TURN_PERSON_ONLY, JSON.stringify(row));
+          assert.deepEqual(messages, [], "the refused reopen sent no request to the vendor");
+          assert.deepEqual([run.state, run.outcome], ["stopped", "stopped"]);
+          return;
+        }
+        const written = async () => (await store.commands(runs.trigger, 0)).length;
+        const claimed = async () => (await store.runAttempts.forRun(runs.trigger)).length;
+        const [commands, claims, heard] = [await written(), await claimed(), origin.messages().length];
+        await assert.rejects(store.runs.reopen(runs.trigger, { kind: "steer", body: TRIGGER_MESSAGE }), (error) => error instanceof RunFinal && error.reason === "stopped");
+        const beats = runner.beats();
+        await until(() => runner.beats() >= beats + 10, "the runner looked again");
+        const run = await store.runs.get(runs.trigger);
+        assert.deepEqual([await written(), await claimed(), origin.messages().length], [commands, claims, heard]);
+        assert.deepEqual([run.state, run.outcome, run.runner], ["stopped", "stopped", null]);
       });
       await t.test(`${layout} layout, an owner follow-up starts one combined turn`, async () => {
         const { row, run, messages } = await commandAndRequests(runs.owner, { text: ownerText, answers: true });
