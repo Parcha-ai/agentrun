@@ -67,6 +67,9 @@ test("a wrong file's reason is rebuilt from its fault and field alone, and a sto
   for (const field of ["https://x.example", "a b", "", 7, "x".repeat(65)]) {
     assert.ok(mediaRunError({ kind: "input_file", why: "form", field }).message.startsWith("An input of this call "), String(field));
   }
+  // media.upload takes no asset, so its sentence and an unreadable file's (either call's) name none.
+  assert.match(mediaRunError({ kind: "input_file", why: "form" }).message, /asset/);
+  for (const why of ["upload_form", "unreadable"]) assert.doesNotMatch(mediaRunError({ kind: "input_file", why }).message, /asset/);
   for (const why of [undefined, "constructor", "private words"]) assert.equal(mediaRunError({ kind: "input_file", why }), undefined);
 });
 

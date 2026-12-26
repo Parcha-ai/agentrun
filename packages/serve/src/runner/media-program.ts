@@ -166,7 +166,7 @@ function callOf(index: number, kind: MediaKind, args: unknown): MediaCall {
   if (index > MEDIA_MAX_CALLS) throw new MediaProblem({ kind: "call_limit", limit: MEDIA_MAX_CALLS, finished: index - 1 });
   bounded(args, true);
   // An upload's one argument is its file, so a wrong one is told as a file.
-  const invalid = () => new MediaProblem(kind === "upload" ? { kind: "input_file", why: "form" } : { kind: "arguments" });
+  const invalid = () => new MediaProblem(kind === "upload" ? { kind: "input_file", why: "upload_form" } : { kind: "arguments" });
   if (!checks.get(kind)?.args.Check(args)) throw invalid();
   if (kind === "upload" && typeof args === "string") {
     const url = URL.parse(args);

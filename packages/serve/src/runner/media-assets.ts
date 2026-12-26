@@ -47,7 +47,7 @@ function https(value: string): boolean {
 }
 
 // Inline arguments have not gone through the upload binding's shape check.
-function source(v: unknown): MediaSource {
+function source(v: unknown, otherwise: InputFileFault = "form"): MediaSource {
   if (typeof v === "string" && https(v)) return v;
   if (object(v)) {
     const keys = Object.keys(v);
@@ -61,7 +61,7 @@ function source(v: unknown): MediaSource {
       return { run_id: v.run_id, path: v.path };
     }
   }
-  throw badFile("form");
+  throw badFile(otherwise);
 }
 
 /** Whose fault a public address's failed download is: the caller's when the download refused it (not public, a redirect,
@@ -280,8 +280,9 @@ export function mediaAssets(deps: Dependencies) {
         signal: AbortSignal.any([signal, AbortSignal.timeout(SAVE_TIMEOUT_MS)]),
       });
       if (file.bytes) return { bytes: file.bytes, mime: file.contentType };
-      // The address answered, and with no file.
-      throw badFile("unreadable");
+      // The address answered, and with no file. A 4xx is about the address; too many requests, a time out and a 5xx are its
+      // host's for now, so the file may be good.
+      if (file.status >= 400 && file.status < 500 && ![408, 425, 429].includes(file.status)) throw badFile("unreadable");
     } catch (error) {
       signal.throwIfAborted();
       // A source the resolver named as the caller's (a disk path a media run cannot read) keeps its own reason.
@@ -328,7 +329,7 @@ export function mediaAssets(deps: Dependencies) {
 
   return {
     async upload(ref: MediaSource) {
-      return handle((await prepare(source(ref))).pin);
+      return handle((await prepare(source(ref, "upload_form"))).pin);
     },
 
     async stage(input: Record<string, JsonValue>, inputSchema: unknown) {

@@ -162,8 +162,10 @@ test("a public address that can't be used ends by name, and a connection that fa
   const missing = { ...deps, guard: { ...deps.guard, lookup: async () => { throw Object.assign(new Error("getaddrinfo"), { code: "ENOTFOUND" }); } } };
   await assert.rejects(mediaAssets(missing).stage({ image_url: publicUrl }, schema), fault("unreadable", "image_url"));
   assert.equal(dialled, false);
-  deps.guard.fetchImpl = async () => new Response("gone", { status: 404 });
-  await assert.rejects(mediaAssets(deps).upload(publicUrl), fault("unreadable"));
+  for (const status of [401, 403, 404, 410]) {
+    deps.guard.fetchImpl = async () => new Response("gone", { status });
+    await assert.rejects(mediaAssets(deps).upload(publicUrl), fault("unreadable"), String(status));
+  }
   deps.guard.fetchImpl = async () => new Response(PNG, { headers: { "content-length": String(50 * 1024 * 1024 + 1) } });
   await assert.rejects(mediaAssets(deps).upload(publicUrl), fault("too_large"));
   deps.guard.fetchImpl = async () => new Response("plain text", { headers: { "content-type": mime } });
@@ -171,6 +173,11 @@ test("a public address that can't be used ends by name, and a connection that fa
   // A connection that failed may be this server's: it keeps no kind, so it stays ours to look at.
   deps.guard.fetchImpl = async () => { throw new TypeError("fetch failed"); };
   await assert.rejects(mediaAssets(deps).upload(publicUrl), (error) => error.reason === undefined && /Cannot read this media source/.test(error.message));
+  // An address whose host can't answer for now says nothing of the file: no kind, so it never reads as a wrong input.
+  for (const status of [408, 425, 429, 500, 503, 504]) {
+    deps.guard.fetchImpl = async () => new Response("later", { status });
+    await assert.rejects(mediaAssets(deps).upload(publicUrl), (error) => error.reason === undefined && /Cannot read this media source/.test(error.message), String(status));
+  }
   assert.deepEqual([calls, deps.pins], [[], []]);
 });
 

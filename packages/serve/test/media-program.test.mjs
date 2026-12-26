@@ -102,6 +102,19 @@ for (const [language, code] of Object.entries(chain)) {
     assert.deepEqual(await runMediaProgram(program, records, signal), { status: "complete", value: file });
   });
 
+  test(`${language} takes each form an upload's refusal names, and refuses an asset by that sentence`, async () => {
+    const upload = (args) => pending({ language, code: `return await media.upload(${JSON.stringify(args)})` });
+    for (const args of [{ file_id: "a" }, { attachment_id: "a" }, { context_path: "a/b.png" }, { run_id: "a", path: "b.png" }, "https://example.org/a.png"]) {
+      assert.deepEqual((await upload(args)).args, args);
+    }
+    await assert.rejects(upload(photo), (error) => {
+      assert.deepEqual(error.reason, { kind: "input_file", why: "upload_form" });
+      assert.match(error.message, /\{ file_id \}, \{ attachment_id \}, \{ context_path \} or \{ run_id, path \}, or as a public https:\/\/ address/);
+      assert.doesNotMatch(error.message, /asset/);
+      return true;
+    });
+  });
+
   test(`${language} accepts an HTTPS source string and a script with zero effects`, async () => {
     const url = "https://example.org/image.png";
     assert.equal((await pending({ language, code: `return await media.upload("${url}")` })).args, url);

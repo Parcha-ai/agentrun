@@ -6,11 +6,11 @@ import { falModelIdIssue } from "../fal-gateway-models.js";
 export const MEDIA_FAILED = "media_failed";
 /** The most media calls one program makes, each list, search, upload, run and save counted as one. */
 export const MEDIA_MAX_CALLS = 64;
-/** What was wrong with a file the caller gave: not in an accepted form (`form`), not an asset of this run's as a call
- *  returned it (`asset`), not there or not open to this run (`unreadable`), larger than an input may be (`too_large`), no
- *  media file (`type`), another file than the run first read (`changed`), one file too many for a call (`too_many`), or
- *  given where the model's schema takes none (`undeclared`). */
-export type InputFileFault = "form" | "asset" | "unreadable" | "too_large" | "type" | "changed" | "too_many" | "undeclared";
+/** What was wrong with a file the caller gave: not in an accepted form (`form`; `upload_form` for media.upload, which
+ *  takes no asset), not an asset of this run's as a call returned it (`asset`), not there or not open to this run
+ *  (`unreadable`), larger than an input may be (`too_large`), no media file (`type`), another file than the run first read
+ *  (`changed`), one file too many for a call (`too_many`), or given where the model's schema takes none (`undeclared`). */
+export type InputFileFault = "form" | "upload_form" | "asset" | "unreadable" | "too_large" | "type" | "changed" | "too_many" | "undeclared";
 /** The most input files one media call takes, and the most MiB each may be. */
 export const INPUT_FILES_MAX = 20;
 export const INPUT_FILE_MIB = 50;
@@ -113,9 +113,11 @@ export function mediaFailureCause(reason: MediaFailure): "setup" | "limit" | "pl
 /** A stored model id as its sentence names it: the id where it reads as one, else none. */
 const modelNamed = (model: unknown): string | undefined => typeof model === "string" && falModelIdIssue(model) === undefined ? model : undefined;
 
-const FILE_FORMS = " Give a file as { file_id }, { attachment_id }, { context_path } or { run_id, path }, as the asset a media call returned, or as a public https:// address with no sign-in and no redirect.";
+// The forms every call takes. media.upload makes an asset and takes none, so the asset is named for the other calls alone.
+const FILE_FORMS = " Give a file as { file_id }, { attachment_id }, { context_path } or { run_id, path }, or as a public https:// address with no sign-in and no redirect.";
 const INPUT_FILE_SAID: Record<InputFileFault, (file: string) => string> = {
-  form: (file) => `${file} is empty or not in a form a media call takes.${FILE_FORMS}`,
+  form: (file) => `${file} is empty or not in a form a media call takes.${FILE_FORMS} An asset a media call returned is taken too, whole.`,
+  upload_form: () => `The file given to media.upload is empty or not in a form it takes.${FILE_FORMS}`,
   asset: (file) => `${file} is not an asset of this run, or was modified. Pass the whole asset as the media call returned it.`,
   unreadable: (file) => `${file} could not be read: it does not exist, this run may not open it, or its address is not public or redirects.${FILE_FORMS}`,
   too_large: (file) => `${file} is larger than ${INPUT_FILE_MIB} MiB, the most an input file may be. Give a smaller file.`,
