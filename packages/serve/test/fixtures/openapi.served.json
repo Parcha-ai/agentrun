@@ -63249,7 +63249,7 @@
                   },
                   "handed_to": {
                     "type": "string",
-                    "description": "A run still going that was handed the sign-in (signins/1)."
+                    "description": "A run that was handed the sign-in (signins/1): one still running, or one that ended or parked within the browser vendor's settle window."
                   }
                 }
               },
