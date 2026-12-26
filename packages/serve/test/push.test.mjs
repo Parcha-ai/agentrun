@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Push } from "../dist/push.js";
+import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 import { raw } from "./store-target.mjs";
 import { builtConsole, call, client, cookieOf, FAUX, follow, scratch, serve } from "./support.mjs";
 
@@ -271,6 +273,29 @@ test("a server closed while the push service has a message: answered in time it 
   delay = 0;
   await start();
   await until(() => push.messages().length === 3, "sent by the next server");
+});
+
+test("a question that reads as gone in a closing server is asked for again by the next", { timeout: 30_000 }, async (t) => {
+  const push = await expo(t);
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
+  const server = () => new Push(store, Buffer.alloc(32, 1), () => undefined, { enabled: true, target: push.url, secretOf: () => "made-up" });
+  const first = server();
+  await first.register("owner", DEVICE, { platform: "android", token: TOKEN });
+  let answer;
+  const asked = new Promise((reading) => first.start(() => new Promise((resolve) => ((answer = resolve), reading()))));
+  assert.equal(await first.emit({ run_id: "run-1", pending: { kind: "question" } }, { kind: "question" }, "one"), "queued");
+  await asked;
+  const closing = first.close();
+  answer(undefined);
+  await closing;
+  assert.deepEqual(push.messages(), []);
+
+  const second = server();
+  t.after(() => second.close());
+  second.start(async () => ({ marker: "one", askedAt: new Date().toISOString() }));
+  await until(() => push.messages().length === 1, "the next server tells it", 5_000);
 });
 
 test("a server token given another value, under the same id, silences the devices the old one registered", { timeout: 120_000 }, async (t) => {

@@ -304,9 +304,9 @@ export class Push {
       // No answer (the network, the bound, or one that is no JSON), or a read that failed: tried again.
       outcome = { retry: (error as Error).name === "TimeoutError" ? `no answer in ${TIMEOUT_MS / 1000} s` : `failed: ${(error as { cause?: { code?: string } }).cause?.code ?? (error as Error).name}` };
     }
-    // Cut by close(), which lets the claim go: the next server sends it. One the push service answered is written below, or
-    // the next server would tell the same person again.
-    if (this.closed && "retry" in outcome) return void (await this.store.channels.release(PUSH_CHANNEL, [claim]));
+    // Cut by close(), which lets the claim go: the next server looks at it anew. One the push service has taken is written
+    // below, or the next server would tell the same person again.
+    if (this.closed && !("sent" in outcome)) return void (await this.store.channels.release(PUSH_CHANNEL, [claim]));
     const attempts = post.attempts + 1;
     const wait = "retry" in outcome ? this.retryMs[attempts - 1] : undefined;
     const delay = wait === undefined ? undefined : Math.round(wait * (0.8 + 0.4 * Math.random()));
