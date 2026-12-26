@@ -25,7 +25,7 @@ import { openSqliteStore } from "../dist/store/index.js";
 import { schemaProblems } from "./schema-support.mjs";
 import { KEY as MONID_KEY } from "./fixtures/faux-monid.mjs";
 import { REQUESTS_ENV, notedRequests, rolesOf } from "./fixtures/faux-requests.mjs";
-import { agent, call, cookieOf, follow, retried, runDir, scratch, serve, withEnv } from "./support.mjs";
+import { agent, call, cookieOf, follow, journalOf, retried, runDir, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
 const fixture = (name) => new URL(`./fixtures/${name}`, import.meta.url).pathname;
@@ -1019,68 +1019,86 @@ test("a long message that declines a waiting call reaches the model whole: all 5
   assert.ok(final.endsWith(`Reason: ${long}`), `the model got ${final.length} characters, ending ${JSON.stringify(final.slice(-40))}`);
 });
 
-// SKIP (follow-up #2372): a stop that lands after an allow is the stop work's: the pi run's own rows read "Not run: the run was
-// stopped while it waited" where this case wants "Held for your approval", whatever the CLI harness does
-test.skip("a stop or a cancel that lands after an answer, before the run's process acts on it, wins: nothing runs, nothing resumes, the row says withdrawn, and the record keeps the answer it superseded", { timeout: 240_000 }, async (t) => {
+/** Each case of the race below: who answers how, on which harness, and what ends the run after it. */
+const OVERTAKEN = [
+  { name: "allow, then stop, on pi", id: "allow-stop", harness: "pi", answered: "approve", end: "stop" },
+  { name: "a message that declines, then stop, on pi", id: "decline-stop", harness: "pi", answered: "deny", note: "never mind, skip it", end: "stop" },
+  { name: "allow, then cancel, on codex", id: "allow-cancel", harness: "codex", answered: "approve", end: "cancel" },
+];
+// The race is made with no clock: the server that takes the answer and the stop has no runner, so both wait in the store, in
+// the order they were sent, until the test starts the runner that claims the run.
+for (const { name, id, harness, answered, note, end } of OVERTAKEN) test(`a stop or a cancel that lands after an answer, before a runner takes the run, wins (${name}): nothing runs, nothing resumes, the rows say it did not run, and the store keeps the answer it overtook`, { timeout: 120_000 }, async (t) => {
+  const said = end === "stop" ? "stopped" : "cancelled";
   const dialled = await network(t);
+  const requests = join(await scratch(t), "requests.jsonl");
+  withEnv(t, { [REQUESTS_ENV]: requests });
   const first = await serve(t, GATE);
   await owner(first);
   assert.equal((await first.api("PUT", "/settings/tools", { web_fetch: { permission: "ask" } })).status, 200);
-  const cases = [["allow-stop", "pi"], ["decline-stop", "pi"], ["allow-cancel", "codex"]];
-  const runs = {};
-  for (const [name, harness] of cases) {
-    const runId = await fetching(first.api, `race-${name}`, harness);
-    runs[name] = { runId, approval: (await parked(first.api, runId)).view.pending.id };
-  }
-  // A restart leaves each parked run with no process: an answer starts one, which takes far longer than the next request.
-  await first.close();
-  const again = await serve(t, { ...GATE, data: first.data, openSetup: false });
+  const runId = await fetching(first.api, `race-${id}`, harness);
+  const held = await parked(first.api, runId);
+  const [approval, callId] = [held.view.pending.id, callOf(held)];
+  await first.stop();
+
+  const again = await serve(t, { ...GATE, data: first.data, openSetup: false, runner: false });
   const answer = await ownerAgain(again);
   const { api } = again;
-  const timeline = async (runId) => (await api("GET", `/runs/${runId}/timeline`)).body.rows;
-  const meta = async (runId) => JSON.parse(await readFile(join(runDir(first.data, runId), "serve.json"), "utf8"));
+  const store = await openSqliteStore({ dataDir: first.data, role: "runner" });
+  t.after(() => store.close());
+  // The model turns the run's journal holds, on either harness (the noted requests are pi's alone).
+  const turns = () => journalOf(first.data, runId).filter((entry) => /^(runner|faux)\.request$/.test(entry.kind)).length;
+  const before = { turns: turns(), requests: notedRequests(requests).length, claims: (await attemptsOf(again, [{ runId }]))[runId].length };
+  assert.ok(before.turns > 0, "the turn that made the call is counted");
 
-  // (a) allow, then stop at once.
-  const a = runs["allow-stop"];
-  assert.equal((await answer(a.runId, a.approval, { decision: "allow" })).status, 204);
-  const stopA = await api("POST", `/runs/${a.runId}/stop`, {});
-  assert.equal(stopA.body.stopped, true, JSON.stringify(stopA.body));
-  // (b) a message that declines the call, then stop at once.
-  const b = runs["decline-stop"];
-  assert.equal((await api("POST", `/runs/${b.runId}/messages`, { content: "never mind, skip it" })).status, 202);
-  const stopB = await api("POST", `/runs/${b.runId}/stop`, {});
-  assert.equal(stopB.body.stopped, true, JSON.stringify(stopB.body));
-  // (c) allow, then cancel at once.
-  const c = runs["allow-cancel"];
-  assert.equal((await answer(c.runId, c.approval, { decision: "allow" })).status, 204);
-  assert.equal((await api("POST", `/runs/${c.runId}/cancel`)).status, 202);
-  await follow(api, c.runId, ["cancelled"], { deadlineMs: 30_000 });
+  if (note) assert.equal((await api("POST", `/runs/${runId}/messages`, { content: note })).status, 202);
+  else assert.equal((await answer(runId, approval, { decision: "allow" })).status, 204);
+  const ending = await api("POST", `/runs/${runId}/${end}`, {});
+  assert.equal(ending.status, end === "stop" ? 200 : 202, JSON.stringify(ending.body));
+  // Both are in the store, the answer first, and no runner has taken either.
+  const sent = await store.commands(runId, 0);
+  assert.deepEqual(sent.map((row) => [row.kind, row.takenAt, row.refused]), [[answered, null, null], [end, null, null]], "the answer, then what ends the run, neither taken");
+  assert.equal(sent[0].body.approval, approval, "the answer names the call");
+  const waiting = await store.runs.get(runId);
+  assert.deepEqual([waiting.state, waiting.runner], ["parked", null], "no runner has the run");
 
-  // Long enough for each run's process to come up and act, had the answer stood.
-  await sleep(8_000);
-  for (const [name, { runId, approval }] of Object.entries(runs)) {
-    const rows = await timeline(runId);
-    assert.equal(rows.filter((row) => row.kind === "user_message").length, 1, `${name}: no resume turn`);
-    assert.deepEqual(resumeRows(rows), [], `${name}: no resume`);
-    assert.match(rows.find((row) => row.kind === "tool_approval_requested").summary, /^Withdrawn when the run was (stopped|cancelled)/, name);
-    const ended = name.endsWith("cancel") ? "cancelled" : "stopped";
-    ownRowsSay(rows, rows.find((row) => row.kind === "tool_approval_requested").tool_use_id, name.startsWith("allow") ? `Allowed, then the run was ${ended}: no result of it reached the model` : `Not run: the run was ${ended} while it waited`, name);
-    const kept = (await meta(runId)).approvals[approval];
-    assert.equal(kept.decision, name.endsWith("cancel") ? "canceled" : "withdrawn", name);
-    assert.equal(kept.superseded?.decision, name.startsWith("allow") ? "allow" : "deny", `${name}: the record keeps the answer it superseded`);
-    if (name === "decline-stop") {
-      // Nothing a person typed vanishes: the row says their words were not sent, and the record keeps them whole.
-      const row = rows.find((r) => r.kind === "tool_approval_requested");
-      assert.match(row.text, /Not sent: the run was stopped\. Your message: never mind, skip it/, "the row says the message was not sent");
-      assert.equal(kept.superseded.note, "never mind, skip it", "the record keeps the message whole");
-    }
-    assert.equal((await answer(runId, approval, { decision: "allow" })).status, 409, `${name}: a later answer`);
-  }
-  for (const name of ["allow-stop", "decline-stop"]) {
-    const view = (await api("GET", `/runs/${runs[name].runId}`)).body;
-    assert.deepEqual([view.status, view.state, view.pending], ["input_required", "idle", { kind: "stopped" }], `${name}: stopped`);
-  }
-  assert.deepEqual(await dialled(), [], "no call ran");
+  // The runner's own word that it is done with the run: the view reads stopped from the stop's row alone, before any runner
+  // has acted, so the view is no sign that the answer was not acted on.
+  const { promise: released, resolve: letGo } = Promise.withResolvers();
+  const stopRunner = await startInProcessRunner(first.data, { ...GATE, mcpOwn: again.own, serverFacts: again.serverFacts, onEvent: (event) => event.type === "released" && event.runId === runId && letGo(event) });
+  let closed;
+  const closeRunner = () => (closed ??= stopRunner());
+  t.after(closeRunner);
+  const release = await released;
+  await closeRunner();
+
+  // 1. The call never ran. 2. The run did not go on: one claim, which asked the model nothing and ended it.
+  assert.deepEqual(await dialled(), [], "the page is never fetched");
+  assert.equal(release.end, "stopped", "the runner ended the run on what overtook the answer");
+  const view = (await api("GET", `/runs/${runId}`)).body;
+  assert.deepEqual([view.status, view.state, view.pending], end === "stop" ? ["input_required", "idle", { kind: "stopped" }] : ["cancelled", "idle", null], said);
+  assert.equal(turns(), before.turns, "no new model turn");
+  const noted = notedRequests(requests);
+  assert.equal(noted.length, before.requests, `no new model request: ${rolesOf(noted)}`);
+  assert.equal((await attemptsOf(again, [{ runId }]))[runId].length, before.claims + 1, "one claim took both rows");
+  // 3. The rows say so.
+  const { rows } = (await api("GET", `/runs/${runId}/timeline`)).body;
+  assert.equal(rows.filter((row) => row.kind === "user_message").length, 1, "no resume turn");
+  assert.deepEqual(resumeRows(rows), [], "no resume");
+  assert.match(rows.find((row) => row.kind === "tool_approval_requested").summary, new RegExp(`^Withdrawn when the run was ${said}: web_fetch`));
+  ownRowsSay(rows, callId, `Not run: the run was ${said} while it waited`, said);
+  // 4. The store keeps the person's answer whole, refused because of the end, and the end after it, taken.
+  const kept = await store.commands(runId, 0);
+  assert.deepEqual(kept.map((row) => [row.id, row.kind, row.body, row.refused]), [
+    [sent[0].id, answered, sent[0].body, "the run was stopped before this command was taken"],
+    [sent[1].id, end, sent[1].body, null],
+  ], "the answer, refused, then what overtook it");
+  assert.ok(kept[1].takenAt !== null, `the ${end} was taken`);
+  if (note) assert.equal(kept[0].body.note, note, "the message is kept whole");
+  const decision = end === "stop" ? "withdrawn" : "canceled";
+  const answers = journalOf(first.data, runId).filter((entry) => entry.kind === "agentrun.answer");
+  assert.deepEqual(answers.map((entry) => [entry.data.approved, entry.data.decision]), [[false, decision]], "the journal's one answer to the call is the end's");
+  const late = await answer(runId, approval, { decision: "allow" });
+  assert.deepEqual([late.status, late.body.error.details], [409, { reason: "already_answered", decision }], "a later answer");
 });
 
 test("a stop or a cancel cuts an approved call in flight: the tool sees the abort (monid is asked to stop the run), its result never reaches the model, and the row says withdrawn", { timeout: 150_000, skip: "MONEY: waits on the runner cutting an approved paid call in flight on a stop and booking it exactly once (gate-reds-1)" }, async (t) => {
