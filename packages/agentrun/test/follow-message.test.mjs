@@ -1,7 +1,8 @@
 // `runs message --wait` and `runs wait --message` against a server that takes a follow-up (202) but goes on answering
 // the ended run, its old answer final, for its first reads after it, before the follow-up's turn starts: each prints the
 // new turn's answer, never the old one. Also the turn that waits on a person, --timeout, and `runs wait` and
-// `runs message` without the new flags, as they were.
+// `runs message` without the new flags, as they were. And `runs message` against a server that refuses the message for
+// now (`retryable: true`) or closes the connection before its answer: the same message is sent again, and taken once.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
@@ -49,9 +50,14 @@ function asking() {
  *  further each. A view's `read` is what else the run's read holds. `restart`: the server restarted after the 202, so its first read starts over and every place is numbered
  *  anew, below the places it answered before (where its usage row had moved far down). `replayed`: the message went
  *  before this command (an Idempotency-Key retried), so every read answers as after it, and the POST answers the first
- *  202 with `idempotent-replayed: true`. `requests` lists what was asked. */
-async function hosted(t, views, { stale = 3, reset = false, restart = false, replayed = false } = {}) {
+ *  202 with `idempotent-replayed: true`. `answers`: what the first POSTs get in place of the 202, `{ status, body }` (a
+ *  refusal, the message not taken), `{ drop: true }` (the message taken, then the connection closed with no answer) or
+ *  `{ hold: true }` (taken, and never answered); a key whose message was taken is answered as a replay. `requests` lists what was asked, `messages` each POST's key and
+ *  body, `taken` the key of every message the run got. */
+async function hosted(t, views, { stale = 3, reset = false, restart = false, replayed = false, answers = [] } = {}) {
   const requests = [];
+  const messages = [];
+  const taken = [];
   let sent = replayed;
   let reads = 0;
   const now = () => (sent ? views[Math.max(replayed ? 1 : 0, Math.min(reads - stale, views.length - 1))] : views[0]);
@@ -64,8 +70,20 @@ async function hosted(t, views, { stale = 3, reset = false, restart = false, rep
     const url = new URL(req.url.slice(prefix.length + 3), "http://host");
     requests.push(`${req.method} ${url.pathname}${url.search}`);
     if (req.method === "POST" && url.pathname === "/runs/r1/messages") {
-      sent = true;
-      return void req.resume().on("end", () => res.writeHead(202, { "content-type": "application/json", ...(replayed ? { "idempotent-replayed": "true" } : {}) }).end(JSON.stringify({ run_id: "r1", message_id: MESSAGE_ID, mode: "follow_up", status: "completed", state: "idle", poll_after_ms: 1000 })));
+      const chunks = [];
+      req.on("data", (chunk) => chunks.push(chunk));
+      return void req.on("end", () => {
+        const key = req.headers["idempotency-key"];
+        const answer = answers[messages.length];
+        messages.push({ key, body: Buffer.concat(chunks).toString("utf8") });
+        if (answer?.status !== undefined) return void json(res, answer.status, answer.body);
+        const again = replayed || (key !== undefined && taken.includes(key));
+        if (!again) taken.push(key);
+        sent = true;
+        if (answer?.drop) return void req.socket.destroy();
+        if (answer?.hold) return;
+        res.writeHead(202, { "content-type": "application/json", ...(again ? { "idempotent-replayed": "true" } : {}) }).end(JSON.stringify({ run_id: "r1", message_id: MESSAGE_ID, mode: "follow_up", status: "completed", state: "idle", poll_after_ms: 1000 }));
+      });
     }
     if (url.pathname === "/runs/r1/timeline") {
       if (sent && (!replayed || requests.some((r) => r.startsWith("POST")))) reads += 1;
@@ -83,7 +101,7 @@ async function hosted(t, views, { stale = 3, reset = false, restart = false, rep
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => (server.closeAllConnections(), server.close()));
-  return { base: `http://127.0.0.1:${server.address().port}${prefix}/v2`, requests };
+  return { base: `http://127.0.0.1:${server.address().port}${prefix}/v2`, requests, messages, taken };
 }
 
 const run = (base, ...args) => cli(ENV, [...args, "--base-url", base], { timeout: 30_000 });
@@ -338,4 +356,122 @@ test("a replayed message the server cannot place is never given an answer: a ref
   assert.equal(unknown.code, 1);
   assert.match(unknown.err, /does not say whether this message's turn is over[^]*is still completed after/);
   assert.equal(unknown.err.match(/does not say whether/g).length, 1, "said once");
+});
+
+/** The refusal in the seconds after a turn ends, naming the wait before the message is sent again. */
+const TURN_ENDING = (retryAfterMs) => ({ status: 503, body: { error: { code: "unavailable", message: "The run's turn is still ending. Send the message again in a moment.", retryable: true, retry_after_ms: retryAfterMs, details: { reason: "turn_ending" } } } });
+/** Node's flag for a clock 100 times the wall's (FAST_CLOCK_SPEED), its first wait ending FAST_CLOCK_SUSPEND_MS late. */
+const FAST_CLOCK = new URL("../../client/test/fast-clock-preload.mjs", import.meta.url).href;
+const SEND = ["runs", "message", "r1", "--content", "And again?"];
+const waitLines = (result) => result.err.split("\n").filter((line) => /sending it again in [\d.]+ s with the same Idempotency-Key\.$/.test(line));
+/** Every POST carried one key and one body; that key. */
+function oneMessage(server, tries) {
+  assert.equal(server.messages.length, tries, "the tries sent");
+  const [first] = server.messages;
+  assert.ok(first.key, "a key was sent");
+  assert.deepEqual(JSON.parse(first.body), { content: "And again?" });
+  for (const message of server.messages) assert.deepEqual(message, first, "the same key and body each time");
+  assert.deepEqual(server.taken, [first.key], "the run got one message");
+  return first.key;
+}
+
+test("runs message refused twice as retryable, then taken: one message, the same key and body three times, a line on stderr per wait, exit 0", { timeout: 60_000 }, async (t) => {
+  const inProgress = { status: 409, body: { error: { code: "idempotency_in_progress", message: "the first request with this Idempotency-Key is still in flight", retry_after_ms: 300 } } };
+  const server = await hosted(t, answered("0:e9"), { answers: [TURN_ENDING(700), inProgress] });
+  const sent = await run(server.base, ...SEND);
+  assert.equal(sent.code, 0, sent.err);
+  assert.equal(printed(sent).message_id, MESSAGE_ID, "stdout is the message's answer");
+  assert.match(oneMessage(server, 3), /^[0-9a-f-]{36}$/, "a key made for the command");
+  const lines = waitLines(sent);
+  assert.equal(lines.length, 2, sent.err);
+  assert.match(lines[0], /503 turn_ending.* 0\.7 s /, "why, and the wait the refusal names");
+  assert.match(lines[1], /409 idempotency_in_progress.* 1 s /, "the backoff, over a shorter named wait");
+});
+
+test("runs message whose connection closed before the answer is sent again under the same key, and the run gets it once", { timeout: 60_000 }, async (t) => {
+  const server = await hosted(t, answered("0:e9"), { answers: [{ drop: true }] });
+  const sent = await run(server.base, ...SEND);
+  assert.equal(sent.code, 0, sent.err);
+  assert.equal(printed(sent).message_id, MESSAGE_ID);
+  oneMessage(server, 2);
+  assert.match(waitLines(sent)[0] ?? "", /connection closed before the server answered/, sent.err);
+});
+
+test("runs message refused without retryable: true is sent once and exits 1 with the server's error alone", { timeout: 60_000 }, async (t) => {
+  const refusal = { status: 409, body: { error: { code: "not_continuable", message: "The run takes no message.", retryable: false, retry_after_ms: 100 } } };
+  const server = await hosted(t, answered("0:e9"), { answers: [refusal] });
+  const sent = await run(server.base, ...SEND);
+  assert.equal(sent.code, 1, sent.err);
+  assert.equal(server.messages.length, 1);
+  assert.deepEqual(JSON.parse(sent.err), refusal.body, "nothing beside the refusal");
+  assert.equal(sent.out, "");
+});
+
+test("runs message refused with a wait longer than the 120 s left is sent once: the refusal is printed at once, exit 1", { timeout: 60_000 }, async (t) => {
+  const refusal = TURN_ENDING(121_000);
+  const server = await hosted(t, answered("0:e9"), { answers: [refusal] });
+  const began = Date.now();
+  const sent = await run(server.base, ...SEND);
+  assert.equal(sent.code, 1, sent.err);
+  assert.ok(Date.now() - began < 10_000, "at once");
+  assert.equal(server.messages.length, 1);
+  assert.deepEqual(JSON.parse(sent.err), refusal.body, "nothing beside the refusal");
+});
+
+test("runs message --wait whose --timeout ends before the message's answer names the key it was sent under", { timeout: 60_000 }, async (t) => {
+  const server = await hosted(t, answered("0:e9"), { answers: [{ hold: true }] });
+  const sent = await run(server.base, ...SEND, "--wait", "--timeout", "1");
+  assert.equal(sent.code, 1, sent.err);
+  const key = oneMessage(server, 1);
+  assert.match(sent.err, /^The server did not answer the message within [\d.]+ s; it may have taken it: look for it with `agentrun runs timeline r1`, or send it again with --idempotency-key \S+ so that the run gets it once\.\n$/);
+  assert.ok(sent.err.includes(`--idempotency-key ${key} `), sent.err);
+});
+
+test("runs message whose wait ends past the 120 s (the process was suspended) sends nothing more: the refusal, exit 1", { timeout: 60_000 }, async (t) => {
+  const refusal = TURN_ENDING(5_000);
+  const server = await hosted(t, answered("0:e9"), { answers: [refusal] });
+  const sent = await cli({ ...ENV, NODE_OPTIONS: `--import=${FAST_CLOCK}`, FAST_CLOCK_SPEED: "100", FAST_CLOCK_SUSPEND_MS: "200000" }, [...SEND, "--base-url", server.base], { timeout: 30_000 });
+  assert.equal(sent.code, 1, sent.err);
+  assert.equal(server.messages.length, 1, "no try was sent after the window ended");
+  assert.equal(waitLines(sent).length, 1, sent.err);
+  assert.ok(sent.err.includes("turn_ending"), sent.err);
+});
+
+test("runs message --idempotency-key sends that key on every try", { timeout: 60_000 }, async (t) => {
+  const server = await hosted(t, answered("0:e9"), { answers: [TURN_ENDING(100)] });
+  const sent = await run(server.base, ...SEND, "--idempotency-key", "k-given-1");
+  assert.equal(sent.code, 0, sent.err);
+  assert.equal(oneMessage(server, 2), "k-given-1");
+});
+
+test("runs message whose connection closed, then refused for good: the refusal, then that the run may have the message, and the key", { timeout: 60_000 }, async (t) => {
+  const refusal = { status: 409, body: { error: { code: "not_continuable", message: "The run takes no message.", retryable: false } } };
+  const server = await hosted(t, answered("0:e9"), { answers: [{ drop: true }, refusal] });
+  const sent = await run(server.base, ...SEND);
+  assert.equal(sent.code, 1, sent.err);
+  const key = oneMessage(server, 2);
+  const lines = sent.err.trim().split("\n");
+  assert.match(lines.at(-1), /the run may have the message already/, sent.err);
+  assert.ok(lines.at(-1).includes(`--idempotency-key ${key}`), sent.err);
+  assert.ok(sent.err.includes("not_continuable"), sent.err);
+});
+
+test("runs message makes no key for a message a trigger's firing keys, nor for one that asks what an earlier one became", { timeout: 60_000 }, async (t) => {
+  for (const body of [{ content: "Go on.", trigger_firing: { trigger_id: "trg_1", firing_id: "fir_1" } }, { content: "Go on.", expect_mode: "steer", resolve_only: true }]) {
+    const server = await hosted(t, answered("0:e9"), { answers: [TURN_ENDING(100)] });
+    const sent = await run(server.base, "runs", "message", "r1", "--body", JSON.stringify(body));
+    assert.equal(sent.code, 0, sent.err);
+    assert.equal(server.messages.length, 2, "sent again all the same");
+    for (const message of server.messages) assert.deepEqual({ key: message.key, body: JSON.parse(message.body) }, { key: undefined, body });
+    assert.match(sent.err, /sending it again in [\d.]+ s with the same body\.$/m);
+  }
+});
+
+test("runs message --wait sends a refused or unanswered message again too, then prints its own turn's answer", { timeout: 60_000 }, async (t) => {
+  const server = await hosted(t, answered("0:e9"), { answers: [TURN_ENDING(100), { drop: true }] });
+  const waited = await run(server.base, ...SEND, "--wait", "--timeout", "20");
+  assert.equal(waited.code, 0, waited.err);
+  assert.equal(printed(waited).result.final_answer, "New answer.");
+  oneMessage(server, 3);
+  assert.doesNotMatch(waited.err, /Idempotent-Replayed/, "the replay is of this command's own message");
 });
