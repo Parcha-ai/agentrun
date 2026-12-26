@@ -1007,9 +1007,11 @@ export interface ModelProxyOptions {
   log?: (message: string, detail?: Record<string, unknown>) => void;
   /** Told how many requests this proxy has taken and not yet finished answering, each time that changes: one arrives, or
    *  its answer ends (read whole, cut, or refused). A request waiting on the host (`beforeRequest`, for room under a cap)
-   *  counts from its arrival. A harness that bounds its client's silence counts each as work, not silence. A throw is
-   *  dropped. */
-  onInflight?: (open: number) => void;
+   *  counts from its arrival. A harness that bounds its client's silence counts each as work, not silence. `own`: how many
+   *  of them are not a sub-agent's (`ofSubagent`). A throw is dropped. */
+  onInflight?: (open: number, own: number) => void;
+  /** Whether a request is a sub-agent's, by its headers, for `onInflight`'s `own`. Absent: none is. */
+  ofSubagent?: (headers: IncomingMessage["headers"]) => boolean;
   /** Told each forwarded request's route and the provider's status once it answers: what a route does on this
    *  provider (a free route it may not serve), as a status code only, never a body or a key. */
   onResponse?: (response: { method: string; path: string; free: boolean; status: number }) => void;
@@ -2348,9 +2350,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   const inflight = new Set<AbortController>();
   /** The requests taken and not yet answered to their end, each from its arrival (onInflight). */
   let taking = 0;
+  let takingOwn = 0;
   /** The host's count of them, which must never break a request. */
   const tellInflight = () => {
-    try { options.onInflight?.(taking); } catch { /* the host's count failed; the request goes on */ }
+    try { options.onInflight?.(taking, takingOwn); } catch { /* the host's count failed; the request goes on */ }
   };
   /** By model, the last request whose answer reported what its whole input billed: the body it was sent with, that
    *  count, the part of it read from and written to the cache, and when it was read (`policy.inputAfter` bounds a later
@@ -2466,12 +2469,15 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
    *  request until its end (afterRequest), which tells it if answered and gives it back if not. */
   const serve = async (req: IncomingMessage, res: ServerResponse) => {
     const taken: { note?: string } = {};
+    const own = options.ofSubagent?.(req.headers) === true ? 0 : 1;
     taking += 1;
+    takingOwn += own;
     tellInflight();
     try {
       await serveRequest(req, res, taken);
     } finally {
       taking -= 1;
+      takingOwn -= own;
       tellInflight();
       if (taken.note !== undefined) {
         const note = taken.note;

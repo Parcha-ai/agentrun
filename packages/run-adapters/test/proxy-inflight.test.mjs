@@ -18,10 +18,10 @@ const policy = {
 };
 const encoder = new TextEncoder();
 
-function send(url) {
+function send(url, headers = {}) {
   const { hostname, port } = new URL(url);
   return new Promise((resolve) => {
-    const req = request({ host: hostname, port, method: 'POST', path: '/v1/test', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` } }, (res) => {
+    const req = request({ host: hostname, port, method: 'POST', path: '/v1/test', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}`, ...headers } }, (res) => {
       let text = '';
       res.on('data', (chunk) => (text += chunk));
       res.on('end', () => resolve({ status: res.statusCode, text }));
@@ -95,4 +95,26 @@ test("a host count that throws never breaks a request", async (t) => {
   const r = await send(p.url);
   assert.equal(r.status, 200);
   assert.match(r.text, /"delta":"hi"/);
+});
+
+test("a sub-agent's request counts among all, and not among the session's own", async (t) => {
+  const counts = [];
+  const streams = [];
+  const fetch = async () => new Response(new ReadableStream({ start: (controller) => void streams.push(controller) }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  const p = await startModelProxy({
+    policy, model: 'session-model', origin: 'https://provider.invalid', credential: () => 'provider-secret', hooks: { beforeRequest: async () => ({ turn: 1 }), afterRequest: async () => {} },
+    price: () => 0.001, fetch, onInflight: (open, own) => counts.push([open, own]), ofSubagent: (headers) => headers['x-parent'] !== undefined,
+  }, KEY);
+  t.after(() => p.close());
+  const child = send(p.url, { 'x-parent': 'main' });
+  await until(() => streams.length === 1, 'the sub-agent\'s request at its provider');
+  const main = send(p.url);
+  await until(() => streams.length === 2, 'the main one too');
+  streams[1].close();
+  await main;
+  await until(() => counts.length === 3, 'the main one\'s end');
+  streams[0].close();
+  await child;
+  await until(() => counts.length === 4, 'both over');
+  assert.deepEqual(counts, [[1, 0], [2, 1], [1, 0], [0, 0]]);
 });

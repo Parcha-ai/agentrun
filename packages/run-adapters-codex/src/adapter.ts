@@ -50,6 +50,11 @@ const REWAKE_AFTER_MS = 2_000;
  */
 export const codexToolName = (name: string): string => (name.startsWith("mcp__") ? `mcp_${name.slice("mcp__".length)}` : name);
 
+/** What the id of a host's own steer gets when an earlier one under it was withdrawn unread (nothing is placed twice under
+ *  one id); its host is told of it under the id it gave. */
+const AGAIN = ":again";
+const asGiven = (id: string): string => id.replace(/(:again)+$/, "");
+
 /**
  * Codex's `tool_output_token_limit`: the host's result bound (HOST_RESULT_MAX_CHARS), as Codex counts it. Codex keeps a
  * tool's output in the model's history within its truncation policy (10,000 tokens for each model its catalog holds, less
@@ -179,7 +184,7 @@ function adapterEvent(event: unknown, hostName: (name: string) => string): Adapt
   if (e?.type === "notice" && typeof (e as { text?: unknown }).text === "string") return { type: "notice", text: (e as { text: string }).text };
   // A steer the model has (harness.ts): the host's record of it follows.
   const ids = (e as { ids?: unknown }).ids;
-  if (e?.type === "message_taken" && Array.isArray(ids)) return { type: "message_taken", ids: ids.filter((id): id is string => typeof id === "string") };
+  if (e?.type === "message_taken" && Array.isArray(ids)) return { type: "message_taken", ids: ids.filter((id): id is string => typeof id === "string").map(asGiven) };
   return undefined;
 }
 
@@ -343,8 +348,12 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       const hub = options.attach ? new CodexAttachHub({ ...options.attach, host: io.signal, wake: () => wake(), used: (id) => drive.state().submissions.some((s) => s.id === id), children: () => journalRecords<ChildRecord>(drive.state(), CHILD_STREAM).map((r) => r.data.threadId), ...(options.log ? { log: options.log } : {}) }) : undefined;
       /** Each told once a session turn's end is in the log: a drive that holds for clients runs on past it. */
       const turnEnded = new Set<() => void>();
+      /** The host's own steers (`origin.kind` server): each waits for the model's answer in flight to end (harness.ts `waits`).
+       *  In memory alone: what a lost process left pending goes with the recovery of its turn, where no answer streams. */
+      const waiting = new Set<string>();
       const harnessOptions: CodexHarnessOptions = {
         ...(hub ? { attach: hub, onTurnEnd: () => turnEnded.forEach((told) => told()) } : {}),
+        waits: (id) => waiting.has(id),
         // The kernel's tool for each host tool (bridgeTool): the same schema and replay policy, a host's error result the
         // call's failure. The call runs as a kernel effect, whose intent is durable before it is entered, so a crash inside
         // a `never` tool is always reported, never repeated (the copied harness's wait for Codex's own `function_call` line
@@ -654,15 +663,22 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         },
         // A person's message mid-turn: written to the session's log as a steer, which the turn in flight places once its
         // tool calls in flight are in and sends Codex as `turn/steer` (harness.ts), so the model has it at its next step, in
-        // the same turn; one Codex refuses (its turn had just ended) runs before the session's turn ends. With no turn in
+        // the same turn; one that comes while an answer streams stops it, and Codex asks again with the message. The host's
+        // own words (`origin.kind` server) stop no answer: they go in once it ended, at the next tool call or the turn's end.
+        // One Codex refuses (its turn had just ended) runs before the session's turn ends. With no turn in
         // flight, a turn of its own. Refused while the turn is stopping: a stop drops a steer it finds unplaced (settleTurn),
         // never carries it. The same id again (a runner lost after the steer was written hands the row on again) writes
         // nothing. Returns once the steer is in the log, the turn in flight's to take; one that turn ended without taking is
         // a turn of its own once it is over (`own`), never left pending with no drive to take it.
-        async steer(text, id, mode = "steer") {
+        async steer(text, id, mode = "steer", how) {
           if (session.phase === "closed") throw new Error("agentrun-harness-codex: the session is closed");
           if (session.phase === "draining") throw new Error("agentrun-harness-codex: the turn is stopping; no new message");
-          const submissionId = id ?? randomUUID();
+          let submissionId = id ?? randomUUID();
+          if (how?.origin?.kind === "server") {
+            // One a stop's settle withdrew before the model read it is said again, under an id of its own (`AGAIN`).
+            while (drive.state().withdrawn.has(submissionId)) submissionId += AGAIN;
+            waiting.add(submissionId);
+          }
           // A turn of its own, only between turns (a turn running takes the steer from the session's log; a stopped one's
           // settle drops it) and only while it is still unplaced.
           const own = () => {
