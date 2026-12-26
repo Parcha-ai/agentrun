@@ -116,7 +116,10 @@ const runNode = createHarnessRunner(
   turn in flight places it once its tool calls in flight are in and sends Codex `turn/steer` before their results go
   back, so the model has it at its next step, in the same turn (in code mode, at the script's yield). One Codex refuses
   because its turn had just ended runs before the session's turn ends; one that comes between turns is a turn of its
-  own; a stop drops one still unplaced. `turn/interrupt` is `door.interrupt()`. `thread/start` and `thread/fork` are refused. `thread/resume`,
+  own; a stop drops one still unplaced. One that comes while an answer streams stops that answer, and Codex asks again
+  with it. The host's own words (a server's `origin`: a background command ended) stop none: they wait for the answer's
+  end, and go in while a call runs or before its result goes back, else as a turn of their own at the turn's end.
+  `turn/interrupt` is `door.interrupt()`. `thread/start` and `thread/fork` are refused. `thread/resume`,
   `thread/read` and `thread/list` name the run's thread (a list of sub-agents is empty), so `codex resume --last`
   finds it. `hooks/list` and `plugin/installed` are answered with none: the run's hooks and plugins are the
   session's. A few read-only methods pass, and every other method is refused. A client that has resumed the thread

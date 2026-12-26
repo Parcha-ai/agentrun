@@ -472,9 +472,11 @@ export function boundTo(text: string, max: number, how: { script?: boolean; erro
   return { text: `${text.slice(0, kept)}${cutNote(kept, text.length, windowed)}`, truncated: true, bound: { kept, whole: text.length, max } };
 }
 
-/** At most `max` characters, with a marker when cut. */
+/** At most `max` characters, with a marker when cut: before a character written as a surrogate pair, never between its halves. */
 export function clip(text: string, max: number): string {
-  return text.length <= max ? text : `${text.slice(0, max)}… [${text.length - max} more characters]`;
+  if (text.length <= max) return text;
+  const kept = (text.charCodeAt(max - 1) & 0xfc00) === 0xd800 && (text.charCodeAt(max) & 0xfc00) === 0xdc00 ? max - 1 : max;
+  return `${text.slice(0, kept)}… [${text.length - kept} more characters]`;
 }
 
 /** What a harness adds to the one conversion of a host tool into the bridge's (`bridgeTool`): each is absent where it has none. */

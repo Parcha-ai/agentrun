@@ -49,6 +49,8 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   /** The run's move to `access`, a newer sign-in of its connection (signInMoveOf), checked as a start on it is. */
   signInMove(run: RunMoment, access: ModelAccess): Promise<AccessMove>;
   beforeSubmit(): ((runId: string, content: string) => Promise<void> | void) | undefined;
+  /** The server's environment: whose harness table says what a run weighs. */
+  readonly env: NodeJS.ProcessEnv;
   /** A person's message put to the launch hook's host before it is written (message-check.ts): throws its refusal. Nothing
    *  is asked for a server token's message, or on a server that checks none. `text`: the message as it would be written,
    *  read only when it is asked. Answers whether it was asked. */
@@ -68,7 +70,7 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
   bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal, keyMove, signInMove,
-  triggers, targets, runWrite, cutHeld, heldValues, beforeSubmit, purgeInTurn, checkMessage,
+  triggers, targets, runWrite, cutHeld, heldValues, beforeSubmit, env, purgeInTurn, checkMessage,
 }: RunCommandDeps<Handed>) {
   /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
    *  retry after a restart, or on another server on the store, finds it there and never ends a turn started since. */
@@ -286,6 +288,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           lower = await lowerCapOf(store, row, await readView(req, run.id) as Record<string, any>, lowerTo as number);
         }
         return message(store, now, content, {
+          env,
           ...(lower ? { lower, beside } : {}),
           ...(after !== undefined ? { afterMessageId: after as string | null } : {}),
           ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
