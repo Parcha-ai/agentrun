@@ -280,6 +280,36 @@ test("a phone signed in by another person is theirs alone: it no longer hears fo
   await assert.rejects(server.register("second", "device-00000004", { platform: "android", token: TOKEN }), /at most 100 push devices/);
 });
 
+test("two registrations of one phone that overlap leave the later one", { timeout: 60_000 }, async (t) => {
+  const push = await expo(t);
+  const { store } = await storeOn(t);
+  // The first person's row is written only once the second's registration is through.
+  let written;
+  const second = new Promise((resolve) => (written = resolve));
+  const { settings } = store;
+  const late = { ...Object.fromEntries(["get", "all", "remove", "replaceIf"].map((name) => [name, (...args) => settings[name](...args)])), putIfAbsent: async (...args) => (await second, settings.putIfAbsent(...args)) };
+  const on = (kept) => {
+    const server = new Push(kept, Buffer.alloc(32, 1), () => undefined, { enabled: true, target: push.url, secretOf: (owner) => owner });
+    t.after(() => server.close());
+    return server;
+  };
+  const body = { platform: "android", token: TOKEN };
+  const devices = async () => (await store.settings.all({ prefix: "push_device:" })).map((row) => row.value.id);
+  const first = on({ settings: late, channels: store.channels, flush: () => store.flush() }).register("first", DEVICE, body);
+  await settle(5);
+  const server = on(store);
+  await server.register("second", "device-00000002", body);
+  written();
+  await first;
+  assert.deepEqual(await devices(), ["device-00000002"]);
+
+  // In one instant: one of them stays, whichever.
+  for (let i = 0; i < 10; i++) {
+    await Promise.all([server.register("first", `first-${i}-00001`, body), server.register("second", `second-${i}-0001`, body)]);
+    assert.equal((await devices()).length, 1);
+  }
+});
+
 test("a server closed while the push service has a message: answered in time it is told once, else the next server sends it", { timeout: 120_000 }, async (t) => {
   let delay = 700;
   const push = await expo(t, { delay: () => delay });
