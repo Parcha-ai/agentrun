@@ -628,7 +628,7 @@ function personWords(rows: readonly TimelineEvent[], taken: readonly TakenMessag
   const pairs = new Map<TimelineEvent, TakenMessage>();
   const pair = (of: (row: TimelineEvent, request: string | undefined) => ((one: TakenMessage) => boolean) | undefined): void => {
     for (const row of rows) {
-      const is = row.kind === "user_message" ? of(row, requests.get(row.id)) : undefined;
+      const is = row.kind === "user_message" && !pairs.has(row) ? of(row, requests.get(row.id)) : undefined;
       const at = is ? left.findIndex(is) : -1;
       if (at >= 0) pairs.set(row, left.splice(at, 1)[0]!);
     }
