@@ -633,7 +633,7 @@ async function messageAndWait(client, req, runId, timeout) {
   if (mark.late) return client.io.stderr.write(`The run's timeline was not read within ${timeout / 1000} s; the message was not sent.\n`), 1;
   const sent = await sendMessage(client, req, runId, { deadline, answerMs: timeout === undefined ? REQUEST_MS : Infinity });
   if (sent.late) {
-    const said = `The server did not answer the message within ${sent.bound / 1000} s; it may have taken it: look for it with \`agentrun runs timeline ${runId}\`.`;
+    const said = `The server did not answer the message within ${sent.bound / 1000} s; it may have taken it: ${sent.again}`;
     if (timeout === undefined) throw new Exit(3, said);
     return client.io.stderr.write(`${said}\n`), 1;
   }
@@ -654,13 +654,14 @@ const MESSAGE_MS = RESTART_BUDGET_MS;
 
 /** The message of `runs message`, sent until the server takes it: `{ response, bytes, ownKey }` (`ownKey`: its key was
  *  made here), `{ code }` once it was refused
- *  (its error on stderr), or `{ late: true, bound }` once a try had no answer within `bound` ms (`answerMs`, or what is
- *  left to `deadline`; neither given, a try is not cut). It goes by the start's rules (startAndWait): a refusal to send
+ *  (its error on stderr), or `{ late: true, bound, again }` once a try had no answer within `bound` ms (`answerMs`, or what
+ *  is left to `deadline`; neither given, a try is not cut), `again` how to look for it or send it again. It goes by the start's rules (startAndWait): a refusal to send
  *  again (retryAfterOf) or a connection closed before the answer (CLOSED_MID_ANSWER) is sent again after the backoff,
  *  never under the wait the refusal names, with the same body and Idempotency-Key (the one given, else one made here),
  *  so the run gets the message once. No key is made for a message for a trigger's firing, which the firing keys, nor for
  *  one that only asks what an earlier message under the caller's key became (`resolve_only`). No try is sent past
- *  MESSAGE_MS or `deadline`: a wait that would end there is not begun, and the last refusal is the answer. */
+ *  MESSAGE_MS or `deadline`: a wait that would end there is not begun, one that did (the process was suspended) is not
+ *  followed by a try, and the last refusal is the answer. */
 async function sendMessage(client, req, runId, { deadline = Infinity, answerMs = Infinity } = {}) {
   const { io } = client;
   const began = Date.now();
@@ -681,7 +682,7 @@ async function sendMessage(client, req, runId, { deadline = Infinity, answerMs =
   for (let tries = 1; ; tries++) {
     const bound = Math.min(answerMs, Math.max(1, deadline - Date.now()));
     const sent = await request(client, { ...req, headers, retryable: true, signal: bound === Infinity ? undefined : AbortSignal.timeout(timerMs(bound)) });
-    if (sent.late) return { late: true, bound };
+    if (sent.late) return { late: true, bound, again };
     const spent = () => `${tries} tries in ${Math.round((Date.now() - began) / 1000)} s; the run may have the message already: ${again}`;
     // Only the cause's code: a fetch error's message can quote a header, the token's among them.
     const cause = sent.dropped && (sent.dropped.cause?.code ?? sent.dropped.name);
@@ -693,13 +694,15 @@ async function sendMessage(client, req, runId, { deadline = Infinity, answerMs =
     reached = true;
     unanswered ||= sent.dropped !== undefined || reasonOf(sent.bytes) === "gateway_error";
     const wait = backoff(tries, sent.retryAfterMs);
-    if (Date.now() + wait >= until) {
+    const over = () => {
       if (sent.dropped) throw new Exit(3, `The connection closed before the server answered the message (${cause}), ${spent()}`);
       return refusedNow(client.refused(sent.response, sent.bytes));
-    }
+    };
+    if (Date.now() + wait >= until) return over();
     const why = sent.dropped ? `The connection closed before the server answered the message (${cause})` : `The server has not taken the message yet (${sent.response.status} ${reasonOf(sent.bytes)})`;
     io.stderr.write(`${why}; sending it again in ${wait / 1000} s with the same ${key === undefined ? "body" : "Idempotency-Key"}.\n`);
     await pause(wait);
+    if (Date.now() >= until) return over();
   }
 }
 
