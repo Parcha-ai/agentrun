@@ -605,6 +605,45 @@ for (const [what, { recorded = true, grow }] of Object.entries({
   assert.deepEqual([stateDropped(j.records), said.length, back()], [false, pane ? 0 : 1, [['.agent/store.db', 'the next store']]]);
 });
 
+for (const pane of [false, true]) test(`a store under the most one file may be, which its WAL would take past it: ${pane ? 'a pane' : 'a session'} keeps both files, and they open with every row`, () => {
+  const [home, back] = [join(scratch(), 'home'), join(scratch(), 'back')];
+  const file = join(home, '.agent', 'store.db');
+  mkdirSync(join(home, '.agent'), { recursive: true });
+  const db = new DatabaseSync(file);
+  db.exec('pragma journal_mode = wal; pragma wal_autocheckpoint = 0; create table said (id integer primary key, text text)');
+  const add = db.prepare('insert into said (text) values (?)');
+  const size = () => db.prepare('pragma page_count').get().page_count * db.prepare('pragma page_size').get().page_size;
+  const grow = (to) => {
+    db.exec('begin');
+    while (size() < to) add.run('a long line of words '.repeat(180));
+    db.exec('commit');
+  };
+  const [j, said] = [journal(), []];
+  // More room than a session has: it is the one file's size that is asked here.
+  const mirror = new StateMirror(home, ['.agent'], new Set(), [], () => {}, (words) => said.push(words), 4 * STATE_SESSION_BUDGET, 4 * STATE_SESSION_BUDGET, !pane);
+  for (let to = 2 * 1024 * 1024; to < MAX_STATE_FILE; to += 2 * 1024 * 1024) {
+    grow(to);
+    db.exec('pragma wal_checkpoint(truncate)');
+    mirror.take(j);
+  }
+  grow(MAX_STATE_FILE + 100 * 1024);
+  add.run('the newest words');
+  const rows = db.prepare('select count(*) as n from said').get().n;
+  assert.ok(fs.statSync(file).size < MAX_STATE_FILE && size() > MAX_STATE_FILE, 'setup: only its WAL takes it past the size');
+  mirror.take(j);
+  assert.deepEqual([stateDropped(j.records), said], [false, []]);
+  restoreState(back, j.records);
+  const read = new DatabaseSync(join(back, '.agent', 'store.db'));
+  assert.deepEqual({ ...read.prepare('select count(*) as n, (select text from said order by id desc limit 1) as newest from said').get() }, { n: rows, newest: 'the newest words' });
+  assert.equal(read.prepare('pragma integrity_check').get().integrity_check, 'ok');
+  read.close();
+  // SQLite writes the WAL into the store: the file itself is too large now.
+  db.exec('pragma wal_checkpoint(truncate)');
+  db.close();
+  mirror.take(j);
+  assert.deepEqual([stateDropped(j.records), said], pane ? [false, []] : [true, [stateBudgetPassed(MAX_STATE_FILE)]]);
+});
+
 /** The records of `takes` as an engine after this one may write them: each piece packed, and a file's list told as what
  *  changed in it since the one before. */
 const shorter = (records) => {
