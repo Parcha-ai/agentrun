@@ -22,7 +22,6 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { resolveRunnerLoop } = await import("../dist/runner/harness-loops.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
 const { PI_WIRES } = await import("../dist/runner/adapter-run-spec.js");
 const { hostToolDefs } = await import("../../run-adapters/dist/kernel/registry/index.js");
@@ -81,7 +80,7 @@ for (const [wire, source] of Object.entries(SOURCES)) {
       routeOf: async (_model, _env, tier, wires) => (asked.push(wires), routeOf(source.model, source.env(gateway.url), tier, wires)),
     };
     const runner = startRunner({
-      store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+      store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000,
       createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: resolveRunnerLoop(deps) }),
     });
     t.after(() => runner.close().catch(() => {}));
@@ -137,7 +136,7 @@ test("a pi run with no computer (a runner place, Mode 1) is offered no bash fami
     routeOf: async (_model, _env, tier, wires) => routeOf(source.model, source.env(gateway.url), tier, wires),
   };
   const runner = startRunner({
-    store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: resolveRunnerLoop(deps) }),
   });
   t.after(() => runner.close().catch(() => {}));

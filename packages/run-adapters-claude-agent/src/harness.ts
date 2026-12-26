@@ -11,7 +11,6 @@ import type { ChildTurns, ResultBudget } from '@parcha/agentrun-kernel/process';
 import { type DriveContext, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable } from './host/kernel.js';
 import {
   askGate,
-  boundKey,
   BuiltinCalls,
   CLAUDE_ROUTES,
   gatewayCredential,
@@ -629,11 +628,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         // What the model must hear once (a lost Drive), in the drive's first message, and what it described (to acknowledge exactly that).
         let notes = machine.notes.length ? machine.notes.join('\n\n') : undefined;
         let noteSent = false;
-        // The CLI's summaries of its conversation: how many failed since one worked, how many came too early to be one, and
-        // the results not shown by then.
+        // The CLI's summaries of its conversation that failed since one worked.
         let failedSummaries = 0;
-        let earlySummaries = 0;
-        let unshown = resultsNotShown(ctx.state());
         // The Drive's manifest: what the Files panel shows, kept in the log so it reads with no VM.
         const driveFiles = sandbox.files?.(ctx, machine);
 
@@ -797,6 +793,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
                     if (children?.stopped(hook.tool_use_id)) return deny('the sub-agent that made this call was stopped');
                     if (children && AGENT_TOOLS.includes(hook.tool_name)) {
                       const refused = ctx.signal.aborted ? 'the session stopped' : children.refusal(hook.tool_name, hook.tool_use_id, (hook.tool_input ?? {}) as Record<string, unknown>);
+                      const to = refused || hook.tool_name !== 'SendMessage' ? undefined : children.named(String((hook.tool_input as { to?: unknown }).to));
+                      if (to !== undefined) machine.message?.(to);
                       return refused ? deny(refused) : allow();
                     }
                     // A skill only loads text into the conversation: one of the session's own, by its plugin-qualified
@@ -1090,6 +1088,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // On a login, the request this message makes is admitted before the CLI has it (loginBooking).
           await booking?.sending();
           outstanding.add(uuid);
+          machine.message?.();
           input.push(cliUserMessage(text, uuid, how.priority));
           // Its clients see the turn's user message as the CLI got it, whoever sent it (the CLI does not echo it).
           options.attach?.message({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, session_id: sessionId }, first ?? (how.synthetic ? NOTE : undefined), carried);
@@ -1177,28 +1176,22 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               throw ctx.signal.reason ?? mirrorUnmapped('a batch the Agent SDK could not keep in the log');
             }
             // The CLI could not summarise its conversation to make room, or could (its `compact_result`). It says so nowhere
-            // else, and goes on: the person is told each time, and the turn ends once the CLI tries no more, or once the
-            // model would go on without results it asked for.
+            // else, and goes on: the person is told each time, and the turn ends once the CLI tries no more.
             if (m.type === 'system' && m.subtype === 'status') {
               const { compact_result: summary, compact_error: why } = m as { compact_result?: unknown; compact_error?: unknown };
-              if (summary === 'success') {
-                failedSummaries = earlySummaries = 0;
-                unshown = resultsNotShown(ctx.state());
-              } else if (summary === 'failed' && !ctx.signal.aborted) {
-                // Nothing to summarise yet (a long first message): it says so twice, then summarises. No failure to tell.
-                const early = why === 'too_few_groups';
-                const tries = early ? ++earlySummaries : ++failedSummaries;
-                const blind = resultsNotShown(ctx.state()) > unshown;
-                const over = early ? blind && tries > 2 : blind || tries >= SUMMARY_TRIES;
-                log('claude-agent: the CLI could not summarise its conversation', { tries, early, over });
+              if (summary === 'success') failedSummaries = 0;
+              // `too_few_groups`: nothing to summarise yet (a long first message). It tries again by itself: no failure to tell.
+              else if (summary === 'failed' && why !== 'too_few_groups' && !ctx.signal.aborted) {
+                const over = ++failedSummaries >= SUMMARY_TRIES;
                 const words = summaryFailed(why, over);
-                if (over || !early) options.attach?.said(words);
+                log('claude-agent: the CLI could not summarise its conversation', { tries: failedSummaries });
+                options.attach?.said(words);
                 if (over) {
                   const error = new Error(words);
                   ctx.halt?.(error);
                   throw ctx.signal.reason ?? error;
                 }
-                if (!early) ctx.live({ type: 'notice', text: words });
+                ctx.live({ type: 'notice', text: words });
               }
             }
             // Each event of a message's stream restarts the barrier's clock for the calls made in it (the mirror sends a
@@ -1415,14 +1408,6 @@ export class LoginRestart extends Restart {}
 
 /** The summaries in a row that fail before the pinned CLI tries no more in its process (measured). */
 const SUMMARY_TRIES = 3;
-
-/** How many of the model's calls had a result none of which was shown to it (tools.ts ResultBound: nothing kept). A call
- *  nested in another (`<outer>/<key>`) is its script's to read. */
-function resultsNotShown(state: SessionState): number {
-  let count = 0;
-  for (const [key, effect] of state.effects) if (key.startsWith(boundKey('')) && !key.includes('/') && (effect.output as { kept?: unknown } | undefined)?.kept === 0) count += 1;
-  return count;
-}
 
 /** What the person reads when the CLI could not summarise the conversation, with its reason: it goes on, or (`over`) the
  *  turn ends here. */

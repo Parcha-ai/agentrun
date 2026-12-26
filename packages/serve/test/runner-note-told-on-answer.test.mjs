@@ -21,7 +21,6 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { claimComputer } = await import("../dist/workspace/index.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
@@ -144,7 +143,7 @@ async function opened(t, { on = "sonnet", replaced = false, maxCostUsd, env = {}
     const theRoute = await route(fetch);
     const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => theRoute, computerForClaim: replaced ? replacedClaim : claimComputer, computerDeps: FAUX_DEPS };
     const runner = startRunner({
-      store, name, ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+      store, name, leaseMs: 30_000, stopMarginMs: 5_000,
       createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (harness, given) => (harness === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim), FAST_RETRY) : undefined) }),
     });
     t.after(() => runner.close().catch(() => {}));

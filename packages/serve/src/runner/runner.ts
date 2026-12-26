@@ -173,6 +173,11 @@ const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, TURN_TO
 
 /** The untaken row a run ends on when no loop can: a cancel before a stop (it ends the run for good, in its words). */
 const endingRow = (untaken: readonly Command[]): Command | undefined => untaken.find((row) => row.kind === "cancel") ?? untaken.find((row) => row.kind === "stop");
+/** LoopDeps.stopFirst's bounds: how often the read is tried, how long each try may take, and the wait after the first that
+ *  failed (longer after each). Past them the claim is handed back. */
+const STOP_FIRST_TRIES = 3;
+const STOP_FIRST_MS = 5_000;
+const STOP_FIRST_WAIT_MS = 250;
 
 /** A commit by a loop whose claim this runner gave up: refused before it reaches the store. */
 export class ClaimLost extends Error {
@@ -538,6 +543,9 @@ interface Held {
    *  answer (ReadsBusy, under READS_BUSY_TRIES), or a run its loop handed back before its harness started (LoopEnd
    *  `unstarted`: no free slot). Cut drain, so it never counts as a Session that closed itself (Claim.selfCloses). */
   givenBack?: boolean;
+  /** Its stopped run's open turn could not be cut in any claim of the turn's budget (LoopEnd `uncut`, selfClosed): the run
+   *  ends on its row alone (finish), so it is never reopened and that turn never goes on. */
+  neverCut?: boolean;
   abort: AbortController;
   /** LoopDeps.claimGone's: aborted when the claim is lost, or the close's window is over. */
   gone: AbortController;
@@ -1264,6 +1272,32 @@ export function startRunner(options: RunnerOptions): Runner {
   const stopTimeWatch = watchReleasedTime(store, { now, ...releasedTimer }, options.usageEnv,
     error => emit({ type: "error", step: "released usage time", message: message(error) }));
 
+  /** LoopDeps.stopFirst: the run's untaken stop or cancel, handed to its loop. Its own read, never a wait for the delivery
+   *  under way: that one hands the rows on in order, and a message before the stop may wait for the session this read
+   *  comes before. */
+  const stopFirst = async (held: Held): Promise<boolean> => {
+    // The delivery beside it may hand the same row on meanwhile.
+    const told = () => held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost || shutdown.killed;
+    for (let tries = 1; !told(); tries += 1) {
+      let bound: NodeJS.Timeout | undefined;
+      try {
+        const late = new Promise<never>((_, reject) => (bound = setTimeout(() => reject(new Error(`the read of the run's stop took longer than ${STOP_FIRST_MS} ms`)), STOP_FIRST_MS)));
+        const rows = await Promise.race([store.commands(held.claim.runId, 0), late]);
+        const end = endingRow(rows.filter((row) => row.takenAt === null));
+        if (!end) return told();
+        if (!told()) stopLoop(held, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
+        return true;
+      } catch (error) {
+        emit({ type: "error", runId: held.claim.runId, step: "commands", message: message(error) });
+        if (tries >= STOP_FIRST_TRIES) throw error;
+      } finally {
+        clearTimeout(bound);
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, STOP_FIRST_WAIT_MS * tries));
+    }
+    return true;
+  };
+
   /** Hands the run's new command rows to its loop: stop as stop(), the other kinds as command(); refusals are taken. The
    *  run's end waits for it (finish), so a refusal of a command the loop had when it ended is written before the release;
    *  once the end has sealed the claim, an answer still to come is dropped: nothing written, nothing said. `given`: the
@@ -1460,6 +1494,15 @@ export function startRunner(options: RunnerOptions): Runner {
     await announceEnd(claim);
   };
 
+  /** Ends the run stopped on its row alone, its stop row taken: no outcome 'stopped' (endRun), since a run whose journal
+   *  never took its end is never reopened. */
+  const endOnRow = async (claim: Claim, stop: Command, landed: () => void, cost: EndCost) => {
+    const end = stopEnd(stop.kind === "cancel");
+    await store.runs.update(claim, { state: end.state, summary: headCut(redact, end.summary, SHOWN_HEAD_CHARS), ...(end.outcome === "cancelled" ? { outcome: end.outcome } : {}), ...cost, ...(await censusFor(claim.runId)) }, { take: [stop.id] });
+    landed();
+    await releaseStopped(claim, stop);
+  };
+
   /**
    * A stopped end that may withdraw a call, refused (EndNotWithdrawn): counted on its stop row's tries, said by the run's
    * name, and the claim released with the run still running (not final) and a backoff that doubles from
@@ -1474,11 +1517,7 @@ export function startRunner(options: RunnerOptions): Runner {
     const why = message(refused.cause);
     if (tries >= endRetryCapFrom + endRetryAtCap) {
       emit({ type: "error", runId: claim.runId, step: "end", message: `run ${claim.runId} ended without withdrawing: journal unreadable or refusing (after ${tries} tries; the last: ${why})` });
-      // On its row alone, so no outcome 'stopped' (endRun): a run whose journal never took its end is never reopened.
-      const end = stopEnd(stop.kind === "cancel");
-      await store.runs.update(claim, { state: end.state, summary: headCut(redact, end.summary, SHOWN_HEAD_CHARS), ...(end.outcome === "cancelled" ? { outcome: end.outcome } : {}), ...cost, ...(await censusFor(claim.runId)) }, { take: [stop.id] });
-      landed();
-      await releaseStopped(claim, stop);
+      await endOnRow(claim, stop, landed, cost);
       return;
     }
     const wait = Math.min(endRetryBackoffMs * 2 ** (tries - 1), endRetryCapMs);
@@ -1772,16 +1811,23 @@ export function startRunner(options: RunnerOptions): Runner {
    *  budget) and no give-back of this runner's own (Held.givenBack). Handed back cut retry with the interrupted backoff, as before,
    *  RUN_SELF_CLOSE_RESUMES times a turn across every runner (Claim.selfCloses: the turn's hand-backs cut retry with
    *  neither a death nor a store fault, counted in the statement that counts those); the next ends the run failed in
-   *  words that say its harness session closed itself that many times. Before, such a run was handed back for ever. */
+   *  words that say its harness session closed itself that many times. Before, such a run was handed back for ever. A
+   *  stopped run whose open turn could not be cut (LoopEnd `uncut`) is counted the same way, its stop asked or not. */
   const selfClosed = (held: Held, end: LoopEnd, threw: boolean): { end: LoopEnd; threw: boolean } => {
     const { claim } = held;
-    if (threw || end.state !== "interrupted" || end.died !== undefined || end.computerRefused !== undefined || held.faultedBack || held.givenBack || shutdown.killed || held.fence.state.lost || held.fence.state.stopping) {
+    const uncut = end.state === "interrupted" && end.uncut === true;
+    if (threw || end.state !== "interrupted" || end.died !== undefined || end.computerRefused !== undefined || held.faultedBack || held.givenBack || shutdown.killed || held.fence.state.lost || (held.fence.state.stopping && !uncut)) {
       if (end.state !== "interrupted") selfCloses.lived(claim.runId);
       return { end, threw };
     }
     const count = turnCount(claim.selfCloses, selfCloses.died(claim.runId));
     if (count <= RUN_SELF_CLOSE_RESUMES) {
-      emit({ type: "error", runId: claim.runId, step: "self close", message: `handed back to resume from its journal (resume ${count} of ${RUN_SELF_CLOSE_RESUMES} this turn): its harness session closed itself` });
+      emit({ type: "error", runId: claim.runId, step: "self close", message: `handed back to resume from its journal (resume ${count} of ${RUN_SELF_CLOSE_RESUMES} this turn): ${uncut ? "the turn its stop ends could not be cut" : "its harness session closed itself"}` });
+      return { end, threw };
+    }
+    if (uncut) {
+      held.neverCut = true;
+      emit({ type: "error", runId: claim.runId, step: "end", message: `run ${claim.runId} ended on its row alone: the turn its stop ends could not be cut in ${count} claims` });
       return { end, threw };
     }
     emit({ type: "error", runId: claim.runId, step: "self close", message: `the turn's self-closed session ${count}, past its ${RUN_SELF_CLOSE_RESUMES} resumes, so the run ends` });
@@ -1848,6 +1894,12 @@ export function startRunner(options: RunnerOptions): Runner {
         if (!(await endStopped(claim, held.closeStop, landed, await bookedOf(claim)))) return;
         end = { state: "stopped" };
       }
+      // A stopped run whose open turn was never cut (selfClosed): what it owes is booked, and it ends on its row alone, as
+      // an end its journal never takes does (endRefused).
+      if (held.neverCut) {
+        const stop = endingRow((await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null));
+        if (stop) return await endOnRow(claim, stop, landed, await bookedOf(claim));
+      }
       if (isFinalRunState(end.state)) {
         // The write that made the run final refused its untaken rows itself, in that transaction (the store's rule), and
         // released the run: said here as the runner always said them. Nothing is taken after it (its claim is spent).
@@ -1863,7 +1915,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // doubles each time in a row, so a Harness that keeps closing is not claimed again every poll, until the turn's
       // budget ends it (selfClosed). A stopped loop (a
       // shutdown, a lost claim) is released at once, for another runner to take over.
-      const closedItself = end.state === "interrupted" && !stoppedBefore;
+      const closedItself = end.state === "interrupted" && (!stoppedBefore || end.uncut === true);
       const inARow = closedItself ? (interruptedInARow.get(claim.runId) ?? 0) + 1 : 0;
       if (inARow > 0) interruptedInARow.set(claim.runId, inARow);
       else interruptedInARow.delete(claim.runId);
@@ -2003,6 +2055,10 @@ export function startRunner(options: RunnerOptions): Runner {
       claimLost: () => fence.state.lost && !shutdown.closed,
       ...(pastDeadline ? { pastDeadline: pastDeadline.signal } : {}),
       delivered,
+      stopFirst: async () => {
+        if (!heldNow) throw new Error("the claim is not held yet");
+        return stopFirst(heldNow);
+      },
       // A delivery under way first (its rows are the loop's already), then one more read of the run's new rows.
       deliverNow: async () => {
         if (!heldNow) return;

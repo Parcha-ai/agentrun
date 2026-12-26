@@ -23,7 +23,8 @@
 //   Node up, up to 6 more.
 // AGENTRUN_TEST_RESULTS names a folder for the results of each `node --test` suite, `<shard>.<suite>.ndjson`: every test's
 // name, result and time, no other text (packages/serve/scripts/test-run-reporter.mjs). A suite that passes then has the end
-// of each of its files there too: node's runner counts a file that exits with 0 before its last test as passed.
+// of each of its files there too: node's runner counts a file that exits with 0 before its last test as passed. A suite that
+// runs as a whole gets a folder of its own there, `<shard>.<suite>`, by the same name, and its script does the same.
 import { spawnArgv } from './npm-command.mjs';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
@@ -131,10 +132,13 @@ if (folder) {
   const [{ reporterFlags }, reader] = await Promise.all(['test-run.mjs', 'test-run-results.mjs'].map((name) => import(`../packages/serve/scripts/${name}`)));
   results = reader;
   mkdirSync(resolve(root, folder), { recursive: true });
-  const fileOf = (suite) => resolve(root, folder, `${wanted}.${suite.replace(/[^\w.-]+/g, '-').replace(/^-/, '')}.ndjson`);
+  const folderOf = (suite) => resolve(root, folder, `${wanted}.${suite.replace(/[^\w.-]+/g, '-').replace(/^-/, '')}`);
+  const fileOf = (suite) => `${folderOf(suite)}.ndjson`;
+  const whole = new Set(shard.suites.filter((suite) => suite.whole).map((suite) => suite.name));
   const reporters = (suite) => reporterFlags('stdout', fileOf(suite)).map((flag) => `'${flag}'`);
   work = commandsOf(shard.suites, shard.units, { timeoutMs: TEST_TIMEOUT_MS, reporters })
-    .map(({ suite, command, files }, at) => ({ ...work[at], command, ...(files && { kept: fileOf(suite), files: files.map((file) => join(root, file)) }) }));
+    .map(({ suite, command, files }, at) => ({ ...work[at], command, ...(files && { kept: fileOf(suite), files: files.map((file) => join(root, file)) }),
+      ...(whole.has(suite) && { own: { AGENTRUN_TEST_RESULTS: folderOf(suite) } }) }));
   for (const { kept } of work) if (kept) writeFileSync(kept, '');
 }
 
@@ -145,8 +149,8 @@ const signalGroup = (pid, signal) => { try { process.kill(-pid, signal); return 
 // The command runs in a process group of its own, so a kill reaches every process it started (npm, its shell, node --test
 // and each test file's process), not npm alone, which would leave the suite running. Its exit status, the signal that ended
 // it ('SIGKILL'), or 'killed' when it was still running after `ms`.
-async function run(command, ms) {
-  const child = spawnArgv(command, { stdio: 'inherit', detached: true, env });
+async function run(command, ms, own) {
+  const child = spawnArgv(command, { stdio: 'inherit', detached: true, env: { ...env, ...own } });
   // The one way a command is stopped, by the limit or by a cancel: `signal` to its group (on SIGTERM node --test prints its
   // summary), SIGKILL to what is left 10 s on. Begun once; a second caller waits on the first.
   let stopping;
@@ -174,7 +178,7 @@ const ends = Date.now() + SHARD_TIMEOUT_MS;
 const failed = [];
 let skippedWhole = 0;
 const shardStarted = Date.now();
-for (const { command, name, kept, files } of work) {
+for (const { command, name, kept, files, own } of work) {
   if (Date.now() >= ends) {
     console.log(`::error::ci-shard: ${name} was not run: the shard's ${minutes(SHARD_TIMEOUT_MS)}-minute limit had passed`);
     failed.push(name);
@@ -182,7 +186,7 @@ for (const { command, name, kept, files } of work) {
   }
   console.log(`::group::${name}`);
   const started = Date.now();
-  let status = await run(command, ends - started);
+  let status = await run(command, ends - started, own);
   if (kept) {
     const read = results.readResults(readFileSync(kept, 'utf8'), files);
     process.stdout.write(results.describeResults(read, files));

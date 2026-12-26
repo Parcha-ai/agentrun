@@ -17,7 +17,8 @@ import { abortedOutcome, createSessionController, openDrive, pendingSubmissions,
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
 import { bridgeTool, capCutOf, ChildTurns, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, summarisedTurnShare, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
-import { AGENT_TOOLS, type SubagentsOption } from "./children.js";
+import { AGENT_TOOLS, childIds, type SubagentsOption } from "./children.js";
+import { answerStoppedCalls } from "./resume.js";
 import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
 import { facts } from "./facts.js";
 import { findClaudeExecutable, platformSuffix } from "./binary.js";
@@ -27,7 +28,6 @@ import { CLAUDE_STREAM, JournalSessionStore, type BarrierTimers, type Transcript
 import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, ClaudeAttachHub, RUNNER_ID, submissionsByUuid } from "./attach.js";
 import { type ConfineChild, localMachine } from "./host/machine.js";
 import { type ClaudeAgentLogin, type ClaudeLoginToken, loginByToken } from "./login.js";
-import { claudeWindow } from "./window.js";
 import type { ToolServerModules } from "./host/tool-server.js";
 import { CLAUDE_AGENT_SDK_INSTALL, CLAUDE_AGENT_SDK_VERSION, CLAUDE_CODE_VERSION, installedVersion } from "./versions.js";
 export { CLAUDE_AGENT_CLI_SKILL_NAMES } from "./cli-names.js";
@@ -498,8 +498,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const calls = new CallsInFlight();
       // Each tool result held to the model's share of its window (the session's, else this adapter's; none: the host's
       // bound), and a turn's results to what the window has left, which the session's model proxy reads from each answer.
-      const taken = spec.contextWindow ?? options.contextWindow;
-      const contextWindow = taken ? claudeWindow(modelFor(spec), taken) : undefined;
+      const contextWindow = spec.contextWindow ?? options.contextWindow;
       // The CLI summarises by itself and gives up when it must do so again and again: a turn takes a part of what is left.
       const share = contextWindow ? summarisedTurnShare(contextWindow) : 1;
       const budget = windowBudget(contextWindow, spec.system, share);
@@ -858,6 +857,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           const folded = drive.state();
           const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
           const unsent = lostPrompts(folded, recoveryNote(folded)?.turn.placed ?? [], transcript);
+          // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
+          if (options.stopped) for (const child of [undefined, ...childIds(new NativeJournal(drive))]) await answerStoppedCalls(drive, transcript, child);
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
           session.settled();
         },

@@ -31,7 +31,7 @@ export const JOBS = {
     /^packages\/serve\/test\/(?:script-jail|codemode-python|meta-tools|codemode-computer|codemode-computer-served|script-host-headroom|mcp-code|remote-script|pack-stage|baked-userns|login-egress|host-model-login)\.test\.mjs$/],
   'pane-jail': ['packages/serve/runas/', 'packages/serve/test/codex-pane-jail.test.mjs', 'packages/serve/test/codex-pane-leak.test.mjs', TEST_RUN],
   'image-custody': ['packages/serve/docker/', '.dockerignore', ...IMAGE_SCRIPTS],
-  'real-chrome': ['packages/pi-browser/'],
+  'real-chrome': ['packages/pi-browser/', TEST_RUN],
   phoned: ['packages/computer/test/phoned/', 'packages/computer/scripts/build-phoned.mjs', 'packages/computer/daemon-android/', TEST_RUN],
   'console-e2e': ['apps/console/e2e/'],
   'python-client': ['python/', 'connector/', 'examples/computers/', 'scripts/generate-clients.mjs', 'scripts/python-release-lock.mjs'],

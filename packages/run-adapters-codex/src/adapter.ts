@@ -35,7 +35,7 @@ import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptio
 import { codexPolicy, withWebSearches } from "./host/policy.js";
 import { toolImageProblems } from "./tool-images.js";
 import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAttachHub, DRIVE_DOWN, RUNNER_ID } from "./attach.js";
-import { CHILD_STREAM, type ChildRecord } from "./children.js";
+import { answerStoppedCalls, CHILD_STREAM, type ChildRecord } from "./children.js";
 
 /** A name app-server accepts for a dynamic tool. */
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -694,6 +694,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           const folded = drive.state();
           const rollout = await resumedRollout(new NativeJournal(drive), spec.withdrawable);
           const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout).clientIds).map((s) => s.id);
+          // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
+          if (options.stopped) await answerStoppedCalls(drive, rollout);
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
           session.settled();
           // Its input is carried into the next message, under that message's id: no client's turn starts under its own. A

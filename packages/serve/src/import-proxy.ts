@@ -6,7 +6,7 @@
 // rest (a constraint it dedups on, a busy store) cross the port as their own classes; any other crosses as an Error that
 // keeps the thrower's name.
 import type { MessagePort } from "node:worker_threads";
-import { StoreBusy, StoreConstraint, type JournalReads, type Store } from "./store/index.js";
+import { StoreBusy, StoreConstraint, type JournalReadOptions, type JournalReads, type Store } from "./store/index.js";
 
 /** A call from the worker to the server's store: the method by its path (e.g. ["agents","create"], ["flush"], or
  *  ["journal","scanEntries"] with the run id first), its arguments, and `req` to match the reply. */
@@ -21,7 +21,7 @@ export interface ProxiedStore {
   readonly agents: Pick<Store["agents"], "get" | "create" | "addRevision" | "setCurrent" | "revisions">;
   readonly runs: Pick<Store["runs"], "list">;
   readonly importRun: Store["importRun"];
-  readJournal(runId: string): JournalReads;
+  readJournal(runId: string, options?: JournalReadOptions): JournalReads;
   readonly triggerSettings: Pick<Store["triggerSettings"], "get" | "put" | "removeScope">;
   readonly sealedKeys: Pick<Store["sealedKeys"], "all" | "put" | "remove">;
   readonly settings: Pick<Store["settings"], "get" | "put">;
@@ -116,10 +116,11 @@ export async function answerStoreCall(store: ProxiedStore, context: unknown, cal
   }
 }
 
-/** A journal scan: the run id is the first argument, the Context the worker dropped is the server's own, added last. */
+/** A journal scan: the run id is the first argument, the Context the worker dropped is the server's own, added last.
+ *  The import resumes no run, so a harness's kept state stays in the database. */
 function journalCall(store: ProxiedStore, context: unknown, name: string, args: readonly unknown[]): Promise<unknown> {
   const [runId, ...rest] = args as [string, ...unknown[]];
-  const journal = store.readJournal(runId) as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+  const journal = store.readJournal(runId, { withoutState: true }) as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
   return journal[name]!(...rest, context);
 }
 

@@ -18,7 +18,7 @@
 // is dropped, so the model is offered exactly the host's tools. With `webSearch`, one hosted tool passes: Anthropic's web
 // search, exactly as the pinned CLI asks for it in the request its WebSearch tool makes. Usage is read from the stream's
 // `message_start` (input and cache tokens) and its last `message_delta` (output, and the searches the provider ran).
-import { estimatedTokens, messagesCachedAfter, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, NATIVE_SEARCH_USD, ProxyRefusal, type BilledRequest, type InputCounter, type InputShape, type ProviderPolicy, type ProxyRequestContext, type StoppedInputCounter, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { estimatedTokens, messagesBrokenRow, messagesCachedAfter, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, NATIVE_SEARCH_USD, ProxyRefusal, type BilledRequest, type InputCounter, type InputShape, type ProviderPolicy, type ProxyRequestContext, type StoppedInputCounter, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 /** The prefix of the session's own tools, as the CLI names them (its in-process MCP server, `hands`). */
 export const OWN_TOOL_PREFIX = "mcp__hands__";
@@ -658,5 +658,7 @@ export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy
     ...(isClaudeModel(options.model) ? {} : { countStoppedInput: messagesStoppedCounter }),
     filtered: anthropicFiltered,
     answers: (body) => anthropicAnswers(body, options),
+    // The CLI sends a call whose input did not parse back under a field of its own, with the text it had.
+    brokenCalls: (body) => messagesBrokenRow(body, (call) => isPlain(call.input) && isPlain(call.input.__unparsedToolInput)),
   };
 }

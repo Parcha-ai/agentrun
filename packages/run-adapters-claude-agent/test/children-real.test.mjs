@@ -6,7 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { claudeAgentAdapter } from '@parcha/agentrun-harness-claude';
+import { BROKEN_CALLS } from '@parcha/agentrun-kernel/host';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { foldSession } from '@parcha/agentrun-kernel/kernel';
+import { journalRecords } from '@parcha/agentrun-kernel/process';
 import { findClaudeExecutable } from '../dist/binary.js';
 import { AGENT_TOOLS, Children } from '../dist/children.js';
 import { builtinsOff, CLAUDE_BUILTINS_OFF } from '../dist/harness.js';
@@ -156,6 +159,71 @@ for (const background of [true, false]) {
   });
 }
 
+// The person stopped the run after its process was lost, and then wrote again: the host settles the open turn as stopped.
+// A call the lost turn left is answered once, in its own conversation, and the message's turn runs none of them.
+for (const whose of ['its own', "a sub-agent's"]) for (const [what, says] of [['held', /agentrun: not run: the turn was stopped/g], ['begun', /agentrun: stopped: this call had begun/g]]) for (const lost of [undefined, 1, 2]) {
+  test(`a turn a person stopped: ${whose} ${what} call is not run by the next message${lost ? `, a process lost again ${lost === 1 ? 'as its answer was written' : 'between its answer and the end of the turn'}` : ''}`, { skip, timeout: 120_000 }, async (t) => {
+    let reached;
+    const there = new Promise((resolve) => (reached = resolve));
+    const w = await world(t, async (who, k) => (who === MAIN ? (k > 0 ? { text: 'main rests' } : whose === 'its own' ? lookupBy('x') : { tools: [spawn('a')] }) : k > 0 ? { text: 'child done' } : lookupBy('x')), {
+      replay: 'safe',
+      gate: async () => (what === 'held' ? (reached(), { park: true }) : 'allow'),
+      call: async (_args, io) => (reached(), new Promise((_, no) => io.signal.addEventListener('abort', () => no(io.signal.reason), { once: true }))),
+    });
+    const crash = new AbortController();
+    const a = await w.open(crash.signal);
+    await a.send('go');
+    await there;
+    crash.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+    const said = async () => journalRecords(foldSession('s1', await w.store.read('s1'))).filter((one) => one.stream.startsWith('claude') && JSON.stringify(one.data).match(says));
+    const ran = [...w.ran];
+    assert.deepEqual(ran, what === 'held' ? [] : ['x']);
+    if (lost) {
+      const cut = await w.open(undefined, async () => 'allow');
+      // A batch of the log's is two writes: its lines, and that they landed.
+      let writes = 0;
+      w.held = async () => { if (writes++ >= lost) throw new Error('the process was lost'); };
+      await assert.rejects(cut.settleOpenTurn({ stopped: true }));
+      await cut.close().catch(() => undefined);
+      w.held = undefined;
+      assert.equal((await said()).length, lost - 1);
+    }
+    const [asked, gated] = [w.asked.length, w.gated.length];
+    const b = await w.open(undefined, async () => 'allow');
+    assert.equal(b.state, 'open_turn', 'still the turn that was stopped');
+    await b.settleOpenTurn({ stopped: true });
+    await b.send('and now?');
+    await completed(b);
+    await b.close();
+    assert.deepEqual([w.ran, w.gated.length - gated, w.asked.length - asked], [ran, 0, 1], 'no call run or asked about, and one request, the message\'s');
+    assert.equal((await said()).length, 1, 'answered once');
+    if (whose === 'its own') assert.match(w.bodies.at(-1).text, says, 'and the model reads it');
+  });
+}
+
+for (const whose of ['its own', "a sub-agent's"]) {
+  test(`a turn that ended any other way: ${whose} held call runs once with the next message, as before`, { skip, timeout: 120_000 }, async (t) => {
+    let parked;
+    const wasParked = new Promise((resolve) => (parked = resolve));
+    const w = await world(t, async (who, k) => (who === MAIN ? (k > 0 ? { text: 'main rests' } : whose === 'its own' ? lookupBy('x') : { tools: [spawn('a')] }) : k > 0 ? { text: 'child done' } : lookupBy('x')), { gate: async () => (parked(), { park: true }) });
+    const crash = new AbortController();
+    const a = await w.open(crash.signal);
+    await a.send('go');
+    await wasParked;
+    crash.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+    const b = await w.open(undefined, async () => 'allow');
+    await b.settleOpenTurn();
+    await b.send('and now?');
+    await completed(b);
+    await b.close();
+    assert.deepEqual(w.ran, ['x']);
+  });
+}
+
 for (const cut of ['after', 'during']) {
   test(`a sub-agent's action a crash came ${cut} is never done again`, { skip, timeout: 120_000 }, async (t) => {
     let reached;
@@ -172,10 +240,10 @@ for (const cut of ['after', 'during']) {
     const a = await w.open(stop.signal);
     await a.send('go');
     await there;
-    w.crashed = true;
     stop.abort();
     await a.turnEnd().catch(() => undefined);
     await a.close();
+    w.crashed = true;
     const b = await w.open();
     await b.recover();
     await completed(b);
@@ -473,4 +541,46 @@ test('with sub-agents, only the default list lets go of their tools', () => {
   assert.deepEqual(CLAUDE_BUILTINS_OFF.filter((name) => !builtinsOff(true).includes(name)).toSorted(), ['Agent', 'KillShell', 'SendMessage', 'Task', 'TaskStop']);
   assert.ok(AGENT_TOOLS.every((name) => !builtinsOff(true).includes(name)));
   assert.deepEqual(builtinsOff(true, ['SendMessage']).filter((name) => AGENT_TOOLS.includes(name)), ['SendMessage'], 'one turned off by name stays off');
+});
+
+test('a sub-agent that keeps sending a broken call is refused after five, the main conversation goes on, and its next task has five tries again', { skip, timeout: 60_000 }, async (t) => {
+  const w = await world(t, async (who, k) => {
+    if (who !== MAIN) return { tool: { name: 'mcp__hands__lookup', input: '{"q":"never' } };
+    if (k === 0) return { tools: [spawn('a', { run_in_background: false })] };
+    return k === 1 ? send(w.children().get('a').id) : { text: 'main done' };
+  });
+  const session = await w.open();
+  await session.send('go');
+  const ended = await session.turnEnd();
+  assert.equal(ended.status, 'completed', JSON.stringify(ended));
+  const child = w.children().get('a').id;
+  await new Promise((r) => setTimeout(r, 3_000));
+  assert.equal(w.bodies.filter(({ who }) => who !== MAIN).length, 10, 'five for each task, and none after a refusal');
+  assert.equal(w.asked.filter((id) => id === child).length, 10, 'and as many booked');
+  assert.equal(w.asked.filter((id) => id === undefined).length, w.bodies.filter(({ who }) => who === MAIN).length, 'each of the main one\'s is sent and booked once');
+  assert.deepEqual(w.ran, []);
+  await session.close();
+});
+
+test('a main conversation that keeps sending a broken call ends its turn after five, a message waiting then is taken once, and the next one has five tries again', { skip, timeout: 60_000 }, async (t) => {
+  const w = await world(t, async (_who, k) => {
+    if (w.waiting && k === 9) await w.waiting();
+    return { tool: { name: 'mcp__hands__lookup', input: '{"q":"never' } };
+  });
+  const session = await w.open();
+  const failed = async (count) => {
+    const end = await session.turnEnd();
+    assert.equal(end.status, 'failed', JSON.stringify(end));
+    assert.ok(end.error.includes(BROKEN_CALLS), end.error);
+    await new Promise((r) => setTimeout(r, 1_000));
+    assert.deepEqual([w.bodies.length, w.asked.length], [count, count], 'five sent and booked for each message, and none after the refusal');
+  };
+  await session.send('go');
+  await failed(5);
+  w.waiting = () => session.steer('a waiting message', 'steer-1');
+  await session.send('again');
+  await failed(15);
+  assert.equal(JSON.stringify(w.bodies.at(-1).body).split('a waiting message').length - 1, 1, 'the waiting message is there once');
+  assert.deepEqual(w.ran, []);
+  await session.close();
 });

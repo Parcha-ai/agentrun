@@ -29,6 +29,8 @@ export interface HarnessSubagents extends SubagentsOption {
 }
 
 const CHILD_STREAM = 'claude-child';
+/** The sub-agents the log holds, each once. */
+export const childIds = (journal: NativeJournal): string[] => [...new Set(journal.records<ChildRecord>(CHILD_STREAM).map((r) => r.data.id))];
 /** How long the CLI may take to hand an ended sub-agent's answer on. */
 const WAKE_MS = 10_000;
 
@@ -165,7 +167,12 @@ export class Children<T> {
     }
     if (tool !== 'SendMessage') return undefined;
     const to = str(input.to);
-    return to !== undefined && (to === 'main' || this.known.has(to) || [...this.known.values()].some(({ record }) => record.name === to)) ? undefined : `Not run: ${JSON.stringify((to ?? '').slice(0, 80))} is not a sub-agent of this session.`;
+    return to !== undefined && (to === 'main' || this.named(to) !== undefined) ? undefined : `Not run: ${JSON.stringify((to ?? '').slice(0, 80))} is not a sub-agent of this session.`;
+  }
+
+  /** The sub-agent `to` names, by its id or the name it was started with. */
+  named(to: string): string | undefined {
+    return this.known.has(to) ? to : [...this.known].find(([, { record }]) => record.name === to)?.[0];
   }
 
   private say(id: string, failed?: boolean): void {

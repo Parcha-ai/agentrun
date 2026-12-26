@@ -1,7 +1,7 @@
 // Written for AgentRun.
 import { o200kTokens } from '../host/o200k.js';
 import { HOST_RESULT_MAX_CHARS } from '../types.js';
-import { RESULT_ALWAYS_WHOLE_CHARS, RESULT_CHARS_PER_TOKEN, RESULT_LEAST_KEPT_CHARS, resultMaxChars } from './tools.js';
+import { RESULT_CHARS_PER_TOKEN, resultMaxChars } from './tools.js';
 
 /**
  * The turn budget: what a model's context window has left for one turn's tool results, together. Each result alone is
@@ -43,14 +43,17 @@ export function summariseAt(contextWindow: number, own: number): number | undefi
   return resultsEnd(contextWindow) - answerReserve(contextWindow);
 }
 
+/** The largest window whose turns `summarisedTurnShare` holds to a part of what is left. */
+export const SUMMARISED_TURN_MAX_WINDOW = 200_000;
+
 /**
  * The part of what a window of `contextWindow` has left that one turn's results may take together, in a harness that
  * summarises its conversation by itself, well under resultsEnd, and gives up when it must do so again and again (Claude
  * Code: three times in a row, each within three turns of the last). With all of it, a few long results at once fill the
- * window in the turn after every summary, and the run fails. Half leaves it several turns between two summaries; a
- * window under 100,000 tokens, whose summary point is nearer to where it starts again, needs a quarter for as many.
+ * window in the turn after every summary, and the run fails. Half leaves it several turns between two summaries. A larger
+ * window has the turns as it is, and keeps all of what is left.
  */
-export const summarisedTurnShare = (contextWindow: number): number => (contextWindow < 100_000 ? 0.25 : 0.5);
+export const summarisedTurnShare = (contextWindow: number): number => (contextWindow <= SUMMARISED_TURN_MAX_WINDOW ? 0.5 : 1);
 
 /** The most a call waits for an answer still being read (`ready`) before it is bound on what is known: the proxy reads an
  *  answer's usage the moment it ends, so this is only reached if that reading never ends. */
@@ -243,13 +246,9 @@ export class TurnBudget {
     const held = facts ? facts.inputTokens : (this.#fixedTokens ?? 0);
     const share = resultMaxChars({ contextWindow, baseInputTokens: held });
     if (!facts) return share;
-    const room = this.room(contextWindow)!;
-    const left = Math.max(0, room * this.#share - this.#held);
-    const counted = (facts.calls ?? 0) - this.#claims.size;
-    const unanswered = Math.max(1, counted);
-    // The answer's calls are so many that a part of the share would show each nothing: each has a start out of all that is left.
-    const start = counted < 1 ? 0 : Math.min(RESULT_ALWAYS_WHOLE_CHARS + RESULT_LEAST_KEPT_CHARS, Math.floor(Math.max(0, room - this.#held) / counted));
-    const max = Math.min(share, Math.max(Math.floor(left / unanswered), start));
+    const left = Math.max(0, this.room(contextWindow)! * this.#share - this.#held);
+    const unanswered = Math.max(1, (facts.calls ?? 0) - this.#claims.size);
+    const max = Math.min(share, Math.floor(left / unanswered));
     this.#claims.set(callId, { max, settled: false });
     this.#held += max;
     return max;

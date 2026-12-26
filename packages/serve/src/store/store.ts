@@ -12,7 +12,7 @@ import { ApiError } from "../errors.js";
 import type { CommandReceipt, MutationKey, MutationResult } from "./mutation-receipt.js";
 import type { CommandEvent, CommandReply } from "../native/remote-command-state.js";
 import type { Context } from "@earendil-works/chord/context";
-import type { Storage, StorageWrite } from "@earendil-works/pi-durable";
+import type { EntryRecord, Storage, StorageWrite } from "@earendil-works/pi-durable";
 import type { Source } from "@parcha/agentrun-import";
 import type { CopyLostNote, JournalPage } from "./journal/storage.js";
 import type { MonidPinBody } from "./agent-body.js";
@@ -842,12 +842,18 @@ export type JournalReads = Pick<
   readonly keep?: number;
 };
 
+/** What Store.readJournal gives: the reads, and the entries `ids` names, whole, whatever the reader leaves out of its
+ *  scans (`withoutState`): the few state records a reader needs after all. Only these are read; an id the run has no entry
+ *  of is left out. */
+export type ServedJournalReads = JournalReads & { wholeEntries(ids: readonly number[]): Promise<EntryRecord[]> };
+
 /** How Store.readJournal reads a run's journal light (journal/light-record.ts): each string of a call's input longer than
  *  four times `keep` bytes as stored read as its first and last `keep` bytes. A reader that cuts held values from what it
  *  shows sizes `keep` from the longest of them (lightKeepOf); one that cuts none, by the longest key taken
- *  (LIGHT_STRING_KEEP). Its two fields are a read-ahead's key (read-ahead.ts): a read with one `keep` never serves one
- *  with another. */
-export type JournalReadOptions = { readonly light: true; readonly keep: number };
+ *  (LIGHT_STRING_KEEP). `withoutState`: a harness's kept state is left in the database, each such record read as a stub
+ *  (journal/state-record.ts); for a reader on the server, never for one that resumes the run. Its fields are a read-ahead's
+ *  key (read-ahead.ts): a read with one `keep` never serves one with another. */
+export type JournalReadOptions = ({ readonly light: true; readonly keep: number } | { readonly light?: undefined; readonly keep?: undefined }) & { readonly withoutState?: true };
 
 export interface ChannelPost {
   readonly id: string;
@@ -2728,7 +2734,7 @@ export interface Store {
    *  its scans of entries and tasks read each long string of a call's input as its two ends (JournalReadOptions), for a
    *  view that never shows an input whole (a run's GET), so its read follows the run's calls, not the bytes its tools
    *  wrote; a `keep` that is not a positive whole number reads whole. */
-  readJournal(runId: string, options?: JournalReadOptions): JournalReads;
+  readJournal(runId: string, options?: JournalReadOptions): ServedJournalReads;
   /** The run started under origin `key` (runs.create's origin), with the fingerprint recorded then; undefined when no run
    *  was started under it. The one read a retry under a key makes to find the run its first request started. */
   runOfOrigin(key: string): Promise<{ runId: string; fingerprint: string | null } | undefined>;

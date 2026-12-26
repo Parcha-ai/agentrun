@@ -13,9 +13,10 @@ import type { RpcNotification } from './app-server.js';
 import { untilLogged } from './barrier.js';
 import { codeMode, type CodeModeDeps, endedTurnSince } from './code-mode.js';
 import { CUT_CALL_TEXT, repairOutput } from './harness.js';
+import type { Drive } from '@parcha/agentrun-kernel/kernel';
 import type { DriveContext, HostTool } from './host/kernel.js';
-import { type ExtrasBridge, type MachineTail, Mutex, type NativeJournal, recoveryNote, type ResultBudget, resumeUnstartedCalls, type SessionMachine, toolBridges } from './host/process.js';
-import { callIdOf, endsTurn, isRolloutPath, isSessionMeta, parseLine, rolloutPathIn, rolloutStream, rolloutText, summarizeRollout } from './rollout.js';
+import { type ExtrasBridge, type MachineTail, Mutex, NativeJournal, recoveryNote, type ResultBudget, resumeUnstartedCalls, type SessionMachine, stoppedCalls, toolBridges } from './host/process.js';
+import { callIdOf, endsTurn, isRolloutPath, isSessionMeta, parseLine, rolloutPathIn, rolloutStream, rolloutText, summarizeRollout, THREAD_STREAM, type ThreadRecord } from './rollout.js';
 import { NESTED_CALL } from './scripts.js';
 import { danglingCalls, itemLine, nextRolloutOrdinal, settleCall } from './transcript.js';
 
@@ -625,4 +626,33 @@ export class Children {
   close(): void {
     for (const child of this.known.values()) child.tail?.close();
   }
+}
+
+/**
+ * A turn a person stopped: each host call it left with no output, in the session's thread (`main`: its rollout as the
+ * next Codex resumes it) and in each of its sub-agents', is answered as stopped, so the next turn runs none (stoppedCalls).
+ * A script's own calls need no answer here: an ended turn's repair tells of them and runs nothing (code-mode.ts).
+ */
+export async function answerStoppedCalls(drive: Drive, main: readonly string[]): Promise<void> {
+  const journal = new NativeJournal(drive);
+  const root = journal.records<ThreadRecord>(THREAD_STREAM).at(-1)?.data.threadId;
+  if (root === undefined || main.length === 0) return;
+  const answer = (threadId: string, lines: readonly string[], inherited: ReadonlySet<string>) => {
+    let settled = lines;
+    for (const { call, outcome } of stoppedCalls(drive, danglingCalls(lines).filter((one) => !inherited.has(one.callId)))) {
+      settled = settleCall(settled, call.callId, outcome);
+      journal.append(rolloutStream(threadId), settled.at(-1)!);
+    }
+  };
+  const records = new Map(journal.records<ChildRecord>(CHILD_STREAM).filter((r) => r.data.root === root).map((r) => [r.data.threadId, r.data] as const));
+  const rollouts = new Map([[root, main]]);
+  for (const id of records.keys()) rollouts.set(id, (await journal.read<string>(rolloutStream(id))).map((r) => r.data));
+  answer(root, main, new Set());
+  for (const { threadId, path, parent } of records.values()) {
+    const lines = rollouts.get(threadId)!;
+    // As a restart reads them (restore): one with no first line is no thread, and a parent's own calls are the parent's.
+    if (!isSessionMeta(lines[0]) || !isRolloutPath(path, threadId)) continue;
+    answer(threadId, lines, new Set((rollouts.get(parent ?? root) ?? []).flatMap((line) => callIdOf(line) ?? [])));
+  }
+  await journal.flush();
 }
