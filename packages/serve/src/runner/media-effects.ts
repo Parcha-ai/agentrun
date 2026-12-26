@@ -52,7 +52,8 @@ const BASE_SCRIPT_MS = 90_000;
 // A media service failure that says whether the same call may go through in a moment (a 5xx, a timeout or rate limit
 // answer, a page with no body) or fails the same way again (no key or no gateway route, a 401/403 or other refusal, an
 // answer larger than the call takes). The message is the same either way: no service text crosses into it. A non-OK
-// answer keeps its status, so a catalog read can tell a query it rejected (400/422) from a refusal of the run.
+// answer keeps its status, so a catalog read can tell a query it rejected (400/422) from a refusal of the run, and a file
+// read a file that can't be had from a service that failed; an answer larger than the call takes is a 413.
 class BrokerFault extends Error {
   constructor(message: string, readonly transient: boolean, readonly status?: number) {
     super(message);
@@ -74,13 +75,13 @@ async function broker(host: MediaHost, path: string, limit: number, body?: unkno
     void response.body?.cancel().catch(() => {});
     const transient = response.ok ? !response.body : TRANSIENT_STATUS(response.status);
     throw new BrokerFault("The media service could not read this model or file.", transient,
-      response.ok ? undefined : response.status);
+      response.ok ? (response.body ? 413 : undefined) : response.status);
   }
   const chunks: Uint8Array[] = [];
   let size = 0;
   for await (const chunk of response.body) {
     size += chunk.length;
-    if (size > limit) throw new BrokerFault("Media input too large.", false);
+    if (size > limit) throw new BrokerFault("Media input too large.", false, 413);
     chunks.push(chunk);
   }
   const mime = response.headers.get("content-type")?.split(";")[0]?.trim() || "application/octet-stream";
@@ -260,7 +261,16 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
   }
   const resolve: MediaResolver = async (source, maxBytes) => {
     if ("disk_path" in source) throw new MediaProblem({ kind: "disk_path" });
-    return broker(host, "/grep/fal/upload", Math.min(INPUT_BYTES, maxBytes), { source });
+    try {
+      return await broker(host, "/grep/fal/upload", Math.min(INPUT_BYTES, maxBytes), { source });
+    } catch (error) {
+      // The service's answer about the file itself: too large, not there or not a reference. Its 403 can also refuse the
+      // run itself (its key, its access), so that one is never told as the file's fault.
+      const status = error instanceof BrokerFault ? error.status : undefined;
+      if (status === 413) throw new MediaProblem({ kind: "input_file", why: "too_large" });
+      if (status === 404 || status === 422) throw new MediaProblem({ kind: "input_file", why: "unreadable" });
+      throw error;
+    }
   };
   const assets = mediaAssets({
     ...host.gateway, runId: host.runId, signal: host.signal, pins, resolve,

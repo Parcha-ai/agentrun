@@ -173,6 +173,7 @@ test("a job open at the run's end reads only what the end persisted", () => {
     [{ state: "failed", cause: "limit", mediaFailure: { kind: "budget", hold: 1.2, available: 0.5 } }, false, ["refused", "budget"]],
     [{ state: "failed", cause: "refused", mediaFailure: { kind: "submission" } }, false, ["refused", "submission"]],
     [{ state: "failed", cause: "refused", mediaFailure: { kind: "model_unserved" } }, false, ["refused", "model_unserved"]],
+    [{ state: "failed", cause: "refused", mediaFailure: { kind: "input_file", why: "form" } }, false, ["refused", "input_file"]],
     [{ state: "failed", cause: "refused", mediaFailure: { kind: "prompt_empty" } }, false, ["refused", "prompt_empty"]],
     [{ state: "failed", cause: "refused", mediaFailure: { kind: "prompt_empty" } }, true, ["unknown", undefined]],
     // The runner's sentence for a submit refused for its own or the gateway's reasons: refused, no kind to name.
