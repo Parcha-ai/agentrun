@@ -240,6 +240,8 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
     let spillRel: string | undefined;
     let flushing: Promise<void> = Promise.resolve();
     let spillError: unknown;
+    // Beside the log's path where a cut command's last append failed.
+    const unsure = (): string => (spillError === undefined ? "" : " (may be incomplete)");
     const flush = (): void => {
       if (spillRel === undefined || heldBytes === 0) return;
       const data = Buffer.concat(held);
@@ -289,7 +291,7 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
       await flushing;
       if (context.abortSignal?.aborted) {
         const aborted = new ExecutionError("aborted", "aborted");
-        if (spillRel !== undefined) aborted.spillPath = `${cwd}/${spillRel}`;
+        if (spillRel !== undefined) aborted.spillPath = `${cwd}/${spillRel}${unsure()}`;
         return err(aborted);
       }
       return err(new ExecutionError("spawn_error", (error as Error)?.message ?? String(error), error as Error));
@@ -302,7 +304,7 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
     const spillPath = spillRel === undefined ? undefined : `${cwd}/${spillRel}`;
     if (ran!.timedOut) {
       const timedOut = new ExecutionError("timeout", `timeout:${given?.timeout}`);
-      if (spillPath !== undefined) timedOut.spillPath = spillPath;
+      if (spillPath !== undefined) timedOut.spillPath = `${spillPath}${unsure()}`;
       return err(timedOut);
     }
     if (spillError !== undefined) return err(new ExecutionError("unknown", `Failed to preserve complete shell output: ${(spillError as Error)?.message ?? String(spillError)}`, spillError as Error));
