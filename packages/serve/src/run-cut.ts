@@ -16,7 +16,7 @@ import { ApiError } from "./errors.js";
 import { ScrubFailed } from "./first-read.js";
 import { importedTexts, passes, personSaid, personSaidBy, personScrubFailed, personTexts } from "./person-text.js";
 import { journalEntries } from "./runner/journal-reader.js";
-import { servedSince } from "./store-reads/journal.js";
+import { servedSince, SERVED_JOURNAL } from "./store-reads/journal.js";
 import { type RunLaunch, readLaunchBody } from "./run-launch.js";
 import { type SignInReader, shownOf } from "./run-view.js";
 import { type RunRow, type Store } from "./store/store.js";
@@ -59,7 +59,7 @@ export async function runCutValues(deps: { serverSecrets: () => string[]; signIn
   let said: readonly string[];
   try {
     said = runRow.importedFrom
-      ? await personSaid(store, runId, [...personTexts(row.body, commands), ...importedTexts(await journalEntries(store.readJournal(runId), BACKGROUND_CONTEXT))], since)
+      ? await personSaid(store, runId, [...personTexts(row.body, commands), ...importedTexts(await journalEntries(store.readJournal(runId, SERVED_JOURNAL), BACKGROUND_CONTEXT))], since)
       : await personSaidBy(store, runId, `${row.body ? 1 : 0} ${commands.length} ${commands.at(-1)?.id ?? 0}`, () => personTexts(row.body, commands), since);
   } catch (error) {
     if (passes(error)) throw new CutNotReadYet();

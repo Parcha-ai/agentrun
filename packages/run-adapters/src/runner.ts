@@ -464,12 +464,14 @@ function stopBases(records: readonly SessionRecord[]) {
     const tokens = counted ? counted.input + (counted.cacheWrite ?? 0) : stoppedInputOf({ size: size.n, bound, ...(last ? { base: last } : {}) });
     if (tokens === undefined) return undefined;
     // A cached part only for a request that grew from its base: what this process expected, else the policy's share
-    // while the base's answer is recent.
+    // while the base's answer is recent. None across a request that is no answer of the turn, such as a summary: the
+    // conversation it sums up is not sent again.
     let cacheRead = 0;
-    if (last && size.n >= last.n) {
-      const age = request.at - last.at;
+    const base = last;
+    if (base && size.n >= base.n) {
+      const age = request.at - base.at;
       if (!counted && ended.cachedInput !== undefined) cacheRead = Math.min(ended.cachedInput, tokens);
-      else if (share !== undefined && age >= 0 && age < CACHE_WARM_MS) cacheRead = Math.min(last.billed, Math.floor(share * tokens));
+      else if (share !== undefined && age >= 0 && age < CACHE_WARM_MS && !earlier.some(([t, e]) => t > base.turn && e.thread === request.thread && e.unanswered !== request.unanswered)) cacheRead = Math.min(base.billed, Math.floor(share * tokens));
     }
     if (counted && cacheRead === 0) return undefined;
     return inputReadOf({ input: tokens - cacheRead, cacheRead });

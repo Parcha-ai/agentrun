@@ -162,8 +162,8 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
     assert.deepEqual([still.state, still.sent, still.booked, still.held, still.words, still.rows], ["ended", 2, 2, 0, 1, ["taken"]]);
   });
   // Sent as the run goes to rest, a message can meet the program with its turn still open.
-  if (harness === "pi") for (const answer of ["approve", "deny", "stop", "cancel"]) test(`approval, the message sent as the run goes to rest, then ${answer}: one wake at most, and the message is ${answer === "cancel" ? "named" : "asked once"}`, { timeout: 120_000 }, async (t) => {
-    const { still, then } = await restPlay(t, harness, { rest: "approval", when: "park", answer });
+  if (harness === "pi") for (const when of ["park", "after"]) for (const answer of when === "park" ? ["approve", "deny", "stop", "cancel"] : ["approve", "deny"]) test(`approval, the message sent ${when === "park" ? "as the run goes to rest" : "after it"}, then ${answer}: one wake at most, and the message is ${answer === "cancel" ? "named" : "asked once"}`, { timeout: 120_000 }, async (t) => {
+    const { still, then } = await restPlay(t, harness, { rest: "approval", when, answer });
     assert.ok(still.wakes <= 1, `woken once at most: ${JSON.stringify(still)}`);
     assert.deepEqual([still.state, still.sent, still.booked, still.held, still.ran, still.rows], ["parked", 1, 1, 0, 0, ["waiting"]]);
     if (answer === "cancel") assert.deepEqual([then.end, then.sent, then.ran, then.booked, then.held, then.rows], ["stopped", 1, 0, 1, 0, ["named"]]);

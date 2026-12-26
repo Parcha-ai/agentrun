@@ -7,8 +7,9 @@ import { test } from 'node:test';
 import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { GEMINI_VISIBLE_MARGIN, geminiImageTokens, OPENAI_IMAGE_TOKENS_MAX, startModelProxy } from '@parcha/agentrun-kernel/host';
-import { AGY_OUTPUT_SHARE, AGY_PIN, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiAnswer, GEMINI_THINKING_ALLOWED, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, interruptedReplies, limitGeminiOutput, streamFailureOf, toldFull } from '@parcha/agentrun-harness-acp';
+import { GEMINI_VISIBLE_MARGIN, geminiImageTokens, KEEPALIVE_MS, OPENAI_IMAGE_TOKENS_MAX, startModelProxy } from '@parcha/agentrun-kernel/host';
+import { AGY_OUTPUT_SHARE, AGY_PIN, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiAnswer, GEMINI_THINKING_ALLOWED, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, interruptedReplies, limitGeminiOutput, STEP_FAILED, STEP_FAILED_CODE, STEP_TRIES_MOST, streamFailureOf, toldFull } from '@parcha/agentrun-harness-acp';
+import { withoutComments } from '../dist/host/gemini-proxy.js';
 
 // Every request here comes from this test's own process, never agy's: the peer check (PEER_CHECK_ENV), which enforces by
 // default, is off in this file but for the test that enforces it.
@@ -144,7 +145,7 @@ async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCou
   return { url: `http://127.0.0.1:${server.address().port}`, requests, gate, release: () => held.splice(0).forEach((res) => res.end()), close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
 }
 
-async function started(t, { origin: originOptions, server, tools = ['echo'], auth, asks, before, log, contextWindow } = {}) {
+async function started(t, { origin: originOptions, server, tools = ['echo'], auth, asks, before, log, contextWindow, fetch: sends } = {}) {
   const origin = await fakeGemini(originOptions);
   t.after(() => origin.close());
   const store = memorySessionStore();
@@ -153,7 +154,7 @@ async function started(t, { origin: originOptions, server, tools = ['echo'], aut
   // `before`: the host's admission of each request (a run cap's beforeRequestOf), else none.
   const booking = await modelPortFor(writer, { key: 's1', onEvent: (event) => { if (event.type === 'request_end') ends.push(event.usage); }, ...(before ? { beforeRequest: before } : {}) });
   const halted = [];
-  const factory = geminiProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY, ...(auth ? { auth } : {}) }, price, ...(log ? { log } : {}) });
+  const factory = geminiProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY, ...(auth ? { auth } : {}) }, price, ...(log ? { log } : {}), ...(sends ? { fetch: sends } : {}) });
   // `asks`: each request the proxy asks the session's booking to admit (its input bound, its output), as it asked.
   const models = asks ? new Proxy(booking.models, { get: (target, name) => (name === 'beforeRequest' ? (request) => { asks.push(request); return target.beforeRequest(request); } : typeof target[name] === 'function' ? target[name].bind(target) : target[name]) }) : booking.models;
   const proxy = await factory({ models, tools, ...(contextWindow ? { contextWindow } : {}), ...(server ? { server } : {}), halt: (reason) => halted.push(reason) });
@@ -571,15 +572,30 @@ test("a side call's answer does not start the turn's count again: only the turn'
   assert.equal(halted.length, 1, `the turn's ${AGY_TRIES}th failure in a row, a side call's answer between`);
 });
 
-test(`a gateway that drops the connection is the proxy's 502 to agy, which it asks again: the ${AGY_TRIES}th in a row ends the run`, async (t) => {
-  const { post, turn, halted } = await started(t, { origin: { fail: Array(AGY_TRIES).fill('reset') } });
-  for (let i = 1; i < AGY_TRIES; i++) {
-    assert.equal((await post(turn, agyBody())).status, 502);
+/** Each of `n` tries of the turn's step gets `status`; its next is refused unsent, and the run ends saying so. */
+async function endsAfter(t, n, fail, status) {
+  const { origin, post, turn, halted } = await started(t, { origin: { fail: Array(n).fill(fail) } });
+  for (let i = 1; i <= n; i++) {
+    assert.equal((await post(turn, agyBody())).status, status);
     assert.equal(halted.length, 0, `#${i}: agy asks again`);
   }
-  assert.equal((await post(turn, agyBody())).status, 502);
+  assert.equal((await post(turn, agyBody())).status, 402);
+  assert.equal(origin.requests.length, n, 'the next one is never sent');
+  assert.equal(String(halted[0]?.message), `${STEP_FAILED_CODE}: ${STEP_FAILED}`);
+}
+
+test(`a connection dropped once the request was sent may be paid: ${STEP_TRIES_MOST} in a row, and the run ends`, (t) => endsAfter(t, STEP_TRIES_MOST, 'reset', 502));
+
+test("a side call's or a summary's broken answers are none of the turn's tries", async (t) => {
+  const n = 6;
+  const { origin, post, turn, halted } = await started(t, { origin: { fail: [...Array(STEP_TRIES_MOST - 1).fill('stream-late-500'), ...Array(n).fill('stream-late-500'), 'stream-late-500'] } });
+  const summary = agyBody({ extra: { contents: [{ role: 'user', parts: [{ text: 'Write a continuation summary' }] }] } });
+  for (let i = 1; i < STEP_TRIES_MOST; i++) await post(turn, agyBody());
+  for (let i = 0; i < n; i++) assert.equal((await post(turn, i ? sideBody() : summary)).status, 200);
+  assert.equal((await post(turn, agyBody())).status, 200, 'the last try of its own');
+  assert.equal((await post(turn, agyBody())).status, 402);
+  assert.equal(origin.requests.length, STEP_TRIES_MOST + n);
   assert.equal(halted.length, 1);
-  assert.match(String(halted[0]?.message), new RegExp(`${AGY_TRIES} times in a row \\(502\\)`));
 });
 
 test("an error on a side call (no tools) ends nothing: agy gets it as it came", async (t) => {
@@ -629,16 +645,7 @@ test("a stream's end read for its error: the error's code, else 500; whether the
   assert.equal(streamFailureOf(''), undefined);
 });
 
-test(`an error after the model's words in a turn's stream is asked again whatever its code: the ${AGY_TRIES}th in a row ends the run`, async (t) => {
-  const { post, turn, halted } = await started(t, { origin: { fail: Array(AGY_TRIES).fill('stream-late-500') } });
-  for (let i = 1; i < AGY_TRIES; i++) {
-    assert.equal((await post(turn, agyBody())).status, 200);
-    assert.equal(halted.length, 0, `#${i}: agy asks again`);
-  }
-  await post(turn, agyBody());
-  assert.equal(halted.length, 1);
-  assert.match(String(halted[0]?.message), new RegExp(`${AGY_TRIES} times in a row \\(500 inside its answer\\)`));
-});
+test(`an error after the model's words in a turn's stream may be paid, whatever its code: ${STEP_TRIES_MOST} in a row, and the run ends`, (t) => endsAfter(t, STEP_TRIES_MOST, 'stream-late-500', 200));
 
 test("a turn's stream that ends clean starts the count again; a side call's stream error ends nothing", async (t) => {
   const fails = Array(AGY_TRIES - 1).fill('stream-503');
@@ -1420,6 +1427,49 @@ test("a summary that breaks off or is stopped after its first count leaves agy t
     const { ask } = await piecewise(t, 100_000, (n) => [whole(60_000), whole(60_500), whole(300), whole(61_000), whole(62_000)][n - 1]);
     assert.deepEqual([await told(ask), await told(ask, summary), await told(ask, side), await told(ask), await told(ask)], [true, false, false, false, false]);
   }
+});
+
+test("an event stream's comment lines are taken out, however its pieces fall, and all else goes on byte for byte", async () => {
+  const cases = [
+    [': keepalive\n\n', ''],
+    [': a\r\n\r\ndata: {"a":": b"}\r\n\r\n: c\r\n\r\n: d\r\n\r\ndata: é\r\n\r\n', 'data: {"a":": b"}\r\n\r\ndata: é\r\n\r\n'],
+    ['event: x\n: inside\ndata: 1\n\n: before\ndata: 2\n\n\n', 'event: x\ndata: 1\n\ndata: 2\n\n\n'],
+    ['data: 1\n: after\n\ndata: cut', 'data: 1\n\ndata: cut'],
+  ];
+  const read = async (type, bytes, size) => {
+    const pieces = Array.from({ length: Math.ceil(bytes.length / size) }, (_, n) => bytes.subarray(n * size, (n + 1) * size));
+    const body = new ReadableStream({ start: (c) => { for (const piece of pieces) c.enqueue(piece); c.close(); } });
+    return (await withoutComments(async () => new Response(body, { status: 200, headers: { 'content-type': type } }))('http://x')).text();
+  };
+  for (const [sent, got] of cases) {
+    const bytes = Buffer.from(sent);
+    for (let size = 1; size <= bytes.length; size++) assert.equal(await read('text/event-stream; charset=utf-8', bytes, size), got, `${JSON.stringify(sent)} in pieces of ${size}`);
+    assert.equal(await read('application/json', bytes, bytes.length), sent, 'no event stream: as it came');
+  }
+});
+
+test('agy is written no comment line by its proxy, neither the proxy\'s own on a silent stream nor one the provider sent', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const turnOfLoop = () => new Promise((resolve) => setImmediate(resolve));
+  let provider;
+  const { url, headers, turn, ends } = await started(t, { fetch: async () => new Response(new ReadableStream({ start: (c) => void (provider = c) }), { status: 200, headers: { 'content-type': 'text/event-stream' } }) });
+  const event = (text, end = {}) => `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text }] }, ...end }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2 } })}\r\n\r\n`;
+  const [first, last] = [event('one'), event('two', { finishReason: 'STOP' })];
+  const asked = fetch(`${url}${turn}`, { method: 'POST', headers: headers(), body: JSON.stringify(agyBody()) });
+  let got = '';
+  const read = (async () => { for await (const piece of (await asked).body.pipeThrough(new TextDecoderStream())) got += piece; })();
+  const silence = async () => { for (let n = 0; n < 2; n++) { t.mock.timers.tick(KEEPALIVE_MS); for (let k = 0; k < 50; k++) await turnOfLoop(); } };
+  const send = (text) => provider.enqueue(new TextEncoder().encode(text));
+  while (!provider) await turnOfLoop();
+  await silence();
+  send(`: from the provider\n\n${first}`);
+  while (!got.includes('one')) await turnOfLoop();
+  await silence();
+  send(last);
+  provider.close();
+  await read;
+  assert.equal(got, first + last);
+  assert.equal(ends.length, 1);
 });
 
 test('agy is the version its thresholds were measured on', () => {

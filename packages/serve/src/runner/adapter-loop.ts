@@ -54,6 +54,8 @@ import { messageEntries, unansweredMessages } from "./loop/unanswered.js";
 import { createTurnMessages, deferUntilRunEnd, deliveryRace, openAsk, steerFailure, writesCliMessage, type TurnEnd } from "./loop/turn-messages.js";
 import { foldCapRaiseState } from "./cap-raise-state.js";
 
+/** How long a claim that ends a stopped run waits for pi to cut the turn left open, before it hands the claim back. */
+const STOPPED_TURN_CUT_MS = 10_000;
 /** The root entries a claim writes before its turn, whatever the run's turns are (its session's key, a phase row, a
  *  takeover's note, its computer's hold, the learning seed it laid, the computer it made), a person's own command's
  *  row (USER_SHELL), which is no turn, and a message's send mark (messageSending): read past when a claim asks whether the
@@ -95,7 +97,7 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
   return false;
 };
 import { failureOf } from "./failure-of.js";
-import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, isNoAnswerEnd, NO_ANSWER_WORDS, noAnswerEnd, OUTPUT_LIMIT, stopEnd, type StopReason, RELEASE_MARGIN_MS } from "./loop-contract.js";
+import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, isNoAnswerEnd, NO_ANSWER_WORDS, noAnswerEnd, OUTPUT_LIMIT, stopEnd, stoppedByPerson, type StopReason, RELEASE_MARGIN_MS } from "./loop-contract.js";
 import { withModelError } from "./loop-trace.js";
 import { createReleaseWindow, type ReleaseRoom, type SettleHook } from "./loop/release.js";
 import { createStopControl } from "./loop/stop.js";
@@ -980,6 +982,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** Whether the computers' settle is still owed: the run's end let the tool hosts go and left it for after the project
    *  capture (settleHost). A release that comes first (the end path cut, a shutdown, a lost claim) runs it then. */
   let settleOwed = false;
+  /** Whether pi has its models (set as its session opens). For pi before that, and for any harness before its spec, a
+   *  shutdown's release is not let through the seal: it sets pi's tasks running, and with no model found pi would write the
+   *  run's open turn failed. */
+  let modelsSet = false;
   const releaseHostNow = async (on: Harness | undefined, how: { readonly end?: true }): Promise<void> => {
     endWait();
     if (!on) return;
@@ -991,7 +997,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (how.end) settleOwed = true;
     const release = releaseWindow.hooksFor(on, how.end ? "end" : "release");
     const journal = gate;
-    await (journal ? journal.through(release, shutDown) : release());
+    const letThrough = modelsSet || specNow?.record === "loop";
+    if (!letThrough) releaseWindow.releaseHold?.();
+    await (journal ? journal.through(release, () => shutDown() && letThrough) : release());
   };
   /** The computers' settle the run's end left owed (releaseHost's `end`): their time booked up to now, under the same
    *  bound and through the same gate as the tool hosts' release. Once. */
@@ -2006,7 +2014,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await deps.flush();
           },
         });
-        const runOf: AdapterRun = { harness, falDelivery, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, sandbox, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), ...(deps.claimGone ? { claimGone: deps.claimGone } : {}), shutDown, ...(deps.clientsAttached ? { clientsAttached: deps.clientsAttached } : {}), endCut };
+        const runOf: AdapterRun = { harness, falDelivery, registry, setModels: (given) => void ([models, modelsSet] = [given, true]), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, sandbox, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), ...(deps.claimGone ? { claimGone: deps.claimGone } : {}), shutDown, ...(deps.clientsAttached ? { clientsAttached: deps.clientsAttached } : {}), endCut };
         // The spec, its MCP claim step among it (mcpForClaim, before the session opens). A refusal there ends the run in its
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.
@@ -3268,6 +3276,41 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const rootEntries = rootFound ? await entriesOf(gate.journal, rootFound.id, context) : undefined;
         const { jobKept, pending: pendingLookBack } = lookBackAtOpen(lookingBackOpen, rootEntries);
         claimPhase.move({ type: "recovery", pending: pendingLookBack });
+        // A turn an earlier claim left open goes on from here: pi's as its session opens, a CLI's at recover(). A stop or
+        // cancel written while the run had no runner comes first, so none of that turn's calls or requests starts after
+        // it. Not known (the store did not answer) is never read as none: the claim is handed back, for a later one to
+        // read again. A job whose end is kept (jobKept) keeps that end: its look-back's own cut takes the stop.
+        if (restarts === 0 && claim.from === "running" && deps.stopFirst) {
+          const gone = new Promise<void>((resolve) => (deps.signal.aborted ? resolve() : deps.signal.addEventListener("abort", () => resolve(), { once: true })));
+          try {
+            // In a run's own process the stop itself may come after this answer.
+            if (await deps.stopFirst()) await Promise.race([stopping, gone]);
+          } catch {
+            // A shutdown ends the read too: the claim goes on to the open, as below.
+            if (!leftForNextClaim()) {
+              await interrupted("its stop could not be read");
+              return { state: "interrupted", unstarted: true };
+            }
+          }
+          const cut = loopStop.snapshot.reason as StopReason | undefined;
+          if (cut?.kind === "command" && !pendingLookBack) {
+            const stopped = rootFound ?? (await harness.root(context));
+            // pi's open turn is cut in its own record first, as a stop of its session cuts it: left there, the next message's
+            // claim would go on with it (Reopened, below). The session's tools and models are not there yet, so nothing of
+            // the turn can run meanwhile. Not cut in time, the end is not written over it: a later claim cuts it.
+            let bound: NodeJS.Timeout | undefined;
+            const late = new Promise<false>((resolve) => (bound = setTimeout(() => resolve(false), STOPPED_TURN_CUT_MS)));
+            const isCut = await Promise.race([stopped.abort(context).then(() => true, () => false), late, gone.then(() => false)]);
+            clearTimeout(bound);
+            if (!isCut) {
+              const end = await interrupted("the turn its stop ends could not be cut");
+              return deps.signal.aborted ? end : { state: "interrupted", uncut: true };
+            }
+            return await writeEnd(harness, stopped, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
+          }
+          // A shutdown or a lost claim goes on to the open, as with no stop to read: once pi has its models, the release's
+          // records are let through and the open turn is held for the next claim (leftForNextClaim).
+        }
         if (restarts === 0 && spec.record !== "loop" && rootFound && rootEntries && !pendingLookBack) {
           // A raise whose follow-up is not placed yet: that turn reads what is queued.
           const { budget, lastRaise } = foldCapRaiseState(rootEntries);
@@ -3404,7 +3447,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             }
           }
           const endsRoot = endBeforeReopen !== undefined;
-          if (endsRoot && !inFlight && session!.state === "open_turn") await session!.settleOpenTurn();
+          // A person's stop reaches the calls that turn left unstarted too: read from the end itself, so a claim lost here
+          // leaves the next one to answer them the same way.
+          if (endBeforeReopen && !inFlight && session!.state === "open_turn") await session!.settleOpenTurn(stoppedByPerson(endBeforeReopen) ? { stopped: true } : {});
           // A session still new (a person stopped the run before its first input was sent): the follow-up is its first
           // input, and the input the person stopped is never sent.
           firstInputPlaced = undefined;

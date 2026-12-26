@@ -112,7 +112,7 @@ function note(held: Held, entry: EntryRecord): void {
 
 /** Do not publish a partial history. The next page may already contain the answer. */
 async function probe(store: WaitsDeps["store"], row: RunRow, held: Held, now: number): Promise<"more" | "open" | "resolved" | "legacy"> {
-  const journal = store.readJournal(row.id, { light: true, keep: 64 });
+  const journal = store.readJournal(row.id, { light: true, keep: 64, withoutState: true });
   try {
     if (held.from === 0 && !(await journal.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT))) return "legacy";
     const page = await journal.scanEntries({

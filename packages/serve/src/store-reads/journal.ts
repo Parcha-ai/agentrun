@@ -30,7 +30,7 @@ import { mcpNameOf, mcpToolName } from "../tool-names.js";
 import { Turns } from "../turns.js";
 import { ByteLru } from "../byte-lru.js";
 import { PANE_STATE, ROLLOUT } from "../runner/pane-rollout.js";
-import { forgetPaneTranscripts, withPaneTranscripts } from "./pane-transcript.js";
+import { forgetPaneTranscripts, paneStoresAhead, withPaneTranscripts } from "./pane-transcript.js";
 import { mediaJobsOf, mediaShaped, withMediaJobs } from "./media-jobs.js";
 
 /** How a reader that never needs a call's input whole and cuts no held value from what it reads (a run's spend: it reads
@@ -38,22 +38,26 @@ import { mediaJobsOf, mediaShaped, withMediaJobs } from "./media-jobs.js";
  *  ends, LIGHT_STRING_KEEP bytes each (store/journal/light-record.ts). A reader that cuts held values reads by
  *  lightJournalOf instead. So a GET of a run whose tools wrote big files reads in time that follows its calls, not the
  *  bytes they wrote. One object, so a read-ahead keys the reads it makes and the build's alike. */
-export const LIGHT_JOURNAL: JournalReadOptions = { light: true, keep: LIGHT_STRING_KEEP };
+export const LIGHT_JOURNAL: JournalReadOptions = { light: true, keep: LIGHT_STRING_KEEP, withoutState: true };
+
+/** How any other reader on the server reads a run's journal: every record as written, but for the state its harness keeps
+ *  to go on from, which stays in the database (store/journal/state-record.ts). A reader that resumes the run never does. */
+export const SERVED_JOURNAL: JournalReadOptions = { withoutState: true };
 
 /** How a reader that cuts `values` from what it shows (a run's view, by the run's cut: run-cut.ts runCutValues) and never
  *  shows a call's input whole reads a run's journal: light, each end of a long string of a call's input sized for the
- *  longest of `values` (lightKeepOf), so each end holds whole every value a whole read would cut there. Undefined (read
- *  whole) when the cut can't be read or holds no value. */
-export function lightJournalOf(cut: { readonly values: readonly string[] } | "unreadable"): JournalReadOptions | undefined {
+ *  longest of `values` (lightKeepOf), so each end holds whole every value a whole read would cut there. SERVED_JOURNAL (no
+ *  string cut) when the cut can't be read or holds no value. */
+export function lightJournalOf(cut: { readonly values: readonly string[] } | "unreadable"): JournalReadOptions {
   const keep = cut === "unreadable" ? undefined : lightKeepOf(cut.values);
-  return keep === undefined ? undefined : { light: true, keep };
+  return keep === undefined ? SERVED_JOURNAL : { light: true, keep, withoutState: true };
 }
 
 /** A run's entries from the one store, in log order (by id across every conversation), as the old "SELECT record FROM
  *  entries ORDER BY id" read them for a settled run. A run with no journal reads as none. `options`: Store.readJournal's
  *  (LIGHT_JOURNAL for a reader that needs no call's input whole and cuts no held value). */
 export async function runEntries(store: Store, runId: string, context: Context, options?: JournalReadOptions): Promise<EntryLike[]> {
-  return inLogOrder(await journalEntries(options ? store.readJournal(runId, options) : store.readJournal(runId), context));
+  return inLogOrder(await journalEntries(store.readJournal(runId, options ?? SERVED_JOURNAL), context));
 }
 
 /** `entries` (a journal read's, conversation by conversation) in log order: by id across every conversation. */
@@ -63,7 +67,7 @@ export const inLogOrder = (entries: readonly unknown[]): EntryLike[] => (entries
  *  `after`, the entry before its input, and `until`, the run's end entry once written; `earlier`, each earlier round's (a
  *  follow-up opened the run again after it). Undefined for a run that asked none. */
 export async function runReflect(store: Store, runId: string, context: Context): Promise<Pick<Reflect, "after" | "until" | "earlier"> | undefined> {
-  return reflectOf(await journalRecords(store.readJournal(runId), context));
+  return reflectOf(await journalRecords(store.readJournal(runId, SERVED_JOURNAL), context));
 }
 
 type Records = Awaited<ReturnType<typeof journalRecords>>;
@@ -296,7 +300,7 @@ export function inFlightEntries(entries: readonly EntryLike[], cut: boolean) {
  *  read once: `given`, the run's records as its caller read them (a view that says more of the same entries, its cost's
  *  `plan` among them, so both are of one read), else here. */
 export async function runTimeline(store: Store, runId: string, context: Context, options: TimelineOptions = {}, given?: Records): Promise<TimelineEvent[]> {
-  const records = given ?? (await journalRecords(store.readJournal(runId), context));
+  const records = given ?? (await journalRecords(store.readJournal(runId, SERVED_JOURNAL), context));
   const entries = inLogOrder(records.entries);
   // A pane's run shows the conversation its CLI wrote, read from the transcript (or agy's stores) mirrored into its
   // journal (pane-transcript.ts), among the journal's own rows; its cost is its booking's, as a CLI harness's is.
@@ -376,6 +380,12 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const rows = run?.importedFrom ? importedUsage(priced, run, options) : priced;
   return labelled(reflect, withComputerCalls(withLearnedNodes(await datedRows(store, runId, catalogNamed(rows, catalog)), entries, options.redact), entries, options.redact));
+}
+
+/** The reads runTimeline makes beside run `runId`'s journal (`entries`) for a pane whose conversation is kept in stores
+ *  (pane-transcript.ts paneStoresAhead), made in a read-ahead. */
+export async function paneReadsAhead(store: Store, runId: string, entries: readonly Pick<EntryLike, "id" | "kind" | "data">[]): Promise<void> {
+  if (entries.some((entry) => entry.kind === PANE_STATE)) await paneStoresAhead(store, runId, entries, await paneOf(store, runId));
 }
 
 /** The CLI of run `runId`'s pane, as its launch names it; undefined for a run that is no pane, or whose launch is gone. */

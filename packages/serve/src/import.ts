@@ -4,6 +4,7 @@
 // skill folders; each session one run, ended as it ended, its transcript the run's timeline. An imported run is
 // history: it takes no message, stop or cancel. Nothing leaves the machine, every string written has the environment's
 // key values cut out, and every file written is the owner's only. Read again, it imports only the sessions it has not.
+import { SERVED_JOURNAL } from "./store-reads/journal.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, type Stats } from "node:fs";
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
@@ -30,7 +31,7 @@ import { openServerSecretsOverStore } from "./server-secrets-store.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import { type RefusedReason, readWorkBytes, WorkRefused, walkWork } from "./workspace.js";
 import { journalEntries } from "./runner/journal-reader.js";
-import { bodyOf, type NewRevision, openStore, SchemaVersionUnknown, type Store, StoreFromEarlierVersion, StoreOwned, storeTarget } from "./store/index.js";
+import { bodyOf, type JournalReadOptions, type JournalReads, type NewRevision, openStore, SchemaVersionUnknown, type Store, StoreFromEarlierVersion, StoreOwned, storeTarget } from "./store/index.js";
 import { STORE_FILE } from "./store/sqlite/store.js";
 import { foundOverStore } from "./store-reads/import-summary.js";
 import { entriesOf, message } from "./import-entries.js";
@@ -42,7 +43,7 @@ export type ImportStore = {
   agents: Pick<Store["agents"], "get" | "create" | "addRevision" | "setCurrent" | "revisions">;
   runs: Pick<Store["runs"], "list">;
   importRun: Store["importRun"];
-  readJournal: Store["readJournal"];
+  readJournal(runId: string, options?: JournalReadOptions): JournalReads;
 };
 
 /** Read only the explicitly selected project's historical sessions for an outbound connector. Metadata enumeration
@@ -855,7 +856,7 @@ async function seenIn(store: ImportStore | undefined, agentId: string): Promise<
   for (const run of await store.runs.list({ agentId })) {
     const source = run.importedFrom?.source;
     if (source !== "claude-code" && source !== "opencode" && source !== "copilot") continue;
-    for (const entry of (await journalEntries(store.readJournal(run.id), ctx)) as unknown as EntryLike[]) {
+    for (const entry of (await journalEntries(store.readJournal(run.id, SERVED_JOURNAL), ctx)) as unknown as EntryLike[]) {
       const id = (entry.model?.[0] as { responseId?: unknown } | undefined)?.responseId;
       const { record_uuids: uuids, record_keys: keys } = (entry.data ?? {}) as { record_uuids?: unknown; record_keys?: unknown };
       if (source === "opencode") {
