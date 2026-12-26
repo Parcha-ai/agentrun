@@ -16,7 +16,7 @@ import { checkMount, readBackOf, WORKSPACE, type MountSpec } from "@parcha/agent
 
 The package root holds the protocol, the registry and the descriptors, and loads no provider: a provider loads by its
 id (`providerFor(id, options)`, which imports that one provider's file), or from its subpath (`/docker`, `/daytona`,
-`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`, `/tensorlake`). A provider's
+`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`, `/tensorlake`, `/anona`). A provider's
 option types (`DockerProviderOptions`, `ModalProviderOptions` and the like) come from its subpath too, not the root.
 
 The package carries the daemon for Linux amd64 and arm64 in `dist/`, so a provider runs it with no Go on the host. A
@@ -879,6 +879,7 @@ live under:
   | `NORTHFLANK_API_TOKEN`, `NORTHFLANK_COMPUTER_PROJECT_ID`, `NORTHFLANK_COMPUTER_TEAM_ID` | Northflank's `token` (the name Northflank's own client reads), `projectId` (required, no default) and `teamId` (an organisation token's alone) |
   | `MARITIME_API_KEY` | Maritime's `apiKey`: the name Maritime's own SDK reads |
   | `FREESTYLE_API_KEY` | Freestyle's `apiKey`: the name Freestyle's own SDK and CLI read |
+  | `ANONA_API_KEY` | Anona Compute's `apiKey` |
   | `ARCHIL_API_KEY` | Archil's `apiKey`: the key serve's Archil folders take; its `region` is the `archilRegion` setting, with no default and required: serve offers no Archil sandbox until a server names it |
   | `TENSORLAKE_API_KEY` | Tensorlake's `apiKey`: the name Tensorlake's own CLI and SDK read |
 
@@ -2678,6 +2679,51 @@ It can list and terminate an instance even after losing the entire local store. 
 prevents connecting to the computer. Release it and start another. The janitor checks ownership again before
 requesting termination. A deadline guard shuts down work inside the instance. **Release the computer
 and confirm termination**. Shutting down inside the instance does not end Lambda billing. Only termination does.
+
+## Anona Compute
+
+```ts
+import { providerFor } from "@parcha/agentrun-computer";
+
+// The key is the caller's to pass (serve's ANONA_API_KEY); the e2b package (2.63.0) is an optional peer, as for E2B.
+const anona = await providerFor("anona", { apiKey });
+const made = await anona.create({ image: "base", lifetimeMs: 600_000, network: "none" }, { requestId: "r1#3" });
+```
+
+An Anona computer is a sandbox on [Anona Compute](https://anonalabs.com/compute): a Linux microVM of the agent's own,
+with commands, files, network rules and a time limit. Make a key in the [dashboard](https://compute.anonalabs.com); the
+[documentation](https://compute.anonalabs.com/docs) covers the rest.
+
+Its API is compatible with E2B's: the `e2b` package works against its domain, `compute.anonalabs.com` (its API is
+`https://api.compute.anonalabs.com`). So `src/anona.ts` adds no host of its own. `AnonaProvider` is E2B's provider (`src/e2b.ts`) given a variant
+(`E2BVariant`) that changes four things, and E2B's behaviour is exactly as it was:
+
+- the descriptor, `anona`, with one key, `ANONA_API_KEY`; a Linux sandbox alone, with no desktop and no Archil mount, from
+  the `base` template, which `prepareImage()` answers (or the template `options.template` names);
+- the domain, `compute.anonalabs.com` unless `domain` or `apiUrl` names another;
+- `/opt` root's alone, beside E2B's paths (`HostFacts.rootOnly`), since Anona's templates let the sandbox user own it;
+- no seed snapshot (`bake: false`), since Anona refuses network settings on a create from one; and no image built from a
+  spec.
+
+The daemon is a child of envd, started through the host's `exec` (connect `exec` alone: Anona has no dial path). Everything
+else, the lifetime, the listing, the release, the port and the checks, is E2B's host's, described under [E2B](#e2b).
+
+### Conformance on Anona Compute
+
+```sh
+AGENTRUN_COMPUTER_LIVE_ANONA=1 COMPUTER_ANONA_API_KEY=... pnpm --filter @parcha/agentrun-computer run conformance --provider anona
+```
+
+The conformance module, `dist/conformance/anona.js`, checks `AGENTRUN_COMPUTER_LIVE_ANONA=1` before it reads anything
+else, and caps every computer at 30 minutes. It reads `COMPUTER_ANONA_API_KEY` (`apiKey`, required),
+`COMPUTER_ANONA_DOMAIN` (`domain`), `COMPUTER_ANONA_TEMPLATE` (the run's template, `base` by default),
+`COMPUTER_ANONA_DAEMON` (`daemonPath`), `COMPUTER_ANONA_USER` (`daemonUser`) and `COMPUTER_ANONA_MAX_LIFETIME_MS`
+(`maxLifetimeMs`), and refuses while `E2B_SANDBOX_URL` is set. It never reads `ANONA_API_KEY` or `E2B_API_KEY`. The
+live sweep is the shared one (`--provider anona`), through the module's `createHost`.
+
+**Unverified**, since the conformance run does not cover them: a sandbox's `trafficAccessToken` and `getHost` working as E2B's (the descriptor declares
+`ports`, as E2B's does); the longest lifetime a key may ask for (the host allows E2B Pro's 24 h, and the run asks 30
+minutes); and the create's answer carrying the size it runs at (`sized`).
 
 ## Agent37
 

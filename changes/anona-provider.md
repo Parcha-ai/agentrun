@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-computer, @parcha/agentrun-serve
+kind: feature
+---
+A new computer provider, `anona`: a Linux sandbox on Anona Compute, where each agent gets its own microVM. It takes `ANONA_API_KEY` and loads from `@parcha/agentrun-computer/anona` or `providerFor("anona", { apiKey })`. Anona's API is compatible with E2B's, so it is E2B's provider with a variant of its own (`E2BVariant`, a second argument of `E2BProvider`), not a copy of its host, so it needs the same `e2b` package (an optional peer) and E2B's own behaviour is unchanged. Against Anona's domain, `compute.anonalabs.com`, the variant starts a sandbox from the `base` template, makes `/opt` root's alone beside E2B's paths (Anona's templates let the sandbox user own it), makes no seed snapshot (Anona refuses network settings on a create from one) and builds no image from a spec. It is a Linux sandbox alone: no desktop and no Archil mount. Serve offers it as a box once `AGENTRUN_BOXES` lists `anona` and the key is set, and the launcher holds `ANONA_API_KEY` with the other secrets. The conformance module reads `COMPUTER_ANONA_API_KEY`, behind `AGENTRUN_COMPUTER_LIVE_ANONA=1`.

@@ -17,7 +17,8 @@
     "northflank",
     "maritime",
     "freestyle",
-    "tensorlake"
+    "tensorlake",
+    "anona"
   ],
   "type": "module",
   "license": "Apache-2.0",
@@ -107,6 +108,10 @@
     "./freestyle": {
       "types": "./dist/freestyle.d.ts",
       "default": "./dist/freestyle.js"
+    },
+    "./anona": {
+      "types": "./dist/anona.d.ts",
+      "default": "./dist/anona.js"
     },
     "./archil": {
       "types": "./dist/archil.d.ts",

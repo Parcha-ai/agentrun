@@ -9,6 +9,7 @@ import type { Sandbox, SandboxInfo, SandboxOpts, Template } from "e2b";
 import { type ImageSpec, canonicalSpec, imageEnvStep } from "./image-spec.js";
 import { boxE2bTemplate } from "./box-image.js";
 import { E2B } from "./descriptors/e2b.js";
+import type { ProviderDescriptor } from "./descriptor.js";
 import { DEADLINE_LABEL, show } from "./drift.js";
 import { installedProxy, type ProxyEnv, proxyFor, proxyForDomain } from "./env-proxy.js";
 import { createHash } from "node:crypto";
@@ -111,8 +112,32 @@ export interface E2BOptions extends Omit<E2BProviderOptions, "Sandbox"> {
 
 const DEFAULT_DOMAIN = "e2b.app";
 
+/**
+ * What differs between E2B and a cloud that speaks E2B's API and runs on this same host (anona.ts): the descriptor it
+ * declares, the domain, template and kind it starts from when none is given, the paths its templates leave to a user
+ * beyond ROOT_ONLY, and whether it keeps a seed snapshot (the adapter's bake) and builds an image from a spec. E2B's own is
+ * E2B_VARIANT, and a provider of another cloud passes its own as E2BProvider's second argument.
+ */
+export interface E2BVariant {
+	readonly descriptor: ProviderDescriptor;
+	/** The domain when options.domain names none. */
+	readonly domain: string;
+	/** The template prepareImage() answers when options.template names none. */
+	readonly template: () => string;
+	/** The kind when options.kind names none. */
+	readonly kind: "desktop" | "linux";
+	/** Paths the cloud's templates let the sandbox user own, root's alone here too (HostFacts.rootOnly), after ROOT_ONLY's. */
+	readonly rootOnly: readonly string[];
+	/** Whether create's seed snapshot is made (Sandbox.createSnapshot); false where the cloud refuses a create from one. */
+	readonly bake: boolean;
+	/** Whether a spec's image is built through the SDK's Template. */
+	readonly builds: boolean;
+}
+
+export const E2B_VARIANT: E2BVariant = { descriptor: E2B, domain: DEFAULT_DOMAIN, template: boxE2bTemplate, kind: "desktop", rootOnly: [], bake: true, builds: true };
+
 /** The server's name for the setting that fills `option` (its descriptor's key), for words that name what to fix. */
-const settingName = (option: string): string => E2B.keys.find((key) => key.option === option)?.name ?? option;
+const settingName = (variant: E2BVariant, option: string): string => variant.descriptor.keys.find((key) => key.option === option)?.name ?? option;
 
 /**
  * The connection options every SDK call is given: the API at apiUrl when given, else https://api.<domain>. Exported for
@@ -132,9 +157,9 @@ export function connectionOptions({ apiKey, domain, apiUrl }: { apiKey: string; 
  * while it is set in process.env, which the SDK reads. This read is a guard and not a setting, one of the library's two
  * touches of the environment (README, Settings); it only reads, and writes nothing.
  */
-function ambientProblem(): string | undefined {
+function ambientProblem(label: string): string | undefined {
 	if (process.env.E2B_SANDBOX_URL) {
-		return "the E2B provider refuses to start while E2B_SANDBOX_URL is set: the SDK would send every call into a sandbox there. Unset it";
+		return `the ${label} provider refuses to start while E2B_SANDBOX_URL is set: the SDK would send every call into a sandbox there. Unset it`;
 	}
 	return undefined;
 }
@@ -146,11 +171,19 @@ function ambientProblem(): string | undefined {
  * never echoing the key.
  */
 export async function create(options: E2BOptions): Promise<E2BProvider> {
+	return createFor(E2B_VARIANT, (made) => new E2BProvider(made), options);
+}
+
+/**
+ * create() for a provider of any cloud that speaks E2B's API (anona.ts): the SDK's classes loaded as create loads them, in
+ * the words of the variant's own label, and handed to `make`, which builds the provider.
+ */
+export async function createFor<P extends E2BProvider>(variant: E2BVariant, make: (options: E2BProviderOptions) => P, options: E2BOptions): Promise<P> {
 	const { Sandbox: given, Template: givenTemplate, ...rest } = options ?? ({} as E2BOptions);
 	// The package's Template with its Sandbox alone: a caller's own Sandbox (a test's) builds with the Template it gives.
-	const sdk = given === undefined ? await vendorSdk<{ Sandbox: E2BSandboxClass; Template?: E2BTemplateClass }>(E2B.label, "e2b") : undefined;
+	const sdk = given === undefined ? await vendorSdk<{ Sandbox: E2BSandboxClass; Template?: E2BTemplateClass }>(variant.descriptor.label, "e2b") : undefined;
 	const Template = givenTemplate ?? sdk?.Template;
-	return new E2BProvider({ ...rest, Sandbox: given ?? sdk!.Sandbox, ...(Template === undefined ? {} : { Template }) });
+	return make({ ...rest, Sandbox: given ?? sdk!.Sandbox, ...(Template === undefined ? {} : { Template }) });
 }
 
 /** The conformance CLI's module for E2B: its live switch, the run's 30-minute cap, its template and the drifted twin. */
@@ -259,11 +292,14 @@ const SNAPSHOT_PAGES = 50;
 
 /** E2B's sandboxes as a MachineHost (./host.ts). */
 class E2BHost implements MachineHost {
-	readonly descriptor = E2B;
+	/** E2B's, or the variant's own (E2BVariant): set once, in the constructor. */
+	readonly descriptor: ProviderDescriptor = E2B;
 	readonly facts: HostFacts;
 	/** connect exec alone: a dial host has neither (HostFacts.connect). */
 	readonly exec?: MachineHost["exec"];
 	readonly upload?: MachineHost["upload"];
+	/** The template a create starts from when none is named, in the words of check(). */
+	readonly #defaultImage: string;
 	readonly #Sandbox: SdkSandboxClass;
 	readonly #connection: E2BConnectionOptions;
 	readonly #requestMs: number;
@@ -272,19 +308,21 @@ class E2BHost implements MachineHost {
 	/** Each sandbox create or connect gave, by id, for envd's commands and files: let go of at its delete. */
 	readonly #sandboxes = new Map<string, Sandbox>();
 
-	constructor(Sandbox: E2BSandboxClass, connection: E2BConnectionOptions, requestMs: number, connect: "exec" | "dial", fetcher: typeof fetch, TemplateSdk?: E2BTemplateClass) {
+	constructor(Sandbox: E2BSandboxClass, connection: E2BConnectionOptions, requestMs: number, connect: "exec" | "dial", fetcher: typeof fetch, TemplateSdk?: E2BTemplateClass, variant: E2BVariant = E2B_VARIANT) {
+		this.descriptor = variant.descriptor;
+		this.#defaultImage = variant.template();
 		this.#Sandbox = Sandbox as SdkSandboxClass;
 		const templates = TemplateSdk as Partial<Pick<SdkTemplate, "build" | "exists">> | undefined;
 		// A caller's image from a spec, where the SDK's Template builds one: exec alone, as a dial machine's start is the box
 		// template's agentrun-dial.
-		if (connect === "exec" && typeof TemplateSdk === "function" && typeof templates?.build === "function" && typeof templates.exists === "function") {
+		if (connect === "exec" && variant.builds && typeof TemplateSdk === "function" && typeof templates?.build === "function" && typeof templates.exists === "function") {
 			const builder = TemplateSdk as SdkTemplate;
 			this.buildImage = (spec, name, say, ctx) => this.#buildImage(builder, spec, name, say, ctx);
 			this.hasImage = (name, ctx) => builder.exists(name, this.#api(ctx.timeoutMs, ctx.signal));
 		}
 		this.#connection = connection;
 		this.#requestMs = requestMs;
-		this.#rest = rest({ base: connection.apiUrl, headers: () => ({ "X-API-KEY": connection.apiKey, Accept: "application/json" }), vendor: E2B.id, fetch: fetcher, timeoutMs: requestMs });
+		this.#rest = rest({ base: connection.apiUrl, headers: () => ({ "X-API-KEY": connection.apiKey, Accept: "application/json" }), vendor: variant.descriptor.id, fetch: fetcher, timeoutMs: requestMs });
 		this.facts = {
 			daemon: "child",
 			isolation: "microvm",
@@ -296,7 +334,7 @@ class E2BHost implements MachineHost {
 			windowManager: true,
 			// System paths whose permissions E2B's template build sets wider than root's, on its templates and ours alike: the
 			// adapter's step on exec, the launch's on dial (DIAL_LAUNCH).
-			rootOnly: ROOT_ONLY,
+			rootOnly: [...ROOT_ONLY, ...variant.rootOnly],
 			...(connect === "dial" ? { connect } : {}),
 		};
 		if (connect === "exec") {
@@ -307,7 +345,7 @@ class E2BHost implements MachineHost {
 		// account: a hash of the API and the key, never the key itself.
 		// listSnapshots, where the SDK has it, finds a bake's image by its name after a restart (MachineBake.find).
 		const sdk = this.#Sandbox as Partial<Pick<SdkSandboxClass, "createSnapshot" | "deleteSnapshot" | "listSnapshots">>;
-		if (connect === "exec" && typeof sdk.createSnapshot === "function" && typeof sdk.deleteSnapshot === "function") {
+		if (connect === "exec" && variant.bake && typeof sdk.createSnapshot === "function" && typeof sdk.deleteSnapshot === "function") {
 			this.bake = {
 				scope: createHash("sha256").update(`e2b\n${connection.domain}\n${connection.apiUrl}\n${connection.apiKey}`).digest("hex"),
 				snapshot: (id, name, ctx) => this.#snapshot(id, name, ctx),
@@ -440,9 +478,11 @@ class E2BHost implements MachineHost {
 
 	/** An E2B template is a name or id: letters, digits and ._:/- (no shell word, no path out); its size is the template's. */
 	check(spec: Partial<ComputerSpec>): Refusal[] {
-		const refusals = sizeRefusals(spec, "an E2B computer", "template");
+		const { label } = this.descriptor;
+		const refusals = sizeRefusals(spec, `an ${label} computer`, "template");
 		if (typeof spec.image === "string" && spec.image !== "" && !TEMPLATE.test(spec.image)) {
-			refusals.push({ field: "image", message: `an image is the name or id of an E2B template, such as "${boxE2bTemplate()}" (the box template) or "desktop" (E2B Desktop)` });
+			const examples = this.descriptor === E2B ? `"${boxE2bTemplate()}" (the box template) or "desktop" (E2B Desktop)` : `"${this.#defaultImage}"`;
+			refusals.push({ field: "image", message: `an image is the name or id of an ${label} template, such as ${examples}` });
 		}
 		return refusals;
 	}
@@ -677,6 +717,8 @@ class E2BHost implements MachineHost {
 export class E2BProvider extends HostedProvider {
 	/** The template options.template names, or undefined for the box template. */
 	readonly #template: string | undefined;
+	/** The template when options.template names none: E2B's box template, or the variant's own. */
+	readonly #defaultTemplate: () => string;
 
 	/**
 	 * The provider contract's prepareImage (its descriptor declares it): the template options.template names, else the
@@ -685,28 +727,31 @@ export class E2BProvider extends HostedProvider {
 	 * told. A desktop starts from the same template as a sandbox: the kind is the provider's, not the image's.
 	 */
 	async prepareImage(): Promise<Result<string>> {
-		return ok(this.#template ?? boxE2bTemplate());
+		return ok(this.#template ?? this.#defaultTemplate());
 	}
 
-	constructor(options: E2BProviderOptions) {
+	/** `variant` is what a provider of another cloud on E2B's API changes (E2BVariant); E2B's own by default. */
+	constructor(options: E2BProviderOptions, variant: E2BVariant = E2B_VARIANT) {
 		// A caller who still names the option is told it is gone, whatever its value: it once let public traffic in.
 		if (typeof options === "object" && options !== null && Object.hasOwn(options, "publicStream")) throw new Error(PUBLIC);
-		const { apiKey, Sandbox, Template: TemplateSdk, domain = DEFAULT_DOMAIN, apiUrl, template, kind = "desktop", maxLifetimeMs = HOBBY_MAX_MS, connect, fetch: fetcher, ...rest } = options;
-		const via = connectOf(E2B, { connect });
-		if (typeof apiKey !== "string" || apiKey === "") throw new Error("options.apiKey, the E2B API key, is required: the provider reads no environment, so the caller passes it");
+		const { apiKey, Sandbox, Template: TemplateSdk, domain = variant.domain, apiUrl, template, kind = variant.kind, maxLifetimeMs = HOBBY_MAX_MS, connect, fetch: fetcher, ...rest } = options;
+		const label = variant.descriptor.label;
+		const via = connectOf(variant.descriptor, { connect });
+		if (typeof apiKey !== "string" || apiKey === "") throw new Error(`options.apiKey, the ${label} API key, is required: the provider reads no environment, so the caller passes it`);
 		const lacks = ["create", "connect", "getInfo", "setTimeout", "kill", "list"].filter((name) => typeof (Sandbox as unknown as Record<string, unknown>)?.[name] !== "function");
 		if (lacks.length > 0) throw new Error(`options.Sandbox must be the e2b SDK's Sandbox class; it lacks ${lacks.join(", ")}`);
-		const ambient = ambientProblem();
+		const ambient = ambientProblem(label);
 		if (ambient) throw new Error(ambient);
-		if (typeof domain !== "string" || !DOMAIN.test(domain)) throw new Error(`the E2B domain (${settingName("domain")}) must be a host name such as ${DEFAULT_DOMAIN}, not ${JSON.stringify(domain)}`);
+		if (typeof domain !== "string" || !DOMAIN.test(domain)) throw new Error(`the ${label} domain (${settingName(variant, "domain")}) must be a host name such as ${variant.domain}, not ${JSON.stringify(domain)}`);
 		// The key goes to the API URL: https alone, and words that give its origin alone (httpsBase).
-		const api = apiUrl === undefined ? undefined : httpsBase(String(apiUrl), `the E2B API URL (${settingName("apiUrl")})`);
+		const api = apiUrl === undefined ? undefined : httpsBase(String(apiUrl), `the ${label} API URL (${settingName(variant, "apiUrl")})`);
 		// Trimmed, as serve reads the same setting to select it (resolve-computer.ts registryHere, computer-deps.ts computerSpecOf).
 		const named = typeof template === "string" ? template.trim() : template;
 		if (named !== undefined && (typeof named !== "string" || !TEMPLATE.test(named))) {
-			throw new Error(`the E2B template (${settingName("template")}) is the name or id of an E2B template, such as "${boxE2bTemplate()}" (the box template), not ${JSON.stringify(template)}`);
+			throw new Error(`the ${label} template (${settingName(variant, "template")}) is the name or id of an ${label} template, such as "${variant.template()}"${variant === E2B_VARIANT ? " (the box template)" : ""}, not ${JSON.stringify(template)}`);
 		}
-		super(new E2BHost(Sandbox, connectionOptions({ apiKey, domain, ...(api === undefined ? {} : { apiUrl: api }) }), timeoutsOf(rest.timeouts).requestMs, via, fetcher ?? fetch, TemplateSdk), { ...rest, kind, maxLifetimeMs });
+		super(new E2BHost(Sandbox, connectionOptions({ apiKey, domain, ...(api === undefined ? {} : { apiUrl: api }) }), timeoutsOf(rest.timeouts).requestMs, via, fetcher ?? fetch, TemplateSdk, variant), { ...rest, kind, maxLifetimeMs, ...(variant.bake ? {} : { bake: false as const }) });
 		this.#template = named;
+		this.#defaultTemplate = variant.template;
 	}
 }

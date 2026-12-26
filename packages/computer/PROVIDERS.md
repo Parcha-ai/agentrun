@@ -188,6 +188,10 @@ You add four things under `packages/computer/src/`, each copied from E2B's:
 - `conformance/<vendor>.ts`, which reads your key and builds your provider for the test suite.
 - One line in `descriptors/index.ts` that adds your descriptor to `DESCRIPTORS`.
 
+If your vendor speaks E2B's API (the `e2b` SDK works against its domain), you don't copy `e2b.ts`: pass `E2BProvider` an
+`E2BVariant`, as [`anona.ts`](src/anona.ts) does, with your descriptor, domain and default template, and the few things
+your templates change. The descriptor and the conformance module are still yours.
+
 A worked example from outside the core team: [`boxd.ts`](src/boxd.ts), a janitor-lifetime host over a vendor SDK, with
 its descriptor, conformance module and fake-SDK tests (`test/boxd-provider.test.mjs`).
 
