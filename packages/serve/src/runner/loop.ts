@@ -49,7 +49,7 @@ export function closeRace(closing: Promise<unknown>) {
 export const STOP_SETTLE_MS = 30_000;
 
 /** Bound the stop or question cut already underway. Its caller clears the timer as soon as the race settles. */
-export function settleRace(settling: Promise<boolean>, settleMs: number) {
+export function settleRace<T>(settling: Promise<T>, settleMs: number) {
   let timer!: NodeJS.Timeout;
   const race = Promise.race([settling, new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), settleMs)))]);
   return { race, timer };

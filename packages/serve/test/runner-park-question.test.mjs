@@ -87,13 +87,17 @@ for (const state of ["open_turn", "idle", "timeout"]) {
     });
     const stopped = Promise.withResolvers();
     const turn = Promise.withResolvers();
-    const { cutAtQuestion } = createPersonWait({ get askCut() { return askCut; } });
+    // No message is on its way: the run's record ends on the question.
+    const { cutAtQuestion } = createPersonWait({
+      get askCut() { return askCut; }, stopping: false, async settlePlacing() { return {}; }, async steersTaken() {}, unreadSteers: () => [], endsOnAsk: async () => true,
+    });
     const askCut = { done() { log.push("done"); } };
     const result = cutAtQuestion({
       interrupt() { log.push("interrupt"); return stopped.promise; },
       get state() { log.push("state"); return state; },
       async settleOpenTurn() { log.push("settle"); },
     }, turn.promise, 2750);
+    await drain();
     assert.deepEqual(log, ["interrupt", "done", 2750]);
     if (state === "timeout") {
       expire();

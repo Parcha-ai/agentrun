@@ -15,7 +15,7 @@ function claim() {
     options: {}, leftForNextTurn: false, specNow: { lifecycle: { personWait } }, root: { id: 1 }, context: {},
     session: { async turnEnd() { return "answered"; } },
     gate: { journal: { async scanEntries() { return { items: [mark] }; } } },
-    now: () => 99, takeIdle: () => undefined, parkingOnAsk() { log.push("park"); },
+    now: () => 99, settlePlacing: async () => ({}), answerHeld: () => undefined, parkingOnAsk() { log.push("park"); },
   };
   const { endWait, waitInClaim } = createPersonWait(live);
   return { live, endWait, start: () => waitInClaim({}, "q"), lapse, log };
