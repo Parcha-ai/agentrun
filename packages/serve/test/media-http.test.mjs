@@ -271,7 +271,7 @@ const REFUSALS = [
     code: 'return await media.run({model:"demo/edit",input:{image_url:"data:image/png;base64,UHJpdmF0ZQ=="}})',
   },
   ...[["an empty value", '""'], ["an http address", '"http://private.example/a.png"'], ["an unknown object", '{asset:"private"}']].map(([what, value]) => ({
-    name: `${what} as an upload`, kind: "is empty or not in a form a media call takes. Give a file as { file_id }", usd: 0, private: "private", ends: true,
+    name: `${what} as an upload`, kind: "The file given to media.upload is empty or not in a form it takes. Give a file as { file_id }", usd: 0, private: "private", ends: true,
     code: `return await media.upload(${value})`,
   })),
   {
