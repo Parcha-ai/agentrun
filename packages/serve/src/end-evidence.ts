@@ -151,11 +151,11 @@ export function loginStopOf(run: FailedRun, summary: string | null, message: str
   return { reason, ...(message === undefined ? {} : { message }), ...limit };
 }
 
-/** Beside a run's model_error or harness_error class, as data: the run's model as its start pinned it (`provider/model`),
- *  and the failure status its model request failed with, read from its harness's envelope at the start of the error it ended on
+/** Beside a run's model_error, harness_error or model_not_answering class, as data: the run's model as its start pinned it
+ *  (`provider/model`), and the failure status its model request failed with, read from its harness's envelope at the start of the error it ended on
  *  (key-refusal.ts providerStatus), never from the provider's words. Either is left out when the run has none. */
 function modelFailureOf(run: FailedRun, said: string | null): { model?: string; status?: number } {
-  if (run.failureCause !== "model_error" && run.failureCause !== "harness_error") return {};
+  if (run.failureCause !== "model_error" && run.failureCause !== "harness_error" && run.failureCause !== "model_not_answering") return {};
   const pinned = run.launch?.model;
   const status = providerStatus(said ?? undefined);
   return { ...(pinned ? { model: `${pinned.provider}/${pinned.modelId}` } : {}), ...(status !== undefined ? { status } : {}) };

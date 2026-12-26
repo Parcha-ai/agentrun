@@ -73,7 +73,7 @@ export async function fakeResponses({ step = defaultStep, usage: usageOf = { inp
       // A step may be refused by the provider (`refused`: its status and error).
       if (plan.refused) { res.writeHead(plan.refused.status, { 'content-type': 'application/json' }); return void res.end(JSON.stringify({ error: plan.refused.error })); }
       if (body.stream !== true) {
-        const text = JSON.stringify((plan.events ?? answerEvents(id, plan, { usage, status, model: body.model })).at(-1).response);
+        const text = JSON.stringify((plan.events ?? answerEvents(id, plan, { usage, status: plan.status ?? status, model: body.model })).at(-1).response);
         res.writeHead(200, { 'content-type': 'application/json' });
         // An answer that breaks off half way (`broken`): its connection ends there.
         if (plan.broken) return void res.write(text.slice(0, text.length / 2), () => res.destroy());
@@ -82,6 +82,22 @@ export async function fakeResponses({ step = defaultStep, usage: usageOf = { inp
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       // A step may hold its stream open after its events (`open`), until its client leaves.
       if (plan.open) return void res.write(sse(plan.events));
+      // Or say its first words and then nothing (`silent`), its connection open until its client leaves: half of a call's
+      // arguments, where it is a call.
+      if (plan.silent) {
+        const first = answerEvents(id, plan, { usage, model: body.model }).slice(0, 3);
+        if (plan.call) first[2].delta = first[2].delta.slice(0, -4);
+        return void res.write(sse(first));
+      }
+      // Or go on for `slow` ms, a word at a time, and break off then.
+      if (plan.slow) {
+        const first = answerEvents(id, plan, { usage, model: body.model }).slice(0, 3);
+        res.write(sse(first));
+        const each = setInterval(() => res.write(sse(first.slice(2))), 250);
+        return void setTimeout(() => (clearInterval(each), res.destroy()), plan.slow);
+      }
+      // Or break off after its first words (`broken`): its connection ends there, no terminal event sent.
+      if (plan.broken) return void res.write(sse(answerEvents(id, plan, { usage, model: body.model }).slice(0, 3)), () => res.destroy());
       res.end(plan.raw ?? sse(plan.events ?? answerEvents(id, plan, { usage, status, model: body.model })));
     });
   });

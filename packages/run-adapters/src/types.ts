@@ -736,6 +736,10 @@ export interface AdapterFacts {
    *  it allows the run's model, before any request is sent: the host ends such a run at a limit of its own, never at
    *  its harness's error. Absent: no failure of it is read as one. */
   readonly refusedForItsWindow?: (error: string) => boolean;
+  /** Whether `error`, the words a turn of it failed in (a host may name the harness before them), say that the model's
+   *  service gave its step no answer though it was tried again, or sent nothing for the proxy's bound: the host names
+   *  that as the failure's class, never the harness's error. Absent: no failure of it is read as one. */
+  readonly modelNotAnswering?: (error: string) => boolean;
   /** The model as the harness names it (Anthropic's id has no dot). */
   normalizeModel(model: { provider: string; modelId: string }): { provider: string; modelId: string };
   /** How it is installed and pinned: the line that installs it into a project, the package it pins, and the codes its

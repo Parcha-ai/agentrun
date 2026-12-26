@@ -4298,7 +4298,7 @@ class PersonAction(TypedDict):
 
 
 class _RunErrorDetailsRequired(TypedDict):
-    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "unreached", "rate_limited", "start_refused", "output_limit", "cap_cut", "workflow_failed", "model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "internal"]
+    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "unreached", "rate_limited", "start_refused", "output_limit", "cap_cut", "workflow_failed", "model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "model_not_answering", "internal"]
 
 
 class RunErrorDetails(_RunErrorDetailsRequired, total=False):

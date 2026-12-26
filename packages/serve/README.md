@@ -256,7 +256,7 @@ at=2026-10-25T21:04:09.010Z event=auth_failed route=/v2/runs reason=wrong_token
 
 A failed run's `run_ended` says why: `cause`, which part of the run failed (`model_error`, `harness_error`,
 `harness_install`, `harness_signin`, `child_exit`, `refused`, `setup`, `protocol`, `platform`, `limit`,
-`no_answer`, `workflow_failed` or `internal`). The line never carries the failure's words: they are the run's, and can quote what it
+`no_answer`, `model_not_answering`, `workflow_failed` or `internal`). The line never carries the failure's words: they are the run's, and can quote what it
 was handed, so they stay on the run's `error.message`, served under the run's own redaction. A `run_failed` error with no
 more specific `details.reason` carries the same class there.
 

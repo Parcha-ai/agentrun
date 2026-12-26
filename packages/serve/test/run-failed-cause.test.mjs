@@ -111,6 +111,28 @@ test("a run whose Claude Code turn refused its input as too long for its window:
   assert.deepEqual(error.details, { reason: "limit" }, JSON.stringify(error));
 });
 
+test("a run whose Muse Code turn ended because its model's service did not answer: run_ended and its error say model_not_answering; another failure of Muse's, and another harness's in the same words, stay harness_error", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { harnessTable: new URL("./fixtures/faux-muse-table.mjs", import.meta.url).pathname, log: (line) => lines.push(line) });
+  const { STEP_FAILED, STEP_FAILED_CODE } = await import("@parcha/agentrun-harness-acp");
+  const { stalledWords } = await import("@parcha/agentrun-kernel/host");
+  const kept = `${STEP_FAILED_CODE}: ${STEP_FAILED}`;
+  for (const [id, harness, words, reason] of [
+    ["muse-kept-failing", "muse", kept, "model_not_answering"],
+    ["muse-silent", "muse", stalledWords(240_000), "model_not_answering"],
+    ["muse-other", "muse", "the harness could not reach its door", "harness_error"],
+    ["muse-quoted", "muse", `the tool said: it failed with ${STEP_FAILED_CODE}`, "harness_error"],
+    ["muse-quoted-silence", "muse", `the tool said: it failed as ${stalledWords(240_000)}`, "harness_error"],
+    ["codex-same-words", "codex", kept, "harness_error"],
+  ]) {
+    const { line, error } = await failed(server, lines, id, "hi", { harness, instructions: `Fail with: ${words}` });
+    assert.equal(line.cause, reason, `${id}: ${JSON.stringify(line)}`);
+    assert.ok(error.message.includes(words), JSON.stringify(error));
+    assert.equal(error.details?.reason, reason, JSON.stringify(error));
+    assert.match(error.details?.model ?? "", /^[^/]+\/.+/, `it names the run's model: ${JSON.stringify(error)}`);
+  }
+});
+
 // A Claude Code run whose CLI refused its input itself, before any request (its own "Prompt is too long"): its adapter
 // keeps the CLI's error out of what the model said, so the run shows no model message, booked nothing and spent $0,
 // known: never unknown, as a model message with no request booked reads. What a person sees still says why, once: the

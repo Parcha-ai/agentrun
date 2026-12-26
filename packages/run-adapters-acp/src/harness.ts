@@ -228,7 +228,7 @@ export interface AcpHarnessOptions {
   resultBudget?: ResultBudget;
   /** Proxy billing: what each agent process gets to reach the host's model proxy (its variables, and `files` written
    *  into its HOME once the proxy is up), closed with it. `halt` ends the drive the process serves. */
-  proxy?: (drive: { halt(reason: unknown): void; step: StepTold; server: string; runId?: string }) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; begin?(kept?: StepTries): void; nothing?(): string | undefined; admit?(pid: number): void }>;
+  proxy?: (drive: { halt(reason: unknown): void; step: StepTold; server: string; runId?: string }) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; failed?(): string | undefined; begin?(kept?: StepTries): void; nothing?(): string | undefined; admit?(pid: number): void }>;
   /** Run before every start of the agent's process, a restart included: the host's check of the binary it runs. A throw
    *  refuses that start, so a binary replaced after the adapter was made is checked before it ever runs. `start` is its
    *  HOME, the session's kept files already back in it, its work folder, and the signal that ends it: once that aborts,
@@ -297,6 +297,8 @@ interface Runtime {
   /** The instructions among firstBlocks (INSTRUCTIONS_STREAM's record of them), written once the agent's history holding
    *  the prompt that carries them is copied back. */
   told?: { text?: string; whole?: true };
+  /** Why its model gave the last request of its turn no whole answer, in our words (AcpProxy's `failed`). */
+  unanswered?: () => string | undefined;
   /** A turn begins (AcpProxy's `begin`). */
   begin?: (kept?: StepTries) => void;
   /** Why a turn the agent calls complete is not (AcpProxy's `nothing`). */
@@ -1127,6 +1129,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           },
         };
         proxy = await options.proxy({ halt, step, server: serverName, runId: ctx.runId });
+        rt.unanswered = proxy.failed;
         rt.begin = proxy.begin;
         rt.nothing = proxy.nothing;
         // A stop while the proxy started: the drive's end ran before there was a proxy to close. It is closed here, and
@@ -1584,7 +1587,10 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         // An agent that says why on its way out: its stderr is read once it has ended.
         await stderrRead(agent.agent);
         const named = refusalIn(`${agent.agent.stderrTail()}\n${message(failure)}`);
-        outcome = { status: "failed", error: named ?? (agent.agent.alive() && !agent.agent.connection.signal.aborted ? `acp: session/prompt failed: ${agentSaid(failure)}` :`${ACP_CODES.agentExited}: the agent ended during the turn: ${whyEnded(agent.agent, failure)}`) };
+        // Why its model gave no whole answer, in our words: the agent's own may be the provider's, and are only logged.
+        const unanswered = named === undefined && agent.agent.alive() ? agent.unanswered?.() : undefined;
+        if (unanswered !== undefined) log("acp: the turn ended on a request its model did not answer whole", { said: agentSaid(failure) });
+        outcome = { status: "failed", error: named ?? unanswered ?? (agent.agent.alive() && !agent.agent.connection.signal.aborted ? `acp: session/prompt failed: ${agentSaid(failure)}` :`${ACP_CODES.agentExited}: the agent ended during the turn: ${whyEnded(agent.agent, failure)}`) };
       } else {
         const reason = answer?.stopReason;
         const nothing = reason === "end_turn" ? agent.nothing?.() : undefined;

@@ -2,9 +2,11 @@
 // tries fail.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AGY_STEPS, failingStep, saysNotAnswering, STEP_BROKE_OFF, STEP_BROKE_ONCE, STEP_CALLS_UNREAD, STEP_FAILED, STEP_FAILED_CODE, STEP_TRIES_MOST, STEP_TURNED_AWAY, STEP_WAITING, stepRefused } from '@parcha/agentrun-harness-acp';
+import { AGY_STEPS, failingStep, GROK_STEPS, MUSE_STEPS, saysNotAnswering, STEP_BROKE_OFF, STEP_BROKE_ONCE, STEP_CALLS_UNREAD, STEP_FAILED, STEP_FAILED_CODE, STEP_TRIES_MOST, STEP_TURNED_AWAY, STEP_WAITING, stepRefused } from '@parcha/agentrun-harness-acp';
 
 const APIS = {
+  Muse: { api: MUSE_STEPS, stepOf: (say) => ({ stream: true, input: [{ say }] }), aside: { stream: false, input: [] }, whole: 'data: {"type":"response.output_text.delta","delta":"x"}\n\nevent: response.completed\ndata: {}\n\n' },
+  Grok: { api: GROK_STEPS, stepOf: (say) => ({ tools: [], system: 's', messages: [{ say }] }), aside: { messages: [] }, whole: 'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n' },
   Antigravity: {
     api: AGY_STEPS,
     stepOf: (say) => ({ tools: [{}], systemInstruction: 's', contents: [{ role: 'user', parts: [{ text: String(say) }] }] }),

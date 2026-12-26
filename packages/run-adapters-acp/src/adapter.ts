@@ -79,11 +79,11 @@ export interface AcpProxySession {
 
 /** A proxy for one agent process: the variables that point it at the proxy, and the proxy's close. `files`: written into
  *  the agent's HOME once the proxy is up, for an agent that reads the proxy's address from a file (Muse's settings.json).
- *  `begin`: a turn begins, with the count kept of one that goes on (FailingStep.begin).
- *  `nothing`: why a turn its agent calls complete is not, its last answer having given nothing (FailingStep.nothing).
- *  `admit`, when the proxy checks who calls it (ModelProxyOptions.peers), is told the agent's pid as soon as the process
+ *  `failed`: why the last request of the turn got no whole answer, in our words. `begin`: a turn begins, with the count
+ *  kept of one that goes on (FailingStep.begin). `nothing`: why a turn its agent calls complete is not, its last answer
+ *  having given nothing (FailingStep.nothing). `admit`, when the proxy checks who calls it (ModelProxyOptions.peers), is told the agent's pid as soon as the process
  *  is spawned. */
-export type AcpProxy = (session: AcpProxySession) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; begin?(kept?: StepTries): void; nothing?(): string | undefined; admit?(pid: number): void }>;
+export type AcpProxy = (session: AcpProxySession) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; failed?(): string | undefined; begin?(kept?: StepTries): void; nothing?(): string | undefined; admit?(pid: number): void }>;
 
 /** The adapter's event for a harness live event, if it has one. */
 function adapterEvent(event: unknown): AdapterEvent | undefined {

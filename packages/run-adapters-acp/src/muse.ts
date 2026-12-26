@@ -25,6 +25,7 @@ import { acpAdapter, type AcpAdapterOptions } from "./adapter.js";
 import { MCP_SERVER } from "./calls.js";
 import { recipeFile } from "./goose.js";
 import { MUSE_CONTEXT_LIMIT, museProxy, type MuseProxyOptions } from "./host/muse-proxy.js";
+import { STEP_ENDS, STEP_FAILED_CODE } from "./host/failing-step.js";
 import { MUSE_MODELS } from "./muse-facts.js";
 import { MUSE_PIN, pinnedRelease, unpinned, verifyPinnedBinary, verifyPinnedBinaryAsync } from "./pinned-binary.js";
 import { recipeProblems, type AcpRecipe } from "./recipe.js";
@@ -71,7 +72,8 @@ export function museRecipe(options: MuseRecipeOptions): AcpRecipe {
   const named = Object.keys(file.env ?? {}).filter((name) => SET_ELSEWHERE.has(name));
   if (named.length) throw new Error(`acp: the Muse recipe file names ${named.join(", ")}, which the proxy sets`);
   if (file.ownTools !== "refused" || file.work !== "fresh" || file.quirks?.workMarker !== ".git") throw new Error('acp: the Muse recipe file must refuse Muse\'s own tools (ownTools "refused") and start it in a fresh folder that ends its walk up (work "fresh", quirks.workMarker ".git")');
-  const recipe: AcpRecipe = { ...file, command: options.command };
+  // The turn its proxy ends for a step that kept failing (failingStep) says so in our words alone, without Muse's around them.
+  const recipe: AcpRecipe = { ...file, command: options.command, refusals: [...(file.refusals ?? []), ...[...STEP_ENDS].map((words) => ({ says: words, code: STEP_FAILED_CODE, words }))] };
   const problems = recipeProblems(recipe);
   if (problems.length) throw new Error(`acp: the Muse recipe cannot run: ${problems.join("; ")}`);
   return recipe;
@@ -93,11 +95,11 @@ export interface MuseAdapterOptions extends Omit<AcpAdapterOptions, "recipe" | "
 /** Muse as a harness adapter (id `muse`): its pinned binary checked, its recipe, and a Responses model proxy of its own
  *  for each Muse process, on the session's booking, whose URL its settings name. */
 export function museAdapter(options: MuseAdapterOptions): AgentAdapter {
-  const { binary, sha256, model, provider, price, maxOutputTokens, contextLimit, fetch, ...rest } = options;
+  const { binary, sha256, model, provider, price, maxOutputTokens, contextLimit, stepFailingMs, fetch, ...rest } = options;
   const pinned = sha256 ?? pinnedRelease(MUSE_PIN)?.binarySha256;
   if (!pinned) throw unpinned("Muse Code", MUSE_PIN.version);
   verifyPinnedBinary(binary, pinned);
-  const proxy = museProxy({ model, provider, ...(price ? { price } : {}), ...(maxOutputTokens ? { maxOutputTokens } : {}), ...(contextLimit ? { contextLimit } : {}), ...(fetch ? { fetch } : {}), ...(rest.log ? { log: rest.log } : {}) });
+  const proxy = museProxy({ model, provider, ...(price ? { price } : {}), ...(maxOutputTokens ? { maxOutputTokens } : {}), ...(contextLimit ? { contextLimit } : {}), ...(stepFailingMs === undefined ? {} : { stepFailingMs }), ...(fetch ? { fetch } : {}), ...(rest.log ? { log: rest.log } : {}) });
   return acpAdapter({
     ...rest,
     resultMaxBytes: RESULT_MAX_BYTES,
@@ -106,7 +108,7 @@ export function museAdapter(options: MuseAdapterOptions): AgentAdapter {
     beforeStart: (command) => verifyPinnedBinaryAsync(command, pinned),
     proxy: async (session) => {
       const started = await proxy(session);
-      return { env: started.env, close: started.close, admit: started.admit, files: { [MUSE_SETTINGS]: museSettings({ model, baseUrl: started.baseUrl, server: session.server ?? MCP_SERVER, ...(contextLimit ? { contextLimit } : {}) }) } };
+      return { env: started.env, close: started.close, failed: started.failed, nothing: started.nothing, begin: started.begin, admit: started.admit, files: { [MUSE_SETTINGS]: museSettings({ model, baseUrl: started.baseUrl, server: session.server ?? MCP_SERVER, ...(contextLimit ? { contextLimit } : {}) }) } };
     },
   });
 }
