@@ -15,7 +15,7 @@ import type { AdapterEvent, AgentAdapter, GateCall, HostTool, SessionSpec, TurnS
 import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
-import { INTERRUPT_MS, openCodeHarness, sentSubmissions, type DriveControl } from "./harness.js";
+import { answerStoppedCalls, INTERRUPT_MS, openCodeHarness, sentSubmissions, type DriveControl } from "./harness.js";
 import { openCodePolicy, TOOL_PREFIX } from "./host/policy.js";
 import type { ConfineChild } from "./host/server.js";
 import { verifyOpenCode } from "./verify.js";
@@ -308,6 +308,8 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
           const folded = drive.state();
           const sent = sentSubmissions(folded);
           const unsent = (recoveryNote(folded)?.turn.placed ?? []).filter((id) => !sent.has(id));
+          // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
+          if (options.stopped) await answerStoppedCalls(drive);
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
           session.settled();
         },
