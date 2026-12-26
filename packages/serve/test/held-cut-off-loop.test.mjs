@@ -196,21 +196,25 @@ test("a sync's file whose check had the worker to itself is refused until it cha
     for await (const chunk of chunks) void chunk;
     return { ok: true, value: undefined };
   } };
-  // Two runs' folders, one worker.
+  // Two runs' folders, one check at a time of the files this long (checks-apart.ts).
   const [one, two] = [heldFolderStore(store, redactor()), heldFolderStore(store, redactor())];
   const late = { ok: false, error: { code: "refused", message: `${REFUSED_FILE} ${HELD_LATE_WORDS}`, untilChanged: true } };
   const again = { ok: false, error: { code: "refused", message: `${REFUSED_FILE} ${HELD_UNSERVED_WORDS}` } };
+  // The process of the check before is gone by then: the next starts as it is asked.
+  const processGone = () => new Promise((resolve) => setTimeout(resolve, 1_000));
+  await processGone();
   heldCutTime.ms = () => 1;
   try {
-    assert.deepEqual(await Promise.all([one.put("a.bin", binary(4 * MIB)), two.put("b.bin", binary(MIB))]), [late, again]);
+    assert.deepEqual(await Promise.all([one.put("a.bin", binary(4 * MIB)), two.put("b.bin", binary(2 * MIB))]), [late, again]);
+    await processGone();
     async function* pieces() {
-      yield binary(MIB);
+      yield binary(2 * MIB);
     }
-    assert.deepEqual(await Promise.all([one.put("a.bin", binary(4 * MIB)), two.putStream("c.bin", MIB, pieces())]), [late, again]);
+    assert.deepEqual(await Promise.all([one.put("a.bin", binary(4 * MIB)), two.putStream("c.bin", 2 * MIB, pieces())]), [late, again]);
   } finally {
     heldCutTime.ms = heldCutMs;
   }
   assert.deepEqual(landed, []);
-  assert.deepEqual(await two.put("b.bin", binary(MIB)), { ok: true, value: undefined });
+  assert.deepEqual(await two.put("b.bin", binary(2 * MIB)), { ok: true, value: undefined });
   assert.deepEqual(landed, ["b.bin"]);
 });
