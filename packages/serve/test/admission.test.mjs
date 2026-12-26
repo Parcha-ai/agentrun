@@ -170,7 +170,7 @@ test("after a restart on a host whose memory never holds a run's harness: a run 
   assert.deepEqual((await api("GET", `/runs/${working}`)).body.error.message, why);
 });
 
-// SKIP (follow-up #2430): on the runner a person's stop ends the run, not its turn, so the stopped run never reads input_required
+// SKIP (follow-up #2078): a message to such a run is not refused yet.
 test.skip("after a restart on a host whose memory never holds a run's harness: a stopped run's message is refused with why, and it never starts", { timeout: 120_000 }, async (t) => {
   const { api, ids: [stopped], why } = await restartedSmaller(t, 1, async (first, [id]) => {
     assert.equal((await first("POST", `/runs/${id}/stop`)).body.stopped, true);
