@@ -237,6 +237,60 @@ for (const model of [CODE, CLASSIC]) for (const cut of ['after', 'during']) {
   });
 }
 
+test("a sub-agent's answer cut before its token count was written gets the count before the sub-agent goes on", { skip, timeout: 120_000 }, async (t) => {
+  // Codex writes an answer's token count once its calls are over, and the second call never is.
+  // MUTATION: without lostTokenCount in children.ts restore() the stored rollout has no count for that answer.
+  let crashed = false;
+  let reached;
+  const there = new Promise((resolve) => (reached = resolve));
+  const w = world(t, CLASSIC, async (who, k, body) => {
+    if (who === ROOT) {
+      if (k === 0) return [spawn('child_a')];
+      if (!crashed) return [agent('wait_agent', { timeout_ms: 60_000 })];
+      const told = JSON.stringify(body.input).includes('interrupted before they finished');
+      return told && !w.followed ? ((w.followed = true), [agent('followup_task', { target: '/root/child_a', message: 'go on' })]) : [words('all done')];
+    }
+    return k < 2 ? [lookupBy(CLASSIC, ['x', 'y'][k])] : [words('child done')];
+  }, { call: async ({ q }, io) => (q === 'x' ? 'found' : (reached(), new Promise((_, no) => io.signal.addEventListener('abort', () => no(io.signal.reason), { once: true })))) });
+  /** The sub-agent's stored rollout, and where in it the lines of a kind are. */
+  const stored = async () => {
+    const stream = `rollout:${w.children().get('child_a').id}`;
+    const lines = journalRecords(foldSession('s1', await w.store.read('s1'))).filter((one) => one.stream === stream).map((one) => JSON.parse(one.data));
+    return { lines, at: (kind) => lines.flatMap((line, i) => (line.type === kind || (line.type === 'event_msg' && line.payload.type === kind) ? [i] : [])) };
+  };
+  const stop = new AbortController();
+  const a = await w.open_(stop.signal);
+  await a.send('go');
+  await there;
+  // The call may begin before the answer's usage is in the log.
+  await until(async () => (await stored()).at('token_usage_record').length === 2);
+  crashed = true;
+  stop.abort();
+  await a.turnEnd().catch(() => undefined);
+  await a.close();
+  const before = await stored();
+  const cut = before.at('token_usage_record')[1];
+  assert.equal(before.at('token_usage_record').length, 2);
+  assert.deepEqual(before.at('token_count').filter((i) => i > cut), [], 'Codex had not written the count when it was stopped');
+
+  const b = await w.open_();
+  await b.recover();
+  assert.equal((await b.turnEnd()).status, 'completed');
+  await b.close();
+  const { lines, at } = await stored();
+  const [began] = at('task_started').filter((i) => i > cut);
+  const [next] = at('token_usage_record').filter((i) => i > cut);
+  assert.ok(began < next, 'the sub-agent went on, and answered again');
+  const counts = at('token_count').filter((i) => i > cut && i < next);
+  assert.equal(counts.length, 1, 'one token_count for the answer that was cut');
+  assert.ok(counts[0] < began, 'before anything of its next answer');
+  const { usage, thread_token_usage: total } = lines[cut].payload;
+  assert.notDeepEqual(usage, total, 'the two can be told apart');
+  const { info } = lines[counts[0]].payload;
+  assert.deepEqual(info.last_token_usage, usage);
+  assert.deepEqual(info.total_token_usage, total);
+});
+
 test('a message that comes while the main thread rests reaches it, and the turn ends after its sub-agent', { skip, timeout: 60_000 }, async (t) => {
   let finish;
   const work = new Promise((resolve) => (finish = resolve));
