@@ -338,7 +338,7 @@ export async function message(
   store: RunsStore & Pick<Store, "agents" | "runners">,
   moment: RunMoment,
   content: string,
-  { requestId, answers = true, origin, said, learn, files = [], queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, lower, questionMark, beside, afterMessageId, relaunch }: { /** The run moves with this message from the model login it is on (model-access-move.ts): its launch as the message leaves it. */ relaunch?: AccessMove["relaunch"]; /** What the message names as `after_message_id`, checked in its write. */ afterMessageId?: string | null; /** A lower cap (lowerCapOf), written with the steer as the run opens again from the stop it was read at. */ lower?: LowerCap; beside?: BesideRunner; questionMark?: number; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; /** Its uploads, checked ready (`file_ids`): their ids go on its row, and the runner puts them in the run's inputs/ before it delivers it (runner/message-files.ts). */ files?: readonly string[]; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean } = {},
+  { requestId, answers = true, origin, said, learn, files, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, lower, questionMark, beside, afterMessageId, relaunch }: { /** The run moves with this message from the model login it is on (model-access-move.ts): its launch as the message leaves it. */ relaunch?: AccessMove["relaunch"]; /** What the message names as `after_message_id`, checked in its write. */ afterMessageId?: string | null; /** A lower cap (lowerCapOf), written with the steer as the run opens again from the stop it was read at. */ lower?: LowerCap; beside?: BesideRunner; questionMark?: number; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; /** Its uploads, checked ready (`file_ids`): their ids go on its row, and the runner puts them in the run's inputs/ before it delivers it (runner/message-files.ts). `keep` keeps them from retention, asked once nothing but the write itself can refuse the message. */ files?: MessageUploads; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean } = {},
 ): Promise<{ mode: MessageMode; messageId: string; skipped?: string; acknowledgement?: CommandReceipt["answer"] }> {
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
@@ -347,8 +347,8 @@ export async function message(
   // And a runner that does not know said would keep the whole content in its place.
   if (said !== undefined) await refuseSaidWhileEarlierRunner(store.runners);
   if (lower) await refuseLowerCapWhileEarlierRunner(store.runners, beside);
-  if (files.length) await refuseMessageFilesWhileEarlierRunner(store.runners, beside);
-  const fileIds = files.length ? { file_ids: [...files] } : {};
+  if (files) await refuseMessageFilesWhileEarlierRunner(store.runners, beside);
+  const fileIds = files ? { file_ids: [...files.ids] } : {};
   // And a runner of an earlier build that does not run the run's harness would claim its turn and fail the run for good.
   if (moment.harness !== undefined) await refuseHarnessWhileEarlierRunner(store.runners, moment.harness);
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
@@ -377,6 +377,7 @@ export async function message(
     // A working run can already have an outstanding approval. A guarded steer cannot decline it.
     if (receipt && !anyMode) throw modeNotExpected("answer");
     const messageId = newMessageId();
+    await files?.keep();
     // Its id kept on its row as a steer's is: a cancel that wins the run refuses the deny, and the run read lists it.
     const declined = await sendCommand(store, moment.id, { kind: "deny", body: { approval: moment.waitingApprovalId, note: content, by: "message", message_id: messageId, ...fileIds, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}) } }, receipt ? { receipt: receipt("answer", messageId), wakesParked: true, ...(launchSealed ? { launchSealed } : {}), ...(afterMessageId === undefined ? {} : { afterMessageId }) } : { ...(launchSealed ? { launchSealed } : {}), ...(afterMessageId === undefined ? {} : { afterMessageId }) }).then(
       () => true,
@@ -405,6 +406,7 @@ export async function message(
   const body: Record<string, unknown> = { text: content, message_id: messageId, ...fileIds, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false } : {}), ...(origin !== undefined ? { origin } : {}), ...(steerOnly || questionMark !== undefined ? { reopens: false } : {}) };
   // A test's seam (ServeOptions.beforeSubmit): every check above read `moment`; the write below is the run's door.
   await beforeSubmit?.(moment.id, content);
+  await files?.keep();
   const named = afterMessageId === undefined ? {} : { afterMessageId };
   if (lower) {
     const { capUsd, endedAt } = lower;
@@ -478,6 +480,9 @@ export async function message(
   const { skipped, reopened } = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue, steerOnly, receipt && ((as) => receipt(as ?? mode, messageId)), questionMark, anyMode, afterMessageId);
   return { mode: reopened ? "follow_up" : mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
 }
+
+/** A message's uploads, checked ready, and what keeps them for its run from retention. */
+export type MessageUploads = { readonly ids: readonly string[]; readonly keep: () => Promise<void> };
 
 /** A lower cap and the stopped end it was checked against. */
 export type LowerCap = { readonly capUsd: number; readonly endedAt: number };

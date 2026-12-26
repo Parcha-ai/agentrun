@@ -23,6 +23,7 @@ const { MAX_FILES_PER_RUN, Uploads, uploadTestHooks } = await import("../dist/up
 const { messageFileIds, placeMessageFiles, runnerMessageFiles } = await import("../dist/runner/message-files.js");
 const { workspaceAt } = await import("../dist/workspace/index.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+const { traceOf } = await import("../dist/runner/learning-end.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 
@@ -222,10 +223,16 @@ test("Mode 2: a message's files go from the server's uploads disk into the run's
     const api = client(server.baseUrl, server.token);
     const runId = await finished(api, "message-files-far");
     const file = await upload(server, "docs/plan.md", Buffer.from("# Far\n"));
-    // This server's runner is apart, of this build's own version: below the floor until the release that has it.
+    // This server's runner is apart, of this build's own version: below the floor until the release that has it. A message
+    // refused for it leaves its file to retention, as if it was never named.
+    const marks = () => [...disks.values()].flatMap((disk) => [...disk.files.keys()].filter((key) => key.endsWith(`${file.file_id}/runs/${runId}`))).length;
+    const early = await api("POST", `/runs/${runId}/messages`, { content: "Read it too soon.", file_ids: [file.file_id] });
+    assert.equal(early.status, 503, JSON.stringify(early.body));
+    assert.equal(marks(), 0, "kept for no run");
     await store.runners.live(60_000).then((rows) => Promise.all(rows.map((row) => store.runners.put({ ...row, version: "0.1.0-beta.1400" }))));
     const sent = await whenFree(() => api("POST", `/runs/${runId}/messages`, { content: "Read the far plan.", file_ids: [file.file_id] }));
     assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    assert.equal(marks(), 1, "kept for the run from its 202 on");
     const text = await said(api, runId, "Read the far plan.");
     const path = `inputs/${sent.body.message_id}/docs/plan.md`;
     assert.ok(text.includes(path), text);
@@ -427,6 +434,9 @@ test("a message that declines a waiting call brings its files; refused for a fil
   const path = `inputs/${sent.body.message_id}/cached.txt`;
   assert.ok(text.includes(path), text);
   assert.equal(await readFile(join(await runDir(server.data, runId), "work", path), "utf8"), "cached");
+  // Its row is made for who reads the run (run-view.ts withApprovalRows): learning reads the journal's rows, so neither the
+  // note nor the line that names its files is a person's words there, however the message was marked.
+  assert.deepEqual((await traceOf(store, runId, [])).feedback, []);
 });
 
 /** A run whose turn stays open until `release` exists. */

@@ -4289,8 +4289,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     messageFiles: async (runId, ids) => {
       const kept = await uploadsHere();
       const files = (await kept.readyFiles(ids)).map((file) => file.file_id);
-      await kept.mark?.(files, runId);
-      return files;
+      return { ids: files, keep: async () => kept.mark?.(files, runId) };
     },
     triggers, targets, runWrite, cutHeld,
     heldValues: (runId) => heldValuesOver(store, sealKey, runId),

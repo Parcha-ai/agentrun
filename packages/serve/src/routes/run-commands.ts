@@ -15,7 +15,7 @@ import type { ModelKeyTarget } from "../run-model-key.js";
 import { SAID_MAX } from "../learning.js";
 import { type BesideRunner, MESSAGE_FILES_ENV } from "../runner/presence.js";
 import type { RunMoment, State, Status } from "../run-view.js";
-import { approve, archiveRun, cancel, type EndRequest, heldEgressOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
+import { approve, archiveRun, cancel, type EndRequest, heldEgressOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, type MessageUploads, modeNotExpected, modeOf, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
 import { CommandRaced, type LaunchSealed, type Store } from "../store/index.js";
 import { staleTurn } from "../turn-budget.js";
 import type { TriggerTargets } from "../trigger-targets.js";
@@ -57,8 +57,8 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   messageFilesOn: boolean;
   /** Whether `req`'s message is one the message check asks its host about, which reads its text and none of its files. */
   filesUnchecked(req: IncomingMessage): boolean;
-  /** A message's `file_ids` checked as a start's are, 422 at the field, and kept for run `runId` from retention. */
-  messageFiles(runId: string, ids: readonly unknown[]): Promise<string[]>;
+  /** A message's `file_ids` checked as a start's are, 422 at the field, for run `runId`. */
+  messageFiles(runId: string, ids: readonly unknown[]): Promise<MessageUploads>;
   needRun(id: string): Promise<RunMoment>;
   runStatusState(id: string): Promise<{ status: Status; state: State }>;
   purgeInTurn(agentId: string, id: string): Promise<void>;
@@ -233,7 +233,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
       const move = signIn ? await signInMove(run, signIn) : moves ? await keyMove(run, secrets.model!, Object.keys(secrets.keys ?? {})) : undefined;
       const seal = await messageSeal(run, secrets, move?.target);
-      const files = fileIds?.length ? await messageFiles(run.id, fileIds) : [];
+      const files = fileIds?.length ? await messageFiles(run.id, fileIds) : undefined;
       if (hostFiring) {
         // Written by the trigger's own door (trigger-targets.ts message) as the trigger's (its origin, its bound, its
         // conversation), never the caller's, the firing marked sent in the same write; a repeat writes nothing and
@@ -300,7 +300,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         }
         return message(store, now, content, {
           ...(lower ? { lower, beside } : {}),
-          ...(files.length ? { files, beside } : {}),
+          ...(files ? { files, beside } : {}),
           ...(after !== undefined ? { afterMessageId: after as string | null } : {}),
           ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
           ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),
