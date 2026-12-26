@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
-import { GROK_LIMIT_ENDED, GROK_REFUSED_ENDED, grokAdapter, museAdapter, STEP_AGAIN, STEP_BROKE_OFF, STEP_BROKE_ONCE, STEP_FAILED, STEP_FAILED_CODE, STEP_TRIES_MOST, STEP_TURNED_AWAY, stepRefused } from '@parcha/agentrun-harness-acp';
+import { GROK_REFUSED_ENDED, grokAdapter, museAdapter, STEP_AGAIN, STEP_BROKE_OFF, STEP_BROKE_ONCE, STEP_FAILED, STEP_FAILED_CODE, STEP_LIMIT, STEP_LIMIT_CODE, STEP_TRIES_MOST, STEP_TURNED_AWAY, stepRefused } from '@parcha/agentrun-harness-acp';
 import { contextNote, NOTE_UNFINISHED } from '../dist/harness.js';
 import { MODEL_STALL_MS } from '@parcha/agentrun-kernel/host';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
@@ -165,8 +165,8 @@ for (const [name, agent] of Object.entries(AGENTS)) {
       assert.ok(name === 'Muse' ? tries.length === STEP_TRIES_MOST : tries.length <= 2, `asked at ${tries.join(' ')} s`);
       const [limit, words] = [ending.endsWith('at the limit'), ending.startsWith('words')];
       // Grok asks once at the limit, and leaves the words the person has read; Muse asks again, and none of them is an answer.
-      const why = tries.length === STEP_TRIES_MOST ? STEP_FAILED : limit ? GROK_LIMIT_ENDED : STEP_BROKE_OFF;
-      assert.deepEqual([end.status, end.error, kept], ['failed', `${STEP_FAILED_CODE}: ${why}`, name === 'Grok' && limit && words ? ['HALF'] : []]);
+      const why = limit ? `${STEP_LIMIT_CODE}: ${STEP_LIMIT}` : `${STEP_FAILED_CODE}: ${tries.length === STEP_TRIES_MOST ? STEP_FAILED : STEP_BROKE_OFF}`;
+      assert.deepEqual([end.status, end.error, kept], ['failed', why, name === 'Grok' && limit && words ? ['HALF'] : []]);
     });
 
   if (name === 'Grok')

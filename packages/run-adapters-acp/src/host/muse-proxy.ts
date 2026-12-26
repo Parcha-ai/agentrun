@@ -306,7 +306,7 @@ export const MUSE_STEPS: StepApi = {
   ends: /(?:^|[\r\n])event: ?response\.(?:completed|incomplete)[\r\n]|"type": ?"response\.(?:completed|incomplete)"/,
   // Muse asks the same again after an answer with neither words nor a call (thoughts alone, too), and after one cut at its
   // output limit, words and all, each paid.
-  reads: () => {
+  reads: (_body, limit) => {
     let said = false;
     let cut = false;
     return (event) => {
@@ -315,6 +315,7 @@ export const MUSE_STEPS: StepApi = {
         const told: unknown = said && !data.includes("response.incomplete") ? undefined : JSON.parse(data);
         if (isPlain(told)) {
           cut ||= told.type === "response.incomplete";
+          if (cut && isPlain(told.response) && isPlain(told.response.incomplete_details) && told.response.incomplete_details.reason === "max_output_tokens") limit();
           said ||= told.type === "response.output_text.delta" ? told.delta !== "" : itemsOf(told).some(saysOrCalls);
         }
       } catch {

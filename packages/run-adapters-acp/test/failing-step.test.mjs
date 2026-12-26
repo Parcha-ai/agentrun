@@ -2,7 +2,7 @@
 // tries fail.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AGY_STEPS, failingStep, GROK_STEPS, MUSE_STEPS, saysNotAnswering, STEP_BROKE_OFF, STEP_BROKE_ONCE, STEP_CALLS_UNREAD, STEP_FAILED, STEP_FAILED_CODE, STEP_TRIES_MOST, STEP_TURNED_AWAY, STEP_WAITING, stepRefused } from '@parcha/agentrun-harness-acp';
+import { AGY_STEPS, failingStep, GROK_STEPS, MUSE_STEPS, saysNotAnswering, STEP_BROKE_OFF, STEP_BROKE_ONCE, STEP_CALLS_UNREAD, STEP_FAILED, STEP_FAILED_CODE, STEP_LIMIT, STEP_LIMIT_CODE, STEP_TRIES_MOST, STEP_TURNED_AWAY, STEP_WAITING, stepRefused } from '@parcha/agentrun-harness-acp';
 
 const APIS = {
   Muse: { api: MUSE_STEPS, stepOf: (say) => ({ stream: true, input: [{ say }] }), aside: { stream: false, input: [] }, whole: 'data: {"type":"response.output_text.delta","delta":"x"}\n\nevent: response.completed\ndata: {}\n\n' },
@@ -238,3 +238,37 @@ test('Antigravity: answers that give nothing count together whatever the step, i
     assert.equal(await ask(nothing[0], 'the same'), STEP_FAILED);
   }
 });
+
+/** An answer with words, cut at its output limit */
+const CUT = {
+  Muse: 'data: {"type":"response.output_text.delta","delta":"x"}\n\nevent: response.incomplete\ndata: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}\n\n',
+  Grok: 'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}}\n\ndata: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
+};
+for (const [name, text] of Object.entries(CUT)) {
+  const cut = () => new Response(pieces(text));
+  const limited = `${STEP_LIMIT_CODE}: ${STEP_LIMIT}`;
+
+  test(`${name}: answers cut at the model's output limit are bounded as the others, and their end says so: the service did answer`, async () => {
+    const at = ruled(name);
+    assert.equal(await at.ask('A', cut), undefined);
+    assert.equal(at.steps.nothing(), limited, 'a turn its agent ends at the first');
+    for (let n = 1; n < STEP_TRIES_MOST; n++) assert.equal(await at.ask('A', cut), undefined);
+    assert.deepEqual(at.kept.at(-1), { tries: STEP_TRIES_MOST, limit: true });
+    // A process lost now: the next one goes on with the turn, and says the same.
+    const later = ruled(name);
+    later.steps.begin(at.kept.at(-1));
+    for (const each of [at, later]) {
+      assert.equal(await each.ask('A', cut), STEP_LIMIT);
+      assert.equal(each.steps.failed(), limited);
+    }
+    assert.deepEqual([at.sent(), later.sent(), saysNotAnswering(limited)], [STEP_TRIES_MOST, 0, false]);
+  });
+
+  test(`${name}: a service that fails after an answer cut at its limit is not answering`, async () => {
+    const at = ruled(name);
+    for (let n = 1; n < STEP_TRIES_MOST; n++) await at.ask('A', cut);
+    await at.ask('A', () => new Response(breaking('data: half\n\n')));
+    assert.equal(await at.ask('A', cut), STEP_FAILED);
+    assert.ok(saysNotAnswering(at.steps.failed()));
+  });
+}

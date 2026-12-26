@@ -49,8 +49,6 @@ export const GROK_COMPACTION = "You are an intelligent assistant, tasked with su
 export const GROK_REFUSED_TOOL = "agentrun_refused_call";
 /** What a turn ends in when Grok ended it itself after calls the session cannot run (GROK_REFUSED_TOOL). */
 export const GROK_REFUSED_ENDED = "The model kept sending tool calls that can't be run. None of these calls was run. Try again in a few minutes.";
-/** What a turn ends in when Grok ended it itself at an answer cut at its output limit: it does not ask again there. */
-export const GROK_LIMIT_ENDED = "the model's answer reached its output limit before its end. Try again, or ask for a shorter answer";
 
 /** The variables each Grok start gets from its proxy: the two its model table reads (`base_url = "${AGENTRUN_PROXY_URL}"`,
  *  `env_key = "AGENTRUN_PROXY_KEY"`), the proxy's base, with the API's `/v1`, and the session's key (Grok expands a
@@ -654,15 +652,14 @@ export function grokUsage(text: string): ProxyUsage | undefined {
   return usage;
 }
 
-/** Grok's steps, for the count of their tries: they offer tools, where its summary offers none. `limit` is told of each
- *  answer cut at its output limit. */
-export const grokSteps = (limit?: () => void): StepApi => ({
+/** Grok's steps, for the count of their tries: they offer tools, where its summary offers none. */
+export const GROK_STEPS: StepApi = {
   isStep: (body) => body.tools !== undefined,
   inputOf: (body) => [body.system, body.messages],
   ends: /(?:^|[\r\n])event: ?message_stop[\r\n]|"type": ?"message_stop"/,
   // Grok asks again after an answer with neither words nor a call (thoughts alone, too), and ends its turn in an error of
   // its own there and at one cut at its output limit.
-  reads: () => {
+  reads: (_body, limit) => {
     let said = false;
     let cut = false;
     return (event) => {
@@ -671,7 +668,7 @@ export const grokSteps = (limit?: () => void): StepApi => ({
         const told: unknown = said && !data.includes("max_tokens") ? undefined : JSON.parse(data);
         if (isPlain(told)) {
           const [delta, block] = [told.delta, told.content_block];
-          if (isPlain(delta) && delta.stop_reason === "max_tokens") (cut = true), limit?.();
+          if (isPlain(delta) && delta.stop_reason === "max_tokens") (cut = true), limit();
           said ||= (isPlain(block) && block.type === "tool_use") || [block, delta].some((part) => isPlain(part) && typeof part.text === "string" && part.text !== "");
         }
       } catch {
@@ -680,8 +677,7 @@ export const grokSteps = (limit?: () => void): StepApi => ({
       return said && !cut;
     };
   },
-});
-export const GROK_STEPS: StepApi = grokSteps();
+};
 /** The proxy's log line when a step's next try is refused, as it kept failing (failingStep). */
 export const GROK_STEP_ENDED = "grok proxy: Grok's step kept failing at the provider; its next try is refused, and its turn ends";
 
@@ -723,7 +719,7 @@ export function grokProxy(options: GrokProxyOptions): AcpProxy {
     const sockets = `${GROK_SOCKETS}${randomBytes(8).toString("hex")}`;
     await mkdir(sockets, { mode: 0o700 });
     const unmade = () => rm(sockets, { recursive: true, force: true });
-    const steps = failingStep({ api: grokSteps(() => (ended = GROK_LIMIT_ENDED)), ...(options.log ? { log: options.log } : {}), ...(session.step ? { told: session.step } : {}), ...(options.stepFailingMs === undefined ? {} : { failingMs: options.stepFailingMs }) });
+    const steps = failingStep({ api: GROK_STEPS, ...(options.log ? { log: options.log } : {}), ...(session.step ? { told: session.step } : {}), ...(options.stepFailingMs === undefined ? {} : { failingMs: options.stepFailingMs }) });
     // Grok asks for a failed summary three times in a message: as it was, then for a shorter one, then for that same one
     // again. One the model ended unfinished is refused unsent when the same is asked again, so two are paid, not three.
     // One that failed with no end (an error, a broken stream) may be asked again.
