@@ -210,7 +210,7 @@ test("the pin: a run keeps the save it was made from when the learning moves on,
   const later = await saveOn(data, "pinned", { "corrections.md": `${CORRECTIONS}- A rule main learned after the run was made.\n` });
   assert.notEqual(later, sha);
   // The new process: the server, and the runner beside it, started again on the same data.
-  await first.close();
+  await first.stop();
   const { api } = await serve(t, { data, faux: SYSTEM });
   assert.equal((await api("POST", `/runs/${runId}/messages`, { content: "and again?" })).status, 202);
   await follow(api, runId, ["completed"], { deadlineMs: 55_000, done: (rows) => rows.filter((row) => row.kind === "final_answer").length === 2 });
