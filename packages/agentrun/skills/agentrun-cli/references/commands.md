@@ -359,6 +359,7 @@ Send a held computer one protocol call.
 Route: `POST /computers/held/{id}/call`.
 
 - `--method apps.install|apps.launch|apps.list|apps.terminate|deadline.extend|exec.run|files.list|files.mkdir|files.move|files.read|files.remove|files.stat|files.write|hello|input.actions|mount.sync|ping|process.list|process.read|process.resize|process.signal|process.start|process.wait|process.write|screen.read|screen.shot|screen.watch|tar.pull.begin|tar.pull.end|tar.pull.read|tar.push.begin|tar.push.end|tar.push.write|ui.act|ui.observe` (string, one of these, required): The protocol method.
+- `--sealed-as STRING` (string): A name for this call, in printable ASCII with no space. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json.
 
@@ -1367,6 +1368,7 @@ Send a run's computer one protocol call.
 Route: `POST /runs/{run_id}/computer/call`.
 
 - `--method apps.install|apps.launch|apps.list|apps.terminate|deadline.extend|exec.run|files.list|files.mkdir|files.move|files.read|files.remove|files.stat|files.write|hello|input.actions|mount.sync|ping|process.list|process.read|process.resize|process.signal|process.start|process.wait|process.write|screen.read|screen.shot|screen.watch|tar.pull.begin|tar.pull.end|tar.pull.read|tar.push.begin|tar.push.end|tar.push.write|ui.act|ui.observe` (string, one of these, required): The protocol method.
+- `--sealed-as STRING` (string): A name for this call, in printable ASCII with no space. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json.
 

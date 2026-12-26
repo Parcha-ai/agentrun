@@ -32,7 +32,7 @@
 // The proxy asks the session's booking (`AcpProxySession.models`) before each paid request and books it once it answers,
 // priced by the host's `price`: the hooks every proxy-billed harness's proxy takes, so the run's cap and books hold.
 import { randomBytes } from "node:crypto";
-import { estimatedTokens, geminiAfterParts, geminiConversation, geminiInputAfter, imageInputOf, LOCAL_COUNT_MARGIN, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapCutSaid, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage, type StoppedInputCounter } from "@parcha/agentrun-kernel/host";
+import { estimatedTokens, gatewayBudgetSpent, geminiAfterParts, geminiConversation, geminiInputAfter, imageInputOf, LOCAL_COUNT_MARGIN, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapCutSaid, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage, type StoppedInputCounter } from "@parcha/agentrun-kernel/host";
 import type { CapCut, CapCutAgain } from "@parcha/agentrun-kernel";
 import { capCutAgain } from "@parcha/agentrun-kernel/process";
 import type { AcpProxy } from "../adapter.js";
@@ -710,14 +710,7 @@ export function turnRefusedWords(refusal: { status: number; message: string; bod
  *  as it came; a key that is spent ends the run on the turn's next request. */
 export function gatewayFinal(status: number, text: string, request: { answering: boolean } = { answering: true }): { message: string; code: string } | undefined {
   if (!request.answering) return undefined;
-  if (status < 400 || status >= 500) return undefined;
-  let error: unknown;
-  try {
-    error = (JSON.parse(text) as Record<string, unknown> | null)?.error;
-  } catch {
-    return undefined;
-  }
-  if (!isPlain(error) || error.type !== "budget_exceeded") return undefined;
+  if (!gatewayBudgetSpent(status, text)) return undefined;
   return { message: "The model gateway refused the run's request: the run's model budget there is spent.", code: "model_budget_spent" };
 }
 

@@ -21,6 +21,7 @@ interface RunComputerDeps {
   readonly heldComputers: ComputersDeps;
   readonly heldLiveUsage?: (req: IncomingMessage) => boolean;
   readonly ctx: Context;
+  readonly sealKey: Buffer;
   readonly apiOnly: boolean | undefined;
   readonly publicUrl: string | undefined;
   needRun(id: string): Promise<{ id: string; harness?: string }>;
@@ -99,7 +100,7 @@ export function runComputerRoutes(deps: RunComputerDeps) {
       const run = await needRun(id);
       // A held run's agent on a harness this server does not offer (harness-allow.ts) is not started.
       if (name === "startRun") await refuseHarness(run.harness ?? DEFAULT_HARNESS);
-      return send(res, 200, await heldRoute(name, run.id, await bodyOf(req), store, { context: ctx }), { "cache-control": "no-store" });
+      return send(res, 200, await heldRoute(name, run.id, await bodyOf(req), store, { context: ctx, sealKey: deps.sealKey }), { "cache-control": "no-store" });
     },
 
     async held(req: IncomingMessage, res: ServerResponse, url: URL, id: string, second: string | undefined, name: HeldOperation) {
@@ -118,7 +119,7 @@ export function runComputerRoutes(deps: RunComputerDeps) {
         // exec.run or process.start with the size the computer got as its env (computer-exec.ts sizedCall), as /exec's.
         const run = withinCap(await heldRunOf(call, id));
         const asked = await bodyOf(req);
-        const answer = await heldRoute("callRunComputer", run.run_id, sizedCall(asked, sizeEnv(sizedOf(run))), store, { context: ctx });
+        const answer = await heldRoute("callRunComputer", run.run_id, sizedCall(asked, sizeEnv(sizedOf(run))), store, { context: ctx, sealKey: deps.sealKey });
         // A process.start is kept as started as /exec's is, so the computer's release keeps its end (computers-held.ts
         // execStarted): killed and refused when that release began first.
         const started = isObject(asked) && asked.method === "process.start" && isObject(answer) && answer.ok === true && isObject(answer.value) ? answer.value.id : undefined;

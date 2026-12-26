@@ -1,8 +1,7 @@
 // A code-mode script's calls on Codex are outside the model's turn. The model's answer makes one call, `exec`; the
 // script then calls host tools under Codex's own ids (`exec-<uuid>`), and their results go to the script, not to the
-// model, which sees only what the script prints. So the turn budget (what the window has left, split over the answer's
-// calls) is not charged with them: each is held to the per-result bound alone, and a script that reads four pages is
-// never refused the later ones. The stand-in app-server (fake-app-server.mjs) with its model the provider's, behind the
+// model, which sees only what the script prints. Each is held to the per-result bound alone, and a script that reads four
+// pages is never refused the later ones. The stand-in app-server (fake-app-server.mjs) with its model the provider's, behind the
 // real model proxy, which opens the turn from each answer: no binary, no key, no network.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';

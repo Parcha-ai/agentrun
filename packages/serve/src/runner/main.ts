@@ -422,6 +422,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     const gates = runnerGates(store, options.dataDir, env, kind);
     runner = startRunner({
       store,
+      sealKey: seal.key,
       usageEnv: env,
       createLoop,
       name,

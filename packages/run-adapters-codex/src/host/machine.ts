@@ -87,7 +87,7 @@ export interface LocalMachineOptions {
    *  from the harness. */
   proxy: {
     hooks: ModelProxyHooks;
-    /** The session's turn budget (ResultBudget.turn), which the proxy opens with each answer's facts. */
+    /** What the window has left since the last answer (CodexHarnessOptions.turn), which the proxy opens with each answer's facts. */
     turn?: ModelProxyOptions["turn"];
     /** What the window has left for the results since the last answer (CodexPolicyOptions.resultRoom). */
     resultRoom?: () => number | undefined;

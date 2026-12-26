@@ -977,7 +977,7 @@ test("Mode 2: a stop while the copy's mount folder is looked up sends no command
   assert.deepEqual(revoked, [TOKEN], "revoked once");
 });
 
-test("a completed mounted checkout survives a lost exec output", { timeout: 60_000 }, async (t) => {
+test("a mounted checkout whose exec output is lost is left as it is, unconfirmed, and not run again", { timeout: 60_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
   pullRepo(gh, "acme/widgets");
@@ -1000,12 +1000,12 @@ test("a completed mounted checkout survives a lost exec output", { timeout: 60_0
   const made = await repoCheckout({ workspace, repo: "acme/widgets", web: `file://${gh}`, branch: "agentrun/lost", warm: () => ({ key: "repos/acme/widgets.warm" }), held: (part) => { held = part; } });
   await held.end();
   assert.equal(calls, 1);
-  assert.match(made.note, /checked out/);
+  assert.match(made.note, /could not be confirmed as saved/);
   assert.equal(Buffer.from(await base.read("repo/.git/HEAD")).toString(), "ref: refs/heads/agentrun/lost\n");
   assert.equal(Buffer.from(await base.read("repo/main.txt")).toString(), "base 1\n");
 });
 
-test("a plain checkout survives lost output on the first attempt and on each retry path", { timeout: 60_000 }, async (t) => {
+test("a plain checkout whose output is lost, on the first attempt or on a retry, is left as it is, unconfirmed", { timeout: 60_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
   pullRepo(gh, "acme/widgets");
@@ -1039,14 +1039,14 @@ test("a plain checkout survives lost output on the first attempt and on each ret
     const made = await repoCheckout({ workspace, repo: "acme/widgets", web: `file://${gh}`, branch: `agentrun/${mode}`, ...(mode === "plain" ? {} : { warm: () => ({ key: "repos/acme/widgets.warm" }) }), held: (part) => { held = part; }, mint: MINT, revoke: async (token) => { revoked.push(token); } });
     await held.end();
     assert.deepEqual(calls, mode === "plain" ? ["plain"] : ["warm", "plain"], mode);
-    assert.match(made.note, /checked out/, mode);
+    assert.match(made.note, /could not be confirmed as saved/, mode);
     assert.equal(Buffer.from(await base.read("repo/.git/HEAD")).toString(), `ref: refs/heads/agentrun/${mode}\n`, mode);
     assert.equal(Buffer.from(await base.read("repo/main.txt")).toString(), "base 1\n", mode);
     assert.deepEqual(revoked, [TOKEN], mode);
   }
 });
 
-test("an unreadable completion marker leaves a possibly completed plain retry alone", { timeout: 60_000 }, async (t) => {
+test("an unreadable owner file leaves a possibly completed plain retry alone", { timeout: 60_000 }, async (t) => {
   const { WorkspaceError } = await import("../dist/workspace/workspace.js");
   const dir = await scratch(t);
   const gh = join(dir, "gh");
@@ -1060,7 +1060,7 @@ test("an unreadable completion marker leaves a possibly completed plain retry al
     const workspace = new Proxy(base, {
       get(target, prop) {
         if (prop === "read") return async (path) => {
-          if (outputLost && path === "repo/.git/agentrun-complete") throw new WorkspaceError(code, "unavailable");
+          if (outputLost && path === "repo/.git/agentrun-claim") throw new WorkspaceError(code, "unavailable");
           return target.read(path);
         };
         if (prop === "exec") return async (argv, options) => {
@@ -1168,7 +1168,7 @@ test("a borrowing exec that lands its checkout and then runs out of time keeps t
         if (!String(argv[2]).includes("verified() {")) return target.exec(argv, options);
         calls.push(options.mounts?.warm ?? "plain");
         const ran = await target.exec(argv, options);
-        // The checkout landed (its marker written last), and then its exec's time ran out before it reported.
+        // The checkout was laid whole, and then its exec's time ran out before it reported.
         return calls.length === 1 ? { ...ran, stdout: Buffer.alloc(0), code: null, signal: "SIGTERM", timedOut: true } : ran;
       };
       const value = Reflect.get(target, prop, target);
@@ -1179,6 +1179,7 @@ test("a borrowing exec that lands its checkout and then runs out of time keeps t
   await held.end();
   assert.deepEqual(calls, [key], "no second checkout exec");
   assert.match(made.note, /was checked out in repo\/, but its checkout output could not be read/, made.note);
+  assert.equal(Buffer.from(await base.read("repo/.git/agentrun-complete")).toString(), Buffer.from(await base.read("repo/.git/agentrun-claim")).toString(), "marked once its command had answered");
   assert.equal(Buffer.from(await base.read("repo/.git/HEAD")).toString(), "ref: refs/heads/agentrun/late\n");
   assert.equal(Buffer.from(await base.read("repo/main.txt")).toString(), "base 1\n");
 });

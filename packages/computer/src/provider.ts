@@ -626,6 +626,12 @@ export interface ComputerConnection {
 	 * over the next one otherwise; every other connection ends with its stream.
 	 */
 	stay?(): void;
+	/**
+	 * Which end a connection that ended by itself had, once known: the way to the computer was lost (connection), or it
+	 * stands and the program on the computer that answers ended (program). Undefined while it lives, when its holder
+	 * closed it, and when it can't be told. For a log line.
+	 */
+	endedBy?(): "connection" | "program" | undefined;
 }
 
 export interface AvailabilityContext {

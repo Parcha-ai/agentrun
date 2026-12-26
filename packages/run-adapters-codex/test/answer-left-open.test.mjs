@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import { CACHE_WARM_MS, LOCAL_COUNT_MARGIN, startModelProxy } from '@parcha/agentrun-kernel/host';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { codexPolicy, ended, usageOf } from '../dist/host/policy.js';
-import { answerOf, billedOf, costOf, requestOf, SOL, TOOL_NAMES } from './fixtures/gmail-walk.mjs';
+import { answerOf, billedOf, CALL_TOKENS, costOf, requestOf, SOL, STEPS, TOOL_NAMES } from './fixtures/gmail-walk.mjs';
 
 const KEY = 'session-key-for-tests';
 const ROUTE = { method: 'POST', path: '/v1/responses' };
@@ -54,7 +54,9 @@ async function openEnded(t, answers, policy = codexPolicy(OPTIONS)) {
   return { asked, booked, leave, clock };
 }
 
-const localOf = (body, policy = codexPolicy(OPTIONS)) => policy.countInputLocally(policy.apply(body, ROUTE));
+const localOf = (body, policy = codexPolicy(OPTIONS), sealedOf) => policy.countInputLocally(policy.apply(body, ROUTE), sealedOf);
+/** The first answer's reasoning item, known once that answer finished: it counts at that answer's output. */
+const firstAnswer = (content) => (content === STEPS[0].item.encrypted_content ? { outputTokens: STEPS[0].reasoning + CALL_TOKENS } : undefined);
 /** The bound a later body takes from an earlier one billed `billed`. */
 const after = (billed, earlier, later, policy = codexPolicy(OPTIONS)) => {
   const added = policy.apply(later, ROUTE).input.slice(policy.apply(earlier, ROUTE).input.length);
@@ -94,7 +96,7 @@ test('an answer left before its last event is never kept, whatever usage its sta
   const { asked, leave } = await openEnded(t, [answerOf(1, billed, 0), PART, PART]);
   for (const k of [1, 2, 3]) await leave(requestOf(k));
   assert.equal(asked[2].inputTokensCached, steps(billed), "the finished answer's prefix, never the stopped one's");
-  assert.equal(asked[2].inputTokensMax, Math.min(await localOf(requestOf(3)), after(billed, requestOf(1), requestOf(3))));
+  assert.equal(asked[2].inputTokensMax, Math.min(await localOf(requestOf(3), undefined, firstAnswer), after(billed, requestOf(1), requestOf(3))));
 });
 
 test('a changed prompt, another model or a cold cache takes nothing it should not from an answer left at its last event', { timeout: 60_000 }, async (t) => {
@@ -109,7 +111,7 @@ test('a changed prompt, another model or a cold cache takes nothing it should no
     const { asked, leave } = await openEnded(t, [answerOf(1, billed, 0), PART], anyModel);
     await leave({ ...requestOf(1), model: SOL.id });
     await leave({ model: SOL.id, ...body });
-    assert.equal(asked[1].inputTokensMax, await localOf({ model: SOL.id, ...body }, anyModel), `${name}: its local count`);
+    assert.equal(asked[1].inputTokensMax, await localOf({ model: SOL.id, ...body }, anyModel, firstAnswer), `${name}: its local count`);
     assert.equal(asked[1].inputTokensCached, undefined, name);
   }
   const { asked, leave, clock } = await openEnded(t, [answerOf(1, billed, 0), PART]);

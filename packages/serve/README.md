@@ -1898,12 +1898,16 @@ that is no longer this run's, or that another run holds, is left alone and never
 the run's folder may lose what was written since the last copy, and the words of the loss say so. While the sandbox does not answer, its time is not charged: it
 is charged once, as before, when it comes back, and only up to its last answer when it does not. That time still counts
 against the run's spending limit. At the run's end a dead connection is tried again within the last copy's own time, so the
-files are copied before the sandbox is deleted. Each try is one line on the runner's log (`computer_reconnect`). This holds while
+files are copied before the sandbox is deleted. Each try is one line on the runner's log (`computer_reconnect`), which for a phone says which end broke
+(`ended`): `connection`, the way to the phone, or `program`, the driver on a phone still there. This holds while
 the same runner has the run: a run that another runner takes over starts a new sandbox, as before.
 A desktop that runs commands is waited for the same way. A click or a key press that was on its way when the connection
 was cut is not sent again, and its answer says that it is not known whether it happened; one made during the wait is not
 sent either: the answer says that the desktop is back and to look at the screen first. A desktop that does not come back is deleted
 and no new one starts: each later call of it says so, and the run goes on.
+A phone is waited for as a desktop is: the same phone, its apps as they were, or none. A phone's time ends at its last
+answer when it does not come back. While a phone held for its owner is waited for, its owner's calls answer `timeout`, and
+`gone` only once it is lost, so nobody lets go of a phone that may come back.
 
 **A one-phone plan.** Set `PHONE_HARNESS_SESSION_LIMIT=1` on the server if the account can run one phone at a time.
 While the server's ledger has a live or pending session, `computers_providers` skips that provider and
@@ -8087,7 +8091,8 @@ work is done and before the answer is sent, so a retry after a restart gets the 
 between the work and the save loses it, and a save that fails still answers. A run create's key is also kept with its
 run in the agent store, written with the run itself, so a retry after any restart, or after that day, gets that run (as
 it is now, marked `Idempotent-Replayed: true`), and another body under the key is still `409 idempotency_mismatch`.
-The file keeps no request body. A key's fingerprint is an HMAC of the body under a key derived from the seal key. A
+The file keeps no request body. A message's key is kept with its command in the agent store too, for seven days on a hosted
+(API-only) server. A key's fingerprint is an HMAC of the body under a key derived from the seal key. A
 trigger create's answer is kept as a read answers it (a composio trigger's sealed config as `"[sealed]"`); every other
 answer, a run's input among them, is kept and replayed as it was. A record an earlier server wrote with the body itself
 is rewritten at the start, and the log says how many.

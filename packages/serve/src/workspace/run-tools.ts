@@ -89,12 +89,13 @@ import { type Workspace, WorkspaceError } from "./workspace.js";
  *   never attached.
  * `hello`: what a desktop or a phone said it is when the claim connected it; its groups say which of the computer's
  * tools it has, and its surface is made from it. `lazy`: a sandbox made at the run's first call of it (LazySandbox),
- * whose folder is attached then.
+ * whose folder is attached then. A phone's `lost`: whether it is gone for good, never while its
+ * dead connection is made again.
  */
 export type RunComputer =
   | { readonly kind: "sandbox"; readonly computer: AttachableComputer; readonly check?: MountCheck; readonly lazy?: LazySandbox }
   | ({ readonly kind: "desktop"; readonly computer: AttachableComputer; readonly hello: HelloResult; readonly check?: MountCheck } & AgentComputer)
-  | ({ readonly kind: "phone"; readonly computer: { readonly client: ComputerClient }; readonly hello: HelloResult } & AgentComputer)
+  | ({ readonly kind: "phone"; readonly computer: { readonly client: ComputerClient; readonly lost?: () => boolean }; readonly hello: HelloResult } & AgentComputer)
   | { readonly kind: "embedded"; readonly computer: { readonly client: ComputerClient }; readonly hello: HelloResult }
   | { readonly kind: "browser"; readonly browser: ClaimBrowser };
 

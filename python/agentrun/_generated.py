@@ -4925,6 +4925,7 @@ class _CallHeldComputerBodyRequired(TypedDict):
 
 class CallHeldComputerBody(_CallHeldComputerBodyRequired, total=False):
     params: dict[str, Any]
+    sealed_as: str
 
 
 CallHeldComputerResponse: TypeAlias = "CallHeldComputerResponseObject1 | CallHeldComputerResponseObject2"
@@ -10297,6 +10298,7 @@ class _CallRunComputerBodyRequired(TypedDict):
 
 class CallRunComputerBody(_CallRunComputerBodyRequired, total=False):
     params: dict[str, Any]
+    sealed_as: str
 
 
 CallRunComputerResponse: TypeAlias = "CallRunComputerResponseObject1 | CallRunComputerResponseObject2"
@@ -11275,6 +11277,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     sandbox: TimelineRowSandbox
     paused: Literal[True]
     refused: Literal[True]
+    interrupted: Literal[True]
     turn_error: Literal[True]
     phase: Literal["runner_claimed", "model_note"]
     origin: Literal["server", "trigger"]
@@ -11870,6 +11873,7 @@ class Features(_FeaturesRequired, total=False):
     harness_keys: FeaturesHarnessKeys
     mcp_client: FeaturesMcpClient
     tool_permissions: bool
+    sealed_computer_calls: bool
     push_devices: bool
     webhooks: FeaturesWebhooks
     workspaces: FeaturesWorkspaces
@@ -11910,6 +11914,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
+    durable_after_message: bool
     durable_answer: bool
     durable_follow_up: bool
     durable_steer: bool

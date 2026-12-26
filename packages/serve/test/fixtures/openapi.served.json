@@ -479,6 +479,7 @@
         "TimelineRow.sandbox",
         "TimelineRow.paused",
         "TimelineRow.refused",
+        "TimelineRow.interrupted",
         "TimelineRow.turn_error",
         "TimelineRow.phase",
         "TimelineRow.origin",
@@ -596,6 +597,7 @@
         "Features.harness_keys",
         "Features.mcp_client",
         "Features.tool_permissions",
+        "Features.sealed_computer_calls",
         "Features.push_devices",
         "Features.webhooks",
         "Features.workspaces",
@@ -612,6 +614,7 @@
         "Features.runs.graph",
         "Features.runs.list",
         "Features.runs.kinds",
+        "Features.messages.durable_after_message",
         "Features.messages.durable_answer",
         "Features.messages.durable_follow_up",
         "Features.messages.durable_steer",
@@ -2089,7 +2092,7 @@
           "runs"
         ],
         "summary": "Send the run a message",
-        "description": "One route for every message a person or a program sends a run. The run's state decides what it does, and\nthe answer says which (`mode`):\n\n| Run | `mode` | What happens |\n| --- | --- | --- |\n| `queued`, or `working` with state `working` | `steer` | Lands after the current tool round. |\n| `input_required` with state `waiting` | `answer` | Answers what the agent asked; the run goes back to work. |\n| `input_required` with state `idle` (stopped), `working` with state `idle` (parked), `completed` | `follow_up` | Starts a new turn of the same run, under the same cap. |\n| `failed`, `cancelled` | none | `409 not_continuable`. |\n\nEach mode is gated by `features.messages`: an off mode answers `501 unsupported_here` naming\n`messages.<mode>`. A steer to a workflow run where `features.messages.steer_workflow_runs` is false answers\n`501 unsupported_here` naming `messages.steer_workflow_runs`. A local run whose sign-ins already went back to\nits agent is finished: `409 not_continuable`.\n",
+        "description": "One route for every message a person or a program sends a run. The run's state decides what it does, and\nthe answer says which (`mode`):\n\n| Run | `mode` | What happens |\n| --- | --- | --- |\n| `queued`, or `working` with state `working` | `steer` | Lands after the current tool round. |\n| `input_required` with state `waiting` | `answer` | Answers what the agent asked; the run goes back to work. |\n| `input_required` with state `idle` (stopped), `working` with state `idle` (parked), `completed` | `follow_up` | Starts a new turn of the same run, under the same cap. |\n| `failed`, `cancelled` | none | `409 not_continuable`. |\n\nEach mode is gated by `features.messages`: an off mode answers `501 unsupported_here` naming\n`messages.<mode>`. A steer to a workflow run where `features.messages.steer_workflow_runs` is false answers\n`501 unsupported_here` naming `messages.steer_workflow_runs`. A local run whose sign-ins already went back to\nits agent is finished: `409 not_continuable`.\nHere a hosted server (`features.messages.durable_after_message`) keeps a message's `Idempotency-Key` for seven days, not `limits.idempotency_ttl_s`: the same key and body answers the first message, and another body is `409 idempotency_mismatch`.\n",
         "x-agentrun-backends": [
           "hosted",
           "local"
@@ -2163,6 +2166,7 @@
           }
         },
         "x-agentrun-serve-changed": {
+          "description": "durablemessage/1",
           "responses": "messagequestion/1"
         },
         "x-agentrun-audience": "customer"
@@ -9452,6 +9456,13 @@
                     "type": "object",
                     "additionalProperties": true,
                     "description": "The method's params. Absent: {}."
+                  },
+                  "sealed_as": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "pattern": "^[!-~]{1,200}$",
+                    "description": "A name for this call, in printable ASCII with no space. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call."
                   }
                 }
               }
@@ -16138,6 +16149,13 @@
                     "type": "object",
                     "additionalProperties": true,
                     "description": "The method's params. Absent: {}."
+                  },
+                  "sealed_as": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "pattern": "^[!-~]{1,200}$",
+                    "description": "A name for this call, in printable ASCII with no space. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call."
                   }
                 }
               }
@@ -65604,6 +65622,11 @@
                 "type": "boolean",
                 "description": "Whether a steer reaches a run of a definition with a `workflow`. Hosted false today."
               },
+              "durable_after_message": {
+                "type": "boolean",
+                "description": "Keyed messages with after_message_id (null included) support resolve_only for seven days, with no expect_mode needed.",
+                "x-agentrun-serve": "durablemessage/1"
+              },
               "durable_answer": {
                 "type": "boolean",
                 "description": "Keyed messages with expect_mode answer and question_asked_at support atomic admission and resolve_only for seven days.",
@@ -66160,6 +66183,11 @@
             "type": "boolean",
             "description": "Whether a tool setting may carry a permission (allow, ask, deny), which the tool gate holds every tool call to.",
             "x-agentrun-serve": "providers/1"
+          },
+          "sealed_computer_calls": {
+            "type": "boolean",
+            "description": "Whether a held computer's call and a run's own take `sealed_as`, so that the call's params are stored sealed until its runner opens them. Absent on an earlier server, which refuses the field.",
+            "x-agentrun-serve": "sealedcalls/1"
           },
           "push_devices": {
             "type": "boolean",
@@ -75670,6 +75698,11 @@
             "description": "On the `tool_result` row of a call refused before it ran: a tool set to deny, a pin, a person's deny, or a call held for an approval the run stopped or ended without. That call never ran, so it never failed. Also on a `codemode` script's or a `tools_call`'s row that stopped at such a call: there the calls it made before that one ran and may have done their work (their own rows say so), and that call and every call after it did not. Its `summary` reads \"Refused: …\" and its `tool_status` stays `failed` (it did not do its work): a client shows it apart from a call that ran and failed (the console: a neutral Refused chip, never the red Error one). Absent on every other row.",
             "x-agentrun-serve": "refused/1"
           },
+          "interrupted": {
+            "const": true,
+            "description": "On the `tool_result` row of a call that was cut off before it ended: the run was stopped or cancelled, or the process running it ended. The call may have done none or part of its work, and it did not fail by itself. Its `summary` ends \"interrupted\", with what it had put out in `tool_result_preview`. Its `tool_status` stays `failed`, or is null on one the run's end closed: a client shows it apart from a call that ran and failed. Never on a call that ended with an error of its own, nor beside `refused`. Absent on every other row.",
+            "x-agentrun-serve": "interrupted/1"
+          },
           "turn_error": {
             "const": true,
             "description": "On a `phase` row that is a turn's error: what the harness reported as an error in a turn of the run or of a sub-agent, where no `error` row says it because what it ran in went on. A reader that counts errors counts it too. Absent on every other row.",
@@ -76241,7 +76274,7 @@
           },
           "resolve_only": {
             "const": true,
-            "description": "With an Idempotency-Key and expect_mode steer, expect_mode answer with question_asked_at, or follow_up_after, return the original receipt, or refuse and prevent a delayed send under this key. Seven-day recovery requires the corresponding durable_steer, durable_answer or durable_follow_up capability.",
+            "description": "With an Idempotency-Key and expect_mode steer, expect_mode answer with question_asked_at, follow_up_after, or after_message_id (null included), return the original receipt, or refuse and prevent a delayed send under this key. Seven-day recovery requires the corresponding durable_steer, durable_answer, durable_follow_up or durable_after_message capability.",
             "x-agentrun-serve": "durablesteer/1"
           },
           "expect_mode": {

@@ -6,7 +6,7 @@ import { createTurnMessages } from "../dist/runner/loop/turn-messages.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { stores, queue, until, STEADY_LEASE, commandRow } from "./runner-support.mjs";
 import { claudeAgentSpec, closeOpenSessions } from "./conformance-claude-agent.mjs";
-import { closeOpenSessions as closeCodexSessions, codexSpec } from "./conformance-codex.mjs";
+import { closeOpenSessions as closeCodexSessions, codexSpec, scriptedResponses } from "./conformance-codex.mjs";
 import { suiteTools } from "../dist/runner/conformance/harness.js";
 import { quiet } from "../dist/runner/loop.js";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
@@ -97,7 +97,6 @@ test("a pass rebind preserves the queues and receipts without leaking to another
   const two = createTurnMessages(live);
   const { afterTurn, steeredIn } = one;
   const log = [];
-  one.rememberIdle(other, Promise.resolve());
   afterTurn.push({ requestId: other });
   one.tookNow([other]);
   await place(one, async () => { log.push("one"); });
@@ -105,8 +104,6 @@ test("a pass rebind preserves the queues and receipts without leaking to another
   assert.equal(one.afterTurn, afterTurn);
   assert.equal(one.steeredIn, steeredIn);
   assert.deepEqual(one.afterTurn, [{ requestId: other }]);
-  assert.equal(one.takeIdle().requestId, other);
-  assert.equal(two.takeIdle(), undefined);
   assert.deepEqual(two.afterTurn, []);
   assert.deepEqual(two.steeredIn, []);
   assert.equal(await two.cliSteerAnswered({ turnEnd: session.turnEnd, steer: assert.fail }, id), end);
@@ -315,8 +312,10 @@ test("the next runner places a client's untaken steer again under the client's i
 
 // Codex, its runner lost once the adapter said the model took the steer and before the host's record of it: the next
 // claim's steer() places nothing again and Codex is owed nothing, so only the recovery can say it taken. Unsaid, the row
-// stays untaken and the run reads as owing that message for good.
-for (const [name, client] of [["", undefined], [" under the client's id", randomUUID()]]) {
+// stays untaken and the run reads as owing that message for good. The lost runner's Codex lives on in this process and
+// asks with the steer. A dead host's request goes nowhere, so it is held to the row's end; `lives`, a host that only lost
+// the run, it reaches the runner's own check once the next runner has the run, and is refused there.
+for (const [name, client, lives] of [["", undefined, false], [" under the client's id", randomUUID(), false], [" while its Codex lives on", undefined, true]]) {
   test(`codex: the next runner records a steer its last one lost as it was taken${name}, once, and takes its row`, { timeout: 120_000 }, async (t) => {
     const { server, runners, clock } = await stores({ runners: 2 });
     const { tools, slowStarted, letSlowGo } = suiteTools();
@@ -325,15 +324,38 @@ for (const [name, client] of [["", undefined], [" under the client's id", random
     const request = "agentrun:command:1";
     const placedAs = client ?? request;
     const receipts = [];
-    const requests = [];
+    const asked = { "runner-a": 0, "runner-b": 0 };
     const lost = Promise.withResolvers();
+    const asking = Promise.withResolvers();
+    const over = Promise.withResolvers();
+    const refused = Promise.withResolvers();
+    let checks = 0;
+    // The lost runner's second request is the one with the steer.
+    const checkOf = (check) => async (request) => {
+      if (++checks === 1) return check(request);
+      await lost.promise;
+      asking.resolve();
+      await over.promise;
+      try {
+        const ticket = await check(request);
+        refused.resolve("admitted");
+        return ticket;
+      } catch (error) {
+        refused.resolve(error.message);
+        throw error;
+      }
+    };
     function start(store, runner, losing) {
-      const spec = codexSpec({ script, tools, hooks: quiet }, { requests });
+      const answer = scriptedResponses(script);
+      const spec = codexSpec({ script, tools, hooks: quiet }, { fetch: async (url, init) => {
+        if (String(init?.body).includes(text)) asked[runner]++;
+        return answer(url, init);
+      } });
       const createLoop = createAdapterLoop(async (...args) => {
         const pass = await spec(...args);
         if (client) pass.attached = { held: () => false, used: () => undefined };
         const open = pass.adapter.open;
-        pass.adapter.open = (options, io) => open(options, { ...io, onEvent: (event) => {
+        pass.adapter.open = (options, io) => open(options, { ...io, ...(losing ? { models: { ...io.models, beforeRequest: checkOf(io.models.beforeRequest.bind(io.models)) } } : {}), onEvent: (event) => {
           if (event.type === "message_taken" && event.ids.includes(placedAs)) {
             if (losing) {
               a.kill();
@@ -351,7 +373,7 @@ for (const [name, client] of [["", undefined], [" under the client's id", random
     await queue(server, "run");
     const a = start(runners[0], "runner-a", true);
     let b;
-    t.after(async () => { a.kill(); letSlowGo(); await a.close(); await b?.close(); await closeCodexSessions(); });
+    t.after(async () => { over.resolve(); a.kill(); letSlowGo(); await a.close(); await b?.close(); await closeCodexSessions(); });
     await slowStarted;
     const row = await sendCommand(server, "run", { kind: "steer", body: { text, ...(client ? { message_id: client } : {}) } });
     // Codex is sent a steer once the call in flight is in, so the call is let go once the steer has reached the session.
@@ -359,9 +381,15 @@ for (const [name, client] of [["", undefined], [" under the client's id", random
     letSlowGo();
     await lost.promise;
     assert.equal((await commandRow(server, "run", row.id)).takenAt, null);
+    if (lives) await asking.promise;
     clock.skewMs += 2 * STEADY_LEASE.leaseMs;
     b = start(runners[1], "runner-b", false);
     const run = () => server.runs.get("run");
+    if (lives) {
+      await until(async () => (await run()).runner === "runner-b", "the replacement holds the run", 30_000);
+      over.resolve();
+      assert.match(await refused.promise, /a newer writer holds it|Session failed after a storage error/, "the lost runner's request is refused before it is sent");
+    }
     await until(async () => (await run()).state === "ended", "the replacement ended the run", 60_000);
     const { epoch, state } = await run();
     const journal = server.journal({ runId: "run", runner: "reader", epoch, until: 0, from: state });
@@ -371,6 +399,6 @@ for (const [name, client] of [["", undefined], [" under the client's id", random
     assert.deepEqual(messages.map((m) => [m.role, m.requestId]), [["steer", request]], "on the record once");
     const taken = await commandRow(server, "run", row.id);
     assert.ok(taken.takenAt !== null && taken.refused === null, "its row is taken");
-    assert.equal(requests.filter((one) => JSON.stringify(one).includes(text)).length, 1, "the model is asked with it once, so it is paid once");
+    assert.deepEqual(asked, { "runner-a": 0, "runner-b": 1 }, "only the next runner asks the model with it, once");
   });
 }

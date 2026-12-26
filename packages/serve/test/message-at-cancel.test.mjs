@@ -248,9 +248,8 @@ for (const verb of ["stop", "cancel"]) for (const first of ["answered", "refused
     await sleep(1_500);
     const after = at.posts().slice(count);
     assert.deepEqual((await at.read()).refused_messages ?? [], []);
-    assert.ok(after.every((request) => times(request, "word crane") === 1), "each request after the stop has the message once");
-    if (first === "answered") assert.equal(after.length, 1, "asked once");
-    await at.settled(at.posts().length);
+    assert.deepEqual(after.map((request) => times(request, "word crane")), [1], "one request after the stop, with the message once");
+    await at.settled(count + 1);
   });
 }
 

@@ -178,6 +178,7 @@ for (const [name, agent] of Object.entries(AGENTS)) {
     const figures = await booked(journal);
     t.diagnostic(`${ended.size} started, ${steps.length} sent, booked ${JSON.stringify(figures)}, ${openRequestsOf(await entries())} held, the run's cost ${over.costUsd}, ${over.state}: ${over.summary}`);
     assert.equal(over.state, "failed");
+    assert.match(over.summary, /^(Grok Build|Muse Code) stopped by itself before it could start\. Nothing was sent to the model\. Try again\.?$/);
     assert.equal(ended.size, 1, "started once");
     assert.deepEqual([steps.length, figures, openRequestsOf(await entries())], [0, [], 0]);
     assert.deepEqual(logs.filter(({ message }) => /ended by itself/.test(message)).map(({ status }) => status), ["signal SIGKILL"], "the log has how it ended");
