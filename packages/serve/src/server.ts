@@ -1209,6 +1209,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** PUT and DELETE /v2/push/devices/{device_id} (push.ts): whether this server pushes a waiting question to the
        *  phones registered there. Off unless started with AGENTRUN_PUSH_DEVICES=1. */
       push_devices: false as boolean,
+      /** A held computer's call takes `sealed_as` (sealedcalls/1, computer-channel.ts): its params are stored sealed. */
+      sealed_computer_calls: true,
       /** /settings/api-keys: the keys a person makes in the console for their apps (api-keys.ts), each shown once and
        *  kept as a keyed hash alone; `limit`, the most a server keeps. */
       api_keys: { routes: true, limit: API_KEYS_LIMIT, at_rest: "hashed" },
@@ -4178,7 +4180,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     packageNow: () => options.triggerClock?.now() ?? Date.now(),
   });
   const runComputers = runComputerRoutes({
-    store, ctx, needRun, bodyOf, send, refuseHarness, bytesOf, watchProcess,
+    store, ctx, sealKey, needRun, bodyOf, send, refuseHarness, bytesOf, watchProcess,
     get heldComputers() { return heldComputers; },
     heldLiveUsage: readyRunFeatures.live_usage_v1 ? byHost : undefined,
     callFor: (req, requestId) => inProcess(route, req, requestId, "request"),

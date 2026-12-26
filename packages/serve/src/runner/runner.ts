@@ -16,6 +16,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import { type EntryId, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import { COMMAND_KINDS, type CommandSink, refusedByEnd, sendCommand } from "./commands.js";
 import { COMPUTER_CALL } from "../computer-channel.js";
+import { openedCall } from "../computer-channel.js";
 import { COMPUTER_HAND_BACK, COMPUTER_TAKE_OVER } from "../computer-commands.js";
 import { HELD_COMMANDS } from "../computer-held.js";
 import { HAND_BACK } from "./hand-back.js";
@@ -252,6 +253,9 @@ export { lostTooOftenWords } from "./lost-too-often.js";
 
 export interface RunnerOptions {
   store: RunnerStore;
+  /** The server's seal key, which opens a computer call whose params the server sealed (computer-channel.ts openedCall).
+   *  Without it such a call is refused in words. */
+  sealKey?: Buffer;
   createLoop: LoopFactory;
   /** The runs' live view (live-ticker.ts): each loop's held state written to the store once a tick, by this runner's one
    *  ticker, until close() has let every loop end. On by default where the store has a live view; its options (the tick),
@@ -1298,6 +1302,13 @@ export function startRunner(options: RunnerOptions): Runner {
     return true;
   };
 
+  /** Hands `row` to the run's loop, a computer call whose params the server sealed opened first (openedCall): the seal key
+   *  stays with the runner, never the loop. */
+  const handed = async (held: Held, row: Command): Promise<Awaited<ReturnType<Held["loop"]["command"]>>> => {
+    const opened = openedCall(held.claim.runId, row, options.sealKey);
+    return "refused" in opened && !("id" in opened) ? { refused: opened.refused } : await held.loop.command(opened as Command);
+  };
+
   /** Hands the run's new command rows to its loop: stop as stop(), the other kinds as command(); refusals are taken. The
    *  run's end waits for it (finish), so a refusal of a command the loop had when it ended is written before the release;
    *  once the end has sealed the claim, an answer still to come is dropped: nothing written, nothing said. `given`: the
@@ -1342,7 +1353,7 @@ export function startRunner(options: RunnerOptions): Runner {
           if (blocked) {
             if (!PASSES_A_BLOCKED_ROW.has(row.kind) || held.passed.has(row.id)) continue;
             try {
-              const passed = await held.loop.command(row);
+              const passed = await handed(held, row);
               // Marked handed on only once its answer is kept: a refusal whose write fails is asked of the loop again at the
               // next delivery, so its caller hears it once the store answers, never a silence.
               if ("refused" in passed) {
@@ -1357,7 +1368,7 @@ export function startRunner(options: RunnerOptions): Runner {
           }
           let outcome: Awaited<ReturnType<typeof held.loop.command>>;
           try {
-            outcome = COMMAND_KINDS.has(row.kind) ? await held.loop.command(row) : { refused: `no command is of kind ${JSON.stringify(row.kind)}` };
+            outcome = COMMAND_KINDS.has(row.kind) ? await handed(held, row) : { refused: `no command is of kind ${JSON.stringify(row.kind)}` };
           } catch (error) {
             if (isFenced(error) || held.fence.state.sealed || shutdown.killed) throw error;
             blocked = { error };

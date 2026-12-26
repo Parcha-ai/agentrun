@@ -817,6 +817,7 @@ export interface components {
       server_grant_leaves_out_retyped?: boolean;
     };
     tool_permissions?: boolean;
+    sealed_computer_calls?: boolean;
     push_devices?: boolean;
     webhooks?: {
       routes: boolean;
@@ -2474,6 +2475,7 @@ export interface operations {
     body: {
       method: "apps.install" | "apps.launch" | "apps.list" | "apps.terminate" | "deadline.extend" | "exec.run" | "files.list" | "files.mkdir" | "files.move" | "files.read" | "files.remove" | "files.stat" | "files.write" | "hello" | "input.actions" | "mount.sync" | "ping" | "process.list" | "process.read" | "process.resize" | "process.signal" | "process.start" | "process.wait" | "process.write" | "screen.read" | "screen.shot" | "screen.watch" | "tar.pull.begin" | "tar.pull.end" | "tar.pull.read" | "tar.push.begin" | "tar.push.end" | "tar.push.write" | "ui.act" | "ui.observe";
       params?: Record<string, unknown>;
+      sealed_as?: string;
     };
     answer: {
       ok: true;
@@ -2507,6 +2509,7 @@ export interface operations {
     body: {
       method: "apps.install" | "apps.launch" | "apps.list" | "apps.terminate" | "deadline.extend" | "exec.run" | "files.list" | "files.mkdir" | "files.move" | "files.read" | "files.remove" | "files.stat" | "files.write" | "hello" | "input.actions" | "mount.sync" | "ping" | "process.list" | "process.read" | "process.resize" | "process.signal" | "process.start" | "process.wait" | "process.write" | "screen.read" | "screen.shot" | "screen.watch" | "tar.pull.begin" | "tar.pull.end" | "tar.pull.read" | "tar.push.begin" | "tar.push.end" | "tar.push.write" | "ui.act" | "ui.observe";
       params?: Record<string, unknown>;
+      sealed_as?: string;
     };
     answer: {
       ok: true;

@@ -1191,6 +1191,12 @@ export const COMMANDS = [
         ],
         "required": true,
         "description": "The protocol method."
+      },
+      {
+        "name": "sealed_as",
+        "type": "string",
+        "required": false,
+        "description": "A name for this call. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call."
       }
     ],
     "hasBody": true,
@@ -4041,6 +4047,12 @@ export const COMMANDS = [
         ],
         "required": true,
         "description": "The protocol method."
+      },
+      {
+        "name": "sealed_as",
+        "type": "string",
+        "required": false,
+        "description": "A name for this call. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call."
       }
     ],
     "hasBody": true,

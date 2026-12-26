@@ -4925,6 +4925,7 @@ class _CallHeldComputerBodyRequired(TypedDict):
 
 class CallHeldComputerBody(_CallHeldComputerBodyRequired, total=False):
     params: dict[str, Any]
+    sealed_as: str
 
 
 CallHeldComputerResponse: TypeAlias = "CallHeldComputerResponseObject1 | CallHeldComputerResponseObject2"
@@ -10297,6 +10298,7 @@ class _CallRunComputerBodyRequired(TypedDict):
 
 class CallRunComputerBody(_CallRunComputerBodyRequired, total=False):
     params: dict[str, Any]
+    sealed_as: str
 
 
 CallRunComputerResponse: TypeAlias = "CallRunComputerResponseObject1 | CallRunComputerResponseObject2"
@@ -11870,6 +11872,7 @@ class Features(_FeaturesRequired, total=False):
     harness_keys: FeaturesHarnessKeys
     mcp_client: FeaturesMcpClient
     tool_permissions: bool
+    sealed_computer_calls: bool
     push_devices: bool
     webhooks: FeaturesWebhooks
     workspaces: FeaturesWorkspaces
