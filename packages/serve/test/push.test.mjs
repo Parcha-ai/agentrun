@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Push } from "../dist/push.js";
+import { storeOn } from "./store-helpers.mjs";
 import { raw } from "./store-target.mjs";
 import { builtConsole, call, client, cookieOf, FAUX, follow, scratch, serve } from "./support.mjs";
 
@@ -244,6 +246,38 @@ test("a key changes only the devices it registered, and a revoked key's device g
   await ask(server.api);
   await until(() => push.messages().length === 1, "the device pushed to under its new key");
   assert.equal(push.messages()[0].to, OTHER);
+});
+
+test("a phone signed in by another person is theirs alone: it no longer hears for the first one, whose other phone does", { timeout: 60_000 }, async (t) => {
+  const push = await expo(t);
+  const { store } = await storeOn(t);
+  const live = new Set(["first", "second"]);
+  const server = new Push(store, Buffer.alloc(32, 1), () => undefined, { enabled: true, target: push.url, secretOf: (owner) => (live.has(owner) ? owner : undefined) });
+  t.after(() => server.close());
+  const put = async (owner, id, token) => {
+    await server.register(owner, id, { platform: "android", token });
+    await settle(5);
+  };
+  const devices = async () => (await store.settings.all({ prefix: "push_device:" })).map((row) => `${row.value.owner} ${row.value.id}`).sort();
+  await put("first", DEVICE, TOKEN);
+  await put("first", "device-00000002", OTHER);
+  await put("second", "device-00000003", TOKEN);
+  assert.deepEqual(await devices(), ["first device-00000002", "second device-00000003"]);
+  // The app registers at each start: the same again takes nothing from anyone.
+  await put("first", "device-00000002", OTHER);
+  await put("second", "device-00000003", TOKEN);
+  assert.deepEqual(await devices(), ["first device-00000002", "second device-00000003"]);
+
+  // The second person signs out: nobody is left on that phone.
+  await server.unregister("second", "device-00000003");
+  assert.deepEqual(await devices(), ["first device-00000002"]);
+
+  // A full server: a phone that changes hands takes the place it had.
+  for (let i = 0; i < 99; i++) await server.register("first", `many-${String(i).padStart(8, "0")}`, { platform: "android", token: `ExponentPushToken[t${i}]` });
+  await put("second", "device-00000003", OTHER);
+  assert.equal((await devices()).length, 100);
+  assert.ok((await devices()).includes("second device-00000003") && !(await devices()).includes("first device-00000002"));
+  await assert.rejects(server.register("second", "device-00000004", { platform: "android", token: TOKEN }), /at most 100 push devices/);
 });
 
 test("a server token given another value, under the same id, silences the devices the old one registered", { timeout: 120_000 }, async (t) => {
