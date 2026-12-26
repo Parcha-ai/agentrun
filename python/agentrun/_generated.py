@@ -11279,7 +11279,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     refused: Literal[True]
     interrupted: Literal[True]
     turn_error: Literal[True]
-    phase: Literal["runner_claimed", "model_note"]
+    phase: Literal["runner_claimed", "model_note", "computer_starting", "computer_ready"]
     origin: Literal["server", "trigger"]
     source: Literal["user_shell"]
     trigger: TimelineRowTrigger

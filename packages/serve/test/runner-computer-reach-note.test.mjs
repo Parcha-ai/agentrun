@@ -243,6 +243,8 @@ test("a runner that takes a parked run up says so as the first one did, on a run
     ["phase", "runner_claimed", "Run by runner runner-a"],
     ["phase", "model_note", rowOf(NONE).split(" (")[0]],
     ["phase", "runner_claimed", "Run by runner runner-b"],
+    ["phase", "computer_starting", "Starting a sandbox from Docker…"],
+    ["phase", "computer_ready", "The sandbox is ready: Linux"],
   ], told);
 });
 

@@ -30,7 +30,7 @@ import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
 import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
 import { armBackground, backgroundAlive, type Hands, lookBackground, onBackgroundChange } from "@parcha/agentrun-kernel/kernel";
 import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundAhead, backgroundIn, backgroundKeys, backgroundRequest, backgroundWords, commandLine, TOLD_AT_END } from "./loop/background-ended.js";
-import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
+import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, type HostStep, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { computerStartRefused } from "../run-failure.js";
 import { raisedAllowancesOf, runLimitsOf, type RunLimits } from "../run-limits.js";
@@ -563,8 +563,9 @@ export type AdapterRun = PiRun & {
   readonly rowSummaryOn?: (kind: string, test: (data: Record<string, unknown>) => boolean, summary: string | null) => void;
   /** Says a step of the host's own on the run's timeline: one `phase` row (HOST_PHASE) with `summary`, at the time it is
    *  said. Said while the spec is built (before the loop makes the run's root), it is written in the root's creating
-   *  commit; said after, at once. Absent where no loop gave one (a spec built alone). */
-  readonly phase?: (summary: string, sandbox?: SandboxEvent) => void;
+   *  commit; said after, at once. `tells`: what the step is, on its row (HostStep). Absent where no loop gave one (a spec
+   *  built alone). */
+  readonly phase?: (summary: string, sandbox?: SandboxEvent, tells?: HostStep) => void;
   readonly sandbox?: SandboxReport;
   /** Records that the claim made the run's own computer, of `kind` (computer-for-claim.ts ComputerForClaimDeps.onMade):
    *  its kind in the run's journal (KINDS.computerMade), once per claim, so a later claim knows the run had one
