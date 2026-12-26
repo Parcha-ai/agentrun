@@ -83,7 +83,7 @@ export function museRecipe(options: MuseRecipeOptions): AcpRecipe {
  *  name of a file no tool here reads, so our own note of the cut would never arrive. */
 const RESULT_MAX_BYTES = 30_000;
 
-export interface MuseAdapterOptions extends Omit<AcpAdapterOptions, "recipe" | "proxy" | "beforeStart" | "resultMaxBytes">, Omit<MuseProxyOptions, "log"> {
+export interface MuseAdapterOptions extends Omit<AcpAdapterOptions, "recipe" | "proxy" | "beforeStart" | "resultMaxBytes" | "turnShare">, Omit<MuseProxyOptions, "log"> {
   /** The Muse binary, absolute. Its sha256 is checked when the adapter is made and again before every start of a Muse
    *  process (a restart included), and it is never run for the check. */
   binary: string;
@@ -103,6 +103,7 @@ export function museAdapter(options: MuseAdapterOptions): AgentAdapter {
   return acpAdapter({
     ...rest,
     resultMaxBytes: RESULT_MAX_BYTES,
+    turnShare: false,
     recipe: museRecipe({ command: binary, model }),
     // Checked again before each process starts: a binary replaced since the adapter was made never runs unchecked.
     beforeStart: (command) => verifyPinnedBinaryAsync(command, pinned),

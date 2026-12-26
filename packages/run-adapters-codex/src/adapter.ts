@@ -16,7 +16,7 @@ import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, 
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
-import { bridgeTool, journalRecords, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, transcriptOf, TurnBudget } from "@parcha/agentrun-kernel/process";
 import { codexOffered, codexToolSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked, NESTED_CALL } from "./scripts.js";
 import type { SilenceClock } from "./code-mode.js";
@@ -332,9 +332,10 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       const hostName = (name: string) => hostNames.get(name) ?? name;
       const effort = spec.effort ?? spec.thinking;
       const window = spec.contextWindow ?? options.contextWindow;
-      // Each tool result held to the model's share of the window, and a turn's results to what it has left, which the
-      // session's model proxy reads from each answer (its turn).
-      const budget = windowBudget(window, spec.system);
+      // Each tool result held to the model's share of the window. Codex summarises before the next request once a turn's
+      // results fill it; `turn`, which the session's model proxy opens with each answer, holds that summary's request to it.
+      const budget = eachResultBudget(window);
+      const turn = window ? new TurnBudget() : undefined;
       // The live search runs inside a model request, where no call reaches the gate: it is offered only while the host's
       // web_search setting allows it, read before each request (a deny or ask set mid-run drops it from the next one).
       const searchAllowed = options.webSearch && io.permission ? async () => (await io.permission!("web_search")) === "allow" : undefined;
@@ -386,6 +387,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         contextWindow: window ?? 272_000,
         ...(options.streamIdleMs !== undefined ? { streamIdleMs: options.streamIdleMs } : {}),
         ...budget,
+        ...(turn ? { turn } : {}),
         ...(options.log ? { log: options.log } : {}),
         ...(options.clock ? { clock: options.clock } : {}),
         ...(options.idleClock ? { idleClock: options.idleClock } : {}),
@@ -409,7 +411,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             ...(options.webSearch ? { webSearch: options.webSearch, ...(searchAllowed ? { searchAllowed } : {}) } : {}),
             proxy: {
               hooks: io.models,
-              ...(budget.resultBudget?.turn ? { turn: budget.resultBudget.turn, resultRoom: () => budget.resultBudget?.turn?.room(window) } : {}),
+              ...(turn ? { turn, resultRoom: () => turn.room(window) } : {}),
               tools: tools.map((t) => codexToolName(t.name)),
               ...(options.log ? { log: options.log } : {}),
               ...(options.price ? { price: options.price } : {}),

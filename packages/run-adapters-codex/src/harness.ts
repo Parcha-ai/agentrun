@@ -24,6 +24,7 @@ import {
   recoveryNote,
   restartEvent,
   type ResultBudget,
+  type TurnBudget,
   resumeUnstartedCalls,
   STOPPED_CALL,
   type SessionMachine,
@@ -44,7 +45,7 @@ import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
 import { codeMode, REAL_CLOCK, type SilenceClock } from './code-mode.js';
 import { BEGIN_MS, childContext, Children } from './children.js';
 import { NESTED_CALL } from './scripts.js';
-import { danglingCalls, nextRolloutOrdinal, settleCall } from './transcript.js';
+import { danglingCalls, lostTokenCount, nextRolloutOrdinal, settleCall } from './transcript.js';
 import { BUILTINS_ON, checkConfig, codexConfig, type SubagentsOption, type TomlValue, toToml } from './config.js';
 import {
   callIdOf,
@@ -156,6 +157,9 @@ export interface CodexHarnessOptions {
    *  it (boundResult's budget), and so does each result code mode hands Codex from the log. Absent: the host's bound
    *  alone (HOST_RESULT_MAX_CHARS). */
   resultBudget?: ResultBudget;
+  /** What the window has left since the last answer, which the session's proxy opens (the machine's proxy.turn): kept on
+   *  each drive's journal, so a new process still holds a summary's request to it. */
+  turn?: TurnBudget;
   /** Extra `config.toml` settings, merged over the generated ones. The keys the harness sets itself (`RESERVED_CONFIG_KEYS`) throw. */
   config?: Record<string, TomlValue>;
   /** How often to read the inbox for steers while a turn runs, without hints. Default 500 ms (5 s with hints). */
@@ -806,8 +810,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
     /** Host calls this drive resumed with and did not settle (it was woken for clients alone): it holds, and takes no turn. */
     let callsLeft = false;
     const journal = new NativeJournal(ctx);
-    // The turn's budget kept on this drive's journal: a resume answers the calls it left on its answer's facts.
-    journalTurn(options.resultBudget?.turn, journal);
+    // The last answer's facts kept on this drive's journal: a summary asked for right after a resume is held to them.
+    journalTurn(options.turn, journal);
     // A rollout that keeps being tampered with (only possible under
     // danger-full-access): the turn ends, instead of a redelivery that boots
     // the VM and spends model calls again.
@@ -947,6 +951,12 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           await journal.flush();
           lines = settled;
         });
+        const count = forClientsOnly ? undefined : lostTokenCount(lines);
+        if (count) {
+          journal.append(rolloutStream(resume.threadId), count);
+          await journal.flush();
+          lines = [...lines, count];
+        }
         // Each sub-agent's calls with no output, the same way.
         if (await children?.restore(resume.threadId, !forClientsOnly, lines)) callsLeft = true;
       }

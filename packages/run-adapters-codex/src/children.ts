@@ -18,7 +18,7 @@ import type { DriveContext, HostTool } from './host/kernel.js';
 import { type ExtrasBridge, type MachineTail, Mutex, NativeJournal, recoveryNote, type ResultBudget, resumeUnstartedCalls, type SessionMachine, stoppedCalls, toolBridges } from './host/process.js';
 import { callIdOf, endsTurn, isRolloutPath, isSessionMeta, parseLine, rolloutPathIn, rolloutStream, rolloutText, summarizeRollout, THREAD_STREAM, type ThreadRecord } from './rollout.js';
 import { NESTED_CALL } from './scripts.js';
-import { danglingCalls, itemLine, nextRolloutOrdinal, settleCall } from './transcript.js';
+import { danglingCalls, itemLine, lostTokenCount, nextRolloutOrdinal, settleCall } from './transcript.js';
 
 /** The stream naming each sub-agent's thread: a `ChildRecord`, the last one of a thread wins. */
 export const CHILD_STREAM = 'codex.child';
@@ -229,8 +229,6 @@ export class Children {
     const id = record.threadId;
     // Its calls carry whose they are, to the gate and on the live events.
     const ctx = childContext(deps.ctx, id);
-    // What it reads is its own context's: no part of the main turn's budget.
-    const { turn: _turn, ...budget } = deps.budget ?? {};
     const bridge = toolBridges(ctx, deps.tools, {
       beforeNever: () => deps.journal.flush(),
       ...(deps.gate ? { gate: async (call: GateCall) => {
@@ -239,7 +237,7 @@ export class Children {
         // Interrupted while the gate looked at it.
         return answer === 'allow' && this.cut(turn) ? { deny: CUT_CALL_TEXT } : answer;
       } } : {}),
-      ...(deps.budget ? { budget: budget as ResultBudget } : {}),
+      ...(deps.budget ? { budget: deps.budget } : {}),
       outsideTurn: (callId) => NESTED_CALL.test(callId),
     }).fan;
     const logged = new Set(lines.flatMap((line) => callIdOf(line) ?? []));
@@ -268,7 +266,7 @@ export class Children {
         ...(deps.gate ? { gated: true } : {}),
         waitMs: deps.waitMs,
         declined: deps.declined,
-        ...(deps.budget ? { budget: budget as ResultBudget } : {}),
+        ...(deps.budget ? { budget: deps.budget } : {}),
         deadline: deps.deadline,
         ...(own ? { ownCalls: {
           opened: async (exec, name, input) => (inherited(exec) ? undefined : own.opened(exec, name, input, id)),
@@ -332,6 +330,8 @@ export class Children {
         await child.code.recoverItems(items, dangling, lines, since ?? endedTurnSince(ctx.state()), since !== undefined);
         for (const item of items) await keep(itemLine(lines, item));
       }
+      const count = lostTokenCount(lines);
+      if (count) await keep(count);
       if (since !== undefined) await child.code.arm(since);
     }
     return left;
