@@ -73,3 +73,21 @@ test("pi through serve's gateway on a Claude model: POST /v1/messages with the g
   const usage = rows.findLast((row) => row.kind === "usage")?.usage;
   assert.deepEqual(usage, { usd: Math.round(posts.length * EACH * 1e6) / 1e6, requests: posts.length }, "the run's cost is the sum of its answers, each at the catalog's rates for input, output, cache reads and cache writes");
 });
+
+test("a run's effort reaches a Claude model by its name, through the gateway and at Anthropic alike; a Claude model that takes a budget keeps it (red on main: thinking enabled with a budget and no effort through the gateway, nothing at Anthropic)", async () => {
+  const { piReasoningOf } = await import("../dist/runner/adapters/pi.js");
+  const direct = { ANTHROPIC_API_KEY: KEY };
+  for (const [name, ref, env] of [
+    ["the gateway, bare id", undefined, gatewayEnv("http://127.0.0.1:9/v1", "claude-sonnet-5-6")],
+    ["the gateway, OpenRouter's id", undefined, gatewayEnv("http://127.0.0.1:9/v1", "anthropic/claude-opus-5.6")],
+    ["Anthropic", "anthropic/claude-sonnet-5-6", direct],
+  ]) {
+    const route = await routeOf(ref, env, "default", PI_WIRES);
+    for (const level of ["low", "high", "max"]) {
+      const asked = await piReasoningOf(route, level);
+      assert.deepEqual([asked.thinking?.type, asked.thinking?.budget_tokens, asked.output_config?.effort], ["adaptive", undefined, level], `${name} at ${level}: ${JSON.stringify(asked)}`);
+    }
+  }
+  const old = await piReasoningOf(await routeOf(undefined, gatewayEnv("http://127.0.0.1:9/v1", "claude-haiku-4-5"), "default", PI_WIRES), "high");
+  assert.deepEqual([old.thinking?.type, old.output_config], ["enabled", undefined], JSON.stringify(old));
+});
