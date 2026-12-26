@@ -32,7 +32,7 @@ const WINDOW = 128_000;
 const FILES = 4;
 const FILE = "word ".repeat(32_000);
 const PROGRAMS = [
-  { name: "codex", adapter: codexAdapter, tool: "write", counts: /token_count/, binary: verifyCodexBinary(findCodex()), required: process.env.AGENTRUN_CODEX_REQUIRE_BINARY, isSummary: (body) => /CONTEXT CHECKPOINT COMPACTION/.test(JSON.stringify(body.input.slice(-2))) },
+  { name: "codex", adapter: codexAdapter, tool: "write", counts: true, binary: verifyCodexBinary(findCodex()), required: process.env.AGENTRUN_CODEX_REQUIRE_BINARY, isSummary: (body) => /CONTEXT CHECKPOINT COMPACTION/.test(JSON.stringify(body.input.slice(-2))) },
   { name: "opencode", adapter: openCodeAdapter, tool: "hands_write", binary: verifyOpenCodeBinary(findOpenCode()), required: process.env.AGENTRUN_OPENCODE_REQUIRE_BINARY, isSummary: (body) => !body.tools?.length },
 ];
 
@@ -58,7 +58,8 @@ async function longRun(t, program, { capUsd, large = 1_000_000, leaves = 0.02, l
     if (typeof value !== "function") return value;
     if (key !== "commit") return value.bind(target);
     return async (batches, ...rest) => {
-      const counted = program.counts && read === FILES && program.counts.test(JSON.stringify(batches)) && JSON.stringify(batches).includes(String(requests[FILES - 1].tokens));
+      // Codex' own line, a string in the batch: the same batch can book this request beside the count of the one before.
+      const counted = program.counts && read === FILES && JSON.stringify(batches).replaceAll("\\", "").includes(`"last_token_usage":{"input_tokens":${requests[FILES - 1].tokens},`);
       if (counted) return value.call(target, batches, ...rest).then((done) => (kept(), done));
       if (!requests.some((one) => one.refused) || !JSON.stringify(batches).includes('"runner.request"')) return value.call(target, batches, ...rest);
       lost();
