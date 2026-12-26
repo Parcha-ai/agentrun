@@ -1,12 +1,14 @@
 // `runs message --wait` and `runs wait --message` against a server that takes a follow-up (202) but goes on answering
 // the ended run, its old answer final, for its first reads after it, before the follow-up's turn starts: each prints the
 // new turn's answer, never the old one. Also the turn that waits on a person, --timeout, and `runs wait` and
-// `runs message` without the new flags, as they were. And `runs message` against a server that refuses the message for
+// `runs message` without the new flags, as they were. A message the run refused, or a run that failed after it, ends both
+// waits. And `runs message` against a server that refuses the message for
 // now (`retryable: true`) or closes the connection before its answer: the same message is sent again, and taken once.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { test } from "node:test";
+import { setTimeout as pause } from "node:timers/promises";
 import { cli, keptEnv } from "./support.mjs";
 
 const ENV = { ...keptEnv(), AGENTRUN_BOXES: "none", AGENTRUN_API_KEY: "fake-test-key" };
@@ -47,14 +49,15 @@ function asking() {
 /** A loopback server holding `views`: before a message it answers the first; after the message's 202, its first `stale`
  *  timeline reads still answer the first (the first of them all over again, `reset: true`, when `reset`), then each
  *  read the next view, the last one kept: a `stale` of 0 answers the second view at the first read, one below 0 a view
- *  further each. A view's `read` is what else the run's read holds. `restart`: the server restarted after the 202, so its first read starts over and every place is numbered
+ *  further each. A view's `read` is what else the run's read holds, or a function that says it at each read. `restart`: the server restarted after the 202, so its first read starts over and every place is numbered
  *  anew, below the places it answered before (where its usage row had moved far down). `replayed`: the message went
  *  before this command (an Idempotency-Key retried), so every read answers as after it, and the POST answers the first
  *  202 with `idempotent-replayed: true`. `answers`: what the first POSTs get in place of the 202, `{ status, body }` (a
  *  refusal, the message not taken), `{ drop: true }` (the message taken, then the connection closed with no answer) or
- *  `{ hold: true }` (taken, and never answered); a key whose message was taken is answered as a replay. `requests` lists what was asked, `messages` each POST's key and
+ *  `{ hold: true }` (taken, and never answered); a key whose message was taken is answered as a replay. `slow`: how long the
+ *  first timeline read after the message waits for its answer, in ms. `requests` lists what was asked, `messages` each POST's key and
  *  body, `taken` the key of every message the run got. */
-async function hosted(t, views, { stale = 3, reset = false, restart = false, replayed = false, answers = [] } = {}) {
+async function hosted(t, views, { stale = 3, reset = false, restart = false, replayed = false, answers = [], slow = 0 } = {}) {
   const requests = [];
   const messages = [];
   const taken = [];
@@ -65,7 +68,7 @@ async function hosted(t, views, { stale = 3, reset = false, restart = false, rep
   const placed = (r) => (restart && reads === 0 ? { ...r, seq: r.seq + 100 } : r);
   const json = (res, status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
   const prefix = `/${randomBytes(8).toString("hex")}`;
-  const server = createServer((req, res) => {
+  const server = createServer(async (req, res) => {
     if (!req.url.startsWith(`${prefix}/v2/`)) return void res.writeHead(404).end();
     const url = new URL(req.url.slice(prefix.length + 3), "http://host");
     requests.push(`${req.method} ${url.pathname}${url.search}`);
@@ -87,6 +90,7 @@ async function hosted(t, views, { stale = 3, reset = false, restart = false, rep
     }
     if (url.pathname === "/runs/r1/timeline") {
       if (sent && (!replayed || requests.some((r) => r.startsWith("POST")))) reads += 1;
+      if (slow && reads === 1) await pause(slow);
       const at = now();
       const after = Number(url.searchParams.get("after") ?? "0");
       const all = after === 0 || after > at.cursor || ((reset || restart) && sent && reads === 1);
@@ -95,7 +99,7 @@ async function hosted(t, views, { stale = 3, reset = false, restart = false, rep
     }
     if (url.pathname === "/runs/r1") {
       const at = now();
-      return void json(res, 200, { run_id: "r1", status: at.status, state: at.state, result: at.answer === null ? null : { final_answer: at.answer }, pending: at.pending, ...at.read });
+      return void json(res, 200, { run_id: "r1", status: at.status, state: at.state, result: at.answer === null ? null : { final_answer: at.answer }, pending: at.pending, ...(typeof at.read === "function" ? at.read() : at.read) });
     }
     json(res, 404, { error: { code: "not_found" } });
   });
@@ -304,6 +308,11 @@ async function retried(t, views, seconds = "10") {
   return { code: done.code, run: printed(done), err: done.err.slice(REPLAY_LINE.length), took: Date.now() - began, requests: server.requests };
 }
 const NAMED = { after_message_id: MESSAGE_ID };
+const REASON = "The run was stopped before this message was taken, so it did not run. Send it again.";
+const REFUSED_AT = "2026-11-28T12:00:10.000Z";
+/** The run read's list of the messages it refused, each at `at`. */
+const refusals = (ids, at = REFUSED_AT) => ({ refused_messages: ids.map((message_id) => ({ message_id, reason: REASON, refused_at: at })) });
+const REFUSED_LINE = `Run r1 refused message ${MESSAGE_ID}: ${REASON} No answer to it is printed; \`agentrun runs get r1\` prints the run as it is.\n`;
 
 test("a replayed message whose turn is over, no row naming it: the run's after_message_id names it, so the wait ends at once with the run's own exit code", { timeout: 60_000 }, async (t) => {
   const [old, , done] = answered("1:16");
@@ -340,12 +349,11 @@ test("a replayed message whose turn has not started or is going on is waited for
   }
 });
 
-test("a replayed message the server cannot place is never given an answer: a refused one exits 1, a later message's answer is said to be that, and with neither the wait says why it goes on", { timeout: 60_000 }, async (t) => {
+test("a replayed message the server cannot place is never given an answer: a refused one exits 6 with its reason alone, a later message's answer is said to be that, and with neither the wait says why it goes on", { timeout: 60_000 }, async (t) => {
   const [, , done] = answered("1:16");
-  const refused = await retried(t, [{ ...done, read: { after_message_id: null, refused_messages: [{ message_id: MESSAGE_ID, reason: "stopped", refused_at: "2026-11-28T12:00:00.000Z" }] } }]);
-  assert.equal(refused.code, 1, refused.err);
-  assert.match(refused.err, /refused this message.*not its answer/);
-  assert.ok(refused.took < 6_000);
+  const refusing = await hosted(t, Array(2).fill({ ...done, read: { after_message_id: null, ...refusals([MESSAGE_ID]) } }), { replayed: true, stale: 0 });
+  const refused = await run(refusing.base, ...RETRY, "10");
+  assert.deepEqual([refused.code, refused.out, refused.err], [6, "", REPLAY_LINE + REFUSED_LINE], "said as any refused message is");
 
   const named = { ...done, rows: done.rows.map((r) => (r.id === "1:16" ? { ...r, id: `1:${MESSAGE_ID}` } : r)), read: { after_message_id: "cont_later" } };
   const later = await retried(t, [named]);
@@ -356,6 +364,138 @@ test("a replayed message the server cannot place is never given an answer: a ref
   assert.equal(unknown.code, 1);
   assert.match(unknown.err, /does not say whether this message's turn is over[^]*is still completed after/);
   assert.equal(unknown.err.match(/does not say whether/g).length, 1, "said once");
+});
+
+const SEND_AND_WAIT = ["runs", "message", "r1", "--content", "And again?", "--wait", "--timeout"];
+const WAIT_FOR_IT = ["runs", "wait", "r1", "--message", MESSAGE_ID, "--timeout"];
+/** A run against each way to wait for one message: `runs message --wait`, and `runs wait --message` after a send. */
+async function bothWaits(t, views, seconds = "10", options = {}) {
+  const got = {};
+  for (const [name, args] of Object.entries({ "message --wait": SEND_AND_WAIT, "wait --message": WAIT_FOR_IT })) {
+    const server = await hosted(t, views, options);
+    if (args === WAIT_FOR_IT) assert.equal((await run(server.base, ...SEND)).code, 0);
+    const began = Date.now();
+    const done = await run(server.base, ...args, seconds);
+    got[name] = { code: done.code, out: done.out, err: done.err, took: Date.now() - began, sent: server.messages.length };
+  }
+  return got;
+}
+/** A time `ms` after this moment, by the clock the server's answers carry too. */
+const fromNow = (ms) => new Date(Date.now() + ms).toISOString();
+
+test("a message the run refused ends both waits at once: its reason on stderr, exit 6, no answer printed", { timeout: 60_000 }, async (t) => {
+  const [old, working, done] = answered("0:e9");
+  const other = { ...done, rows: old.rows, read: refusals([MESSAGE_ID]) };
+  const cases = {
+    "sent to an ended run": [old, { ...old, read: refusals([MESSAGE_ID]) }],
+    "sent to a working run, which went on to its own answer": [{ ...working, rows: old.rows }, { ...working, rows: old.rows }, other],
+    "sent to a run a terminal keeps open": [{ ...old, status: "working", final: false }, { ...old, status: "working", final: false, read: refusals([MESSAGE_ID]) }],
+    "refused beside a later message's answer": [old, working, { ...done, read: { after_message_id: "cont_later", ...refusals([MESSAGE_ID]) } }],
+  };
+  await Promise.all(Object.entries(cases).map(async ([name, views]) => {
+    for (const [wait, got] of Object.entries(await bothWaits(t, views, "10", { stale: 0 }))) {
+      assert.deepEqual([got.code, got.out, got.err], [6, "", REFUSED_LINE], `${name}, ${wait}`);
+      assert.ok(got.took < 6_000, `${name}, ${wait}: at once, not ${got.took} ms`);
+    }
+  }));
+  // With nothing new on the timeline to say it, the run itself is read once in a few pages, not at each: a wait has few
+  // reads a minute, and needs them to see the turn start.
+  const server = await hosted(t, [old, { ...old, read: refusals([MESSAGE_ID]) }], { stale: 0 });
+  assert.equal((await run(server.base, ...SEND_AND_WAIT, "10")).code, 6);
+  const [, , ...reads] = server.requests.map((r) => (r.includes("/timeline") ? "page" : "run"));
+  assert.deepEqual(reads, ["page", "page", "page", "page", "run", "run"]);
+});
+
+test("two messages, the first refused and the second answered: the wait for the second prints its answer as ever, the wait for the first says it was refused", { timeout: 60_000 }, async (t) => {
+  const [old, working, done] = answered("0:e9");
+  const ended = { ended_at: "2026-11-28T12:00:20.000Z" };
+  const views = [old, working, { ...done, read: { ...ended, ...refusals(["cont_first"]) } }];
+  for (const [wait, got] of Object.entries(await bothWaits(t, views))) {
+    assert.deepEqual([got.code, JSON.parse(got.out).result.final_answer, got.err], [0, "New answer.", ""], wait);
+  }
+  const server = await hosted(t, [views[2], views[2]]);
+  const first = await run(server.base, "runs", "wait", "r1", "--message", "cont_first", "--timeout", "10");
+  assert.deepEqual([first.code, first.out], [6, ""], first.err);
+  const plain = await run(server.base, "runs", "wait", "r1");
+  assert.deepEqual([plain.code, printed(plain).result.final_answer, plain.err], [0, "New answer.", ""], "the answer is newer than the refusal: runs wait is as it was");
+});
+
+test("a run that already failed before the message still reads failed right after it: both waits go on to the new answer, and nothing is sent twice", { timeout: 90_000 }, async (t) => {
+  const [old, working, done] = answered("0:e9");
+  for (const status of ["failed", "cancelled"]) {
+    // Its end is a moment old, or, on a server that gives no time, not said.
+    for (const ended_at of [fromNow(-400), null]) {
+      const before = { ...old, status, answer: null, read: { ended_at } };
+      for (const [wait, got] of Object.entries(await bothWaits(t, [before, working, done], "30"))) {
+        assert.deepEqual([got.code, got.out && JSON.parse(got.out).result.final_answer, got.sent], [0, "New answer.", 1], `${status} ${ended_at}, ${wait}: ${got.err}`);
+      }
+    }
+  }
+});
+
+test("a run that failed or was cancelled after the message ends both waits, exit 1, though no row names the message", { timeout: 90_000 }, async (t) => {
+  const [old, working] = answered("0:e9");
+  const later = () => ({ ended_at: fromNow(30_000) });
+  const starts = { "from completed": old, "from working": { ...working, rows: old.rows }, "from an earlier failure": { ...old, status: "failed", answer: null, read: { ended_at: "2026-11-28T12:00:00.000Z" } } };
+  for (const status of ["failed", "cancelled"]) {
+    // Its new turn's end put a row on the timeline, which names no message.
+    const end = { ...old, status, answer: null, cursor: old.cursor + 1, rows: [...old.rows, { ...row("run:r1:end", old.cursor + 1, "error", "The turn did not run."), at: old.cursor + 1 }] };
+    for (const [from, start] of Object.entries(starts)) {
+      for (const [wait, got] of Object.entries(await bothWaits(t, [start, { ...end, read: later }], "10", { stale: 1 }))) {
+        assert.deepEqual([got.code, JSON.parse(got.out).status], [1, status], `${from}, ${wait}: ${got.err}`);
+        assert.doesNotMatch(got.err, /is still/, `${from}, ${wait}`);
+        assert.ok(got.took < 6_000, `${from}, ${wait}: at once, not ${got.took} ms`);
+      }
+    }
+  }
+});
+
+test("a run that failed after it took the message, before the wait's first read was answered, ends runs message --wait", { timeout: 60_000 }, async (t) => {
+  const [old, working] = answered("0:e9");
+  let end;
+  // Its end is 1.5 s after the message, the first read's answer 3 s after it.
+  const read = () => ({ ended_at: (end ??= fromNow(-1500)) });
+  const server = await hosted(t, [{ ...working, rows: old.rows }, { ...old, status: "failed", answer: null, read }], { stale: 0, slow: 3000 });
+  const done = await run(server.base, ...SEND_AND_WAIT, "15");
+  assert.deepEqual([done.code, JSON.parse(done.out).status, server.messages.length], [1, "failed", 1], done.err);
+  assert.doesNotMatch(done.err, /is still/);
+});
+
+test("a failed end that may be older than the message never ends the wait: it says so once and goes on to --timeout", { timeout: 60_000 }, async (t) => {
+  const [old] = answered("0:e9");
+  const failed = { ...old, status: "failed", answer: null, read: { ended_at: "2026-11-28T12:00:00.000Z" } };
+  for (const [wait, got] of Object.entries(await bothWaits(t, [failed, failed], "2"))) {
+    assert.equal(got.code, 1, wait);
+    assert.match(got.err, /^Run r1 is failed, but the server does not say whether this message's turn is over[^\n]*\nRun r1 is still failed after [\d.]+ s; [^\n]*\n$/, wait);
+  }
+});
+
+test("runs wait alone: a message refused after the run's answer is said on stderr with its reason, exit 6, the answer printed as ever", { timeout: 60_000 }, async (t) => {
+  const [old] = answered("0:e9");
+  const wait = async (read, view = old) => {
+    const server = await hosted(t, [{ ...view, read }]);
+    return run(server.base, "runs", "wait", "r1", "--timeout", "10");
+  };
+  const ended_at = "2026-11-28T12:00:05.000Z";
+  const plain = await wait({ ended_at });
+  assert.deepEqual([plain.code, plain.err], [0, ""]);
+  const line = (id) => `Run r1 refused message ${id} after the answer printed here: ${REASON}\n`;
+  for (const at of [REFUSED_AT, ended_at]) {
+    const got = await wait({ ended_at, ...refusals([MESSAGE_ID, "cont_next"], at) });
+    assert.deepEqual([got.code, got.err], [6, line(MESSAGE_ID) + line("cont_next")]);
+    const { refused_messages: listed, ...rest } = printed(got);
+    assert.deepEqual([rest, listed.length], [printed(plain), 2], "the run as it is");
+  }
+  // No refusal newer than the answer: as it was, whatever the server lists.
+  for (const read of [{ ended_at, refused_messages: [] }, { ended_at, ...refusals([MESSAGE_ID], "2026-11-28T12:00:01.000Z") }, { ended_at: null, ...refusals([MESSAGE_ID]) }]) {
+    const got = await wait(read);
+    assert.deepEqual([got.code, got.err, printed(got).result.final_answer], [0, "", "Old answer."], JSON.stringify(read));
+  }
+  // A run that failed or waits on a person keeps its own exit code.
+  const failed = await wait({ ended_at, ...refusals([MESSAGE_ID]) }, { ...old, status: "failed", answer: null });
+  assert.deepEqual([failed.code, failed.err], [1, `Run r1 refused message ${MESSAGE_ID} once it ended: ${REASON}\n`]);
+  const waiting = await wait({ ended_at: null, ...refusals([MESSAGE_ID]) }, { ...old, status: "input_required", final: false, answer: null, pending: { kind: "stopped" } });
+  assert.equal(waiting.code, 8, waiting.err);
 });
 
 /** The refusal in the seconds after a turn ends, naming the wait before the message is sent again. */
