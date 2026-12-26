@@ -172,6 +172,9 @@ export interface ClaudeCodeHarnessOptions {
   /** The cap's cut of the turn's last answer request (ModelTicket.capCut), when the run's cap limited its output: read at
    *  a turn whose final answer is still cut, so its end says the cap cut it, never the model. */
   capCut?: () => CapCut | undefined;
+  /** Whether the host refused the conversation's last request because the run rests (its cap, a park, a stop): a summary
+   *  that failed so is none of the provider's, and the run's own words tell why it rests. */
+  rests?: () => boolean;
   /** What the session's model can take of one tool result (its context window): the tool bridge holds every result to
    *  it (boundResult's budget). Absent: the host's bound alone (HOST_RESULT_MAX_CHARS). */
   resultBudget?: ResultBudget;
@@ -1181,7 +1184,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               const { compact_result: summary, compact_error: why } = m as { compact_result?: unknown; compact_error?: unknown };
               if (summary === 'success') failedSummaries = 0;
               // `too_few_groups`: nothing to summarise yet (a long first message). It tries again by itself: no failure to tell.
-              else if (summary === 'failed' && why !== 'too_few_groups' && !ctx.signal.aborted) {
+              else if (summary === 'failed' && why !== 'too_few_groups' && !ctx.signal.aborted && !options.rests?.()) {
                 const over = ++failedSummaries >= SUMMARY_TRIES;
                 const words = summaryFailed(why, over);
                 log('claude-agent: the CLI could not summarise its conversation', { tries: failedSummaries });

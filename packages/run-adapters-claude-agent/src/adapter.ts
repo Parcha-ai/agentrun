@@ -564,6 +564,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         name: CLAUDE_AGENT_ID,
         ...(hub ? { attach: hub } : {}),
         capCut: capCuts.capCut,
+        rests: capCuts.rests,
         sandbox: {
           attach: (ctx, request) => acquire({ ctx, ...(request.model ? { model: request.model } : {}), ...(request.deadline === undefined ? {} : { deadline: request.deadline }) }),
           // No command of its own: the CLI reaches nothing but its model proxy (a web search, when on, is the provider's).

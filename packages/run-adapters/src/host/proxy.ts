@@ -28,16 +28,8 @@ import { onOpenRouter, openRouterAttribution } from "./openrouter-attribution.js
 import { providerRefusalOf } from "./responses-end.js";
 import { holderNote, peerCheckable, peerOf, peerOutcome, pinOf, socketInodeNow, type PeerMode, type PeerVerdict, type ProcessPin } from "./peer.js";
 import { toolCallsIn, toolCallsInBody, type ChildTurns, type TurnBudget, type TurnSpan } from "../process/turn-budget.js";
-import { capCutOf, capCutTicketOf } from "../process/cap-cuts.js";
+import { capCutOf, capCutTicketOf, capRefusal } from "../process/cap-cuts.js";
 import { type FinishEvent, initialFinish, moveFinish } from "./proxy-finish.js";
-
-/** Whether a request's admission refused it for the run's spend cap, read from the error's fields alone: the cap's own
- *  error (CapRefused, its `code`), or the runner's stop for the cap's verdict (HarnessRunError, its `refusal`: the
- *  verdict's Refusal.code). Never from its words. */
-const capRefusal = (error: unknown): boolean => {
-  const fields = error as { code?: unknown; refusal?: unknown } | undefined;
-  return fields?.code === SPEND_CAP_REACHED || fields?.refusal === SPEND_CAP_REACHED;
-};
 
 /** The session proxy's own before-send verdict. Provider headers never pass it through. */
 export const REQUEST_OUTCOME_HEADER = "x-agentrun-request-outcome";
