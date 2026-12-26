@@ -252,6 +252,30 @@ test("attached: exec streams, gives onOutput every byte of a long output (its en
   assert.deepEqual([termed.code, termed.signal, termed.timedOut], [null, "SIGTERM", false], "computerd's TERM, said as Node says it");
 });
 
+test("attached: a program that ended before its deadline keeps its exit code when the answer comes after it; one the deadline ended is timed out", async (t) => {
+  for (const [what, script, times, expected] of [
+    ["ended with 0", "exit 0", undefined, [0, false]],
+    ["ended with 3", "exit 3", undefined, [3, false]],
+    ["ended with 137 before the deadline", "exit 137", [1_000, 1_400], [137, false]],
+    ["137 once the deadline had passed", "exit 137", [1_000, 2_600], [null, true]],
+    ["137, and no word on when", "exit 137", undefined, [null, true]],
+  ]) await t.test(what, async () => {
+    const { root, computer, workspace } = await attached();
+    realProcesses(computer, root);
+    // The answer that says the program ended is held back past the deadline, as the folder's sync after it does.
+    const real = computer.overrides["process.wait"];
+    computer.overrides["process.wait"] = async (params) => {
+      const ended = await real(params);
+      if (times) computer.overrides["process.list"] = () => ({ processes: [{ id: params.id, startedAt: times[0], endedAt: times[1] }], truncated: false, next: 0 });
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      return ended;
+    };
+    const late = await workspace.exec(["bash", "-c", `printf out; ${script}`], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 1_000 });
+    assert.deepEqual([Buffer.from(late.stdout).toString(), late.code, late.signal, late.timedOut], ["out", expected[0], expected[1] ? "SIGKILL" : null, expected[1]]);
+    assert.equal(computer.methods().filter((method) => method === "process.start").length, 1, "run once");
+  });
+});
+
 test("attached: at the deadline, or an abort, exec sends KILL to the process and returns: timedOut, or an AbortError", async () => {
   const { root, computer, workspace } = await attached();
   realProcesses(computer, root);

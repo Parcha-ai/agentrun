@@ -51,6 +51,8 @@ export const HELD_LEFT_WORDS = "holds a value the runner keeps secret in a form 
 export const HELD_STREAM_WORDS = "is too large to cut where it stands and holds a value the runner keeps secret, so it was not written to the run's folder";
 /** What a write whose cut was not made in time (heldCutMs), or whose worker failed, is refused in, after REFUSED_FILE. */
 export const HELD_UNSERVED_WORDS = "could not be checked for values the runner keeps secret in time, so it was not written to the run's folder: try again";
+/** What a synced file is refused in, after REFUSED_FILE, whose check had the worker to itself and still ran out of time. */
+export const HELD_LATE_WORDS = "could not be checked for values the runner keeps secret in time, so it was not written to the run's folder until it changes";
 /** What an append that completes a held value with the bytes before it in its file is refused in, after REFUSED_FILE. */
 export const HELD_JOIN_WORDS = "would hold a value the runner keeps secret, split between this append and what was written before it, so it was not appended";
 
@@ -90,6 +92,12 @@ export const heldCutTime = { ms: heldCutMs };
 /** A cut the worker did not make: past heldCutMs, or its worker failed. Its message names why, never the data. */
 export class HeldCutUnserved extends Error {
   override readonly name = "HeldCutUnserved";
+  /** Its whole time ran out with the worker its own from the start: the same bytes would run out of it again. */
+  readonly late: boolean;
+  constructor(why: string, late = false) {
+    super(why);
+    this.late = late;
+  }
 }
 
 /** Counts of the cuts made in the worker, for a test. */
@@ -104,6 +112,7 @@ const poolOf = () =>
   (pool ??= new WorkerPool<HeldCutAsk, HeldCutAnswer>(serveFile("dist/workspace/held-cut-worker.js"), {
     noun: "secret check of a file",
     unserved: (why) => new HeldCutUnserved(why),
+    late: (why, alone) => new HeldCutUnserved(why, alone),
     answer: (reply) => {
       const { id: _id, ...answer } = reply as HeldCutReply;
       return "failed" in answer ? { failed: answer.failed } : { value: answer };
@@ -162,7 +171,7 @@ export function heldCuts(redact: Redact) {
 
 /** heldCuts' `data` and `holds`, made in the worker past HELD_INLINE_BYTES when `redact`'s layers are known, else here.
  *  A check the worker does not make is refused in HELD_UNSERVED_WORDS (`data`), or answers "unserved" (`holds`): never
- *  said as a value found, since none was. */
+ *  said as a value found, since none was. One that had the worker to itself and ran out of its time says so (`late`). */
 function pooledCuts(redact: Redact, cuts: ReturnType<typeof heldCuts>, said?: (words: string) => void) {
   const big = (size: number): HeldCutSpec | undefined => (size > HELD_INLINE_BYTES && redact.heldValues?.().length !== 0 ? specOf(redact) : undefined);
   /** Said as the check starts, so a check that never ends is in the log too: its kind and size, never its path. */
@@ -174,7 +183,7 @@ function pooledCuts(redact: Redact, cuts: ReturnType<typeof heldCuts>, said?: (w
     }
   };
   return {
-    data: async (data: Uint8Array | string): Promise<{ readonly data: Uint8Array | string } | { readonly refused: string }> => {
+    data: async (data: Uint8Array | string): Promise<{ readonly data: Uint8Array | string } | { readonly refused: string; readonly late?: true }> => {
       const size = typeof data === "string" ? data.length : data.byteLength;
       const spec = big(size);
       if (!spec) return cuts.data(data);
@@ -188,11 +197,11 @@ function pooledCuts(redact: Redact, cuts: ReturnType<typeof heldCuts>, said?: (w
         if ("data" in got) return { data: typeof got.data === "string" ? got.data : Buffer.from(got.data.buffer, got.data.byteOffset, got.data.byteLength) };
         return { refused: HELD_UNSERVED_WORDS };
       } catch (error) {
-        if (error instanceof HeldCutUnserved) return { refused: HELD_UNSERVED_WORDS };
+        if (error instanceof HeldCutUnserved) return { refused: HELD_UNSERVED_WORDS, ...(error.late ? { late: true as const } : {}) };
         throw error;
       }
     },
-    holds: async (bytes: Buffer): Promise<boolean | "unserved"> => {
+    holds: async (bytes: Buffer): Promise<boolean | "unserved" | "late"> => {
       const spec = big(bytes.length);
       if (!spec) return cuts.holds(bytes.toString("latin1"));
       heldCutsPooled.holds += 1;
@@ -201,7 +210,7 @@ function pooledCuts(redact: Redact, cuts: ReturnType<typeof heldCuts>, said?: (w
         const got = await poolOf().run({ kind: "holds", spec, bytes: ownBytes(bytes) }, heldCutTime.ms(bytes.length));
         return "holds" in got ? got.holds : "unserved";
       } catch (error) {
-        if (error instanceof HeldCutUnserved) return "unserved";
+        if (error instanceof HeldCutUnserved) return error.late ? "late" : "unserved";
         throw error;
       }
     },
@@ -323,11 +332,13 @@ export function heldFilesWorkspace(ws: Workspace, redact: Redact, shared: HeldFo
 /** `store` with what a sync lands cut as heldFilesWorkspace cuts a write: a put of text cut, one of a file that is not
  *  text and holds a held value refused, a file streamed in pieces that holds one refused (the store's own putStream
  *  kept, so a large file is never held whole), a path or a link that holds one refused, each refusal a Result in words,
- *  which the sync reports and sends again at the next (synced-folder.ts). */
+ *  which the sync reports and sends again at the next (synced-folder.ts); one whose check ran out of its own time is
+ *  `untilChanged`, so the sync does not send it again until the file changes. */
 export function heldFolderStore(store: FolderStore, redact: Redact, said?: (words: string) => void): FolderStore {
   const cuts = heldCuts(redact);
   const pooled = pooledCuts(redact, cuts, said);
   const refused = (): Result<void> => fail("refused", HELD_PATH_WORDS);
+  const late = (): Result<void> => ({ ok: false, error: { code: "refused", message: `${REFUSED_FILE} ${HELD_LATE_WORDS}`, untilChanged: true } });
   const metaHolds = (meta: FolderMeta): boolean =>
     Object.keys(meta.modes).some(cuts.path) || Object.entries(meta.links).some(([path, target]) => cuts.path(path) || cuts.path(target));
   const { putStream } = store;
@@ -335,7 +346,7 @@ export function heldFolderStore(store: FolderStore, redact: Redact, said?: (word
     put: async (path, body) => {
       if (cuts.path(path)) return refused();
       const got = await pooled.data(body);
-      if ("refused" in got) return fail("refused", `${REFUSED_FILE} ${got.refused}`);
+      if ("refused" in got) return got.late ? late() : fail("refused", `${REFUSED_FILE} ${got.refused}`);
       return store.put(path, typeof got.data === "string" ? Buffer.from(got.data, "utf8") : got.data);
     },
     // A file the sync streams (one larger than it hands whole): each piece read joined to the last bytes before it
@@ -353,14 +364,14 @@ export function heldFolderStore(store: FolderStore, redact: Redact, said?: (word
                 const joined = Buffer.concat([tail, Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)]);
                 const found = await pooled.holds(joined);
                 if (found !== false) {
-                  held = found === "unserved" ? HELD_UNSERVED_WORDS : HELD_STREAM_WORDS;
+                  held = found === "late" ? HELD_LATE_WORDS : found === "unserved" ? HELD_UNSERVED_WORDS : HELD_STREAM_WORDS;
                   throw new WorkspaceError("REFUSED", `${REFUSED_FILE} ${held}`, { words: held });
                 }
                 tail = Buffer.from(joined.subarray(Math.max(0, joined.length - tailOf(redact))));
                 yield chunk;
               }
             }
-            const streamRefused = (words: string): Result<void> => fail("refused", `${REFUSED_FILE} ${words}`);
+            const streamRefused = (words: string): Result<void> => words === HELD_LATE_WORDS ? late() : fail("refused", `${REFUSED_FILE} ${words}`);
             try {
               const got = await putStream.call(store, path, size, checked());
               return held ? streamRefused(held) : got;

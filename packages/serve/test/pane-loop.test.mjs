@@ -534,7 +534,7 @@ test("the bridge sends the frames that came while a write was on its way in one 
 function localSandbox({ releaseWaits, intervals, metered = false, every, copyLost } = {}) {
   const procs = new Map();
   let next = 0;
-  const made = { count: 0, releasing: 0, released: 0, started: [], startNow: [], workspaces: [], settings: [], lost: [] };
+  const made = { count: 0, releasing: 0, released: 0, started: [], startNow: [], workspaces: [], settings: [], lost: [], last: [] };
   const client = {
     async call(method, params) {
       if (method === "process.start") {
@@ -581,7 +581,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every, copyLos
     // `metered`: its time metered as computer-for-claim.ts meters a computer it makes, on the ledger the pane handed.
     const meter = metered && deps.compute ? computeMeter({ env: deps.compute.env, ledger: deps.compute.ledger, runId: RUN, ...(intervals ? { booked: intervals.booked, owed: intervals.owed } : {}), ...(every ? { every } : {}) }) : undefined;
     meter?.start("archil", id, figures);
-    return { computer: { kind: "sandbox", computer: { client } }, ...(meter ? { settle: () => meter.stopAll() } : {}), release: async () => { made.releasing += 1; if (copyLost) { await copyLost.until; deps.releaseCopy.held(copyLost.held); await Promise.resolve(deps.onCopyLost({ code: "timeout", late: true }, "daytona", copyLost.waitedMs)).catch((error) => (made.noteFailed = error)); } await releaseWaits; await meter?.stop("archil", id); await intervals?.ended("archil", id); made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
+    return { computer: { kind: "sandbox", computer: { client } }, ...(meter ? { settle: () => meter.stopAll() } : {}), release: async () => { made.releasing += 1; made.last.push(deps.releaseCopy.last()); if (copyLost) { await copyLost.until; deps.releaseCopy.held(copyLost.held); await Promise.resolve(deps.onCopyLost({ code: "timeout", late: true }, "daytona", copyLost.waitedMs)).catch((error) => (made.noteFailed = error)); } await releaseWaits; await meter?.stop("archil", id); await intervals?.ended("archil", id); made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
   };
   return { computerForClaim, made };
 }
@@ -971,6 +971,7 @@ for (const [how, lostFirst] of [["while its session's sandbox goes", false], ["w
       return row.state === "stopped" && row;
     }, `the run reads stopped while the copy is still waited for: ${said()}`, 10_000);
     assert.equal(sandbox.made.released, 0, "the release runs on past the end");
+    assert.equal(sandbox.made.last.at(-1), true, "its last copy tries the files not saved once more");
     assert.equal((await entries()).at(-1).kind, KINDS.end, "the end is written, and no note before it");
     give();
     await until(() => sandbox.made.released === sandbox.made.count, `the sandbox goes: ${said()}`);
@@ -2316,6 +2317,7 @@ test("a runner's stop lets the pane's sandbox go before what the claim holds (it
   await until(() => sandbox.made.count === 1, `the session's eager connection made its sandbox: ${said()}`);
   await runner.close();
   assert.equal(sandbox.made.released, 1, `the stop let the sandbox go: ${said()}`);
+  assert.deepEqual(sandbox.made.last, [false], "a runner that closes gives the files not saved no further try");
   assert.equal(sandbox.made.heldAtRelease, true, `the sandbox was let go while the claim still held its keys, so its folder's modes and links are recorded: ${said()}`);
 });
 
