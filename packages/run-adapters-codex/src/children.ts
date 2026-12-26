@@ -256,7 +256,7 @@ export class Children {
         ctx,
         machine: deps.machine.thread!(id),
         // Which script made a call is read thread by thread.
-        journal: { append: (stream, data) => void deps.journal.append(`${stream}:${id}`, data), flush: () => deps.journal.flush(), read: (stream) => deps.journal.read(`${stream}:${id}`) },
+        journal: { append: (stream, data) => void deps.journal.append(`${stream}:${id}`, data), flush: () => deps.journal.flush(), read: (stream) => deps.journal.read(`${stream}:${id}`), records: (stream) => deps.journal.records(`${stream}:${id}`) },
         logged,
         synced: () => this.saved(),
         bridge,

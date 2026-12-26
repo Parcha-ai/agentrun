@@ -20,7 +20,7 @@ import { boundKey, boundResult, failureText, openTurn, recoveryNote, recoverySys
 import { repairOutput } from "./harness.js";
 import { untilLogged } from "./barrier.js";
 import { parseLine, type RolloutSummary, summarizeRollout } from "./rollout.js";
-import { callKey, completedNested, execRecovery, NESTED_CALL, type NestedFact, outputTextOf, parkedKey, recoveredFailed, recoveredRowText, recoveryFacts, Scripts, settle, UNWATCHED, waitResumed } from "./scripts.js";
+import { callKey, completedNested, execRecovery, LOST_SCRIPT, NESTED_CALL, type NestedFact, outputTextOf, parkedKey, recoveredFailed, recoveredRowText, recoveryFacts, Scripts, settle, UNWATCHED, waitResumed } from "./scripts.js";
 
 /** The stream that ties each nested call to the `exec` it ran under: `{ callId, exec, since }` (`since`: the turn it ran in), written before the call runs. */
 export const NESTED_STREAM = "codex.nested";
@@ -38,11 +38,15 @@ export const SHOWN_STREAM = "codex.nested-shown";
  *  script that failed (recoveredFailed): `{ exec, failed }`, written before the answer is injected. That answer carries no status
  *  header for its rollout line to be read by, so the exec's end on the host's record, live or replayed after a later crash, reads this. */
 export const RECOVERED_END_STREAM = "codex.exec-recovered-end";
+/** The answers of Codex's to a script whose host was known to have exited, where the words alone leave it open: `{ answer }`, its call id. */
+export const LOST_STREAM = "codex.exec-host-lost";
 
 interface Journal {
   append(stream: string, record: unknown): void;
   flush(): Promise<void>;
   read<T>(stream: string): Promise<{ data: T }[]>;
+  /** The same, from the log as it is held: a record moved out of it for its size has no `data` here. */
+  records?<T>(stream: string): { data: T | undefined }[];
 }
 
 export interface CodeModeDeps {
@@ -235,7 +239,29 @@ export function withImages(answer: unknown, images: readonly { mimeType: string;
 
 export function codeMode(deps: CodeModeDeps) {
   const { ctx, machine, journal, logged, synced } = deps;
-  const scripts = new Scripts();
+  /** Codex's answers that leave open whether the host exited (scripts.ts unclearEnd), by call id: whether it is known to have.
+   *  One of the log restored was settled by the drive that read it live: its record says so, and none is "not known". */
+  const lostKnown = new Map<string, boolean>((journal.records?.<{ answer: string }>(LOST_STREAM) ?? []).flatMap((r) => (r.data ? [[r.data.answer, true] as const] : [])));
+  const lostAsked = new Map<string, Promise<boolean>>();
+  const scripts = new Scripts((answer) => lostKnown.get(answer));
+  /** Looked at once per answer, by whichever comes first, its line or the model's next request, which waits for it: the record
+   *  is in the log before the model can read that its script was lost, so a restart says the same. */
+  const hostLost = (answer: string): Promise<boolean> => {
+    const known = lostKnown.get(answer);
+    if (known !== undefined) return Promise.resolve(known);
+    let asked = lostAsked.get(answer);
+    if (!asked) lostAsked.set(answer, (asked = (async () => {
+      const gone = (await machine.hostGone?.().catch(() => false)) ?? false;
+      if (gone) {
+        journal.append(LOST_STREAM, { answer });
+        await journal.flush();
+      }
+      lostKnown.set(answer, gone);
+      return gone;
+    })()));
+    return asked;
+  };
+  machine.onUnclear?.(hostLost);
   /** The exec each nested call was admitted under. */
   const execOf = new Map<string, string>();
   /** The execs this drive answered itself (recoverItems): their output is the session's words, with no script status. */
@@ -249,6 +275,8 @@ export function codeMode(deps: CodeModeDeps) {
    *  nested calls of a script running now, and the timer on the host's silence (HOST_SILENCE_MS). */
   let awaited: { exec: string; yieldMs: number } | undefined;
   let nestedLive = 0;
+  /** The turns ended: what is learned of a script after its turn did fails no later one. */
+  let turns = 0;
   const clock = deps.clock ?? REAL_CLOCK;
   let silence: unknown;
   /** Times the host's silence again: from now, while an `exec` or `wait` waits on it and no nested call runs. */
@@ -290,6 +318,7 @@ export function codeMode(deps: CodeModeDeps) {
   // the host's record (a call ended there already says nothing).
   for (const line of deps.lines) {
     const said = scripts.note(line);
+    if (said?.kind === "finished" && said.unclear !== undefined) lostKnown.set(said.unclear, false);
     if (said?.kind === "finished") endRow(said.exec, said.output, said.failed);
   }
   scripts.restored();
@@ -312,6 +341,16 @@ export function codeMode(deps: CodeModeDeps) {
     awaited = said.kind === "opened" || said.kind === "waiting" ? { exec: said.exec, yieldMs: said.yieldMs } : awaited?.exec === said.exec ? undefined : awaited;
     watch();
     if (said.kind === "finished") ended.add(said.exec);
+    if (said.kind === "finished" && said.unclear !== undefined && !answeredHere.has(said.exec)) {
+      const { exec, output, unrun, unclear } = said;
+      const at = turns;
+      void hostLost(unclear).catch(() => false).then((lost) => {
+        const goesOn = lost && scripts.lostOne();
+        endRow(exec, goesOn ? LOST_SCRIPT : output, goesOn);
+        if (!goesOn && at === turns) deps.hostFailed?.(`Codex answered it with no script status: ${unrun}`, exec);
+      });
+      return;
+    }
     if (said.kind === "finished" && said.unrun !== undefined && !answeredHere.has(said.exec)) deps.hostFailed?.(`Codex answered it with no script status: ${said.unrun}`, said.exec);
     if (!deps.ownCalls) return;
     if (said.kind === "opened") void openRow(said.exec, said.input).catch((error) => deps.log("codex: an exec's row was not written", { exec: said.exec, error: String(error) }));
@@ -659,7 +698,7 @@ export function codeMode(deps: CodeModeDeps) {
      *  leave the recovery to end completed a turn whose script the host never ran. */
     async unrunInLastTurn(lines: readonly string[]): Promise<string | undefined> {
       const answered = new Set((await journal.read<{ exec: string }>(RECOVERED_END_STREAM)).map((r) => r.data.exec));
-      const read = new Scripts();
+      const read = new Scripts((answer) => lostKnown.get(answer) ?? false);
       let unrun: string | undefined;
       for (const line of lines) {
         const l = parseLine(line);
@@ -672,6 +711,7 @@ export function codeMode(deps: CodeModeDeps) {
 
     /** A turn ended: the calls answered from the log were for it alone. */
     turnEnded(): void {
+      turns += 1;
       recovered.clear();
       unanswered.clear();
       awaited = undefined;
