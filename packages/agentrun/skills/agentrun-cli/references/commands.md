@@ -1537,6 +1537,8 @@ Route: `POST /runs/{run_id}/messages`.
 - `--wait` (boolean, this CLI's own): then wait for this message's turn to end (or the run to end or wait on a person), and print the run as runs wait does. The timeline is read before the message is sent, so the turn before it never counts, on a server that still answers the ended run for a while too. A retry the server replays (Idempotent-Replayed) is waited for as runs wait --message waits
 - `--timeout SECONDS` (number, this CLI's own): with --wait: stop waiting after this long, exit 1 (the run goes on)
 
+A server may not take every body field above: it then refuses the request, and its error names the field.
+
 ### `agentrun runs pause RUN_ID`
 
 Pause a workflow run.
@@ -1621,6 +1623,8 @@ Route: `POST /agents/{agent_id}/runs`.
 - `--attach PATH` (string, this CLI's own): upload a local file (POST /files, its bytes in one request) and add its file_id to the body's file_ids: the run finds it at inputs/<its name>. Repeat it for each file. A refusal of an upload starts no run
 - `--wait` (boolean, this CLI's own): then wait until the run ends, waits on a person, or ends a turn a terminal attached to it keeps open, and print it as runs wait does. A start the server answers as retryable (a run still starting, a busy store, a server restarting, a gateway's 5xx) or as 409 idempotency_in_progress, or whose connection closes before its answer, is sent again with the same body and Idempotency-Key, after the wait it asks for (retry_after_ms, else Retry-After, else 2 s), until --timeout (else 120 s); past that it exits 1, naming the key, and the run when the server named one. A start over the concurrency limit (429) waits for a free slot the same way, until --timeout, else for as long as it takes. The wait reads the run at most 11 times a minute, and a read refused for now (a 429 marked retryable: a read limit) is read again after the wait it names
 - `--timeout SECONDS` (number, this CLI's own): with --wait: stop waiting after this long, exit 1 (the run goes on). No start is sent past it, but the answer to one already sent is waited for until 45 s after the command began when --timeout is shorter, so the run it made is named
+
+A server may not take every body field above: it then refuses the request, and its error names the field.
 
 ### `agentrun runs start-held RUN_ID`
 

@@ -179,7 +179,8 @@ function commandHelp(entry) {
     flags.push(["--body-type TYPE", `the body's type: ${entry.bodyTypes.join(", ")} (default ${entry.rawBody ? "application/octet-stream, its bytes as they are; JSON when a field flag is given" : defaultType(entry.bodyTypes)})${asGiven(entry.bodyTypes)}`]);
   }
   const filled = entry.bodyFill ? `\n\n${fillLine(entry.bodyFill)}` : "";
-  const help = `${helpOf(entry, [...flags, ...(FLAGS[entry.operationId]?.help ?? [])])}${filled}`;
+  const own = FLAGS[entry.operationId];
+  const help = `${helpOf(entry, [...flags, ...(own?.help ?? [])])}${filled}${own?.fieldsNote ? `\n\n${own.fieldsNote}` : ""}`;
   // The document's working body, ready to paste: single-quoted for a POSIX shell.
   return entry.example === undefined ? help : `${help}\n\nExample:\n  ${usageOf(entry)} --body '${JSON.stringify(entry.example).replace(/'/g, "'\\''")}'`;
 }
