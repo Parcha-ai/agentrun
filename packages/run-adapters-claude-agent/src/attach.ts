@@ -136,6 +136,34 @@ export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) =
   };
 }
 
+/** What a history says in place of a text too long for it. */
+const omitted = (size: number): string => `[${size} characters, not shown again here: read them in the console]`;
+
+const wireBytes = (message: Frame): number => Buffer.byteLength(JSON.stringify(message)) + 1;
+
+/** `value` with each string past HISTORY_RESULT_MAX, in its lists and objects too, as its size. */
+function shortValue(value: unknown): unknown {
+  if (typeof value === 'string') return value.length > HISTORY_RESULT_MAX ? omitted(value.length) : value;
+  if (Array.isArray(value)) return value.map(shortValue);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, shortValue(one)]));
+  return value;
+}
+
+/** Where a block of a message holds its text. */
+const TEXT_FIELD = new Map<unknown, string>([['text', 'text'], ['thinking', 'thinking'], ['tool_use', 'input']]);
+
+/** A message that alone is past HISTORY_MAX, its long texts as their size: it, and what came before it, can be sent. */
+function shortLarge(message: Frame): Frame {
+  const inner = message.message as { content?: unknown } | undefined;
+  const content = Array.isArray(inner?.content)
+    ? (inner.content as Frame[]).map((block) => {
+        const field = TEXT_FIELD.get(block?.type);
+        return field ? { ...block, [field]: shortValue(block[field]) } : block;
+      })
+    : shortValue(inner?.content);
+  return { ...message, message: { ...inner, content } };
+}
+
 /** `message` as a history holds it: each tool result past HISTORY_RESULT_MAX as its size, with the CLI's own copy of it. */
 function shortResults(message: Frame): Frame {
   const inner = message.message as { content?: unknown } | undefined;
@@ -145,7 +173,7 @@ function shortResults(message: Frame): Frame {
     const size = block?.type === 'tool_result' ? JSON.stringify(block.content ?? '').length : 0;
     if (size <= HISTORY_RESULT_MAX) return block;
     cut = true;
-    return { ...block, content: `[${size} characters, not shown again here: read them in the console]` };
+    return { ...block, content: omitted(size) };
   });
   if (!cut) return message;
   const { tool_use_result: _own, ...rest } = message;
@@ -368,7 +396,12 @@ export class ClaudeAttachHub implements AttachTap {
       const messages = lines.map((line) => lineMessage(line, submissionOf)).filter((one): one is Frame => one !== undefined).map(shortResults);
       let bytes = 0;
       let from = messages.length;
-      while (from > 0 && (bytes += Buffer.byteLength(JSON.stringify(messages[from - 1])) + 1) <= HISTORY_MAX) from -= 1;
+      while (from > 0) {
+        const at = from - 1;
+        if (wireBytes(messages[at]) > HISTORY_MAX) messages[at] = shortLarge(messages[at]);
+        if ((bytes += wireBytes(messages[at])) > HISTORY_MAX) break;
+        from = at;
+      }
       const joined = lines.flatMap(joinedUuids).map((uuid) => wireId(uuid, submissionOf(uuid)));
       return { frame: { history: messages.slice(from), open, ...(from > 0 ? { truncated: true } : {}) }, had: new Set([...messages.map((one) => one.uuid), ...joined]) };
     } catch (error) {
