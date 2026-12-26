@@ -30,8 +30,9 @@ const usage = { input_tokens: 10, input_tokens_details: null, output_tokens: 2, 
 const frames = (events) => new TextEncoder().encode(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''));
 
 /** A session whose request k is answered by `plan(k)`: `call`, a tool the model calls; else text. `open`: the answer
- *  streams until the test ends it (`finish`). */
-async function session(t, plan, tools = []) {
+ *  streams until the test ends it (`finish`). `more`: the adapter's own options beside those. `gate.atEnd`: called once,
+ *  to write messages to the session. */
+async function session(t, plan, tools = [], more = {}) {
   const dir = mkdtempSync(join(ROOT, 's-'));
   const requests = [];
   const booked = [];
@@ -58,17 +59,29 @@ async function session(t, plan, tools = []) {
       },
     }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
-  const codex = codexAdapter({ model: 'gpt-test', provider: { origin: 'https://provider.invalid', credential: () => 'k' }, price: () => 0, sessionsDir: join(dir, 'sessions'), fetch });
+  const codex = codexAdapter({ model: 'gpt-test', provider: { origin: 'https://provider.invalid', credential: () => 'k' }, price: () => 0, sessionsDir: join(dir, 'sessions'), fetch, ...more });
   const store = memorySessionStore();
+  const gate = { atEnd: undefined };
+  const gated = (writer) => ({
+    ...writer,
+    append: async (records, ...rest) => {
+      const now = gate.atEnd;
+      if (now && JSON.stringify(records).includes('"type":"turn"')) {
+        gate.atEnd = undefined;
+        now();
+      }
+      return writer.append(records, ...rest);
+    },
+  });
   const cap = { reached: false };
   const models = { beforeRequest: async () => { if (cap.reached) throw new SpendCapReached(); }, afterRequest: async (given) => void booked.push(given) };
   const lost = new AbortController();
-  const open = async (signal) => codex.open({ key: 'k', label: 'k', system: [], tools, context: 'fresh' }, { store, writer: await store.open('k'), models, signal, onEvent: (e) => events.push(e) });
+  const open = async (signal) => codex.open({ key: 'k', label: 'k', system: [], tools, context: 'fresh' }, { store, writer: gated(await store.open('k')), models, signal, onEvent: (e) => events.push(e) });
   const opened = await open(lost.signal);
   t.after(async () => { for (const r of requests) r.finish?.(); await opened.close().catch(() => {}); });
   const holding = (text) => requests.flatMap((r, i) => (r.input.includes(text) ? [i + 1] : []));
   return {
-    a: opened, cap, lost, open, requests, booked, dir, holding,
+    a: opened, gate, cap, lost, open, requests, booked, dir, holding,
     folded: async () => foldSession('k', await store.read('k')),
     taken: () => events.filter((e) => e.type === 'message_taken').flatMap((e) => e.ids),
     /** The user messages Codex's own rollout holds with `text`. */
@@ -237,4 +250,72 @@ row('the cap reached while the host\'s words wait: no request is sent for them, 
   await s.a.send('go on');
   assert.equal((await s.a.turnEnd()).status, 'completed');
   assert.deepEqual([s.taken(), s.requests.length, s.requests[1].input.split('NOTE-ONE').length - 1], [['note-1'], 2, 1]);
+});
+
+// Several messages waiting at once, on a session opened as a run's is (clients may join it: `attach`): `turnEnd()` stands
+// for the turn of each.
+/** The run's loop over the messages it placed (serve's turn-messages.ts, cliSteerAnswered), back at each after `before`. */
+async function asTheRun(s, placed, before = async () => {}) {
+  let end = await s.a.turnEnd();
+  for (const [text, id, how] of placed) {
+    await before(text);
+    if (!s.taken().includes(id)) await s.a.steer(text, id, 'steer', how);
+    const took = (async () => { while (!s.taken().includes(id)) await sleep(5); })();
+    const first = await Promise.race([took.then(() => undefined), s.a.turnEnd()]);
+    end = first !== undefined && !s.taken().includes(id) ? first : await s.a.turnEnd();
+  }
+  return end;
+}
+const PERSON = [['PERSON-ONE', 'person-1'], ['PERSON-TWO', 'person-2']];
+const NOTE = [['NOTE-ONE', 'note-1', SERVER], ['NOTE-TWO', 'note-2', SERVER], ['NOTE-THREE', 'note-3', SERVER]];
+/** `messages` waiting together, or `apart`: one after another. The last one's answer streams until the test ends it. */
+const waitingRow = (name, messages, { apart = false } = {}) => row(name, async (t) => {
+  const s = await session(t, (k) => ({ open: k === messages.length + 1 }), [], { attach: {} });
+  const placing = [];
+  const place = (n) => {
+    const [text, id, how] = messages[n];
+    placing.push(s.a.steer(text, id, 'steer', how));
+    if (apart && n + 1 < messages.length) s.gate.atEnd = () => place(n + 1);
+  };
+  s.gate.atEnd = () => { if (apart) place(0); else messages.forEach((_, n) => place(n)); };
+  await s.a.send('go');
+  await until(() => placing.length > 0, 'the messages placed');
+  const [last] = messages.at(-1);
+  let over = false;
+  const run = asTheRun(s, messages, async (text) => { if (text === last) await until(() => s.holding(last).length > 0, 'the last message sent'); }).then((end) => ((over = true), end));
+  await until(() => s.requests[messages.length]?.finish, 'the last answer streaming');
+  await sleep(500);
+  assert.equal(over, false, 'the run waits for the last message\'s answer');
+  s.requests.at(-1).finish();
+  assert.equal((await run).status, 'completed');
+  await Promise.all(placing);
+  assert.deepEqual([s.a.state, s.requests.length, s.booked.length], ['idle', messages.length + 1, messages.length + 1], 'each request sent and booked once');
+  assert.deepEqual(s.taken(), messages.map(([, id]) => id));
+  assert.deepEqual(messages.map(([text]) => [s.told(text), s.requests.at(-1).input.split(text).length - 1]), messages.map(() => [1, 1]), 'each given to the model once');
+  await s.a.close();
+});
+waitingRow('one waiting message: it is answered', PERSON.slice(0, 1));
+waitingRow('two waiting messages of a person\'s: both are answered', PERSON);
+waitingRow('two waiting messages of the host\'s: both are answered', NOTE.slice(0, 2));
+waitingRow('three waiting messages: all are answered', NOTE);
+waitingRow('two waiting messages, a person\'s then the host\'s: both are answered', [PERSON[0], NOTE[0]]);
+waitingRow('two waiting messages, the host\'s then a person\'s: both are answered', [NOTE[0], PERSON[0]]);
+waitingRow('two messages of a person\'s, one after the other: both are answered', PERSON, { apart: true });
+waitingRow('two messages of the host\'s, one after the other: both are answered', NOTE.slice(0, 2), { apart: true });
+
+row('a stop while a message waits: no request after it, and the next message\'s turn has the second, once', async (t) => {
+  const s = await session(t, (k) => ({ open: k === 2 }), [], { attach: {} });
+  const placing = [];
+  s.gate.atEnd = () => { for (const [text, id, how] of NOTE.slice(0, 2)) placing.push(s.a.steer(text, id, 'steer', how)); };
+  await s.a.send('go');
+  await until(() => s.requests[1]?.finish, 'the first message\'s answer streaming');
+  await Promise.all(placing);
+  await s.a.interrupt();
+  assert.equal((await s.a.turnEnd()).status, 'interrupted');
+  await sleep(LOOKED);
+  assert.deepEqual([s.requests.length, s.taken(), s.a.state], [2, ['note-1'], 'open_turn'], 'nothing sent after the stop');
+  await s.a.send('go on');
+  assert.equal((await s.a.turnEnd()).status, 'completed');
+  assert.deepEqual([s.told('NOTE-TWO'), s.requests.at(-1).input.split('NOTE-TWO').length - 1], [1, 1]);
+  await s.a.close();
 });

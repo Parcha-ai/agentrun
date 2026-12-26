@@ -332,3 +332,59 @@ for (const [what, texts, inTurn] of [
     assert.deepEqual(seen.filter((text) => texts.includes(text)), texts, 'the CLI was handed each once');
   });
 }
+
+test("two waiting messages: both are answered, and the model is handed each once", async (t) => {
+  const PERSON = [['one', 'req-1'], ['two go', 'req-2']];
+  const HOST = PERSON.map(([text, id]) => [text, id, { origin: { kind: 'server', reason: 'background_ended' } }]);
+  for (const [name, messages] of [['a person', PERSON], ['the host', HOST], ['a person, then the host', [PERSON[0], HOST[1]]], ['the host, then a person', [HOST[0], PERSON[1]]]]) {
+    let atEnd;
+    let inside;
+    let release;
+    const called = new Promise((resolve) => (inside = resolve));
+    const released = new Promise((resolve) => (release = resolve));
+    const wait = { name: 'wait', description: 'Wait.', inputSchema: { type: 'object' }, replay: 'safe', call: async () => { inside(); await released; return { text: 'waited' }; } };
+    const seen = [];
+    // The second message's turn makes the call, held until `release()`.
+    const sdk = fakeSdk({ mirrorLagMs: 10, script: (text) => (text.endsWith('go') ? 'call wait {}' : undefined), reply: () => 'done', onMessage: (m) => seen.push(m.text) });
+    const adapter = claudeAgentAdapter({ model: 'claude-test', provider: { origin: 'https://faux.invalid', credential: () => 'not-a-secret' }, price: () => 0, sessionsDir: join(ROOT, `s${n++}`), standIn: { command: process.execPath }, sdk });
+    const store = memorySessionStore();
+    const taken = [];
+    const writer = await store.open('k');
+    const gated = { ...writer, append: async (records, ...rest) => {
+      const now = atEnd;
+      if (now && JSON.stringify(records).includes('"type":"turn"')) {
+        atEnd = undefined;
+        now();
+      }
+      return writer.append(records, ...rest);
+    } };
+    const s = await adapter.open({ key: 'k', label: 'k', system: [], tools: [wait], context: 'fresh' }, { store, writer: gated, models, signal: new AbortController().signal, onEvent: (e) => { if (e.type === 'message_taken') taken.push(...e.ids); } });
+    t.after(() => s.close());
+    const placing = [];
+    atEnd = () => { for (const [text, id, how] of messages) placing.push(s.steer(text, id, 'steer', how)); };
+    await s.send('start');
+    // The run's loop: each message's turn waited on, the last once its answer is under way.
+    let over = false;
+    const run = (async () => {
+      let end = await s.turnEnd();
+      await Promise.all(placing);
+      for (const [text, id, how] of messages) {
+        if (text === 'two go') await called;
+        if (!taken.includes(id)) await s.steer(text, id, 'steer', how);
+        end = await s.turnEnd();
+      }
+      over = true;
+      return end;
+    })();
+    await called;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(placing.length, 2, name);
+    assert.equal(over, false, `${name}: the second's answer is waited for`);
+    release();
+    assert.equal((await run).status, 'completed', name);
+    assert.deepEqual([...new Set(taken)].filter((id) => id.startsWith('req-')), ['req-1', 'req-2'], name);
+    assert.deepEqual(messages.map(([text]) => seen.join('\n').split(text).length - 1), [1, 1], `${name}: each handed once: ${JSON.stringify(seen)}`);
+    assert.deepEqual(pendingSubmissions(foldSession('k', await store.read('k'))), [], name);
+    await s.close();
+  }
+});
