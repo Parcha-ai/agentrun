@@ -622,11 +622,9 @@ test("ownerWords: a message withdrawn twice, its row no longer its text, is foun
 
 test("ownerWords: a row found by its id takes no second message by its text: the same words sent twice, the later with learn: false, keep each its own", () => {
   const steer = (id, more) => ({ id, kind: "steer", body: { text: "Mail goes to 4215.", ...more }, refused: null });
-  const taken = messagesOf([steer(7, {}), steer(8, { learn: false })]);
+  const taken = messagesOf([steer(7, { said: "First." }), steer(8, { learn: false })]);
   const rows = [row("0:1", "user_message", { text: "Question 1" }), row("0:2", "final_answer", { text: "42" }), row("0:5", "user_message", { text: "Mail goes to 4215." }), row("0:7", "user_message", { text: "Mail goes to 4215." })];
-  const kept = ownerWords([], rows, taken, [{ conversationId: 0, entry: 5, requestId: "agentrun:command:7" }]);
-  assert.equal(kept.length, 1, JSON.stringify(kept));
-  assert.match(kept[0], /Mail goes to 4215/);
+  assert.deepEqual(ownerWords([], rows, taken, [{ conversationId: 0, entry: 5, requestId: "agentrun:command:7" }]), ["First."]);
 });
 
 test("ownerWords: a subagent's task prompt (a child conversation's user_message) is not the owner's; a root message after the answer still is", () => {
