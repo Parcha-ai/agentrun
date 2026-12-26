@@ -27,6 +27,11 @@ export const registryBackoffMs = attempt => Math.min(30_000, Math.round(5000 * 1
 // pin (beta.89 to beta.100) and up to 28 s after it served the tarball (beta.102). Each poll asks only for what is still missing.
 export const LISTING_POLL_MS = 5000;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// The wall budget ran out with npm still not listing or serving a version it accepted (packument, version document or tarball: 404).
+// It is not a refusal and not other bytes: npm may yet list it (beta.1046: serve, beta.1053: computer, both listed after the 20 minutes,
+// before the verification that followed ended), so `--pins` exits with VISIBILITY_TIMEOUT_EXIT and the caller may wait again.
+export class RegistryVisibilityTimeout extends Error {}
+export const VISIBILITY_TIMEOUT_EXIT = 4;
 
 // 404 is registry lag only when the caller says the version must exist (`retryNotFound`), asked again every LISTING_POLL_MS; 429, 5xx
 // and a failed request always are, with the backoff, and every other status is final. Without `retryNotFound` a request is tried six
@@ -90,7 +95,10 @@ export async function waitForRegistryVersions(registry, packages, { fetchImpl = 
     if (Math.max(waited, now() - started) + delay > budgetMs) break;
     await wait(delay); waited += delay;
   }
-  throw new Error(`Registry packuments never listed ${missing.map(each => each.why).join(', ')}`);
+  // npm still processing (a 404, or a packument without the version) is a visibility timeout; a registry in trouble at the end (429,
+  // 5xx, a failed request, a body it can't read) is not, so an outage is not waited for again or reported as npm being slow.
+  const Failure = missing.every(each => !each.trouble) ? RegistryVisibilityTimeout : Error;
+  throw new Failure(`Registry packuments never listed ${missing.map(each => each.why).join(', ')}`);
 }
 
 /** Waits until the registry lists, in both packuments, every release package an install of `selected` needs at the plan's version:
@@ -127,10 +135,12 @@ export async function waitForTarballs(registry, packages, { fetchImpl = fetch, w
   for (const pkg of packages) {
     const spec = `${pkg.name}@${pkg.version}`;
     const document = await servedBody(`${registry}${encodeURIComponent(pkg.name)}/${pkg.version}`, `the version document of ${spec}`, response => response.json(), { fetchImpl, wait, now, timeoutMs: 10_000, budgetMs: left() });
+    if (document.response.status === 404) throw new RegistryVisibilityTimeout(`Registry never served the version document of ${spec}: HTTP 404`);
     assert.ok(document.response.ok, `Registry never served the version document of ${spec}: HTTP ${document.response.status}`);
     const url = new URL(document.body.dist.tarball);
     assert.equal(url.origin, new URL(registry).origin, `${spec}'s tarball is not on the registry: ${url}`);
     const tarball = await servedBody(url, `the tarball of ${spec}`, async response => Buffer.from(await response.arrayBuffer()), { fetchImpl, wait, now, timeoutMs: 30_000, budgetMs: left() });
+    if (tarball.response.status === 404) throw new RegistryVisibilityTimeout(`Registry never served the tarball of ${spec}: HTTP 404`);
     assert.ok(tarball.response.ok, `Registry never served the tarball of ${spec}: HTTP ${tarball.response.status}`);
     assert.equal(createHash('sha256').update(tarball.body).digest('hex'), pkg.sha256, `The tarball npm serves for ${spec} differs from the verified archive`);
   }
@@ -271,6 +281,15 @@ export async function verifyPublished(root, selected, { allowAbsent = false, fet
   }
 }
 
+/** The `--pins` wait's failure as an exit code and the line it prints: a visibility timeout says so and exits VISIBILITY_TIMEOUT_EXIT,
+ *  anything else exits 1. */
+export function pinsFailure(error) {
+  const message = error instanceof Error ? error.message : 'Registry wait for pins failed';
+  return error instanceof RegistryVisibilityTimeout
+    ? { code: VISIBILITY_TIMEOUT_EXIT, line: `registry visibility timeout after ${REGISTRY_WAIT_MS / 60_000} minutes: ${message}` }
+    : { code: 1, line: message };
+}
+
 /** Accept a single package or `all`, optionally with `--allow-absent`. For pin verification, accept one package and
  *  `--pins`, optionally with `--self` to include that package. */
 export function commandArgs(argv) {
@@ -289,8 +308,9 @@ if (isMain(import.meta)) {
       const listed = await waitForPins(root, selected, { self });
       console.log(listed.length ? `Registry lists, and serves the verified tarball of, every release package ${selected} ${self ? 'needs, itself included' : 'pins'}: ${listed.join(', ')}.` : `${selected} pins no release package.`);
     } catch (error) {
-      console.error(error instanceof Error ? error.message : 'Registry wait for pins failed');
-      process.exitCode = 1;
+      const { code, line } = pinsFailure(error);
+      console.error(line);
+      process.exitCode = code;
     }
   } else try {
     const result = await verifyPublished(root, selected, { allowAbsent });
