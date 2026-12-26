@@ -6,8 +6,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, describe, test } from "node:test";
-import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
+import { describe, test } from "node:test";
 import { model, PROGRAMS, RUN, SECOND, until, WORDS } from "./message-programs.mjs";
 import { release, STEADY_LEASE, stores } from "./runner-support.mjs";
 import { linkHarnesses } from "./support.mjs";
@@ -20,7 +19,6 @@ const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
 const { refusedMessagesOf } = await import("../dist/store-view.js");
 
-after(closeOpenSessions);
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const TRIGGER = { answers: false, origin: { kind: "trigger", trigger_id: "t", source: "webhook", owner: false } };
 
@@ -38,8 +36,11 @@ async function play(t, harness, { when, holding = true, event = false, capped = 
   const opened = await stores({ runners: again ? 3 : 2, t });
   const { server } = opened;
   const runners = [];
+  // The sessions still open: a lost runner closes none, and one left open keeps this file from ending.
+  const sessions = new Set();
   t.after(async () => {
     for (const runner of runners) await runner.close().catch(() => {});
+    for (const left of sessions) await left.close().catch(() => {});
     await release(opened);
     rmSync(dir, { recursive: true, force: true });
   });
@@ -95,10 +96,11 @@ async function play(t, harness, { when, holding = true, event = false, capped = 
       return answer;
     };
   } });
-  const session = (real) => new Proxy(real, { get(target, key) {
+  const session = (real) => sessions.add(real) && new Proxy(real, { get(target, key) {
     const value = Reflect.get(target, key, target);
     if (typeof value !== "function") return value;
     return (...args) => {
+      if (key === "close") sessions.delete(target);
       if (key === "interrupt") stopping.resolve();
       if (key === "interrupt" && when === "cut") {
         const cutting = target.interrupt(...args);
