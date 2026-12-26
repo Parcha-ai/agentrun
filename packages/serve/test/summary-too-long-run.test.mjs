@@ -32,7 +32,7 @@ const WINDOW = 128_000;
 const FILES = 4;
 const FILE = "word ".repeat(32_000);
 const PROGRAMS = [
-  { name: "codex", adapter: codexAdapter, tool: "write", binary: verifyCodexBinary(findCodex()), required: process.env.AGENTRUN_CODEX_REQUIRE_BINARY, isSummary: (body) => /CONTEXT CHECKPOINT COMPACTION/.test(JSON.stringify(body.input.slice(-2))) },
+  { name: "codex", adapter: codexAdapter, tool: "write", counts: /token_count/, binary: verifyCodexBinary(findCodex()), required: process.env.AGENTRUN_CODEX_REQUIRE_BINARY, isSummary: (body) => /CONTEXT CHECKPOINT COMPACTION/.test(JSON.stringify(body.input.slice(-2))) },
   { name: "opencode", adapter: openCodeAdapter, tool: "hands_write", binary: verifyOpenCodeBinary(findOpenCode()), required: process.env.AGENTRUN_OPENCODE_REQUIRE_BINARY, isSummary: (body) => !body.tools?.length },
 ];
 
@@ -45,16 +45,21 @@ async function longRun(t, program, { capUsd, large = 1_000_000, leaves = 0.02, l
   const server = await openSqliteStore({ dataDir: dir, role: "server", now });
   const stores = [], runners = [], requests = [];
   let claims = 0, read = 0, n = 0, cached = 0, epoch = 0;
-  let lost = () => {}, release = () => {};
+  let lost = () => {}, release = () => {}, kept = () => {};
   const isLost = new Promise((resolve) => (lost = resolve));
   const held = new Promise((_, reject) => (release = () => reject(new Error("the test ended"))));
   held.catch(() => {});
+  /** The program's own count of the last file's answer is in the run's record. Codex' is copied there every 2 s, and the
+   *  next runner's Codex knows by it that a summary is due: `lostAfterRefusal` is a loss after that, however fast. */
+  const isKept = new Promise((resolve) => (kept = resolve));
   /** The first runner's journal, `lostAfterRefusal`: nothing of it lands from the second request for a summary on. */
   const stopping = (journal) => new Proxy(journal, { get(target, key) {
     const value = Reflect.get(target, key, target);
     if (typeof value !== "function") return value;
     if (key !== "commit") return value.bind(target);
-    return (batches, ...rest) => {
+    return async (batches, ...rest) => {
+      const counted = program.counts && read === FILES && program.counts.test(JSON.stringify(batches)) && JSON.stringify(batches).includes(String(requests[FILES - 1].tokens));
+      if (counted) return value.call(target, batches, ...rest).then((done) => (kept(), done));
       if (!requests.some((one) => one.refused) || !JSON.stringify(batches).includes('"runner.request"')) return value.call(target, batches, ...rest);
       lost();
       return held;
@@ -76,6 +81,7 @@ async function longRun(t, program, { capUsd, large = 1_000_000, leaves = 0.02, l
     const request = { summary: program.isSummary(body), whole, tokens, claim: claims, usd: 0 };
     requests.push(request);
     if ((claims > 1 || large === WINDOW) && request.summary && tokens > WINDOW) {
+      if (lostAfterRefusal && claims === 1 && program.counts) await isKept;
       request.refused = true;
       return Response.json({ error: { message: "Your input exceeds the context window of this model.", type: "invalid_request_error", param: "input", code: "context_length_exceeded" } }, { status: 400 });
     }
