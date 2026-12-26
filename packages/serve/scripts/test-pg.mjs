@@ -10,7 +10,8 @@
 // request's CI sets it to the ones nearest its changes. A name that is no such file fails.
 // After the run it prints every failed test and the totals, read from the run's results file, and fails a
 // run whose results are not whole (scripts/test-run.mjs). AGENTRUN_TEST_RESULTS names a folder to keep them in.
-// The last line says how many connections the database held at once at most, by file (scripts/test-pg-peak.mjs).
+// The line "most connections at once" says how many the database held at most, by file (scripts/test-pg-peak.mjs). A file
+// of ALONE runs after the others of its share, with no other beside it, its results in a folder of its own.
 // Name multi-process Postgres tests *-pg.test.mjs so the splitter spreads them across CI shards.
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,6 +19,8 @@ import { parseShard, pgTestFiles, shareOf } from "./test-pg-files.mjs";
 import { countConnections } from "./test-pg-peak.mjs";
 import { runTests } from "./test-run.mjs";
 
+/** A stopgap: beside another file with many stores open at once, this one takes the database over its limit of connections. */
+const ALONE = "test/message-at-stop.test.mjs";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
 const shardArgs = args.filter((arg) => arg.startsWith("--shard"));
@@ -42,8 +45,18 @@ if (shardArgs.length) {
   if (!files.length) { console.error(`test-pg: share ${shard.k} of ${shard.n} has no test file`); process.exit(1); }
 }
 const env = { ...process.env, AGENTRUN_TEST_PG_URL: process.env.AGENTRUN_TEST_PG_URL || ["postgres", `://agentrun:agentrun@127.0.0.1:${process.env.AGENTRUN_TEST_PG_PORT || "55433"}/agentrun`].join("") };
+const alone = files.length > 1 && files.includes(ALONE);
+if (alone) files = files.filter((file) => file !== ALONE);
 const counted = await countConnections(env.AGENTRUN_TEST_PG_URL, files);
 // The exit code is set, not process.exit: that would drop what stdout has not written yet.
 const flags = ["--import=./test/fixtures/sqlite-guard-register.mjs", "--test-force-exit", "--test-concurrency=4", "--test-timeout=180000", ...args.filter((arg) => !shardArgs.includes(arg))];
 process.exitCode = await runTests({ root, files, flags, env, folder: process.env.AGENTRUN_TEST_RESULTS });
 console.log(await counted());
+if (alone) {
+  console.log(`test-pg: ${ALONE} by itself`);
+  const countedAlone = await countConnections(env.AGENTRUN_TEST_PG_URL, [ALONE]);
+  const folder = process.env.AGENTRUN_TEST_RESULTS && join(process.env.AGENTRUN_TEST_RESULTS, "alone");
+  const code = await runTests({ root, files: [ALONE], flags, env, folder });
+  process.exitCode ||= code;
+  console.log(await countedAlone());
+}
