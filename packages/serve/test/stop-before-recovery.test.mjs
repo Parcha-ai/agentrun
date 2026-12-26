@@ -6,6 +6,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { claudeAgentSpec, closeOpenSessions as closeClaude } from "./conformance-claude-agent.mjs";
 import { closeOpenSessions as closeCodex, codexSpec } from "./conformance-codex.mjs";
+import { closeOpenSessions as closeOpenCode, openCodeSpec } from "./conformance-opencode.mjs";
 import { observed, queue, recorder, release, sleep, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -16,7 +17,7 @@ const { RUN_SELF_CLOSE_RESUMES } = await import("../dist/runner/run-death.js");
 const { Harness } = await import("@earendil-works/pi-durable");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
 
-after(async () => { for (const close of [closeOpenSessions, closeClaude, closeCodex]) await close(); });
+after(async () => { for (const close of [closeOpenSessions, closeClaude, closeCodex, closeOpenCode]) await close(); });
 const PRICED = { id: "claude-sonnet-5-5", api: "anthropic-messages", price: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 }, outputCeiling: 8_192 };
 const STEADY = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
 
@@ -87,11 +88,11 @@ const harnesses = {
     hooks,
     gate: () => "allow",
   }),
-  // The two real CLI adapters, their CLIs the stand-ins: the call is held at the gate, its line in the CLI's record.
-  ...Object.fromEntries(["Codex", "Claude Code"].map((name) => [name, ({ approval, opened, ran, seen }) => {
+  // The real CLI adapters, their CLIs the stand-ins: the call is held at the gate, its line in the CLI's record.
+  ...Object.fromEntries(["Codex", "OpenCode", "Claude Code"].map((name) => [name, ({ approval, opened, ran, seen }) => {
     const setup = { script: [{ call: "lookup" }, { say: "Done." }], hooks, tools: { lookup: { name: "lookup", replaySafe: false, run: async () => (ran.push("x"), "found") } } };
     // Each claim's own session folder, as on another machine.
-    const spec = () => (name === "Codex" ? codexSpec(setup, { requests: seen.requests, price: () => 0.125 }) : claudeAgentSpec({ ...setup, received: (message) => seen.requests.push(message) }, { fetch: scriptedOrigin([{ say: "Done." }], seen.sent), price: () => 0.125 }))();
+    const spec = () => (name !== "Claude Code" ? (name === "Codex" ? codexSpec : openCodeSpec)(setup, { requests: seen.requests, price: () => 0.125 }) : claudeAgentSpec({ ...setup, received: (message) => seen.requests.push(message) }, { fetch: scriptedOrigin([{ say: "Done." }], seen.sent), price: () => 0.125 }))();
     let held = false;
     return async () => ({ ...(await spec()), gate: () => (approval ? (opened(), "ask") : held ? "allow" : ((held = true), opened(), new Promise(() => {}))) });
   }])),
@@ -273,13 +274,13 @@ for (const [harness, asking, what] of [["CLI", false, "a CLI run's open call"], 
   });
 }
 
-// Both real CLI adapters: the call the lost runner left held at the gate.
-for (const harness of ["Codex", "Claude Code"]) {
+// The real CLI adapters: the call the lost runner left held at the gate.
+for (const harness of ["Codex", "OpenCode", "Claude Code"]) {
   for (const later of [false, true]) test(`${harness}: a message ${later ? "after the run ended stopped" : "sent before the stop"} is a turn of its own: its held call never runs in it`, async (t) => {
     const { ran, seen, entries } = await afterLoss(t, { harness, later, want: "ended", between: later ? stopping("stop") : messageThen("stop") });
     assert.deepEqual([ran, ends(entries), seen.requests.length], [[], ["stopped", "ended"], 1], "no call, and one request, the message's");
     assert.match(JSON.stringify(seen.requests), /And this\./);
-    if (harness === "Codex") assert.match(JSON.stringify(seen.requests), /agentrun: not run: the turn was stopped/);
+    if (harness !== "Claude Code") assert.match(JSON.stringify(seen.requests), /agentrun: not run: the turn was stopped/);
     else assert.equal(seen.sent.length, 1, "one model request after the stop");
     assert.deepEqual(booked(entries), [0.125, 0.125], "each request booked once");
   });
@@ -292,7 +293,7 @@ for (const harness of ["Codex", "Claude Code"]) {
     const { ran, seen, entries } = await afterLoss(t, { harness, approval: true, lost: false, later: true, want: "ended", between: parked });
     const kinds = (kind) => entries.filter((entry) => entry.kind === kind).length;
     assert.deepEqual([ran, ends(entries), kinds(KINDS.ask), kinds(KINDS.answer)], [[], ["stopped", "ended"], 1, 1]);
-    if (harness === "Codex") assert.equal(JSON.stringify(seen.requests.at(-1)).split("function_call_output").length - 1, 1, "one output for the call");
+    if (harness !== "Claude Code") assert.equal(JSON.stringify(seen.requests.at(-1)).split("function_call_output").length - 1, 1, "one output for the call");
   });
 
   test(`${harness}: with no stop, its held call runs once in the next claim`, async (t) => {

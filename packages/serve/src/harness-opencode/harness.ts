@@ -21,11 +21,11 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
-import { SessionHalt, type DriveContext, type HostTool, type SessionState } from "@parcha/agentrun-kernel/kernel";
-import { journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
+import { SessionHalt, type Drive, type DriveContext, type HostTool, type SessionState } from "@parcha/agentrun-kernel/kernel";
+import { journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, stoppedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 import { peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { openCodeConfig } from "./config.js";
-import { askedForSummary, ownMessage, stopAtSummary, unfinishedSummaries, danglingCalls, settleCall } from "./transcript.js";
+import { askedForSummary, type CallOutcome, danglingCalls, ownMessage, settleCall, stopAtSummary, unfinishedSummaries } from "./transcript.js";
 import { startMcpServer } from "./host/mcp.js";
 import { openCodePolicy, TOOL_PREFIX, type WatchedCall } from "./host/policy.js";
 import { childEnv, startOpenCodeServer, type ConfineChild, type OpenCodeServer } from "./host/server.js";
@@ -43,6 +43,23 @@ export function sentSubmissions(state: SessionState): Set<string> {
   const ids = journalRecords<{ submission?: unknown; covers?: unknown }>(state, PROMPT_STREAM).flatMap((r) => [r.data?.submission, ...(Array.isArray(r.data?.covers) ? r.data.covers : [])]);
   return new Set(ids.filter((s): s is string => typeof s === "string"));
 }
+/** Writes `outcome` as the end of the call `callId`, which OpenCode started and never ended: into the log, and onto `events`. */
+function endCall(journal: NativeJournal, events: SyncEvent[], callId: string, outcome: CallOutcome): void {
+  for (const event of settleCall(events, callId, outcome).slice(events.length)) {
+    journal.append(SYNC_STREAM, event, { id: event.id });
+    events.push(event);
+  }
+}
+
+/** A turn a person stopped: each call it left with no end is answered as stopped in OpenCode's transcript, so the next
+ *  turn's OpenCode starts past it and runs none (stoppedCalls). */
+export async function answerStoppedCalls(drive: Drive): Promise<void> {
+  const journal = new NativeJournal(drive);
+  const events = (await journal.read<unknown>(SYNC_STREAM)).map((r) => r.data).filter(isSyncEvent);
+  for (const { call, outcome } of stoppedCalls(drive, danglingCalls(events))) endCall(journal, events, call.callId, outcome);
+  await journal.flush();
+}
+
 /** The session's private directories, under its own directory. */
 export const PRIVATE_DIRS = ["home", "config", "data", "cache", "state", "tmp"] as const;
 /** OpenCode's agent for the session: its prompt is the session's instructions, and its only tools are the host's. */
@@ -368,12 +385,8 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     // the call and its result); each result is written into the transcript as OpenCode records a call's end, so
     // OpenCode starts on it with the call ended. A call with an intent is left to the recovery below, never run again.
     await resumeUnstartedCalls(ctx, bridge, danglingCalls(mirrored), async (call, outcome) => {
-      const settled = settleCall(mirrored, call.callId, outcome);
-      for (const event of settled.slice(mirrored.length)) {
-        journal.append(SYNC_STREAM, event, { id: event.id });
-        mirrored.push(event);
-        lastSeq = Math.max(lastSeq, event.seq);
-      }
+      endCall(journal, mirrored, call.callId, outcome);
+      lastSeq = Math.max(lastSeq, mirrored.at(-1)!.seq);
       await journal.flush();
     });
     const hooks: ModelProxyHooks = {
