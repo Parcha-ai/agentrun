@@ -2512,9 +2512,11 @@ export interface SignIns {
   /** Forgets the agent's live sign-in for the provider, in the one transaction a launch shares as its lock: when a running
    *  run holds `hash` in its sign_in_handed (or, with `heldUnreadable`, when any running run was handed a sign-in at all),
    *  the forget is refused (SignInHandedTo, naming the run) and nothing is written; otherwise the live row's sealed pointer
-   *  moves to a tombstone (every one kept) and the live row goes. SignInMissing when the agent has
-   *  no live sign-in for the provider. */
-  forget(agentId: string, provider: string, held: { hash?: string; heldUnreadable?: boolean }): Promise<SignInTombstoneRow>;
+   *  moves to a tombstone (every one kept) and the live row goes. With `settleMs` beside `hash` (the vendor's settle window,
+   *  on the store's clock as handedHolder's), a run that left running (ended or parked) less than that ago refuses it too
+   *  (SignInHandedTo.left), so the vendor's object is not deleted under a write-back still in flight. SignInMissing when
+   *  the agent has no live sign-in for the provider. */
+  forget(agentId: string, provider: string, held: { hash?: string; settleMs?: number; heldUnreadable?: boolean }): Promise<SignInTombstoneRow>;
   /** The id of a running run whose sign_in_handed holds `hash`, if one does; undefined otherwise. The check the runner
    *  makes before it serves a run's output, and forget makes before it removes a sign-in. With `settleMs` (a vendor's settle
    *  window, from the store clock or `at`), a run that left running (ended or parked) less than that ago also counts as
@@ -3130,13 +3132,18 @@ export class ActiveRuns extends Error {
   }
 }
 
-/** Forgetting a sign-in a running run was handed: refused, nothing written. `runId` is the run that holds it. */
+/** Forgetting a sign-in a running run was handed, or one that left running within the vendor's settle window (`left`):
+ *  refused, nothing written. `runId` is the run that holds it. */
 export class SignInHandedTo extends Error {
   readonly runId: string;
-  constructor(runId: string) {
-    super(`a running run (${runId}) was handed this sign-in, so it is not forgotten while that run runs`);
+  readonly left: boolean;
+  constructor(runId: string, left = false) {
+    super(left
+      ? `a run that has just ended or paused (${runId}) was handed this sign-in, so it is not forgotten until its browser's vendor has had time to save it`
+      : `a running run (${runId}) was handed this sign-in, so it is not forgotten while that run runs`);
     this.name = "SignInHandedTo";
     this.runId = runId;
+    this.left = left;
   }
 }
 

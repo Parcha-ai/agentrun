@@ -6,8 +6,9 @@
 //
 // Forgetting a sign-in moves its pointer into a sealed tombstone (every one kept, only to cut it from what a run it was
 // handed shows and from what its agent learned), and is refused while a running run holds the pointer's hash in its
-// sign_in_handed list. The forget is one store transaction, which is the per-agent lock a launch shares: the store's one
-// writer serializes it with the launch that writes sign_in_handed.
+// sign_in_handed list, and for the vendor's settle window (settleFor) after such a run ends or parks. The forget is one
+// store transaction, which is the per-agent lock a launch shares: the store's one writer serializes it with the launch
+// that writes sign_in_handed.
 import { createHash } from "node:crypto";
 import { PROVIDERS } from "@parcha/agentrun-computer";
 import { ApiError } from "./errors.js";
@@ -244,9 +245,10 @@ export type Forgotten = { provider: string; at_vendor: "deleted" | "not_deleted"
 
 /** Forgets the agent's live sign-in for the provider. In one store transaction (the lock a launch shares): refused with
  *  SignInHandedTo while a running run holds this pointer's hash in its sign_in_handed (or, when the pointer does not open,
- *  while any running run was handed a sign-in at all — any such run may hold it); otherwise the sealed pointer moves to a
- *  tombstone (every one kept) and the live row goes. The vendor's object is then deleted, best effort (what failed is
- *  said; this server no longer points to it either way). SignInMissing when the agent has no sign-in for the provider. */
+ *  while any running run was handed a sign-in at all — any such run may hold it), and for the vendor's settle window after
+ *  a run that holds the hash left running (settleFor: its write-back may still be in flight); otherwise the sealed
+ *  pointer moves to a tombstone (every one kept) and the live row goes. The vendor's object is then deleted, best effort
+ *  (what failed is said; this server no longer points to it either way). SignInMissing when the agent has no sign-in for the provider. */
 export async function forgetSignIn(
   store: SignInsStore,
   sealKey: Buffer,
@@ -258,9 +260,9 @@ export async function forgetSignIn(
   const row = await store.signIns.get(agentId, provider);
   if (!row) throw new SignInMissing(agentId, provider);
   const pointer = open(sealKey, agentId, provider, row.pointerSealed);
-  // The atomic hold check and move: a running run holding the hash (or, for a pointer that does not open, any handed run)
-  // refuses it, nothing written. Throws SignInHandedTo or SignInMissing.
-  await store.signIns.forget(agentId, provider, pointer === undefined ? { heldUnreadable: true } : { hash: pointerHash(pointer) });
+  // The atomic hold check and move: a run holding the hash, running or within the settle window of having left it (or, for
+  // a pointer that does not open, any handed running run), refuses it, nothing written. Throws SignInHandedTo or SignInMissing.
+  await store.signIns.forget(agentId, provider, forgetHold(provider, pointer));
   // Moved here and the live row gone: the vendor object is deleted best effort. A pointer that did not open cannot be.
   if (pointer === undefined) return { provider, at_vendor: "not_deleted", message: "its pointer does not open under this server's seal key, so its object could not be deleted at the vendor. This server no longer points to it." };
   const error = await vendors.remove(provider, pointer).then(() => undefined, (e: Error) => e);
@@ -292,6 +294,17 @@ export const SIGN_IN_VENDORS: readonly Vendor[] = PROVIDERS.filter((entry) => en
  *  writes a profile back after its saving session ends (Browserbase) has the next run save over that write-back in flight
  *  unless the lease outlasts it; one that has written it back by then declares 0. */
 const settleFor = (provider: string): number => PROVIDERS.find((entry) => entry.id === provider)?.profiles?.settleMs ?? 0;
+
+/** What the store's forget looks for before it moves the provider's pointer: a run handed its hash, running or within the
+ *  provider's settle window of having left it; for one that does not open, any running run handed a sign-in. */
+const forgetHold = (provider: string, pointer: string | undefined) =>
+  pointer === undefined ? { heldUnreadable: true } : { hash: pointerHash(pointer), settleMs: settleFor(provider) };
+
+/** The 409 of a forget of the sign-in named `key` that a run's hold refuses, in the words that fit that run. */
+const signInHeld = (key: string, { runId, left }: Pick<SignInHandedTo, "runId" | "left">) =>
+  new ApiError("sign_in_held", left
+    ? `The sign-in ${key} was handed to the run ${runId}, which has just ended or paused, and the browser's vendor may still be saving it: try again in a few seconds.`
+    : `The sign-in ${key} was handed to the run ${runId}, which is still going: forget it once that run ends.`, { details: { handed_to: runId } });
 
 /** A saved sign-in as GET /agents/{id} shows it (the v2 SignIn), never its pointer: its key, provider, state, holder and
  *  verified_at, and its one secret's metadata under `secret` (sign-ins-secrets.ts signInSecretMeta). */
@@ -343,7 +356,8 @@ export async function forgottenSignIns(store: SignInsStore, sealKey: Buffer, age
 }
 
 /** Forgets the agent's sign-in named `key`, across every provider that keeps it: each held check
- *  runs first, so one held refuses the whole forget (409 sign_in_held) and removes none; then each is moved to a tombstone
+ *  runs first, so one held (by a running run, or within its vendor's settle window after one)
+ *  refuses the whole forget (409 sign_in_held) and removes none; then each is moved to a tombstone
  *  and deleted at its vendor best effort. 404 when the agent has no sign-in named `key`. */
 export async function forgetSignInView(
   store: SignInsStore,
@@ -354,11 +368,15 @@ export async function forgetSignInView(
 ): Promise<{ key: string; removed: Array<{ provider: Vendor; at_vendor: "deleted" | "not_deleted"; message?: string }> }> {
   const named = (await store.signIns.list(agentId)).filter((row) => row.name === key);
   if (!named.length) throw new ApiError("not_found", `The agent ${agentId} has no sign-in ${key}.`);
-  // Check every provider's hold before removing any: a sign-in handed to a running run refuses the whole forget.
+  // Check every provider's hold before removing any: a sign-in handed to a running run, or to one
+  // that left running within the vendor's settle window, refuses the whole forget.
   for (const row of named) {
     const pointer = open(sealKey, agentId, row.provider, row.pointerSealed);
     const runId = pointer === undefined ? await store.signIns.handedAny() : await store.signIns.handedHolder(pointerHash(pointer));
-    if (runId) throw new ApiError("sign_in_held", `The sign-in ${key} was handed to the run ${runId}, which is still going: forget it once that run ends.`, { details: { handed_to: runId } });
+    if (runId) throw signInHeld(key, { runId, left: false });
+    const settleMs = settleFor(row.provider);
+    const leftId = pointer !== undefined && settleMs > 0 ? await store.signIns.handedHolder(pointerHash(pointer), { settleMs }) : undefined;
+    if (leftId) throw signInHeld(key, { runId: leftId, left: true });
   }
   const removed: Array<{ provider: Vendor; at_vendor: "deleted" | "not_deleted"; message?: string }> = [];
   for (const row of named) {
@@ -367,7 +385,7 @@ export async function forgetSignInView(
     } catch (error) {
       // A run grabbed it between the pre-check and the move (server and runner are separate processes): the store's forget
       // refused it atomically; map it to the same 409 the pre-check raises.
-      if (error instanceof SignInHandedTo) throw new ApiError("sign_in_held", `The sign-in ${key} was handed to the run ${error.runId}, which is still going: forget it once that run ends.`, { details: { handed_to: error.runId } });
+      if (error instanceof SignInHandedTo) throw signInHeld(key, error);
       throw error;
     }
   }
@@ -394,16 +412,18 @@ export function signInsOverStore(store: SignInsStore, sealKey: Buffer, vendors: 
      *  deleted at the vendor. Each live sign-in moves to a tombstone first (forgetSignIn's hold check; one forgotten
      *  meanwhile is passed by), and then every tombstone of the agent's, which stays until the agent's row goes, is
      *  deleted at its vendor (a 404 there is gone already). So a vendor delete that failed, or a stop after the move, is
-     *  done again by the next call. Throws `unavailable` naming each vendor that did not delete, the tombstones kept. A
-     *  tombstone whose pointer does not open under this server's seal key is passed by: no call of this server's can
-     *  delete its object. */
+     *  done again by the next call. A sign-in still held (a run that was handed it left running within its vendor's settle
+     *  window) stops it, `unavailable`, for the next call to do. Throws `unavailable` too naming each vendor that did not
+     *  delete, the tombstones kept. A tombstone whose pointer does not open under this server's seal key is passed by: no
+     *  call of this server's can delete its object. */
     forgetAll: async (agentId: string): Promise<void> => {
       for (const row of await store.signIns.list(agentId)) {
         checkParts(agentId, row.provider);
         const pointer = open(sealKey, agentId, row.provider, row.pointerSealed);
         try {
-          await store.signIns.forget(agentId, row.provider, pointer === undefined ? { heldUnreadable: true } : { hash: pointerHash(pointer) });
+          await store.signIns.forget(agentId, row.provider, forgetHold(row.provider, pointer));
         } catch (error) {
+          if (error instanceof SignInHandedTo) throw new ApiError("unavailable", signInHeld(row.name, error).message, { retry_after_ms: 5_000 });
           if (!(error instanceof SignInMissing)) throw error;
         }
       }
