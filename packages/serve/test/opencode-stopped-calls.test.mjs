@@ -60,9 +60,9 @@ function world(t, { calls = ["x"], gate = async () => "allow", call = async () =
     return session;
   };
   /** The first process: it sends a message and is lost once `there` resolves. */
-  w.lose = async (there) => {
+  w.lose = async (there, writer) => {
     const crash = new AbortController();
-    const session = await w.open({ signal: crash.signal });
+    const session = await w.open({ signal: crash.signal, writer });
     await session.send("go");
     await there;
     w.lost = true;
@@ -130,6 +130,26 @@ describe("a turn a person stopped, on the pinned OpenCode", { concurrency: 4 }, 
       assert.equal(read.get(call)?.length, 1, `${call} has one answer`);
       assert.match(JSON.stringify(read.get(call)), says);
     }
+  });
+
+  // Its result was recorded, and the process lost before OpenCode's own record of the call's end was.
+  test("a turn a person stopped with a call that had ended, OpenCode's transcript not saying so yet: the message's turn reads its result once, and it never runs again", { skip, timeout: 120_000 }, async (t) => {
+    const [there, reached] = signalled();
+    const w = world(t, { call: async () => "found it" });
+    let gone = false;
+    await w.lose(there, (one) => ({ ...one, append: async (records) => {
+      gone ||= records.some((record) => /opencode\.sync.*found it/.test(JSON.stringify(record)));
+      if (gone) throw (reached(), new Error("the process was lost"));
+      return one.append(records);
+    } }));
+    const [asked, gated, booked] = [w.asked, w.gated, w.booked.length];
+    const next = await w.open({ as: async () => "allow" });
+    assert.equal(next.state, "open_turn");
+    await next.settleOpenTurn({ stopped: true });
+    const read = await w.message(next);
+    assert.deepEqual([w.ran, w.gated - gated, w.asked - asked, w.booked.slice(booked)], [["x"], 0, 1, [0.125]]);
+    assert.deepEqual(read.map(([id, outputs]) => [id, outputs.length]), [["call_x", 1]]);
+    assert.match(JSON.stringify(read[0][1]), /found it/);
   });
 
   test("a turn that ended any other way: its held call runs once with the next message, as before", { skip, timeout: 120_000 }, async (t) => {
