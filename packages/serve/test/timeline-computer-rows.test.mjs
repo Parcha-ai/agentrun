@@ -2,8 +2,9 @@
 // without reading their words. One that says something was lost, or kept, never carries the field.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { timelineOf } from "../dist/timeline/index.js";
+import "../dist/workspace/index.js";
 import { computerReadyTells } from "../dist/workspace/computer-deps.js";
+import { timelineOf } from "../dist/timeline/index.js";
 import { custom, user } from "./timeline-lib-support.mjs";
 
 const at = Date.UTC(2026, 9, 15, 20, 15, 0);
