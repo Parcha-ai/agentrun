@@ -18,29 +18,33 @@ export const until = async (done, what, ms = 60_000) => {
   }
 };
 const frames = (events) => events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
-/** The call a step makes: the tool, by the name the program offers it under, and its input. */
-const callOf = (body, step) => {
-  const [name, input] = { read: [/read$/i, '{"path":"notes.md"}'], ask: [/ask_person$/i, '{"question":"Which one?"}'] }[step] ?? [];
-  return name && { name: (body.tools ?? []).flatMap((tool) => [tool, ...(tool.tools ?? [])]).map((tool) => tool.name).find((one) => name.test(one ?? "")), input };
-};
+/** The calls a step makes: "read", "ask", or a list of calls in one answer ("ask-1", "write-1", "read-1"), each tool by the
+ *  name the program offers it under, and its input. */
+const callsOf = (body, step) => (Array.isArray(step) ? step : step === "read" || step === "ask" ? [step] : []).map((one, k) => {
+  const [name, input] = one.startsWith("ask") ? [/ask_person$/i, { question: `Which ${one === "ask" ? "one" : one}?` }]
+    : one.startsWith("write") ? [/write$/i, { path: `${one}.md`, content: one }] : [/read$/i, { path: one === "read" ? "notes.md" : `${one}.md` }];
+  return { name: (body.tools ?? []).flatMap((tool) => [tool, ...(tool.tools ?? [])]).map((tool) => tool.name).find((given) => name.test(given ?? "")), input: JSON.stringify(input), id: `${k}` };
+});
 
 const anthropic = (body, n, step) => {
   const start = { type: "message_start", message: { id: `msg_${n}`, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, usage: { input_tokens: 10, output_tokens: 1 } } };
   if (step === "hold") return [start, { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }, { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Half" } }];
-  const call = callOf(body, step);
-  const [block, delta] = call ? [{ type: "tool_use", id: `toolu_${n}`, name: call.name, input: {} }, { type: "input_json_delta", partial_json: call.input }] : [{ type: "text", text: "" }, { type: "text_delta", text: "Answered." }];
-  return [start, { type: "content_block_start", index: 0, content_block: block }, { type: "content_block_delta", index: 0, delta }, { type: "content_block_stop", index: 0 }, { type: "message_delta", delta: { stop_reason: call ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } }, { type: "message_stop" }];
+  const calls = callsOf(body, step);
+  const blocks = calls.length ? calls.map((call) => [{ type: "tool_use", id: `toolu_${n}_${call.id}`, name: call.name, input: {} }, { type: "input_json_delta", partial_json: call.input }]) : [[{ type: "text", text: "" }, { type: "text_delta", text: "Answered." }]];
+  return [start, ...blocks.flatMap(([block, delta], index) => [{ type: "content_block_start", index, content_block: block }, { type: "content_block_delta", index, delta }, { type: "content_block_stop", index }]),
+    { type: "message_delta", delta: { stop_reason: calls.length ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } }, { type: "message_stop" }];
 };
 const responses = (body, n, step) => {
   const response = { id: `resp_${n}`, object: "response", created_at: 1, model: body.model, status: "in_progress", output: [] };
-  const call = callOf(body, step);
-  const item = call ? { type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: call.name, arguments: call.input, status: "completed" } : { type: "message", id: `m_${n}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: "Answered.", annotations: [] }] };
-  const open = [{ type: "response.created", response }, { type: "response.output_item.added", output_index: 0, item: item.type === "message" ? { ...item, content: [] } : { ...item, arguments: "" } }];
-  if (step === "hold") return [...open, { type: "response.content_part.added", item_id: item.id, output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } }, { type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: "Half" }];
-  return [...open, ...(item.type === "message" ? [{ type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: "Answered." }] : []), { type: "response.output_item.done", output_index: 0, item }, { type: "response.completed", response: { ...response, status: "completed", usage: { input_tokens: 10, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 15 } } }];
+  const calls = callsOf(body, step);
+  const items = calls.length ? calls.map((call) => ({ type: "function_call", id: `fc_${n}_${call.id}`, call_id: `call_${n}_${call.id}`, name: call.name, arguments: call.input, status: "completed" })) : [{ type: "message", id: `m_${n}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: "Answered.", annotations: [] }] }];
+  const added = (item, output_index) => ({ type: "response.output_item.added", output_index, item: item.type === "message" ? { ...item, content: [] } : { ...item, arguments: "" } });
+  if (step === "hold") return [{ type: "response.created", response }, added(items[0], 0), { type: "response.content_part.added", item_id: items[0].id, output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } }, { type: "response.output_text.delta", item_id: items[0].id, output_index: 0, content_index: 0, delta: "Half" }];
+  return [{ type: "response.created", response }, ...items.flatMap((item, output_index) => [added(item, output_index), ...(item.type === "message" ? [{ type: "response.output_text.delta", item_id: item.id, output_index, content_index: 0, delta: "Answered." }] : []), { type: "response.output_item.done", output_index, item }]),
+    { type: "response.completed", response: { ...response, status: "completed", output: items, usage: { input_tokens: 10, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 15 } } }];
 };
 
-/** The model: `steps[n]` is what request n gets ("silent", "hold", "read", "ask", "fail", "break", else an answer), the first one once `go` is called.
+/** The model: `steps[n]` is what request n gets ("silent", "hold", "read", "ask", "fail", "break", a list of calls, else an answer), the first one once `go` is called.
  *  After `answerAll` every request is answered, so a step the Stop came before never holds the next turn. */
 export async function model(t, steps) {
   const seen = [];

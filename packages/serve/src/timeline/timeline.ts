@@ -126,7 +126,7 @@ export type MediaJobRow = {
 };
 
 /** A pi conversation entry as stored: `pi.assistant`, `pi.tool-result`, a host's own kind. */
-export type EntryLike = { kind: string; id?: number; conversationId?: number; model?: readonly Obj[]; data?: unknown; /** A call the loop's record kept, shaped as a model's answer (store-reads/journal.ts piShaped): shown as one, never a model request. */ recordedCall?: true; /** The call of the harness's own a recorded call ran inside (CallStartData.parent: Codex's code-mode `exec`). */ parentCall?: string; /** A recorded call that started a sub-agent, and its result: its conversation, whose rows are under the call from its start. It is no step of the turn it stands in. */ spawns?: number };
+export type EntryLike = { /** The request whose answer holds a call the loop's record kept: its calls are one round. */ recordedRound?: number; kind: string; id?: number; conversationId?: number; model?: readonly Obj[]; data?: unknown; /** A call the loop's record kept, shaped as a model's answer (store-reads/journal.ts piShaped): shown as one, never a model request. */ recordedCall?: true; /** The call of the harness's own a recorded call ran inside (CallStartData.parent: Codex's code-mode `exec`). */ parentCall?: string; /** A recorded call that started a sub-agent, and its result: its conversation, whose rows are under the call from its start. It is no step of the turn it stands in. */ spawns?: number };
 /** The call a nested call (the kernel's NestedCalls: a script's, tools_call's) was made in, read off its id
  *  (`<callId>/<key>`); undefined for a call the model made itself. */
 export const nestingCallOf = (callId: string): string | undefined => {
@@ -959,9 +959,12 @@ function createProjector(options: TimelineOptions) {
   // `conversation:id`: the call, when it comes, takes its result and is done.
   const early = new Map<string, { row: TimelineEvent; view: ToolResultView; shown: ToolResultView }>();
   const previous = new Map<number, string>();
-  // Whether every tool of the conversation's latest round ends the turn, or a turn's end (TURN_END) came after it: then
-  // the turn is over, and what comes next is the person's next message, not a steer.
+  // Whether a tool of the conversation's latest round ended the turn, or a turn's end (TURN_END) came after it: then
+  // the turn is over, and what comes next is the person's next message, not a steer. `endedRound`: that tool's round.
   const ended = new Map<number, boolean>();
+  const endedRound = new Map<number, number>();
+  // The round of the calls the loop's record kept, by `conversation:request`: its first call's entry.
+  const recordedRounds = new Map<string, number>();
   // Conversations whose turn an abort cut since their latest tool round (a stop, a cancel): an aborted tool, or a model
   // request that had left and was aborted. That turn is over too, so the next message comes in a new turn, never a steer.
   const cutTurns = new Set<number>();
@@ -1270,7 +1273,9 @@ function createProjector(options: TimelineOptions) {
       const tool = str(data?.tool) ?? "a tool";
       add(make("phase", conv, base, { summary: `Not metered: ${tool} has no price set, so it is outside the run's cost`, tool_name: tool, tool_use_id: str(data?.call) ?? null }));
     } else if ((metered === "answer" || metered === "call" || metered === "continued") && message) {
-      const round = metered === "continued" && answers.has(conv) ? answers.get(conv) : entry.id;
+      const asked = entry.recordedRound === undefined ? undefined : `${conv}:${entry.recordedRound}`;
+      const round = metered === "continued" && answers.has(conv) ? answers.get(conv) : asked === undefined ? entry.id : (recordedRounds.get(asked) ?? entry.id);
+      if (asked !== undefined && round !== undefined) recordedRounds.set(asked, round);
       if (metered !== "continued") answers.set(conv, entry.id);
       if (message.stopReason === "error") {
         // A ChatGPT plan's limit reached, a request stopped for its provider's silence, one whose model its provider
@@ -1361,7 +1366,12 @@ function createProjector(options: TimelineOptions) {
       const view = viewOf(message);
       const shown = shownOf(name, view);
       // A call that failed ended nothing: the agent goes on after it, so a message then is still a steer.
-      if (entry.spawns === undefined) ended.set(conv, (previous.get(conv) !== "pi.tool-result" || ended.get(conv) === true) && endsTurn(name) && !view.isError);
+      // One that ended the turn ended it for its whole round, whichever of the round's calls came first.
+      if (entry.spawns === undefined) {
+        const ends = endsTurn(name) && !view.isError;
+        if (ends && call?.round !== undefined) endedRound.set(conv, call.round);
+        ended.set(conv, ends || (ended.get(conv) === true && call?.round !== undefined && endedRound.get(conv) === call.round));
+      }
       // One an abort cut did end the turn. A round's results come in as its calls end, so one that ended before the abort
       // comes first and never clears it.
       if (abortedCall(entry)) cutTurns.add(conv);
@@ -1652,17 +1662,27 @@ export async function timelineOfYielding(entries: readonly EntryLike[], options:
   return usage ? [...projector.rows(), usage] : [...projector.rows()];
 }
 
-/** The id of the call a run's turn ended waiting on a person by, or undefined: its last meaningful row is a successful tool
- *  result for a tool that ends its turn (registerTurnEnding — ask_person is serve's). This is the one rule the view reads a
- *  run `input_required` on a question by (the waiting row withAsks appends sits right after this same result), so the
+/** Whether two rows are of one round: one answer's calls, in one conversation. */
+export const sameRound = (a: Pick<TimelineEvent, "round" | "conversation_id">, b: Pick<TimelineEvent, "round" | "conversation_id">): boolean =>
+  a.round !== undefined && a.round === b.round && a.conversation_id === b.conversation_id;
+
+/** The id of the call a run's turn ended waiting on a person by, or undefined: its last meaningful row is a tool result
+ *  whose round holds a successful one for a tool that ends its turn (registerTurnEnding — ask_person is serve's), with
+ *  every call of the round answered. The round's last such call is the one named. This is the one rule the view reads a
+ *  run `input_required` on a question by (the waiting rows withAsks adds sit right after that round), so the
  *  runner's loop parks on exactly the turn ends the view would call waiting, and the two can never disagree; the id is the
  *  call the park entry names. Truthy when it waits, undefined when it does not. */
 export function endedOnTurnEndingTool(entries: readonly EntryLike[]): string | undefined {
+  // Not settled: a call of the round with no result yet is one the turn still waits for.
+  const rows = timelineOf(entries, { settled: false });
   // A person's own command (isPersonShellRow) is no step of the turn's: one run after the turn ended on a person's
   // question leaves it ended there, its question still the person's to answer.
-  const last = timelineOf(entries, { settled: true }).findLast((row) => row.kind !== "usage" && row.kind !== "phase" && !isPersonShellRow(row));
-  if (last?.kind !== "tool_result" || last.tool_name === null || last.tool_status !== "success" || !endsTurn(last.tool_name)) return undefined;
-  return last.tool_use_id ?? undefined;
+  const last = rows.findLast((row) => row.kind !== "usage" && row.kind !== "phase" && !isPersonShellRow(row));
+  if (last?.kind !== "tool_result") return undefined;
+  const round = rows.filter((row) => row === last || sameRound(row, last));
+  const answered = new Set(round.flatMap((row) => (row.kind === "tool_result" && row.tool_use_id ? [row.tool_use_id] : [])));
+  if (round.some((row) => row.kind === "tool_use" && row.tool_use_id && !answered.has(row.tool_use_id))) return undefined;
+  return round.findLast((row) => row.kind === "tool_result" && row.tool_name !== null && row.tool_status === "success" && endsTurn(row.tool_name))?.tool_use_id ?? undefined;
 }
 
 /** A workflow's decision receipt as its run's store keeps it (workflow/decisions.ts's DecisionRow): the fields

@@ -7,7 +7,7 @@ import { inspect } from "node:util";
 import { visitRows } from "../rows.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { EntryLike, SideSpend, TimelineEvent, TimelineOptions } from "../timeline/index.js";
-import { CALL_ENDED_WITH_RUN, CALL_REFUSED, CALL_RESULT_CHARS, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, MODEL_REQUEST_UNSENT, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
+import { CALL_ENDED_WITH_RUN, CALL_REFUSED, CALL_RESULT_CHARS, CAPS, endedOnTurnEndingTool, endsTurn, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, MODEL_REQUEST_UNSENT, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
@@ -148,7 +148,7 @@ export function piShaped(entries: readonly EntryLike[]): EntryLike[] {
     }
     // A call: shown as a model's call, never counted as a model request (the booking counts those: bookedUsage).
     if (entry.kind === KINDS.callStart) {
-      return { ...entry, kind: "pi.assistant", recordedCall: true, ...(typeof data.parent === "string" ? { parentCall: data.parent } : {}), model: [{ role: "assistant", stopReason: "tool_use", content: [{ type: "toolCall", id: String(data.callId ?? ""), name: String(data.tool ?? "tool"), arguments: data.input ?? {} }], ...timestamp }] };
+      return { ...entry, kind: "pi.assistant", recordedCall: true, ...(typeof data.request === "number" ? { recordedRound: data.request } : {}), ...(typeof data.parent === "string" ? { parentCall: data.parent } : {}), model: [{ role: "assistant", stopReason: "tool_use", content: [{ type: "toolCall", id: String(data.callId ?? ""), name: String(data.tool ?? "tool"), arguments: data.input ?? {} }], ...timestamp }] };
     }
     if (entry.kind === KINDS.callEnd) {
       // A call that did not finish done is an error result, as a failed pi tool call is; its output is the result's text. One
@@ -243,6 +243,19 @@ export const isCliRecord = (entries: readonly EntryLike[]): boolean =>
  *  loop parks a CLI run on exactly the question the view calls waiting, as it does a pi run.
  *  A sub-agent that starts or rests after the question is no step of that turn's. */
 export const turnEndedOnAsk = (entries: readonly EntryLike[]): string | undefined => endedOnTurnEndingTool(isCliRecord(entries) ? piShaped(entries.filter((entry) => entry.kind !== KINDS.child)) : entries);
+
+/** The question a CLI's open turn already asked, by its call, or undefined: a successful turn-ending call of the program's
+ *  last main request, with nothing said by the model or the person after it. The turn's next main request is where the
+ *  loop cuts it (TurnCut), also in the claim that takes the turn over. */
+export function askedInOpenTurn(entries: readonly EntryLike[]): string | undefined {
+  const starts = entries.filter((entry) => entry.kind === KINDS.callStart).map((entry) => entry.data as { callId: string; tool: string; request?: number });
+  const last = starts.findLast((start) => start.request !== undefined)?.request;
+  if (last === undefined) return undefined;
+  const asks = new Set(starts.filter((start) => start.request === last && endsTurn(start.tool)).map((start) => start.callId));
+  const at = entries.findLastIndex((entry) => entry.kind === KINDS.callEnd && asks.has((entry.data as { callId: string }).callId) && (entry.data as { status?: string }).status === "done");
+  if (at < 0 || entries.slice(at + 1).some((entry) => entry.kind === KINDS.message)) return undefined;
+  return (entries[at]!.data as { callId: string }).callId;
+}
 
 /** A path as a run's rows name it, for a harness working in `cwd`: one under `cwd` by its name there (`hello.md`), any
  *  other as given. */
