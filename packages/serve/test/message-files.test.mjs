@@ -14,6 +14,7 @@ import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { agent, client, FAUX, follow, runDir, serve as serveOff, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
+import { observed, queue, recorder, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { saveArchilSettings } = await import("../dist/archil-settings.js");
@@ -21,6 +22,9 @@ const { ApiError } = await import("../dist/errors.js");
 const { MAX_FILES_PER_RUN, Uploads, uploadTestHooks } = await import("../dist/uploads.js");
 const { messageFileIds, placeMessageFiles, runnerMessageFiles } = await import("../dist/runner/message-files.js");
 const { workspaceAt } = await import("../dist/workspace/index.js");
+const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+const { sendCommand } = await import("../dist/runner/commands.js");
+const { startRunner } = await import("../dist/runner/runner.js");
 
 const quiet = () => {};
 const soon = () => new Promise((resolve) => setTimeout(resolve, 50));
@@ -511,4 +515,39 @@ test("a completed run opened by a message whose file went asks no model and is a
   assert.equal(notedRequests(noted).length, asked, "no request");
   assert.equal(await cost(), spent);
   assert.equal((await store.commands(runId, 0)).filter((row) => row.takenAt === null).length, 0, "nothing left to do");
+});
+
+test("a harness module whose spec cannot place files: a message with files is refused in words for its sender, and none of it reaches the agent", async (t) => {
+  const opened = await stores({ runners: 1 });
+  await queue(opened.server, "run-1");
+  const sent = [];
+  let end;
+  const ended = new Promise((resolve) => (end = resolve));
+  const adapter = {
+    id: "takes-steers", check: () => [],
+    async open() {
+      let state = "new";
+      return {
+        get state() { return state; },
+        async send(text) { state = "running"; sent.push(text); },
+        async steer(text) { sent.push(text); return "steered"; },
+        turnEnd: () => ended,
+        async recover() {}, async settleOpenTurn() {}, async interrupt() {}, async close() {},
+      };
+    },
+  };
+  // As a module written before messages brought files: no `messageFiles`.
+  const createLoop = createAdapterLoop(() => ({
+    adapter, session: { key: "root", label: "root", system: [], tools: [], context: "fresh" }, input: "Find it.",
+    runCap: { capUsd: () => undefined, modelOf: () => undefined }, hooks: { beforeIntent: async () => {}, beforeResult: async () => {} },
+  }));
+  const runner = startRunner({ store: observed(opened.runners[0], recorder()), createLoop, name: "runner-a", ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 });
+  t.after(() => { end({ status: "completed" }); return runner.close(); });
+  await until(() => sent.length === 1, "the run's turn", 10_000);
+  const row = await sendCommand(opened.server, "run-1", { kind: "steer", body: { text: "Read this.", message_id: "01a2b0c5-7e2c-7000-b298-4b98f8653470", file_ids: ["file-1"] } });
+  const answered = await until(async () => (await opened.server.commands("run-1", row.id - 1)).find((one) => one.id === row.id && one.takenAt !== null), "the message answered", 10_000);
+  assert.equal(answered.refused, "this run cannot take files with a message");
+  end({ status: "completed" });
+  await until(async () => (await opened.server.runs.get("run-1")).state === "ended", "the run ended", 10_000);
+  assert.deepEqual(sent, ["Find it."], "the agent was handed its input alone, in one turn");
 });
