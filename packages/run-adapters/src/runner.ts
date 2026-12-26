@@ -10,7 +10,7 @@ import { Compile } from "typebox/compile";
 import { submitParameters } from "@parcha/agentrun-dsl";
 import { HarnessRunError, SessionFenced, TurnParked } from "./errors.js";
 import { amendment, overHold } from "./kernel/cap/ledger.js";
-import { evidenceOf, limitsOf, pricedReceipt, reportedTurns, wasAmended, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
+import { evidenceOf, limitsOf, pricedReceipt, priceParts, reportedTurns, wasAmended, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
 import { bookRequest, type Ended, type InputRead, inputReadOf, type InputSize, stoppedInputOf } from "./booking.js";
 import { CACHE_WARM_MS } from "./host/overhead.js";
 import type { AdapterEvent, AgentAdapter, CapCut, CapCutAgain, HarnessEvent, HostTool, JsonValue, ModelPort, ModelRequest, ModelTicket, ModelUsage, NodeRequest, NoteRequest, OutputShare, SessionRecord, SessionSpec, SessionStore, SessionWriter } from "./types.js";
@@ -1403,12 +1403,13 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         // The rate calculation may be a callback across the runner channel.
         // A priced receipt's evidence (its quote's listed rate, unit and units) goes with its ceiling, as the receipt keeps it;
         // the limits its report is priced within (ReceiptLimits) go with any receipt that names them.
-        const amount = await price(data.awaitingCharge.unitUsd, undefined, priced ? ceiling : undefined, priced ? evidenceOf(data.awaitingCharge) : undefined, limitsOf(data.awaitingCharge));
+        const { usd: amount, billedUsd } = priceParts(await price(data.awaitingCharge.unitUsd, undefined, priced ? ceiling : undefined, priced ? evidenceOf(data.awaitingCharge) : undefined, limitsOf(data.awaitingCharge)));
         if (priced && !(typeof amount === "number" && amount < ceiling)) return;
         const report = amendment(data.awaitingCharge.key, key, amount ?? NaN, previous);
         if (!report) return;
         const { usd } = report;
-        const update = { kind: "runner.charge", data: { turn, key, ...report } };
+        // The provider's own figure stays in this record alone, where it counts at less: no reader sums it.
+        const update = { kind: "runner.charge", data: { turn, key, ...report, ...(billedUsd === undefined ? {} : { billedUsd }) } };
         await append([update]);
         if (priced) {
           // Counted at its charge until now: the spend moves by what the report took off it.

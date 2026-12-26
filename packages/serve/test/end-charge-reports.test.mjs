@@ -63,7 +63,7 @@ async function usage(store, clock, final) {
 
 // A host call has outlived the session's interrupt. Its report is already in the
 // cap, but the price callback across the runner channel hasn't returned yet.
-async function stopDuringReport(t, { live = true, drainReports = drainReportsFor(live ? { live_usage_v1: true } : undefined), by = "mcp", order = "late" } = {}) {
+async function stopDuringReport(t, { live = true, drainReports = drainReportsFor(live ? { live_usage_v1: true } : undefined), by = "mcp", order = "late", billedUsd } = {}) {
   const { store, clock } = await queued(t, live);
   const collecting = Promise.withResolvers(), price = Promise.withResolvers(), interrupted = Promise.withResolvers();
   const events = [];
@@ -108,7 +108,7 @@ async function stopDuringReport(t, { live = true, drainReports = drainReportsFor
       async endCheckout() {
         events.push("checkout");
         // A full tick after the session has stopped, past the synchronous end path.
-        if (order === "late" || order === "write" || order === "queued") setImmediate(() => price.resolve(1.5));
+        if (order === "late" || order === "write" || order === "queued") setImmediate(() => price.resolve(billedUsd === undefined ? 1.5 : { usd: 1.5, billedUsd }));
         if (order === "failed") setImmediate(() => price.reject(new Error("report unavailable")));
       },
       async endPatch() {
@@ -182,6 +182,7 @@ async function stopDuringReport(t, { live = true, drainReports = drainReportsFor
   if (order === "write") await assert.rejects(amended, /charge refused/);
   const entries = await records(store);
   assert.equal(entries.filter(e => e.kind === "runner.charge").length, Number(billed));
+  if (billed) assert.equal(entries.find(e => e.kind === "runner.charge").data.billedUsd, billedUsd);
   const lines = await usage(store, clock, live ? billed : undefined);
   assert.equal(lines.length, 1);
   assert.equal(lines[0].usd, billed ? 1.5 : null);
@@ -193,6 +194,8 @@ for (const by of ["mcp", "fal"]) {
   test("stop waits for an accepted " + by + " price before reading cost and staging the end",
     { timeout: 30_000 }, t => stopDuringReport(t, { by }));
 }
+test("a report that lands after the stop at less than its provider's figure ends the run at the counted one, both kept",
+  { timeout: 30_000 }, t => stopDuringReport(t, { by: "fal", billedUsd: 12.5 }));
 test("a stop drains both reports already queued on the runner ledger", { timeout: 30_000 },
   t => stopDuringReport(t, { order: "queued" }));
 test("a charge already written before stop is billed once", t => stopDuringReport(t, { order: "early" }));
