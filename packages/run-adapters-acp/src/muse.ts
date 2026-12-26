@@ -53,6 +53,8 @@ export function museSettings(options: { model: string; baseUrl: string; server: 
     tui: { feedback_enabled: false },
     tools: { web_search: { mode: "off" }, web_fetch: { enabled: false } },
     contributor_mode_enabled: false,
+    // Its bundled skills: a run has no tool that loads one, so its model is not told of them.
+    skills: { activation: { default: "off" } },
     run: { toolset: [`mcp__${server}__*`], reminder_observers: Object.fromEntries(MUSE_REMINDERS.map((name) => [name, { enabled: false }])) },
   }, null, 2)}\n`;
 }
