@@ -2618,6 +2618,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let inputTokensMax = initial.inputTokensMax;
     /** What set the input bound: its bytes, the provider's count, the local count, or an earlier billed request. */
     let boundBy: "bytes" | "count" | "local" | "earlier" = "bytes";
+    /** The local count, when one was taken, whatever then set the bound: for the input bound's log line. */
+    let localCount: number | undefined;
     // The check's verdict, before anything of the credential's (above).
     if (admitted !== undefined && !(await admitted)) return refuse(res, 403, NOT_THE_SESSION, req);
     // The provider's credential and its headers come before the runner is asked: a request that could not be sent is
@@ -2713,6 +2715,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     if (counted === undefined && !route.free && inputTokensMax !== undefined && policy.countInputLocally) {
       const local = await localInputOf(policy, body, say, policy.sealedIn ? sealed.of : undefined);
       if (res.destroyed) return;
+      localCount = local;
       if (local !== undefined && inputTokensMax !== undefined && local < inputTokensMax) {
         inputTokensMax = local;
         boundBy = "local";
@@ -3392,7 +3395,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // billed, numbers only, so a session's log shows the bound never under the bill.
       if (ownIndex !== undefined && policy.inputAfter && !unread && Number.isSafeInteger(billedInput) && billedInput > 0 && inputTokensMax !== undefined) {
         const parts = Object.entries(afterParts ?? {}).filter(([, value]) => typeof value === "number" && Number.isFinite(value));
-        say(`model proxy (${policy.id}): input bound`, { request: ownIndex, bound: inputTokensMax, by: boundBy, billed: billedInput, ...Object.fromEntries(parts) });
+        // The local count of the body as sent: with a note's bytes where the request carried one, as its bound has them.
+        const noted = plainPair && inputTokensMaxWithoutNote !== undefined ? inputTokensMax - inputTokensMaxWithoutNote : 0;
+        say(`model proxy (${policy.id}): input bound`, { request: ownIndex, bound: inputTokensMax, by: boundBy, billed: billedInput, ...(localCount === undefined ? {} : { local: localCount + noted }), ...Object.fromEntries(parts) });
       }
       // The turn's facts, from an answer that reached its client whole: its input as billed (else the request's bound, the
       // provider's or the local count), its output, and its calls (a whole JSON body's read from it whole).

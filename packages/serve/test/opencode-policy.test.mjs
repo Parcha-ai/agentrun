@@ -283,3 +283,19 @@ test("a request that carries the one before it whole is expected to read what th
   await send(p.url, RECORDED_PLAIN);
   assert.equal(asked[3].inputTokensCached, undefined, "an answer that reported no cache: none, whatever its prompt");
 });
+
+test("a carried reasoning item counts at the output of the answer that made it, not at its bytes", async (t) => {
+  const body = { ...RECORDED_PLAIN, model: "gpt-6.1-sol" };
+  const item = { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "gAAAAABo".repeat(1_000) };
+  const events = [{ type: "response.output_item.done", item }, { type: "response.completed", response: { usage: { input_tokens: 500_000, output_tokens: 250 } } }];
+  const asked = [];
+  const p = await startModelProxy({
+    policy: openCodePolicy({ model: body.model, tools: toolsOf(body) }), model: body.model, origin: "https://provider.invalid", credential: () => "provider-secret", price: () => 0.001, log: () => {},
+    hooks: { beforeRequest: async (r) => { asked.push(r); return { turn: 1 }; }, afterRequest: async () => {} },
+    fetch: async () => new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } }),
+  }, KEY);
+  t.after(() => p.close());
+  // Asked before any answer made it, then after: the same request.
+  for (let i = 0; i < 2; i += 1) assert.equal((await send(p.url, { ...body, input: [...body.input, item] })).status, 200);
+  assert.equal(asked[0].inputTokensMax - asked[1].inputTokensMax, item.encrypted_content.length - 250);
+});

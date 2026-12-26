@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
-import { imageInputOf, imageTokens, LOCAL_COUNT_MARGIN, messagesLocalInputTokens, o200kModel, o200kTokens, responsesLocalInputTokens, lastObjectOf, responsesSealedIn, startModelProxy } from '@parcha/agentrun-kernel/host';
+import { imageInputOf, imageTokens, LOCAL_COUNT_MARGIN, messagesLocalInputTokens, o200kModel, o200kTokens, responsesLocalInputTokens, lastObjectOf, responsesInputAfter, responsesSealedIn, startModelProxy } from '@parcha/agentrun-kernel/host';
 
 const MODEL = 'gpt-6.1-sol';
 const bytes = (value) => Buffer.byteLength(value, 'utf8');
@@ -272,32 +272,38 @@ const reasoningItem = (content, i = 0) => ({ type: 'reasoning', id: `rs_${i}`, s
 const user = message(words(2_000)).input[0];
 /** A session through one proxy: `answer` asks `input` and has the provider answer with `items` and `output` tokens (none:
  *  no usage); `held` asks `input` and gives the input bound the cap was asked to hold. */
-async function sealedSession(t) {
+async function sealedSession(t, { policy = {}, ...host } = {}) {
   const asked = [];
   let next = { items: [] };
   const p = await startModelProxy({
     policy: policyOf({
       sealedIn: responsesSealedIn,
       usageOf: (text) => { const usage = lastObjectOf(text, 'usage'); return usage && { input: usage.input_tokens, output: usage.output_tokens, cacheRead: 0 }; },
+      ...policy,
     }),
-    model: MODEL, origin: 'https://gateway.example/openai', credential: () => 'provider-secret', log: () => {},
-    hooks: { beforeRequest: async (r) => { asked.push(r); }, afterRequest: async () => {} },
+    model: MODEL, origin: 'https://gateway.example/openai', credential: () => 'provider-secret', log: host.log ?? (() => {}),
+    hooks: { beforeRequest: async (r) => { asked.push(r); }, afterRequest: async () => {}, ...(host.note ? { note: host.note } : {}) },
     fetch: async () => {
       const events = next.items.map((item) => ({ type: 'response.output_item.done', item }));
       events.push({ type: 'response.completed', response: next.output === undefined ? {} : { usage: { input_tokens: next.input ?? 500_000, output_tokens: next.output } } });
-      return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      const stream = (some) => some.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
+      // A broken-off answer: its items, then the connection fails before its end.
+      let sent = false;
+      const body = !next.broken ? stream(events) : new ReadableStream({ pull(controller) { if (sent) return controller.error(new Error('reset')); sent = true; controller.enqueue(new TextEncoder().encode(stream(events.slice(0, -1)))); } });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
     },
   }, KEY);
   t.after(() => p.close());
-  const answer = async (input, items = [], output, billed) => {
-    next = { items, output, input: billed };
-    await (await fetch(new URL('/v1/responses', p.url), { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify({ model: MODEL, input }) })).text();
+  const answer = async (input, items = [], output, billed, { broken, ...fields } = {}) => {
+    next = { items, output, input: billed, broken };
+    // A broken-off answer fails at the client too.
+    await fetch(new URL('/v1/responses', p.url), { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify({ model: MODEL, input, ...fields }) }).then((sent) => sent.text()).catch(() => {});
     return asked.at(-1).inputTokensMax;
   };
-  return { answer, held: (input) => answer(input) };
+  return { answer, held: (input, fields) => answer(input, [], undefined, undefined, fields) };
 }
 /** The count of `input` with each sealed content left out: what a row adds its sealed figures to. */
-const unsealed = (input) => responsesLocalInputTokens({ model: MODEL, input: input.map((item) => ('encrypted_content' in item ? { ...item, encrypted_content: '' } : item)) });
+const unsealed = (input, fields) => responsesLocalInputTokens({ model: MODEL, input: input.map((item) => ('encrypted_content' in item ? { ...item, encrypted_content: '' } : item)), ...fields });
 
 test("the items of one answer count at its output tokens: each alone at the whole figure, together at it once, never past their bytes", async (t) => {
   const { answer, held } = await sealedSession(t);
@@ -346,4 +352,59 @@ test("a long conversation with no earlier bill to read is bounded at or above wh
   const bound = await held(input);
   assert.ok(bound >= billed, `${bound} under the bill, ${billed}`);
   assert.ok(bound < billed * 1.35, `${bound} of ${billed} billed`);
+});
+
+test("two conversations through one proxy: each sealed item counts at its own answer's output, whatever came between", async (t) => {
+  const { answer, held } = await sealedSession(t);
+  const other = message(words(3_000)).input[0];
+  const [a1, b1, a2, b2] = [1, 2, 3, 4].map((i) => reasoningItem(sealedText(), i));
+  await answer([user], [a1], 100);
+  await answer([other], [b1], 200);
+  await answer([user, a1], [a2], 400);
+  await answer([other, b1], [b2], 800);
+  for (const [input, figure] of [[[user, a1, a2], 500], [[other, b1, b2], 1_000], [[user, b2, a1], 900]]) {
+    assert.equal(await held(input), await unsealed(input) + figure, input.slice(1).map((item) => item.id).join(' '));
+  }
+});
+
+test("a sealed item counts at its bytes after a proxy restart, and from an answer that was broken off", async (t) => {
+  const first = await sealedSession(t);
+  const [kept, lost] = [reasoningItem(sealedText(), 1), reasoningItem(sealedText(), 2)];
+  await first.answer([user], [kept], 300);
+  await first.answer([user], [lost], 300, undefined, { broken: true });
+  assert.equal(await first.held([user, kept]), await unsealed([user, kept]) + 300);
+  assert.equal(await first.held([user, lost]), await unsealed([user, lost]) + 4_000);
+  const restarted = await sealedSession(t);
+  assert.equal(await restarted.held([user, kept]), await unsealed([user, kept]) + 4_000);
+});
+
+test("a sealed item still counts at its answer's output when the tool list changes in between", async (t) => {
+  const { answer, held } = await sealedSession(t);
+  const tool = (name) => ({ type: 'function', name, parameters: { type: 'object' } });
+  const item = reasoningItem(sealedText(), 1);
+  await answer([user], [item], 300, undefined, { tools: [tool('read'), tool('write')] });
+  const fields = { tools: [tool('read')] };
+  assert.equal(await held([user, item], fields), await unsealed([user, item], fields) + 300);
+});
+
+test("the input bound's log line says the local count beside the bound and the bill, with a note's bytes where one went", async (t) => {
+  const lines = [];
+  const notes = [undefined, undefined, 'Wrap up.'];
+  const { answer } = await sealedSession(t, {
+    policy: { inputAfter: responsesInputAfter, addNote: (body, note) => ({ ...body, input: [...body.input, { type: 'message', role: 'developer', content: note }] }) },
+    log: (text, detail) => { if (text.endsWith('input bound')) lines.push(detail); },
+    note: () => notes.shift(),
+  });
+  const item = reasoningItem(sealedText(200), 1);
+  await answer([user], [item], 100, 1_000);
+  const second = [user, item];
+  const bound = await answer(second, [], 10, 1_100);
+  const local = await unsealed(second) + 100;
+  assert.ok(bound < local, `${bound} from the earlier bill, ${local} counted`);
+  assert.deepEqual(lines[1], { request: 2, bound, by: 'earlier', billed: 1_100, local });
+  const noted = await answer(second, [], 10, 1_100);
+  const note = lines[2].local - local;
+  assert.ok(note > 0, 'the note is in the local figure');
+  // Its bound: the bill before it, the two bytes of no items added, the request's margin, and the same note's bytes.
+  assert.deepEqual([lines[2].bound, noted], [1_100 + 2 + LOCAL_COUNT_MARGIN.perRequest + note, lines[2].bound]);
 });
