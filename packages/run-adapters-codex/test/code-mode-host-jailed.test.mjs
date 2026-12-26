@@ -24,6 +24,7 @@ import { after, test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { findCodex } from '../dist/binary.js';
+import { childless } from '../dist/host/childless.js';
 import { CODE_MODE_HOST_WRAPPER, HOST_JAIL_FLAGS, HOST_PATH_ENV } from '../dist/host-jail.js';
 import { LOST_SCRIPT } from '../dist/scripts.js';
 import { trustedCodex } from './trusted-codex.mjs';
@@ -232,6 +233,55 @@ test('under the jail, a script past the memory limit is lost alone and told to t
   assert.match(told('call_3'), /^Script completed\b/);
   assert.deepEqual(hosts.map(({ q, stays }) => ({ q, stays })), [{ q: 'before', stays: true }, { q: 'after', stays: true }]);
   assert.notEqual(hosts[1].pid, hosts[0].pid, 'the lost script took its host along: the later script has one of its own');
+});
+
+test('under the jail, a host that runs is never taken for gone, and one that was killed is', { skip, timeout: 180_000 }, async () => {
+  const { codex, real } = jailedPackage();
+  let looked;
+  // The model answers only once both looks are done: Codex, whose child is looked for, runs until then.
+  const done = Promise.withResolvers();
+  const lookup = {
+    name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe',
+    call: async () => {
+      const pid = pidOf(real);
+      const parent = pid === undefined ? undefined : statOf(pid).ppid;
+      looked = { host: pid !== undefined, parentExe: parent && link(`/proc/${parent}/exe`) };
+      if (parent === undefined) {
+        done.resolve();
+        return { text: 'found' };
+      }
+      looked.whileItRuns = await childless(parent, 200);
+      process.kill(pid, 'SIGKILL');
+      looked.onceKilled = await childless(parent);
+      done.resolve();
+      return { text: 'found' };
+    },
+  };
+  const seen = [];
+  const fetch = async (_url, init) => {
+    seen.push(String(init.body));
+    const n = seen.length;
+    if (n > 1) await done.promise;
+    const items = n === 1
+      ? [{ type: 'custom_tool_call', name: 'exec', input: 'text(JSON.stringify(await tools.lookup({ q: "x" })));', call_id: 'call_killed' }]
+      : [{ type: 'message', role: 'assistant', id: `msg_${n}`, content: [{ type: 'output_text', text: 'done' }] }];
+    return new Response(sse(n, items), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  const adapter = codexAdapter({ model: 'gpt-6-sol', provider: { origin: 'https://provider.invalid', credential: () => 'not-a-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, binary: { path: codex }, codeModeHostJail: { mode: 'required', binary: JAIL } });
+  const spec = { key: 'step:jailed-killed', label: 'jailed-killed', system: [], tools: [lookup], context: 'fresh' };
+  const store = memorySessionStore();
+  const session = await adapter.open(spec, { writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+  let end;
+  try {
+    await session.send('Look one thing up, then say done.');
+    end = await session.turnEnd();
+  } finally {
+    await session.close();
+  }
+  assert.deepEqual(looked, { host: true, parentExe: codex, whileItRuns: false, onceKilled: true });
+  assert.equal(end.status, 'completed', JSON.stringify(end));
+  const answers = seen.flatMap((body) => JSON.parse(body).input ?? []).filter((item) => item.call_id === 'call_killed' && item.type === 'custom_tool_call_output');
+  assert.ok(answers.length > 0 && answers.every((item) => item.output === LOST_SCRIPT), JSON.stringify(answers));
 });
 
 test('the jail\'s own probe under the wrapper\'s exact flags, started as Codex starts the host: every layer and every row holds', { skip: skipJail || (spawnSync('bash', ['-c', 'true']).status !== 0 && 'no bash, to start a group leader'), timeout: 60_000 }, () => {
