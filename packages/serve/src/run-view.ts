@@ -853,8 +853,10 @@ export const servedReviewWith = <R extends { reason: string; kind?: string | nul
  *  SHA-256 it is. `unreadable` when what it was handed can't be read back here: a MALFORMED mark, no vendor browser kept
  *  beside the mark, the sign-ins file can't be read, or any of its hashes matches no pointer that opens (one under another
  *  seal key or none, one forgotten and dropped past MAX_FORGOTTEN, the sign-ins file gone). Fails closed: a marked run is
- *  cut of every pointer it was handed, or withheld, never served uncut. Read anew at each call: nothing caches this
- *  verdict, so a run withheld while its key was missing is shown once it opens. */
+ *  cut of every pointer it was handed, or withheld, never served uncut. Read anew at each call, so a run's own view,
+ *  withheld while its key was missing, is shown once it opens. A run list keeps each row as it was built (store-view.ts
+ *  listingOverStore): it may show words cut earlier, while the pointer could be read, and a row built again while it
+ *  can't be read is withheld. */
 export async function handedPointers(signIns: SignInReader | undefined, agentId: string, browser: string | undefined, handed: Handed | undefined): Promise<{ refs: string[] } | "unreadable"> {
   if (handed === undefined) return { refs: [] };
   if (handed === MALFORMED || !signIns || !browser) return "unreadable";
