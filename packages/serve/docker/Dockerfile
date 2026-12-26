@@ -317,7 +317,14 @@ RUN case "$TARGETARCH" in amd64) a=x86_64 s="$DOCKER_SHA256_AMD64" ;; arm64) a=a
 FROM --platform=$BUILDPLATFORM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS ffmpeg
 ARG BUILDARCH
 ARG TARGETARCH
-ADD --checksum=sha256:8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz /tmp/ffmpeg.tar.xz
+# Fetched by curl, five tries with a pause: ADD has one, and a connection its server drops fails the whole build.
+RUN apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSL --proto '=https' --proto-redir '=https' --retry 4 --retry-delay 5 --retry-all-errors --connect-timeout 30 \
+      -o /tmp/ffmpeg.tar.xz https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz \
+ && echo "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e  /tmp/ffmpeg.tar.xz" | sha256sum -c - \
+ && chmod 600 /tmp/ffmpeg.tar.xz
 ADD --checksum=sha256:de68ca43d0c6e09baeb86a38ed5cde86b0a84a21d6babcc569804201dc9df133 https://snapshot.debian.org/archive/debian/20261101T000000Z/pool/main/x/x264/x264_0.165.3223%2Bgit20250910.0480cb0.orig.tar.xz /tmp/x264.tar.xz
 ADD --checksum=sha256:4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.xz /tmp/zlib.tar.xz
 RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu a=x86_64 ;; arm64) t=aarch64-linux-gnu a=aarch64 ;; *) echo "no ffmpeg for $TARGETARCH" >&2; exit 1 ;; esac \
