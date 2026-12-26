@@ -316,7 +316,9 @@ test("a child refused by its provider for its length fails its call in plain wor
   const { run } = await setup(t);
   const done = await run("too-long", { tools: ["read", "subagent"] }, delegate([{ prompt: "Too long" }]));
   assert.equal(done.answer, `Results: subagent: it stopped before it answered: ${TOO_LONG}`);
-  assert.doesNotMatch(JSON.stringify([done.rows, done.view]), /raw provider detail/);
+  assert.doesNotMatch(JSON.stringify([resultsOf(done.rows), done.view]), /raw provider detail/, "the agent reads our words alone");
+  const refused = done.rows.find((row) => row.kind === "error");
+  assert.ok(refused?.text.includes(`${TOO_LONG} The provider's words: `), `the child's own row says both: ${JSON.stringify(refused)}`);
 });
 
 test("a tier with no model of its own (no model_tiers, no AGENT_MODEL_STRONG) runs its child on the agent's own model", { timeout: 240_000 }, async (t) => {
