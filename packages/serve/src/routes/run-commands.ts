@@ -55,6 +55,8 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   checkMessage(req: IncomingMessage, run: RunMoment, text: () => Promise<string>): Promise<boolean>;
   /** Whether this server takes `file_ids` on a message at all (MESSAGE_FILES_ENV). */
   messageFilesOn: boolean;
+  /** Whether `req`'s message is one the message check asks its host about, which reads its text and none of its files. */
+  filesUnchecked(req: IncomingMessage): boolean;
   /** A message's `file_ids` checked as a start's are, 422 at the field, and kept for run `runId` from retention. */
   messageFiles(runId: string, ids: readonly unknown[]): Promise<string[]>;
   needRun(id: string): Promise<RunMoment>;
@@ -72,7 +74,7 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
   bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal, keyMove, signInMove,
-  triggers, targets, runWrite, cutHeld, heldValues, beforeSubmit, purgeInTurn, checkMessage, messageFilesOn, messageFiles,
+  triggers, targets, runWrite, cutHeld, heldValues, beforeSubmit, purgeInTurn, checkMessage, messageFilesOn, filesUnchecked, messageFiles,
 }: RunCommandDeps<Handed>) {
   /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
    *  retry after a restart, or on another server on the store, finds it there and never ends a turn started since. */
@@ -226,6 +228,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     const answer = await keyedMessage(store, req, id, body, Boolean(apiOnly()), async (key) => {
       // Before anything is read, sent or written for it. A repeat of a message taken while the setting was on is answered above.
       if (fileIds?.length && !messageFilesOn) throw unsupported("messages.files", `Files on a message are off on this server: its operator turns them on by starting it with ${MESSAGE_FILES_ENV}=1.`);
+      if (fileIds?.length && filesUnchecked(req)) throw unsupported("messages.files", "This server checks each message's text before it is sent, and takes files only from its own backend: send the message without file_ids.");
       // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
       const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
       const move = signIn ? await signInMove(run, signIn) : moves ? await keyMove(run, secrets.model!, Object.keys(secrets.keys ?? {})) : undefined;

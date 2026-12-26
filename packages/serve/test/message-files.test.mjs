@@ -151,7 +151,7 @@ test("off, a message with files is refused before anything is written, to a run 
   await said(api, runId, "No files.");
 });
 
-test("a message taken while files were on is delivered with them, once, by a server started with them off", { timeout: 90_000 }, async (t) => {
+test("a message taken while files were on is delivered with them, once, by a server started with them off, and its repeat there gets the first answer", { timeout: 90_000 }, async (t) => {
   withEnv(t, {}, ["AGENTRUN_MESSAGE_FILES"]);
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-files-turned-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -163,7 +163,8 @@ test("a message taken while files were on is delivered with them, once, by a ser
   const before = await spent(first);
   await stop();
   const file = await upload(first, "a.txt", Buffer.from("kept"));
-  const sent = await first.api("POST", `/runs/${runId}/messages`, { content: "Read it.", file_ids: [file.file_id] });
+  const send = ({ api }, key) => api("POST", `/runs/${runId}/messages`, { content: "Read it.", file_ids: [file.file_id] }, { "idempotency-key": key });
+  const sent = await send(first, "once");
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   await first.close();
   const second = await serveOff(t, { data });
@@ -171,7 +172,23 @@ test("a message taken while files were on is delivered with them, once, by a ser
   const path = `inputs/${sent.body.message_id}/a.txt`;
   assert.ok((await said(second.api, runId, "Read it.")).includes(path));
   assert.equal(await readFile(join(await runDir(data, runId), "work", path), "utf8"), "kept");
+  const messages = await second.store.commands(runId, 0);
+  const repeat = await send(second, "once");
+  assert.deepEqual([repeat.status, repeat.body], [202, sent.body], "the first answer");
+  const other = await send(second, "another");
+  assert.deepEqual([other.status, other.body.error?.code], [501, "unsupported_here"], JSON.stringify(other.body));
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.deepEqual(await second.store.commands(runId, 0), messages, "no second message");
   assert.equal(await spent(second), before + 1, "one turn");
+  await second.close();
+  // The refusal is not kept under its key: turned on again, the same request is taken, once.
+  const third = await serve(t, { data, runner: false });
+  // The runner of the server before is still on the store's list, of this build's own version: below the floor until the release that has it.
+  for (const row of await third.store.runners.live(30_000)) await third.store.runners.put({ ...row, version: "0.1.0-beta.1400" });
+  const taken = await send(third, "another");
+  assert.equal(taken.status, 202, JSON.stringify(taken.body));
+  assert.deepEqual((await send(third, "another")).body, taken.body);
+  assert.equal((await third.store.commands(runId, 0)).length, messages.length + 1, "one message");
 });
 
 test("Mode 2: a message's files go from the server's uploads disk into the run's folder by its runner, in the runner's process and in the run's own", { timeout: 180_000 }, async (t) => {

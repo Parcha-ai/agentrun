@@ -2968,6 +2968,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     workspaceTokens.has(tokenUsed.get(req) ?? "") && !!embeddedGrant?.some((grant) => grant.workspace === workspaceNow());
   const byServerToken = (req: IncomingMessage): boolean =>
     tokenUsed.has(req) && !keyUsed.has(req) && !byOwnerSession(req) && !byConsoleSession(req);
+  // The message check puts a message's text to its host (message-check.ts), not its files: while it is on, files come with a
+  // server token's message alone, which its backend checked before it sent it.
+  const filesUnchecked = (req: IncomingMessage): boolean => messageChecks.on && !byServerToken(req);
   // The share host's routes (share-host.ts), with its own store under DIR/shares: a token's id owns each share, and the
   // values it holds (its keys, its tokens) refuse an upload that carries one.
   const shareRoute = options.shareHost ? shareHost({
@@ -4282,6 +4285,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return signInMoveOf((await store.runs.launch(run.id)).body, heldAccess(access, env));
     },
     messageFilesOn,
+    filesUnchecked,
     messageFiles: async (runId, ids) => {
       const kept = await uploadsHere();
       const files = (await kept.readyFiles(ids)).map((file) => file.file_id);

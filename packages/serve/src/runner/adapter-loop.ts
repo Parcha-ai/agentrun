@@ -331,8 +331,9 @@ export interface AdapterRunSpec {
    *  commits through, so a commit after the claim is lost is refused by the fence like any other. */
   readonly harnessReady?: (commit: Harness["commit"]) => void;
   /** Puts the files a person's message names (its row's `file_ids`) into the run's inputs/ and answers the row with its
-   *  words saying where they are (message-files.ts); throws, in words for the person, when one can't be put there. */
-  readonly messageFiles: (command: Command, stopped: AbortSignal) => Promise<Command>;
+   *  words saying where they are (message-files.ts); throws, in words for the person, when one can't be put there. Absent
+   *  (a harness module's own spec), a message with files is refused, never sent without them. */
+  readonly messageFiles?: (command: Command, stopped: AbortSignal) => Promise<Command>;
   /** The run's computer when it speaks the protocol (a sandbox, a desktop or a phone): the loop answers the computer call
    *  channel's rows on it (runner/computer-channel.ts). On a desktop or a phone, with the person's hold on it
    *  (workspace/computer-hold.ts): the loop commits the hold's changes to the run's journal, which the server reads
@@ -1295,7 +1296,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const withFiles = async (command: Command): Promise<{ command: Command } | CommandOutcome> => {
     const ending = () => !gate || !session || gate.sealed || leftForNextClaim();
     try {
-      const placed = await specNow!.messageFiles(command, stopAbort.signal);
+      const place = specNow!.messageFiles;
+      if (!place) return { refused: "this run cannot take files with a message" };
+      const placed = await place(command, stopAbort.signal);
       return ending() ? { later: "the run is parking: the message waits for its resume" } : { command: placed };
     } catch (error) {
       if (ending()) return { later: "the run is parking: the message waits for its resume" };
