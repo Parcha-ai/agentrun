@@ -170,6 +170,35 @@ test("changing the outstanding input on restart cannot poll or resubmit the orig
   assert.equal(f.bookings.length, 2);
 });
 
+// The input field is the model's own and is named; nothing is staged, held, sent or journaled as a job.
+for (const [what, frame] of [["an empty value", '""'], ["an http address", '"http://private.example/a.png"'], ["an unknown object", '{asset:"private"}'], ["a disk reference with no path", '{disk_path:""}']]) {
+  test(`${what} as a model's file input ends by name, with nothing held, sent or charged`, async () => {
+    const f = fixture();
+    await assert.rejects(f.claim(`return await media.run({model:"demo/edit",input:{frame:${frame}}})`), (error) => {
+      assert.deepEqual(error.reason, { kind: "input_file", why: "form", field: "frame" }, error.message);
+      assert.match(error.message, /^The input frame is empty or not in a form .* \{ file_id \}, .* public https:\/\/ address .* nothing was charged for this call\./);
+      assert.doesNotMatch(error.message, /private/);
+      return true;
+    });
+    assert.deepEqual([f.uploads, f.submits, f.bookings, f.history.filter((e) => e.type === "intent")], [[], [], [], []]);
+  });
+}
+
+// What the service answers for a file reference: about the file, the caller's; about itself, ours.
+for (const [status, why] of [[404, "unreadable"], [422, "unreadable"], [413, "too_large"], [400, undefined], [401, undefined], [403, undefined], [429, undefined], [503, undefined], [504, undefined]]) {
+  test(`a file reference the service answers ${status} ends ${why ? "by name" : "as this server's failure"}, with nothing held or sent`, async () => {
+    const f = fixture();
+    const fetch = f.host.gateway.fetch;
+    f.host.gateway.fetch = async (url, init) => new URL(url).pathname === "/grep/fal/upload" ? new Response("private words", { status }) : fetch(url, init);
+    await assert.rejects(f.claim('return await media.run({model:"demo/edit",input:{frame:{file_id:"photo"}}})'), (error) => {
+      assert.deepEqual(error.reason, why ? { kind: "input_file", why, field: "frame" } : undefined, error.message);
+      assert.doesNotMatch(error.message, /private words/);
+      return true;
+    });
+    assert.deepEqual([f.submits, f.bookings], [[], []]);
+  });
+}
+
 test("revoking access while staging stops the job before admission", async () => {
   const f = fixture();
   f.host.allow = async () => { if (f.uploads.length) throw new Error("access revoked"); };

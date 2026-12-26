@@ -12,7 +12,7 @@ import { saveOnce } from "../save-once.js";
 import { SAVE_MAX_BYTES, SAVE_TIMEOUT_MS, SERVER_SLOTS, savePath, typeFor } from "../web-save.js";
 import { relativePath } from "../workspace/paths.js";
 import type { MediaAsset, MediaSource } from "./media-program.js";
-import { MediaProblem } from "./media-failure.js";
+import { INPUT_FILE_MIB, INPUT_FILES_MAX, type InputFileFault, MediaProblem } from "./media-failure.js";
 
 export type MediaResolver = (source: Exclude<MediaSource, string>, maxBytes: number, signal: AbortSignal) =>
   Promise<{ bytes: Uint8Array; mime: string }>;
@@ -28,7 +28,7 @@ type Dependencies = Pick<FalJobDeps, "work" | "key" | "base" | "guard" | "fetch"
   beforeSave?: (intent: { path: string; ref: string }) => Promise<void>;
 };
 
-const INPUT_MAX = 50 * 1024 * 1024;
+const INPUT_MAX = INPUT_FILE_MIB * 1024 * 1024;
 const REPLY_MAX = 16 * 1024;
 const hash = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex");
 const handle = ({ ref, bytes, mime }: MediaPin): MediaAsset => ({ ref, bytes, mime });
@@ -36,6 +36,9 @@ const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v ===
 const word = (v: unknown): v is string => typeof v === "string" && v.length <= 1024 && /\S/.test(v);
 const pathOk = (v: unknown): v is string => word(v) && !/^[a-z]:|[\\\x00-\x1f]|(?:^|\/)\.{1,2}(?:\/|$)/i.test(v)
   && !v.startsWith("/") && !v.endsWith("/") && !v.includes("//") && relativePath(v) === v;
+
+/** A file the caller gave that can't be used, in a field the model's schema declares (`field`). */
+const badFile = (why: InputFileFault, field?: string) => new MediaProblem({ kind: "input_file", why, ...(field ? { field } : {}) });
 
 function https(value: string): boolean {
   const url = URL.parse(value);
@@ -58,7 +61,15 @@ function source(v: unknown): MediaSource {
       return { run_id: v.run_id, path: v.path };
     }
   }
-  throw new Error("Expected one file reference or public HTTPS URL.");
+  throw badFile("form");
+}
+
+/** Whose fault a public address's failed download is: the caller's when the download refused it (not public, a redirect,
+ *  a file past the limit) or its host's name does not exist; none for a connection that failed, which may be this server's. */
+function addressFault(error: unknown): InputFileFault | undefined {
+  const { failure, code } = error as { failure?: { code?: unknown; message?: unknown }; code?: unknown };
+  if (failure?.code === "refused") return failure.message === `refused: the file is over ${INPUT_FILE_MIB} MiB` ? "too_large" : "unreadable";
+  return code === "ENOTFOUND" ? "unreadable" : undefined;
 }
 
 // Reuse web_save's signature and alias checks, including for octet-stream downloads.
@@ -68,7 +79,7 @@ function mediaType(bytes: Uint8Array, declared: string): string {
     const checked = typeFor(bytes, declared, "file." + ext);
     if ("type" in checked) return checked.type;
   }
-  throw new Error("Unrecognized media or mismatched content type.");
+  throw badFile("type");
 }
 
 async function transfer(deps: Dependencies, pin: MediaPin, bytes: Uint8Array): Promise<string> {
@@ -133,11 +144,22 @@ function dataOf(result: unknown, key?: string): JsonValue {
   }
 }
 
+/** `error`, a file's own fault, with the declared field it was given in; any other error as it came. */
+const withField = (error: unknown, field: string | undefined): unknown =>
+  field && error instanceof MediaProblem && error.reason.kind === "input_file" && !error.reason.field ? badFile(error.reason.why, field) : error;
+function inField<T>(field: string | undefined, read: () => T): T {
+  try {
+    return read();
+  } catch (error) {
+    throw withField(error, field);
+  }
+}
+
 // Walk the scoped OpenAPI input schema alongside a private copy of the call. Validate all file
 // positions before the first transfer. Full endpoint validation still runs on the substituted input.
 type Schema = Record<string, unknown>;
 function plan(input: Record<string, JsonValue>, root: unknown, asset: (file: unknown) => MediaPin) {
-  const pending: { file: MediaSource | MediaPin; replace: (url: string) => void }[] = [];
+  const pending: { file: MediaSource | MediaPin; field?: string; replace: (url: string) => void }[] = [];
   function expand(raw: unknown[]): Schema[] {
     const seen = new Set<Schema>();
     function visit(node: unknown): void {
@@ -165,6 +187,7 @@ function plan(input: Record<string, JsonValue>, root: unknown, asset: (file: unk
     const file = media && schemas.some((s) => s.type === "string" || Array.isArray(s.type) && s.type.includes("string")
       || s.format === "uri" || s.format === "url");
     if (v === null) return;
+    const field = schemas.length && name ? name : undefined;
     // No schema at all (a model fal's catalog has no row for, whose OpenAPI did not read either): a file field can't be
     // told from any other, so an input giving a file (a field named for one, an asset or a file reference, a link) stages
     // and sends nothing.
@@ -173,26 +196,26 @@ function plan(input: Record<string, JsonValue>, root: unknown, asset: (file: unk
     }
     if (Array.isArray(v)) {
       const items = expand(schemas.map((s) => s.items));
-      if (media && !items.length) throw new Error("Expected a declared array of media references.");
+      if (media && !items.length) throw badFile("undeclared", field);
       v.forEach((item, i) => walk(item, items, name, (url) => { v[i] = url; }));
       return;
     }
     if (file) {
-      if (pending.length === 20) throw new Error("At most 20 input files per media call.");
-      pending.push({ file: object(v) && Object.hasOwn(v, "ref") ? asset(v) : source(v), replace });
+      if (pending.length === INPUT_FILES_MAX) throw badFile("too_many");
+      pending.push({ file: inField(field, () => object(v) && Object.hasOwn(v, "ref") ? asset(v) : source(v)), ...(field ? { field } : {}), replace });
       return;
     }
-    if (media) throw new Error("Expected a declared media field.");
+    if (media) throw badFile("undeclared", field);
     if (object(v)) {
       for (const [key, item] of Object.entries(v)) {
         if (reserved.includes(key) || unsafeKey(key) || /(?:^|_)(?:bytes|base64)$/i.test(key)) {
-          throw new Error("Unexpected reference or field in media input.");
+          throw badFile("undeclared", field);
         }
         const children = schemas.map((s) => object(s.properties) && Object.hasOwn(s.properties, key) ? s.properties[key] : undefined);
         walk(item, expand(children), key, (url) => { v[key] = url; });
       }
     } else if (typeof v === "string" && (link.test(v) || /^(?:[A-Za-z0-9+/]{4}){256,}={0,2}$/.test(v))) {
-      throw new Error("Use a file reference in a declared media field.");
+      throw badFile("undeclared", field);
     }
   }
   walk(input, expand([root]), "", () => {});
@@ -207,7 +230,7 @@ export function mediaAssets(deps: Dependencies) {
   async function recheck(pin: MediaPin) {
     if (!pin.source || checked.has(pin.ref)) return;
     const current = await resolve(pin.source);
-    if (hash(current.bytes) !== pin.sha256) throw new Error("Media source changed.");
+    if (hash(current.bytes) !== pin.sha256) throw badFile("changed");
     checked.add(pin.ref);
   }
 
@@ -235,7 +258,7 @@ export function mediaAssets(deps: Dependencies) {
       const pin = pins.find((p) => p.ref === file.ref);
       if (pin && pin.bytes === file.bytes && pin.mime === file.mime) return pin;
     }
-    throw new Error("Unknown or modified media asset.");
+    throw badFile("asset");
   }
 
   async function read(path: string, size: number, sha256?: string) {
@@ -257,10 +280,14 @@ export function mediaAssets(deps: Dependencies) {
         signal: AbortSignal.any([signal, AbortSignal.timeout(SAVE_TIMEOUT_MS)]),
       });
       if (file.bytes) return { bytes: file.bytes, mime: file.contentType };
+      // The address answered, and with no file.
+      throw badFile("unreadable");
     } catch (error) {
       signal.throwIfAborted();
       // A source the resolver named as the caller's (a disk path a media run cannot read) keeps its own reason.
       if (error instanceof MediaProblem) throw error;
+      const fault = typeof ref === "string" ? addressFault(error) : undefined;
+      if (fault) throw badFile(fault);
     }
     throw new Error("Cannot read this media source. Check access and the 50 MiB file limit.");
   }
@@ -271,7 +298,7 @@ export function mediaAssets(deps: Dependencies) {
     if (existing) return existing;
     const { bytes, mime: declared } = await resolve(ref);
     signal.throwIfAborted();
-    if (bytes.byteLength > INPUT_MAX) throw new Error("Media inputs must fit in 50 MiB.");
+    if (bytes.byteLength > INPUT_MAX) throw badFile("too_large");
     const mime = mediaType(bytes, declared);
     const sha256 = hash(bytes);
     const path = "media/inputs/" + sha256 + "." + extensionOf(mime);
@@ -287,7 +314,7 @@ export function mediaAssets(deps: Dependencies) {
     return limited(async () => {
       const pin = typeof file !== "string" && "ref" in file ? file : await snapshot(file);
       await recheck(pin);
-      if (pin.bytes > INPUT_MAX) throw new Error("Media inputs must fit in 50 MiB.");
+      if (pin.bytes > INPUT_MAX) throw badFile("too_large");
       let url = urls.get(pin.sha256);
       if (!url) {
         const bytes = await read(pin.path, pin.bytes, pin.sha256);
@@ -307,7 +334,9 @@ export function mediaAssets(deps: Dependencies) {
     async stage(input: Record<string, JsonValue>, inputSchema: unknown) {
       signal.throwIfAborted();
       const copy = structuredClone(input);
-      for (const { file, replace } of plan(copy, inputSchema, asset)) replace((await prepare(file)).url);
+      for (const { file, field, replace } of plan(copy, inputSchema, asset)) {
+        replace((await prepare(file).catch((error: unknown) => { throw withField(error, field); })).url);
+      }
       return copy;
     },
 
@@ -332,7 +361,7 @@ export function mediaAssets(deps: Dependencies) {
     async save({ file, path }: { file: MediaAsset; path: string }) {
       return limited(async () => {
         const pin = asset(file);
-        if (!pathOk(path) || link.test(path)) throw new Error("Expected a relative media path.");
+        if (!pathOk(path) || link.test(path)) throw new MediaProblem({ kind: "save_path" });
         await recheck(pin);
         const at = savePath(path);
         if (at.length > 1024 || !at.startsWith("media/") || /^media\/(?:inputs\/|fal-)/i.test(at)) {

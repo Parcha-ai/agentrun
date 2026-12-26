@@ -181,7 +181,8 @@ test("invalid controls, sources, file paths and payloads never produce an intent
   ]) {
     const program = { code: `return await media.${kind}(${JSON.stringify(args)})` };
     const inline = JSON.stringify(args).includes("data:");
-    await assert.rejects(runMediaProgram(program, [], signal), problem(inline ? "inline_data" : "arguments"));
+    // An upload's one argument is its file: a wrong one is named as a file.
+    await assert.rejects(runMediaProgram(program, [], signal), problem(inline ? "inline_data" : kind === "upload" ? "input_file" : "arguments"));
   }
 });
 
