@@ -1180,11 +1180,17 @@ test("the pinned Codex: a stop while a message waits: no request after it", { ti
 test("the pinned Codex: two waiting messages of a person's: both are taken and answered", { timeout: 60_000, skip: noCodex }, (t) =>
   twoWaiting(t, async ({ run, gate }) => {
     const ids = [];
-    const placing = [];
+    let placing;
     for (const text of ["PERSON-ONE", "PERSON-TWO"]) ids.push([(await run.store.command("run-1", { kind: "steer", body: { text } })).id, text]);
-    gate.atEnd = () => { for (const [id, text] of ids) placing.push(run.loop.command({ id, kind: "steer", body: { text } })); };
+    // As the runner hands them on: the second goes out once the first has answered.
+    const inTurn = async () => {
+      const answers = [];
+      for (const [id, text] of ids) answers.push(await run.loop.command({ id, kind: "steer", body: { text } }));
+      return answers;
+    };
+    gate.atEnd = () => { placing = inTurn(); };
     return async () => {
-      assert.deepEqual(await Promise.all(placing), [{ taken: true }, { taken: true }]);
+      assert.deepEqual(await placing, [{ taken: true }, { taken: true }]);
       const said = (await run.entries()).filter((entry) => entry.kind === KINDS.message && entry.data?.role === "steer").map((entry) => entry.data.text);
       assert.deepEqual(said, ["PERSON-ONE", "PERSON-TWO"], "each on the record once");
     };
