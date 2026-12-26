@@ -82,7 +82,8 @@
 //         rewrites it as an agent refreshing its token does. `key` {method, env}: that method reads the key in the
 //         variable `env`. `leak`: at session/new, say the token or key it signed in with: "exit" on stderr, then exit 1;
 //         "answer" in the words of the error it answers, alive.
-//   grow: {bytes}: at each save of a session, append `bytes` random bytes to <sessions>/store.db-wal and rewrite a
+//   grow: {bytes, text, over}: at each save of a session, append `bytes` random bytes (`text`: text, which packs small;
+//         `over`: written over the last ones) to <sessions>/store.db-wal and rewrite a
 //         store.db-shm beside it: a store that grows each turn, as Cursor's SQLite WAL does.
 //   holdInit: a file; while it exists, initialize is not answered, so the host can send this process nothing.
 //   plant: {files, start, at, reseal}: files ({path: text}) this process writes into its own working directory, as a
@@ -149,7 +150,7 @@ const save = (session) => {
     // A store that grows by appending, as SQLite's WAL does: `bytes` more at each save, and its shared-memory index
     // rewritten beside it.
     const wal = join(store, "store.db-wal");
-    appendFileSync(wal, randomBytes(config.grow.bytes));
+    (config.grow.over ? writeFileSync : appendFileSync)(wal, config.grow.text ? "word ".repeat(config.grow.bytes / 5) : randomBytes(config.grow.bytes));
     writeFileSync(join(store, "store.db-shm"), randomBytes(32 * 1024));
   }
 };
