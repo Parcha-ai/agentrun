@@ -92,6 +92,8 @@ function ownersAgain(dir: string, uid: number | undefined = process.geteuid?.())
 export const SESSION_STREAM = "acp.session";
 /** The run's log line when a resume starts a new agent session because instructions the last one started with were withdrawn. */
 export const SESSION_RESTARTED = "This turn starts a new session of the agent, given the conversation so far as a note: part of the instructions the earlier session started with was withdrawn since, and the agent holds those in its history.";
+/** The run's line when a message starts a new agent session because no copy of the last one holds what was said last. */
+export const SESSION_COPY_BEHIND = "This turn starts a new session of the agent, given the conversation so far as a note: the last copy of the earlier session was not complete.";
 /** One record per session/prompt sent (written just before it): the turns a plan-billed run counts. */
 export const PROMPT_STREAM = "acp.prompt";
 /** Our tools' calls as the MCP server took them (`seen`, before the gate) and as they ended (`answered`). */
@@ -168,6 +170,8 @@ const LAST_WORDS_MS = 5_000;
 /** How long an agent past the plan's limit of tool calls has to end its turn after session/cancel before its process is
  *  ended: past the limit, each moment it goes on is spent on the owner's plan. */
 export const LIMIT_STOP_MS = 3_000;
+/** How long a stopped turn's last copy of the agent's session store may take to reach the log once its drive is halted. */
+export const STOP_COPY_MS = 10_000;
 /** How long a turn's end waits for the calls of ours still running in it to stop, once their signal is aborted
  *  (HOST_CALL_STOP_MS: a paid call reads back what it was charged). */
 export const CALL_STOP_MS = HOST_CALL_STOP_MS;
@@ -500,6 +504,15 @@ export function contextNote(state: SessionState): string | undefined {
     ...(cut ? [NOTE_CUT] : []),
     "Carry on from there.",
   ].join("\n");
+}
+
+/** Whether session `last` was sent a message, before the open turn (its own prompts are quoted by the recovery note), that
+ *  no copy of its store was recorded after: loaded, it would go on without it. */
+function copyBehind(state: SessionState, last: string): boolean {
+  const since = openTurn(state)?.since;
+  const opened = journalRecords<{ sessionId?: unknown }>(state, SESSION_STREAM).find((r) => r.data?.sessionId === last);
+  const sent = journalRecords(state, PROMPT_STREAM).filter((r) => (since === undefined || r.at <= since) && r.batch > (opened?.batch ?? -1)).at(-1);
+  return sent !== undefined && !journalRecords(state, STATE_STREAM).some((r) => r.batch > sent.batch);
 }
 
 /** The ACP harness. `control` is told of each drive call's stop hook while it runs. */
@@ -1403,7 +1416,13 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       const opens = journalRecords<{ sessionId?: unknown; note?: unknown }>(ctx.state(), SESSION_STREAM).filter((r) => r.data?.sessionId === last);
       const unheard = opens.some((r) => r.data?.note === "owed") && !opens.some((r) => r.data?.note === "heard");
       if (recipe.declares.load && last && !restart && !givenUp && unheard) log("acp: the agent's last session never got the conversation so far; a new one starts with it");
-      if (recipe.declares.load && last && !restart && !givenUp && !unheard) {
+      // A stop or a crash cut the copy after its last message: an agent loads the older one all the same.
+      const behind = recipe.declares.load === true && last !== undefined && !restart && !givenUp && !unheard && !!recipe.state?.length && copyBehind(ctx.state(), last);
+      if (behind) {
+        log("acp: the last copy of the agent's session is older than the last message sent to it; a new one starts with the conversation so far", { sessionId: last });
+        tell(SESSION_COPY_BEHIND);
+      }
+      if (recipe.declares.load && last && !restart && !givenUp && !unheard && !behind) {
         // The agent's history comes back as session/update notifications before the answer: kept off the timeline.
         stillSealed();
         rt.loading = true;
@@ -1544,6 +1563,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     }
     const agent = rt;
     let interrupting = false;
+    /** The last copy of a turn whose stop halts the drive, on its way to the log: the drive's end waits for it. */
+    let copying: Promise<void> | undefined;
     agent.current = cur;
     control?.({
       async interrupt(ms) {
@@ -1554,7 +1575,16 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         // both the agent and our tools let go: none writes through this drive's journal after it.
         turn.stop.abort();
         await agent.agent.connection.agent.notify("session/cancel", { sessionId: agent.sessionId }).catch(() => {});
-        return Promise.race([turn.ended.then(() => true), sleep(ms).then(() => false)]);
+        if (await Promise.race([turn.ended.then(() => true), sleep(ms).then(() => false)])) return true;
+        // The drive is halted next, and writes nothing more but through this window: the copy under way, and one of the
+        // store as it is now, read before the agent's process is ended.
+        journal.checkpointOnClose({ signal: AbortSignal.timeout(STOP_COPY_MS), deadline: Date.now() + STOP_COPY_MS });
+        const taken = mirrorInto(agent, journal) && agent.mirror.settled;
+        const from = Date.now();
+        copying = Promise.race([journal.flush().then(() => taken, () => false), sleep(STOP_COPY_MS).then(() => false)]).then((kept) =>
+          log(kept ? "acp: a stopped turn did not end in time; its last copy was kept" : "acp: a stopped turn did not end in time, and its last copy was not kept", { waitedMs: ms, copyMs: Date.now() - from }),
+        );
+        return false;
       },
     });
 
@@ -1702,6 +1732,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         if (interrupting || !agent.agent.alive()) return;
       }
     } finally {
+      await copying;
       control?.(undefined);
       if (agent.current === cur) agent.current = undefined;
     }

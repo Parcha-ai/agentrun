@@ -4,7 +4,7 @@ export { ACP_CODES, acpFacts, type AcpFacts } from "./facts.js";
 export { ALLOW_FILE_FORMS, allowFileText, announcesProblems, AUTH_METHOD, homePath, MODEL_ID, recipeProblems, RESERVED_ENV, type AcpAllowFile, type AcpAllowForm, type AcpBilling, type AcpRecipe, type AcpRefusal } from "./recipe.js";
 export { ANNOUNCES_PATH, type AcpAnnounces } from "./calls.js";
 export { HELPERS_MOST, helperProblems, LOADER_VARIABLES, type AcpHelper, type AcpHelperArg } from "./host/own-helpers.js";
-export { CALL_STREAM, contextNote, INSTRUCTIONS_STREAM, MODEL_STREAM, PERMISSION_STREAM, PROMPT_STREAM, REASK_LIMIT, SESSION_STREAM, sentSubmissions, TOOLS_STREAM } from "./harness.js";
+export { CALL_STREAM, contextNote, INSTRUCTIONS_STREAM, MODEL_STREAM, PERMISSION_STREAM, PROMPT_STREAM, REASK_LIMIT, SESSION_COPY_BEHIND, SESSION_STREAM, sentSubmissions, TOOLS_STREAM } from "./harness.js";
 export { CREDENTIAL_FILE, readSqlitePair, restoreState, SQLITE_PAIR_TRIES, STATE_BASE, STATE_BUDGET, STATE_STREAM, stateCeilingPassed, stateClaimPassed, stateDropped, stateFiles, StateMirror, type StateRecord } from "./state.js";
 export { SERVER_STREAM, type ServerRecord } from "./server-name.js";
 export type { ConfineChild } from "./host/child.js";

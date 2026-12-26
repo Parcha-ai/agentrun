@@ -610,6 +610,9 @@ export class StateMirror {
       this.say(stateBudgetPassed(MAX_STATE_FILE));
       return 1;
     }
+    // A session whose store kept moving is taken whole the next time, never its other files alone: whoever reads the
+    // records takes any copy for the session as it was then.
+    if (moving && this.startsFresh) return 0;
     for (const path of left.keys()) held.add(path);
     // A session this engine opened after that one: named, or the next start would take its records for another's.
     const renamed = this.short !== undefined && session !== undefined && this.short !== session;
