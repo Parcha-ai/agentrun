@@ -763,6 +763,12 @@ async function command(entry, argv, env, io) {
   if (values.help) return io.stdout.write(`${commandHelp(entry)}\n`), 0;
   const args = positionals.slice(entry.command.length);
   if (args.length !== entry.pathParams.length) throw usageError(`${commandHelp(entry)}\n\n${usageOf(entry)} takes ${entry.pathParams.length || "no"} argument${entry.pathParams.length === 1 ? "" : "s"}, given ${args.length}.`);
+  // An agent names a file it wrote by its full path; the route takes the path from the run's work folder, /workspace.
+  if (entry.operationId === "readRunFile") {
+    const at = entry.pathParams.indexOf("path");
+    if (args[at].startsWith("/workspace/")) args[at] = args[at].slice("/workspace/".length);
+    else if (args[at].startsWith("/")) throw usageError(`${usageOf(entry)}: PATH is taken from the run's work folder, as \`agentrun runs files RUN_ID\` lists it: for example, notes/a.md.`);
+  }
   // A `.` or `..` segment would take the request to another route once fetch normalizes the path.
   if (args.some((arg) => arg.split("/").some((segment) => segment === "." || segment === ".."))) throw usageError(`${usageOf(entry)}: an argument may not hold a . or .. path segment.`);
   const path = entry.path.replace(/\{([^}]+)\}/g, (_, name) => {

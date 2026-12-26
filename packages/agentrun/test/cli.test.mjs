@@ -666,6 +666,53 @@ test("a file path argument keeps its slashes and refuses a dot segment (plain or
   assert.deepEqual(server.requests.map((r) => r.url), ["/v2/agents/a/learning/files/workflows%2Ffind-policies%2FREADME.md", homeFile]);
 });
 
+test("runs read-file reads a path that starts with /workspace/ as the rest of it", async (t) => {
+  const { env } = scratch(t);
+  const server = await listener(t);
+  const extra = { AGENTRUN_API_KEY: "fake-test-key" };
+  for (const path of ["/workspace/a/b.txt", "/workspace/notes.md", "workspace/a.txt"]) {
+    const read = await run(env, ["runs", "read-file", "r1", path, "--base-url", server.base], { extra });
+    assert.equal(read.code, 0, `${path}: ${read.err}`);
+  }
+  assert.deepEqual(server.requests.map((r) => r.url), ["a/b.txt", "notes.md", "workspace/a.txt"].map((path) => `/v2/runs/r1/files/${path}`));
+});
+
+test("runs read-file refuses any other path that starts with a slash, and says where the path is taken from", async (t) => {
+  const { env } = scratch(t);
+  const server = await listener(t);
+  const extra = { AGENTRUN_API_KEY: "fake-test-key" };
+  for (const path of ["/etc/x", "/workspace", "/workspaces/x", "//workspace/x", "/etc/../x"]) {
+    const refused = await run(env, ["runs", "read-file", "r1", path, "--base-url", server.base], { extra });
+    assert.equal(refused.code, 2, `${path}: ${refused.err}`);
+    assert.match(refused.err, /PATH is taken from the run's work folder, as `agentrun runs files RUN_ID` lists it: for example, notes\/a\.md\./, path);
+  }
+  assert.equal(server.requests.length, 0, "nothing was sent");
+});
+
+test("runs read-file refuses behind /workspace/ what it refuses without it: an empty, . or .. segment (plain or encoded) and an encoded slash", async (t) => {
+  const { env } = scratch(t);
+  const server = await listener(t);
+  const extra = { AGENTRUN_API_KEY: "fake-test-key" };
+  const dots = /an argument may not hold a \. or \.\. path segment\./;
+  const segments = /PATH may not hold an empty, \. or \.\. segment \(plain or encoded\) or an encoded slash\./;
+  for (const [rest, words] of [["", segments], ["../x", dots], ["./x", dots], ["%2e%2e/x", segments], ["%2E/x", segments], ["/x", segments], ["a//b", segments], ["a/", segments], ["a%2Fb", segments]]) {
+    const path = `/workspace/${rest}`;
+    const refused = await run(env, ["runs", "read-file", "r1", path, "--base-url", server.base], { extra });
+    assert.equal(refused.code, 2, `${path}: ${refused.err}`);
+    assert.match(refused.err, words, path);
+  }
+  assert.equal(server.requests.length, 0, "nothing was sent");
+});
+
+test("home read still refuses a file path that starts with /workspace/", async (t) => {
+  const { env } = scratch(t);
+  const server = await listener(t);
+  const refused = await run(env, ["home", "read", "a", "/workspace/a/b.txt", "--base-url", server.base], { extra: { AGENTRUN_API_KEY: "fake-test-key" } });
+  assert.equal(refused.code, 2, refused.err);
+  assert.match(refused.err, /PATH may not hold an empty, \. or \.\. segment \(plain or encoded\) or an encoded slash\./);
+  assert.equal(server.requests.length, 0, "nothing was sent");
+});
+
 test("agents create --help and runs start --help end with the document's working body as a --body to paste, and pasted it works", { timeout: 120_000 }, async (t) => {
   const { dir, env } = scratch(t);
   const server = await serve(t, dir, env);
