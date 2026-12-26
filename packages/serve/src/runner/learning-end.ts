@@ -67,6 +67,7 @@ import { inReflect, type ReflectRange, reflectRanges } from "./end-of-run.js";
 import { attemptTags } from "../run-usage.js";
 import { journalEntries, journalSubmissions } from "./journal-reader.js";
 import { capNowOf, KINDS } from "./journal-kinds.js";
+import { commandRequest } from "./loop.js";
 import { bookedCapSpend, bookedSpend, cliModelWorked, type CostApart, endedStretchSpend, journalProvenOf, openRequestsOf, runCostApart, runCostOf, withoutRunnerBookings } from "./metrics.js";
 import { fits, sdkTakes, workflowDigest } from "./workflow-first.js";
 import { pendingFeedbackOf } from "./feedback-round.js";
@@ -176,8 +177,8 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
       // A source hook uploads task dialogue, not owner feedback addressed to AgentRun.
       // CLI corrections are written explicitly through the owner corrections API.
       if (launch.cli_learning) return [];
-      const [entries, rows, commands] = await Promise.all([runEntries(deps.store, runId, BACKGROUND_CONTEXT), runTimeline(deps.store, runId, BACKGROUND_CONTEXT, { settled: false }), deps.store.commands(runId, 0)]);
-      return ownerWords(entries, rows, messagesOf(commands));
+      const [entries, rows, commands, submissions] = await Promise.all([runEntries(deps.store, runId, BACKGROUND_CONTEXT), runTimeline(deps.store, runId, BACKGROUND_CONTEXT, { settled: false }), deps.store.commands(runId, 0), journalSubmissions(deps.store.readJournal(runId), BACKGROUND_CONTEXT)]);
+      return ownerWords(entries, rows, messagesOf(commands), submissions);
     },
     // The line alone: a kept one makes its own room on main (the file's oldest lines dropped), so main is not read here.
     correctionRefused: async ({ text, refuse }) => correctionRefused(text, refuse),
@@ -579,8 +580,9 @@ const committedOf = (done: LearningCommitResult): Committed =>
 
 /** A message a person sent that the run took: its whole text, as the run's commands keep it, and their own words beside
  *  it when they sent some (POST /runs/{id}/messages `said`), which its learning keeps in place of that text; `learn`
- *  false when they marked it so (POST /runs/{id}/messages `learn: false`), and its learning keeps nothing of it. */
-export type TakenMessage = { readonly text: string; readonly said?: string; readonly learn?: false };
+ *  false when they marked it so (POST /runs/{id}/messages `learn: false`), and its learning keeps nothing of it. `ids`: the
+ *  request ids its turn may be under. */
+export type TakenMessage = { readonly ids?: readonly string[]; readonly text: string; readonly said?: string; readonly learn?: false };
 
 /** The messages a person sent of a run's command rows `commands`, in the order they were written, each whole with its
  *  `said` when sent with one, or its `learn: false`: a steer's text, or the note of a deny (a message makes one of an
@@ -590,30 +592,55 @@ export type TakenMessage = { readonly text: string; readonly said?: string; read
  *  the list, so its row still pairs with it (personWords), never with a later message of the same text. */
 export function messagesOf(commands: readonly Command[]): TakenMessage[] {
   return commands.flatMap((command) => {
-    const body = (command.body ?? {}) as { text?: unknown; note?: unknown; said?: unknown; learn?: unknown; origin?: unknown; feedback?: unknown };
+    const body = (command.body ?? {}) as { text?: unknown; note?: unknown; said?: unknown; learn?: unknown; origin?: unknown; feedback?: unknown; message_id?: unknown };
     const text = command.kind === "steer" ? body.text : command.kind === "deny" ? body.note : undefined;
     // A grade's feedback round (its steer's `feedback`, written by the server alone: feedback-round.ts openFeedbackRound)
     // is no message of the job's: its rows are left out (withoutFeedbackRounds), so its command is too, or a later message
     // with its text would pair with it and keep the grade's words in place of its own.
     if (command.refused !== null || typeof text !== "string" || !text.trim() || body.origin !== undefined || body.feedback !== undefined) return [];
-    return [{ text: text.trim(), ...(typeof body.said === "string" ? { said: body.said } : {}), ...(body.learn === false ? { learn: false as const } : {}) }];
+    const request = commandRequest(command.id);
+    return [{ ids: [request, ...(typeof body.message_id === "string" ? [body.message_id] : [])], text: text.trim(), ...(typeof body.said === "string" ? { said: body.said } : {}), ...(body.learn === false ? { learn: false as const } : {}) }];
   });
 }
 
+const AGAIN = /(?::again)+$/;
+/** The request id each message of a run went under, by its row's id: a CLI's entry carries it, pi's submission names its
+ *  entry. None for one written before a CLI's every message carried it. */
+export function requestsOf(entries: readonly EntryLike[], submissions: readonly { readonly conversationId?: unknown; readonly requestId?: string; readonly entry?: unknown }[]): ReadonlyMap<string, string> {
+  const requests = new Map<string, string>();
+  for (const entry of entries) {
+    const request = (entry.data as { requestId?: unknown } | null | undefined)?.requestId;
+    if (typeof request === "string") requests.set(`${entry.conversationId}:${entry.id}`, request);
+  }
+  for (const one of submissions) if (one.requestId !== undefined && one.entry !== undefined) requests.set(`${one.conversationId}:${one.entry}`, one.requestId);
+  return requests;
+}
+
 /** A person's words of each of `rows` (their messages after the job's first, in order). A `user_message` row is paired
- *  with the first message of `taken` not yet paired whose text, as the row shows it (timeline.ts shownMessage: cut at
- *  CAPS.text), is the row's, so a long message's cut row still finds its own and the same text sent twice keeps each its
- *  own. A paired row's words are the message's `said` when sent with one, else its whole text, never the cut row; null
- *  when it was sent with `learn: false` (nothing of it is kept); a row no message pairs (the job's first input, a
- *  sign-in) keeps the row's text. */
-function personWords(rows: readonly TimelineEvent[], taken: readonly TakenMessage[]): Map<TimelineEvent, string | null> {
+ *  with its message of `taken` by the request id it went under (`requests`, requestsOf), whatever its text became on the
+ *  way (the runner names a message's files after its words). A row no id finds one for is paired with the first message not yet
+ *  paired whose text, as the row shows it (timeline.ts shownMessage: cut at CAPS.text), is the row's, so a long message's
+ *  cut row still finds its own and the same text sent twice keeps each its own. A paired row's words are the message's
+ *  `said` when sent with one, else its whole text, never the row's; null when it was sent with `learn: false` (nothing of
+ *  it is kept); a row no message pairs (the job's first input, a sign-in) keeps the row's text. */
+function personWords(rows: readonly TimelineEvent[], taken: readonly TakenMessage[], requests: ReadonlyMap<string, string>): Map<TimelineEvent, string | null> {
   const left = [...taken];
+  const pairs = new Map<TimelineEvent, TakenMessage>();
+  const pair = (of: (row: TimelineEvent, request: string | undefined) => ((one: TakenMessage) => boolean) | undefined): void => {
+    for (const row of rows) {
+      const is = row.kind === "user_message" && !pairs.has(row) ? of(row, requests.get(row.id)) : undefined;
+      const at = is ? left.findIndex(is) : -1;
+      if (at >= 0) pairs.set(row, left.splice(at, 1)[0]!);
+    }
+  };
+  // Every id first, so no row's text takes a message another row names. A withdrawn message goes again under its id and
+  // AGAIN, once for each time it was withdrawn (turn-messages.ts), so its row is found by the id without them.
+  pair((_, request) => (request === undefined ? undefined : (one) => one.ids?.includes(request) === true));
+  pair((_, request) => (request === undefined ? undefined : (one) => one.ids?.includes(request.replace(AGAIN, "")) === true));
+  pair((row) => (row.text === null ? undefined : (one) => shownMessage(one.text) === row.text));
   return new Map(rows.map((row) => {
-    const text = String(row.text ?? row.summary ?? "");
-    const at = row.kind === "user_message" && row.text !== null ? left.findIndex((one) => shownMessage(one.text) === row.text) : -1;
-    if (at < 0) return [row, text];
-    const [message] = left.splice(at, 1);
-    return [row, message!.learn === false ? null : message!.said ?? message!.text];
+    const message = pairs.get(row);
+    return [row, !message ? String(row.text ?? row.summary ?? "") : message.learn === false ? null : message.said ?? message.text];
   }));
 }
 
@@ -625,12 +652,12 @@ function personWords(rows: readonly TimelineEvent[], taken: readonly TakenMessag
  *  read whole from the run's commands (`taken`, messagesOf), never as its row cuts it: one sent with `said` is the
  *  person's own words, its text the host's, so `said` is kept; one without keeps its whole text; one sent with
  *  `learn: false` keeps nothing, no line. */
-export function ownerWords(entries: readonly EntryLike[], rows: readonly TimelineEvent[], taken: readonly TakenMessage[] = []): string[] {
+export function ownerWords(entries: readonly EntryLike[], rows: readonly TimelineEvent[], taken: readonly TakenMessage[] = [], submissions: Parameters<typeof requestsOf>[1] = []): string[] {
   const graded = pendingFeedbackOf(entries)?.text;
   const ended = entries.findLast((entry) => entry.kind === KINDS.end)?.id;
   const messages = withoutFeedbackRounds(rows).filter((row) => row.agent_label !== LEARNING_LABEL && !row.parent_tool_use_id && isMessageRow(row));
   // Read over every round's messages, so an earlier round's row pairs with its own message first.
-  const words = personWords(messages.slice(1), taken);
+  const words = personWords(messages.slice(1), taken, requestsOf(entries, submissions));
   const said = ended === undefined ? messages.slice(1) : messages.filter((row) => Number(row.id.split(":")[1]) > ended);
   const kept = said.filter((row) => row.kind === "user_message").map((row) => (words.has(row) ? words.get(row)! : String(row.text ?? row.summary ?? "")));
   return [...(graded ? [graded] : []), ...kept.filter((line): line is string => line !== null)];
@@ -898,8 +925,8 @@ const TRACE_TEXT = 600;
 
 /** One earlier run as the compile turn reads it (learn/compile.ts CompileTrace), from its timeline (traceFrom). */
 export async function traceOf(store: Store, runId: string, refuse: readonly string[]): Promise<CompileTrace> {
-  const [timeline, commands] = await Promise.all([runTimeline(store, runId, BACKGROUND_CONTEXT, { settled: false }), store.commands(runId, 0)]);
-  return traceFrom(timeline, refuse, messagesOf(commands));
+  const [timeline, commands, entries, submissions] = await Promise.all([runTimeline(store, runId, BACKGROUND_CONTEXT, { settled: false }), store.commands(runId, 0), runEntries(store, runId, BACKGROUND_CONTEXT), journalSubmissions(store.readJournal(runId), BACKGROUND_CONTEXT)]);
+  return traceFrom(timeline, refuse, messagesOf(commands), requestsOf(entries, submissions));
 }
 
 /** A run's trace from its timeline rows, the end-of-run turn's (LEARNING_LABEL) left out: its first message (the
@@ -909,7 +936,7 @@ export async function traceOf(store: Store, runId: string, refuse: readonly stri
  *  (its feedback round is no turn of the job's: withoutFeedbackRounds); every text cut of `refuse` and every secret's
  *  shape. A person's message is read as ownerWords reads it (`taken`, messagesOf over the run's commands): its `said`
  *  when sent with one, else its whole text; one sent with `learn: false` is left out. */
-export function traceFrom(timeline: readonly TimelineEvent[], refuse: readonly string[], taken: readonly TakenMessage[] = []): CompileTrace {
+export function traceFrom(timeline: readonly TimelineEvent[], refuse: readonly string[], taken: readonly TakenMessage[] = [], requests: ReadonlyMap<string, string> = new Map()): CompileTrace {
   // A person's own command (isPersonShellRow) is no call the job made: never the compile turn's to learn from.
   const rows = withoutFeedbackRounds(timeline).filter((row) => row.agent_label !== LEARNING_LABEL && !isPersonShellRow(row));
   const shown = { text: (text: string) => redactSecrets(text, refuse, Number.POSITIVE_INFINITY).replace(/\s+/g, " ").trim() };
@@ -922,7 +949,7 @@ export function traceFrom(timeline: readonly TimelineEvent[], refuse: readonly s
   const calls = rows.filter((row) => row.kind === "tool_use" && models(row)).slice(0, TRACE_CALLS).map((row) => ({ tool: cut(row.tool_name), input: cut(row.tool_input_preview), ...(failed.has(row.tool_use_id) ? { failed: true as const } : {}) }));
   const answer = rootAnswerRow(rows)?.text;
   const first = messages[0];
-  const words = personWords(messages.slice(1), taken);
+  const words = personWords(messages.slice(1), taken, requests);
   return { input: first ? cut(first.text ?? first.summary) : "", calls, answer: cut(answer), feedback: messages.slice(1).filter((row) => row.kind === "user_message" && words.get(row) !== null).map((row) => cut(words.get(row))) };
 }
 

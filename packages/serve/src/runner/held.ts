@@ -17,6 +17,8 @@ import type { ApprovalPrice, ToolEffect } from "../tool-gate.js";
 import type { ServerKind } from "../email/names.js";
 import type { EmailMode, HostVerdict, ModelLoginAnswer } from "../learning-judge.js";
 import type { ToolExecutionResult } from "@earendil-works/pi-durable";
+import type { UploadedFile } from "../uploads.js";
+import type { Answered } from "./message-files.js";
 import type { Workspace } from "../workspace/workspace.js";
 import type { Pieces } from "../workspace/pieced.js";
 import type { GithubAppAccessAt } from "./github-app.js";
@@ -258,6 +260,10 @@ export interface Held {
    *  claim's seed: `laid` says only whether the process's seed lay laid any (false: none is laid). Its audits, promotion
    *  and replay reads are the runner's. */
   learnedFirst(ask: { readonly laid: boolean }): Promise<LearnedFirst>;
+  /** The files the run's message of row `commandId` names (message-files.ts), and a piece of its file `index`: read by
+   *  the runner off that row, so the process reaches no other upload. */
+  messageFiles(commandId: number): Promise<Answered<readonly UploadedFile[]>>;
+  messageFile(commandId: number, index: number, offset: number): Promise<Answered<Uint8Array>>;
   /** The runner's live address (live-reach.ts runnerLiveOf) with what checks a request for this run's viewers alone
    *  (liveForRun): the claim's own HMAC proof key, or the server's public keys (each SPKI PEM) where the runner has
    *  them, and then no HMAC key. None on a runner on its server's machine. */

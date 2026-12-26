@@ -409,6 +409,11 @@ export class WorkspaceUploads implements UploadStore {
     return Readable.from(piecesOf(first, read, file.size_bytes), { objectMode: false });
   }
 
+  /** At most `length` bytes of ready file `file` from `offset`. */
+  async piece(file: UploadedFile, offset: number, length: number): Promise<Uint8Array> {
+    return this.workspace.read(`${file.file_id}/${BYTES}`, { offset, length: Math.min(length, Math.max(0, file.size_bytes - offset)) });
+  }
+
   /** Marks each of `ids` as named by run `runId`, at `now`. */
   async mark(ids: readonly string[], runId: string, now = Date.now()): Promise<void> {
     await Promise.all(ids.map((id) => this.workspace.write(`${id}/${MARKS}/${runId}`, `${JSON.stringify({ at: new Date(now).toISOString() })}\n`)));

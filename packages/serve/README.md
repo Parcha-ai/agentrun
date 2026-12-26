@@ -7201,6 +7201,10 @@ file is `404`. A key made in the console, the console's session and a server tok
 are `403` there: the host's own token alone reads the bytes. It is not an operation of the served document: no client
 calls it, and a proxy serving the document's operations never hands it on.
 
+A message to a run can bring files too (`file_ids` in `POST /v2/runs/{id}/messages`), copied to `inputs/<message_id>/`
+before the agent reads it. Off unless the server starts with `AGENTRUN_MESSAGE_FILES=1` (`features.messages.files` in
+`GET /v2/capabilities`): such a message is then `501 unsupported_here`, and nothing is written.
+
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,
 folders kept, before the run's process starts, whatever its harness; a name already taken gets a suffix (`notes-2.txt`,

@@ -29,6 +29,7 @@ import { bookCutRequests, bookOwedComputers, bookToolReceipts } from "./book-cut
 import { drainReportsFor, readToolReports } from "./end-reports.js";
 import { readLaunchBody } from "../run-launch.js";
 import { type BoundTimer, END_PATCH_MS, REAL_TIMER } from "./loop.js";
+import { messageFileIds } from "./message-files.js";
 import { type Claim, ClaimRefused, closeMayHandBack, endTraceAfter, PlatformEnded, RunProcessDied, RunProcessGone, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { monotonicAt, ProcessClose, runnerReserveMs, runnerStopBy } from "./process-close.js";
 import { type ClaimEvent, type ClaimState, initialClaim, move, renewalDue } from "./claim-state.js";
@@ -571,6 +572,9 @@ interface Held {
    *  a reopen's follow-up still on its way: the claim read it unsent, and a grade's words ran as a plain turn). */
   opened: boolean;
   delivering: boolean;
+  /** The row being handed on is a message whose files are copied first, which may take long: a stop or a cancel written
+   *  meanwhile is handed on at the next poll, past it (stopsFirst). */
+  copying: boolean;
   /** A command was written while a delivery was in flight: one more delivery follows its end. */
   deliverAgain: boolean;
   /** The delivery under way, which the end waits for (up to endWaitMs) before it writes. */
@@ -1358,11 +1362,14 @@ export function startRunner(options: RunnerOptions): Runner {
           }
           let outcome: Awaited<ReturnType<typeof held.loop.command>>;
           try {
+            held.copying = messageFileIds(row).length > 0;
             outcome = COMMAND_KINDS.has(row.kind) ? await held.loop.command(row) : { refused: `no command is of kind ${JSON.stringify(row.kind)}` };
           } catch (error) {
             if (isFenced(error) || held.fence.state.sealed || shutdown.killed) throw error;
             blocked = { error };
             continue;
+          } finally {
+            held.copying = false;
           }
           if (held.fence.state.sealed || shutdown.killed) return;
           // `taken`: the loop's commit took it. `later`: left untaken for the run's next claim. Only a refusal is written here.
@@ -1390,16 +1397,30 @@ export function startRunner(options: RunnerOptions): Runner {
     held.inFlight = delivery;
     return delivery;
   };
+  /** Hands on the stop and cancel rows of `rows` while a message before them has its files copied, each once (held.passed):
+   *  every other row waits behind the message, in the order they were sent. */
+  const stopsFirst = (held: Held, rows: readonly Command[]): void => {
+    for (const row of rows) {
+      if (held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost || shutdown.killed) return;
+      if ((row.kind !== "stop" && row.kind !== "cancel") || row.takenAt !== null || held.passed.has(row.id)) continue;
+      held.passed.add(row.id);
+      stopLoop(held, { kind: "command", commandId: row.id, ...(row.kind === "cancel" ? { cancel: true as const } : {}) });
+    }
+  };
   /** One read of every held run's new command rows a tick (store.commandsOf), never one per run, each run's then handed
    *  to its loop; the next tick is set once this read is done. */
   const deliverAll = () => {
     if (!shutdown.delivering) return;
     void (async () => {
-      const due = [...runs.values()].filter((held) => held.opened && !(held.delivering || held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost));
+      const due = [...runs.values()].filter((held) => held.opened && !((held.delivering && !held.copying) || held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost));
       if (due.length === 0) return;
       try {
         const rows = await store.commandsOf(due.map((held) => ({ runId: held.claim.runId, after: held.cursor })));
-        for (const held of due) void deliver(held, rows.get(held.claim.runId) ?? []);
+        for (const held of due) {
+          const mine = rows.get(held.claim.runId) ?? [];
+          if (held.copying) stopsFirst(held, mine);
+          else void deliver(held, mine);
+        }
       } catch (error) {
         for (const held of due) emit({ type: "error", runId: held.claim.runId, step: "commands", message: message(error) });
       }
@@ -2126,7 +2147,7 @@ export function startRunner(options: RunnerOptions): Runner {
     const held: Held = {
       passed: new Set(),
       get claim() { return fence.state.claim; },
-      loop, fence, faults, abort, gone, cursor: 0, opened: false, delivering: false, deliverAgain: false,
+      loop, fence, faults, abort, gone, cursor: 0, opened: false, delivering: false, copying: false, deliverAgain: false,
       mib, asked: () => asked,
       ...(learningDeadline !== undefined && pastDeadline ? { learningDeadline, pastDeadline } : {}),
     };

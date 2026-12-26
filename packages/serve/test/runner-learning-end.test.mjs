@@ -561,10 +561,13 @@ test("ownerWords: the same 3.5 KB message sent twice with different saids: each 
   assert.deepEqual(ownerWords([], rows, [{ text: content, said: "Mail goes to 4215." }, { text: content, said: "Never to 4216." }]), ["Mail goes to 4215.", "Why 42?", "Never to 4216."]);
 });
 
+/** The messages as a person sent them, without the request ids their rows are found by. */
+const wordsOf = (commands) => messagesOf(commands).map(({ ids: _, ...message }) => message);
+
 test("messagesOf: every message a person sent, whole, in order, with its said when sent with one: a steer's text, a deny's note; a refused row, a trigger's or the server's steer and a deny with no note are left out", () => {
   const command = (kind, body, refused = null) => ({ kind, body, refused });
   const big = longFollowUp("Freight goes to 6400.");
-  assert.deepEqual(messagesOf([
+  assert.deepEqual(wordsOf([
     command("steer", { text: `  ${big}\n` }),
     command("steer", { text: "Refused one.", said: "x" }, "the run had ended"),
     command("steer", { text: "A trigger fired.", origin: { kind: "trigger", source: "webhook", trigger_id: "t1" } }),
@@ -583,7 +586,7 @@ test("messagesOf + ownerWords: a grade's feedback steer is no person's message: 
     command("steer", { text: graded, said: "Mine: freight goes to 6400." }),
     command("steer", { text: graded, said: "Again, mine." }),
   ];
-  assert.deepEqual(messagesOf(commands), [{ text: graded, said: "Mine: freight goes to 6400." }, { text: graded, said: "Again, mine." }], "the grade's steer is left out");
+  assert.deepEqual(wordsOf(commands), [{ text: graded, said: "Mine: freight goes to 6400." }, { text: graded, said: "Again, mine." }], "the grade's steer is left out");
   // The grade's round's rows are left out of the job's (withoutFeedbackRounds); the two follow-ups' rows remain.
   const job = [row("0:1", "user_message", { text: "Question 1" }), row("0:2", "final_answer", { text: "42" })];
   const rows = [...job, row("0:9", "user_message", { text: graded }), row("0:11", "user_message", { text: graded })];
@@ -599,7 +602,7 @@ test("messagesOf + ownerWords + traceFrom: a message sent with learn: false (a s
     command("steer", { text: wrapped }),
     command("steer", { text: "Mail goes to 4215.", said: "Mail goes to 4215." }),
   ];
-  assert.deepEqual(messagesOf(commands), [{ text: wrapped, learn: false }, { text: "Do not send it.", learn: false }, { text: wrapped }, { text: "Mail goes to 4215.", said: "Mail goes to 4215." }]);
+  assert.deepEqual(wordsOf(commands), [{ text: wrapped, learn: false }, { text: "Do not send it.", learn: false }, { text: wrapped }, { text: "Mail goes to 4215.", said: "Mail goes to 4215." }]);
   const job = [row("0:1", "user_message", { text: "Question 1" }), row("0:2", "final_answer", { text: "42" })];
   const rows = [...job, shownRow("0:5", wrapped), row("0:7", "user_message", { text: "Do not send it." }), shownRow("0:9", wrapped), row("0:11", "user_message", { text: "Mail goes to 4215." })];
   assert.deepEqual(ownerWords([], rows, messagesOf(commands)), [wrapped, "Mail goes to 4215."], "the two marked messages keep nothing; the unmarked one with the same text keeps its whole text");
@@ -607,6 +610,21 @@ test("messagesOf + ownerWords + traceFrom: a message sent with learn: false (a s
   assert.deepEqual(ownerWords([], [...job, shownRow("0:5", wrapped)], marked), [], "one marked message alone: no line");
   assert.deepEqual(traceFrom([...job, shownRow("0:5", wrapped)], [], marked).feedback, [], "nor a follow-up in the compile's trace");
   assert.deepEqual(traceFrom(rows, [], messagesOf(commands)).feedback.length, 2, "the unmarked two are in the trace");
+});
+
+test("ownerWords: a message withdrawn twice, its row no longer its text, is found by its id: learn: false keeps nothing of it; a row whose id finds no message is found by its text", () => {
+  const steer = (id, text) => ({ id, kind: "steer", body: { text, learn: false }, refused: null });
+  const taken = messagesOf([steer(7, "Freight goes to 6400."), steer(8, "Mail goes to 4215.")]);
+  const rows = [row("0:1", "user_message", { text: "Question 1" }), row("0:2", "final_answer", { text: "42" }), row("0:5", "user_message", { text: 'Freight goes to 6400.\n\nFiles for this message: "inputs/m1/a.txt" (1 B).' }), row("0:7", "user_message", { text: "Mail goes to 4215." })];
+  const submissions = [{ conversationId: 0, entry: 5, requestId: "agentrun:command:7:again:again" }, { conversationId: 0, entry: 7, requestId: "another" }];
+  assert.deepEqual(ownerWords([], rows, taken, submissions), []);
+});
+
+test("ownerWords: a row found by its id takes no second message by its text: the same words sent twice, the later with learn: false, keep each its own", () => {
+  const steer = (id, more) => ({ id, kind: "steer", body: { text: "Mail goes to 4215.", ...more }, refused: null });
+  const taken = messagesOf([steer(7, { said: "First." }), steer(8, { learn: false })]);
+  const rows = [row("0:1", "user_message", { text: "Question 1" }), row("0:2", "final_answer", { text: "42" }), row("0:5", "user_message", { text: "Mail goes to 4215." }), row("0:7", "user_message", { text: "Mail goes to 4215." })];
+  assert.deepEqual(ownerWords([], rows, taken, [{ conversationId: 0, entry: 5, requestId: "agentrun:command:7" }]), ["First."]);
 });
 
 test("ownerWords: a subagent's task prompt (a child conversation's user_message) is not the owner's; a root message after the answer still is", () => {

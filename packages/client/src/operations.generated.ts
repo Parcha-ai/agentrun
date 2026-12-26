@@ -1396,6 +1396,7 @@ export type RunFile = {
 
 export type MessageCreate = {
   content: string;
+  file_ids?: Array<Id>;
   max_cost_usd?: number;
   after_message_id?: string | null;
   question_asked_at?: string;
@@ -1937,6 +1938,7 @@ export type Features = {
     answer: boolean;
     follow_up: boolean;
     steer_workflow_runs: boolean;
+    files?: boolean;
     durable_answer?: boolean;
     durable_follow_up?: boolean;
     durable_steer?: boolean;

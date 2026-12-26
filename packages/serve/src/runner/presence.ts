@@ -324,6 +324,28 @@ export async function refuseExpectModeWhileEarlierRunner(runners: Pick<Runners, 
   await refuseWhileEarlierRunner(runners, build, compatible, "expect_mode", EXPECT_MODE_FLOOR, "its end could open the run again for this message");
 }
 
+/** Files on a message (POST /runs/{run_id}/messages `file_ids`) are off unless the operator starts the server with this
+ *  set to 1: anything else is off. The server alone asks it. A runner delivers what was taken, with its files, also when
+ *  the setting is off by then. */
+export const MESSAGE_FILES_ENV = "AGENTRUN_MESSAGE_FILES";
+/** The first release whose runner puts a message's `file_ids` into the run's inputs/ (messagefiles/1): one before it
+ *  delivers the message without them, and says nothing. By LOWER_CAP_FLOOR's rule. */
+export const MESSAGE_FILES_FLOOR = "0.1.0-beta.1400";
+const knowsMessageFiles = (beside: BesideRunner | undefined) => (version: string | null, server: string, row: RunnerRow): boolean =>
+  knowsSince(MESSAGE_FILES_FLOOR, version, server) || (beside !== undefined && version === server && row.runner === beside.runner && row.incarnation === beside.incarnation);
+
+/** Refuses a message sent with `file_ids` while a runner that does not know them is there, by
+ *  refuseExpectModeWhileEarlierRunner's rule. 503 `unavailable`, retryable: nothing is written. */
+export async function refuseMessageFilesWhileEarlierRunner(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsMessageFiles(beside), "file_ids", MESSAGE_FILES_FLOOR, "it would deliver the message without its files");
+}
+
+/** features.messages.files (GET /capabilities), on a server whose operator turned it on (MESSAGE_FILES_ENV): true while a
+ *  message with `file_ids` is not refused for a runner there. */
+export async function messageFilesKnown(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsMessageFiles(beside)(row.version, build, row));
+}
+
 /** The first release that knows a run's own `tool_settings` (runtooldenies/1): its runner reads the launch's denies over
  *  the run's definition at its claim (default-tools.ts runRevision), so the run's gate refuses each tool its start denied.
  *  A runner before it reads the launch without them and runs every tool its definition grants. By EXPECT_MODE_FLOOR's
