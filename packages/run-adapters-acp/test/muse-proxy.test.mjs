@@ -88,6 +88,17 @@ test('a step of Muse\'s turn as recorded reaches the provider with its credentia
   assert.deepEqual(halted, []);
 });
 
+test("the fake Responses origin does not count a request without a credential outside the API's paths; a wrong path with one, or under /v1/, is counted", async (t) => {
+  const { origin, post } = await started(t);
+  const { status } = await fetch(`${origin.url}/`);
+  assert.deepEqual(origin.requests, [], 'nothing recorded');
+  assert.equal(status, 404);
+  assert.equal((await fetch(`${origin.url}/v1/other`)).status, 404);
+  assert.equal((await fetch(`${origin.url}/other`, { headers: { authorization: 'Bearer any' } })).status, 404);
+  assert.equal((await post(recorded('mainFirst'))).status, 200);
+  assert.deepEqual(origin.requests.map(({ method, path }) => `${method} ${path}`), ['GET /v1/other', 'GET /other', 'POST /v1/responses']);
+});
+
 test('a step that asks the provider to keep it is sent with store off', async (t) => {
   const { origin, post } = await started(t);
   const step = recorded('mainFirst');
