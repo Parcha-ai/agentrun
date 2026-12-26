@@ -27,7 +27,7 @@ import { capNowOf, type EndData, KINDS } from "./runner/journal-kinds.js";
 import { journalRecords } from "./runner/journal-reader.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
 import { runKindAndState } from "./store-reads/runs.js";
-import { callCutsOnce, runTimeline, servedSince, wholeAnswerFor, wholeAnswers } from "./store-reads/journal.js";
+import { callCutsOnce, runTimeline, servedSince, wholeAnswerFor, wholeAnswers, paneReadsAhead, SERVED_JOURNAL } from "./store-reads/journal.js";
 import { FINAL_STATES, type Store } from "./store/store.js";
 
 export type ServedTimelineDeps = {
@@ -92,7 +92,7 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
       // reopen leaves) whose journal holds no end, by its row (answersOf `final`).
       const run = await snapshot.runs.get(runId);
       const ended = run ? FINAL_STATES.includes(run.state) : false;
-      const records = await journalRecords(snapshot.readJournal(runId), context);
+      const records = await journalRecords(snapshot.readJournal(runId, SERVED_JOURNAL), context);
       // A question the agent asked (ask_person) and waits on: its waiting row after the call's result (run-view.ts withAsks), as
       // the run's view carries it and main's served Timeline did, so the console's "The agent asks" box reads that question,
       // never an earlier wait's words.
@@ -178,7 +178,8 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
 async function timelineReadsAhead(store: Store, runId: string, context: Context, bookings: boolean): Promise<void> {
   const run = await store.runs.get(runId);
   if (bookings && run && !FINAL_STATES.includes(run.state)) await store.runs.timelineActivity(runId);
-  const records = await journalRecords(store.readJournal(runId), context);
+  const records = await journalRecords(store.readJournal(runId, SERVED_JOURNAL), context);
+  await paneReadsAhead(store, runId, records.entries);
   await runKindAndState(store, runId);
   await store.commands(runId, 0);
   await store.mcp.pin(runId);

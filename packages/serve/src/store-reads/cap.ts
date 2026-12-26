@@ -11,7 +11,7 @@ import { bookedDecisionsOf, bookedListSpend, bookedSpend, openRequestsOf, cliMod
 import { journalSubmissions, type JournalRecords } from "../runner/journal-reader.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./decisions.js";
 import { ByteLru } from "../byte-lru.js";
-import { inFlightEntries, isCliRecord, journalRevisionOf, LIGHT_JOURNAL, runEntries, turnCutOf, withPaidCosts } from "./journal.js";
+import { inFlightEntries, isCliRecord, journalRevisionOf, LIGHT_JOURNAL, runEntries, turnCutOf, withPaidCosts, SERVED_JOURNAL } from "./journal.js";
 
 /** A CLI run whose model answered or called a tool with no model request booked (metrics.ts cliModelWorked): what it
  *  spent no booking read, so its spend is unknown. */
@@ -61,7 +61,7 @@ export function idleBooking(entries: readonly EntryLike[], model: BookedSpend, i
 // any request still lacks its booking, without reading the run's tasks.
 async function openSubmissions(store: Store, runId: string, context: Context, entries: readonly EntryLike[], journal: SpendJournal) {
   if (!openRequestsOf(entries)) return undefined;
-  return journalSubmissions(journal === "whole" ? store.readJournal(runId) : store.readJournal(runId, journal), context);
+  return journalSubmissions(journal === "whole" ? store.readJournal(runId, SERVED_JOURNAL) : store.readJournal(runId, journal), context);
 }
 
 async function liveCut(store: Store, runId: string, context: Context, entries: readonly EntryLike[], journal: SpendJournal): Promise<boolean> {

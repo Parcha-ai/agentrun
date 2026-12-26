@@ -81,16 +81,18 @@ function standInScript(script) {
   };
 }
 
-/** The adapter loop for the suite's setup: claude-agent as the runner's harnesses give it, on the stand-in CLI. */
-export function claudeAgentSpec(setup) {
+/** The adapter loop for the suite's setup: claude-agent as the runner's harnesses give it, on the stand-in CLI. With
+ *  `fetch`, what the CLI says is a model request of its own, answered by it and booked at `price`. */
+export function claudeAgentSpec(setup, options = {}) {
+  strictOptions("claudeAgentSpec", options, ["fetch", "price"]);
   strictOptions("claudeAgentSpec's setup", setup, ["script", "tools", "hooks", "agentId", "endOfRun", "received"]);
   const { script, tools, hooks, agentId, endOfRun, received } = setup;
   return async () => {
     const harness = await productionCliHarness("claude-agent", {
       model: MODEL,
       sessionsDir: SESSIONS,
-      env: { ANTHROPIC_API_KEY: `not-a-secret-${"x"}`, ANTHROPIC_BASE_URL: "https://faux.invalid" },
-      sdk: fakeSdk({ mirrorLagMs: 10, ...standInScript(script), ...(received ? { onMessage: ({ text, priority }) => received({ text, ...(priority ? { priority } : {}) }) } : {}) }),
+      ...(options.fetch ? { fetch: options.fetch, price: options.price } : { env: { ANTHROPIC_API_KEY: `not-a-secret-${"x"}`, ANTHROPIC_BASE_URL: "https://faux.invalid" } }),
+      sdk: fakeSdk({ mirrorLagMs: 10, ...(options.fetch ? { remoteModel: true } : {}), ...standInScript(script), ...(received ? { onMessage: ({ text, priority }) => received({ text, ...(priority ? { priority } : {}) }) } : {}) }),
     });
     harnesses.add(harness);
     return {

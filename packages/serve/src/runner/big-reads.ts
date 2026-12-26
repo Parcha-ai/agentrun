@@ -16,7 +16,8 @@
 import { deserialize } from "node:v8";
 import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
 import type { LoopEnd } from "./loop-contract.js";
-import type { JournalReads } from "../store/store.js";
+import type { EntryRecord } from "@earendil-works/pi-durable";
+import type { JournalReads, ServedJournalReads } from "../store/store.js";
 
 const MIB = 1024 * 1024;
 /** The most bytes one answer pulled in pieces may have, and the most a run's held answers may come to at once. */
@@ -244,7 +245,7 @@ export async function startAnswer(start: Promise<LoopEnd>, refused: () => TurnTo
 
 /** A journal's reads for run `runId` as its process makes them: each `call(read, args)` to the runner with the arguments
  *  the caller gave but its context (the runner reads with its own: run-child-host.ts readOf), its answer read whole. */
-export function journalReaderOf(runId: string, call: (read: string, args: unknown[]) => Promise<unknown>): JournalReads {
+export function journalReaderOf(runId: string, call: (read: string, args: unknown[]) => Promise<unknown>): ServedJournalReads {
   const read = async (method: string, ...args: unknown[]) => (await readWhole(await call(method, args))) as never;
   return {
     runId,
@@ -262,6 +263,15 @@ export function journalReaderOf(runId: string, call: (read: string, args: unknow
     document: ((address: unknown, at: unknown) => read("document", address, at)) as JournalReads["document"],
     scanDocuments: ((query: unknown, limit: unknown, cursor: unknown) => read("scanDocuments", query, limit, cursor)) as JournalReads["scanDocuments"],
     commitsAfter: (after, limit) => read("commitsAfter", after, limit),
+    // The process reads its own run's journal whole, so nothing asks this of it; one read an entry says the same.
+    wholeEntries: async (ids) => {
+      const out: EntryRecord[] = [];
+      for (const id of ids) {
+        const found = (await read("entry", id)) as { readonly entry: EntryRecord } | undefined;
+        if (found) out.push(found.entry);
+      }
+      return out;
+    },
     close: async () => {},
   };
 }

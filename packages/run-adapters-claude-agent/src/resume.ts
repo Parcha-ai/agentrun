@@ -7,7 +7,7 @@
 // the result the journal holds, never run again. A call cut off is left as before: the CLI answers it
 // "[Tool call interrupted]", and the recovery note says what the log knows of it.
 import type { GateAnswer, GateCall } from '@parcha/agentrun-kernel';
-import { askGate, type CallOutcome, type DanglingCall, resumeUnstartedCalls, type ToolBridge, unstartedCalls } from './host/process.js';
+import { askGate, type CallOutcome, type DanglingCall, resumeUnstartedCalls, stoppedCalls, type ToolBridge, unstartedCalls } from './host/process.js';
 import type { DriveContext } from './host/kernel.js';
 import { uuidFrom } from './ids.js';
 import type { JournalSessionStore, TranscriptLine } from './store.js';
@@ -165,6 +165,18 @@ export async function resumeDanglingCalls(ctx: DriveContext, bridge: ToolBridge,
     store.extend(resultLine(store.lines(child), call, outcome, child), child);
   });
   await store.flush();
+}
+
+/**
+ * A turn a person stopped: each call it left without a result, in the main conversation or the sub-agent `child`'s, is
+ * answered as stopped, so the next turn's CLI starts past it and runs none (stoppedCalls). A WebSearch that never
+ * started is one too; one that had is left to the CLI, which never runs it again.
+ */
+export async function answerStoppedCalls(ctx: Pick<DriveContext, 'state'>, store: JournalSessionStore, child?: string): Promise<void> {
+  const [calls, searches] = [danglingCalls(store.lines(child), child), danglingSearches(store.lines(child), child)];
+  const answers = stoppedCalls(ctx, [...calls, ...unstartedCalls(ctx, searches)]);
+  for (const { call, outcome } of answers) store.extend(resultLine(store.lines(child), call, outcome, child), child);
+  if (answers.length > 0) await store.flush();
 }
 
 /** The tool uses whose result the transcript holds, by id: what the model reads when the CLI loads it. A compaction

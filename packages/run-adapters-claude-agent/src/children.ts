@@ -29,6 +29,8 @@ export interface HarnessSubagents extends SubagentsOption {
 }
 
 const CHILD_STREAM = 'claude-child';
+/** The sub-agents the log holds, each once. */
+export const childIds = (journal: NativeJournal): string[] => [...new Set(journal.records<ChildRecord>(CHILD_STREAM).map((r) => r.data.id))];
 /** How long the CLI may take to hand an ended sub-agent's answer on. */
 const WAKE_MS = 10_000;
 

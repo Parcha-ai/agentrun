@@ -47,7 +47,7 @@ const script = (files) => [{ type: 'custom_tool_call', name: 'exec', input: `for
 /** A session on a window of 128,000 whose model is `answer(request)`: the items it says, or a Response of its own.
  *  Each request: its size in tokens as the provider reports it (`perToken` characters each), whether it asks for the
  *  summary, whose it is (a sub-agent's path), and how many results in it are withheld. */
-function world(t, { model = 'gpt-5.5', chars = 20_000, perToken = 4, subagents, answer }) {
+function world(t, { model = 'gpt-5.5', chars = 20_000, perToken = 4, window = 128_000, subagents, answer }) {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-summary-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const requests = [];
@@ -64,6 +64,8 @@ function world(t, { model = 'gpt-5.5', chars = 20_000, perToken = 4, subagents, 
       const request = {
         size: Math.ceil(text.length / perToken), text, signal: init.signal,
         summary: /CONTEXT CHECKPOINT COMPACTION/.test(JSON.stringify(body.input.at(-1))),
+        // The texts of the results since the model's last answer.
+        printed: body.input.slice(body.input.findLastIndex((item) => /_call$/.test(item.type)) + 1).filter((item) => /_call_output$/.test(item.type)).flatMap((item) => (typeof item.output === 'string' ? [item.output] : item.output.map((part) => part.text ?? ''))),
         // Only the sub-agent's conversation is ever summarised where there is one, and its summary drops the message that names it.
         who: body.input.findLast((item) => item.type === 'agent_message' && item.recipient !== '/root')?.recipient ?? (subagents && text.includes('THE-SUMMARY') ? '/root/reader' : '/root'),
         withheld: body.input.filter((item) => /_call_output$/.test(item.type) && JSON.stringify(item.output).includes('not shown: this result')).length,
@@ -84,7 +86,7 @@ function world(t, { model = 'gpt-5.5', chars = 20_000, perToken = 4, subagents, 
   const read = { name: 'read', description: 'Read a file.', inputSchema: { type: 'object', properties: { file: { type: 'number' } } }, replay: 'never', call: async ({ file }) => ({ text: `FILE-${file} ${'word '.repeat(chars / 5)}` }) };
   const store = memorySessionStore();
   const open = async () => {
-    const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [read], context: 'fresh', contextWindow: 128_000 }, {
+    const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [read], context: 'fresh', contextWindow: window }, {
       writer: await store.open('s1'), signal: new AbortController().signal,
       models: { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} },
       onEvent: () => {}, gate: async () => 'allow',
@@ -199,3 +201,55 @@ for (const [how, answer] of [
     assert.ok(w.requests.every((one) => !one.text.includes('HALF-SUMMARY')), 'no half summary');
   });
 }
+
+// A code-mode script says itself how much it prints, and Codex looks at its size only once it is back. The provider's count
+// of the first request is given, so one step stands for a long conversation.
+const prints = (limit, chars) => [{ type: 'custom_tool_call', name: 'exec', input: `// @exec: {"max_output_tokens": ${limit}}\ntext("PRINTED " + "word ".repeat(${chars / 5}));` }];
+const waits = (cell, limit) => [{ type: 'function_call', name: 'wait', arguments: JSON.stringify({ cell_id: cell, yield_time_ms: 10_000, max_tokens: limit }) }];
+const total = (texts) => texts.reduce((sum, text) => sum + text.length, 0);
+
+/** A turn whose conversation holds `held` tokens when `ask` prints: its requests from that one on. */
+async function printedAt(t, { held, ask, ...options }) {
+  let step = 0;
+  const w = world(t, { model: 'gpt-6.3-astra', window: 272_000, ...options, answer: (request) => {
+    if (request.summary) return [words('THE-SUMMARY')];
+    const items = ask[step++]?.(request);
+    return items ? Object.assign(items, { size: held }) : [words('Done.')];
+  } });
+  const session = await w.open();
+  await session.send('Print the file.');
+  assert.deepEqual(await session.turnEnd(), { status: 'completed' }, sizes(w.requests));
+  return w.requests;
+}
+
+for (const [how, window, held, ask] of [
+  ['one script that asks for 90,000 tokens', 272_000, 240_000, [() => prints(90_000, 360_000)]],
+  ['one script that asks for 90,000 tokens on a window of 128,000', 128_000, 90_000, [() => prints(90_000, 360_000)]],
+  ['four scripts in one answer', 272_000, 240_000, [() => [1, 2, 3, 4].flatMap(() => prints(10_000, 40_000))]],
+  ['a wait that asks for 60,000 tokens', 272_000, 240_000, [
+    () => [{ type: 'custom_tool_call', name: 'exec', input: '// @exec: {"yield_time_ms": 10}\nawait new Promise((r) => setTimeout(r, 400)); text("PRINTED " + "word ".repeat(40000));' }],
+    ({ text }) => waits(/cell ID (\w+)/.exec(text)[1], 60_000),
+  ]],
+]) {
+  test(`${how}: the summary's request holds what fits the window, and the turn goes on from the summary`, { skip, timeout: 90_000 }, async (t) => {
+    const requests = await printedAt(t, { window, held, ask });
+    const at = requests.findIndex((one) => one.summary);
+    assert.ok(at > 0, sizes(requests));
+    const room = (resultsEnd(window) - held - 200) * 3;
+    const { printed } = requests[at];
+    assert.ok(total(printed) <= room && total(printed) > room * 0.9, `${total(printed)} characters printed, room for ${room}`);
+    assert.ok(printed.some((text) => text.includes('PRINTED word') && /kept \d+ of \d+ characters/.test(text)), 'the start of what was printed, and that it was cut');
+    assert.equal(requests.filter((one) => one.summary).length, 1, sizes(requests));
+    assert.match(requests[at + 1].text, /THE-SUMMARY/);
+  });
+}
+
+test('a large script output with room left, and a summary whose results fit, are sent as Codex wrote them', { skip, timeout: 90_000 }, async (t) => {
+  const early = await printedAt(t, { held: 100_000, ask: [() => prints(90_000, 360_000)] });
+  assert.equal(early.some((one) => one.summary), false, sizes(early));
+  assert.ok(total(early.at(-1).printed) > 350_000, 'whole');
+  const late = await printedAt(t, { held: 243_000, ask: [() => prints(8_000, 32_000)] });
+  const summary = late.find((one) => one.summary);
+  assert.ok(summary, sizes(late));
+  assert.ok(total(summary.printed) > 32_000 && !/kept \d+ of/.test(summary.printed.join('')), 'whole');
+});

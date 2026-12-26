@@ -41,7 +41,7 @@ import { isUsageFinal, type JournalThrough, type LedgerCharge, type UsageCutLine
 // The time of browsers a create race left running that the run never held (charged under browser-cost.ts unheldTag) is
 // a `browser_time` line of its own, `absorbed: "create_race"` and not billable: booked on the run's ledger and in `total`
 // and `cost.usd`, so the run's cost record is whole, and in `infra_usd`, the infrastructure's to absorb, never billed.
-import { LIGHT_JOURNAL } from "./store-reads/journal.js";
+import { LIGHT_JOURNAL, SERVED_JOURNAL } from "./store-reads/journal.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type AwaitingCharge, billedToPlan, bookingNumbersValid, rebooked, reportedTurns, RUNNER_RECORDS, STOPPED_RULE, turnCostOf } from "@parcha/agentrun-kernel";
 import { operatorDecisions } from "./runner/jev-allowance.js";
@@ -1251,7 +1251,7 @@ async function usageReadsAhead(store: Store, runId: string): Promise<void> {
   if (!run || !FINAL_STATES.includes(run.state)) return;
   const launch = await launchOf(store, runId);
   if (run.importedFrom || launch?.native || launch?.sdk) return;
-  const records = await journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT);
+  const records = await journalRecords(store.readJournal(runId, SERVED_JOURNAL), BACKGROUND_CONTEXT);
   await usageReports(store, runId, records.entries as readonly EntryLike[]);
   await operatorDecisions(store, runId);
   // Read whether the build asks for them or not: a read the build makes and this did not is a miss.
@@ -1450,7 +1450,7 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   if (!boundaries && !FINAL_STATES.includes(run.state)) return none("running");
   const launch = await launchOf(snapshot, runId);
   if (run.importedFrom || launch?.native || launch?.sdk) return none("not_booked");
-  const records = await journalRecords(snapshot.readJournal(runId), BACKGROUND_CONTEXT);
+  const records = await journalRecords(snapshot.readJournal(runId, SERVED_JOURNAL), BACKGROUND_CONTEXT);
   const turns = reflectRanges(records.submissions ?? [], records.entries);
   const job = records.entries.filter((entry) => !inReflect(turns, Number(entry.id))) as EntryLike[];
   // An active sample keeps its original mismatch-only read and failure semantics.

@@ -13,6 +13,10 @@ import * as webSaveModule from "../dist/web-save.js";
 import { CALL_TOOLS, NODE_TOOLS, TOOLS } from "../dist/tools.js";
 import { isAskable, isHostTool, isTableTool, isWebHostTool, replayOf } from "../dist/tool-list.js";
 import { buildToolHost, webHostTools } from "../dist/runner/adapter-run-spec.js";
+import * as sharedSlots from "../dist/runner/save-slots.js";
+import { runChannel } from "../dist/runner/run-child-host.js";
+import { Channel } from "../dist/runner/run-channel.js";
+import * as big from "../dist/runner/big-writes.js";
 import { webFixtureOf } from "../dist/web-fake.js";
 import { PNG } from "./fixtures/faux-web-files.mjs";
 import { SAMPLES } from "./fixtures/media-samples.mjs";
@@ -590,10 +594,6 @@ test("a save waiting on its host's robots.txt stops at its caller's abort or its
 // a channel pair over a real Unix socket: the runner's side is the runner's own (run-child-host.ts runChannel, on a gate of
 // the test's), the run's side takes its slots as run-child.ts does (remoteSaveSlots).
 
-const sharedSlots = await import("../dist/runner/save-slots.js").catch(() => ({}));
-const { runChannel } = await import("../dist/runner/run-child-host.js");
-const { Channel } = await import("../dist/runner/run-channel.js");
-
 let socketCount = 0;
 /** A runner's channel to one run's process and the run's side of it, over a Unix socket pair in a scratch folder; both
  *  ended when the test ends. */
@@ -768,7 +768,6 @@ test("one run process may have at most SAVE_SLOTS_PER_RUN takes held or waiting 
 // of small frames over a real Unix socket; the runner hands a local Workspace with its pieced write, as heldFor's archil
 // hands the run's folder on its disk (run-child-held.test.mjs drives that one).
 
-const big = await import("../dist/runner/big-writes.js").catch(() => ({}));
 const FRAME = 256 * 1024;
 const PIECE = 64 * 1024;
 

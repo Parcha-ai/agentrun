@@ -63,7 +63,7 @@ export function world(t, model, script, { gate = async () => 'allow', call = asy
   w.store = store;
   w.open_ = async (signal = new AbortController().signal, as = gate) => {
     const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [lookup], context: 'fresh' }, {
-      writer: await w.store.open('s1'), signal,
+      writer: (w.writer ?? ((one) => one))(await w.store.open('s1')), signal,
       models: { beforeRequest: async (request) => { w.asked.push(request.conversation); await admit(request); return { turn: 0, of: request.conversation }; }, afterRequest: async (_usage, ticket) => void w.booked.push(ticket.of) },
       onEvent: (event) => w.events.push(event),
       ...(ownCalls ? { ownCalls } : {}),

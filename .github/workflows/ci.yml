@@ -1244,6 +1244,15 @@ jobs:
       - name: The build job's output, for this tree and this Node
         run: node scripts/ci-build-output.mjs unpack "$RUNNER_TEMP/build"
       - run: pnpm --filter @parcha/pi-browser run test:chrome
+        env:
+          AGENTRUN_TEST_RESULTS: ${{ runner.temp }}/test-results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results-real-chrome${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
+          path: ${{ runner.temp }}/test-results
+          if-no-files-found: ignore
+          retention-days: 7
 
   phoned:
     # phoned, the phone's driver (packages/computer/daemon-android), on a toolchain this job sets up itself (Temurin 17

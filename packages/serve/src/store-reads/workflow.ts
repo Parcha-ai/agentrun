@@ -2,6 +2,7 @@
 // graph's node status and the pin frame, its outcome, escalation and output once it ended), read from the run's journal in
 // A — the journal the workflow loop writes — in place of a per-run store file. The old path read the run's own database
 // file; this reads the one store through its read-only journal, no claim held. E3 wires graph-view's ended path to it.
+import { SERVED_JOURNAL } from "./journal.js";
 import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { readWorkflowRun, type WorkflowBody, type WorkflowRunView } from "../workflow-run.js";
@@ -15,5 +16,5 @@ export async function readWorkflowRunOver(store: Pick<Store, "runs" | "agents" |
   if (!run) return undefined;
   const revision = await store.agents.revision(run.revisionId);
   if (!revision || revision.kind !== "workflow") return undefined;
-  return readWorkflowRun({ runId, storage: store.readJournal(runId), revision: { id: revision.id, kind: "workflow", body: revision.body as WorkflowBody } }, { context });
+  return readWorkflowRun({ runId, storage: store.readJournal(runId, SERVED_JOURNAL), revision: { id: revision.id, kind: "workflow", body: revision.body as WorkflowBody } }, { context });
 }
