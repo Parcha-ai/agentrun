@@ -2198,7 +2198,7 @@ export interface components {
     refused?: true;
     interrupted?: true;
     turn_error?: true;
-    phase?: "runner_claimed" | "model_note";
+    phase?: "runner_claimed" | "model_note" | "computer_starting" | "computer_ready";
     origin?: "server" | "trigger";
     source?: "user_shell";
     trigger?: {

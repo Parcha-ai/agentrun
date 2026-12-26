@@ -371,6 +371,10 @@ export const computerReadyWords = ({ provider, kind, hello, replaced, kept }: Co
   return `${ready}${why} It's a new ${kind}${before}${replaced.folderKept ? " The run folder is kept." : ""}`;
 };
 
+/** What computerReadyWords' row tells (HostStep): the computer is ready. Undefined where the words say more, that it is
+ *  the one kept or replaced an earlier one: a reader that leaves ready rows out must still show those. */
+export const computerReadyTells = ({ replaced, kept }: ComputerSaid): "computer_ready" | undefined => (replaced || kept ? undefined : "computer_ready");
+
 /** The run's timeline phase as its run parks with its computer kept (ClaimComputer.keeps), such as "The desktop is kept
  *  for 10 minutes while you decide." */
 export const computerKeptWords = (kind: KeptKind): string => `The ${kind} is kept for ${KEEP_WORDS} while you decide.`;

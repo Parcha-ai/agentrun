@@ -19,7 +19,10 @@ export type TimelineKind =
   | "tool_approval_requested";
 
 /** What a `phase` row says it is (`TimelineEvent.phase`). */
-export const PHASES = ["runner_claimed", "model_note"] as const;
+export const PHASES = ["runner_claimed", "model_note", "computer_starting", "computer_ready"] as const;
+/** The ones a host's own step says itself, kept beside its words (HOST_PHASE's `tells`). */
+export type HostStep = Extract<(typeof PHASES)[number], `computer_${string}`>;
+const HOST_STEPS: ReadonlySet<unknown> = new Set<HostStep>(["computer_starting", "computer_ready"]);
 
 /** The public `TimelineEvent` (its 13 base fields) plus the open additions, all optional. */
 export type TimelineEvent = {
@@ -66,7 +69,8 @@ export type TimelineEvent = {
   turn_error?: true;
   /** On a `phase` row, what it tells, for the ones a client needs to know without reading the summary: `runner_claimed`,
    *  a runner took the run up, never which runner; `model_note`, the server told the run's model where its computer
-   *  reaches or where the run's files are, which asks nothing of a person. */
+   *  reaches or where the run's files are, which asks nothing of a person; `computer_starting`, the run's computer is
+   *  being made or connected to; `computer_ready`, it is there, and nothing was lost with one before it. */
   phase?: (typeof PHASES)[number];
   /** `true` on the `tool_result` row of a call refused before it ran (its host's mark, CALL_REFUSED: a gate's deny, a
    *  person's, a call held for an approval the run ended or stopped without): it never ran, so it never failed, though
@@ -284,8 +288,8 @@ export const TOOL_STARTED = "agentrun.tool_started";
  *  first call's end). It shows as that answer's, and is no request: no count, no cost, no tokens. */
 export const REQUEST_CONTINUED = "agentrun.request_continued";
 /** A host's own step, in its words (`summary`), such as a box waiting for its image: one `phase` row with that summary,
- *  cut at CAPS.summary, at `at` (ms) when the host gave the time it happened, else at the time of the log before it. No
- *  request, no cost; one without a summary shows nothing. */
+ *  cut at CAPS.summary, at `at` (ms) when the host gave the time it happened, else at the time of the log before it. Its
+ *  `tells` (HostStep), when it has one, is the row's `phase`. No request, no cost; one without a summary shows nothing. */
 export const HOST_PHASE = "agentrun.phase";
 /** The tool a stretch of the run's computer time is booked under (cap.ts COMPUTE_TOOL), one charge for each priced
  *  resource: in the run's cost, and no tool call of the run's. */
@@ -1428,7 +1432,8 @@ function createProjector(options: TimelineOptions) {
       const sandbox = sandboxEvent(obj(entry.data)?.sandbox);
       // Only the row naming a claim's runner keeps a `runner` beside its words (runner/adapter-loop.ts claimedByEntry).
       const claimed = typeof obj(entry.data)?.runner === "string";
-      if (summary) add(make("phase", conv, base, { summary: firstLine(redactText(summary)), ...(obj(entry.data)?.turnError === true ? { turn_error: true as const } : {}), ...(claimed ? { phase: "runner_claimed" as const } : {}), ...(sandbox ? { sandbox } : {}) }));
+      const tells = obj(entry.data)?.tells;
+      if (summary) add(make("phase", conv, base, { summary: firstLine(redactText(summary)), ...(obj(entry.data)?.turnError === true ? { turn_error: true as const } : {}), ...(claimed ? { phase: "runner_claimed" as const } : HOST_STEPS.has(tells) ? { phase: tells as HostStep } : {}), ...(sandbox ? { sandbox } : {}) }));
     } else if (entry.kind === USER_SHELL) {
       // A person's command and its output, as the model's record has them: redacted by the host once more before any cut,
       // as a person's message is. Its rows are a call's pair, the person's, so a client shows it as a command that ran.
