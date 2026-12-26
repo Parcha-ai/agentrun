@@ -824,7 +824,7 @@ test("a snapshot taken mid-run shows its partial answer, its wait, its queue and
     nestedTools: [{ callId: "p/1", parentCallId: "p", parentTaskId: 3, taskId: 4, name: "read", status: "running", arguments: { path: "a.md" } }],
     agent: {},
   }]);
-  assert.deepEqual(summaries(out.rows).sort(), ["Cost so far: $0.0100 over 1 model request", "Retrying in 5 s: overloaded", "1 message queued", "Working on it", "Read a.md", "Ran a script"].sort());
+  assert.deepEqual(summaries(out.rows).sort(), ["Cost so far: $0.0100 over 1 model request", "Retrying in 5 s: overloaded", "1 message queued", "Working on it", "Read a.md", "Running a script"].sort());
   assert.equal(out.rows.find((row) => row.tool_use_id === "p/1").parent_tool_use_id, "p");
 });
 
