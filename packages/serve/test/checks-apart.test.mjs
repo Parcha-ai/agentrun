@@ -44,6 +44,8 @@ const unserved = (error) => error.code === "REFUSED" && error.message.includes(H
 
 test("while a big file of one run is checked, another run's small file is checked and lands, and the big one lands after", { timeout: 120_000 }, async () => {
   const [a, b] = [run(), run()];
+  // The small files' worker is up first: its own start is no wait behind the big one.
+  await b.write("first.txt", words.repeat(2_500));
   let bigDone = false;
   const big = a.write("big.txt", words.repeat(Math.ceil((8 * MIB) / words.length))).then(() => (bigDone = true));
   await b.write("small.txt", words.repeat(2_500));
