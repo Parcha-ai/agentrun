@@ -1065,7 +1065,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The `reopen` of a CLI run parked on its question (its turn cut there: no steer reaches its idle session), while it is
    *  set: the person's answer is the claim's turn, and a trigger's message is no answer. */
   let askReopen: Placement | undefined;
-  const { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
+  const { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
     get gate() { return gate; },
     get context() { return context; },
     get cliRecord() { return cliRecord; },
@@ -1092,7 +1092,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     return undefined;
   };
   const { endWait, waitInClaim, parkOnAsk, cutAtQuestion } = createPersonWait({
-    options, now, said, parkingOnAsk, takeIdle, turnOfRequest, parkClaim,
+    options, now, said, parkingOnAsk, answerHeld, unreadSteers, steersTaken, parkClaim,
+    settlePlacing: (ms) => settlePlacing(ms),
+    endsOnAsk: () => endsOnAsk(),
+    get stopping() { return loopStop.snapshot.reason !== undefined; },
     get askCut() { return askCut; },
     get closeParkAdmission() { return closeParkAdmission; },
     get specNow() { return specNow; },
@@ -1365,7 +1368,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     void placement.finally(() => placing.delete(placement)).catch(() => undefined);
     return placement;
   };
-  const settlePlacing = async (): Promise<void> => {
+  const settlePlacing = async (ms = specNow?.stopSettleMs ?? STOP_SETTLE_MS): Promise<{ more?: Promise<unknown> }> => {
     // A stop or a lost claim (its signal's abort) ends the wait at once: the loop reads either right after, before it
     // sends anything. Bounded as a stop's settle is (stopSettleMs): a placement that never resolves leaves the run to go
     // on to its hold and its end, never a claim held for good. The abort's listener goes with the wait.
@@ -1380,13 +1383,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       }
       return true;
     })();
-    const { race, timer } = settleRace(settling, specNow?.stopSettleMs ?? STOP_SETTLE_MS);
+    const { race, timer } = settleRace(settling, ms);
     try {
       await race;
     } finally {
       clearTimeout(timer);
     }
+    return placing.size > 0 ? { more: Promise.allSettled([...placing]) } : {};
   };
+  /** Whether the run's record ends on a question to the person. */
+  const endsOnAsk = async (): Promise<boolean> => root !== undefined && turnEndedOnAsk((await entriesOf(gate!.journal, root.id, context)) as never) !== undefined;
   /** The last hold found nothing to do for the idle bound: the claim parks (parkIdle), its end not written. */
   let holdIdle = false;
   /** A woken run's paused words are off its row. */
@@ -1555,7 +1561,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const record = cliRecord;
     const askOpen = record !== undefined && session.state === "open_turn" && root !== undefined && openAsk(await entriesOf(gate.journal, root.id, context), (callId) => record.endOf(callId) !== undefined);
     if (!gate || !session || gate.sealed) return { later: "the run is parking: the steer waits for its resume" };
-    const endedOnAsk = session.state === "idle" && root !== undefined && turnEndedOnAsk((await entriesOf(gate.journal, root.id, context)) as never) !== undefined;
+    const endedOnAsk = (session.state === "idle" || askCut.cutting) && (await endsOnAsk());
     const askedLast = !reopenedBefore && endedOnAsk;
     // A reopen of a run its learned workflow answered alone (its session new: the agent never took the job): what the
     // workflow answered, said to the agent between the job and the message, which is a word on that answer.
@@ -1660,7 +1666,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (!session.steer || holding || afterTurn.some((one) => one.heldBack) || (followUp && session.state === "open_turn") || (cliRecord && (followUp || askedLast))) {
       if (turnsOver) return deferUntilRunEnd();
       const clientId = clientIdOf(command);
-      afterTurn.push({ commandId: command.id, text, requestId, ...(clientId ? { sendId: clientId } : {}), ...(origin ? { origin } : {}) });
+      afterTurn.push({ commandId: command.id, text, requestId, ...(clientId ? { sendId: clientId } : {}), ...(origin ? { origin } : {}), ...(followUp ? { answersNothing: true } : {}) });
       return { taken: true };
     }
     if (cliRecord) return placed(steerCli(session, cliRecord, gate, command.id, text, requestId, origin, clientIdOf(command), askOpen));
@@ -1678,11 +1684,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const theGate = gate;
     // The session idle after a question (askedLast), no wait taking messages yet: this places a turn no one tracks.
     const steering = session.steer(text, requestId, followUp ? "followUp" : "steer", origin ? { origin } : undefined);
-    // A person's message (never a trigger's) answering the question the last turn ended on, placed so: kept, so the wait
-    // on that question, starting next, takes it as its answer. Any other idle steer is no answer to a wait.
-    if (askedLast && !followUp) rememberIdle(requestId, steering);
-    // Placed in the turn in flight: the turn's end waits for it to be answered (steeredIn), never ending the run first.
-    const placedIn = placed(steering.then(() => void (!askedLast && steeredPi({ commandId: command.id, text, requestId, ...(origin ? { origin } : {}) }))));
+    // Placed in the turn in flight: the turn's end waits for it to be answered (steeredIn), never ending the run first. One
+    // that answers the question the last turn ended on is found there before the run waits on it (answerHeld).
+    const placedIn = placed(steering.then(() => void ((!askedLast || !followUp) && steeredPi({ commandId: command.id, text, requestId, ...(origin ? { origin } : {}) }))));
     try {
       await placedIn;
     } catch (error) {
@@ -2944,7 +2948,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             requireAdmission();
             // The CLI's next request of its main model after its question to the person: never admitted, it asks for the
             // turn's cut (TurnCut). Its side calls and the host's own requests go on.
-            if (askCut.armed && request.conversation === undefined && !(request as { side?: boolean }).side && (request as { host?: string }).host === undefined) return askCut.hold();
+            if (askCut.armed && request.conversation === undefined && !(request as { side?: boolean }).side && (request as { host?: string }).host === undefined) {
+              await askCut.hold();
+              requireAdmission();
+            }
             modelPass.admissionsPending += 1;
             let taken: typeof carried;
             let ticket: Awaited<ReturnType<typeof port.beforeRequest>> = undefined;
@@ -3968,6 +3975,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             break;
           }
           const outcome = end === "cut" ? await cutAtQuestion(session!, turn, spec.stopSettleMs ?? STOP_SETTLE_MS) : ((await turn) as TurnEnd);
+          // The person's message reached the CLI's model with its question's answer: the turn goes on.
+          if (outcome === undefined) {
+            turn = session!.turnEnd();
+            continue;
+          }
           // Ended at a question to the person: cut at the next request, or its CLI asked nothing more after it.
           const atQuestion = end === "cut" || askCut.armed;
           // A turn that ended with no cut (its CLI asked nothing more after its question): nothing armed past it.

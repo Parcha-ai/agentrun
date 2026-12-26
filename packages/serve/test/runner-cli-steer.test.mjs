@@ -97,7 +97,6 @@ test("a pass rebind preserves the queues and receipts without leaking to another
   const two = createTurnMessages(live);
   const { afterTurn, steeredIn } = one;
   const log = [];
-  one.rememberIdle(other, Promise.resolve());
   afterTurn.push({ requestId: other });
   one.tookNow([other]);
   await place(one, async () => { log.push("one"); });
@@ -105,8 +104,6 @@ test("a pass rebind preserves the queues and receipts without leaking to another
   assert.equal(one.afterTurn, afterTurn);
   assert.equal(one.steeredIn, steeredIn);
   assert.deepEqual(one.afterTurn, [{ requestId: other }]);
-  assert.equal(one.takeIdle().requestId, other);
-  assert.equal(two.takeIdle(), undefined);
   assert.deepEqual(two.afterTurn, []);
   assert.deepEqual(two.steeredIn, []);
   assert.equal(await two.cliSteerAnswered({ turnEnd: session.turnEnd, steer: assert.fail }, id), end);

@@ -1,0 +1,231 @@
+// A run asks the person something, and their message is there around that moment: it is the question's answer. The model
+// reads it once, in the run's next request, and the run goes on: it neither waits for the person nor pauses. Each program
+// (Claude Code and Codex pinned, OpenCode's stand-in, pi) against a stand-in model, with something held open for the
+// person (`holding`: a browser's session is) and with nothing held.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, test } from "node:test";
+import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
+import { model, PROGRAMS, RUN, SECOND, until, WORDS } from "./message-programs.mjs";
+import { release, STEADY_LEASE, stores } from "./runner-support.mjs";
+import { linkHarnesses } from "./support.mjs";
+const { sendCommand } = await import("../dist/runner/commands.js");
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
+const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+const { DATA_ENV } = await import("../dist/server-fs.js");
+const { runTimeline } = await import("../dist/store-reads/journal.js");
+const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
+const { refusedMessagesOf } = await import("../dist/store-view.js");
+
+after(closeOpenSessions);
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const TRIGGER = { answers: false, origin: { kind: "trigger", trigger_id: "t", source: "webhook", owner: false } };
+
+/** When the message comes. `turn`: before the model asks. `asked`: as its question's call starts. `told`: then too, and the
+ *  program says it has it only as its turn is stopped or ends. `cut`: as the turn is stopped there. `stored`: while the
+ *  turn's end is written.
+ *  `wait`: right before the run would wait. `placing`: sent in the turn, written after its end. `waiting`: written once the
+ *  run waits.
+ *  `event`: a trigger's message, not a person's. `then`: what comes right behind the message, a person's Stop or the loss
+ *  of the runner, whose run another runner takes. `capped`: the run's cap has no room for the request after the question,
+ *  until a raise. `again`: the first runner is lost while the run waits, the message comes right before the second one
+ *  would wait on, and `then` comes as that one writes that the wait is over. */
+async function play(t, harness, { when, holding = true, event = false, capped = false, again = false, then }) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "answer-at-question-"));
+  const opened = await stores({ runners: again ? 3 : 2, t });
+  const { server } = opened;
+  const runners = [];
+  t.after(async () => {
+    for (const runner of runners) await runner.close().catch(() => {});
+    await release(opened);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const program = PROGRAMS[harness];
+  const llm = await model(t, ["ask"]);
+  if (harness !== "pi") await linkHarnesses(dir);
+  await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness, tools: ["read", "ask_person"] } });
+  await server.runs.create({ id: RUN, agentId: "agent-2", revisionId: "rev-2" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness, model: program.model, max_cost_usd: 5 } });
+  await server.flush?.();
+
+  const once = (work) => { let done; return () => (done ??= work()); };
+  const [steering, ended, held, stopping, followed] = Array.from({ length: 5 }, () => Promise.withResolvers());
+  const steerRows = async () => (await server.commands(RUN, 0)).filter((one) => one.kind === "steer");
+  const send = once(async () => {
+    await server.command(RUN, { kind: "steer", body: { text: WORDS, message_id: "m-answer", ...(event ? TRIGGER : {}) } });
+    await server.flush?.();
+    // The runner has read the row.
+    await pause(700);
+  });
+  let [holds, drops, claims, shut] = [0, 0, 0, capped];
+  const follow = once(async () => {
+    if (then === "stop") {
+      await sendCommand(server, RUN, { kind: "stop" });
+      await server.flush?.();
+      await pause(300);
+    }
+    if (then === "cancel") {
+      await sendCommand(server, RUN, { kind: "cancel" });
+      await server.flush?.();
+      await pause(300);
+    }
+    if (then === "lost") runners.at(-1).kill();
+    followed.resolve();
+    if (then === "lost") await new Promise(() => {});
+  });
+  const personWait = async () => {
+    holds++;
+    held.resolve();
+    return { lapsed: new Promise(() => {}), drop: () => void drops++, confirmed: () => {} };
+  };
+  const watched = (journal, first) => new Proxy(journal, { get(target, key) {
+    const value = Reflect.get(target, key, target);
+    if (key !== "commit") return typeof value === "function" ? value.bind(target) : value;
+    return async (batches, ...rest) => {
+      const writes = batches.flat();
+      const ends = writes.some((one) => (harness === "pi" ? one.type === "submission" && one.value.requestId === "agentrun:input" && one.value.status === "done" : one.type === "entry" && one.value.kind === "agentrun.turn.end"));
+      if ((when === "asked" || when === "told") && writes.some((one) => one.type === "entry" && one.value.kind === "agentrun.call.start" && one.value.data?.tool === "ask_person")) await send();
+      if (ends && when === "stored") await send();
+      if (again && then && writes.some((one) => one.type === "entry" && one.value.data?.inClaim && one.value.data.answered)) await follow();
+      const answer = await target.commit(batches, ...rest);
+      if (ends) ended.resolve();
+      if (first && then && when !== "wait" && writes.some((one) => one.type === "entry" && one.value.kind === "agentrun.message" && one.value.data?.role === "steer")) await follow();
+      return answer;
+    };
+  } });
+  const session = (real) => new Proxy(real, { get(target, key) {
+    const value = Reflect.get(target, key, target);
+    if (typeof value !== "function") return value;
+    return (...args) => {
+      if (key === "interrupt") stopping.resolve();
+      if (key === "interrupt" && when === "cut") {
+        const cutting = target.interrupt(...args);
+        return send().then(() => cutting);
+      }
+      if (key === "steer" && (when === "placing" || when === "waiting")) {
+        steering.resolve();
+        return (when === "placing" ? ended : held).promise.then(() => pause(50)).then(() => target.steer(...args));
+      }
+      return value.apply(target, args);
+    };
+  } });
+  const startOne = (n) => {
+    const real = opened.runners[n];
+    const store = new Proxy(real, { get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (key === "journal") return (claim) => watched(target.journal(claim), n === 0);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    const deps = {
+      env: { ...program.env(llm.url), [DATA_ENV]: dir }, data: dir, store, sealKey: Buffer.alloc(32, 7), journal: (claim) => store.journal(claim),
+      routeOf: async () => ({ model: "faux-1", provider: { api: "anthropic-messages", origin: llm.url, credential: () => `routecredential${"r".repeat(12)}` }, fetch: globalThis.fetch, price: () => 0.1, cost: { input: 0, output: 50, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 1_000 }),
+      computerForClaim: async () => ({ release: async () => {} }),
+    };
+    const loop = createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === harness ? createAdapterLoop(async (claim, run) => {
+      const spec = await program.spec(given, run, deps, claim);
+      const open = async (options, io) => session(await spec.adapter.open(options, when !== "told" ? io : { ...io, onEvent: (one) => (one.type === "message_taken" ? void stopping.promise.then(() => io.onEvent(one)) : one.type === "turn_end" ? (stopping.resolve(), void stopping.promise.then(() => io.onEvent(one))) : io.onEvent(one)) }));
+      const turnBudget = async () => ({ spentUsd: shut && llm.seen.length > 0 ? 5 : 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0, guardUsd: 1_000 });
+      return { ...spec, ...(capped ? { runCap: { ...spec.runCap, turnBudget } } : {}), adapter: { ...spec.adapter, open }, lifecycle: { ...spec.lifecycle, personWait: holding ? [personWait] : [] } };
+    }, { beforePersonWait: async () => {
+      if (when !== "wait" || (again && n === 0)) return;
+      await send();
+      if (then && !again && n === 0) await follow();
+    } }) : undefined) });
+    runners.push(startRunner({ store, name: `runner-${n}`, ...STEADY_LEASE, pollMs: 20, commandPollMs: 30, createLoop: (given) => (claims++, loop(given)) }));
+  };
+  startOne(0);
+
+  await until(() => llm.seen.length >= 1, "the first request");
+  if (when === "turn") {
+    await send();
+    await pause(800);
+  }
+  if (when === "placing" || when === "waiting") {
+    void send();
+    await steering.promise;
+  }
+  llm.go();
+  if (again) {
+    await until(async () => (await server.runs.get(RUN)).summary === "Waiting for your reply" && holds > 0, "the run waits for the person");
+    runners[0].kill();
+    // What it held went with it.
+    holds = 0;
+    opened.clock.skewMs += 2 * STEADY_LEASE.leaseMs;
+    startOne(1);
+  }
+  let last;
+  const settled = (since = 0) => until(async () => {
+    last = await server.runs.get(RUN);
+    return last.runner === null && ["ended", "failed", "stopped"].includes(last.state) && (last.endedAt ?? 0) > since && last;
+  }, () => `the run settles: ${JSON.stringify([last, llm.seen.length, holds, drops])}`, 30_000);
+  // How often the run's record holds the question, and the message.
+  const times = async (kind, is) => (await runTimeline(server, RUN, ctx)).filter((one) => one.kind === kind && is(one)).length;
+  const asked = () => times("tool_use", (one) => one.tool_name === "ask_person");
+  const read = () => llm.seen.map((text) => text.split(WORDS).length - 1);
+  if (event) {
+    // It answers nothing: the run waits for the person, and the message for the run's next turn.
+    await until(async () => (await server.runs.get(RUN)).summary === "Waiting for your reply" && (!holding || holds > 0), "the run waits for the person");
+    await pause(500);
+    return { asked: await asked(), state: (await server.runs.get(RUN)).state, requests: llm.seen.length, read: read(), taken: (await steerRows())[0].takenAt !== null };
+  }
+  if (then === "lost") {
+    await followed.promise;
+    opened.clock.skewMs += 2 * STEADY_LEASE.leaseMs;
+    startOne(again ? 2 : 1);
+  }
+  let rest;
+  if (capped) {
+    const rests = async () => (last = await server.runs.get(RUN)).state === "parked" && last.runner === null;
+    await until(rests, () => `the run rests at its cap: ${JSON.stringify([last, llm.seen.length])}`, 30_000);
+    // One that would ask past its cap does so within a second.
+    await pause(1_500);
+    await until(rests, "the run still rests at its cap");
+    rest = { cap: /cap/.test(last.summary), requests: llm.seen.length, refused: (await steerRows())[0].refused };
+    shut = false;
+    await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 50 } });
+    await server.flush?.();
+  }
+  const end = await settled();
+  const rows = async () => refusedMessagesOf((await steerRows()).filter((one) => one.refused !== null), (text) => text).map((one) => one.message_id);
+  if (then === "cancel") return { asked: await asked(), read: read(), named: await rows() };
+  if (then === "stop") {
+    // One no turn took yet opens the run again by itself. One the model has with the question waits for the next message.
+    if (when === "wait") await until(() => llm.seen.length === 2, "the message's own turn");
+    const { endedAt } = await settled();
+    await server.runs.reopen(RUN, { kind: "steer", body: { text: SECOND, message_id: "m-next" } });
+    await server.flush?.();
+    await settled(endedAt);
+    return { asked: await asked(), read: read(), named: await rows() };
+  }
+  const said = await times("user_message", (one) => (one.text ?? one.summary)?.includes(WORDS));
+  return { ...(rest && { rest }), asked: await asked(), state: end.state, summary: end.summary, claims, requests: llm.seen.length, booked: end.metrics?.requests, read: read(), said, taken: (await steerRows()).map((one) => one.takenAt !== null && one.refused === null), open: holds - drops };
+}
+
+const MOMENTS = {
+  pi: ["turn", "placing", "stored", "wait", "waiting"],
+  "claude-agent": ["turn", "asked", "told", "cut", "stored", "wait"],
+  codex: ["asked", "told", "cut", "stored", "wait"], // One sent before its model's answer ends drops that answer, and the question.
+  opencode: ["turn", "asked", "cut", "stored", "wait"],
+};
+const NAMES = { turn: "sent before the model asks", asked: "sent as the question's call starts", told: "sent then, said taken as the turn stops", cut: "sent as that turn stops", stored: "sent as its end is written", wait: "sent before the run waits", placing: "sent in the turn, placed after it", waiting: "placed once the run waits" };
+const answered = (claims = 1) => ({ asked: 1, state: "ended", summary: null, claims, requests: 2, booked: 2, read: [0, 1], said: 1, taken: [true], open: 0 });
+for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a run's question and the person's message`, { concurrency: 3 }, () => {
+  const row = (name, body) => test(name, { timeout: 90_000 }, body);
+  for (const when of MOMENTS[harness]) row(`${NAMES[when]}: it is the answer, read once, and what was held is let go`, async (t) => assert.deepEqual(await play(t, harness, { when }), answered()));
+  for (const when of [harness === "pi" ? "turn" : "asked", "wait"]) row(`${NAMES[when]}, nothing held: it is the answer, read once, and the run does not pause`, async (t) => assert.deepEqual(await play(t, harness, { when, holding: false }), answered()));
+  for (const when of [harness === "pi" ? "turn" : "asked", "wait"]) row(`${NAMES[when]}, no room under the run's cap: nothing is sent past it, and after a raise the model reads the message once`, async (t) => assert.deepEqual(await play(t, harness, { when, capped: true }), { rest: { cap: true, requests: 1, refused: null }, ...answered(2) }));
+  row("a trigger's message answers nothing: the run waits for the person", async (t) => assert.deepEqual(await play(t, harness, { when: "stored", event: true }), { asked: 1, state: "running", requests: 1, read: [0], taken: false }));
+  for (const [then, words, expected] of [
+    [undefined, "", answered(2)],
+    ["lost", ", that one lost as well", answered(3)],
+    ["stop", ", a Stop as its wait closes", { asked: 1, read: [0, 1, 1], named: [] }],
+    // pi's session has begun its turn by then.
+    ["cancel", ", a cancel as its wait closes", { asked: 1, ...(harness === "pi" ? { read: [0, 1], named: [] } : { read: [0], named: ["m-answer"] }) }],
+  ]) row(`the runner lost while the run waits, the message sent as the next one takes the wait over${words}: read once or named, never neither`, async (t) => assert.deepEqual(await play(t, harness, { when: "wait", again: true, then }), expected));
+  for (const when of harness === "claude-agent" || harness === "codex" ? ["asked", "wait"] : ["wait"]) {
+    row(`${NAMES[when]}, the runner lost right after: the next one gives it to the model, once`, async (t) => assert.deepEqual(await play(t, harness, { when, then: "lost" }), answered(2)));
+    row(`${NAMES[when]}, a Stop right after: the model reads it once`, async (t) => assert.deepEqual(await play(t, harness, { when, then: "stop" }), { asked: 1, read: when === "wait" ? [0, 1, 1] : [0, 1], named: [] }));
+  }
+});
