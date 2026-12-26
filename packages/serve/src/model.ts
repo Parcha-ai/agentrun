@@ -1057,8 +1057,8 @@ export async function catalogMissWarning(env: NodeJS.ProcessEnv, harness: string
 const GATEWAY_WINDOW = 128_000;
 
 /** The gateway models whose catalog window they take (catalogWindow), by vendor: OpenAI's gpt-6.1, gpt-6.2 and gpt-6.3
- *  models, Particle's own route, and Qwen4 Max on Fireworks, which serves 262,144 tokens
- *  (https://fireworks.ai/models/fireworks/qwen4-max, read 2026-12-13) and bills them at one price. Every other model keeps
+ *  models, Particle's own route, and Qwen4 Max on Fireworks, at the 262,144 tokens local-models.ts PRICE_OVERRIDES
+ *  holds it to, billed at one price. Every other model keeps
  *  GATEWAY_WINDOW. Claude's 1M would let a conversation grow several times larger before pi compacts it, each request
  *  paying for all of it; a harness that summarises at a window of its own takes it (vendorWindow). Other OpenAI models'
  *  routes state no window. Raising any of those is a decision of its own. */
