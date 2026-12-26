@@ -114,11 +114,18 @@ test("a request the provider refused for its length reads in plain words, withou
   const raw = `agentrun-session API error (400): ${JSON.stringify({ message: "Context Window exceeded for given call.\nraw provider detail" })}`;
   const refused = (errorMessage, more = {}) => assistant([], 0, { stopReason: "error", errorMessage, usage: { input: 0, output: 0, cost: { total: 0 } }, ...more });
   const [row, ...rest] = failedRows(rowsOf([user("go"), started(), refused(raw)]));
-  assert.deepEqual([rest.length, row.text], [0, TOO_LONG]);
-  assert.ok(row.summary.startsWith(`Model request failed: ${TOO_LONG.slice(0, 40)}`), row.summary);
+  assert.deepEqual([rest.length, row.text], [0, `400: ${TOO_LONG}`], "the provider's status, then our words");
+  assert.ok(row.summary.startsWith(`Model request failed: 400: ${TOO_LONG.slice(0, 40)}`), row.summary);
   assert.doesNotMatch(JSON.stringify(row), /raw provider detail/);
   const [own] = failedRows(rowsOf([user("go"), started(), refused("Not sent: maximum context length is 9000 tokens.", { refusal: "context_window" })]));
   assert.match(own.text, /^Not sent: /);
   const [other] = failedRows(rowsOf([user("go"), started(), refused("429 Too many requests, please wait before trying again.")]));
   assert.match(other.text, /^429 Too many requests/);
+  const [bare] = failedRows(rowsOf([user("go"), started(), refused("Context Window exceeded for given call.")]));
+  assert.equal(bare.text, TOO_LONG, "no status in the provider's words: none in ours");
+  // Another program's turn, and an imported session's, are not pi's: no summary of pi's follows.
+  for (const api of ["agentrun-adapter", "imported"]) {
+    const [cli] = failedRows(rowsOf([user("go"), started(), refused("Prompt is too long", { api })]));
+    assert.equal(cli.text, "Prompt is too long", api);
+  }
 });
