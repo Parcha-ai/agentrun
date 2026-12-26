@@ -22,7 +22,6 @@ const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-sp
 const { routeOf } = await import("../dist/runner/model-route.js");
 const { claimSecrets, tierModelKeys, withModelKeys } = await import("../dist/runner/claim-secrets.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { LEARNED_WORKFLOW_TOOL } = await import("../dist/learned-workflow.js");
 
 const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
@@ -98,7 +97,7 @@ for (const harness of ["pi", "claude-agent"]) {
     const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: routed, computerForClaim: async () => ({ release: async () => {} }) };
     const specOf = harness === "pi" ? adapterRunSpecFromLaunch : cliRunSpecFromLaunch;
     const runner = startRunner({
-      store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000,
+      store, name: "runner-a", leaseMs: 60_000, stopMarginMs: 5_000,
       createLoop: createDispatchLoop({
         launchOf: (runId) => store.runs.launch(runId),
         resolve: (name, given) => (name === harness ? createAdapterLoop((claim, run) => specOf(given, run, deps, claim)) : undefined),
