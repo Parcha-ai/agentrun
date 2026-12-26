@@ -2112,7 +2112,8 @@ export interface ComputerIntervals {
   opened(row: Omit<ComputerIntervalRow, "kept" | "endedAt" | "bookedMs">): Promise<void>;
   /** The computer was kept past its claim (the run's park). */
   kept(provider: string, providerId: string): Promise<void>;
-  /** The provider's delete of the computer answered ok at `at`: its end, written only while none is (a later delete of
+  /** The provider's delete of the computer answered ok: its end, `at` (a lost one's last answer where that is what its
+   *  time is read by, else the delete), written only while none is (a later delete of
    *  one already ended never moves it). A computer with no row is left without one. */
   ended(provider: string, providerId: string, at: number): Promise<void>;
   /** A claim booked `ms` more of the computer's time on its run's ledger: added to its booked time (a figure that is not

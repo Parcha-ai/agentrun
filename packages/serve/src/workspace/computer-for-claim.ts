@@ -85,7 +85,7 @@ import { computerHold, type HeldComputer, heldHands } from "./computer-hold.js";
 import { launchFields, launchResult } from "./claim-launch-result.js";
 import { endingDeletes, figuresOf, type IntervalWrites, intervalWrites, stderrLog } from "./computer-intervals.js";
 import { byProvider, noteStart, type StartNote } from "./provider-last-start.js";
-import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter } from "../compute-cost.js";
+import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter, unsized } from "../compute-cost.js";
 import { StoreLaunchMissing } from "../store/index.js";
 import { readLaunchBody } from "../run-launch.js";
 import { bounded, capKeepKeyOf, capKeepOf, deleteKept, dropKept, endKept, finishedKept, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, KEPT_METHODS, type ParkCause, type ParkedEnd, pinnedOf, readKept, restoreKept, returningWords, takeKept, untakeKept } from "./computer-kept.js";
@@ -1322,9 +1322,9 @@ type ImageHeal = (image: string, signal: AbortSignal | undefined) => Promise<str
 /** `spec` with the image a launch started from (providerLaunch's startedFrom), where it says one. */
 const withImage = (spec: ComputerSpec, image: string | undefined): ComputerSpec => (image === undefined ? spec : { ...spec, image });
 
-/** Whether the claim waits for a computer of `kind` when its connection dies (lostAware): a sandbox, and a desktop that
- *  runs commands, by which it shows that it did not start again. */
-const waitedFor = (kind: string, computer: { readonly groups?: readonly string[] | undefined }): kind is "sandbox" | "desktop" => kind === "sandbox" || (kind === "desktop" && computer.groups?.includes("exec") === true);
+/** Whether the claim waits for a computer of `kind` when its connection dies (lostAware): a sandbox, and a desktop or a
+ *  phone that runs commands, by which it shows that it did not start again. */
+const waitedFor = (kind: string, computer: { readonly groups?: readonly string[] | undefined }): kind is MadeKind => kind === "sandbox" || ((kind === "desktop" || kind === "phone") && computer.groups?.includes("exec") === true);
 
 /** How often one call may find that its machine dialed in again before it was sent, each time checked anew first. */
 const MAX_REFUSED = 5;
@@ -1362,8 +1362,9 @@ type Renewal = {
   words(error: unknown): string;
   /** Told once per loss, its words serve's (ComputerForClaimDeps.onLost). */
   lost?(words: string): void;
-  /** Whether a lost one is replaced. A desktop is waited for as a sandbox is, and never replaced: a new one has none of
-   *  its windows and logins, so once it is lost every later call answers so and the run goes on without it. */
+  /** Whether a lost one is replaced. A desktop or a phone is waited for as a sandbox is, and never replaced: a new
+   *  one has none of its windows and logins, so once it is lost every later call answers so and the run goes on without
+   *  it. */
   readonly replaces: boolean;
   /** How long a dead connection is waited for (computer-reconnect.ts). */
   readonly bounds: ReconnectBounds;
@@ -2160,6 +2161,9 @@ export async function computerForClaim(
    *  to now, as any computer is. */
   const signs = new Map<string, () => Promise<number>>();
   const signOf = (provider: string, providerId: string): string => `${provider}\u0000${providerId}`;
+  /** When each lost one last answered, for a provider that never says a computer's size: no meter prices its time, so its
+   *  interval is the one measure of it, and ends there, never at the delete that came after the wait for it. */
+  const lastHeard = new Map<string, number>();
   /** Its time on the run's ledger (compute-cost.ts), while this claim holds it; none with no ledger here. */
   const meterOn = (ledger: ComputeLedger, intervals?: Pick<IntervalWrites, "booked" | "owed" | "custody">) => computeMeter({ env: deps.compute!.env, ledger, runId: launch.runId, ...(intervals ? { booked: intervals.booked, owed: intervals.owed, custody: intervals.custody } : {}), now, silentFor: async (provider, providerId) => signs.get(signOf(provider, providerId))?.(), ...(deps.compute!.every ? { every: deps.compute!.every } : {}), ...(deps.log ? { log: deps.log } : {}) });
   // The interval's booked and owed time is the run's ledger's meter's to write, as it was; the runner's own meter books on
@@ -2186,7 +2190,7 @@ export async function computerForClaim(
         },
         ended: async (provider, providerId, confirm) => {
           await meter.stop(provider, providerId);
-          await written.ended(provider, providerId, confirm);
+          await written.ended(provider, providerId, confirm, lastHeard.get(signOf(provider, providerId)));
         },
       }
     : written;
@@ -2364,7 +2368,7 @@ export async function computerForClaim(
    *  from the disk and held (synced-folder.ts holdSynced), so the claim's sync goes on from the new one's manifest. The
    *  provider's own words its loss leaves on the runner log are cut of its `keys` (the ones it was made with), as the
    *  claim's start cuts them (resolve-computer.ts). */
-  const renewalOf = (provider: ComputerProvider, entry: ProviderEntry, keys: Readonly<Record<string, string>>, specNow: () => Promise<ComputerSpec>, folder: MountKind | undefined, kind: "sandbox" | "desktop" = "sandbox"): Renewal => ({
+  const renewalOf = (provider: ComputerProvider, entry: ProviderEntry, keys: Readonly<Record<string, string>>, specNow: () => Promise<ComputerSpec>, folder: MountKind | undefined, kind: MadeKind = "sandbox"): Renewal => ({
     provider,
     replaces: kind === "sandbox",
     max: deps.recreates ?? LOST_RECREATES,
@@ -2438,7 +2442,10 @@ export async function computerForClaim(
     note: (words) => deps.onComputerNote?.(words),
     asked: (held, tried, ms) => (deps.log ?? stderrLog)(logLine("computer_reconnect", { run: launch.runId, provider: entry.id, computer: held.ref.name, found: tried.is, ...(tried.is === "back" ? {} : { code: tried.error.code, ...(tried.error.standing ? { standing: tried.error.standing } : {}), ...(tried.error.goneReason ? { reason: tried.error.goneReason } : {}) }), ms })),
     timed: (held, silentFor) => void signs.set(signOf(entry.id, held.ref.id), silentFor),
-    untimed: async (held) => meter?.stop(entry.id, held.ref.id),
+    untimed: async (held) => {
+      if (unsized(entry.id)) lastHeard.set(signOf(entry.id, held.ref.id), now() - Math.max(0, Date.now() - held.line.answeredAt()));
+      await meter?.stop(entry.id, held.ref.id);
+    },
   });
   /** A start that failed, at the claim or at a lazy sandbox's first call: a computer made before it failed is the claim's
    *  no more (its time booked up to now), the run's mount credential (Mode 2) is removed, and a create refused for
@@ -2825,8 +2832,8 @@ export async function computerForClaim(
         const choice = entry.gpuShapes && store.settings && !pairedRow ? await takeChoice(store.settings, launch.runId, entry.id) : undefined;
         const fresh = await saying(noteStart(providerLaunch(provider, launch, creating, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, ...(choice ? { choice } : {}), ...(meter ? { meter } : {}), ...(runs ? { runs } : {}), ...(sweptFirst !== undefined || keptUnsure ? { olderGone: true as const } : keptGone ? { keptGone } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(pairedRow ? { retry: NO_LAUNCH_RETRY } : deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(deps.onComputerNote ? { onProgress: deps.onComputerNote } : {}), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) }), pairedRow ? undefined : startNote(entry, kind, signal)));
         // A sandbox the claim made is started again when its provider loses it mid-run (lostAware): never a paired
-        // computer, nor a desktop or a phone (a person may hold or watch it), nor the agent's own (persistent, above). A
-        // desktop is waited for all the same when its connection dies.
+        // computer, nor a desktop or a phone (a person may hold or watch it), nor the agent's own (persistent, above). Each
+        // is waited for all the same when its connection dies.
         const releasedOlder = sweptFirst === true || fresh.releasedOlder;
         // A new one in place of a lost one starts from the image this one did (a stale pin's rebuild, where it healed one).
         const startedWith = withImage(spec, fresh.startedFrom);

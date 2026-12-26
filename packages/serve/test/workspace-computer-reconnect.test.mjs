@@ -9,9 +9,10 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
-import { readBackOf } from "@parcha/agentrun-computer";
+import { PHONE_GROUPS, readBackOf } from "@parcha/agentrun-computer";
 import { runCap, TOOL_SESSION } from "../../run-adapters/dist/kernel/cap/index.js";
 import { bookedIn } from "../dist/paid-calls.js";
+import { loopComputerOf, runChannelCall } from "../dist/runner/computer-channel.js";
 import { journalSessions } from "../dist/runner/sessions.js";
 import { archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
 import { FINAL_SYNC_MS } from "../dist/workspace/synced-folder.js";
@@ -52,7 +53,7 @@ function syncedComputer(root, epoch) {
 
 /** A claim of one Modal sandbox, or a Daytona one or desktop with the run's folder synced into it (`synced`), at $0.002 a second, its
  *  clock moved by hand (`pass`). `machine`: the first computer's. */
-async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced = kind === "desktop", capUsd = 100, parks, deps = {} } = {}) {
+async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced = kind === "desktop", capUsd = 100, parks, listed = false, deps = {} } = {}) {
   const { store, dir, clock } = await storeOn(t);
   await queued(store);
   const held = await store.claim("run-1", "runner", { leaseMs: 3_600_000 });
@@ -62,7 +63,7 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
   const pass = (ms) => { clock.now += ms; t.mock.timers.tick(ms); };
   const sessions = journalSessions(harness, ctx, store);
   const paid = await runCap({ sessions, capUsd: () => capUsd, now: () => clock.now, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
-  const vendor = synced ? "daytona" : "modal";
+  const vendor = kind === "phone" ? "phone-harness" : synced ? "daytona" : "modal";
   const disk = new FakeArchilDisk();
   const seen = { created: [], released: [], hows: [], attaches: 0, sent: [], notes: [], lines: [], connects: 0, closed: 0, ticks: [], paused: [], watched: [], views: [] };
   const machines = new Map();
@@ -80,8 +81,10 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
     id: vendor, version: "0",
     ...(kind === "desktop" ? { watch: async (_ref, _handlers, options) => (seen.watched.push(options), ok)({ input: async () => ok({ done: 0 }), close: async () => {} }) } : {}),
     capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000, ...(parks ? { parks } : {}) }),
-    check: () => [], prepareImage: async () => ok("prepared"), list: async () => ok([]),
-    async create() { const id = `c${seen.created.length + 1}`; seen.created.push(id); newMachine(id); return ok({ id, name: id }); },
+    check: () => [], prepareImage: async () => ok("prepared"),
+    // Those of an earlier claim its runner never let go: read only where a test asks for it (`listed`).
+    list: async () => ok(listed ? [...machines.values()].filter((one) => !seen.released.includes(one.id)).map((one) => ({ ref: { id: one.id, name: one.id }, labels: one.labels })) : []),
+    async create(spec) { const id = `c${seen.created.length + 1}`; seen.created.push(id); newMachine(id).labels = spec.labels; return ok({ id, name: id }); },
     async connect({ id }) {
       seen.connects += 1;
       const machine = machines.get(id);
@@ -109,7 +112,7 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
         },
         close() {},
       };
-      return ok({ client, hello: kind === "desktop" ? { ...HELLO, kind, groups: [...HELLO.groups, "screen", "input.pointer", "input.keys"] } : HELLO, close: async () => { seen.closed += 1; dead = true; machine.live.delete(end); end(); }, stay: () => void (stays = true) });
+      return ok({ client, hello: kind === "phone" ? { ...HELLO, os: "android", kind: "android", groups: [...PHONE_GROUPS] } : kind === "desktop" ? { ...HELLO, kind, groups: [...HELLO.groups, "screen", "input.pointer", "input.keys"] } : HELLO, close: async () => { seen.closed += 1; dead = true; machine.live.delete(end); end(); }, stay: () => void (stays = true) });
     },
     async attach({ id }) {
       seen.attaches += 1;
@@ -132,7 +135,7 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
     keyOf: async (name) => (name === "DAYTONA_ARCHIL_EGRESS" ? undefined : "fixture"), providers: { [vendor]: () => provider },
     spec: () => ({ image: "prepared", lifetimeMs: 60_000, network: "open", cpus: 2, memoryMb: 4096 }),
     workspace: synced ? archilWorkspace(disk, SYNCED) : localWorkspace(dir), check: { readBackOf, epoch }, revokeMount: async () => {},
-    compute: { env: { [`AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_${vendor.toUpperCase()}`]: "0.001" }, ledger: { paid, pause: async (refusal) => void seen.paused.push(refusal) }, every: (tick) => (seen.ticks.push(tick), () => {}) },
+    compute: { env: { [`AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_${vendor.toUpperCase().replaceAll("-", "_")}`]: "0.001" }, ledger: { paid, pause: async (refusal) => void seen.paused.push(refusal) }, every: (tick) => (seen.ticks.push(tick), () => {}) },
     openComputerView: async (view) => (seen.views.push(view), { ok: true, view: { close() {} } }),
     onComputerNote: (words) => void seen.notes.push(words), log: (line) => void seen.lines.push(line), ...(signal ? { signal } : {}), ...deps, ...more,
   });
@@ -702,6 +705,163 @@ test("a desktop that is gone at the run's end: its last copy fails, so the run s
   assert.equal((await answer.finalSync.sync()).ok, false);
   await answer.release();
   assert.deepEqual([seen.created, [...new Set(seen.released)]], [["c1"], ["c1"]]);
+});
+
+const TAP = ["input.touch", { actions: [{ type: "tap", x: 1, y: 1 }] }];
+/** A claim of one phone, whose taps and screenshots answer. */
+async function phone(t, more = {}) {
+  const one = await claim(t, { kind: "phone", ...more });
+  Object.assign(one.machine.computer.overrides, { "input.touch": () => ({ done: 1 }), "screen.shot": () => ({ png: "" }) });
+  /** How long each phone's interval says it lived: a phone's price needs no size, so this is what it is billed by. */
+  const lived = async () => Object.fromEntries((await one.store.computerIntervals.forRun("run-1")).map((row) => [row.providerId, row.endedAt === null ? null : row.endedAt - row.startedAt]));
+  return { ...one, lived };
+}
+const taps = (seen) => seen.sent.filter(([, method]) => method === "input.touch").length;
+
+test("a phone's connection that dies: a tap on its way is never sent again and may have happened, a screenshot waits and runs once, a tap made meanwhile is not run, and the same phone goes on, charged once", async (t) => {
+  const { seen, answer, call, pass, machine, lived } = await phone(t);
+  pass(10_000);
+  machine.hold = () => new Promise(() => {});
+  const cut = call(...TAP);
+  await until(() => taps(seen) === 1);
+  machine.cut();
+  assert.match((await cut).error.message, /may have run in part, and it was not run again\..*It is not known whether it happened: look at the screen again first\.$/);
+  machine.hold = undefined;
+  const waiting = [call(...SHOT), call(...TAP)];
+  await pause(60);
+  pass(20_000);
+  machine.up = true;
+  const [shot, tap] = await Promise.all(waiting);
+  assert.equal(shot.ok, true, JSON.stringify(shot));
+  assert.match(tap.error.message, /was cut and is back\. This call did not run: look at the screen again, then go on\.$/);
+  assert.equal(taps(seen), 1);
+  assert.equal((await call(...TAP)).ok, true);
+  assert.deepEqual([seen.created, seen.released], [["c1"], []]);
+  await answer.settle();
+  await answer.release();
+  assert.deepEqual(seen.released, ["c1"]);
+  assert.deepEqual(await lived(), { c1: 30_000 });
+});
+
+test("a phone that never comes back: said plainly, let go, its time ends at its last answer, and no new one starts, however many calls follow", async (t) => {
+  const { seen, answer, call, pass, machine, lived } = await phone(t);
+  pass(10_000);
+  assert.equal((await call(...SHOT)).ok, true);
+  pass(5_000);
+  machine.cut();
+  for (let n = 0; n < 4; n++) assert.match((await call(...SHOT)).error.message, /its connection was cut and did not come back within .* no new one starts in this run\./);
+  await until(() => seen.released.length === 1);
+  pass(60_000);
+  await answer.settle();
+  await answer.release();
+  assert.deepEqual(await lived(), { c1: 10_000 });
+  assert.deepEqual([seen.created, [...new Set(seen.released)]], [["c1"], ["c1"]]);
+});
+
+test("while a phone is waited for, the owner's calls answer timeout and never gone, the one that was cut included; gone is said only once it is lost", async (t) => {
+  const { answer, machine } = await phone(t, { reconnect: { ...BOUNDS, sayMs: 40, withinMs: 1_500 } });
+  const loop = loopComputerOf(answer.computer, answer.held);
+  const ask = async (method = "ping", params = {}) => (await runChannelCall(loop, { method, params }, AbortSignal.timeout(20_000))).answer;
+  assert.equal((await ask()).ok, true);
+  machine.hold = () => new Promise(() => {});
+  const running = ask("exec.run", { argv: ["true"] });
+  await pause(20);
+  machine.cut();
+  assert.equal((await running).error.code, "timeout");
+  machine.hold = undefined;
+  const during = await ask();
+  assert.deepEqual([during.error.code, /was cut, and it is not back yet$/.test(during.error.message)], ["timeout", true], JSON.stringify(during));
+  let last = during;
+  for (let n = 0; n < 400 && last.error.code === "timeout"; n++) {
+    await pause(10);
+    last = await ask();
+  }
+  assert.equal(last.error.code, "gone", JSON.stringify(last));
+  await answer.release();
+});
+
+test("a phone whose connection is back at once: the owner's call that was cut answers timeout, not gone, and the next one runs", async (t) => {
+  const { answer, machine, seen } = await phone(t);
+  const loop = loopComputerOf(answer.computer, answer.held);
+  const ask = async (method, params) => (await runChannelCall(loop, { method, params }, AbortSignal.timeout(20_000))).answer;
+  machine.hold = () => new Promise(() => {});
+  const running = ask("exec.run", { argv: ["true"] });
+  await pause(20);
+  machine.cut(true);
+  machine.hold = undefined;
+  assert.equal((await running).error.code, "timeout");
+  assert.equal((await ask("ping", {})).ok, true);
+  assert.deepEqual(seen.created, ["c1"]);
+  await answer.release();
+});
+
+test("a runner lost while it waits for a phone: the next claim deletes that phone, whose time ends once, and the old wait's end moves nothing", async (t) => {
+  const one = await phone(t, { listed: true, reconnect: { ...BOUNDS, withinMs: 1_500 } });
+  const { seen, call, pass, machine, machines, store, epoch, claimAt, lived } = one;
+  pass(10_000);
+  assert.equal((await call(...SHOT)).ok, true);
+  machine.cut();
+  const old = call(...SHOT);
+  await until(() => seen.connects > 2);
+  // Its lease ran out: another runner claims the run.
+  pass(4_000_000);
+  const taken = await store.claim("run-1", "runner-2", { leaseMs: 3_600_000 });
+  assert.equal(taken.epoch, epoch + 1);
+  const next = await claimAt(taken.epoch, { holder: { runner: "runner-2", incarnation: "two" } });
+  assert.deepEqual([seen.created, seen.released], [["c1", "c2"], ["c1"]]);
+  const { c1 } = await lived();
+  pass(30_000);
+  assert.equal((await old).ok, false);
+  await pause(100);
+  assert.equal((await lived()).c1, c1, "ended once");
+  assert.equal(machines.size, 2, "the old claim starts none");
+  await next.release();
+  assert.deepEqual([...new Set(seen.released)], ["c1", "c2"]);
+  assert.deepEqual(await lived(), { c1, c2: 30_000 });
+});
+
+test("a phone left while it is waited for and taken back by the runner's next claim: the same phone, one interval, ended once at its delete", async (t) => {
+  const one = await phone(t, { reconnect: { ...BOUNDS, withinMs: 60_000 } });
+  const { seen, answer, call, pass, machine, epoch, claimAt, lived } = one;
+  pass(10_000);
+  assert.equal((await call(...SHOT)).ok, true);
+  machine.cut();
+  const waiting = call(...SHOT);
+  await until(() => seen.connects > 2);
+  assert.equal(await answer.leave(), true);
+  assert.equal((await waiting).ok, false);
+  machine.up = true;
+  pass(5_000);
+  const next = await claimAt(epoch + 1);
+  assert.deepEqual([seen.created, seen.released], [["c1"], []]);
+  pass(5_000);
+  await next.release();
+  assert.deepEqual([seen.released, await lived()], [["c1"], { c1: 20_000 }]);
+});
+
+test("a phone its vendor has ended is not connected to again: lost at once, and no new one", async (t) => {
+  const { seen, answer, call, machine } = await phone(t);
+  assert.equal((await call(...SHOT)).ok, true);
+  machine.connect = err("gone", { goneReason: "provider_deleted" });
+  machine.cut();
+  assert.equal((await call(...SHOT)).error.code, "gone");
+  const tries = seen.connects;
+  assert.equal((await call(...SHOT)).error.code, "gone");
+  assert.deepEqual([seen.connects, seen.created], [tries, ["c1"]]);
+  await answer.release();
+});
+
+test("a stop ends a phone's wait at once", async (t) => {
+  const stop = new AbortController();
+  const { answer, call, machine } = await phone(t, { signal: stop.signal, reconnect: { ...BOUNDS, withinMs: 3_000 } });
+  machine.cut();
+  const waiting = call(...SHOT);
+  await pause(60);
+  const from = performance.now();
+  stop.abort();
+  assert.equal((await waiting).error.code, "aborted");
+  assert.ok(performance.now() - from < 1_000);
+  await answer.release();
 });
 
 /** The machine dials in again having started anew a second ago, its folder empty. */

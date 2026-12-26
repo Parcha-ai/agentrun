@@ -1306,14 +1306,24 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			return failed;
 		};
 		// A failed connect lets its hold go: it drops the transport only when no other connection holds it.
-		const connected = await server(`host:connect:${endpoint}`);
+		let connected = await server(`host:connect:${endpoint}`);
 		if (!connected.ok) return letGo(connected);
-		const said = connected.value.trim();
+		let said = connected.value.trim();
 		// adb's answer names the endpoint, so none of it is passed on: the error is the provider's own words.
-		if (!said.includes("connected") || /cannot|failed|unable/i.test(said)) {
+		const reached = (words: string) => words.includes("connected") && !/cannot|failed|unable/i.test(words);
+		if (!reached(said)) {
 			return letGo(vendorFail("phone-harness",`adb could not reach the phone of ${ref.id}: the adb server could not connect to its adb endpoint`));
 		}
-		const transport = await this.#transportOf(endpoint);
+		let transport = await this.#transportOf(endpoint);
+		if (!transport.ok && said.startsWith("already")) {
+			// The adb server kept a transport whose connection died: it answers "already connected" and never lists it as a
+			// device again. No holder can use it, so it is dropped and made anew, once.
+			await server(`host:disconnect:${endpoint}`);
+			connected = await server(`host:connect:${endpoint}`);
+			if (!connected.ok) return letGo(connected);
+			said = connected.value.trim();
+			if (reached(said)) transport = await this.#transportOf(endpoint);
+		}
 		if (!transport.ok) return letGo(transport);
 		const id = transport.value;
 		const adb: AdbRun = (args, { timeoutMs = ADB_TIMEOUT_MS, signal } = {}) => this.#adb.run(["-t", id, ...args], { timeoutMs, ...(signal ? { signal } : {}) });

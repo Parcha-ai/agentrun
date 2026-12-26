@@ -1101,6 +1101,25 @@ test("a phoned that ends on its own fails its connections' calls with gone, and 
 	assert.deepEqual(fake.running(), []);
 });
 
+test("a connection to the phone that dies under the adb server is made anew by the next connect, while the dead one is still held: one new transport, unlocked again, the same phone", async () => {
+	const { provider, fake } = await setup();
+	const { value: ref } = await provider.create(SPEC, req());
+	const first = (await provider.connect(ref)).value;
+	const [endpoint] = fake.phone.connected;
+	fake.dropConnection(endpoint);
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal((await first.client.call("ping", {})).error.code, "gone");
+	const second = await provider.connect(ref);
+	assert.equal(second.ok, true, JSON.stringify(second));
+	assert.deepEqual(await second.value.client.call("ping", {}), { ok: true, value: {} });
+	await first.close();
+	assert.deepEqual(await second.value.client.call("ping", {}), { ok: true, value: {} }, "the dead one's close leaves the new transport up");
+	assert.equal(fake.serverCalls().filter((call) => call.startsWith("host:disconnect:")).length, 1, "the dead transport was dropped once");
+	await second.value.close();
+	assert.equal(fake.phone.connected.size, 0);
+	assert.deepEqual(fake.running(), []);
+});
+
 test("the next phoned on a phone starts once the last is gone: one that outstays its bound is killed first, and one a kill does not end fails the connect in words", async () => {
 	const waits = (fake) => fake.shells().filter((command) => /^p=\d+; t=\d+; alive\(\)/.test(command));
 	const starts = (fake) => fake.serverCalls().filter((call) => / exec:/.test(call)).length;

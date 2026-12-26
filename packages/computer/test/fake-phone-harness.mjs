@@ -251,7 +251,7 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 	 * destroys as a phone that kills phoned does }), in order, where ended is its stdio's end and gone its process's;
 	 * killed: the pids the provider's wait killed; calls: every request the stand-in phoneds read.
 	 */
-	const phone = { connected: new Set(), unlocked: new Set(), files: new Map(), text: new Map(), phoned: [], killed: [], calls: [], installed: [] };
+	const phone = { connected: new Set(), unlocked: new Set(), dead: new Set(), files: new Map(), text: new Map(), phoned: [], killed: [], calls: [], installed: [] };
 	const expected = code ?? ADB_CODE;
 	const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
@@ -343,7 +343,15 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 		if (!transports.has(endpoint)) transports.set(endpoint, String(++nextTransport));
 		return `connected to ${endpoint}`;
 	}
+	/** The TCP connection to the phone dies under the adb server, which keeps its transport and lists it as offline. */
+	function dropConnection(endpoint) {
+		for (const stream of streams.get(endpoint) ?? []) stream.destroy();
+		streams.delete(endpoint);
+		phone.dead.add(endpoint);
+		phone.unlocked.delete(endpoint);
+	}
 	function disconnectFrom(endpoint) {
+		phone.dead.delete(endpoint);
 		for (const stream of streams.get(endpoint) ?? []) stream.destroy();
 		streams.delete(endpoint);
 		phone.connected.delete(endpoint);
@@ -425,7 +433,7 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 		const disconnect = /^host:disconnect:(.+)$/.exec(service);
 		if (disconnect) return { ok: true, value: disconnectFrom(disconnect[1]) };
 		if (service === "host:devices-l") {
-			return { ok: true, value: [...transports].map(([endpoint, id]) => `${endpoint}          device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86_64 device:emu64xa transport_id:${id}\n`).join("") };
+			return { ok: true, value: [...transports].map(([endpoint, id]) => `${endpoint}          ${phone.dead.has(endpoint) ? "offline" : "device"} product:sdk_gphone64_x86_64 model:sdk_gphone64_x86_64 device:emu64xa transport_id:${id}\n`).join("") };
 		}
 		return { ok: false, error: { code: "vendor", vendor: "phone-harness", message: `the adb server does not know ${service}` } };
 	}
@@ -515,6 +523,7 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 		serverCalls: () => [...serverCalls],
 		/** The shell commands the phone ran, in order. */
 		shells: () => [...ran],
+		dropConnection,
 		/** The phoneds the phone started that have not ended. */
 		running: () => phone.phoned.filter((one) => !one.ended),
 	};

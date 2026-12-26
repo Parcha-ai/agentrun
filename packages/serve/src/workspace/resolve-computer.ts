@@ -97,6 +97,8 @@ export type LaunchedComputer = {
   readonly lazy?: LazySandbox;
   /** Whether its connection is cut and being made again (computer-for-claim.ts lostAware). */
   readonly cut?: () => boolean;
+  /** Whether it is gone for good (computer-for-claim.ts lostAware). */
+  readonly lost?: () => boolean;
   release(): Promise<void>;
 };
 
@@ -947,7 +949,7 @@ function runComputerOf(kind: Exclude<ComputerSettingKind, "none">, launched: Lau
   // Each call the agent's tools make is recorded on the tool call's row (computer-calls.ts): the run's one client.
   const client = recordedClient(sync ? syncingClient(launched.client, sync, stopping) : launched.client);
   if (kind === "embedded") return hello ? { kind, computer: { client }, hello } : "it gave no hello";
-  if (kind === "phone") return hello ? { kind, computer: { client }, hello, ...agent } : "it gave no hello";
+  if (kind === "phone") return hello ? { kind, computer: { client, ...(launched.lost ? { lost: launched.lost } : {}) }, hello, ...agent } : "it gave no hello";
   if (check && !launched.readBack) return "it gave no read-back of its mount";
   const readBack = launched.readBack ? (options?: ReadBackOptions) => launched.readBack!(options) : async (): Promise<Result<MountReadBack>> => ({ ok: false, error: { code: "unsupported", message: "nothing is mounted in this computer" } });
   // A sandbox made at the run's first call of it has its id from then: read when asked.

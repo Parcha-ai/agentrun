@@ -22,6 +22,8 @@ export type LoopComputer = {
   readonly hello?: HelloResult;
   readonly hold?: ComputerHold;
   readonly port?: OpenPort;
+  /** A phone's: whether it is gone for good, never while its dead connection is made again (RunComputer). */
+  readonly lost?: () => boolean;
 };
 
 /** The loop's computer for a claim's (computerForClaim's `computer`, `held` and `port`): none for no computer or a
@@ -34,6 +36,7 @@ export function loopComputerOf(computer: RunComputer | undefined, held: HeldComp
     ...("hello" in computer ? { hello: computer.hello } : {}),
     ...(held && held.kind === computer.kind ? { hold: held.hold } : {}),
     ...(port ? { port } : {}),
+    ...(computer.kind === "phone" && computer.computer.lost ? { lost: computer.computer.lost } : {}),
   };
 }
 
@@ -75,8 +78,9 @@ const cutAnswer = (signal: AbortSignal, ended: AbortSignal | undefined): Compute
  * Runs `call` on `computer` and answers what came of it; never throws. While a person holds the computer the call waits,
  * as the agent's calls do, and counts as in flight once it runs, so a take asked meanwhile waits for it. `timed` bounds
  * the whole of it (the loop's: callBudgetMs, and the claim's): a wait or a call it cuts answers `timeout`. `ended`, the
- * run's end, cuts it too, answering `aborted`. A call whose client failed answers `gone`. The call is no tool call's, so
- * it is recorded on none.
+ * run's end, cuts it too, answering `aborted`. A call whose client failed answers `gone`. A phone's call that its
+ * connection cut, or that came while it is made again, answers `timeout` in the same words: `gone` is for a phone that
+ * is lost, which a caller may then let go. The call is no tool call's, so it is recorded on none.
  */
 export async function runChannelCall(computer: LoopComputer, call: ComputerCall, timed: AbortSignal, now: () => number = Date.now, ended?: AbortSignal): Promise<ChannelAnswer> {
   const signal = ended ? AbortSignal.any([timed, ended]) : timed;
@@ -97,5 +101,6 @@ export async function runChannelCall(computer: LoopComputer, call: ComputerCall,
   } finally {
     leave?.();
   }
+  if (!answer.ok && answer.error.code === "gone" && computer.lost?.() === false) answer = { ok: false, error: { code: "timeout", message: answer.error.message } };
   return { answer, record: callRecordOf(call.method, call.params, answer, performance.now() - started, startedAt), at: now() };
 }

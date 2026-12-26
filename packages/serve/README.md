@@ -1904,6 +1904,9 @@ A desktop that runs commands is waited for the same way. A click or a key press 
 was cut is not sent again, and its answer says that it is not known whether it happened; one made during the wait is not
 sent either: the answer says that the desktop is back and to look at the screen first. A desktop that does not come back is deleted
 and no new one starts: each later call of it says so, and the run goes on.
+A phone is waited for as a desktop is: the same phone, its apps as they were, or none. A phone's time ends at its last
+answer when it does not come back. While a phone held for its owner is waited for, its owner's calls answer `timeout`, and
+`gone` only once it is lost, so nobody lets go of a phone that may come back.
 
 **A one-phone plan.** Set `PHONE_HARNESS_SESSION_LIMIT=1` on the server if the account can run one phone at a time.
 While the server's ledger has a live or pending session, `computers_providers` skips that provider and
