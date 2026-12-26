@@ -16,7 +16,6 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 after(closeOpenSessions);
@@ -88,7 +87,7 @@ for (const holding of [false, true]) test(`${holding ? "with a tool host holding
   const holds = [];
   const personWait = async (_harness, callId) => (holds.push(callId), { lapsed: new Promise(() => {}), drop: () => {}, confirmed: () => {} });
   runner = startRunner({
-    store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop(async (claim, run) => {
       const spec = await adapterRunSpecFromLaunch(given, run, deps, claim);
       return holding ? { ...spec, lifecycle: { ...spec.lifecycle, personWait: [personWait] } } : spec;

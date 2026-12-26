@@ -38,10 +38,12 @@ export function capCutAgain(cut: CapCut & { again?: CapCutAgain }, tokens: numbe
 
 /** The runner's hooks, keeping the cap's cut (ModelTicket.capCut) of the last answer request they admitted: a request
  *  of the turn's own (never a side call, nor one that answers no turn). A turn whose final answer is cut asks these
- *  (`capCut`) at its end; `reset` at each turn's start. */
-export function keptCapCuts(hooks: ModelPort): { hooks: ModelPort; capCut: () => CapCut | undefined; reset: () => void } {
+ *  (`capCut`) at its end; `reset` at each turn's start. `asked`: every request asked for so far, side calls too. */
+export function keptCapCuts(hooks: ModelPort): { hooks: ModelPort; capCut: () => CapCut | undefined; asked: () => number; reset: () => void } {
+  let asked = 0;
   let last: CapCut | undefined;
   const beforeRequest: ModelPort["beforeRequest"] = async (request) => {
+    asked += 1;
     const ticket = await hooks.beforeRequest(request);
     if (!request.side && !request.unanswered) last = capCutOf((ticket as { capCut?: unknown } | undefined)?.capCut);
     return ticket;
@@ -53,5 +55,5 @@ export function keptCapCuts(hooks: ModelPort): { hooks: ModelPort; capCut: () =>
       return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
     },
   });
-  return { hooks: kept, capCut: () => last, reset: () => void (last = undefined) };
+  return { hooks: kept, capCut: () => last, asked: () => asked, reset: () => void (last = undefined) };
 }

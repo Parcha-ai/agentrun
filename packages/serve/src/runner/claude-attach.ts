@@ -161,7 +161,10 @@ export async function claudePanePolicy(route: Pick<ClaudeAttachOptions["route"],
   // CLAUDE_REFUSAL_CREDIT_BETA: refused, the CLI reads the 403 to its retry after a model's refusal as "Please run
   // /login". Its fallback to another model (`server-side-fallback-*`) stays refused.
   const { anthropicPolicy, CLAUDE_REFUSAL_CREDIT_BETA } = await import("@parcha/agentrun-harness-claude");
-  return anthropicPolicy({ model: route.model, tools: [], builtins: [...offered], ...(route.provider.auth ? { auth: route.provider.auth } : {}), betas: [CLAUDE_PANE_BETA, CLAUDE_PANE_STRUCTURED_BETA, CLAUDE_REFUSAL_CREDIT_BETA] });
+  // Broken tool calls are not counted here: a person sees them and can stop them, and nothing tells the proxy when they
+  // write again (ModelProxy.message), so a count would refuse the rest of the session.
+  const { brokenCalls: _, ...policy } = anthropicPolicy({ model: route.model, tools: [], builtins: [...offered], ...(route.provider.auth ? { auth: route.provider.auth } : {}), betas: [CLAUDE_PANE_BETA, CLAUDE_PANE_STRUCTURED_BETA, CLAUDE_REFUSAL_CREDIT_BETA] });
+  return policy;
 }
 
 /** What claude-agent's policy offers a pane's model: the built-ins it keeps, the sandbox tools, and every tool of each

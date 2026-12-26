@@ -20,7 +20,6 @@ const { openPostgresStore, openSqliteStore } = await import("../dist/store/index
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { claimComputer } = await import("../dist/workspace/index.js");
@@ -144,7 +143,7 @@ async function parkedRun(t, { asks, views, turnOff, capped, live } = {}) {
   const computerDeps = { kinds: FAUX.kinds, keyTable: FAUX.keyTable, providers: { "faux-desktop": () => vendor.provider }, spec: () => ({ image: "faux", lifetimeMs: 600_000, network: "open" }), check: { readBackOf }, now,...(views ? { openComputerView: async () => { const closes = []; views.push(closes); return { ok: true, view: { close: (why) => void closes.push(why) } }; } } : {}) };
   const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => (capped?.output === undefined ? route : { ...route, cost: { ...route.cost, output: capped.output } }), computerForClaim: claimComputer, computerDeps };
   runner = startRunner({
-    store, name: "runner-a", runEnded: runEndComputers({ store, computers: computerDeps, env: {}, sealKey: SEAL_KEY, log: () => {} }), ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    store, name: "runner-a", runEnded: runEndComputers({ store, computers: computerDeps, env: {}, sealKey: SEAL_KEY, log: () => {} }), leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
   });
   const row = await until(async () => {

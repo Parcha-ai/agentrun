@@ -20,7 +20,7 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop, MODEL_RETRY } = await import("../dist/runner/adapter-loop.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
-const { CONFORMANCE_TIMING, MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
+const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
 const { runEntries, runTimeline } = await import("../dist/store-reads/journal.js");
 const { bookedSpend } = await import("../dist/runner/metrics.js");
 const { viewOverStore } = await import("../dist/store-view.js");
@@ -195,7 +195,7 @@ async function cliRun(t, price, instructions) {
   };
   const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: async () => ({ release: async () => {} }) };
   runner = startRunner({
-    store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000,
+    store, name: "runner-a", leaseMs: 60_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({
       launchOf: (runId) => store.runs.launch(runId),
       resolve: (name, given) => (name === harness ? createAdapterLoop((claim, run) => cliRunSpecFromLaunch(given, run, deps, claim)) : undefined),

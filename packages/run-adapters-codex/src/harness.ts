@@ -1979,6 +1979,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
                 // the host is told only once the turn has it (onNotification).
                 untaken.add(s.id);
                 try {
+                  machine.message?.();
                   if (t.resting) await wake(t, s);
                   else await rpc.request('turn/steer', { threadId, expectedTurnId: t.id, clientUserMessageId: s.id, input: [{ type: 'text', text: s.text ?? '', text_elements: [] }] });
                 } catch {

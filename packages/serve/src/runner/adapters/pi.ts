@@ -17,7 +17,7 @@ import { AgentDoc, AssistantEntry, type Conversation, type Cursor, defineExtensi
 // The policy alone, not the package's entry, which would load the Claude adapter (and yaml) into every pi run's process.
 import { anthropicPolicy, withWebSearches } from "@parcha/agentrun-harness-claude/policy";
 import { type AdapterSession, type AgentAdapter, HOST_RESULT_MAX_CHARS, type HostTool, type InConversation, LET_GO_TEXT, letGoAfter, type NestedCalls, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus, type Wire } from "@parcha/agentrun-kernel";
-import { conversationLabel, LOCAL_MODEL_STALL_MS, type ModelProxy, NATIVE_SEARCH_USD, type ProviderPolicy, startModelProxy } from "@parcha/agentrun-kernel/host";
+import { conversationLabel, LOCAL_MODEL_STALL_MS, messagesBrokenRow, type ModelProxy, NATIVE_SEARCH_USD, type ProviderPolicy, responsesBrokenRow, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
 import { boundTo, resultMaxChars, TurnBudget, type TurnRecord } from "@parcha/agentrun-kernel/process";
 import { randomBytes } from "node:crypto";
@@ -230,14 +230,16 @@ async function openPi(options: PiAdapterOptions, spec: SessionSpec, io: PiSessio
   // The session's route: pi-ai's requests reach the provider only through this proxy, which admits and books each one
   // through the runner's booking (io.models).
   // Its web_search native (options.webSearch): the session's own proxy admits the hosted search and prices its searches.
-  const proxy = await routeProxy(options, io.models, [...spec.tools.map((tool) => tool.name), ...nativeToolNames(options)], options.redact, undefined, options.webSearch === true);
+  /** The calls whose arguments did not parse, by id: pi sends them back empty. */
+  const broken = new Set<string>();
+  const proxy = await routeProxy(options, io.models, [...spec.tools.map((tool) => tool.name), ...nativeToolNames(options)], options.redact, undefined, options.webSearch === true, broken);
   // An open that fails from here (the claim lost while the session opened) closes the proxies: their servers would hold
   // the runner's process open.
   let tiers: TierProxies | undefined;
   try {
     // A tier's proxy admits the session's tools too: a subagent's child on the tier offers them (runner/subagent.ts).
-    tiers = await openTierProxies(options.tiers ?? new Map(), io.models, options.redact, [...spec.tools.map((tool) => tool.name), ...nativeToolNames(options)]);
-    return await sessionOn(proxy, options, spec, io, context, tiers);
+    tiers = await openTierProxies(options.tiers ?? new Map(), io.models, options.redact, [...spec.tools.map((tool) => tool.name), ...nativeToolNames(options)], broken);
+    return await sessionOn(proxy, options, spec, io, context, tiers, broken);
   } catch (error) {
     await proxy.close().catch(() => undefined);
     await tiers?.close();
@@ -266,12 +268,12 @@ export interface TierProxies {
  *  origin, credential, price and fetch, its provider's errors through `redact`. `tools`: the tool names its policy admits
  *  by name on a request of the session's own key (none for a tier's: only side keys reach it). `webSearch`: the session's
  *  own proxy admits its provider's hosted search and prices each search it ran (policyFor, withSearches). */
-async function routeProxy(route: TierModel, hooks: SessionIO["models"], tools: readonly string[], redact: (text: string) => string, tier?: string, webSearch = false): Promise<ModelProxy> {
+async function routeProxy(route: TierModel, hooks: SessionIO["models"], tools: readonly string[], redact: (text: string) => string, tier?: string, webSearch = false, broken?: ReadonlySet<string>): Promise<ModelProxy> {
   const price = route.price && webSearch ? await withSearches(route.provider.api, route.price) : route.price;
   return startModelProxy({
     // A tier's proxy names its tier on each request (ModelRequest.route), so the run's cap prices it as this route books it.
     ...(tier === undefined ? {} : { route: tier }),
-    policy: await policyFor(route.provider, route.model, tools, webSearch),
+    policy: { ...(await policyFor(route.provider, route.model, tools, webSearch)), brokenCalls: broken && brokenRowOf(route.provider.api, broken) },
     hooks,
     model: route.model,
     origin: route.provider.origin,
@@ -288,19 +290,33 @@ async function routeProxy(route: TierModel, hooks: SessionIO["models"], tools: r
   }, randomBytes(32).toString("base64url"));
 }
 
+/** The row of broken calls at a request's end (ProviderPolicy.brokenCalls), on pi's wire: those `broken` names by id that
+ *  went back empty. Neither alone says it: a model may use an id again, and a tool may take no arguments. */
+const brokenRowOf = (api: Wire, broken: ReadonlySet<string>): ProviderPolicy["brokenCalls"] =>
+  api === "anthropic-messages"
+    ? (body) => messagesBrokenRow(body, (call) => broken.has(String(call.id)) && JSON.stringify(call.input) === "{}")
+    : (body) => responsesBrokenRow(body, (call) => broken.has(String(call.call_id)) && call.arguments === "{}");
+
+/** The ids, as its wire sends them back, of an answer's calls whose arguments pi could not parse. On Responses pi joins the
+ *  call's id and its item's with a bar. */
+function brokenCallsOf(message: { readonly content?: unknown }): string[] {
+  const calls = Array.isArray(message.content) ? (message.content as { type?: unknown; id?: unknown; argumentsError?: unknown }[]) : [];
+  return calls.filter((call) => call.type === "toolCall" && call.argumentsError !== undefined).map((call) => String(call.id).split("|")[0]!);
+}
+
 /** A run's models of other tiers than its own (a learned workflow's node of a tier: AGENT_MODEL_FAST, AGENT_MODEL_STRONG),
  *  each on a proxy of its own beside the session's, on the session's booking (`hooks`, io.models): the one way every
  *  harness serves them, pi's session and a CLI harness's (cli-run-spec.ts). Only the host's own requests reach them (side
  *  keys, AdapterSession.port's `tier`), sent by pi-ai's client of the tier model's own wire (port-models.ts), so a tier
  *  proxy speaks its model's route (model-route.ts routeOf, its translation fetch for a model of neither wire), never the
  *  harness's. One that fails to start closes those started. */
-export async function openTierProxies(tiers: ReadonlyMap<string, TierModel>, hooks: SessionIO["models"], redact: (text: string) => string, tools: readonly string[] = []): Promise<TierProxies> {
+export async function openTierProxies(tiers: ReadonlyMap<string, TierModel>, hooks: SessionIO["models"], redact: (text: string) => string, tools: readonly string[] = [], broken?: ReadonlySet<string>): Promise<TierProxies> {
   const open = new Map<string, { proxy: ModelProxy; route: TierModel }>();
   const close = async () => {
     for (const { proxy } of open.values()) await proxy.close().catch(() => undefined);
   };
   try {
-    for (const [tier, route] of tiers) open.set(tier, { proxy: await routeProxy(route, hooks, tools, redact, tier), route });
+    for (const [tier, route] of tiers) open.set(tier, { proxy: await routeProxy(route, hooks, tools, redact, tier, false, broken), route });
   } catch (error) {
     await close();
     throw error;
@@ -422,7 +438,7 @@ export async function piReasoningOf(route: { readonly provider: { readonly api: 
 }
 
 /** The session on its proxy: pi's models through it, the host's tools and the gate as pi's extension, the root's state. */
-async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: SessionSpec, io: PiSessionIO, context: Context, tiers: TierProxies): Promise<AdapterSession> {
+async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: SessionSpec, io: PiSessionIO, context: Context, tiers: TierProxies, broken: Set<string>): Promise<AdapterSession> {
   const { run, model, like } = options;
   const { api } = options.provider;
   const models = createModels();
@@ -577,6 +593,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           // output, and the calls it made.
           turnOf(api.conversationId).open(turnFactsOf(message));
           answered.add(String(api.conversationId));
+          for (const id of brokenCallsOf(message)) broken.add(id);
           if (!io.bookedCost) return;
           // The conversation that asked, by the id pi sends with each of its requests (its pi.provider document's), as
           // the session's client names it to the proxy (port-models.ts sessionApi).
@@ -676,6 +693,11 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   // open: a client is sent the conversation up to where the hub stands, and every commit after it. It ends with the session.
   const hub = options.attach ? await piAttachHub(root, context) : undefined;
 
+  /** A message for this session: the broken tool calls before it do not count, on any of its proxies. */
+  const messaged = () => {
+    for (const each of [proxy, ...tiers.each.map(([, , at]) => at)]) each.message();
+  };
+
   return {
     get state() {
       return state;
@@ -683,6 +705,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     ...(hub ? { attach: hub.attach, background: hub.background } : {}),
     async send(text, options) {
       stopping = false;
+      messaged();
       // The run's first input under INPUT_REQUEST; a follow-up (a raised run's turn) under its own id, a turn of its own.
       // With `origin` (a trigger's first input), the host's input entry carries it, as a trigger's steer's does.
       const entry = options?.origin ? inputEntry(options.origin, options.id) : {};
@@ -726,6 +749,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     // commit that places it is the one that takes its row. `origin` (a trigger's message): its input is the host's user
     // entry (KINDS.input) with that origin, in the same submission, so the attribution lands with the message or not at all.
     async steer(text: string, id?: string, mode: "steer" | "followUp" = "steer", options?: { readonly origin?: { readonly [key: string]: unknown } }) {
+      messaged();
       const entry = options?.origin ? inputEntry(options.origin, id) : {};
       await root.submit({ type: "input", content: text, whenBusy: mode, ...(id ? { requestId: id } : {}), ...entry } as never, context);
     },

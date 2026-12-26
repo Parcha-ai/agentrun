@@ -43,7 +43,8 @@ export interface AcpAdapterOptions {
   beforeStart?: (command: string, start: { readonly home: string; readonly work: string; readonly signal: AbortSignal }) => Promise<void>;
   /** How long an MCP call waits for the agent's tool_call that announces it. Default 10 s. */
   callIdWaitMs?: number;
-  /** How long the agent may take to start and open its session. Default 60 s. */
+  /** How long each step of the agent's start may take, its session's opening among them. Default 60 s. One that takes
+   *  longer starts the agent once more, when its model is billed by proxy and no request was asked for. */
   startMs?: number;
   /** The model's context window, in tokens: the host's bound on one tool result is its share of it (the kernel's
    *  resultMaxChars), under HOST_RESULT_MAX_CHARS. A session's own (SessionSpec.contextWindow) wins. Absent, and none on
@@ -155,6 +156,7 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
         ...(options.beforeStart ? { beforeStart: options.beforeStart } : {}),
         ...(options.callIdWaitMs !== undefined ? { callIdWaitMs: options.callIdWaitMs } : {}),
         ...(options.startMs !== undefined ? { startMs: options.startMs } : {}),
+        ...(recipe.billing.kind === "proxy" ? { asked: capCuts.asked } : {}),
         ...(options.log ? { log: options.log } : {}),
         ...(options.debug ? { debug: true } : {}),
         helpers,

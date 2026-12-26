@@ -22,7 +22,6 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { claimComputer, localWorkspace } = await import("../dist/workspace/index.js");
@@ -178,7 +177,7 @@ async function falRun(t, { computer = true, readyAt = 2, lateMs = 0, cancel = fa
     guard: { lookup: async () => ["93.184.216.34"], fetchImpl: async () => new Response(SAMPLES.mp4.bytes, { headers: { "content-type": "video/mp4" } }) },
   });
   runner = startRunner({
-    store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000,
     // These two checks advance past the next wake. Keep the second park observable until close.
     claimGate: async () => secondKeepOffsetMs !== undefined && claims >= 2 ? "examining the second keep" : undefined,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (n, given) => (n === "pi" ? createAdapterLoop(async (claim, run) => {
