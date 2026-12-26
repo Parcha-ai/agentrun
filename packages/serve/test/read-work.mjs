@@ -18,7 +18,7 @@ export async function seedRun(store, id, { agentId = "kept-agent", pairs = 1, bi
 
 export async function end(store, id, { pairs = 1, bigBytes = 0, answer = "Done.", costUsd = 0.01, ...more } = {}) {
   const usage = "usage" in more ? more.usage : { cost: { total: 0.01 } };
-  const claim = await store.claim(id, "runner-a", { leaseMs: 600_000 });
+  const claim = more.claim ?? (await store.claim(id, "runner-a", { leaseMs: 600_000 }));
   const journal = store.journal(claim);
   const entry = async (kind, message) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind, model: [{ ...message, timestamp: AT }] } });
   let writes = [{ type: "conversation", value: { id: ROOT } }, await entry("pi.user", { role: "user", content: "Go." })];

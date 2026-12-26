@@ -346,6 +346,13 @@ export interface TimelineDeps {
  *  lately go (the one just read always stays), and a reader of one that went gets every row again, with `reset`. */
 export const TIMELINE_LOGS_BUDGET = 64 * 1024 * 1024;
 
+/** For a final page with more after it: how many of the pages that follow to cut from the same build (`most`), and who takes
+ *  them (`take`), each with the `after` it answers. */
+export interface PagesAhead {
+  readonly most: number;
+  take(pages: readonly { readonly after: number; readonly page: TimelinePage }[]): void;
+}
+
 /** The run timeline reader over the store (getTimeline): one RowLog per run, its change numbers stable across this server's
  *  polls (as the old live run's log was across a process's life), synced from the run's journal on each read. `page` is the
  *  old route's page, byte-identical, with the long-poll wait: it returns at once when the page changed, the run is final, or
@@ -354,7 +361,7 @@ export const TIMELINE_LOGS_BUDGET = 64 * 1024 * 1024;
  *
  *  Not folded in here: the learning row's freshness (the old rowsNow re-read of a learning row approved or retired since) —
  *  the switch/store-view applies it to the rows, as it owns the learning view. */
-export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: string, after: number, waitMs: number, limit: number, calls?: boolean): Promise<TimelinePage>; readonly kept: { readonly logs: number; readonly bytes: number } } {
+export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: string, after: number, waitMs: number, limit: number, calls?: boolean, ahead?: PagesAhead): Promise<TimelinePage>; readonly kept: { readonly logs: number; readonly bytes: number } } {
   const clock = new ChangeClock();
   // A `calls` read's rows (each call's arguments and output's head too) are another log of the run's: a cursor is its own.
   // The logs are kept in the order last read, and only to a budget (logsBudget): every run a reader ever followed kept its
@@ -454,7 +461,7 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
   };
   const pollMs = deps.pollMs ?? 1_000;
 
-  async function once(store: Store, runId: string, after: number, limit: number, calls: boolean): Promise<TimelinePage | undefined> {
+  async function once(store: Store, runId: string, after: number, limit: number, calls: boolean, ahead?: PagesAhead): Promise<TimelinePage | undefined> {
     // The view first, then the rows, never both at once: the journal only grows, so the rows read after the view hold
     // every entry its status was read from. Read together, a message committed between the two reads gave a page that
     // said working before the message row it works on (#2307), or a waiting status with its parked call's row still
@@ -490,19 +497,26 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     // The run's rows as they stand now, then its status and what it waits on: a change to any is one more change the page carries.
     apply(log);
     log.setState(`${status}:${state}${held}${answered}${waiting.key ? `:${waiting.key}` : ""}`);
-    const page = log.page(after, limit);
+    const [page, ...following] = log.pages(after, limit, final && ahead ? 1 + ahead.most : 1);
     bound(key);
     // The run's whole Cost object, as GET /runs/{id} serves it (store-view costOfView): the page and the run read send the
     // same shape, so a reader need not read both to price the run.
     const cost = (view.cost as Record<string, unknown> | undefined) ?? null;
-    return { run_id: runId, status, state, reset: page.reset, rows: page.rows, drop: page.drop, next_after: page.next_after, unchanged: page.unchanged, has_more: page.has_more, final, cost, in_flight: waiting.list };
+    const served = (one: Page): TimelinePage => ({ run_id: runId, status, state, reset: one.reset, rows: one.rows, drop: one.drop, next_after: one.next_after, unchanged: one.unchanged, has_more: one.has_more, final, cost, in_flight: waiting.list });
+    let from = page!.next_after;
+    if (following.length) ahead!.take(following.map((one) => {
+      const next = { after: from, page: served(one) };
+      from = one.next_after;
+      return next;
+    }));
+    return served(page!);
   }
 
   return {
-    async page(store, runId, after, waitMs, limit, calls = false) {
+    async page(store, runId, after, waitMs, limit, calls = false, ahead) {
       const deadline = Date.now() + waitMs;
       for (;;) {
-        const page = await once(store, runId, after, limit, calls) ?? await once(store, runId, after, limit, calls);
+        const page = await once(store, runId, after, limit, calls, ahead) ?? await once(store, runId, after, limit, calls, ahead);
         if (!page) throw new ApiError("unavailable", "The run's cancellation is still being recorded. Try again.");
         if (!page.unchanged || page.final || Date.now() >= deadline) return page;
         await sleep(Math.min(pollMs, deadline - Date.now()));
