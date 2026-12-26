@@ -316,11 +316,24 @@ function helper(verb: "mount" | "revoke" | "serve" | "checkin", mount?: ArchilMo
 /**
  * EXPERIMENTAL. The server's takeover of an agent's workspace on a workspace disk (a mount with view) that another client
  * holds: it lets the hold go only when Archil lists every delegation on the folder as orphaned and `boxGone` answers true
- * (this provider lists no other computer recording a mount of the folder), and answers ok then; else it refuses in
+ * (this provider has no other computer recording a mount of the folder, in any state), and answers ok then; else it refuses in
  * words, and nothing was revoked. The caller's (serve's folder-takeover.ts), since the disk's control key is the server's
  * and never the computer's.
  */
 export type ArchilTakeOver = (folder: { disk: string; folder: string; boxGone: () => Promise<boolean> }) => Promise<Result<void>>;
+
+/** Another computer that records a mount of the folder, as its provider reads it now, in whatever state. */
+export interface FolderHolder {
+	ref: ComputerRef;
+	/** Its state in words. */
+	state: string;
+	/** It never runs again: its provider is deleting it, or it ended or failed and its record is still there. */
+	over?: "deleting" | "ended";
+}
+
+/** How long boxGone waits for a computer that is being deleted, and the pause between its reads. */
+export const FOLDER_GONE_WAIT_MS = 20_000;
+const FOLDER_GONE_EVERY_MS = 2_000;
 
 export interface ArchilMountOptions {
 	root: ArchilRoot;
@@ -335,9 +348,13 @@ export interface ArchilMountOptions {
 	egress?: ArchilEgress;
 	/** A pane's folder found held: the server's takeover (ArchilTakeOver). None, and a held pane's folder is refused. */
 	takeOver?: ArchilTakeOver;
-	/** The computers this provider lists recording a mount of the same folder (its MOUNT_LABEL), for the takeover's
-	 *  `boxGone`: every one but `self` keeps the folder held. */
-	holders?: () => Promise<Result<ComputerRef[]>>;
+	/** The computers of this provider recording a mount of the same folder (its MOUNT_LABEL), in every state, for the
+	 *  takeover's `boxGone`: every one but `self` keeps the folder held. */
+	holders?: () => Promise<Result<FolderHolder[]>>;
+	/** Deletes a holder that ended or failed, before boxGone reads the holders again. None, and such a one keeps the folder. */
+	deleteHolder?: (ref: ComputerRef, signal: AbortSignal) => Promise<Result<void>>;
+	/** How long boxGone waits for holders that are being deleted (default FOLDER_GONE_WAIT_MS). */
+	goneWaitMs?: number;
 	/** Whether the provider lists another server's computer holding this folder, checked before a force. */
 	otherServerHoldsFolder?: () => Promise<Result<boolean>>;
 	signal?: AbortSignal;
@@ -359,7 +376,7 @@ export interface ArchilMountOptions {
  * gateway, when one is given: the helper sets the relay and its redirect); the tools' network is init's own namespace,
  * loopback alone (computerd init --own-network), so there is no firewall to set here.
  */
-export async function archilMount({ root, mount, self: computer, releaseOlder, timeoutMs, egress, takeOver, holders, otherServerHoldsFolder, signal }: ArchilMountOptions): Promise<Result<void>> {
+export async function archilMount({ root, mount, self: computer, releaseOlder, timeoutMs, egress, takeOver, holders, deleteHolder, goneWaitMs = FOLDER_GONE_WAIT_MS, otherServerHoldsFolder, signal }: ArchilMountOptions): Promise<Result<void>> {
 	/** What the computer said, with both tokens taken out: the folder's and the view's. */
 	const scrubBoth = (text: string): string => scrub(mount.viewToken ? scrub(text, mount.viewToken) : text, mount.token);
 	const step = async (argv: readonly string[], what: string, stdin?: string) => {
@@ -435,13 +452,41 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 		if (!first.value.output.includes(HELD)) return failed("mount", first.value);
 		if (twins.length > 0) return fail("refused", `the pane's folder ${mount.folder} is held, and the run has ${twins.join(", ")} at this claim's same epoch: release that computer, or attach to it`);
 		if (takeOver === undefined) return fail("refused", `the pane's folder ${mount.folder} is held by another client, and nothing here may take it over`);
+		let standing = "";
+		// Every state is asked for: a computer still starting or being deleted holds the folder like a running one. One that
+		// ended or failed is deleted first, so its record never keeps the folder; one being deleted is waited for.
 		const boxGone = async (): Promise<boolean> => {
 			if (holders === undefined) return false;
-			const listed = await holders();
-			return listed.ok && listed.value.every((ref) => ref.id === computer.id);
+			const until = Date.now() + goneWaitMs;
+			const refused = new Map<string, string>();
+			for (;;) {
+				const listed = await holders();
+				if (!listed.ok) {
+					standing = `; the computers that record it could not be read: ${scrubBoth(listed.error.message)}`;
+					return false;
+				}
+				const others = listed.value.filter(({ ref }) => ref.id !== computer.id);
+				standing = others.length === 0 ? "" : `; ${others.map(({ ref, state, over }) => `${ref.name} (${ref.id}) reads ${state}${over === "ended" && refused.has(ref.id) ? `, and its delete failed: ${refused.get(ref.id)}` : ""}`).join("; ")}`;
+				if (others.length === 0) return true;
+				if (others.some(({ over }) => over === undefined)) return false;
+				const ended = others.filter(({ over }) => over === "ended");
+				if (ended.some(({ ref }) => refused.has(ref.id))) return false;
+				if (ended.length > 0 && deleteHolder === undefined) return false;
+				const left = until - Date.now();
+				if (left <= 0 || signal?.aborted) return false;
+				if (ended.length === 0) {
+					await new Promise((next) => setTimeout(next, Math.min(FOLDER_GONE_EVERY_MS, left)));
+					continue;
+				}
+				const bound = AbortSignal.timeout(left);
+				await Promise.all(ended.map(async ({ ref }) => {
+					const deleted = await deleteHolder!(ref, signal ? AbortSignal.any([signal, bound]) : bound);
+					refused.set(ref.id, deleted.ok ? "it is still there" : scrubBoth(deleted.error.message));
+				}));
+			}
 		};
 		const taken = await takeOver({ disk: mount.disk, folder: mount.folder, boxGone });
-		if (!taken.ok) return failAs(taken.error, `the pane's folder ${mount.folder} is held, and it was not taken over, so nothing is mounted: ${scrubBoth(taken.error.message)}`);
+		if (!taken.ok) return failAs(taken.error, `the pane's folder ${mount.folder} is held, and it was not taken over, so nothing is mounted: ${scrubBoth(taken.error.message)}${standing}`);
 		const again = await step(helper("mount", mount, egress), "mount", `${mount.token}\n`);
 		if (!again.ok) return again;
 		return again.value.exitCode === 0 ? ok(undefined) : failed("mount", again.value);

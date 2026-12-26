@@ -32,6 +32,8 @@ import {
 	type ArchilMount,
 	type ArchilRoot,
 	type ArchilTakeOver,
+	FOLDER_GONE_WAIT_MS,
+	type FolderHolder,
 	archilEgressOf,
 	archilLabels,
 	archilMount,
@@ -2225,10 +2227,9 @@ export class HostedProvider implements ComputerProvider {
 			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, leaveParking: mount.view !== true, ...(startedAt === undefined ? {} : { labels: { [RUN_START_LABEL]: startedAt } }), ...(signal ? { signal } : {}) }),
 			timeoutMs: this.#timeouts.mountMs,
 			...(this.#takeOvers.has(computer.name) ? { takeOver: this.#takeOvers.get(computer.name)! } : {}),
-			holders: async () => {
-				const listed = await folderHolders();
-				return listed.ok ? ok(listed.value.map(({ ref }) => ref)) : listed;
-			},
+			holders: () => this.#boxesOf(mount, signal),
+			deleteHolder: (ref, bound) => this.release(ref, "delete", { signal: bound }),
+			goneWaitMs: Math.min(this.#timeouts.goneMs, FOLDER_GONE_WAIT_MS),
 			otherServerHoldsFolder: async () => {
 				const listed = await folderHolders();
 				if (!listed.ok) return listed;
@@ -2242,6 +2243,32 @@ export class HostedProvider implements ComputerProvider {
 			...(this.#archilEgress ? { egress: this.#archilEgress } : {}),
 			...(signal ? { signal } : {}),
 		});
+	}
+
+	/**
+	 * Every computer of this provider that records a mount of `mount`'s folder, with or without the view at /ws, in
+	 * whatever state: list() answers only the running and the stopped. One made here that the listing doesn't show yet is
+	 * read by its id. A read that fails fails the whole answer.
+	 */
+	async #boxesOf(mount: ArchilMount, signal?: AbortSignal): Promise<Result<FolderHolder[]>> {
+		const { view: _view, ...bare } = mount;
+		const machines = new Map<string, Machine>();
+		for (const one of [bare, { ...bare, view: true }]) {
+			const labels = { [COMPUTER_LABEL]: "1", [MOUNT_LABEL]: archilLabels(one)[MOUNT_LABEL]! };
+			const listed = await foundBy(this.host, "the listing", labels, this.#timeouts, signal);
+			if (!listed.ok) return listed;
+			for (const machine of listed.value) machines.set(machine.id, machine);
+			for (const [, { id }] of [...this.#keptUnlisted].filter(([, entry]) => !machines.has(entry.id) && carries(entry, labels))) {
+				const read = await readMachine(this.host, id, this.#timeouts.requestMs, signal);
+				if (!read.ok) return read;
+				if (read.value !== undefined && carries(read.value, labels)) machines.set(id, read.value);
+			}
+		}
+		return ok([...machines.values()].filter((machine) => ours(machine.labels)).map((machine) => {
+			const ref = { id: machine.id, name: machine.labels[NAME_LABEL] as string };
+			if (machine.state !== "gone") return { ref, state: machine.parked ? "paused" : machine.state };
+			return machine.deleting || goingAway(machine) ? { ref, state: "being deleted", over: "deleting" } : { ref, state: "ended or failed", over: "ended" };
+		}));
 	}
 
 	/** What the daemon must report: the user given (uid:gid), or, with none, any one user that is not root. */
