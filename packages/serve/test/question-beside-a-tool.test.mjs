@@ -203,9 +203,13 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a question be
     assert.notEqual(view.pending?.kind, "question", "it does not wait for the person while a call still runs");
     run.loseRunner();
     waits(await run.look("on another runner"), QUESTION.alone, [ASKED, "write:failed"]);
+    const cut = (await run.timeline()).filter((one) => one.kind === "tool_result" && one.tool_name === "write");
+    assert.deepEqual(cut.map((one) => one.interrupted), [true], "the call reads interrupted, not failed by itself");
     await run.answer();
     await new Promise((resolve) => setTimeout(resolve, 1_000));
     goesOn(await run.look("answered"), [ASKED, "write:failed"]);
+    assert.equal(run.hung.length, 1, "the call ran once");
+    bookedOnce(await run.recordOf());
   });
 
   // Pi runs an answer's calls side by side, so a question's result can come after the others'. The other programs run them
