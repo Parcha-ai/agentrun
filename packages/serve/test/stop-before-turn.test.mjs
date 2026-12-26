@@ -12,7 +12,7 @@ import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { queued, storeOn } from "./store-helpers.mjs";
 
 const { endedReason } = await import("../dist/store/index.js");
-const { STOPPED_WHILE_SENDING, WITHDRAWN_BY_STOP } = await import("../dist/store/store.js");
+const { STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, WITHDRAWN_BY_STOP } = await import("../dist/store/store.js");
 const { refusedMessagesOf } = await import("../dist/store-view.js");
 const { Gate, writesEntry } = await import("../dist/runner/loop.js");
 const { HOLD_TURN, KINDS } = await import("../dist/runner/journal-kinds.js");
@@ -74,7 +74,7 @@ async function play(t, steps) {
 
 const FIRST_TURN = [{ claim: true }, { entries: [KINDS.turnStart, KINDS.message, KINDS.turnEnd] }, { end: DONE }];
 /** What a row of a run reads as, in the words a test compares. */
-const fate = (row) => (row.refused === WITHDRAWN_BY_STOP ? "withdrawn" : row.refused === STOPPED_WHILE_SENDING ? "sending" : row.refused === endedReason("stopped") ? "refused" : row.takenAt === null && row.refused === null ? "waiting" : "taken");
+const fate = (row) => (row.refused === WITHDRAWN_BY_STOP ? "withdrawn" : row.refused === STOPPED_WHILE_SENDING ? "sending" : row.refused === endedReason("stopped") ? "refused" : row.refused === UNANSWERED_AT_CANCEL ? "cancelled" : row.takenAt === null && row.refused === null ? "waiting" : "taken");
 
 // Each case: the steps, then the run's state and each named message's fate. `waiting` is a message the run opened again for.
 const CASES = [
@@ -161,7 +161,7 @@ const CASES = [
   {
     name: "a cancel ends everything, as before",
     steps: [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { cancel: "x1" }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }],
-    run: "stopped", outcome: "cancelled", fates: { m1: "refused" },
+    run: "stopped", outcome: "cancelled", fates: { m1: "cancelled" },
   },
   {
     name: "a message that is not a person's keeps today's handling: a trigger's, a grade's feedback, one that never reopens",

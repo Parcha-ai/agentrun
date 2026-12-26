@@ -103,8 +103,10 @@ test("a message whose key cannot be read yet is not handed to the session: its r
   await until(() => events.filter((event) => event === "read-failed").length === 3, "the first delivery's three reads failed");
   assert.equal(await takenAt(), null, "the message is not taken while its key cannot be read");
   open();
-  await until(async () => (await takenAt()) !== null, "delivered again, its key read, the message taken");
+  await until(() => events.at(-1) === "read", "delivered again, its key read");
   letFinish();
+  // Taken once a request can hold it, not while it waits behind the answer.
+  await until(async () => (await takenAt()) !== null, "the message taken");
   await until(async () => (await opened.server.runs.get("run-1")).state === "ended", "the run ended", 15_000);
   assert.equal(requests, 2, "the answer finished, then one request carried the steer");
   assert.deepEqual(events.filter((event) => event.startsWith("request") || event === "read" || event === "read-failed"), [

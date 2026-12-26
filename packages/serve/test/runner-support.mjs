@@ -80,6 +80,16 @@ export async function until(check, what, ms = 5_000) {
   }
 }
 
+/** Waits until the person's message of command `id` reached pi: queued behind the work in flight, or already placed. Its
+ *  row is taken only as pi places it. */
+export const queuedInPi = async (server, id, what, ms) => {
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { ROOT_CONVERSATION_ID } = await import("@earendil-works/pi-durable");
+  const row = await server.runs.get("run-1");
+  const journal = server.journal({ runId: "run-1", runner: "test-reader", epoch: row.epoch, until: 0, from: row.state });
+  return until(async () => (await server.commands("run-1", id - 1)).find((command) => command.id === id)?.takenAt != null || (await journal.submissionByRequest(ROOT_CONVERSATION_ID, `agentrun:command:${id}`, BACKGROUND_CONTEXT)) !== undefined, what, ms);
+};
+
 // Stores close and their files go at the end of the test that opened them, after every after-hook of the test's own (its
 // runners' close: store-target.mjs's atTestEnd), and on Postgres no connection of theirs may outlive the test. A store
 // opened outside a test (a before-hook) closes once the file's tests are done.
