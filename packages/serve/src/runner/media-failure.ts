@@ -47,7 +47,9 @@ export type MediaFailure =
   | { kind: "catalog_query" }
   // fal answered a job's result, and an output in it could not be saved to the run's files: refused (a type the bytes are
   // not, a type no file of the run's holds) at once, or failing (its download, its write) on each of the job's collections.
-  | { kind: "output_unsaved" };
+  // `overMib`: it was refused as larger than the most a file may be, that many MiB. `unread`: it is in the run's files, and
+  // reading it back failed on each collection.
+  | { kind: "output_unsaved"; overMib?: number; unread?: true };
 
 // A refusal of the caller's program or input: running it again as it is fails the same way.
 const refused = (message: string) => ({ code: MEDIA_FAILED, retryable: false, message });
@@ -94,6 +96,9 @@ export function mediaFailureCause(reason: MediaFailure): "setup" | "limit" | "pl
       return reason.by === "allowance" ? "platform" : "limit";
     case "submission":
       return reason.gate === "moderation_unavailable" ? "platform" : "refused";
+    case "output_unsaved":
+      // An output larger than a file may be is what the program asked the model for; any other is this server's.
+      return reason.overMib === undefined ? "platform" : "refused";
     default:
       return CALLER_KINDS.has(reason.kind) ? "refused" : "platform";
   }
@@ -191,6 +196,8 @@ function mediaSentence(reason: MediaFailure): { code: string; retryable: boolean
     case "model_schema":
       return { code: MEDIA_FAILED, retryable: true, message: "fal states no input schema for this model right now, so its file fields could not be staged and nothing was sent for this call. Run again in a minute, or check the id with media.search({ id })." + RERUN + ENDS };
     case "output_unsaved":
+      if (Number.isSafeInteger(reason.overMib)) return refused(`fal finished this media job, but an output in its result is larger than ${reason.overMib} MiB, the most a file may be, so it was not saved. The job may still be charged. Ask the model for a shorter or smaller output: running the program again unchanged makes the same job again.` + ENDS);
+      if (reason.unread) return refused("fal finished this media job, and its output is in the run's files, but could not be read back. The job may still be charged. Take the file from the run's files: running the program again makes the job again." + ENDS);
       return refused("fal finished this media job, but an output in its result could not be saved to the run's files. Running the program again makes the job again." + ENDS);
     default:
       return undefined;
