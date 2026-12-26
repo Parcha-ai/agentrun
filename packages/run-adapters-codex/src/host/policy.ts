@@ -34,7 +34,7 @@
 // one it billed is bounded by that bill and the bytes it appends, when that is lower (`responsesInputAfter`).
 import type { IncomingHttpHeaders } from "node:http";
 import { catalogParameters } from "../schema.js";
-import { HELD_MOST, heldScript, isHeld, lostScript } from "../scripts.js";
+import { HELD_MOST, heldScript, isHeld, LOST_SCRIPT, lostScript, unclearEnd } from "../scripts.js";
 import { isCatalogWire, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
 import { addResponsesNote, fitResponsesBody, fitResponsesResults, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesBrokenRow, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesContentTokens, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, type ModelProxyOptions, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
@@ -120,6 +120,9 @@ export interface Announce {
   /** Told, as one of Codex's own requests is shaped, the call ids of the custom tool outputs its input carries: Codex
    *  answered each of those calls before it asked again, so the model's words that follow them are not said yet. */
   answered?(callIds: readonly string[]): void;
+  /** Whether the host of the script this answer of Codex's (its call id) is for is known to have exited: asked, before the
+   *  request goes on, of an answer whose words leave it open (scripts.ts unclearEnd). */
+  lost?(answer: string): Promise<boolean>;
 }
 
 export interface CodexPolicyOptions {
@@ -425,16 +428,23 @@ function holdScripts(cell: string): (data: string) => string | undefined {
   };
 }
 
+const NONE_LOST: ReadonlySet<string> = new Set();
+/** Codex's own answers to an exec, or to a wait, in a request's input. */
+function scriptAnswers(input: readonly unknown[]): Set<unknown> {
+  const waits = new Set(input.flatMap((item) => (isPlain(item) && item.type === "function_call" && item.name === "wait" && typeof item.call_id === "string" ? [item.call_id] : [])));
+  return new Set(input.filter((item) => isPlain(item) && item.name === undefined
+    && (item.type === "custom_tool_call_output" || (item.type === "function_call_output" && typeof item.call_id === "string" && waits.has(item.call_id)))));
+}
+
 /** The request's input with the answers of Codex's that lost a script (scripts.ts lostScript: its runtime ended while it ran) in
  *  words the model can act on. An exec's answer or a wait's alone: never what a script notified (it carries a name) or another
  *  tool's output. The same answer reads the same in every request, so the history a provider caches stays as it was. */
-function lostScriptsTold(input: readonly unknown[]): unknown[] {
-  const waits = new Set(input.flatMap((item) => (isPlain(item) && item.type === "function_call" && item.name === "wait" && typeof item.call_id === "string" ? [item.call_id] : [])));
+function lostScriptsTold(input: readonly unknown[], lost: ReadonlySet<string>): unknown[] {
+  const answers = scriptAnswers(input);
   return input.map((item) => {
-    if (!isPlain(item) || item.name !== undefined) return item;
-    if (item.type !== "custom_tool_call_output" && !(item.type === "function_call_output" && typeof item.call_id === "string" && waits.has(item.call_id))) return item;
+    if (!isPlain(item) || !answers.has(item)) return item;
     const said = statusText(item);
-    const words = lostScript(said);
+    const words = unclearEnd(said) && lost.has(String(item.call_id)) ? LOST_SCRIPT : lostScript(said);
     return words === undefined || words === said ? item : { ...item, output: words };
   });
 }
@@ -660,8 +670,10 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       // The live search, offered by the request, goes only while the host says web_search may run now: read before this
       // request is shaped, never once for the session. A read that fails offers none.
       const asking = search && options.searchAllowed && isPlain(body) && Array.isArray(body.tools) && body.tools.some((tool) => isPlain(tool) && tool.type === "web_search");
-      if (!asking) return shaped(body, context, search);
-      return options.searchAllowed!().then((now) => shaped(body, context, now === true), () => shaped(body, context, false));
+      const unclear = unclearAnswers(body, context);
+      if (!asking && !unclear) return shaped(body, context, search, NONE_LOST);
+      const searchNow = asking ? options.searchAllowed!().then((now) => now === true, () => false) : search;
+      return Promise.all([searchNow, unclear ?? NONE_LOST]).then(([now, lost]) => shaped(body, context, now, lost));
     },
     usageOf: plan ? (text, body) => {
       const usage = tokensOf(text, body);
@@ -729,12 +741,23 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     if (running) runningAt.set(context, running.cell);
     return running;
   }
+  /** Of the answers in a request of Codex's that leave open whether their host exited, the ones known to have lost it: looked
+   *  at now, before the model reads them. Undefined when the request holds none, or nothing here can tell. */
+  function unclearAnswers(body: unknown, context: ProxyRequestContext | undefined): Promise<ReadonlySet<string>> | undefined {
+    if (context?.host !== undefined || !isPlain(body) || !Array.isArray(body.input)) return undefined;
+    const lost = announceTo(options.subagents ? childThread(context) : undefined)?.lost;
+    if (!lost || !body.input.some((item) => isPlain(item) && unclearEnd(statusText(item)))) return undefined;
+    // Codex's own answers alone: what a script notified in these words carries its exec's id too, while the script still runs.
+    const answers = scriptAnswers(body.input);
+    const open = body.input.flatMap((item) => (isPlain(item) && answers.has(item) && typeof item.call_id === "string" && unclearEnd(statusText(item)) ? [item.call_id] : []));
+    return Promise.all(open.map(async (answer) => ((await lost(answer).catch(() => false)) ? [answer] : []))).then((each) => new Set(each.flat()));
+  }
   function announceTo(thread: string | undefined): Announce | undefined {
     return thread === undefined ? options.announce : options.announceIn?.(thread);
   }
 
   /** The body the provider gets, the live search offered only when `searchNow`. */
-  function shaped(body: unknown, context: ProxyRequestContext | undefined, searchNow: boolean): Record<string, unknown> {
+  function shaped(body: unknown, context: ProxyRequestContext | undefined, searchNow: boolean, lost: ReadonlySet<string>): Record<string, unknown> {
     if (!isPlain(body)) throw new ProxyRefusal(400, "the body is not a JSON object");
     // The host's own request beside Codex's (ProxyRequestContext.host) offers its own client tools (a learned workflow
     // node's `submit`); every other rule is the session's, a provider-hosted tool refused as ever.
@@ -768,7 +791,7 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       out.input = out.input.map((item) => isPlain(item) && item.type === "tool_search_output" && Array.isArray(item.tools)
         ? { ...item, tools: item.tools.map(catalogOffer) } : item);
     }
-    if (Array.isArray(out.input)) out.input = lostScriptsTold(out.input);
+    if (Array.isArray(out.input)) out.input = lostScriptsTold(out.input, lost);
     const running = Array.isArray(out.input) ? runningIn(out.input, context) : undefined;
     // Codex looks at its conversation's size between answers only, so what a script printed since the last one is whole in
     // its summary's request, however large. That request alone is held to the window: the conversation goes on from the

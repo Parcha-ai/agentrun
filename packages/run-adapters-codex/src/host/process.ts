@@ -126,6 +126,12 @@ export interface SessionMachine {
   /** Told as the model proxy reads one of Codex's requests, before it goes on: the call ids of the custom tool outputs it
    *  carries, each a call Codex answered before it asked the model again. */
   onAnswered?(listener: (callIds: readonly string[]) => void): void;
+  /** Whether Codex's code-mode host is known to have exited: the Codex this machine runs has no process under it any more.
+   *  False when one still runs or it cannot be told. Absent: never known here. */
+  hostGone?(): Promise<boolean>;
+  /** Asked by the model proxy, before it sends a request on, of each answer in it that leaves open whether its host exited
+   *  (scripts.ts unclearEnd), by the answer's call id: true, the script was lost with its host, and the model is told so. */
+  onUnclear?(ask: (answer: string) => Promise<boolean>): void;
   /** Told each line the rollout's tail reads, as it reads it: the harness's view of code mode follows the log from here. */
   onRolloutLine?(listener: (line: string) => void): void;
   /** Told how many of Codex's requests the model proxy has forwarded and not yet finished, each time that changes: the
