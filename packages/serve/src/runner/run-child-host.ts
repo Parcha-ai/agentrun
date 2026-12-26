@@ -1733,7 +1733,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     // The claim's own run: the message's checks and row are the console's (attachMessage).
     // The person the process hands on is taken only with the server's proof for this claim's run (attachMessage,
     // run-caller.ts provenCaller): the process never names one of its own.
-    codexAttachMessage: (text, id, caller) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness), caller, deps.data),
+    codexAttachMessage: (text, id, caller) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness), caller, deps.data, deps.env),
     // A `!command`'s person too, as the process hands it on: taken only where the server's proof holds (attachCheck).
     codexAttachCheck: (text, caller) => attachCheck(store, sealKey, claim.runId, text, (harness) => refuseHarnessOff(deps, harness), caller, deps.data),
     // The claim's own run, whatever the process names: its view on this runner hears the change.

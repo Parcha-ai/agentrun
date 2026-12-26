@@ -33,6 +33,8 @@ export const RECIPE_MESSAGE_PERSON_ONLY = "The run is on a harness recipe billed
 export interface TriggerTargetDeps {
   /** A test's seam (ServeOptions.beforeSubmit): awaited by a firing's message after its checks, before its row is written. */
   readonly beforeSubmit?: (runId: string, content: string) => Promise<void> | void;
+  /** The server's environment: whose harness table says what a run weighs. */
+  readonly env: NodeJS.ProcessEnv;
   /** The run-start leaves, shared with the create route (runs-over-store.StartDeps). */
   readonly start: StartDeps;
   /** The agent an id names, with its current revision; undefined when unknown (the agent store's getAgent). */
@@ -262,6 +264,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         const now = await stillAs(run, expected);
         seen = now;
         return message(store, now, await deps.cutHeld(run.id, String((input as { content?: unknown }).content), handed?.values), {
+        env: deps.env,
         answers: "question",
         origin: from,
         requestId: key,
@@ -399,6 +402,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // content, the payload it carries) may say one the run was handed, which the run's end erases. A host's delivery
         // is cut of what its own secrets hand too, and they are sealed in the queued row's own write.
         const queued = await deps.runWrite(run.agentId, run.id, async () => message(store, await stillAs(run, expected), await deps.cutHeld(run.id, String((input as { content?: unknown }).content), options?.handed?.values), {
+          env: deps.env,
           answers: false,
           origin: from,
           requestId: key,

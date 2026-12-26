@@ -11,7 +11,7 @@ import { test } from "node:test";
 import * as harness from "../dist/harness.js";
 import * as table from "../dist/harness-table.js";
 import * as host from "../dist/host.js";
-import { agent, FAST_BEATS, follow, scratch, serve } from "./support.mjs";
+import { agent, FAST_BEATS, follow, scratch, serve, startInProcessRunner } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { installGoose, needsGoose } from "./fixtures/goose-installed.mjs";
 
@@ -170,8 +170,7 @@ test("after a restart on a host whose memory never holds a run's harness: a run 
   assert.deepEqual((await api("GET", `/runs/${working}`)).body.error.message, why);
 });
 
-// SKIP (follow-up #2078): a message to such a run is not refused yet.
-test.skip("after a restart on a host whose memory never holds a run's harness: a stopped run's message is refused with why, and it never starts", { timeout: 120_000 }, async (t) => {
+test("after a restart on a host whose memory never holds a run's harness: a stopped run's message is refused with why, and it never starts", { timeout: 120_000 }, async (t) => {
   const { api, ids: [stopped], why } = await restartedSmaller(t, 1, async (first, [id]) => {
     assert.equal((await first("POST", `/runs/${id}/stop`)).body.stopped, true);
     await follow(first, id, ["input_required"]);
@@ -179,4 +178,72 @@ test.skip("after a restart on a host whose memory never holds a run's harness: a
   const refused = await api("POST", `/runs/${stopped}/messages`, { content: "go on" });
   assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.message, refused.body.error?.details], [409, "agent_not_runnable", why, { unbound: [], missing: {}, harness: "claude-agent" }], JSON.stringify(refused.body));
   assert.deepEqual([(await api("GET", `/runs/${stopped}`)).body.status, (await api("GET", `/runs/${stopped}`)).body.state], ["input_required", "idle"]);
+});
+
+/** What a message writes, were it taken: the run's own row, its commands and its timeline. */
+const writtenOf = async ({ api, store }, id) => [await store.runs.get(id), await store.commands(id, 0), (await api("GET", `/runs/${id}/timeline`)).body];
+const SAID = "Say it once more.";
+const timesSaid = async ({ store }, id) => (await store.commands(id, 0)).filter((one) => one.body?.text === SAID).length;
+
+for (const ended of ["stopped", "completed"]) test(`a message that would open a ${ended} run again on a host whose memory never holds its harness is refused with why, nothing written, and taken once there is room`, { timeout: 120_000 }, async (t) => {
+  const go = join(await scratch(t), "go");
+  withMemory(t, 1024);
+  const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS) });
+  const { api } = server;
+  assert.equal((await api("POST", "/agents", agent("big", { harness: "claude-agent", instructions: `Answer once ${go} exists.` }))).status, 201);
+  const id = (await api("POST", "/agents/big/runs", { input: { content: "hi" } })).body.run_id;
+  await follow(api, id, ["working"]);
+  if (ended === "stopped") assert.equal((await api("POST", `/runs/${id}/stop`)).body.stopped, true);
+  await writeFile(go, "");
+  await follow(api, id, [ended === "stopped" ? "input_required" : "completed"]);
+  const before = await writtenOf(server, id);
+  process.constrainedMemory = () => 384 * MiB;
+  const why = neverFits("claude-agent", 384 * MiB);
+  const send = () => api("POST", `/runs/${id}/messages`, { content: SAID }, { "idempotency-key": "once-more" });
+  const refused = await send();
+  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.message, refused.body.error?.details], [409, "agent_not_runnable", why, { unbound: [], missing: {}, harness: "claude-agent" }], JSON.stringify(refused.body));
+  assert.deepEqual(await writtenOf(server, id), before, "its row, its commands and its timeline as they were");
+  process.constrainedMemory = () => 1024 * MiB;
+  // The refusal is not kept under its key: the same send is taken now, and sent again it is the same one message.
+  const [taken, again] = [await send(), await send()];
+  assert.deepEqual([taken.status, again.status, again.body.message_id], [202, 202, taken.body.message_id], JSON.stringify([taken.body, again.body]));
+  await follow(api, id, ["completed"], { deadlineMs: 55_000 });
+  assert.equal(await timesSaid(server, id), 1);
+});
+
+test("a run still open takes its message on such a host: only one that would open an ended run again is refused", { timeout: 120_000 }, async (t) => {
+  const go = join(await scratch(t), "go");
+  withMemory(t, 1024);
+  const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS) });
+  const { api } = server;
+  assert.equal((await api("POST", "/agents", agent("big", { harness: "claude-agent", instructions: `Answer once ${go} exists.` }))).status, 201);
+  const id = (await api("POST", "/agents/big/runs", { input: { content: "hi" } })).body.run_id;
+  await follow(api, id, ["working"]);
+  process.constrainedMemory = () => 384 * MiB;
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: SAID })).status, 202);
+  await writeFile(go, "");
+  await follow(api, id, ["completed"], { deadlineMs: 55_000 });
+  assert.equal(await timesSaid(server, id), 1);
+});
+
+// The server can't know a runner with less memory than its own: there the claim refuses the run (harness-loops.ts
+// NeverFits). A raise opens no ended run, only one paused at its cap, whose claim refuses it the same way.
+test("a message taken by a server with room, its runner without: the run fails with why, the message is named as not read, and the run costs what it did", { timeout: 120_000 }, async (t) => {
+  withMemory(t, 1024);
+  const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS) });
+  const { api } = server;
+  assert.equal((await api("POST", "/agents", agent("big", { harness: "claude-agent", instructions: "Answer." }))).status, 201);
+  const id = (await api("POST", "/agents/big/runs", { input: { content: "hi" } })).body.run_id;
+  await follow(api, id, ["completed"]);
+  const { cost } = (await api("GET", `/runs/${id}`)).body;
+  await server.closeRunner();
+  const sent = await api("POST", `/runs/${id}/messages`, { content: SAID });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  process.constrainedMemory = () => 384 * MiB;
+  t.after(await startInProcessRunner(server.data, { harnessTable: fauxTable(FAUX_HARNESS) }));
+  await follow(api, id, ["failed"], { deadlineMs: 55_000 });
+  const run = (await api("GET", `/runs/${id}`)).body;
+  assert.equal(run.error.message, neverFits("claude-agent", 384 * MiB));
+  assert.deepEqual(run.refused_messages?.map((one) => one.message_id), [sent.body.message_id], JSON.stringify(run));
+  assert.deepEqual(run.cost, cost);
 });
