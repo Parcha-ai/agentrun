@@ -404,17 +404,22 @@ export class Children {
     await Promise.all(this.said.values());
   }
 
-  /** A thread was given work, as the call `item` says. One whose turn runs takes it in that turn. */
+  /** A thread was given work, as the call `item` says. One whose turn runs takes it in that turn: it is not waited for, and
+   *  is marked all the same until that turn is in the log, as its start can be heard of before the call. */
   private give(item: Record<string, any>): void {
     const id: string = item.agentThreadId;
     const call = String(item.id);
-    if (this.turns.has(id) || this.messages.has(call) || this.given.get(id)?.calls.has(call)) return;
+    if (this.messages.has(call) || this.given.get(id)?.calls.has(call)) return;
     const path = String(item.agentPath ?? '');
     const last = lastTurn(this.known.get(id)?.lines ?? [])?.id;
-    this.dropped.delete(id);
-    // More said to one that has not begun adds to what it was given: a message then takes none of its work away.
-    const one = this.given.get(id) ?? { calls: new Set<string>(), path };
-    this.given.set(id, { calls: one.calls.add(call), path });
+    const running = this.turns.get(id);
+    if (running !== undefined && running === last) return;
+    if (running === undefined) {
+      this.dropped.delete(id);
+      // More said to one that has not begun adds to what it was given: a message then takes none of its work away.
+      const one = this.given.get(id) ?? { calls: new Set<string>(), path };
+      this.given.set(id, { calls: one.calls.add(call), path });
+    }
     this.deps.journal.append(TURN_STREAM, { threadId: id, turn: call, given: { path, ...(last === undefined ? {} : { last }) } } satisfies TurnMark);
     // Whether the call gives work or only leaves a message is in its own line: read now, so none is waited for.
     if (item.kind === 'interacted') void this.saved().catch(() => {});
@@ -588,7 +593,8 @@ export class Children {
     };
     // The calls that only left a message, whether or not that was marked before the session was lost.
     const messages = new Set([rootLines, ...[...this.known.values()].map((child) => child.lines)].flatMap((lines) => lines.flatMap((raw) => messageCall(raw) ?? [])));
-    // Work given last to each and never begun: the thread has no turn of its own after the one it had then.
+    // Work given last to each that the log holds no start of: the thread has no turn of its own after the one it had then.
+    // Its model may have been asked by then; none of its calls ran, as each waits for its line in the log (barrier).
     for (const { threadId, turn, given } of new Map(marks.filter((m) => m.given && !messages.has(m.turn)).map((m) => [m.threadId, m])).values()) {
       const child = this.known.get(threadId);
       const theirs = child ? inherited(child) : ofRoot;
@@ -626,9 +632,9 @@ export class Children {
     const text = [
       ...(cut.length ? [`These sub-agents were interrupted before they finished, and are not running now: ${names(cut)}. Each keeps its conversation, with the outcome of every call it had made.`] : []),
       ...(unread.length ? [`These sub-agents finished, and their last answer did not reach you: ${names(unread)}.`] : []),
-      ...(idle.length ? [`These sub-agents did not begin the work you last gave them: ${idle.join(', ')}.`] : []),
+      ...(idle.length ? [`These sub-agents are not running now, and nothing is kept of the work you last gave them: ${idle.join(', ')}. It may have run in part.`] : []),
       ...(cut.length + unread.length + idle.length ? ['To go on with one, or to ask for its answer, send it a followup_task by that name; do not spawn it again.'] : []),
-      ...(lost.length ? [`These sub-agents never began, and there is nothing of them to go on with: ${lost.join(', ')}. Spawn one again if its work is still needed.`] : []),
+      ...(lost.length ? [`These sub-agents are not running now, and there is nothing of them to go on with: ${lost.join(', ')}. Their work may have run in part. Spawn one again if it is still needed.`] : []),
     ].join('\n');
     await deps.guard(deps.rpc().request('thread/inject_items', { threadId: this.root, items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] }] }));
     // In the log before it is recorded as told, so a crash between the two tells it again and never leaves it out.
