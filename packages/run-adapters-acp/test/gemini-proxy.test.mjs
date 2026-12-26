@@ -65,7 +65,7 @@ const reservationOf = (body) => {
  *  reach the run's words. */
 /** `answer`: a function of the request's body and its place (from 1) that gives the streamed answer's events, each a list
  *  of the candidate's parts, and how it ends (`finish`): the last event carries the finish and the usage. */
-async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCount: 80, thoughtsTokenCount: 20 }, finish = 'STOP', pad = 0, hold = false, budget, fail = [], answer } = {}) {
+async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCount: 80, thoughtsTokenCount: 20 }, finish = 'STOP', pad = 0, hold = false, budget, spentAs, fail = [], answer } = {}) {
   const requests = [];
   /** `budget`: the gateway's reservation on the run key (reservationOf): what it holds now, and the requests it refused. */
   const gate = { held: 0, refused: 0 };
@@ -109,7 +109,7 @@ async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCou
         if (left <= 1e-12) {
           gate.refused++;
           res.writeHead(422, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ error: { message: `Budget has been exceeded! Key=agentrun:test Current cost: ${gate.held}, Max budget: ${budget}`, type: 'budget_exceeded', param: null, code: '422' } }));
+          res.end(JSON.stringify({ error: { message: `Budget has been exceeded! Key=agentrun:test Current cost: ${gate.held}, Max budget: ${budget}`, type: 'budget_exceeded', param: null, code: '422', ...spentAs } }));
           return;
         }
         const reserved = Math.min(reservationOf(body), left);
@@ -501,8 +501,8 @@ test("a gateway's budget reservation (LiteLLM's) holds a native request at its p
   assert.deepEqual([(await first).status, (await side).status], [200, 200]);
 });
 
-test("the gateway refusing the run key's spent budget ends the run in those words: agy never writes the error as its answer", async (t) => {
-  const { origin, post, turn, halted } = await started(t, { origin: { budget: 0 } });
+for (const [shape, spentAs] of [["budget_exceeded", undefined], ["invalid_request_error", { type: "invalid_request_error", litellm_error_type: "budget_exceeded" }]]) test(`the gateway refusing the run key's spent budget (error type ${shape}) ends the run in those words: agy never writes the error as its answer`, async (t) => {
+  const { origin, post, turn, halted } = await started(t, { origin: { budget: 0, spentAs } });
   const answer = await post(turn, agyBody());
   assert.equal(origin.gate.refused, 1);
   assert.notEqual(answer.status, 422, 'agy is not handed the gateway\'s error to retry or write up');
