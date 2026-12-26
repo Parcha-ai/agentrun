@@ -138,8 +138,9 @@ test("the image's Go builds use Go 1.26.11, the version both go.mod files name, 
 test("the image's ffmpeg is the recorder's alone: built from FFmpeg, x264 and zlib pinned by sha256 on the build machine, no Debian ffmpeg, and checked by running the recorder on it", async () => {
   const dockerfile = await readFile(join(ROOT, "packages/serve/docker/Dockerfile"), "utf8");
   const stage = /^FROM --platform=\$BUILDPLATFORM \S+ AS ffmpeg\n([\s\S]*?)\n\nFROM /m.exec(dockerfile)?.[1] ?? "";
-  for (const source of [/https:\/\/ffmpeg\.org\/releases\/ffmpeg-[\d.]+\.tar\.xz \/tmp\/ffmpeg\.tar\.xz/, /https:\/\/snapshot\.debian\.org\/archive\/debian\/\d{8}T\d{6}Z\/pool\/main\/x\/x264\/\S+\.orig\.tar\.xz \/tmp\/x264\.tar\.xz/, /https:\/\/github\.com\/madler\/zlib\/releases\/download\/\S+\.tar\.xz \/tmp\/zlib\.tar\.xz/])
+  for (const source of [/https:\/\/snapshot\.debian\.org\/archive\/debian\/\d{8}T\d{6}Z\/pool\/main\/x\/x264\/\S+\.orig\.tar\.xz \/tmp\/x264\.tar\.xz/, /https:\/\/github\.com\/madler\/zlib\/releases\/download\/\S+\.tar\.xz \/tmp\/zlib\.tar\.xz/])
     assert.match(stage, new RegExp(`^ADD --checksum=sha256:[0-9a-f]{64} ${source.source}$`, "m"), `${source.source}, by sha256`);
+  assert.match(stage, /^ && curl -fsSL --proto '=https' --proto-redir '=https' --retry 4 [^\n]*\\\n +-o \/tmp\/ffmpeg\.tar\.xz https:\/\/ffmpeg\.org\/releases\/ffmpeg-[\d.]+\.tar\.xz \\\n && echo "[0-9a-f]{64}  \/tmp\/ffmpeg\.tar\.xz" \| sha256sum -c - \\$/m, "ffmpeg.org's, tried again when its server drops it, by sha256");
   assert.match(stage, /--disable-everything /, "nothing but what the recorder names");
   for (const part of ["--enable-protocol=pipe,file", "--enable-demuxer=image2pipe", "--enable-parser=png,mjpeg", "--enable-decoder=png,mjpeg", "--enable-filter=scale,pad,format", "--enable-encoder=libx264", "--enable-muxer=mp4"])
     assert.ok(stage.includes(` ${part} `), `the recorder's ${part}`);
