@@ -666,8 +666,10 @@ async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runI
   const selfRow = ending && learns(ending) && ending.archivedAt === null && !ending.importedFrom ? [ending] : [];
   // A run whose launch keeps an egress this server does not read (run-launch.ts unreadEgress) is passed over before the
   // limit, so older runs fill the window; how many were (`unread`) says whether a check with none left waits for them.
+  // One with an uploaded file is never an input (below), so it is never waited for.
   let unread = 0;
-  const readable = (body: unknown): boolean => (egressUnread(body) ? (unread += 1, false) : true);
+  const pending = (files: unknown) => (Array.isArray(files) && files.length ? 0 : 1);
+  const readable = (body: unknown): boolean => (egressUnread(body) ? (unread += pending((body as { files?: unknown } | null)?.files), false) : true);
   const last = pick.n ? await lastOwnRuns(deps.store, deps.agentId, pick.n + pick.of.length, deps.runId, "caller" in of ? of.caller : undefined, undefined, readable) : [];
   const listed = [...selfRow, ...named, ...last.filter((row) => !pick.of.includes(row.id) && row.id !== pick.self).slice(0, pick.n)];
   // And an audit hold's disagreeing shadow runs: the agent's answers the recompile must say too.
@@ -685,7 +687,7 @@ async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runI
   const own = (await Promise.all(listed.map(async (row) => {
     const body = await deps.store.runs.launch(row.id).then((one) => one.body, () => undefined);
     return { row, launch: readLaunchBody(body), denied: deniedInLaunch(body) };
-  }))).filter(({ launch, denied }) => !denied && (launch?.unreadEgress === undefined || (unread += 1, false)) && (!("caller" in of) || launch?.caller === of.caller));
+  }))).filter(({ launch, denied }) => !denied && (launch?.unreadEgress === undefined || (unread += pending(launch.files), false)) && (!("caller" in of) || launch?.caller === of.caller));
   // A run whose agent answered through this very revision (its learned_workflow call ran it and answered: an unchecked
   // draft the agent may call, toolFlowsFor) holds the draft's own answer, so the draft would agree with itself there: no
   // input, unless its newest grade gives the owner's known answer for what the check compares (trustedGrade). A grade
