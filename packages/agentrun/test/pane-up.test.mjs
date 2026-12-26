@@ -193,8 +193,8 @@ test("a TUI command's refused start says the server's words on one line, cut, at
 });
 
 /** What checkPaneAgent says, and the exit, for the agent `agent` on a server whose read of any agent is a 404 with `message`. */
-async function agentMissing(t, { agent, message, name = "claude", harness = "claude-agent", missing, body = JSON.stringify({ error: { code: "not_found", message } }) }) {
-  const { checkPaneAgent } = await import("../lib/pane.mjs");
+async function agentMissing(t, { agent, message, name = "claude", harness = "claude-agent", missing, flags = [], body = JSON.stringify({ error: { code: "not_found", message } }) }) {
+  const { checkPaneAgent, targetFlags } = await import("../lib/pane.mjs");
   const requests = [];
   const server = createServer((req, res) => {
     requests.push(`${req.method} ${req.url}`);
@@ -205,12 +205,13 @@ async function agentMissing(t, { agent, message, name = "claude", harness = "cla
   const { env } = scratch("pane-up-no-agent");
   const said = [];
   const io = { stdout: { write: () => true }, stderr: { write: (text) => (said.push(String(text)), true) } };
-  const command = { command: ["go"], pathParams: [], help: [], options: {}, summary: "", route: "", run: async ({ values, env, io, cli }) => (await checkPaneAgent({ cli, target: cli.targetOf(values, env), io, say: `agentrun ${name}`, agent, harness, missing }), 0) };
-  const code = await runLocal(command, ["go", "--base-url", `http://127.0.0.1:${server.address().port}/v2`], { ...env, AGENTRUN_API_KEY: TOKEN }, io);
+  const command = { command: ["go"], pathParams: [], help: [], options: {}, summary: "", route: "", run: async ({ values, env, io, cli }) => (await checkPaneAgent({ cli, target: cli.targetOf(values, env), io, say: `agentrun ${name}`, agent, harness, missing, flags: targetFlags(values) }), 0) };
+  const base = `http://127.0.0.1:${server.address().port}/v2`;
+  const code = await runLocal(command, ["go", "--base-url", base, ...flags], { ...env, AGENTRUN_API_KEY: TOKEN }, io);
   assert.deepEqual(requests, [`GET /v2/agents/${encodeURIComponent(agent)}`], "the agent read once, nothing started");
-  return { code, err: said.join("") };
+  return { code, err: said.join("").replaceAll(base, "BASE") };
 }
-const WAY_OUT = "`agentrun agents list` shows the ids, or name another with --agent AGENT_ID.";
+const WAY_OUT = "`agentrun agents list --base-url BASE` shows the ids, or name another with --agent AGENT_ID.";
 
 test("an agent that isn't there, on a server whose 404 names no agent: the id and that no run was started come first, then the server's words, then the way out", { timeout: 30_000 }, async (t) => {
   for (const [name, harness] of [["claude", "claude-agent"], ["codex", "codex"], ["grok", "grok"], ["muse", "muse"], ["pi", "pi"]]) {
@@ -236,11 +237,18 @@ test("the default agent isn't there: its own next step is the one way out, after
   assert.doesNotMatch(err, /agents list/);
 });
 
-test("a 404 that isn't the server's own not_found, as a wrong address gives: the agent was not read, and nothing says that it isn't there", { timeout: 30_000 }, async (t) => {
-  for (const body of ["<html>404</html>", "", JSON.stringify({ error: { code: "no_route", message: "Nothing here." } })]) {
+test("the way out names the server the command named: --base-url and --data both, as a shell reads them", { timeout: 30_000 }, async (t) => {
+  const { code, err } = await agentMissing(t, { agent: "wrong-id", message: "no agent wrong-id", flags: ["--data", "/tmp/my data"] });
+  assert.equal(code, 1, err);
+  assert.match(err, /`agentrun agents list --base-url BASE --data '\/tmp\/my data'` shows the ids/);
+});
+
+test("a 404 that isn't the server's word on an agent, as a wrong address gives: the agent was not read, and nothing says that it isn't there", { timeout: 30_000 }, async (t) => {
+  const noRoute = JSON.stringify({ error: { code: "not_found", message: "no route /typo/agents/right-id" } });
+  for (const body of ["<html>404</html>", "", JSON.stringify({ error: { code: "no_route", message: "Nothing here." } }), noRoute]) {
     const { code, err } = await agentMissing(t, { agent: "right-id", body });
     assert.equal(code, 1, err);
-    assert.match(err, /^agentrun claude: agent right-id was not read \((http_404: HTTP 404|no_route: Nothing here\.)\), so its harness can't be checked, and no run was started\.\n$/);
+    assert.match(err, /^agentrun claude: agent right-id was not read \((http_404: HTTP 404|no_route: Nothing here\.|not_found: no route \/typo\/agents\/right-id)\), so its harness can't be checked, and no run was started\.\n$/);
   }
 });
 

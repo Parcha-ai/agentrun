@@ -1232,7 +1232,7 @@ test("agentrun codex outside a GitHub checkout, on a server with no agent codex:
   // An agent the person named: that it isn't there, the server's words, then how to find an id.
   const named = await cli(env, ["codex", "--base-url", base, "--codex", codex, "--agent", "named"], { cwd: join(dir, "plain") });
   assert.equal(named.code, 1, named.err);
-  assert.match(named.err, /agentrun codex: there is no agent named on this server, so no run was started\. not_found: no agent named\. `agentrun agents list` shows the ids, or name another with --agent AGENT_ID\./);
+  assert.match(named.err.replaceAll(base, "BASE"), /agentrun codex: there is no agent named on this server, so no run was started\. not_found: no agent named\. `agentrun agents list --base-url BASE` shows the ids, or name another with --agent AGENT_ID\./);
   assert.doesNotMatch(named.err, /GitHub/);
 });
 
