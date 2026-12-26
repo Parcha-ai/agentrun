@@ -11,8 +11,10 @@ import { gatewayEffortEntry, MODEL_PROVIDER, THINKING_LEVELS, type ThinkingLevel
 const catalog = () => withLocalModels(builtinModels());
 let known: ReturnType<typeof catalog> | undefined;
 
-/** Supported effort for the selected route. Unknown model metadata is not an assertion that Pi can vary its effort. */
-export function nativeEffortLevels(env: NodeJS.ProcessEnv, harness: string, ref?: string | null): ThinkingLevel[] | undefined {
+/** Supported effort for the selected route. Unknown model metadata is not an assertion that Pi can vary its effort.
+ *  `saved` asks about a level an agent or the host set, not the run: a bare gateway id only Z.AI lists is then unknown, so
+ *  the level goes to Pi as it is and Pi takes the nearest one the model has. */
+export function nativeEffortLevels(env: NodeJS.ProcessEnv, harness: string, ref?: string | null, { saved = false }: { saved?: boolean } = {}): ThinkingLevel[] | undefined {
   const adapter = factsOf(env, harness);
   const supported = adapter?.thinking;
   if (!ref) return supported && [...supported];
@@ -25,11 +27,12 @@ export function nativeEffortLevels(env: NodeJS.ProcessEnv, harness: string, ref?
   if (!gateway && route === OLLAMA_PROVIDER) return [];
   const models = known ??= catalog();
   const lookup = (vendor: string, key: string) => models.getModel(vendor, key) ?? models.getModel(vendor, key.replaceAll(".", "-"));
-  // A bare gateway id names no vendor: the picker's vendors are asked, then Z.AI, whose GLM models a gateway serves
-  // under their own names and the picker does not feature.
+  // A bare gateway id names no vendor: the picker's vendors are asked, then, for a harness that states no levels of its
+  // own (Pi), Z.AI, whose GLM models a gateway serves under their own names and the picker does not feature.
+  const vendors = [...FEATURED.map(({ vendor }) => vendor), ...(supported || saved ? [] : ["zai"])];
   const model = gateway && segments.length
     ? gatewayEffortEntry(id, (vendor, key) => models.getModel(vendor === PLAN_PROVIDER ? "openai" : vendor, key))
-    : gateway ? [...FEATURED.map(({ vendor }) => vendor), "zai"].map((vendor) => lookup(vendor, id)).find(Boolean)
+    : gateway ? vendors.map((vendor) => lookup(vendor, id)).find(Boolean)
     : lookup(route === PLAN_PROVIDER ? "openai" : route, segments.join("/"));
   if (!model) return supported && [...supported];
   if (!model.reasoning) return [];
