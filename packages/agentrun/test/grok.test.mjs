@@ -261,14 +261,21 @@ else {
     acp(1, "session/load", { sessionId: args.at(-1) });
   });
   let held = "";
+  let answered = false;
   socket.on("data", (chunk) => {
+    answered = true;
     held += chunk.toString("latin1");
     if (mode === "stay" && existsSync(at("saw.json"))) appendFileSync(at("drawn"), chunk);
     if (mode === "ask" && /\\\\"id\\\\":1,/.test(held)) (held = ""), saw(), acp(2, "session/prompt", { prompt: [{ type: "text", text: "hello" }] });
     else if (mode === "stay" && /\\\\"id\\\\":1,/.test(held)) (held = ""), saw(), acp(3, "initialize", {}); // it asks more once open, and is live from then
     else if (/\\\\"id\\\\":2,/.test(held)) process.exit(0);
   });
-  socket.on("error", () => writeFileSync(at("agent"), "inside")).on("close", () => existsSync(self) && spawnSync(self, ["agent", "leader"]));
+  // As 1.0.116 does when its connection ends, with an error or without: it starts itself again by its path, and, never
+  // answered, goes on as an agent inside itself (its first request to a model comes about 340 ms after the end).
+  socket.on("error", () => {}).on("close", () => {
+    if (existsSync(self)) spawnSync(self, ["agent", "leader"]);
+    else if (!answered) setTimeout(() => writeFileSync(at("agent"), "inside"), 300);
+  });
 }
 `;
 
