@@ -115,7 +115,7 @@ async function row(t, harness, options) {
  *  `samePass`: the Stop is written right behind it, for the runner to read both at once. */
 async function play(t, harness, { handed, alone, kind = "stop", second = false, atTaken = false, lost = false, failed = false, capped = false, event, samePass = false }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-at-stop-"));
-  const opened = await stores({ runners: 2 });
+  const opened = await stores({ runners: 2, t });
   const { server } = opened;
   const runners = [];
   t.after(async () => {
@@ -255,7 +255,7 @@ const FAILS = { "claude-agent": 4 };
  *  message's words again. */
 async function cutPlay(t, { ends, cut, message, behind = false, gap = false, more = 0, harness = "pi" }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-at-stop-"));
-  const opened = await stores({ runners: cut.length + 1 });
+  const opened = await stores({ runners: cut.length + 1, t });
   const { server } = opened;
   const runners = [];
   t.after(async () => {
@@ -424,7 +424,7 @@ test("codex: a message waiting in a turn that fails by itself is not sent past t
  *  fails so ("fail", "break") with another message waiting in it. */
 async function wokenPlay(t, { lost, fails }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-at-stop-"));
-  const opened = await stores({ runners: 3 });
+  const opened = await stores({ runners: 3, t });
   const { server } = opened;
   const runners = [];
   t.after(async () => {
