@@ -56,7 +56,10 @@ const exactJSONBytes = (size) => {
 
 for (const encoding of ["identity", "gzip"]) {
   test(`OTLP accepts 100 valid wide usage records above the control-message limit (${encoding})`, async (t) => {
-    const s = await opened(t), body = payload(100), raw = Buffer.from(JSON.stringify(body));
+    const s = await opened(t);
+    // One clock, held, for the request and its replay: `count` belongs to one minute and starts at 0 in the next.
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const body = payload(100), raw = Buffer.from(JSON.stringify(body));
     assert.ok(raw.length > CONTROL_BYTES && raw.length < OTLP_BYTES, `the valid batch is ${raw.length} bytes`);
     const before = await s.stored();
     const reply = await s.send(encoding === "gzip" ? gzipSync(raw) : raw, { encoding });
@@ -64,9 +67,7 @@ for (const encoding of ["identity", "gzip"]) {
     if (reply.status !== 200) assert.deepEqual(overHTTP, before, "the old HTTP refusal saved no record before the independent parser oracle");
     // Real parser, validation and CAS, over the same real SQLite row. On the old transport all 100 pass here;
     // after the repair this is a replay of the HTTP commit, so it must not add another token or receipt.
-    // The replay's clock stands at the HTTP commit: `count` belongs to one minute and starts at 0 in the next.
-    const atCommit = () => Date.parse(overHTTP.updated_at);
-    assert.deepEqual(await new Observations(s.store, atCommit).otlp(s.connector.id, s.credential, body, 1), {});
+    assert.deepEqual(await new Observations(s.store).otlp(s.connector.id, s.credential, body, 1), {});
     const validated = await s.stored();
     assert.equal(Object.keys(validated.receipts).length, 100, "every record passes the receiver's existing checks");
     assert.equal(Object.keys(validated.sessions).length, 100);
