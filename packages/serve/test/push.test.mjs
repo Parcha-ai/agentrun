@@ -44,10 +44,10 @@ async function expo(t, steer = {}) {
       if (status !== 200) return void res.writeHead(status).end("busy");
       const send = req.url.endsWith("/send");
       (send ? got.sends : got.receipts).push(body);
-      const data = send
+      const answered = send
         ? body.map((message) => steer.ticket?.(message) ?? { status: "ok", id: `ticket-${++n}` })
         : Object.fromEntries(body.ids.map((id) => [id, steer.receipt?.(id) ?? { status: "ok" }]));
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data }));
+      setTimeout(() => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: answered })), steer.delay?.() ?? 0);
     });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -244,6 +244,33 @@ test("a key changes only the devices it registered, and a revoked key's device g
   await ask(server.api);
   await until(() => push.messages().length === 1, "the device pushed to under its new key");
   assert.equal(push.messages()[0].to, OTHER);
+});
+
+test("a server closed while the push service has a message: answered in time it is told once, else the next server sends it", { timeout: 120_000 }, async (t) => {
+  let delay = 700;
+  const push = await expo(t, { delay: () => delay });
+  const data = join(await scratch(t), "agents");
+  const start = () => serve(t, { ...ON, data, push: { target: push.url } });
+  const first = await start();
+  assert.equal((await register(first.api)).status, 204);
+  await asker(first.api);
+  await ask(first.api);
+  await until(() => push.messages().length === 1, "the push service has the message");
+  await first.close();
+  const second = await start();
+  await settle(2_000);
+  assert.equal(push.messages().length, 1, "told once");
+
+  // No answer while it closes: whether it arrived is not known, and silence would be worse than twice.
+  delay = 60_000;
+  await ask(second.api);
+  await until(() => push.messages().length === 2, "the push service has the second message");
+  const closing = Date.now();
+  await second.close();
+  assert.ok(Date.now() - closing < 10_000, "a silent push service does not hold a server up");
+  delay = 0;
+  await start();
+  await until(() => push.messages().length === 3, "sent by the next server");
 });
 
 test("a server token given another value, under the same id, silences the devices the old one registered", { timeout: 120_000 }, async (t) => {

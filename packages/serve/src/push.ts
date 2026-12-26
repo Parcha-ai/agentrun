@@ -52,6 +52,8 @@ export const DEVICE_ID = /^[A-Za-z0-9._-]{8,128}$/;
 export const EXPO_TOKEN = /^Expo(nent)?PushToken\[[A-Za-z0-9_:-]{1,180}\]$/;
 /** Expo's advice: read a message's receipt about this long after its ticket. */
 export const RECEIPTS_AFTER_MS = 15 * 60_000;
+/** How long a closing server waits for the push service to answer what it was sent. */
+const CLOSE_MS = 2_000;
 /** The waits between tries: a person is waiting for this, so the first ones are short. The question is read again before
  *  each, so a late one is never about a question already answered. */
 const RETRY_MS: readonly number[] = [1_000, 5_000, 30_000, 300_000, 1_800_000, 7_200_000];
@@ -302,8 +304,9 @@ export class Push {
       // No answer (the network, the bound, or one that is no JSON), or a read that failed: tried again.
       outcome = { retry: (error as Error).name === "TimeoutError" ? `no answer in ${TIMEOUT_MS / 1000} s` : `failed: ${(error as { cause?: { code?: string } }).cause?.code ?? (error as Error).name}` };
     }
-    // Cut by close(), which lets the claim go: the next server sends it.
-    if (this.closed) return void (await this.store.channels.release(PUSH_CHANNEL, [claim]));
+    // Cut by close(), which lets the claim go: the next server sends it. One the push service answered is written below, or
+    // the next server would tell the same person again.
+    if (this.closed && "retry" in outcome) return void (await this.store.channels.release(PUSH_CHANNEL, [claim]));
     const attempts = post.attempts + 1;
     const wait = "retry" in outcome ? this.retryMs[attempts - 1] : undefined;
     const delay = wait === undefined ? undefined : Math.round(wait * (0.8 + 0.4 * Math.random()));
@@ -364,6 +367,7 @@ export class Push {
   }
 
   private async post(path: string, body: unknown, sent: Sent): Promise<{ data: unknown } | Outcome> {
+    if (this.closed) return { retry: "the server is closing" };
     const res = await undiciFetch(this.base + path, {
       method: "POST", redirect: "manual", signal: AbortSignal.any([AbortSignal.timeout(TIMEOUT_MS), this.stop.signal]),
       headers: { accept: "application/json", "content-type": "application/json" },
@@ -381,8 +385,10 @@ export class Push {
     clearTimeout(this.rescan);
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
-    this.stop.abort();
+    // A message on its way may have arrived: its answer is waited for a moment, so that it is not sent twice.
+    const cut = setTimeout(() => this.stop.abort(), CLOSE_MS);
     await Promise.allSettled([...this.trying.values()]);
+    clearTimeout(cut);
   }
 }
 
