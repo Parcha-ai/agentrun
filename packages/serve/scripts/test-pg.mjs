@@ -10,10 +10,12 @@
 // request's CI sets it to the ones nearest its changes. A name that is no such file fails.
 // After the run it prints every failed test and the totals, read from the run's results file, and fails a
 // run whose results are not whole (scripts/test-run.mjs). AGENTRUN_TEST_RESULTS names a folder to keep them in.
+// The last line says how many connections the database held at once at most, by file (scripts/test-pg-peak.mjs).
 // Name multi-process Postgres tests *-pg.test.mjs so the splitter spreads them across CI shards.
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseShard, pgTestFiles, shareOf } from "./test-pg-files.mjs";
+import { countConnections } from "./test-pg-peak.mjs";
 import { runTests } from "./test-run.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -40,6 +42,8 @@ if (shardArgs.length) {
   if (!files.length) { console.error(`test-pg: share ${shard.k} of ${shard.n} has no test file`); process.exit(1); }
 }
 const env = { ...process.env, AGENTRUN_TEST_PG_URL: process.env.AGENTRUN_TEST_PG_URL || ["postgres", `://agentrun:agentrun@127.0.0.1:${process.env.AGENTRUN_TEST_PG_PORT || "55433"}/agentrun`].join("") };
+const counted = await countConnections(env.AGENTRUN_TEST_PG_URL, files);
 // The exit code is set, not process.exit: that would drop what stdout has not written yet.
 const flags = ["--import=./test/fixtures/sqlite-guard-register.mjs", "--test-force-exit", "--test-concurrency=4", "--test-timeout=180000", ...args.filter((arg) => !shardArgs.includes(arg))];
 process.exitCode = await runTests({ root, files, flags, env, folder: process.env.AGENTRUN_TEST_RESULTS });
+console.log(await counted());
