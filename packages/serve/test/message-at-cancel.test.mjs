@@ -25,8 +25,9 @@ const all = (name, body, programs = PROGRAMS) => { for (const harness of program
  *  With `lost`, the runner is lost as it writes the first end; with `unlisted`, no end keeps its list, as an engine
  *  before it wrote them; with `output`, each answer reports that many tokens, at $50 a million. With `opened`, no key is
  *  refused: request 1 is answered, and the next turn's request gets nothing ("silent"), the first words of an answer
- *  ("words"), or a tool call whose own request then gets nothing ("call"). */
-async function running(t, harness, { lost = false, second = "answer", rounds = 1, unlisted = false, output, opened } = {}) {
+ *  ("words"), or a tool call whose own request then gets nothing ("call"). `first`: request 1 waits for `letGo(1)`, and
+ *  is then "refused" for the key, as every later one is, or "answered", as every later one is at once. */
+async function running(t, harness, { lost = false, second = "answer", rounds = 1, unlisted = false, output, opened, first } = {}) {
   await serverStoreOnTarget();
   withEnv(t, { AGENTRUN_SERVE_HARNESSES: PROGRAMS.join() });
   const gates = Array.from({ length: rounds }, () => Promise.withResolvers());
@@ -38,8 +39,9 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
     wait: (request) => gates[asked.push(request) - 1]?.promise,
     hang: (request) => (opened ? asked.length === (opened === "call" ? 2 : 1) && opened !== "words" : second === "hold" && keyOf(request) === KEY_TWO),
     begin: () => opened === "words" && asked.length === 2,
-    refuse: (request) => (!opened && asked.indexOf(request) >= rounds && keyOf(request) === KEY_ONE ? SPENT : undefined),
+    refuse: (request) => (!opened && first !== "answered" && asked.indexOf(request) >= (first ? 0 : rounds) && keyOf(request) === KEY_ONE ? SPENT : undefined),
     call: (request) => {
+      if (first) return undefined;
       if (opened ? opened !== "call" || asked.indexOf(request) !== 1 : asked.indexOf(request) >= rounds) return undefined;
       const name = (request.body.tools ?? []).flatMap((tool) => [tool, ...(tool.tools ?? [])]).map((tool) => tool.name).find((one) => /read$/i.test(one ?? ""));
       assert.ok(name, "the request offers the read tool");
@@ -51,12 +53,14 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
   withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : harness === "codex" ? "gpt-5.4-mini" : "gpt-6.1-terra", AGENT_MODEL_PRICE: output ? "1,50" : "1,2", ...(opened ? { AGENT_MODEL_API_KEY: KEY_ONE } : {}) }, MODEL_ENV);
   const at = await serve(t, { faux: undefined, runnerTiming: TIMING });
   let armed = lost;
+  let died = false;
   if (lost) {
     const commit = RunStorage.prototype.commit;
     t.mock.method(RunStorage.prototype, "commit", async function (batches, ...rest) {
       if (!armed || !JSON.stringify(batches).includes('"agentrun.end"')) return commit.call(this, batches, ...rest);
       armed = false;
       await at.crashRunner();
+      died = true;
       throw new Error("the runner died");
     });
   }
@@ -105,6 +109,7 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
   };
   return {
     ...at, id, read, say, posts, held, settled, bookings,
+    died: () => died,
     letGo: (n = 1) => gates[n - 1].resolve(),
     request: (n) => until(() => posts().length >= n, 60_000, `request ${n}`),
     waiting: () => until(async () => { const run = await read(); return run.pending?.kind === "model_key_spent" && (await at.store.runs.get(id)).runner === null; }, 90_000, "the wait for a key"),
@@ -218,9 +223,49 @@ all("resting at its cap with a message, then cancelled: named once, however far 
   await sleep(1_000);
   assert.equal(at.posts().length, count, "a request went out after the cancel");
   const named = (await at.read()).refused_messages ?? [];
-  assert.deepEqual(named.map((one) => one.message_id), [crane]);
+  assert.deepEqual(named.map((one) => [one.message_id, one.reason]), [[crane, NAMED]]);
   await at.settled(count, before);
 });
+
+// The next runner finds the message and the stop or cancel together: a stop ends the old turn and the message is the next
+// one, a cancel names it. Its runner is lost with request 1 still out, or as it writes the end that request 1 brought.
+for (const verb of ["stop", "cancel"]) for (const first of ["answered", "refused"]) {
+  const when = first === "refused" ? "as it writes its turn's end" : "while its request is out";
+  all(`a runner lost ${when}, a message waiting, then a ${verb}: ${verb === "stop" ? "the message is asked, never named" : "the message is named once, never asked"}`, async (t, harness) => {
+    const at = await running(t, harness, { first, lost: first === "refused" });
+    await at.request(1);
+    const crane = await at.say("Also say the word crane.");
+    await sleep(1_500);
+    if (first === "refused") {
+      at.letGo();
+      await until(at.died, 60_000, "the loss");
+    } else await at.crashRunner();
+    const count = at.posts().length;
+    assert.equal((await at.api("POST", `/runs/${at.id}/${verb}`, {})).status, verb === "stop" ? 200 : 202);
+    if (verb === "cancel") return at.cancelled(count, [crane]);
+    await at.request(count + 1);
+    await until(async () => (await at.store.runs.get(at.id)).runner === null && ["completed", "input_required"].includes((await at.read()).status), 90_000, "the message's turn");
+    await sleep(1_500);
+    const after = at.posts().slice(count);
+    assert.deepEqual((await at.read()).refused_messages ?? [], []);
+    assert.ok(after.every((request) => times(request, "word crane") === 1), "each request after the stop has the message once");
+    if (first === "answered") assert.equal(after.length, 1, "asked once");
+    await at.settled(at.posts().length);
+  });
+}
+
+for (const alone of [false, true]) {
+  all(`a message ${alone ? "for that turn alone, " : ""}sent into a turn that is then cancelled: named once, in the cancel's words`, async (t, harness) => {
+    const at = await running(t, harness);
+    await at.request(1);
+    let crane = "m-crane";
+    if (alone) await at.store.command(at.id, { kind: "steer", body: { text: "Also say the word crane.", message_id: crane, reopens: false } });
+    else crane = await at.say("Also say the word crane.");
+    await sleep(1_500);
+    assert.equal((await at.cancel()).status, 202);
+    await at.cancelled(1, [crane]);
+  });
+}
 
 for (const [opened, when] of [["silent", "before the first word of its answer: named once"], ["words", "after its answer's first words: not named"], ["call", "after a tool call of its answer: not named"]]) {
   all(`a message that opened a turn, cancelled ${when}`, async (t, harness) => {

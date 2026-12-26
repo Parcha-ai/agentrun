@@ -344,12 +344,14 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
     );
     if (won) {
       await tx.run("UPDATE commands SET taken_at = ? WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'cancel'", now, runId);
+      await nameUntaken(tx, runId, now);
       await tx.run("UPDATE commands SET taken_at = ?, refused = ? WHERE run_id = ? AND taken_at IS NULL", now, endedReason("stopped"), runId);
       await eraseLaunchSecrets(tx, runId, census);
       return "cancelled";
     }
   }
   if (state === "stopped") await withdrawBeforeTurn(tx, runId, now, dialect, endEntry, takes);
+  if (state === "stopped") await nameUntaken(tx, runId, now);
   // A steer sent as one alone (`reopens: false`: its host held no turn for it) never opens the run again: it is refused
   // with the rest, unless another message's row opens the run, which it then joins.
   if (state === "ended" || state === "stopped") {
@@ -368,6 +370,15 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
   // The run is over: the secrets its launch held for its life go with this same commit. A message that opens it again
   // hands its own (runs.reopen).
   await eraseLaunchSecrets(tx, runId, census);
+}
+
+/** The messages no one took before a person's cancel ended the run, refused in the words of one it took and never answered
+ *  (nameUnanswered): the run takes no more, so each goes in a new run. A run a stop ended, and a row of any other kind, is
+ *  left to the end's own words. */
+async function nameUntaken(tx: Pick<SqliteExecutor, "run">, runId: string, now: number): Promise<void> {
+  await tx.run(`UPDATE commands SET taken_at = ?, refused = ? WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer'
+    AND EXISTS (SELECT 1 FROM runs WHERE runs.id = commands.run_id AND runs.state = 'stopped' AND runs.outcome = 'cancelled')
+    AND EXISTS (SELECT 1 FROM commands AS ended WHERE ended.run_id = commands.run_id AND ended.kind = 'cancel' AND ended.refused IS NULL)`, now, UNANSWERED_AT_CANCEL, runId);
 }
 
 /** The messages a cancelled run took and never answered (EndData.unanswered of its newest end) refused by name, once, in

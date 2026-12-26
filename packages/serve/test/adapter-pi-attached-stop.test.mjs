@@ -493,3 +493,73 @@ for (const cut of ["abort", "stop", "cancel", "failure"]) {
     assert.deepEqual(ran.billed, billed);
   });
 }
+
+/** Sends a client's message under CLIENT_ID and waits until pi's queue holds it behind the turn in flight. */
+const queueInPi = async (server, harness, text, more = {}) => {
+  await sendCommand(server, "run-1", { kind: "steer", body: { text, message_id: CLIENT_ID, ...more } });
+  await until(async () => (await harness.inspect(ctx)).submissions.some((one) => one.type === "input" && one.status === "queued"), `"${text}" waits in pi`, 10_000);
+};
+/** What became of the message `text`: how often the model was asked it, and what the run's own read says it refused. */
+const fateOf = async (server, sent, text) => {
+  const { view } = await runViewOverStore(server, "run-1", { origin: "", serverSecrets: () => [], sealKey: undefined });
+  return { asked: sent.filter((body) => lastPerson(body).includes(text)).length, refused: (view.refused_messages ?? []).map((one) => one.message_id) };
+};
+
+for (const terminal of [true, false]) {
+  const where = terminal ? "a terminal attached" : "no terminal";
+
+  // Sent for that turn alone (`reopens: false`), it goes with the turn and is named; any other is the run's next turn.
+  for (const alone of [true, false]) test(`a message waiting in pi at a person's stop of the run, ${alone ? "sent for that turn alone, is named as refused and never asked" : "is asked once, as the next turn, and not refused"} (${where})`, async (t) => {
+    const { seen, attached } = clients();
+    let fate;
+    await piRun(t, {
+      ...(terminal ? { attached } : {}),
+      during: async (server, _session, harness, sent) => {
+        await queueInPi(server, harness, "Queued words.", alone ? { reopens: false } : {});
+        seen.here = false;
+        await sendCommand(server, "run-1", { kind: "stop", body: {} });
+        await until(async () => ((fate = await fateOf(server, sent, "Queued words.")), fate.asked + fate.refused.length > 0), "the message is asked or refused", 5_000).catch(() => undefined);
+        await sleep(300);
+        fate = await fateOf(server, sent, "Queued words.");
+      },
+    });
+    assert.deepEqual(fate, alone ? { asked: 0, refused: [CLIENT_ID] } : { asked: 1, refused: [] });
+  });
+
+  test(`a message waiting in pi at a cancel is named as refused and never asked (${where})`, async (t) => {
+    const { attached } = clients();
+    let fate;
+    const ran = await piRun(t, {
+      ...(terminal ? { attached } : {}),
+      during: async (server, _session, harness, sent) => {
+        await queueInPi(server, harness, "Queued words.");
+        await sendCommand(server, "run-1", { kind: "cancel", body: {} });
+        await until(async () => (await server.runs.get("run-1")).endedAt !== null, "the cancel's end", 10_000);
+        fate = await fateOf(server, sent, "Queued words.");
+      },
+    });
+    assert.equal(ran.row.outcome, "cancelled");
+    assert.deepEqual(fate, { asked: 0, refused: [CLIENT_ID] });
+  });
+}
+
+test("a message pi has placed, its turn then stopped by a person, was asked once: it is not refused and not asked again (a terminal attached)", async (t) => {
+  const { attached } = clients();
+  let fate;
+  const ran = await piRun(t, {
+    attached,
+    during: async (server, session, harness, sent) => {
+      await queueInPi(server, harness, "STALL Queued words.");
+      // A client's stop of the first turn: the message is the next turn, which stalls.
+      await session.interrupt();
+      await until(() => sent.length === 2, "the model is asked the message", 10_000);
+      await sendCommand(server, "run-1", { kind: "stop", body: {} });
+      await until(async () => (await server.runs.get("run-1")).endedAt !== null, "the stop's end", 10_000);
+      await sleep(300);
+      fate = await fateOf(server, sent, "Queued words.");
+    },
+  });
+  assert.deepEqual(fate, { asked: 1, refused: [] });
+  assert.deepEqual(ran.said, ["Take your time.", "STALL Queued words."]);
+  assert.equal(ran.row.state, "stopped");
+});

@@ -46,7 +46,8 @@ export const WITHDRAWN_BY_STOP = "the run was stopped before this message was ta
  *  row still untaken): the tool may already have it, so it is never run a second time. */
 export const STOPPED_WHILE_SENDING = "the run was stopped as this message was being sent: it may have started, send it again if you still want it";
 
-/** Why a message the run had taken is refused by a cancel: no answered request held it, and the run takes no more. */
+/** Why a message is refused by a cancel, one the run had taken or one still waiting: no answered request held it, and the run
+ *  takes no more. */
 export const UNANSWERED_AT_CANCEL = "The run was cancelled before this message was answered: send it in a new run.";
 
 /** Whether `refused` is a reason the write that ended the run in `state` gave a row it refused: its own (endedReason), or a
