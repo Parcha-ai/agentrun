@@ -15,7 +15,7 @@ import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { startModelProxy, streamErrorOf } from '@parcha/agentrun-kernel/host';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { acpAdapter, applyGrok, checkGrokCalls, goosePolicy, GROK_COMPACTION, GROK_EVENT_CAP, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, GROK_SOCKETS, GROK_SUMMARY_AGAIN, GROK_SUMMARY_UNFINISHED, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokToolCheck, grokUsage } from '@parcha/agentrun-harness-acp';
+import { acpAdapter, applyGrok, checkGrokCalls, goosePolicy, GROK_COMPACTION, GROK_EVENT_CAP, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, GROK_SOCKETS, GROK_SUMMARY_AGAIN, GROK_SUMMARY_UNFINISHED, GROK_UNREAD_TOOL, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokToolCheck, grokUsage } from '@parcha/agentrun-harness-acp';
 import { fakeAnthropic } from './fake-anthropic.mjs';
 import { fakeEvents, fakeRecipe, openSession, scratch, tool, until } from './helpers.mjs';
 
@@ -832,9 +832,10 @@ test('the stream check never passes what it did not read: a call whose block nev
   // Before any message_start, the dropped block's start gave a bare comment line; its input, the marked ping.
   assert.match(hosted.text, /^:\n\n: withheld 13 0 [\d.]+\nevent: ping\n/);
   assert.deepEqual(hosted.refused, [{ block: 'server_tool_use' }]);
-  for (const json of [['{"server":"agentrun",'], ['[1]'], ['"x"']]) {
+  // An input that ended before its JSON did was cut on its way: it reaches Grok as a call that never came whole.
+  for (const [json, name] of [[['{"server":"agentrun",'], GROK_UNREAD_TOOL], [['[1]'], GROK_REFUSED_TOOL], [['"x"'], GROK_REFUSED_TOOL]]) {
     const { text, refused } = await checked([toolStream('CallMcpTool', json)]);
-    assert.deepEqual(callsIn(text), [{ name: GROK_REFUSED_TOOL, input: {} }], json[0]);
+    assert.deepEqual(callsIn(text), [{ name, input: {} }], json[0]);
     assert.equal(refused.length, 1);
   }
   const otherPiece = toolStream('GetMcpTools', ['{}']).replace('"type":"input_json_delta","partial_json":"{}"', '"type":"text_delta","text":"x"');

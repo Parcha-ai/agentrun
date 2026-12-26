@@ -110,6 +110,8 @@ export interface MusePolicyOptions {
   /** Told, as the watcher reads a piece of an answer (before the piece is written to Muse, though the run ends after it
    *  is), that the answer holds an output item not Muse's to have (straySaid's words). */
   onStray?: (words: string) => void;
+  /** Told of each call of an answer once it is done: `whole`, or one whose arguments are not JSON, which Muse runs none of. */
+  onCall?: (whole: boolean) => void;
 }
 
 const isPlain = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -234,6 +236,14 @@ function straySaid(item: unknown, ours: ReadonlySet<string>): string | undefined
 /** An event that is not whole by this many characters is not read: the answer then ends the run, unread. */
 const EVENT_CAP = 4 * 1024 * 1024;
 
+const isJson = (text: unknown): boolean => {
+  try {
+    return typeof text === "string" && JSON.parse(text) !== undefined;
+  } catch {
+    return false;
+  }
+};
+
 /** The output items an event names: its own, or the terminal response's. */
 const itemsOf = (event: Record<string, unknown>): unknown[] => ("item" in event ? [event.item] : isPlain(event.response) && Array.isArray(event.response.output) ? event.response.output : []);
 
@@ -244,8 +254,10 @@ const saysOrCalls = (item: unknown): boolean =>
 /** Reads an answer's server-sent events as they pass (each line ends in CRLF, LF or CR, as the format allows; an event is
  *  its `data:` lines, ended by a blank line, or by the answer's end): each output item an event names
  *  (`response.output_item.added` and `.done`, and the terminal response's output) is checked, and the first stray one
- *  is told once. Every event is parsed: an item type is never guessed from the event's text. */
-function watchCalls(ours: ReadonlySet<string>, told: (words: string) => void): { chunk(text: string): void; end(): void } {
+ *  is told once. Every event is parsed: an item type is never guessed from the event's text. Each call that is done is
+ *  told with whether its arguments are JSON: Muse 1.5.1 runs none whose are not, an empty text among them, answers it
+ *  itself, and asks its model again up to 16 times, each paid. */
+function watchCalls(ours: ReadonlySet<string>, told: (words: string) => void, called?: (whole: boolean) => void): { chunk(text: string): void; end(): void } {
   let line = "";
   /** The last piece ended in CR: an LF that starts the next one ends no second line. */
   let afterCr = false;
@@ -272,6 +284,7 @@ function watchCalls(ours: ReadonlySet<string>, told: (words: string) => void): {
       const why = straySaid(item, ours);
       if (why) return stray(why);
     }
+    if (called && event.type === "response.output_item.done" && isPlain(event.item) && event.item.type === "function_call") called(isJson(event.item.arguments));
   };
   return {
     chunk(piece) {
@@ -440,7 +453,7 @@ export function musePolicy(options: MusePolicyOptions): ProviderPolicy {
     failedAnswer: (status, body, errorType) => (mayAskAgain(status, errorType) && isWrittenOut(body) ? MUSE_SUMMARY_FAILED : undefined),
     filtered: (text, lineStarts) => responsesFiltered(lf(text), lfStarts(lineStarts)),
     cut,
-    watch: options.onStray ? () => watchCalls(ours, options.onStray!) : undefined,
+    watch: options.onStray ? () => watchCalls(ours, options.onStray!, options.onCall) : undefined,
     // A byte-level BPE token covers at least a byte: the body's bytes bound its input, less the escapes JSON adds to the
     // text the model reads. Meta's tokenizer is not o200k_base, so nothing is counted locally.
     serverInputOverhead: responsesInputOverhead,
@@ -519,7 +532,7 @@ export function museProxy(options: MuseProxyOptions): (session: AcpProxySession)
       },
     });
     const proxy = await startModelProxy({
-      policy: counted(musePolicy({ model: options.model, tools: session.tools, onStray: halt, ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.contextLimit ? { contextLimit: options.contextLimit } : {}) })),
+      policy: counted(musePolicy({ model: options.model, tools: session.tools, onStray: halt, onCall: steps.call, ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.contextLimit ? { contextLimit: options.contextLimit } : {}) })),
       hooks: session.models,
       ...(session.turn ? { turn: session.turn } : {}),
       model: options.model,
