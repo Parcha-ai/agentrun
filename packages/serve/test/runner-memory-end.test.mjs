@@ -1146,7 +1146,18 @@ for (const [name, under] of [["one no kill ends", () => [UNKILLED]], ["a new one
 
 test("a run's own end as its runner closes does not go on killing past the time the runner's releases are cut at", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
   const { walks, said, marked } = await endOver(t, () => [UNKILLED], undefined, { deps: { releaseBy: () => Date.now() - 1 } });
-  assert.deepEqual({ walks, said: said.length, marked }, { walks: ["alive", "alive", "exited"], said: 1, marked: true });
+  assert.deepEqual({ walks, said: said.length, marked }, { walks: ["alive", "exited"], said: 1, marked: true });
+});
+
+test("a run's own end that is waiting when its runner begins to close is over by the time the runner's releases are cut at, and what it could not see gone marks the run", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
+  let waiting;
+  let cutAt;
+  const { walks, said, took, swept, marked } = await endOver(t, (_, ms) => ((waiting = ms > 200), [UNKILLED]), undefined, { deps: { releaseBy: () => (waiting ? (cutAt ??= Date.now() + 200) : undefined) } });
+  t.diagnostic(`${walks.length} walks in ${Math.round(took)} ms`);
+  assert.equal(walks.pop(), "exited");
+  assert.ok(walks.length > 4 && walks.every((state) => state === "alive"), JSON.stringify(walks));
+  assert.ok(took < 1_500, `${took} ms`);
+  assert.deepEqual({ said: said.length, swept, marked }, { said: 1, swept: true, marked: true });
 });
 
 test("an end for memory does not wait between its rounds: four of them, then the run's process is killed", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {

@@ -2490,15 +2490,17 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
    *  after. A walk reads the tree off the event loop (treeRows, a second or so on a busy host), and the run's processes
    *  run the while: one that made a session of its own after the walk's listing is in no group it read. So the walk and
    *  its kill go again, until a walk finds nothing left under the run's process: what the last round missed is the run's
-   *  process's child by then (its parent killed), found by parent. KILL_BELOW_ROUNDS at most, or with `until` (a run's
-   *  own end, which says by it whether anything was left) as many as go before that time, with a pause between them;
-   *  then said on the log and left to kill(). A run's process that died during a walk still has that walk's rows killed:
+   *  process's child by then (its parent killed), found by parent. KILL_BELOW_ROUNDS at most, or with `cut` (a run's
+   *  own end, which says by it whether anything was left) those and as many more as start within KILL_BELOW_MS, with a
+   *  pause between them, but none past `cut()`, asked anew at each round (the runner's close sets it at any time); then
+   *  said on the log and left to kill(). A run's process that died during a walk still has that walk's rows killed:
    *  its orphans are init's by then, and no later walk reaches them. */
-  const killBelow = async (until?: number): Promise<boolean> => {
+  const killBelow = async (cut?: () => number): Promise<boolean> => {
     const proc = child;
     const root = proc?.pid;
     const alive = () => proc !== undefined && proc.exitCode === null && proc.signalCode === null;
     if (root === undefined || !alive()) return false;
+    const by = Date.now() + KILL_BELOW_MS;
     for (let round = 1; ; round++) {
       const rows = await walk();
       const below: TreeRow[] = treeUnder(root, rows).filter((row) => row.pid !== root && row.pid !== process.pid);
@@ -2515,18 +2517,24 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         } catch {}
       }
       if (!alive()) return false;
-      if (until === undefined ? round === KILL_BELOW_ROUNDS : round > 1 && Date.now() >= until) {
+      let last = round >= KILL_BELOW_ROUNDS;
+      if (cut !== undefined) {
+        const pause = Math.min(KILL_BELOW_PAUSE_MS, cut() - Date.now());
+        if (pause > 0) await new Promise((resolve) => setTimeout(resolve, pause));
+        last = Date.now() >= cut() || (last && Date.now() >= by);
+      }
+      if (last) {
         log(`runner: the run's process (pid ${root}) still had ${below.length} process(es) under it after ${round} rounds of kills at its end; what it starts now is left to the kill after it exits`);
         return false;
       }
-      if (until !== undefined) await new Promise((resolve) => setTimeout(resolve, KILL_BELOW_PAUSE_MS));
     }
   };
   /** Ends the run's process: what it left under it killed while it is alive (killBelow), its channel closed (its loop
    *  ended), a grace to exit, then everything left killed and, on a slot, the slot reaped. */
   const end = async (slot: number | undefined, tops: readonly string[]): Promise<SlotCleanup> => {
-    // Within the runner's close, once it is closing: never past the time its releases are cut at.
-    const none = isolation.kind !== "uid" && (await killBelow(Math.min(Date.now() + KILL_BELOW_MS, loopDeps.releaseBy?.() ?? Infinity)));
+    // Within the runner's close, once it is closing: no round starts past the time its releases are cut at, and an end cut
+    // short so has not seen that nothing is left.
+    const none = isolation.kind !== "uid" && (await killBelow(() => loopDeps.releaseBy?.() ?? Infinity));
     let timer: NodeJS.Timeout | undefined;
     const grace = Math.max(EXIT_GRACE_MS, loopDeps.releaseBoundMs ?? releaseBoundMs());
     const gone = exited ? Promise.race([exited.then(() => true), new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), grace)))]) : Promise.resolve(true);
