@@ -26,8 +26,9 @@ export interface IntervalWrites {
   opened(provider: string, providerId: string, runId: string, kind: string | null, figures: ComputeFigures): Promise<void>;
   /** The run's park kept it past its claim. */
   kept(provider: string, providerId: string): Promise<void>;
-  /** Its provider's delete answered ok. Confirm only when the interval store acknowledges the end. */
-  ended(provider: string, providerId: string, confirm?: () => void): Promise<void>;
+  /** Its provider's delete answered ok. Confirm only when the interval store acknowledges the end. `at`: when its time
+   *  ended, where that is before the delete (a lost one's last answer); now by default. */
+  ended(provider: string, providerId: string, confirm?: () => void, at?: number): Promise<void>;
   custody(provider: string, providerId: string, from: number, to?: number, prices?: readonly OwedPrice[]): Promise<boolean | void>;
   /** A claim booked `ms` more of its time on the run's ledger (compute-cost.ts). */
   booked(provider: string, providerId: string, ms: number): Promise<void>;
@@ -73,7 +74,7 @@ export function intervalWrites(store: IntervalsStore | undefined, log: (line: st
     opened: (provider, providerId, runId, kind, figures) =>
       safely(`${provider} ${providerId} (run ${runId})`, (to) => to.opened({ runId, provider, providerId, kind, ...figures, startedAt: now() })),
     kept: (provider, providerId) => safely(`${provider} ${providerId}`, (to) => to.kept(provider, providerId)),
-    ended: (provider, providerId, confirm) => safely(`${provider} ${providerId}`, (to) => to.ended(provider, providerId, now()), confirm),
+    ended: (provider, providerId, confirm, at) => safely(`${provider} ${providerId}`, (to) => to.ended(provider, providerId, at ?? now()), confirm),
     custody: async (provider, providerId, from, to, prices) => {
       let recorded = false;
       await safely(`${provider} ${providerId} custody`, async intervals => {

@@ -749,7 +749,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 
 	async #session(id: string, signal?: AbortSignal, ms?: number): Promise<Result<Session>> {
 		const got = await this.#api("GET", `/sessions/${encodeURIComponent(id)}`, { ...(signal ? { signal } : {}), ...(ms === undefined ? {} : { ms }) });
-		if (!got.ok) return got.error.code === "not_found" ? fail("gone", `${id} has ended`) : got;
+		if (!got.ok) return got.error.code === "not_found" ? { ok: false, error: { code: "gone", goneReason: "provider_deleted", message: `${id} has ended` } } : got;
 		return sessionOf(got.value.json, `GET /sessions/${id}`);
 	}
 
@@ -1092,7 +1092,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			if (session.error.code === "gone") await this.#forget(entry as PhoneLedgerEntry);
 			return session;
 		}
-		if (session.value.state !== "ready" && session.value.state !== "provisioning") return fail("gone", `${id} is ${session.value.state}`);
+		if (session.value.state !== "ready" && session.value.state !== "provisioning") return notReady(id, session.value.state);
 		const deadline = new Date(this.#deadlineOf(session.value, Date.parse((entry as PhoneLedgerEntry).deadline)));
 		return ok({ id, name: (entry as PhoneLedgerEntry).name, spec: { image: (entry as PhoneLedgerEntry).image, user: SHELL_USER, network: "open", deadline, kind: "android" } });
 	}
@@ -1225,9 +1225,10 @@ export class PhoneHarnessProvider implements ComputerProvider {
 
 	/**
 	 * The adb server's transport id of the phone at endpoint, from host:devices-l, once it is a device: a connected
-	 * phone may show as offline for a moment first.
+	 * phone may show as offline for a moment first. `listed` in place of an id: the list was read each time and never
+	 * showed it as a device. A list that can't be read is an error, and says nothing of the connection.
 	 */
-	async #transportOf(endpoint: string): Promise<Result<string>> {
+	async #transportOf(endpoint: string): Promise<Result<{ id: string } | { listed: string }>> {
 		let last = "not listed";
 		for (let tries = 0; tries < 10; tries++) {
 			if (tries > 0) await this.#sleep(500);
@@ -1236,10 +1237,10 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			const line = listed.value.split("\n").find((one) => one.trim().split(/\s+/)[0] === endpoint);
 			const state = line?.trim().split(/\s+/)[1];
 			const id = /\btransport_id:(\d+)\b/.exec(line ?? "")?.[1];
-			if (state === "device" && id !== undefined) return ok(id);
+			if (state === "device" && id !== undefined) return ok({ id });
 			last = state ?? "not listed";
 		}
-		return vendorFail("phone-harness",`adb connected to the phone, and the adb server still lists it as ${last}, not a device`);
+		return ok({ listed: last });
 	}
 
 	async #connect(ref: ComputerRef): Promise<Result<ComputerConnection>> {
@@ -1248,7 +1249,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		if (entry.released !== undefined) return fail("not_found", `${ref.id} was released, and the service is ending it`);
 		const session = await this.#session(ref.id);
 		if (!session.ok) return session;
-		if (session.value.state !== "ready") return fail("gone", `${ref.id} is ${session.value.state}, not ready`);
+		if (session.value.state !== "ready") return notReady(ref.id, session.value.state);
 		let link = session.value.adb;
 		if (!(link?.host && link.port && link.code)) {
 			const asked = await this.#api("POST", `/sessions/${encodeURIComponent(ref.id)}/adb`);
@@ -1306,16 +1307,27 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			return failed;
 		};
 		// A failed connect lets its hold go: it drops the transport only when no other connection holds it.
-		const connected = await server(`host:connect:${endpoint}`);
+		let connected = await server(`host:connect:${endpoint}`);
 		if (!connected.ok) return letGo(connected);
-		const said = connected.value.trim();
+		let said = connected.value.trim();
 		// adb's answer names the endpoint, so none of it is passed on: the error is the provider's own words.
-		if (!said.includes("connected") || /cannot|failed|unable/i.test(said)) {
+		const reached = (words: string) => words.includes("connected") && !/cannot|failed|unable/i.test(words);
+		if (!reached(said)) {
 			return letGo(vendorFail("phone-harness",`adb could not reach the phone of ${ref.id}: the adb server could not connect to its adb endpoint`));
 		}
-		const transport = await this.#transportOf(endpoint);
+		let transport = await this.#transportOf(endpoint);
+		if (transport.ok && !("id" in transport.value) && said.startsWith("already")) {
+			// The adb server kept a transport whose connection died: it answers "already connected" and never lists it as a
+			// device again. No holder can use it, so it is dropped and made anew, once.
+			await server(`host:disconnect:${endpoint}`);
+			connected = await server(`host:connect:${endpoint}`);
+			if (!connected.ok) return letGo(connected);
+			said = connected.value.trim();
+			if (reached(said)) transport = await this.#transportOf(endpoint);
+		}
 		if (!transport.ok) return letGo(transport);
-		const id = transport.value;
+		if (!("id" in transport.value)) return letGo(vendorFail("phone-harness", `adb connected to the phone, and the adb server still lists it as ${transport.value.listed}, not a device`));
+		const { id } = transport.value;
 		const adb: AdbRun = (args, { timeoutMs = ADB_TIMEOUT_MS, signal } = {}) => this.#adb.run(["-t", id, ...args], { timeoutMs, ...(signal ? { signal } : {}) });
 		// Ask first: the vendor's lock is per TCP connection, so a transport another connection unlocked answers at once,
 		// and an `unlock` on it would reach the phone's own sh ("unlock: inaccessible or not found", live run 4).
@@ -1359,7 +1371,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		const problem = helloProblem(hello.protocol, "provider");
 		if (problem) return letGo(fail("refused", `hello: phoned ${problem}`));
 		const client = new PhoneClient(daemon.value.client, release);
-		return ok({ client, hello, close: () => client.closed() });
+		return ok({ client, hello, close: () => client.closed(), endedBy: daemon.value.endedBy });
 	}
 
 	/** A file the provider puts on its phones, and its sha256, read once; not_found in the words missing gives. */
@@ -1462,10 +1474,22 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		const stream = await this.#adb.open(`exec:s=$(cat /proc/$$/stat); s=\${s##*") "}; set -- $s; echo $$ \${20} >${pidFile}; CLASSPATH=${remote} exec app_process / ai.agentrun.phoned.android.Main 2>${base}.log`, { timeoutMs: ADB_TIMEOUT_MS, transport });
 		if (!stream.ok) return stream;
 		const socket = stream.value;
-		socket.once("close", ended);
+		let closing = false;
+		let broke: "connection" | "program" | undefined;
+		socket.once("close", () => {
+			ended();
+			// Read at once, before a next connect may replace the transport: a phone still listed as a device ended phoned.
+			if (closing) return;
+			void this.#adb.server("host:devices-l", { timeoutMs: ADB_TIMEOUT_MS }).then((listed) => {
+				if (!listed.ok) return;
+				const rows = listed.value.split("\n").map((line) => line.trim().split(/\s+/));
+				broke = rows.some((row) => row[1] === "device" && row.includes(`transport_id:${transport}`)) ? "program" : "connection";
+			}, () => undefined);
+		});
 		const client = new DaemonClient({ readable: socket, writable: socket });
 		socket.resume();
 		const end = async () => {
+			closing = true;
 			if (socket.destroyed) return;
 			const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
 			client.close();
@@ -1486,7 +1510,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			const why = read.ok ? `it read ${show(redactWords(said.split("\n")[0] ?? ""))}` : redactWords(read.error.message);
 			return vendorFail("phone-harness", `phoned said hello, and its process id could not be read back from the phone (${why}): without it the next phoned could start before this one lets go of the phone's accessibility`);
 		}
-		return ok({ client, hello: hello.value, end });
+		return ok({ client, hello: hello.value, end, endedBy: () => broke });
 	}
 
 	/**
@@ -1524,6 +1548,8 @@ interface Phoned {
 	client: DaemonClient;
 	hello: HelloResult;
 	end(): Promise<void>;
+	/** Which end its stream had when it ended by itself (ComputerConnection.endedBy). */
+	endedBy(): "connection" | "program" | undefined;
 }
 
 /**
@@ -1562,6 +1588,12 @@ class PhoneClient implements ComputerClient {
 
 /** Whether labels carries every one of wanted. */
 const carries = (labels: Record<string, string>, wanted: Record<string, string>) => Object.entries(wanted ?? {}).every(([key, value]) => labels[key] === value);
+
+/** The error of a phone the service has in a state other than ready: gone, and what that state says of it. */
+function notReady(id: string, state: Exclude<Session["state"], "ready">): Result<never> {
+	const standing = state === "provisioning" ? "starting" : state === "error" ? "failed" : "stopped";
+	return { ok: false, error: { code: "gone", message: `${id} is ${state}, not ready`, standing } };
+}
 
 function sessionOf(json: unknown, where: string): Result<Session> {
 	const s = json as Session | undefined;
