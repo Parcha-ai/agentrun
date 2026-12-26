@@ -73,6 +73,10 @@ export type TimelineEvent = {
    *  `tool_status` stays `failed` (it did not do its work). A client shows it apart from a call that ran and failed. Also
    *  on a script's (codemode) or a tools_call's row that stopped at such a call (its host tool answered `refused`). */
   refused?: true;
+  /** `true` on the `tool_result` row of a call that was cut off before it ended: by a stop or a cancel of the run, or
+   *  because the process running it ended. It may have done none or part of its work, and it did not fail by itself, though
+   *  `tool_status` stays `failed` (null on one the run's end closed). Never on a call that ended with an error of its own. */
+  interrupted?: true;
   /** On the usage row, the run's cost. On a paid tool's charge row (a `phase` naming the tool), that charge alone. On a
    *  browser call's `tool_use` row, every browser charge booked under that call (BROWSER_CHARGE): its session's time
    *  since its last charge, and its release's when it was the session's last call. `requests` is 0 on all but the usage
@@ -186,6 +190,12 @@ export const CALL_REFUSED = "agentrun.refused";
  *  call that only nests calls, open when the run stopped: Codex's `exec`): `{ [CALL_ENDED_WITH_RUN]: true }`. It has no
  *  outcome, so its row reads interrupted with no status (`tool_status` null), never failed. */
 export const CALL_ENDED_WITH_RUN = "agentrun.ended-with-run";
+/** The key a host sets in a tool result's `details` when the call was cut off before it ended (a CLI's call whose record
+ *  ends `interrupted`): `{ [CALL_INTERRUPTED]: true }`. pi says it by a diagnostic's code instead (CUT_CODES). */
+export const CALL_INTERRUPTED = "agentrun.interrupted";
+/** pi-durable's diagnostic codes of a call cut off before it ended: an abort (a stop, a cancel), or its process gone. */
+const CUT_CODES = new Set<unknown>(["aborted", "interrupted", "abandoned", "restart_limit"]);
+const cutBy = (diagnostics: unknown) => Array.isArray(diagnostics) && diagnostics.some((diagnostic) => CUT_CODES.has(obj(diagnostic)?.code));
 
 /** The code of the model proxy's answer once a ChatGPT plan's limit is reached (the kernel's PLAN_LIMIT_CODE): its words
  *  are the run's error as they are. */
@@ -1141,7 +1151,7 @@ function createProjector(options: TimelineOptions) {
    *  result's summary and preview) comes from `shown`, its whole text as the host's `redact` makes it (shownOf, once per
    *  result), before any of it is taken or cut, so none keeps a piece of a key. Whether it failed, and why, is read from
    *  the output as it came (`view`), as its status is; only the words the summary shows of that are redacted. */
-  const resultRow = (conv: number, rowId: string, tool: { name: string; callId: string | null; round?: number }, named: string, view: { text: string; isError: boolean; details?: unknown }, shown: { text: string }, parent?: string) => {
+  const resultRow = (conv: number, rowId: string, tool: { name: string; callId: string | null; round?: number }, named: string, view: { text: string; isError: boolean; details?: unknown }, shown: { text: string }, parent?: string, cut = false) => {
     const outcome = outcomeOf(tool.name, view);
     // The words the summary shows of it, read from the whole output as redacted (`shown`), never from the output as it
     // came: an outcome that takes the output apart (a learned workflow's lines, joined) could split a held value the
@@ -1153,13 +1163,16 @@ function createProjector(options: TimelineOptions) {
     // (saysFailure, asked of an error alone, with the text its label read): its row says why, never that it failed.
     // Made only for a call that failed: a successful one's output (megabytes, a page or a file) is never read for it.
     const failedSummary = () => refused(view) || (view.isError && saysFailure(tool.name, { text: shown.text, details: view.details, isError: true })) ? `${named}: ${failure(shown.text)}` : `${named} failed: ${failure(shown.text)}`;
-    // One the run's end closed has no outcome: interrupted, as a call cut off reads (interrupt), with no status.
+    // One the run's end closed has no outcome, so no status. It and any other cut off before it ended read interrupted,
+    // as a call with no result does (interrupt): never failed, whatever it had put out by then.
     const unended = endedWithRun(view);
+    const interrupted = view.isError && !refused(view) && (cut || unended || obj(view.details)?.[CALL_INTERRUPTED] === true);
     const bytes = obj(view.details)?.workflowReadBytes;
     return make("tool_result", conv, rowId, {
-      summary: unended ? `${named} interrupted` : !view.isError && pageChanged(tool.name, view) ? PAGE_CHANGED_ROW : view.isError ? failedSummary() : worded ? `${named}: ${saidOf(worded.text)}` : outcome?.failed ? `${named}: failed` : `${named}: ok`, tool_name: tool.name, tool_use_id: tool.callId,
+      summary: interrupted ? `${named} interrupted` : !view.isError && pageChanged(tool.name, view) ? PAGE_CHANGED_ROW : view.isError ? failedSummary() : worded ? `${named}: ${saidOf(worded.text)}` : outcome?.failed ? `${named}: failed` : `${named}: ok`, tool_name: tool.name, tool_use_id: tool.callId,
       tool_status: unended ? null : failedWith(view, outcome) ? "failed" : "success", tool_result_preview: shown.text ? scrubbedCut(shown.text, caps.preview) : null,
       tool_result_size_bytes: typeof bytes === "number" ? bytes : utf8Bytes(view.text), round: tool.round, parent_tool_use_id: parent, ...(refused(view) ? { refused: true as const } : {}),
+      ...(interrupted ? { interrupted: true as const } : {}),
       ...(options.calls ? { tool_result_text: resultText(tool.name, view.text) } : {}),
     });
   };
@@ -1383,7 +1396,7 @@ function createProjector(options: TimelineOptions) {
         call.use.summary = clean(named, caps.summary);
         touch(call.use);
       }
-      const row = resultRow(conv, base, { name, callId: id || null, round: call?.round }, named, view, shown, call?.use.parent_tool_use_id);
+      const row = resultRow(conv, base, { name, callId: id || null, round: call?.round }, named, view, shown, call?.use.parent_tool_use_id, cutBy(obj(entry.data)?.diagnostics));
       if (!call && id) early.set(`${conv}:${id}`, { row, view, shown });
       add(row);
       if (!view.isError) {
@@ -1549,7 +1562,7 @@ function createProjector(options: TimelineOptions) {
     const named = nameFor(call.name, call.args, view, shown);
     call.done = true;
     call.use.summary = clean(named, caps.summary);
-    const row = resultRow(conv, `${conv}:n:${id}:result`, { name: call.name, callId: id, round: call.round }, named, view, shown, parent);
+    const row = resultRow(conv, `${conv}:n:${id}:result`, { name: call.name, callId: id, round: call.round }, named, view, shown, parent, cutBy(result.diagnostics));
     rows.push(row);
     return [call.use, row];
   }
@@ -1560,7 +1573,7 @@ function createProjector(options: TimelineOptions) {
   function interrupt(call: OpenCall, id: string): TimelineEvent {
     call.done = true;
     const row = make("tool_result", call.conv, `${call.conv}:interrupted:${id}`, {
-      summary: `${label(call.name, call.args)} interrupted`, tool_name: call.name, tool_use_id: id, tool_status: "failed", round: call.round,
+      summary: `${label(call.name, call.args)} interrupted`, tool_name: call.name, tool_use_id: id, tool_status: "failed", interrupted: true, round: call.round,
       parent_tool_use_id: call.use.parent_tool_use_id, seq: call.use.seq,
     });
     const at = rows.indexOf(call.use);

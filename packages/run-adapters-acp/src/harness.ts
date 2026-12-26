@@ -92,6 +92,8 @@ function ownersAgain(dir: string, uid: number | undefined = process.geteuid?.())
 export const SESSION_STREAM = "acp.session";
 /** The run's log line when a resume starts a new agent session because instructions the last one started with were withdrawn. */
 export const SESSION_RESTARTED = "This turn starts a new session of the agent, given the conversation so far as a note: part of the instructions the earlier session started with was withdrawn since, and the agent holds those in its history.";
+/** The run's line when a message starts a new agent session because no copy of the last one holds what was said last. */
+export const SESSION_COPY_BEHIND = "This turn starts a new session of the agent, given the conversation so far as a note: the last copy of the earlier session was not complete.";
 /** One record per session/prompt sent (written just before it): the turns a plan-billed run counts. */
 export const PROMPT_STREAM = "acp.prompt";
 /** Our tools' calls as the MCP server took them (`seen`, before the gate) and as they ended (`answered`). */
@@ -168,6 +170,8 @@ const LAST_WORDS_MS = 5_000;
 /** How long an agent past the plan's limit of tool calls has to end its turn after session/cancel before its process is
  *  ended: past the limit, each moment it goes on is spent on the owner's plan. */
 export const LIMIT_STOP_MS = 3_000;
+/** How long a stopped turn's last copy of the agent's session store may take to reach the log once its drive is halted. */
+export const STOP_COPY_MS = 10_000;
 /** How long a turn's end waits for the calls of ours still running in it to stop, once their signal is aborted
  *  (HOST_CALL_STOP_MS: a paid call reads back what it was charged). */
 export const CALL_STOP_MS = HOST_CALL_STOP_MS;
@@ -292,6 +296,8 @@ interface Runtime {
   agent: AgentProcess;
   mcp: McpServer;
   sessionId: string;
+  /** Whether nothing was asked of the model for the turn this process was started for, by it or before it. */
+  unasked: () => boolean;
   /** A new agent session (no load): an id an earlier call already took is a different call. */
   fresh: boolean;
   /** What the next prompt carries ahead of its own words (the instructions, the context note), once. */
@@ -502,6 +508,15 @@ export function contextNote(state: SessionState): string | undefined {
   ].join("\n");
 }
 
+/** Whether session `last` was sent a message, before the open turn (its own prompts are quoted by the recovery note), that
+ *  no copy of its store was recorded after: loaded, it would go on without it. */
+function copyBehind(state: SessionState, last: string): boolean {
+  const since = openTurn(state)?.since;
+  const opened = journalRecords<{ sessionId?: unknown }>(state, SESSION_STREAM).find((r) => r.data?.sessionId === last);
+  const sent = journalRecords(state, PROMPT_STREAM).filter((r) => (since === undefined || r.at <= since) && r.batch > (opened?.batch ?? -1)).at(-1);
+  return sent !== undefined && !journalRecords(state, STATE_STREAM).some((r) => r.batch > sent.batch);
+}
+
 /** The ACP harness. `control` is told of each drive call's stop hook while it runs. */
 export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveControl | undefined) => void) {
   const log = options.log ?? (() => {});
@@ -557,6 +572,16 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     const status = agent.ended() ?? "its end is not known yet";
     log("acp: the agent ended by itself", { status });
     return hushed ? `${status}; what it printed is kept nowhere on this run` : lastWords(agent.stderrTail()) || lastWords(message(error)) || "it said nothing";
+  };
+
+  /** The failure of an agent that ended by itself during `what`. Where nothing was asked of its model (`unasked`) the
+   *  person is told that plainly, and the log has the code and what the agent said. One whose end is not seen, or that
+   *  never ran (its launch leaves 126 or 127), is named as it is. */
+  const endedItself = (agent: { stderrTail(): string; ended(): string | undefined }, what: string, error: unknown, unasked: boolean): string => {
+    const why = whyEnded(agent, error);
+    if (!unasked || !/^(?:signal |exit status (?!12[67]$))/.test(agent.ended() ?? "")) return `${ACP_CODES.agentExited}: the agent ended during ${what}: ${why}`;
+    log("acp: the agent ended before any request to its model", { code: ACP_CODES.agentExited, during: what, said: why });
+    return `${recipe.label ?? recipe.id} stopped by itself before it could start. Nothing was sent to the model. Try again.`;
   };
 
   /** Mirror the agent's session store into `journal` (the caller flushes); true once taken. A failure is said and never
@@ -958,20 +983,25 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
   const start = async (ctx: DriveContext, journal: NativeJournal): Promise<Runtime> => {
     const asked = options.asked?.();
     const nothingAsked = () => asked !== undefined && options.asked!() === asked;
+    // A turn that goes on may have asked before, in a process that is gone.
+    const since = openTurn(ctx.state())?.since;
+    const goesOn = since !== undefined && journalRecords(ctx.state(), PROMPT_STREAM).some((r) => r.at > since);
+    const unasked = () => !goesOn && nothingAsked();
     // What a start tells the person is told once, however often it starts.
     const told = new Set<string>();
     const tell = (text: string) => void (told.has(text) || (told.add(text), ctx.live({ type: "notice", text })));
     try {
-      return await startOnce(ctx, journal, tell, nothingAsked);
+      return await startOnce(ctx, journal, tell, unasked, nothingAsked);
     } catch (error) {
       if (!(error instanceof SlowOpening) || !error.gone || !nothingAsked() || ctx.signal.aborted) throw error;
       log("acp: the agent did not open in time; it is started once more", { error: error.message });
-      return await startOnce(ctx, journal, tell);
+      return await startOnce(ctx, journal, tell, unasked);
     }
   };
 
-  /** One start. `another`: whether a start too slow to open has another after it; absent, this is the last. */
-  const startOnce = async (ctx: DriveContext, journal: NativeJournal, tell: (text: string) => void, another?: () => boolean): Promise<Runtime> => {
+  /** One start. `unasked`: whether nothing was asked of the model for this turn yet. `another`: whether a start too slow
+   *  to open has another after it; absent, this is the last. */
+  const startOnce = async (ctx: DriveContext, journal: NativeJournal, tell: (text: string) => void, unasked: () => boolean, another?: () => boolean): Promise<Runtime> => {
     const base = normalize(options.dir);
     if (!isAbsolute(base)) throw new Error("acp: the session directory must be an absolute path");
     if (options.cwd !== undefined && !isAbsolute(options.cwd)) throw new Error("acp: the working directory must be an absolute path");
@@ -1081,7 +1111,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     const stopped = new AbortController();
     const signal = AbortSignal.any([ctx.signal, stopped.signal]);
     const key = randomBytes(32).toString("base64url");
-    const rt = { ctx, loading: false, fresh: true, wiped: false, firstBlocks: [], calls: new CallIds(), others: new Map(), server: serverName, announces: announcesAt(recipe.announces, serverName), counted: new Set(), claimed: new Set(), ownIds: new Set(), kinds: new Map(), effects: new Map(), sessionId: "", mirror: new StateMirror(home, (recipe.state ?? []).map((p) => homePath(p)!), own, records, log, (words) => (rt.current?.ctx ?? ctx).live({ type: "notice", text: words }), STATE_SESSION_BUDGET, STATE_RUN_CEILING, true, lastSession(ctx.state())) } as unknown as Runtime;
+    const rt = { ctx, unasked, loading: false, fresh: true, wiped: false, firstBlocks: [], calls: new CallIds(), others: new Map(), server: serverName, announces: announcesAt(recipe.announces, serverName), counted: new Set(), claimed: new Set(), ownIds: new Set(), kinds: new Map(), effects: new Map(), sessionId: "", mirror: new StateMirror(home, (recipe.state ?? []).map((p) => homePath(p)!), own, records, log, (words) => (rt.current?.ctx ?? ctx).live({ type: "notice", text: words }), STATE_SESSION_BUDGET, STATE_RUN_CEILING, true, lastSession(ctx.state())) } as unknown as Runtime;
     const mcp = await startMcpServer({ tools: listed.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema as Record<string, unknown> })), key, log, call: (name, args, callSignal) => onMcpCall(rt, name, args, callSignal) });
     let proxy: Awaited<ReturnType<NonNullable<AcpHarnessOptions["proxy"]>>> | undefined;
     let agent: AgentProcess | undefined;
@@ -1341,7 +1371,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           await stderrRead(live);
           const named = refusalIn(`${live.stderrTail()}\n${message(error)}`);
           if (named) throw new Error(named);
-          if (!live.alive() || live.connection.signal.aborted) throw new Error(`${ACP_CODES.agentExited}: the agent ended during ${what}: ${whyEnded(live, error)}`);
+          if (!live.alive() || live.connection.signal.aborted) throw new Error(endedItself(live, what, error, unasked()));
           throw new (error instanceof Late ? SlowOpening : Error)(`acp: ${what} failed: ${agentSaid(error)}`);
         });
       const init: InitializeResponse = await ask("initialize", () =>
@@ -1403,7 +1433,13 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       const opens = journalRecords<{ sessionId?: unknown; note?: unknown }>(ctx.state(), SESSION_STREAM).filter((r) => r.data?.sessionId === last);
       const unheard = opens.some((r) => r.data?.note === "owed") && !opens.some((r) => r.data?.note === "heard");
       if (recipe.declares.load && last && !restart && !givenUp && unheard) log("acp: the agent's last session never got the conversation so far; a new one starts with it");
-      if (recipe.declares.load && last && !restart && !givenUp && !unheard) {
+      // A stop or a crash cut the copy after its last message: an agent loads the older one all the same.
+      const behind = recipe.declares.load === true && last !== undefined && !restart && !givenUp && !unheard && !!recipe.state?.length && copyBehind(ctx.state(), last);
+      if (behind) {
+        log("acp: the last copy of the agent's session is older than the last message sent to it; a new one starts with the conversation so far", { sessionId: last });
+        tell(SESSION_COPY_BEHIND);
+      }
+      if (recipe.declares.load && last && !restart && !givenUp && !unheard && !behind) {
         // The agent's history comes back as session/update notifications before the answer: kept off the timeline.
         stillSealed();
         rt.loading = true;
@@ -1544,6 +1580,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     }
     const agent = rt;
     let interrupting = false;
+    /** The last copy of a turn whose stop halts the drive, on its way to the log: the drive's end waits for it. */
+    let copying: Promise<void> | undefined;
     agent.current = cur;
     control?.({
       async interrupt(ms) {
@@ -1554,7 +1592,17 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         // both the agent and our tools let go: none writes through this drive's journal after it.
         turn.stop.abort();
         await agent.agent.connection.agent.notify("session/cancel", { sessionId: agent.sessionId }).catch(() => {});
-        return Promise.race([turn.ended.then(() => true), sleep(ms).then(() => false)]);
+        if (await Promise.race([turn.ended.then(() => true), sleep(ms).then(() => false)])) return true;
+        // The drive is halted next, and writes nothing more but through this window: the copy under way, and one of the
+        // store as it is now, read before the agent's process is ended.
+        journal.checkpointOnClose({ signal: AbortSignal.timeout(STOP_COPY_MS), deadline: Date.now() + STOP_COPY_MS });
+        const taken = mirrorInto(agent, journal) && agent.mirror.settled;
+        const from = Date.now();
+        let kept = false;
+        copying = settledWithin(new Set([journal.flush().then(() => void (kept = taken))]), STOP_COPY_MS).then(() =>
+          log(kept ? "acp: a stopped turn did not end in time; its last copy was kept" : "acp: a stopped turn did not end in time, and its last copy was not kept", { waitedMs: ms, copyMs: Date.now() - from }),
+        );
+        return false;
       },
     });
 
@@ -1652,7 +1700,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         // Why its model gave no whole answer, in our words: the agent's own may be the provider's, and are only logged.
         const unanswered = named === undefined && agent.agent.alive() ? agent.unanswered?.() : undefined;
         if (unanswered !== undefined) log("acp: the turn ended on a request its model did not answer whole", { said: agentSaid(failure) });
-        outcome = { status: "failed", error: named ?? unanswered ?? (agent.agent.alive() && !agent.agent.connection.signal.aborted ? `acp: session/prompt failed: ${agentSaid(failure)}` :`${ACP_CODES.agentExited}: the agent ended during the turn: ${whyEnded(agent.agent, failure)}`) };
+        outcome = { status: "failed", error: named ?? unanswered ?? (agent.agent.alive() && !agent.agent.connection.signal.aborted ? `acp: session/prompt failed: ${agentSaid(failure)}` : endedItself(agent.agent, "the turn", failure, agent.unasked())) };
       } else {
         const reason = answer?.stopReason;
         const nothing = reason === "end_turn" ? agent.nothing?.() : undefined;
@@ -1702,6 +1750,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         if (interrupting || !agent.agent.alive()) return;
       }
     } finally {
+      await copying;
       control?.(undefined);
       if (agent.current === cur) agent.current = undefined;
     }
