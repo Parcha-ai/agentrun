@@ -98,6 +98,21 @@ for (const model of ["openrouter/particle-ai/particle-1", "team/openai/gpt-6.1-s
   });
 }
 
+test("Pi offers and sends GLM 5.4's own levels under the gateway's bare name for it", async (t) => {
+  const gw = await startFauxGateway();
+  t.after(() => gw.close());
+  withEnv(t, { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL_API_KEY: KEY("gateway"), AGENT_MODEL: "glm-5.4" }, NAMES);
+  const { api } = await serve(t, { faux: undefined });
+  const pi = (await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === "pi");
+  const levels = ["low", "high", "max"];
+  assert.deepEqual(pi.effort_levels, levels);
+  assert.deepEqual(pi.model_effort_levels["agent-model/glm-5.4"], levels);
+  assert.equal((await api("POST", "/agents", agent("glm"))).status, 201);
+  assertLevels(await byLevel(api, gw, "glm", 60_000, levels), (body) => body.reasoning?.effort, "reasoning.effort", levels);
+  const refused = await api("POST", "/agents/glm/runs", { input: { content: "Say hi." }, effort: "xhigh" });
+  assert.equal(refused.status, 422, JSON.stringify(refused.body));
+});
+
 test("Pi forwards legacy effort through the gateway even if the picker omits that level", async (t) => {
   const gw = await startFauxGateway();
   t.after(() => gw.close());

@@ -25,9 +25,11 @@ export function nativeEffortLevels(env: NodeJS.ProcessEnv, harness: string, ref?
   if (!gateway && route === OLLAMA_PROVIDER) return [];
   const models = known ??= catalog();
   const lookup = (vendor: string, key: string) => models.getModel(vendor, key) ?? models.getModel(vendor, key.replaceAll(".", "-"));
+  // A bare gateway id names no vendor: the picker's vendors are asked, then Z.AI, whose GLM models a gateway serves
+  // under their own names and the picker does not feature.
   const model = gateway && segments.length
     ? gatewayEffortEntry(id, (vendor, key) => models.getModel(vendor === PLAN_PROVIDER ? "openai" : vendor, key))
-    : gateway ? FEATURED.map(({ vendor }) => lookup(vendor, id)).find(Boolean)
+    : gateway ? [...FEATURED.map(({ vendor }) => vendor), "zai"].map((vendor) => lookup(vendor, id)).find(Boolean)
     : lookup(route === PLAN_PROVIDER ? "openai" : route, segments.join("/"));
   if (!model) return supported && [...supported];
   if (!model.reasoning) return [];
