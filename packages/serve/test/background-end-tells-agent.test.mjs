@@ -1036,12 +1036,14 @@ test("the pinned Codex, idle, a terminal attached: a command that fails starts a
   }
 });
 
-test("the pinned Codex, streaming a long answer with no tool call: an end that comes meanwhile stops nothing, is told once at the turn's end, and every request ends answered", { timeout: 60_000, skip: noCodex }, async (t) => {
+/** The pinned Codex on a scripted model, in a run. `open(n)`: request n's answer streams until the test ends it. `gate.atEnd`:
+ *  called once, to place messages. */
+function streaming(open) {
   const dir = mkdtempSync(join(tmpdir(), "agentrun-codex-background-"));
   const asked = [];
   const sse = (events) => new TextEncoder().encode(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""));
   const usage = { input_tokens: 1_000, input_tokens_details: { cached_tokens: 0 }, output_tokens: 1_000, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 2_000 };
-  const real = codexAdapter({
+  const codex = codexAdapter({
     model: "gpt-test",
     provider: { origin: "https://provider.invalid", credential: () => "k" },
     price: () => 0.002,
@@ -1053,17 +1055,32 @@ test("the pinned Codex, streaming a long answer with no tool call: an end that c
       return new Response(new ReadableStream({ start(stream) {
         let over = false;
         init.signal?.addEventListener("abort", () => { if (!over) { one.cut = over = true; stream.error(new Error("aborted")); } }, { once: true });
-        stream.enqueue(sse([{ type: "response.created", response: { id: `resp_${n}` } }, { type: "response.output_item.added", item: { ...item, content: [] } }, { type: "response.output_text.delta", item_id: item.id, delta: "Ans" }]));
+        stream.enqueue(sse([{ type: "response.created", response: { id: `resp_${n}` } }, { type: "response.output_item.added", item: { ...item, content: [] } }, { type: "response.output_text.delta", item_id: item.id, delta: item.content[0].text }]));
         one.finish = () => { if (!over) { over = true; stream.enqueue(sse([{ type: "response.output_item.done", item }, { type: "response.completed", response: { id: `resp_${n}`, status: "completed", output: [item], usage } }])); stream.close(); } };
-        if (n > 1) one.finish();
+        if (!open(n)) one.finish();
       } }), { status: 200, headers: { "content-type": "text/event-stream" } });
     },
     attach: { linkWaitMs: 20_000 },
   });
+  const gate = { atEnd: undefined };
+  const real = { ...codex, open: (spec, io) => codex.open(spec, { ...io, writer: { ...io.writer, append: async (records, ...rest) => {
+    const now = gate.atEnd;
+    if (now && JSON.stringify(records).includes('"type":"turn"')) {
+      gate.atEnd = undefined;
+      await now();
+    }
+    return io.writer.append(records, ...rest);
+  } } }) };
+  return { real, asked, gate, dir };
+}
+const CODEX_CAP = { cap: () => 100, priced: { ...PRICED, id: "gpt-test", api: "openai-responses" } };
+
+test("the pinned Codex, streaming a long answer with no tool call: an end that comes meanwhile stops nothing, is told once at the turn's end, and every request ends answered", { timeout: 60_000, skip: noCodex }, async (t) => {
+  const { real, asked, dir } = streaming((n) => n === 1);
   const box = computer();
   box.start("1", "bash suite.sh", "");
   armBackground(box.hands);
-  const run = await scenario(t, { box, real, cap: () => 100, priced: { ...PRICED, id: "gpt-test", api: "openai-responses" } });
+  const run = await scenario(t, { box, real, ...CODEX_CAP });
   try {
     await until(() => asked[0]?.finish, "the answer streaming", 30_000);
     box.end("1", 1, "failed\n");
@@ -1083,6 +1100,95 @@ test("the pinned Codex, streaming a long answer with no tool call: an end that c
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/** A run with two waiting messages, the second's answer streaming until the test ends it. `readMs`: how long the run's
+ *  record takes to be read meanwhile. */
+async function twoWaiting(t, place, texts, { commands = false, readMs = 0 } = {}) {
+  const { real, asked, gate, dir } = streaming((n) => n === 1 || n === 3);
+  const box = computer();
+  if (commands) for (const id of ["1", "2"]) box.start(id, `bash ${id}.sh`, "");
+  if (commands) armBackground(box.hands);
+  const run = await scenario(t, { box, real, nobody: true, ...CODEX_CAP });
+  let over = false;
+  void run.ended.then(() => (over = true), () => (over = true));
+  try {
+    await until(() => asked[0]?.finish, "the answer streaming", 30_000);
+    const placed = await place({ run, box, gate });
+    run.readMs = readMs;
+    asked[0].finish();
+    await until(() => asked[2]?.finish, "the second message's answer streaming", 30_000);
+    await quiet(2_500);
+    assert.equal(over, false, "the run waits for it");
+    asked[2].finish();
+    await run.ended;
+    const row = await run.store.runs.get("run-1");
+    assert.equal(row.state, "ended", JSON.stringify(row));
+    const entries = await run.entries();
+    assert.equal(entries.filter((entry) => entry.kind === KINDS.message && entry.data?.role === "model" && entry.data.text).at(-1)?.data.text, "Answer 3.", "the run's last answer is the second message's");
+    assert.equal(entries.some((entry) => entry.kind === KINDS.input && entry.data?.origin?.reason === "continue"), false, "never asked to go on: nothing said its turn had no answer");
+    assert.deepEqual(asked.map((one) => [one.cut, ...texts.map((text) => one.input.split(text).length - 1)]), [[false, 0, 0], [false, 1, 0], [false, 1, 1]], "each given to the model once");
+    assert.deepEqual(entries.filter((entry) => entry.kind === "runner.turn").map((entry) => [entry.data.rule, entry.data.bookedUsd]), [["answered", 0.002], ["answered", 0.002], ["answered", 0.002]], "each request booked once");
+    await placed();
+  } finally {
+    for (const one of asked) one.finish?.();
+    run.readMs = 0;
+    await run.ended.catch(() => undefined);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+for (const readMs of [0, 300]) {
+  test(`the pinned Codex: two commands' ends, each told apart: both are answered (the record read in ${readMs} ms)`, { timeout: 60_000, skip: noCodex }, (t) =>
+    twoWaiting(t, async ({ run, box }) => {
+      box.end("1", 1, "failed\n");
+      await quiet(500);
+      box.end("2", 2, "failed too\n");
+      await quiet(500);
+      return async () => assert.equal((await run.told()).length, 2, "two texts");
+    }, ["Background process 1 ended", "Background process 2 ended"], { commands: true, readMs }));
+}
+
+test("the pinned Codex: a stop while a message waits: no request after it", { timeout: 60_000, skip: noCodex }, async (t) => {
+  const { real, asked, dir } = streaming((n) => n <= 2);
+  const box = computer();
+  box.start("1", "bash one.sh", "");
+  box.start("2", "bash two.sh", "");
+  armBackground(box.hands);
+  const run = await scenario(t, { box, real, nobody: true, ...CODEX_CAP });
+  try {
+    await until(() => asked[0]?.finish, "the answer streaming", 30_000);
+    box.end("1", 1, "failed\n");
+    await quiet(500);
+    box.end("2", 2, "failed too\n");
+    await quiet(500);
+    asked[0].finish();
+    await until(() => asked[1]?.finish, "the first text's answer streaming", 30_000);
+    const { id } = await run.store.command("run-1", { kind: "stop", body: {} });
+    await run.loop.stop({ kind: "command", commandId: id });
+    await run.ended;
+    await quiet(1_000);
+    assert.deepEqual(asked.map((one) => [one.cut, one.input.includes("Background process 2 ended")]), [[false, false], [true, false]], "the second text went nowhere");
+    assert.equal((await run.entries()).filter((entry) => entry.kind === "runner.turn").length, 2, "each request booked once");
+    assert.notEqual((await run.store.runs.get("run-1")).status, "completed");
+  } finally {
+    for (const one of asked) one.finish?.();
+    await run.ended.catch(() => undefined);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the pinned Codex: two waiting messages of a person's: both are taken and answered", { timeout: 60_000, skip: noCodex }, (t) =>
+  twoWaiting(t, async ({ run, gate }) => {
+    const ids = [];
+    const placing = [];
+    for (const text of ["PERSON-ONE", "PERSON-TWO"]) ids.push([(await run.store.command("run-1", { kind: "steer", body: { text } })).id, text]);
+    gate.atEnd = () => { for (const [id, text] of ids) placing.push(run.loop.command({ id, kind: "steer", body: { text } })); };
+    return async () => {
+      assert.deepEqual(await Promise.all(placing), [{ taken: true }, { taken: true }]);
+      const said = (await run.entries()).filter((entry) => entry.kind === KINDS.message && entry.data?.role === "steer").map((entry) => entry.data.text);
+      assert.deepEqual(said, ["PERSON-ONE", "PERSON-TWO"], "each on the record once");
+    };
+  }, ["PERSON-ONE", "PERSON-TWO"]));
 
 // The same rule through the ACP adapter, with its fake agent: that adapter aborts its turn's own signal once the prompt is
 // over, so a call's signal must not say "the caller had gone" after a turn that was answered well.
