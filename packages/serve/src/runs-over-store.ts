@@ -41,6 +41,7 @@ import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { labelsOf } from "./run-labels.js";
 import { DEFAULT_HARNESS, harnessOfBody } from "./harness.js";
 import { hostMemory, neverFits } from "./host.js";
+import { NOT_SET_UP } from "./runnable.js";
 import { uuidv7 } from "./ids.js";
 import { importedAgentId } from "./workspace/disk-import.js";
 import { redacted, redactedOutput, redactedOutputWhole } from "./key-refusal.js";
@@ -515,7 +516,7 @@ async function refuseNeverFits(store: RunsStore, moment: RunMoment, env?: NodeJS
   if (why === undefined) return;
   const state = (await store.runs.get(moment.id))?.state;
   if (state !== "ended" && state !== "stopped") return;
-  throw new ApiError("agent_not_runnable", why, { fields: [{ field: "definition.harness", reason: "not_set_up", message: why }], details: { unbound: [], missing: {}, harness } });
+  throw new ApiError("agent_not_runnable", why, { fields: [{ field: "definition.harness", reason: NOT_SET_UP, message: why }], details: { unbound: [], missing: {}, harness } });
 }
 
 /** A steer command row, as message() writes it. */

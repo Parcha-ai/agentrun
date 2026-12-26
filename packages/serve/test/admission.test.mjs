@@ -177,6 +177,11 @@ test("after a restart on a host whose memory never holds a run's harness: a stop
   });
   const refused = await api("POST", `/runs/${stopped}/messages`, { content: "go on" });
   assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.message, refused.body.error?.details], [409, "agent_not_runnable", why, { unbound: [], missing: {}, harness: "claude-agent" }], JSON.stringify(refused.body));
+  // The whole error is the one a start gets on this host, its fields' reasons too: a client reads one refusal, not two.
+  const start = await api("POST", "/agents/big/runs", { input: { content: "hi" } });
+  const { request_id: _start, ...asStarted } = start.body.error;
+  const { request_id: _message, ...asSent } = refused.body.error;
+  assert.deepEqual(asSent, asStarted);
   assert.deepEqual([(await api("GET", `/runs/${stopped}`)).body.status, (await api("GET", `/runs/${stopped}`)).body.state], ["input_required", "idle"]);
 });
 
