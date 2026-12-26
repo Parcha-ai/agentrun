@@ -26,7 +26,7 @@ import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionIO, type SessionSpec } from "@parcha/agentrun-kernel";
 import { backgroundWatched, exitCodeOf } from "@parcha/agentrun-kernel/kernel";
-import { modelWire, routed } from "../wires.js";
+import { modelWire, routed, wireOf } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { CLI_UNCONFINED, strictProcesses } from "../process-confinement.js";
 import { servesOthers } from "../serves-others.js";
@@ -50,7 +50,7 @@ import { secretsShown } from "../learning.js";
 import { systemPrompt } from "./system-prompt.js";
 import { laidOf, layLearningSeed } from "./learning-seed.js";
 import { learningEndOfRun, roomReadsOf, spentBesideOf } from "./learning-end.js";
-import { gatewayBaseCeiling, type ModelRef, type PinnedModel, runModels, type Tier, wireModels } from "../model.js";
+import { catalogPrices, gatewayBaseCeiling, MODEL_PROVIDER, type ModelRef, type PinnedModel, runModels, type Tier, vendorWindow, windowUnderTier, wireModels } from "../model.js";
 import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
 import { OLLAMA_PROVIDER } from "../ollama-provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
@@ -241,10 +241,18 @@ function routeChargerOf(wire: HarnessWire, env: NodeJS.ProcessEnv, model: ModelR
 
 /** The context window of the run's model (modelsOf), in tokens, from its catalog entry, or the entry that bills it (its
  *  entry's priceModel) where the chosen one is not listed: the session's window (SessionSpec.contextWindow), which the
- *  kernel's tool bridge holds each result to its share of. Undefined where neither names one: the host's bound alone. */
-function chosenWindow(entry: HarnessEntry, env: NodeJS.ProcessEnv, chosen: Awaited<ReturnType<typeof modelsOf>>): number | undefined {
-  const windowOf = (ref: ModelRef) => (chosen.models.getModel(ref.provider, ref.modelId) as { contextWindow?: unknown } | undefined)?.contextWindow;
-  const window = windowOf(chosen.model) ?? windowOf(entry.priceModel(env, chosen.model));
+ *  kernel's tool bridge holds each result to its share of. For a harness that summarises at a window of its own
+ *  (AdapterFacts.vendorWindow) it is the vendor's, on the gateway too, and never past the input where the model's price
+ *  first rises. Undefined where neither names one: the host's bound alone. */
+async function chosenWindow(entry: HarnessEntry, env: NodeJS.ProcessEnv, chosen: Awaited<ReturnType<typeof modelsOf>>): Promise<number | undefined> {
+  const { model } = chosen;
+  const own = entry.facts?.vendorWindow ? wireOf(entry.facts.wire)?.vendor : undefined;
+  const windowOf = (ref: ModelRef) => {
+    const listed = chosen.models.getModel(ref.provider, ref.modelId) as Parameters<typeof windowUnderTier>[0];
+    return own ? windowUnderTier(listed) : listed?.contextWindow;
+  };
+  const vendors = own && model.provider === MODEL_PROVIDER ? vendorWindow(await catalogPrices(), model.modelId, own) : undefined;
+  const window = vendors ?? windowOf(model) ?? windowOf(entry.priceModel(env, model));
   return typeof window === "number" && Number.isFinite(window) && window > 0 ? window : undefined;
 }
 
@@ -995,7 +1003,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // key for its model, and a key saved since runs a new run, never this one.
   const chosen = heldRefusal !== undefined ? heldChoice(body.model) : await modelsOf(entry, env, modelAskOf(launch.model, body.model));
   // A held run starts no model, so it has no window to hold results to.
-  const window = heldRefusal === undefined ? chosenWindow(entry, env, chosen) : undefined;
+  const window = heldRefusal === undefined ? await chosenWindow(entry, env, chosen) : undefined;
   if (heldRefusal === undefined) {
     await planBeforeRun(env, chosen.model);
     // On its host's login: one ask before the run, so a host that refuses (or answers nothing, or an envelope that does

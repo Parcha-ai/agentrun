@@ -192,9 +192,10 @@ test("a Claude pane of an agent with its own MCP server: the driver hands it on,
   assert.deepEqual(claudeJailed({ binary: process.execPath, home, cwd: "/srv/data/pane-workspace", dir: "/srv/data/pane/1/private", mcp }).connect, [4100], "its port, once");
 });
 
-test("a Claude pane summarises at the model's own context window, and a model that is not Claude at 200K", () => {
-  for (const model of ["claude-opus-5-6", "claude-haiku-4-5", "anthropic/claude-sonnet-5.5"]) assert.deepEqual(claudeCompactEnv(model), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "1000000" }, model);
+test("a Claude pane summarises at 400K tokens, a model that is not Claude at 200K, and neither past a price step", () => {
+  for (const model of ["claude-opus-5-6", "claude-haiku-4-5", "anthropic/claude-sonnet-5.5"]) assert.deepEqual(claudeCompactEnv(model), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "400000" }, model);
   for (const model of ["moonshotai/kimi-k3", "z-ai/glm-5", "not-claude-1"]) assert.deepEqual(claudeCompactEnv(model), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "200000" }, model);
+  assert.deepEqual(claudeCompactEnv("claude-haiku-5-5", { tiers: [{ inputTokensAbove: 100_000 }] }), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "100000" });
 });
 
 // The pinned CLI reads OpenRouter's "anthropic/claude-opus-5.5" as its Opus 5 entry (the dot ends its match): its
@@ -405,9 +406,9 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   // PWD is node-pty's, the terminal's working folder (`cwd`).
   const given = /^(PATH|PWD|HOME|LANG|SHELL|TMPDIR|TERM|COLORTERM|ANTHROPIC_[A-Z_]+|CLAUDE_[A-Z_]+|DISABLE_[A-Z_]+|ENABLE_TOOL_SEARCH|MCP_TOOL_TIMEOUT|AGENTRUN_PANE_[A-Z_]+)$/;
   assert.deepEqual(names.filter((name) => !given.test(name)), [], `only the setup's names: ${names.join(" ")}`);
-  // What the pinned CLI would do otherwise: summarise a 1M model's conversation at 400K, ask for its thinking as progress
-  // updates, run an MCP call as a task, and run the shell's start-up files before a command is approved.
-  for (const entry of ["CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000", "CLAUDE_CODE_THINKING_DISPLAY_UPDATES=0", "CLAUDE_CODE_DISABLE_MCP_TASKS=1", "CLAUDE_CODE_DISABLE_SHELL_HEAD_START=1"]) assert.ok(environ.includes(entry), entry);
+  // Where it summarises (claudeCompactEnv), and what the pinned CLI would do otherwise: ask for its thinking as progress updates, run an MCP call as a task, and run
+  // the shell's start-up files before a command is approved.
+  for (const entry of ["CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000", "CLAUDE_CODE_THINKING_DISPLAY_UPDATES=0", "CLAUDE_CODE_DISABLE_MCP_TASKS=1", "CLAUDE_CODE_DISABLE_SHELL_HEAD_START=1"]) assert.ok(environ.includes(entry), entry);
   // Its Bash's prefix: one program beneath a path the jail lets the CLI read and execute, and beneath none it may write
   // (its home, its working folder, the private folder), which are never executable where the jail holds.
   const prefix = environ.find((entry) => entry.startsWith("CLAUDE_CODE_SHELL_PREFIX="))?.slice("CLAUDE_CODE_SHELL_PREFIX=".length) ?? "";
