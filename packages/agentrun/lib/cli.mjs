@@ -631,10 +631,9 @@ async function messageAndWait(client, req, runId, timeout) {
   const mark = await timelineMark(client, runId, deadline);
   if (mark.code !== undefined) return mark.code;
   if (mark.late) return client.io.stderr.write(`The run's timeline was not read within ${timeout / 1000} s; the message was not sent.\n`), 1;
-  const bound = timeout === undefined ? REQUEST_MS : Math.max(1, deadline - Date.now());
-  const sent = await request(client, { ...req, signal: AbortSignal.timeout(timerMs(bound)) });
+  const sent = await sendMessage(client, req, runId, { deadline, answerMs: timeout === undefined ? REQUEST_MS : Infinity });
   if (sent.late) {
-    const said = `The server did not answer the message within ${bound / 1000} s; it may have taken it: look for it with \`agentrun runs timeline ${runId}\`.`;
+    const said = `The server did not answer the message within ${sent.bound / 1000} s; it may have taken it: look for it with \`agentrun runs timeline ${runId}\`.`;
     if (timeout === undefined) throw new Exit(3, said);
     return client.io.stderr.write(`${said}\n`), 1;
   }
@@ -642,10 +641,66 @@ async function messageAndWait(client, req, runId, timeout) {
   const message = jsonOf(sent.bytes)?.value?.message_id;
   // A retry under the same Idempotency-Key that the server answered with the first send's 202: that message went before
   // this command read the timeline, so its row may be in the mark already. It is waited for as runs wait --message waits,
-  // but for a run that already ended: its read may say that the message's turn is over (waitRun `replayed`).
-  const replayed = sent.response.headers.get("idempotent-replayed") === "true";
+  // but for a run that already ended: its read may say that the message's turn is over (waitRun `replayed`). Under a key
+  // made for this command, a replayed answer is this command's own message, sent after the mark: the mark holds.
+  const replayed = !sent.ownKey && sent.response.headers.get("idempotent-replayed") === "true";
   if (replayed) client.io.stderr.write(`The server answered this --idempotency-key with the message sent before (Idempotent-Replayed): waiting for its turn as \`agentrun runs wait ${runId} --message\` does.\n`);
   return waitRun(client, runId, timeout === undefined ? undefined : Math.max(1, deadline - Date.now()), { message: messageIdOk(message) ? message : undefined, mark: replayed ? undefined : mark.value, replayed });
+}
+
+/** How long `runs message` goes on sending a refused message again, from its first try: as long as a request with a key
+ *  waits for a server that restarts. */
+const MESSAGE_MS = RESTART_BUDGET_MS;
+
+/** The message of `runs message`, sent until the server takes it: `{ response, bytes, ownKey }` (`ownKey`: its key was
+ *  made here), `{ code }` once it was refused
+ *  (its error on stderr), or `{ late: true, bound }` once a try had no answer within `bound` ms (`answerMs`, or what is
+ *  left to `deadline`; neither given, a try is not cut). It goes by the start's rules (startAndWait): a refusal to send
+ *  again (retryAfterOf) or a connection closed before the answer (CLOSED_MID_ANSWER) is sent again after the backoff,
+ *  never under the wait the refusal names, with the same body and Idempotency-Key (the one given, else one made here),
+ *  so the run gets the message once. No key is made for a message for a trigger's firing, which the firing keys, nor for
+ *  one that only asks what an earlier message under the caller's key became (`resolve_only`). No try is sent past
+ *  MESSAGE_MS or `deadline`: a wait that would end there is not begun, and the last refusal is the answer. */
+async function sendMessage(client, req, runId, { deadline = Infinity, answerMs = Infinity } = {}) {
+  const { io } = client;
+  const began = Date.now();
+  const until = Math.min(began + MESSAGE_MS, deadline);
+  const asked = req.body === undefined ? undefined : jsonOf(req.body)?.value;
+  const ownKey = req.headers[IDEMPOTENCY_KEY] === undefined && asked?.trigger_firing === undefined && asked?.resolve_only === undefined;
+  const key = ownKey ? randomUUID() : req.headers[IDEMPOTENCY_KEY];
+  const headers = key === undefined ? req.headers : { ...req.headers, [IDEMPOTENCY_KEY]: key };
+  const again = `look for it with \`agentrun runs timeline ${runId}\`, or send it again ${key === undefined ? "with the same body" : `with --idempotency-key ${key}`} so that the run gets it once.`;
+  let reached = false;
+  // A connection closed before its answer, or a gateway's 5xx: the run may hold the message, so a refusal after it is not
+  // the whole answer.
+  let unanswered = false;
+  const refusedNow = (code) => {
+    if (unanswered) io.stderr.write(`A try had no answer from the server, so the run may have the message already: ${again}\n`);
+    return { code };
+  };
+  for (let tries = 1; ; tries++) {
+    const bound = Math.min(answerMs, Math.max(1, deadline - Date.now()));
+    const sent = await request(client, { ...req, headers, retryable: true, signal: bound === Infinity ? undefined : AbortSignal.timeout(timerMs(bound)) });
+    if (sent.late) return { late: true, bound };
+    const spent = () => `${tries} tries in ${Math.round((Date.now() - began) / 1000)} s; the run may have the message already: ${again}`;
+    // Only the cause's code: a fetch error's message can quote a header, the token's among them.
+    const cause = sent.dropped && (sent.dropped.cause?.code ?? sent.dropped.name);
+    if (sent.dropped && !CLOSED_MID_ANSWER.has(cause)) {
+      if (!reached) throw client.unreachable(sent.dropped);
+      throw new Exit(3, `The message could not be sent again (${cause}), ${spent()}`);
+    }
+    if (!sent.dropped && sent.retryAfterMs === undefined) return sent.code === undefined ? { ...sent, ownKey } : refusedNow(sent.code);
+    reached = true;
+    unanswered ||= sent.dropped !== undefined || reasonOf(sent.bytes) === "gateway_error";
+    const wait = backoff(tries, sent.retryAfterMs);
+    if (Date.now() + wait >= until) {
+      if (sent.dropped) throw new Exit(3, `The connection closed before the server answered the message (${cause}), ${spent()}`);
+      return refusedNow(client.refused(sent.response, sent.bytes));
+    }
+    const why = sent.dropped ? `The connection closed before the server answered the message (${cause})` : `The server has not taken the message yet (${sent.response.status} ${reasonOf(sent.bytes)})`;
+    io.stderr.write(`${why}; sending it again in ${wait / 1000} s with the same ${key === undefined ? "body" : "Idempotency-Key"}.\n`);
+    await pause(wait);
+  }
 }
 
 const parse = (argv, options) => {
@@ -789,6 +844,10 @@ async function command(entry, argv, env, io) {
   if (entry.operationId === "listWorkspaceDiskFiles") return diskListed(client, req);
   if (!waits && starting) return keyedStart(client, req);
   if (!waits && entry.operationId === "applyTemplate") return appliedTemplate(client, req, values, args[0]);
+  if (!waits && entry.operationId === "sendMessage") {
+    const sent = await sendMessage(client, req, args[0]);
+    return sent.code ?? printed(client, req, sent.response, sent.bytes);
+  }
   if (!waits) {
     const code = await send(client, req);
     // Whoever reads the answer (a person, or a coding agent running this) is told whose text it holds, on a pipe too.
