@@ -596,6 +596,7 @@
         "Features.harness_keys",
         "Features.mcp_client",
         "Features.tool_permissions",
+        "Features.sealed_computer_calls",
         "Features.push_devices",
         "Features.webhooks",
         "Features.workspaces",
@@ -9452,6 +9453,13 @@
                     "type": "object",
                     "additionalProperties": true,
                     "description": "The method's params. Absent: {}."
+                  },
+                  "sealed_as": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "pattern": "^[!-~]{1,200}$",
+                    "description": "A name for this call, in printable ASCII with no space. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call."
                   }
                 }
               }
@@ -16138,6 +16146,13 @@
                     "type": "object",
                     "additionalProperties": true,
                     "description": "The method's params. Absent: {}."
+                  },
+                  "sealed_as": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "pattern": "^[!-~]{1,200}$",
+                    "description": "A name for this call, in printable ASCII with no space. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call."
                   }
                 }
               }
@@ -66160,6 +66175,11 @@
             "type": "boolean",
             "description": "Whether a tool setting may carry a permission (allow, ask, deny), which the tool gate holds every tool call to.",
             "x-agentrun-serve": "providers/1"
+          },
+          "sealed_computer_calls": {
+            "type": "boolean",
+            "description": "Whether a held computer's call and a run's own take `sealed_as`, so that the call's params are stored sealed until its runner opens them. Absent on an earlier server, which refuses the field.",
+            "x-agentrun-serve": "sealedcalls/1"
           },
           "push_devices": {
             "type": "boolean",

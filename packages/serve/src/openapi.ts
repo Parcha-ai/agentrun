@@ -47,7 +47,7 @@ import { MEDIA_FAILED, MEDIA_MAX_CALLS } from "./runner/media-failure.js";
 import { TAKE_OVER_MINUTES } from "./computer-routes.js";
 import { VIEWER_CREDENTIAL_MS } from "./viewer-credential.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
-import { CALL_GRACE_MS, CALL_MAX_MS, CALL_MS, CHANNEL_METHODS } from "./computer-channel.js";
+import { CALL_GRACE_MS, CALL_MAX_MS, CALL_MS, CHANNEL_METHODS, SEALED_AS_MAX, SEALED_AS_PATTERN } from "./computer-channel.js";
 import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
 import { CAPACITY_REASON, RATE_LIMITED_REASON, START_REFUSED_REASON, UNREACHED_REASON } from "./computer-capacity.js";
 import { ANSWER_CUT_REASONS, CAP_CUT, OUTPUT_LIMIT } from "./runner/loop-contract.js";
@@ -1770,7 +1770,7 @@ const AGENT_ARCHIL_VIEW = closed({
 const COMPUTER_MARK = { "x-agentrun-serve": "computer/1" };
 /** A computer protocol call's body and its answer: a run's computer's (POST /runs/{run_id}/computer/call) and a held
  *  computer's (POST /computers/held/{id}/call), one handler. */
-const COMPUTER_CALL_BODY = closedWith({ method: { enum: [...CHANNEL_METHODS], description: "The protocol method." } }, { params: { type: "object", additionalProperties: true, description: "The method's params. Absent: {}." } });
+const COMPUTER_CALL_BODY = closedWith({ method: { enum: [...CHANNEL_METHODS], description: "The protocol method." } }, { params: { type: "object", additionalProperties: true, description: "The method's params. Absent: {}." }, sealed_as: { type: "string", minLength: 1, maxLength: SEALED_AS_MAX, pattern: SEALED_AS_PATTERN, description: "A name for this call, in printable ASCII with no space. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call." } });
 const COMPUTER_CALL_ANSWER = {
   oneOf: [
     closed({ ok: { const: true }, value: { description: "The method's result." } }),
@@ -6790,6 +6790,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "mcpservers/1",
     },
     tool_permissions: { type: "boolean", description: "Whether a tool setting may carry a permission (allow, ask, deny), which the tool gate holds every tool call to.", "x-agentrun-serve": "providers/1" },
+    sealed_computer_calls: { type: "boolean", description: "Whether a held computer's call and a run's own take `sealed_as`, so that the call's params are stored sealed until its runner opens them. Absent on an earlier server, which refuses the field.", "x-agentrun-serve": "sealedcalls/1" },
     push_devices: { type: "boolean", description: "Whether this server pushes a waiting question to the phones registered at /push/devices/{device_id}: true when it was started with AGENTRUN_PUSH_DEVICES=1. Absent on an earlier server, which has no such route.", "x-agentrun-serve": "pushdevices/1" },
     webhooks: {
       type: "object", additionalProperties: false, required: ["routes", "events", "signing", "at_rest"],

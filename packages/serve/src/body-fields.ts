@@ -61,11 +61,11 @@ export const BODY_FIELDS = {
   handBackRunComputer: ["outcome"],
   createRunComputerViewer: NONE,
   startRun: NONE,
-  callRunComputer: ["method", "params"],
+  callRunComputer: ["method", "params", "sealed_as"],
   releaseRunComputer: NONE,
   // A held computer's start (computers-held.ts startAsk) and its call (POST /runs/{run_id}/computer/call's handler).
   startHeldComputer: ["kind", "provider", "needs", "prefer", "region", "hold_minutes", "wait", "name", "limits"],
-  callHeldComputer: ["method", "params"],
+  callHeldComputer: ["method", "params", "sealed_as"],
   // A command in the background on a held computer (computer-exec.ts execParams).
   execHeldComputer: ["argv", "cwd", "env"],
   // A port of a held computer through its provider's tunnel (computer-ports.ts portOf).
