@@ -25,7 +25,7 @@ import { acpAdapter, type AcpAdapterOptions } from "./adapter.js";
 import { MCP_SERVER } from "./calls.js";
 import { recipeFile } from "./goose.js";
 import { MUSE_CONTEXT_LIMIT, museProxy, type MuseProxyOptions } from "./host/muse-proxy.js";
-import { STEP_ENDS, STEP_FAILED_CODE } from "./host/failing-step.js";
+import { STEP_ENDS } from "./host/failing-step.js";
 import { MUSE_MODELS } from "./muse-facts.js";
 import { MUSE_PIN, pinnedRelease, unpinned, verifyPinnedBinary, verifyPinnedBinaryAsync } from "./pinned-binary.js";
 import { recipeProblems, type AcpRecipe } from "./recipe.js";
@@ -73,7 +73,7 @@ export function museRecipe(options: MuseRecipeOptions): AcpRecipe {
   if (named.length) throw new Error(`acp: the Muse recipe file names ${named.join(", ")}, which the proxy sets`);
   if (file.ownTools !== "refused" || file.work !== "fresh" || file.quirks?.workMarker !== ".git") throw new Error('acp: the Muse recipe file must refuse Muse\'s own tools (ownTools "refused") and start it in a fresh folder that ends its walk up (work "fresh", quirks.workMarker ".git")');
   // The turn its proxy ends for a step that kept failing (failingStep) says so in our words alone, without Muse's around them.
-  const recipe: AcpRecipe = { ...file, command: options.command, refusals: [...(file.refusals ?? []), ...[...STEP_ENDS].map((words) => ({ says: words, code: STEP_FAILED_CODE, words }))] };
+  const recipe: AcpRecipe = { ...file, command: options.command, refusals: [...(file.refusals ?? []), ...[...STEP_ENDS].map(([words, code]) => ({ says: words, code, words }))] };
   const problems = recipeProblems(recipe);
   if (problems.length) throw new Error(`acp: the Muse recipe cannot run: ${problems.join("; ")}`);
   return recipe;

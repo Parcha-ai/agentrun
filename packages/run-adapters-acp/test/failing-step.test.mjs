@@ -2,7 +2,8 @@
 // tries fail.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AGY_STEPS, failingStep, GROK_STEPS, MUSE_STEPS, saysNotAnswering, STEP_BROKE_OFF, STEP_BROKE_ONCE, STEP_CALLS_UNREAD, STEP_FAILED, STEP_FAILED_CODE, STEP_LIMIT, STEP_LIMIT_CODE, STEP_TRIES_MOST, STEP_TURNED_AWAY, STEP_WAITING, stepRefused } from '@parcha/agentrun-harness-acp';
+import { AGY_STEPS, failingStep, GROK_STEPS, MUSE_STEPS, museRecipe, recipeFile, saysNotAnswering, STEP_BROKE_OFF, STEP_BROKE_ONCE, STEP_CALLS_UNREAD, STEP_FAILED, STEP_FAILED_CODE, STEP_FAILING_MS, STEP_LIMIT, STEP_LIMIT_CODE, STEP_TRIES_MOST, STEP_TURNED_AWAY, STEP_WAITING, stepRefused } from '@parcha/agentrun-harness-acp';
+import { fakeRecipe, openSession, scratch } from './helpers.mjs';
 
 const APIS = {
   Muse: { api: MUSE_STEPS, stepOf: (say) => ({ stream: true, input: [{ say }] }), aside: { stream: false, input: [] }, whole: 'data: {"type":"response.output_text.delta","delta":"x"}\n\nevent: response.completed\ndata: {}\n\n' },
@@ -268,7 +269,34 @@ for (const [name, text] of Object.entries(CUT)) {
     const at = ruled(name);
     for (let n = 1; n < STEP_TRIES_MOST; n++) await at.ask('A', cut);
     await at.ask('A', () => new Response(breaking('data: half\n\n')));
+    // A process lost while this one was under way knew of the four before it.
+    assert.deepEqual(at.kept.slice(-2), [{ tries: STEP_TRIES_MOST, limit: true }, { tries: STEP_TRIES_MOST }]);
     assert.equal(await at.ask('A', cut), STEP_FAILED);
     assert.ok(saysNotAnswering(at.steps.failed()));
   });
+}
+
+// Muse says the refusal's words in its own error, which its recipe reads; Grok's error says nothing of them.
+const RECIPES = { Muse: museRecipe({ command: '/muse', model: 'muse-spark-1.3' }), Grok: recipeFile('grok') };
+for (const [name, { refusals = [] }] of Object.entries(RECIPES)) {
+  for (const [ending, answer, code, words] of [
+    ['cut at its output limit', () => new Response(pieces(CUT[name])), STEP_LIMIT_CODE, STEP_LIMIT],
+    ['of a failing service', error(503), STEP_FAILED_CODE, STEP_FAILED],
+    ['with incomplete calls', undefined, STEP_FAILED_CODE, STEP_CALLS_UNREAD],
+  ]) {
+    test(`${name}'s turn ends in its rule's own code and words, its last answers ${ending}`, async (t) => {
+      const at = ruled(name);
+      const unread = () => (at.steps.call(false), new Response(pieces(APIS[name].whole)));
+      for (let n = 0; n < STEP_TRIES_MOST; n++) await at.ask('A', answer ?? unread);
+      at.clock.at += STEP_FAILING_MS;
+      const said = await at.ask('A', answer ?? unread);
+      assert.equal(said, words);
+      const recipe = fakeRecipe(scratch(), { script: [{ fail: name === 'Muse' ? `API error 402: ${said}` : 'the turn failed' }] }, { refusals, billing: { kind: 'proxy' } });
+      const { session } = await openSession(t, recipe, { options: { proxy: async () => ({ env: {}, close: async () => {}, failed: at.steps.failed }) } });
+      await session.send('go');
+      const end = await session.turnEnd();
+      assert.deepEqual([end.status, end.error], ['failed', `${code}: ${words}`]);
+      assert.equal(saysNotAnswering(end.error), code === STEP_FAILED_CODE);
+    });
+  }
 }

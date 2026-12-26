@@ -94,7 +94,7 @@
 // command or a daemon is; said as {type: "spawned", command}; `spawnOwnGroup` starts it in a session of its own,
 // `spawnArgv0` names its first argument, `spawnEnv` ({NAME: value}) adds to the environment it inherits;)
 // A script step {hang: true} is a model that never answers (until a cancel the agent heeds). A step {lastWords, afterMs}
-// closes the agent's stdout, says `lastWords` on stderr `afterMs` later (default 300), then exits 1.
+// closes the agent's stdout, says `lastWords` on stderr `afterMs` later (default 300), then exits 1. A step {fail} answers the prompt with an error in those words, the agent alive.
 // The step the model takes is the number it took before: its session's history (calls, native calls, answers), plus the
 // calls a recovery or context note names that its history does not hold, as a resumed model reads its conversation.
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -497,6 +497,7 @@ async function takeTurn(client, session, prompt, signal) {
       said({ type: "die" });
       process.kill(process.pid, "SIGKILL");
     }
+    if ("fail" in s) throw RequestError.internalError(undefined, s.fail);
     if ("lastWords" in s) {
       // Its stdout closed first, its last words on stderr `afterMs` later, then exit 1: an agent whose connection ends
       // before its stderr does, as a dying process's pipes can be read in either order.

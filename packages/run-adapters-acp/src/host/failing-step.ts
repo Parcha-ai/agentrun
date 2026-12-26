@@ -69,8 +69,8 @@ const neverSent = (error: unknown): boolean => {
 /** What a turn ends in when its model's calls kept arriving so that none could be run (StepApi.unread). */
 export const STEP_CALLS_UNREAD = "The model kept sending an incomplete tool call. None of these calls was run. Try again in a few minutes.";
 
-/** The words a step's next try is refused in, unsent: each ends the agent's turn alone, never the run. */
-export const STEP_ENDS: ReadonlySet<string> = new Set([STEP_FAILED, STEP_CALLS_UNREAD, STEP_LIMIT]);
+/** The words a step's next try is refused in, unsent, each with the turn's code: they end the agent's turn alone, never the run. */
+export const STEP_ENDS: ReadonlyMap<string, string> = new Map([[STEP_FAILED, STEP_FAILED_CODE], [STEP_CALLS_UNREAD, STEP_FAILED_CODE], [STEP_LIMIT, STEP_LIMIT_CODE]]);
 
 /** The characters kept of a piece's end, so an end cut across two pieces is read. */
 const CARRY = 64;
@@ -192,7 +192,7 @@ export function failingStep(options: FailingStepOptions): FailingStep {
     noted = count;
     told?.tries?.(count);
   };
-  const of = (tries: number): StepTries => ({ tries, ...(unread && { unread }) });
+  const of = (tries: number): StepTries => ({ tries, ...(unread && { unread }), ...(limit && { limit }) });
   const tally = () => {
     if (ended === undefined) return;
     next = calls.unread && !calls.whole ? { tries: ended + 1, unread: true } : { tries: empty ? ended + 1 : 0, ...(empty && cut && { limit: true }) };
@@ -245,7 +245,7 @@ export function failingStep(options: FailingStepOptions): FailingStep {
       final: (words: string | undefined) => once(() => (quiet(), (why = words))),
     };
   };
-  const named = (words: string) => `${words === STEP_LIMIT ? STEP_LIMIT_CODE : STEP_FAILED_CODE}: ${words}`;
+  const named = (words: string) => `${STEP_ENDS.get(words) ?? STEP_FAILED_CODE}: ${words}`;
   /** Why a step is not over whose `tries`th paid answer broke off or held nothing. */
   const broken = (tries: number) => named(tries > 1 ? STEP_BROKE_OFF : STEP_BROKE_ONCE);
   /** `body`'s pieces as they come, its end counted. One its client left was paid as one that broke off is. */
