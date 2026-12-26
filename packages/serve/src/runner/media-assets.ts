@@ -4,10 +4,9 @@ import { createHash, randomUUID } from "node:crypto";
 import type { JsonValue } from "@parcha/agentrun-kernel";
 import { canonicalArgs } from "../approval-card.js";
 import { FAL_REQUEST_MS, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
-import { onFalMedia } from "../fal-price.js";
+import { falStorageUpload } from "../fal-workspace-input.js";
 import { FETCH_USER_AGENT } from "../fetch-user-agent.js";
 import { extensionOf } from "../file-types.js";
-import { gatewayBase } from "../provider.js";
 import { saveOnce } from "../save-once.js";
 import { SAVE_MAX_BYTES, SAVE_TIMEOUT_MS, SERVER_SLOTS, savePath, typeFor } from "../web-save.js";
 import { relativePath } from "../workspace/paths.js";
@@ -29,7 +28,6 @@ type Dependencies = Pick<FalJobDeps, "work" | "key" | "base" | "guard" | "fetch"
 };
 
 const INPUT_MAX = 50 * 1024 * 1024;
-const REPLY_MAX = 16 * 1024;
 const hash = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex");
 const handle = ({ ref, bytes, mime }: MediaPin): MediaAsset => ({ ref, bytes, mime });
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -71,40 +69,8 @@ function mediaType(bytes: Uint8Array, declared: string): string {
   throw new Error("Unrecognized media or mismatched content type.");
 }
 
-async function transfer(deps: Dependencies, pin: MediaPin, bytes: Uint8Array): Promise<string> {
-  const key = deps.key?.();
-  if (!key || !deps.base || deps.route === "direct") throw new Error("Media upload requires a model gateway and run key.");
-  const body = new FormData();
-  body.append("file", new Blob([Uint8Array.from(bytes)], { type: pin.mime }), "file." + extensionOf(pin.mime));
-  const signal = AbortSignal.any([deps.signal, AbortSignal.timeout(FAL_REQUEST_MS)]);
-  try {
-    const response = await (deps.fetch ?? fetch)(gatewayBase("model gateway", deps.base) + "/grep/fal/upload", {
-      method: "POST", body, headers: { authorization: "Bearer " + key }, redirect: "error", signal,
-    });
-    if (!response.ok || response.redirected || !response.body || Number(response.headers.get("content-length")) > REPLY_MAX) {
-      await response.body?.cancel();
-      throw new Error();
-    }
-    const reader = response.body.getReader();
-    const chunks = [];
-    let size = 0;
-    for (;;) {
-      const part = await reader.read();
-      if (part.done) break;
-      size += part.value.byteLength;
-      if (size > REPLY_MAX) {
-        await reader.cancel();
-        throw new Error();
-      }
-      chunks.push(part.value);
-    }
-    const reply = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    const url = onFalMedia(reply.url);
-    if (url && https(url) && reply.size_bytes === pin.bytes && reply.content_type === pin.mime) return url;
-  } catch {
-    deps.signal.throwIfAborted();
-  }
-  throw new Error("Media upload failed or returned an invalid receipt.");
+function transfer(deps: Dependencies, pin: MediaPin, bytes: Uint8Array): Promise<string> {
+  return falStorageUpload(deps, bytes, pin.mime, FAL_REQUEST_MS, pin.bytes);
 }
 
 const link = /\/\/|(?:https?|data|blob|file):|fal\.media\b/i;
