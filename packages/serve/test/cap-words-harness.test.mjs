@@ -67,6 +67,7 @@ const AGENTS = {
 async function serverOf(t, agent, { rates, capUsd, step, within = 60_000 }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-cap-words-"));
   const steps = [];
+  const logs = [];
   const costOf = (_model, usage) => (usage.input * rates.input + usage.output * rates.output) / 1e6;
   const origin = await agent.origin({ usage: agent.usage, step: (body) => (agent.isStep(body) ? (steps.push(JSON.stringify(body)), step(body, steps.length)) : { text: "ASIDE" }) });
   const clock = { skewMs: 0 };
@@ -87,7 +88,7 @@ async function serverOf(t, agent, { rates, capUsd, step, within = 60_000 }) {
   const start = (id) => server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" });
   await start("run-1");
   // Each runner has a folder of its own, as on two computers.
-  const adapterOf = (n) => agent.adapter({ provider: { origin: origin.url, credential: () => "provider-key-no-agent-holds" }, price: costOf, sessionsDir: join(dir, `sessions-${n}`), env: { PATH: process.env.PATH, LANG: "C.UTF-8" } });
+  const adapterOf = (n) => agent.adapter({ provider: { origin: origin.url, credential: () => "provider-key-no-agent-holds" }, price: costOf, sessionsDir: join(dir, `sessions-${n}`), env: { PATH: process.env.PATH, LANG: "C.UTF-8" }, log: (message, fields) => void logs.push({ message, ...fields }) });
   const loopOf = (adapter) => createAdapterLoop(() => ({
     adapter, facts: agent.facts, record: "loop", input: "CALL_ECHO FIRST_MESSAGE", gate: () => "allow", hooks: { beforeIntent: async () => {}, beforeResult: async () => {} },
     session: { key: "root", label: "root", system: ["Answer."], tools: [echo], context: "fresh" },
@@ -110,7 +111,7 @@ async function serverOf(t, agent, { rates, capUsd, step, within = 60_000 }) {
   const journal = async (id) => JSON.stringify(await entries(id));
   /** What the person reads of a run that stands as `row`. */
   const page = async (row) => JSON.stringify([row, timelineOf(await rootEntries(store), { settled: true })]);
-  return { server, steps, start, settled, entries, journal, page, lose };
+  return { dir, logs, server, steps, start, settled, entries, journal, page, lose };
 }
 /** The processes of `binary` started with `mark` in their environment. */
 const processesOf = (binary, mark) => readdirSync("/proc").filter((pid) => {
@@ -159,6 +160,27 @@ for (const [name, agent] of Object.entries(AGENTS)) {
     await start("run-2");
     await settled("the new run's end", ({ state }) => state === "ended", "run-2");
     assert.match(await journal("run-2"), /ANSWERED/);
+  });
+
+  row("a program that ends right after its start, before any request, fails the run saying so, with nothing sent, booked or held", async (t) => {
+    const { dir, logs, steps, settled, entries, journal } = await serverOf(t, agent, { rates: CHEAP, capUsd: 5, step: () => ({ text: "ANSWERED" }) });
+    const ended = new Set();
+    const watch = setInterval(() => {
+      for (const pid of processesOf(agent.binary, dir)) {
+        ended.add(pid);
+        try {
+          process.kill(Number(pid), "SIGKILL");
+        } catch {}
+      }
+    }, 5);
+    t.after(() => clearInterval(watch));
+    const over = await settled("the run over", ({ state }) => ["failed", "ended", "parked"].includes(state));
+    const figures = await booked(journal);
+    t.diagnostic(`${ended.size} started, ${steps.length} sent, booked ${JSON.stringify(figures)}, ${openRequestsOf(await entries())} held, the run's cost ${over.costUsd}, ${over.state}: ${over.summary}`);
+    assert.equal(over.state, "failed");
+    assert.ok(ended.size > 0);
+    assert.deepEqual([steps.length, figures, openRequestsOf(await entries())], [0, [], 0]);
+    assert.deepEqual(logs.filter(({ message }) => /ended by itself/.test(message)).map(({ status }) => status), ["signal SIGKILL"], "the log has how it ended");
   });
 
   row("a message that waited while a step kept breaking off is answered, once", async (t) => {

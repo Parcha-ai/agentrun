@@ -98,8 +98,9 @@ async function fullConversation(t, { summary, full = () => true, models, summari
     usage: (body) => ({ input_tokens: !full() ? 6_000 : JSON.stringify(body.input).includes('SECOND') ? 45_000 : 20_000, output_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } }),
   });
   t.after(() => origin.close());
+  const gone = [];
   const ran = [];
-  const adapter = museAdapter({ binary: MUSE, model: 'muse-spark-1.3', contextLimit: 60_000, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: (_model, usage) => (usage.input * 1.25 + usage.output * 10) / 1e6, sessionsDir: join(scratch(), 'sessions'), env: HOST_ENV });
+  const adapter = museAdapter({ binary: MUSE, model: 'muse-spark-1.3', contextLimit: 60_000, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: (_model, usage) => (usage.input * 1.25 + usage.output * 10) / 1e6, sessionsDir: join(scratch(), 'sessions'), env: HOST_ENV, log: (message, fields) => void (/ended by itself/.test(message) && gone.push(fields.status)) });
   const { session } = await openSession(t, undefined, { adapter, ...(models ? { models } : {}), tools: [{ ...ECHO, call: async (args) => (ran.push(args), { text: 'ECHO' }) }], gate: async () => 'allow' });
   const ends = [];
   const count = summaries ?? (() => asked.filter(({ kind }) => kind === 'summary').length);
@@ -113,7 +114,7 @@ async function fullConversation(t, { summary, full = () => true, models, summari
     most = Math.max(most, count() - before);
     if (end.status !== 'completed' || before > 0) break;
   }
-  t.diagnostic(`${asked.map(({ kind }) => kind).join(' ')} (most in a message: ${most}): ${ends.at(-1).slice(0, 200)}`);
+  t.diagnostic(`${asked.map(({ kind }) => kind).join(' ')} (most in a message: ${most}): ${ends.at(-1).slice(0, 200)}${gone.map((status) => `; the program ended: ${status}`).join('')}`);
   assert.ok(most > 0, 'Muse asked for a summary');
   return { asked, covered, ends, ran };
 }

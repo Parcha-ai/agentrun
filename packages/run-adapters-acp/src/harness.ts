@@ -552,9 +552,12 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     return typeof code === "number" ? `the agent answered error ${code}; its words are kept nowhere on this run` : said(error);
   };
   /** Why an agent that ended did: its last words on stderr, else the error's, else that it said nothing. On a hushed run,
-   *  its exit status alone. */
-  const whyEnded = (agent: { stderrTail(): string; ended(): string | undefined }, error: unknown): string =>
-    hushed ? `${agent.ended() ?? "its end is not known yet"}; what it printed is kept nowhere on this run` : lastWords(agent.stderrTail()) || lastWords(message(error)) || "it said nothing";
+   *  its exit status alone. The log has that status on every run. */
+  const whyEnded = (agent: { stderrTail(): string; ended(): string | undefined }, error: unknown): string => {
+    const status = agent.ended() ?? "its end is not known yet";
+    log("acp: the agent ended by itself", { status });
+    return hushed ? `${status}; what it printed is kept nowhere on this run` : lastWords(agent.stderrTail()) || lastWords(message(error)) || "it said nothing";
+  };
 
   /** Mirror the agent's session store into `journal` (the caller flushes); true once taken. A failure is said and never
    *  thrown: the next point takes the mirror again, and a turn's outcome is never lost to it. */
