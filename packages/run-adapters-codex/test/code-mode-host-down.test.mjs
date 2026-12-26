@@ -401,6 +401,12 @@ async function turn({ model, script, more = [], run, waitOn, backlog, execId = '
   }
 }
 
+/** How often the log says the lookup tool was started, and ended. */
+function lookupSteps(records) {
+  const started = records.filter((r) => r.kind === 'kernel.start' && r.data?.name === 'tool.lookup').map((r) => r.data.stepId);
+  return { started: started.length, ended: records.filter((r) => r.kind === 'kernel.end' && started.includes(r.data?.stepId)).length };
+}
+
 /** The transcript's assistant messages in `records`, wherever the log nests them: `{ text, toolCalls }`. */
 function assistantSaid(records) {
   const out = [];
@@ -419,12 +425,17 @@ function assistantSaid(records) {
 async function crashAfterCodexEnded({ model, script, run }) {
   const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async (args) => ({ text: `found ${args.q}` }) };
   let n = 0;
-  const fetch = async () => {
+  const told = [];
+  const fetch = async (_url, init) => {
     n += 1;
+    const { input = [] } = JSON.parse(String(init?.body ?? '{}'));
+    told.splice(0, told.length, ...input.filter((it) => it.type === 'custom_tool_call_output').map((it) => (typeof it.output === 'string' ? it.output : (it.output ?? []).map((p) => p.text ?? '').join(''))));
     const items = n === 1 ? [{ type: 'custom_tool_call', name: 'exec', input: script, call_id: 'call_exec_1' }] : [say(n)];
     return new Response(sse(n, items), { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
-  const adapter = codexAdapter({ model, provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, ...run });
+  const { afterCheck, ...options } = run;
+  const adapter = codexAdapter({ model, provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, ...options });
+  afterCheck?.();
   const spec = { key: 'step:host-down-crash', label: 'boot', system: [], tools: [lookup], context: 'fresh' };
   const store = memorySessionStore();
   const first = new AbortController();
@@ -457,7 +468,7 @@ async function crashAfterCodexEnded({ model, script, run }) {
   try {
     if (state === 'open_turn') await b.recover();
     const end = state === 'open_turn' ? await b.turnEnd() : {};
-    return { ...end, state, events };
+    return { ...end, state, events, told, records: await (await store.open(spec.key)).read() };
   } finally {
     await b.close();
   }
@@ -761,6 +772,7 @@ describe('live', { concurrency: true }, () => {
     ['a host that never opens the session', codexTimesOut({ ...standIn('open-hang'), script: QUICK_YIELD_JS }), NO_STATUS],
     ['a host that refuses the script', standIn('execute-error'), NO_STATUS],
     ['a host that starts the script, then ends it with the outcome of a cell Codex never started', standIn('started-stray'), NO_STATUS],
+    ['a host that starts the script, ends its stream, and runs on', standIn('started-ended'), /omitted its initial outcome/],
     // The host goes quiet once the session is open. Codex 0.164.0 waited on it without end (the adapter's own silence check,
     // HOST_SILENCE_MS past the script's yield, ended the turn); Codex 0.174.0 gives up on its own about a minute in, and
     // answers the exec in its words. The check still bounds it, and is what these rows prove, on their own clock.
@@ -781,6 +793,10 @@ describe('live', { concurrency: true }, () => {
     ['the real host, killed (SIGKILL) as it is handed the script', { sh: `exec "${process.execPath}" "${STAND_IN_HOST}" kill-on-execute "$REAL_HOST" "$@"` }],
     ['a host that starts the script, then exits', standIn('started-exit1')],
     ['a host that starts the script, then writes bytes that are not the protocol', standIn('started-garbage')],
+    // Its stream ended in order, with no word of the script: Codex's answer is the same as for a host that runs on (BROKEN).
+    ['a host that starts the script, ends its stream, then exits', standIn('started-ended-exit')],
+    ['a host that starts the script, ends its stream, and exits a while later', standIn('started-ended-late')],
+    ["the real host, its script's stream ended once the nested call ran, then killed", realHost('exec $STAND_IN end-after-call "$REAL_HOST" "$@"', { ran: ['x'] })],
     ['the real host, out of memory under the script', realHost('ulimit -c 0\nulimit -d 800000\nexec "$REAL_HOST"', { script: OOM })],
     ["the real host, killed (SIGKILL) once the script's nested call ran", realHost('exec $STAND_IN kill-after-call "$REAL_HOST" "$@"', { ran: ['x'] })],
     ['the real host, out of memory under a script that printed a status header of its own first', realHost('ulimit -c 0\nulimit -d 800000\nexec "$REAL_HOST"', { script: `${SPOOF}\n${OOM}` })],
@@ -796,8 +812,31 @@ describe('live', { concurrency: true }, () => {
         const r = await turn({ model: 'gpt-6-sol', script: host.script ?? LOOKUP_JS, run: { ...binDir(`lost-${++dirs}`, body) }, ...(host.waitOn ? { waitOn: host.waitOn } : {}) });
         completed(r);
         assert.deepEqual(r.ran, host.ran ?? []);
+        assert.deepEqual(lookupSteps(await r.records()), { started: r.ran.length, ended: r.ran.length }, 'each call is one step of the log, which is what its cost is booked from');
         assert.ok(r.told.includes(scripts.LOST_SCRIPT), `the model is told: ${JSON.stringify(r.told)}`);
         assert.ok(!r.told.some((said) => said.startsWith('gRPC')), `never in the transport's words: ${JSON.stringify(r.told)}`);
+      });
+    }
+
+    test('a host that ends its stream and exits on every script: LOST_IN_A_ROW are told, and one more fails the turn', { skip, timeout: 150_000 }, async () => {
+      const r = await turn({ model: 'gpt-6-sol', script: LOOKUP_JS, more: Array(8).fill(LOOKUP_JS), run: binDir(`lost-${++dirs}`, standIn('started-ended-exit').sh) });
+      assert.equal(r.status, 'failed', JSON.stringify(r.told));
+      // The turn is interrupted from the rollout's line, so Codex may have asked again by then: the limit is the least told.
+      assert.ok(r.told.filter((said) => said === scripts.LOST_SCRIPT || said.startsWith('The exec runtime was replaced.')).length >= scripts.LOST_IN_A_ROW, JSON.stringify(r.told));
+      assert.deepEqual(r.ran, []);
+    });
+
+    // The end of the turn's own record lost in a crash: the recovery says of the host what the live turn did.
+    for (const [what, host, calls] of [
+      ['the script started', standIn('started-ended-exit').sh, 0],
+      ['its nested call ran', `exec "${process.execPath}" "${STAND_IN_HOST}" end-after-call "$REAL_HOST" "$@"`, 1],
+    ]) {
+      test(`a crash after a host that ended its stream and exited once ${what}: the recovered turn ends completed, no call made again`, { skip, timeout: 150_000 }, async () => {
+        const r = await crashAfterCodexEnded({ model: 'gpt-6-sol', script: LOOKUP_JS, run: binDir(`lost-${++dirs}`, host.replaceAll('$REAL_HOST', join(dirname(binary.path), 'codex-code-mode-host'))) });
+        assert.equal(r.state, 'open_turn');
+        assert.equal(r.status, 'completed', JSON.stringify(r));
+        assert.deepEqual(lookupSteps(r.records), { started: calls, ended: calls });
+        assert.ok(r.told.includes(scripts.LOST_SCRIPT), JSON.stringify(r.told));
       });
     }
 

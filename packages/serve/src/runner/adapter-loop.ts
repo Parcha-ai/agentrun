@@ -153,7 +153,7 @@ import { FalCostLost } from "./paid-receipts.js";
 import { bookedIn, type PaidBooking, type PaidCallRefused, pendingToolSteps, stopRunWith } from "../paid-calls.js";
 import { sideEffect } from "./side-effects.js";
 import { McpClaimRefused } from "./mcp-claim.js";
-import { CODEMODE, CONTENT_FILTERED, defersCatalog, isCatalogWire, TOOLS_CALL, TOOLS_SEARCH } from "@parcha/agentrun-kernel";
+import { AdmissionClosed, CODEMODE, CONTENT_FILTERED, defersCatalog, isCatalogWire, TOOLS_CALL, TOOLS_SEARCH } from "@parcha/agentrun-kernel";
 import { metaTools } from "./meta-tools.js";
 import { Fenced } from "../store/index.js";
 import { storeFault } from "../store/fault.js";
@@ -1135,7 +1135,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** An early end on a retry still accounts for the last port that opened. */
   let bookingPass: ModelPass | undefined;
   const closeParkAdmission = (theGate: Gate): void => {
-    modelPasses.get(theGate)!.parkClosed ??= new Error("the run parked before the request could be sent");
+    modelPasses.get(theGate)!.parkClosed ??= new AdmissionClosed("the run parked before the request could be sent");
   };
   /** The raises this claim has: the state the ones before left (the kernel cap's takeRaises, in arrival order), the rows
    *  to take in the raise entry's commit, whether any resumes a paused run, and the budget it answered. */
@@ -5003,7 +5003,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  looked back: it is written at that time, and a stop or cancel taken here cut the look-back alone, never the end
    *  (the store refuses one still waiting: RunPatch.keepsEnd). */
   async function writeEnd(on: Harness, conversation: Conversation, theGate: Gate, base: EndData, take: readonly number[], also: readonly AlsoRow[] = [], failedWith?: string, keptAt?: number): Promise<LoopEnd> {
-    admissionClosed ??= new Error("the run ended before the request could be sent");
+    admissionClosed ??= new AdmissionClosed("the run ended before the request could be sent");
     const modelPass = bookingPass ?? modelPasses.get(theGate)!;
     // A person's stop of a run that holds its computer ends its agent, not the hold (computer-held.ts): the end, and the
     // computer's release after it, wait for the owner's release or the hold's lapse, the owner's calls still answered.

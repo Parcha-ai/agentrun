@@ -498,7 +498,9 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const calls = new CallsInFlight();
       // Each tool result held to the model's share of its window (the session's, else this adapter's; none: the host's
       // bound), and a turn's results to what the window has left, which the session's model proxy reads from each answer.
-      const contextWindow = spec.contextWindow ?? options.contextWindow;
+      // The pinned CLI works in 200K tokens on Opus 4.6 and Sonnet 4.6, whatever it is told: so are their results held.
+      const window = spec.contextWindow ?? options.contextWindow;
+      const contextWindow = window && /claude-(?:opus|sonnet)-4[.-]6\b/.test(modelFor(spec)) ? Math.min(window, 200_000) : window;
       // The CLI summarises by itself and gives up when it must do so again and again: a turn takes a part of what is left.
       const share = contextWindow ? summarisedTurnShare(contextWindow) : 1;
       const budget = windowBudget(contextWindow, spec.system, share);
@@ -562,6 +564,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         name: CLAUDE_AGENT_ID,
         ...(hub ? { attach: hub } : {}),
         capCut: capCuts.capCut,
+        rests: capCuts.rests,
         sandbox: {
           attach: (ctx, request) => acquire({ ctx, ...(request.model ? { model: request.model } : {}), ...(request.deadline === undefined ? {} : { deadline: request.deadline }) }),
           // No command of its own: the CLI reaches nothing but its model proxy (a web search, when on, is the provider's).

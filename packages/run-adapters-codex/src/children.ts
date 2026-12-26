@@ -127,6 +127,19 @@ const turnsIn = (lines: readonly string[]) => new Set(lines.flatMap((raw) => {
   return line?.type === 'event_msg' && line.payload?.type === 'task_started' ? [String(line.payload.turn_id)] : [];
 }));
 
+/** When each sub-agent was last interrupted by the thread that gave it work, as the threads' `rollouts` hold it. */
+const interruptions = (rollouts: readonly (readonly string[])[]) => new Map(rollouts.flat().flatMap((raw) => {
+  const line = raw.includes('"interrupted"') ? parseLine(raw) : undefined;
+  const item = line?.type === 'event_msg' && line.payload?.type === 'item_completed' ? (line.payload.item as { type?: string; kind?: string; agent_thread_id?: string } | undefined) : undefined;
+  return item?.type === 'SubAgentActivity' && item.kind === 'interrupted' && item.agent_thread_id ? [[item.agent_thread_id, line!.timestamp ?? ''] as const] : [];
+}).sort(([, a], [, b]) => (a < b ? -1 : a > b ? 1 : 0)));
+
+/** When the last turn `lines` hold began. */
+const lastBegan = (lines: readonly string[]) => lines.reduce((at, raw) => {
+  const line = raw.includes('"task_started"') ? parseLine(raw) : undefined;
+  return line?.type === 'event_msg' && line.payload?.type === 'task_started' ? (line.timestamp ?? at) : at;
+}, '');
+
 /** `ctx` for the sub-agent `id`: its live events say whose they are. */
 export const childContext = (ctx: DriveContext, id: string): DriveContext => Object.create(ctx, { live: { value: (event: object) => ctx.live({ ...event, conversation: id }) } });
 
@@ -243,7 +256,7 @@ export class Children {
         ctx,
         machine: deps.machine.thread!(id),
         // Which script made a call is read thread by thread.
-        journal: { append: (stream, data) => void deps.journal.append(`${stream}:${id}`, data), flush: () => deps.journal.flush(), read: (stream) => deps.journal.read(`${stream}:${id}`) },
+        journal: { append: (stream, data) => void deps.journal.append(`${stream}:${id}`, data), flush: () => deps.journal.flush(), read: (stream) => deps.journal.read(`${stream}:${id}`), records: (stream) => deps.journal.records(`${stream}:${id}`) },
         logged,
         synced: () => this.saved(),
         bridge,
@@ -290,6 +303,7 @@ export class Children {
     }
     let left = false;
     const since = recoveryNote(ctx.state())?.turn.since;
+    const interrupted = interruptions([parentLines, ...[...this.known.values()].map((child) => child.lines)]);
     for (const child of this.known.values()) {
       const { record, lines } = child;
       const inherited = new Set((record.parent === undefined ? parentLines : (this.known.get(record.parent)?.lines ?? [])).flatMap((line) => callIdOf(line) ?? []));
@@ -306,6 +320,11 @@ export class Children {
         journal.append(rolloutStream(record.threadId), line);
         await journal.flush();
       };
+      // The thread that gave it work interrupted its last turn, and the log lacks the ends Codex wrote for its calls: they
+      // are answered as a person's stop answers them, and none is run.
+      if ((interrupted.get(record.threadId) ?? '') > lastBegan(lines)) {
+        for (const { call, outcome } of stoppedCalls(ctx, own(danglingCalls(lines)))) await keep(settleCall(lines, call.callId, outcome).at(-1)!);
+      }
       await resumeUnstartedCalls(ctx, child.bridge, own(danglingCalls(lines)), async (call, outcome) => keep(settleCall(lines, call.callId, outcome).at(-1)!));
       const dangling = own(summarizeRollout(lines).dangling);
       if (dangling.length > 0) {

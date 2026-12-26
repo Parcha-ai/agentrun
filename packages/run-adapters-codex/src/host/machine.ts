@@ -21,6 +21,7 @@ import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSy
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { FileTail } from "@parcha/agentrun-kernel/process";
+import { childless } from "./childless.js";
 import type { AcquireMachine, AcquireMachineRequest, CacheDir, CacheFile, KillSignal, MachineSpawn, MachineTail, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
 import { parentWatched, peerModeOf, watchedEnv, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
@@ -398,7 +399,9 @@ function threadView() {
   const rolloutListeners: ((line: string) => void)[] = [];
   const answerListeners: ((exec?: string) => void)[] = [];
   const answeredListeners: ((callIds: readonly string[]) => void)[] = [];
+  let unclear: ((answer: string) => Promise<boolean>) | undefined;
   const announce: Announce = {
+    lost: async (answer) => (await unclear?.(answer)) ?? false,
     // The cost is liveness, not safety: after an overlap a never call is declined until the next single answer, which the model's
     // next wait or exec gives.
     // A second answer that starts while one is open (a background call beside the turn) makes every tie ambiguous until both have
@@ -419,7 +422,8 @@ function threadView() {
       for (const listener of answeredListeners) listener(callIds);
     },
   };
-  const reads: Pick<SessionMachine, "announcedExec" | "announcedInput" | "onRolloutLine" | "onAnswer" | "onAnswered"> = {
+  const reads: Pick<SessionMachine, "announcedExec" | "announcedInput" | "onRolloutLine" | "onAnswer" | "onAnswered" | "onUnclear"> = {
+    onUnclear: (ask) => void (unclear = ask),
     announcedExec: () => announced,
     announcedInput: (callId) => (script?.callId === callId ? script.input : undefined),
     onRolloutLine: (listener) => void rolloutListeners.push(listener),
@@ -571,6 +575,8 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
     const lost = new AbortController();
     const children = new Set<SessionProcess>();
     let closed = false;
+    // The process of the app-server spawned last, whose child the code-mode host is.
+    let codexPid: number | Promise<number | undefined> | undefined;
 
     const machine: SessionMachine = {
       sessionId: ctx.runId,
@@ -583,6 +589,10 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       ...(options.subagents ? { thread: (id: string) => ({ ...machine, ...threadOf(id).reads }) } : {}),
       onCut: (listener) => void cutListeners.push(listener),
       onModelInflight: (listener) => void inflightListeners.push(listener),
+      hostGone: async () => {
+        const pid = await codexPid;
+        return pid !== undefined && childless(pid);
+      },
       openTurn: () => proxy.openTurn(),
       message: () => proxy.message(),
       ...(search || catalog ? {
@@ -596,7 +606,11 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       notes,
       spawn: async (spawnOptions) => {
         if (closed) throw new Error("agentrun-harness-codex: the session machine is closed");
-        const proc = withoutTurnsAfterStop(start(spawnOptions, from, root, ceiling, options.confine, options.parentWatch, (pid) => proxy.admitProcess(pid)), ctx.signal);
+        const proc = withoutTurnsAfterStop(start(spawnOptions, from, root, ceiling, options.confine, options.parentWatch, (pid) => {
+          proxy.admitProcess(pid);
+          // app-server alone runs the turns: never the sandbox's self-test.
+          if (spawnOptions.args?.includes("app-server")) codexPid = pid;
+        }), ctx.signal);
         children.add(proc);
         void proc.exited.then(() => children.delete(proc));
         return proc;

@@ -301,6 +301,36 @@ for (const replay of ['never', 'safe']) {
   });
 }
 
+for (const replay of ['never', 'safe']) {
+  test(`a restart runs no open ${replay} call of a sub-agent the log says was stopped`, { skip, timeout: 60_000 }, async (t) => {
+    let running;
+    const runs = new Promise((resolve) => (running = resolve));
+    const w = await world(t, async (who, k) => {
+      if (who !== MAIN) return { tools: ['one', 'two'].map((q) => lookupBy(q).tool) };
+      if (k === 0) return { tools: [spawn('a', { run_in_background: true })] };
+      if (!w.stopping) return (w.stopping = true), await runs, { tool: { name: 'TaskStop', input: { task_id: w.children().get('a').id } } };
+      return new Promise(() => {});
+    }, { replay, call: async (_args, io) => (running(), new Promise((_, no) => io.signal.addEventListener('abort', () => no(io.signal.reason), { once: true }))) });
+    const stop = new AbortController();
+    const a = await w.open(stop.signal);
+    await a.send('go');
+    const stopped = (records) => journalRecords(foldSession('s1', records)).some(({ stream, data }) => stream === 'claude-child' && data.working === false);
+    await until(async () => stopped(await w.store.read('s1')));
+    const records = await w.store.read('s1');
+    stop.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+    const b = await world(t, async () => ({ text: 'done' }), { replay });
+    // The log as a crash leaves it at the first record that says so.
+    await (await b.store.open('s1')).append(records.slice(0, records.findIndex((_, i) => stopped(records.slice(0, i + 1))) + 1));
+    const again = await b.open();
+    await again.recover();
+    await completed(again);
+    await again.close();
+    assert.deepEqual([w.ran, b.ran, b.gated.length], [['one'], [], 0]);
+  });
+}
+
 for (const search of [true, false]) {
   test(`a sub-agent's ${search ? 'web search' : 'call, with no gate of the host\'s,'} is not made once it is stopped as it is written down`, { skip, timeout: 60_000 }, async (t) => {
     const asked = Promise.withResolvers();

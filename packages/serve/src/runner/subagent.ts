@@ -17,6 +17,7 @@ import { HOST_RESULT_MAX_CHARS } from "@parcha/agentrun-kernel";
 import { tierModelOf } from "../model.js";
 import { ASK_TOOL } from "../tools.js";
 import { slots } from "../slots.js";
+import { tooLongWords } from "../too-long.js";
 import { durableWait } from "../workflow/pi-versions.js";
 import { HOST_TOOL_OUTPUT } from "./adapters/pi.js";
 import { cutAtLimit } from "./loop-contract.js";
@@ -184,7 +185,7 @@ export function subagentTool(options: SubagentOptions): ToolRegistration {
           }
           return undefined;
         }, context);
-        const why = (last as { errorMessage?: string } | undefined)?.errorMessage ?? settled.reason ?? "it stopped";
+        const why = (last && tooLongWords(last)) ?? (last as { errorMessage?: string } | undefined)?.errorMessage ?? settled.reason ?? "it stopped";
         return { ...fail(boundedAnswer(`subagent: it stopped before it answered: ${why}`)), details };
       } finally {
         release();

@@ -22,6 +22,7 @@ import { randomUUID } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import type { Conversation, ConversationView, ConversationWindow, Cursor, EntryId, EntryQuery, EntryRecord, InboxState, LiveState } from "@earendil-works/pi-durable";
 import type { AttachDoor } from "../codex-run-front.js";
+import { tooLongWords } from "../../too-long.js";
 import { KINDS } from "../journal-kinds.js";
 import { recordCallRunsOf, recordMessagesOf, recordTurnOf } from "./record-attach.js";
 
@@ -79,9 +80,10 @@ const isObject = (value: unknown): value is Frame => typeof value === "object" &
 const omit = (value: Frame, keys: ReadonlySet<string>): Frame => Object.fromEntries(Object.entries(value).filter(([key]) => !keys.has(key)));
 
 /** A message as a client is sent it: pi's own price of its request (`usage.cost`: not what the run is billed) and every
- *  content part's provider signature left out; the rest as pi keeps it. */
+ *  content part's provider signature left out, a refusal for its length in plain words (tooLongWords); the rest as pi keeps it. */
 function shown(message: Frame): Frame {
-  return Object.fromEntries(Object.entries(message).map(([key, value]) => [key, key === "usage" && isObject(value) ? omit(value, COST) : key === "content" && Array.isArray(value) ? value.map((part) => (isObject(part) ? omit(part, SIGNATURES) : part)) : value]));
+  const plain = tooLongWords(message);
+  return Object.fromEntries(Object.entries(plain === undefined ? message : { ...message, errorMessage: plain }).map(([key, value]) => [key, key === "usage" && isObject(value) ? omit(value, COST) : key === "content" && Array.isArray(value) ? value.map((part) => (isObject(part) ? omit(part, SIGNATURES) : part)) : value]));
 }
 
 /** The messages of `entry` a client is shown (SHOWN), cut (shown); none of any other kind. */

@@ -172,6 +172,9 @@ export interface ClaudeCodeHarnessOptions {
   /** The cap's cut of the turn's last answer request (ModelTicket.capCut), when the run's cap limited its output: read at
    *  a turn whose final answer is still cut, so its end says the cap cut it, never the model. */
   capCut?: () => CapCut | undefined;
+  /** Whether the host refused the conversation's last request because the run rests (its cap, a park, a stop): a summary
+   *  that failed so is none of the provider's, and the run's own words tell why it rests. */
+  rests?: () => boolean;
   /** What the session's model can take of one tool result (its context window): the tool bridge holds every result to
    *  it (boundResult's budget). Absent: the host's bound alone (HOST_RESULT_MAX_CHARS). */
   resultBudget?: ResultBudget;
@@ -628,6 +631,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         // What the model must hear once (a lost Drive), in the drive's first message, and what it described (to acknowledge exactly that).
         let notes = machine.notes.length ? machine.notes.join('\n\n') : undefined;
         let noteSent = false;
+        // The CLI's summaries of its conversation that failed since one worked.
+        let failedSummaries = 0;
         // The Drive's manifest: what the Files panel shows, kept in the log so it reads with no VM.
         const driveFiles = sandbox.files?.(ctx, machine);
 
@@ -1173,6 +1178,25 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               ctx.halt?.(mirrorUnmapped('a batch the Agent SDK could not keep in the log'));
               throw ctx.signal.reason ?? mirrorUnmapped('a batch the Agent SDK could not keep in the log');
             }
+            // The CLI could not summarise its conversation to make room, or could (its `compact_result`). It says so nowhere
+            // else, and goes on: the person is told each time, and the turn ends once the CLI tries no more.
+            if (m.type === 'system' && m.subtype === 'status') {
+              const { compact_result: summary, compact_error: why } = m as { compact_result?: unknown; compact_error?: unknown };
+              if (summary === 'success') failedSummaries = 0;
+              // `too_few_groups`: nothing to summarise yet (a long first message). It tries again by itself: no failure to tell.
+              else if (summary === 'failed' && why !== 'too_few_groups' && !ctx.signal.aborted && !options.rests?.()) {
+                const over = ++failedSummaries >= SUMMARY_TRIES;
+                const words = summaryFailed(why, over);
+                log('claude-agent: the CLI could not summarise its conversation', { tries: failedSummaries });
+                options.attach?.said(words);
+                if (over) {
+                  const error = new Error(words);
+                  ctx.halt?.(error);
+                  throw ctx.signal.reason ?? error;
+                }
+                ctx.live({ type: 'notice', text: words });
+              }
+            }
             // Each event of a message's stream restarts the barrier's clock for the calls made in it (the mirror sends a
             // message's lines once the message ends).
             store.heard(m);
@@ -1384,6 +1408,18 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
 /** The turn goes on in another CLI, on a new token of its login: a `Restart` no crash caused, so it counts against no limit
  *  of them (each comes after an answer on the token before it: `tokenRefused`). */
 export class LoginRestart extends Restart {}
+
+/** The summaries in a row that fail before the pinned CLI tries no more in its process (measured). */
+const SUMMARY_TRIES = 3;
+
+/** What the person reads when the CLI could not summarise the conversation, with its reason: it goes on, or (`over`) the
+ *  turn ends here. */
+export function summaryFailed(why: unknown, over: boolean): string {
+  const reason = (typeof why === 'string' && why.trim() ? why.trim() : 'no reason given').replace(/\.$/, '');
+  return over
+    ? `The conversation is too long to go on and could not be summarised (${reason}), so the turn stopped here.`
+    : `The conversation is long and could not be summarised to make room (${reason}). It is tried again at the next step.`;
+}
 
 /** Refuse a missing session attachment or a machine without the factory brand. */
 function sandboxRequired(): Unavailable {
