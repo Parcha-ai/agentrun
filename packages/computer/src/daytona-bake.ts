@@ -14,9 +14,9 @@
 //
 // Daytona's API (daytonaio/daytona@b5a5d9e7 apps/api): GET /snapshots/{idOrName}, GET /snapshots?name&page&limit
 // (name is a substring filter, so the prefix is held client-side), POST /snapshots (409 for a name it holds),
-// POST /snapshots/{id}/activate, DELETE /snapshots/{id}, GET /object-storage/push-access; GET and POST /warm-pools,
-// PATCH and DELETE /warm-pools/{id} (the API's api.json, read 12-03: CreateWarmPool {snapshot, pool, target},
-// UpdateWarmPool {pool}).
+// POST /snapshots/{id}/activate, DELETE /snapshots/{id}, GET /object-storage/push-access; GET /sandbox (each sandbox's
+// snapshot, read only where a sweep asks for use); GET and POST /warm-pools, PATCH and DELETE /warm-pools/{id} (the
+// API's api.json, read 12-03: CreateWarmPool {snapshot, pool, target}, UpdateWarmPool {pool}).
 import { createHash } from "node:crypto";
 import { type BakeBuild, type BakedImage, type HostCall, HostError, type ListedBake, type MachineBake, type MachineHost } from "./host.js";
 import { type ImageSpec, imageSpecDockerfile } from "./image-spec.js";
@@ -91,6 +91,33 @@ export function bakeDockerfile(from: string, sha256: string, scriptSha256: strin
 		`ENTRYPOINT ["sh", "${entrypoint}"]`,
 		"",
 	].join("\n");
+}
+
+/**
+ * How many of the organization's sandboxes run from each snapshot now (GET /sandbox, every page, any label: another
+ * server's sandboxes share the organization's snapshots), by the name or id each gives; a destroyed one is not counted,
+ * every other state is (stopped and archived ones can start again). Throws on a listing that fails, is not a page of
+ * sandboxes, runs past MAX_PAGES, or holds a sandbox (not destroyed) that names no snapshot: its use cannot be read.
+ */
+async function sandboxesOn(rest: Rest, signal?: AbortSignal): Promise<Map<string, number>> {
+	const counts = new Map<string, number>();
+	let cursor: string | undefined;
+	for (let page = 1; page <= MAX_PAGES; page++) {
+		const query = new URLSearchParams({ limit: "100" });
+		if (cursor !== undefined) query.set("cursor", cursor);
+		const value = orThrow(await rest.json("GET", `${rest.url("/sandbox")}?${query}`, { retry: true }, signal)) as { items?: unknown; nextCursor?: unknown } | unknown[] | null;
+		const items = Array.isArray(value) ? value : Array.isArray(value?.items) ? value.items : undefined;
+		if (items === undefined) throw new HostError("vendor", "GET /sandbox: the listing is not a page of sandboxes");
+		for (const sb of items as { id?: unknown; state?: unknown; snapshot?: unknown }[]) {
+			if (sb?.state === "destroyed") continue;
+			if (typeof sb?.snapshot !== "string" || sb.snapshot === "") throw new HostError("vendor", `GET /sandbox: the sandbox ${typeof sb?.id === "string" ? sb.id : "(no id)"} names no snapshot`);
+			counts.set(sb.snapshot, (counts.get(sb.snapshot) ?? 0) + 1);
+		}
+		const next = Array.isArray(value) ? undefined : value?.nextCursor;
+		if (typeof next !== "string" || next === "") return counts;
+		cursor = next;
+	}
+	throw new HostError("vendor", `the listing of the sandboxes ran past ${MAX_PAGES} pages`);
 }
 
 /**
@@ -183,6 +210,37 @@ export function daytonaBake({ rest, fetch, scope, target, pause, warmPool = 0, o
 		const listed = orThrow(await rest.json("GET", poolUrl(), { retry: true }, signal));
 		if (!Array.isArray(listed)) throw new HostError("vendor", "GET /warm-pools answered no list of pools");
 		return (listed as WarmPool[]).filter((pool): pool is WarmPool & { id: string } => typeof pool?.id === "string" && pool.id !== "" && (pool.snapshot === name || pool.snapshot === id));
+	};
+	/**
+	 * A listing with its use read (images { use: true }): each image's sandboxes (sandboxesOn) and warm pools (GET
+	 * /warm-pools, every pool, by snapshot name or id), inUse where either is above 0. Where either read fails, or a pool
+	 * names no snapshot, the listing is answered with no use read, so no other group's image is swept, and why is said on
+	 * onNote.
+	 */
+	const withUse = async (listed: ListedBake[], signal?: AbortSignal): Promise<ListedBake[]> => {
+		let sandboxes: Map<string, number>;
+		let pools: WarmPool[];
+		try {
+			sandboxes = await sandboxesOn(rest, signal);
+			const answered = orThrow(await rest.json("GET", poolUrl(), { retry: true }, signal));
+			if (!Array.isArray(answered)) throw new HostError("vendor", "GET /warm-pools answered no list of pools");
+			pools = answered as WarmPool[];
+			// A pool whose snapshot cannot be read may be on any image: its use is unread.
+			const unread = pools.find((pool) => typeof pool?.snapshot !== "string" || pool.snapshot === "");
+			if (unread !== undefined) throw new HostError("vendor", `GET /warm-pools: the pool ${typeof unread?.id === "string" ? unread.id : "(no id)"} names no snapshot`);
+		} catch (error) {
+			try {
+				onNote?.({ computer: "", note: `the use of the baked images was not read, so no other group's is swept: ${error instanceof Error ? error.message : String(error)}` });
+			} catch {
+				// An onNote that throws is no failure of the listing's.
+			}
+			return listed;
+		}
+		return listed.map((one) => {
+			const onIt = (sandboxes.get(one.name) ?? 0) + (sandboxes.get(one.image) ?? 0);
+			const pooled = pools.filter((pool) => pool?.snapshot === one.name || pool?.snapshot === one.image).length;
+			return { ...one, inUse: onIt + pooled > 0, sandboxes: onIt, pools: pooled };
+		});
 	};
 	/**
 	 * The pool of warmPool on the active snapshot in target: made where it has none there, set where its size differs,
@@ -291,17 +349,18 @@ export function daytonaBake({ rest, fetch, scope, target, pause, warmPool = 0, o
 			const found = await read(image, ctx.signal);
 			if (found?.state === "active" && typeof found.id === "string") await keepPool({ id: found.id, name: image }, ctx.signal);
 		},
-		async images(prefix: string, ctx: HostCall): Promise<ListedBake[]> {
+		async images(prefix: string, ctx: HostCall, ask: { use?: boolean } = {}): Promise<ListedBake[]> {
 			const listed: ListedBake[] = [];
 			for (let page = 1; page <= MAX_PAGES; page++) {
 				const query = new URLSearchParams({ name: prefix, page: String(page), limit: "100" });
 				const got = orThrow(await rest.json("GET", `${rest.url("/snapshots")}?${query}`, { retry: true }, ctx.signal)) as { items?: Snapshot[]; totalPages?: number } | null;
 				for (const one of got?.items ?? []) {
 					if (typeof one.id !== "string" || typeof one.name !== "string" || !one.name.startsWith(prefix)) continue;
-					const used = dateOf(one.lastUsedAt ?? one.createdAt);
-					listed.push({ image: one.id, name: one.name, ...(used === undefined ? {} : { lastUsedAt: used }) });
+					const usedAt = dateOf(one.lastUsedAt);
+					const used = usedAt ?? dateOf(one.createdAt);
+					listed.push({ image: one.id, name: one.name, ...(used === undefined ? {} : { lastUsedAt: used, lastUseOf: usedAt === undefined ? "making" : "use" }) });
 				}
-				if (typeof got?.totalPages !== "number" || page >= got.totalPages) return listed;
+				if (typeof got?.totalPages !== "number" || page >= got.totalPages) return ask.use ? withUse(listed, ctx.signal) : listed;
 			}
 			throw new HostError("vendor", `the listing of the snapshots ${prefix}* ran past ${MAX_PAGES} pages`);
 		},

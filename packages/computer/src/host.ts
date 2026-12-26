@@ -244,18 +244,24 @@ export interface MachineBake {
 	find?(name: string, ctx: HostCall): Promise<BakedImage | undefined>;
 	warm?(image: string, ctx: HostCall): Promise<void>;
 	forget(image: string, ctx: HostCall): Promise<void>;
-	images?(prefix: string, ctx: HostCall): Promise<ListedBake[]>;
+	images?(prefix: string, ctx: HostCall, read?: { use?: boolean }): Promise<ListedBake[]>;
 }
 
 /**
  * One image in a vendor's listing (MachineBake.images): its id as the listing answered it, which forget takes; its name
  * without the vendor's team or tag; and its last use as the vendor keeps it (its last start, else its creation), or none
- * when the vendor gave none.
+ * when the vendor gave none; lastUseOf: which of the two it is. Where images was asked for use ({ use: true }) and the
+ * adapter read it: inUse, whether a machine the vendor lists or a pool it keeps runs from it now, and sandboxes and
+ * pools, how many; none where it did not, and then no other group's image is swept (./hosted/bake.ts otherGroupsStale).
  */
 export interface ListedBake {
 	image: string;
 	name: string;
 	lastUsedAt?: Date;
+	lastUseOf?: "use" | "making";
+	inUse?: boolean;
+	sandboxes?: number;
+	pools?: number;
 }
 
 /**

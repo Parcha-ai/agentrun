@@ -113,7 +113,7 @@ import {
 	START_REFUSED,
 	volumesCommand,
 } from "./scripts.js";
-import { BAKE_BUILD_MS, BAKE_KEEP_MS, BakeFailed, bakedOf, bakeKey, bakeOnce, evict, refuse, refused, SEED_LABEL, SEED_LIFETIME_MS, staleBakes } from "./bake.js";
+import { BAKE_BUILD_MS, BAKE_KEEP_MS, BakeFailed, bakedOf, bakeKey, bakeOnce, evict, otherGroupsStale, refuse, refused, SEED_LABEL, SEED_LIFETIME_MS, SWEEP_OTHER_GROUPS, type SweepOtherGroups, staleBakes } from "./bake.js";
 
 /**
  * The daemon binary read once per file as it is now, with its sha256: every create and bake of the process reads it.
@@ -320,9 +320,11 @@ export interface HostedOptions {
 	 * image (MachineBake.find) instead of baking another. Default agentrun-seed. sweepAfterMs: where the vendor keeps
 	 * images until they are deleted (MachineBake.images), each bake deletes its group's images of other daemon builds
 	 * unused (or, where the vendor reports no use, made) more than this long ago; default 7 days (BAKE_KEEP_MS). false:
-	 * every computer installs the daemon. An Archil computer always does.
+	 * every computer installs the daemon. An Archil computer always does. sweepOtherGroups (./bake.ts SweepOtherGroups):
+	 * whether the sweep also reaches other groups' images of the prefix, which may be another deployment's on the same
+	 * account: "off" (default), "dry-run" (each it would delete said on onNote, none deleted) or "on".
 	 */
-	bake?: false | { prefix?: string; sweepAfterMs?: number };
+	bake?: false | { prefix?: string; sweepAfterMs?: number; sweepOtherGroups?: SweepOtherGroups };
 }
 
 /** The server a dial host's machines reach, and what it holds of them (MachineHost facts.connect "dial"). */
@@ -602,6 +604,8 @@ export class HostedProvider implements ComputerProvider {
 	readonly #bakePrefix: string | undefined;
 	/** The age past which a bake's sweep deletes its group's old builds (HostedOptions.bake sweepAfterMs). */
 	readonly #sweepAfterMs: number;
+	/** Whether a bake's sweep reaches other groups' images (HostedOptions.bake sweepOtherGroups). */
+	readonly #sweepOtherGroups: SweepOtherGroups;
 	/**
 	 * Where the host builds its bakes (MachineBake.build) for a child daemon: the entrypoint each build holds
 	 * (scripts.ts bakedStart, which idles) and its sha256, a part of the bake's key and name.
@@ -690,12 +694,15 @@ export class HostedProvider implements ComputerProvider {
 		if ((host.descriptor.ports !== undefined) !== (typeof host.port === "function")) throw new Error(`${label}'s descriptor ${host.descriptor.ports === undefined ? "declares no ports, and its host opens them" : "declares ports, and its host opens none"}: the two agree`);
 		if (host.port) this.port = (ref, port, context) => this.#port(ref, port, context?.signal);
 		const { bake = {} } = options;
-		if (bake !== false && (typeof bake !== "object" || bake === null)) throw new Error(`bake is false or { prefix, sweepAfterMs }, not ${JSON.stringify(bake)}`);
+		if (bake !== false && (typeof bake !== "object" || bake === null)) throw new Error(`bake is false or { prefix, sweepAfterMs, sweepOtherGroups }, not ${JSON.stringify(bake)}`);
 		const prefix = bake === false ? undefined : (bake.prefix ?? "agentrun-seed");
 		if (prefix !== undefined && !/^[a-z][a-z0-9-]{0,40}$/.test(prefix)) throw new Error(`bake.prefix must be lowercase letters, digits and -, at most 41, starting with a letter, not ${JSON.stringify(prefix)}`);
 		const sweepAfterMs = bake === false || bake.sweepAfterMs === undefined ? BAKE_KEEP_MS : bake.sweepAfterMs;
 		if (!Number.isSafeInteger(sweepAfterMs) || sweepAfterMs <= 0) throw new Error(`bake.sweepAfterMs must be a whole number of ms above 0, not ${String(sweepAfterMs)}`);
 		this.#sweepAfterMs = sweepAfterMs;
+		const sweepOtherGroups = bake === false || bake.sweepOtherGroups === undefined ? "off" : bake.sweepOtherGroups;
+		if (!SWEEP_OTHER_GROUPS.includes(sweepOtherGroups)) throw new Error(`bake.sweepOtherGroups must be ${SWEEP_OTHER_GROUPS.map((mode) => JSON.stringify(mode)).join(", ")}, not ${JSON.stringify(sweepOtherGroups)}`);
+		this.#sweepOtherGroups = sweepOtherGroups;
 		// A built image is a child's (its entrypoint idles, and ready starts init): a pid1 host's bake is its seed's snapshot
 		// alone, whose entrypoint is init's.
 		const script = host.bake?.build !== undefined && host.facts.daemon === "child" ? bakedStart() : undefined;
@@ -1654,19 +1661,40 @@ export class HostedProvider implements ComputerProvider {
 	/**
 	 * Where the host lists its images (MachineBake.images, a vendor that keeps them until they are deleted): this bake's
 	 * group's images of other daemon builds last used more than sweepAfterMs ago (staleBakes), each deleted by the id the
-	 * listing answered; never the current one. Best effort: a failure is said on onNote and the bake stands.
+	 * listing answered; never the current one. With sweepOtherGroups, the listing is the whole prefix's with its use read,
+	 * and other groups' images no machine or pool runs from (otherGroupsStale) are said on onNote ("dry-run") or deleted
+	 * too ("on"). Best effort: a failure is said on onNote and the bake stands.
 	 */
 	async #sweepBakes(image: string, name: string, current: string): Promise<void> {
 		const bake = this.host.bake;
 		if (bake?.images === undefined) return;
 		const images = bake.images.bind(bake);
+		const others = this.#sweepOtherGroups !== "off";
 		const group = `${name.slice(0, name.lastIndexOf("-"))}-`;
-		const note = (words: string) => this.#onNote?.({ computer: image, note: `the old baked images ${group}* were not swept: ${words}` });
-		const listed = await this.#call(`the listing of the baked images ${group}*`, (ctx) => images(group, ctx), this.#timeouts.listMs);
+		const listedPrefix = others ? `${group.slice(0, group.slice(0, -1).lastIndexOf("-"))}-` : group;
+		const note = (words: string) => this.#onNote?.({ computer: image, note: `the old baked images ${listedPrefix}* were not swept: ${words}` });
+		const listed = await this.#call(`the listing of the baked images ${listedPrefix}*`, (ctx) => (others ? images(listedPrefix, ctx, { use: true }) : images(listedPrefix, ctx)), this.#timeouts.listMs);
 		if (!listed.ok) return note(listed.error.message);
-		for (const old of staleBakes(listed.value, { name, image: current }, Date.now(), this.#sweepAfterMs)) {
+		const now = Date.now();
+		const theirs = others ? otherGroupsStale(listed.value, { name, image: current }, now, this.#sweepAfterMs) : [];
+		if (this.#sweepOtherGroups === "dry-run") {
+			for (const one of theirs) {
+				const at = one.lastUsedAt as Date;
+				const days = ((now - at.getTime()) / 86_400_000).toFixed(1);
+				const of = one.name.slice(0, one.name.lastIndexOf("-"));
+				this.#onNote?.({ computer: image, note: `would delete ${one.name} (dry-run, nothing deleted): group ${of.slice(of.lastIndexOf("-") + 1)}, last ${one.lastUseOf ?? "use"} ${at.toISOString()} (${days} days), sandboxes ${one.sandboxes ?? 0}, pools ${one.pools ?? 0}` });
+			}
+		}
+		for (const old of staleBakes(listed.value, { name, image: current }, now, this.#sweepAfterMs)) {
 			const gone = await this.#call(`the delete of the old baked image ${old}`, (ctx) => bake.forget(old, ctx), this.#timeouts.requestMs);
 			if (!gone.ok) note(gone.error.message);
+		}
+		if (this.#sweepOtherGroups !== "on") return;
+		// Another group's image may be another deployment's: each one deleted is said, as each one failed is.
+		for (const one of theirs) {
+			const gone = await this.#call(`the delete of the old baked image ${one.image}`, (ctx) => bake.forget(one.image, ctx), this.#timeouts.requestMs);
+			if (!gone.ok) note(gone.error.message);
+			else this.#onNote?.({ computer: image, note: `deleted another group's baked image ${one.name}: last ${one.lastUseOf ?? "use"} ${(one.lastUsedAt as Date).toISOString()}, sandboxes ${one.sandboxes ?? 0}, pools ${one.pools ?? 0}` });
 		}
 	}
 

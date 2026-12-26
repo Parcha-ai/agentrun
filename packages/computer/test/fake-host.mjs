@@ -197,7 +197,9 @@ const START = Date.now();
  *    the held image of that name and lists each name asked in fake.finds; images: the images the vendor holds as the
  *    fake starts, [ref, { name, daemon, lastUsedAt? }] pairs, as another process's bake left them. listImages: the
  *    hook has images (MachineBake.images), which answers the held images whose names start with the prefix, with their
- *    lastUsedAt (a Date) where they have one, or throws when listImages is "fail"; each prefix asked is in fake.listings.
+ *    lastUsedAt (a Date) and lastUseOf where they have them, and, where asked for use ({ use: true }), the inUse, sandboxes
+ *    and pools they hold, or throws when listImages is "fail"; each prefix asked is in fake.listings, each read option
+ *    in fake.listingReads.
  *    fake.bakes[i].ran lists the commands run on the seed before its snapshot, and .open its processes still open then.
  *    idByName: the snapshot's id is its name's (`team/<name>:default`), as E2B answers it, so a bake of a name made
  *    before builds over it: the same id, now the new build's.
@@ -274,7 +276,7 @@ export function fakeHost({
 	const machines = new Map();
 	const held = [];
 	const heldBakes = [];
-	const fake = { machines, calls: [], events: [], requests: [], notices: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], builds: [], forgotten: [], finds: [], listings: [], oneShots: [], tunnels: [] };
+	const fake = { machines, calls: [], events: [], requests: [], notices: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], builds: [], forgotten: [], finds: [], listings: [], listingReads: [], oneShots: [], tunnels: [] };
 	let waitingBridges = notListening;
 	const step = async (name, ctx, machine) => {
 		fake.calls.push([name, machine?.id]);
@@ -1184,13 +1186,20 @@ export function fakeHost({
 							: {}),
 						...(listImages
 							? {
-									async images(prefix, ctx) {
+									async images(prefix, ctx, read) {
 										await step("images", ctx);
 										fake.listings.push(prefix);
+										fake.listingReads.push(read);
 										if (listImages === "fail") throw new Error("503: the listing is down");
 										return [...fake.images.entries()]
 											.filter(([, one]) => one.name?.startsWith(prefix))
-											.map(([image, { name, lastUsedAt }]) => ({ image, name, ...(lastUsedAt === undefined ? {} : { lastUsedAt }) }));
+											.map(([image, { name, lastUsedAt, lastUseOf, inUse, sandboxes, pools }]) => ({
+												image,
+												name,
+												...(lastUsedAt === undefined ? {} : { lastUsedAt }),
+												...(lastUseOf === undefined ? {} : { lastUseOf }),
+												...(read?.use && inUse !== undefined ? { inUse, sandboxes: sandboxes ?? 0, pools: pools ?? 0 } : {}),
+											}));
 									},
 								}
 							: {}),
