@@ -1531,8 +1531,9 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     else if (renewal.copies) renewal.note(FILES_MAY_MISS);
     renewal.lost?.(words);
     await renewal.untimed(held).catch(() => undefined);
-    // Given up with no word of what became of it: it may run on, so it goes now, not at the next call.
-    if (end.gaveUp && end.is === "lost") void letGoAside(held);
+    // Given up with no word of what became of it: it may run on, so it goes now, not at the next call. One that is not
+    // replaced has no next call to let it go, whatever its provider said of it.
+    if (end.is === "lost" && (end.gaveUp || !renewal.replaces)) void letGoAside(held);
     if (spent) await renewal.stop(state.spent!.message);
   };
   const lost = new WeakSet<ProviderComputer>();
