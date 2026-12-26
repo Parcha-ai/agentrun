@@ -35,6 +35,22 @@ async function runWith(t, createLoop) {
   return { opened, events, row: await settled(opened, "run-1") };
 }
 
+test("a redactor that holds no value cuts secret-shaped text, and leaves any other text as it came", () => {
+  const cut = fn(redactModule, "secretRedactor")([]);
+  assert.equal(cut(`refused key ${PLANTED} at the start`), "refused key [redacted] at the start");
+  const plain = {
+    empty: "",
+    words: "The run read 3 files, wrote notes.md and ended.\r\n\tDone \u{1f600}\n",
+    ids: "commit 3f9a2b7c1d0e4f5a6b7c8d9e0f1a2b3c4d5e6f7a, job 3f2b8c1e-5d4a-4e6b-9c7d-0a1b2c3d4e5f",
+    json: JSON.stringify(Array.from({ length: 2_000 }, (_, n) => ({ n, say: "plain words" }))),
+    // Longer than one piece of an answer, with no place to cut it.
+    base64: `data:image/png;base64,${"iVBORw0KGgoAAAANSUhEUgAA/+9k".repeat(2_000)}`,
+    letters: "a".repeat(50_000),
+  };
+  for (const [name, text] of Object.entries(plain)) assert.equal(cut(text), text, name);
+  assert.deepEqual(cut.heldValues(), [], "a request to the model is cut of held values only, and none is held");
+});
+
 test("a loop the runner cannot make fails the run without the key in its row or its error event", async (t) => {
   const { row, events } = await runWith(t, () => {
     throw new Error(`could not start: the provider refused key ${PLANTED}`);
