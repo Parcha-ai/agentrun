@@ -20,6 +20,8 @@ import { Channel } from "../dist/runner/run-channel.js";
 import { computerHere } from "../dist/runner/run-child-deps.js";
 import { journalSessions } from "../dist/runner/sessions.js";
 import { archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
+import { heldCutMs, heldCutTime, heldFilesWorkspace } from "../dist/workspace/held-files.js";
+import { heldRedactorOf } from "../dist/runner/redact.js";
 import { lineOf } from "../dist/workspace/computer-reconnect.js";
 import { FINAL_SYNC_MS } from "../dist/workspace/synced-folder.js";
 import { finalSyncRelease } from "../dist/runner/final-sync.js";
@@ -1319,6 +1321,27 @@ test("a release's own last copy that is slow and still moves past the time it ma
   assert.equal([...disk.files.keys()].filter((key) => /\/f\d+\.txt$/.test(key)).length, 60);
   assert.deepEqual([seen.released, syncFailed(seen), told.lost], [["c1"], [], []]);
   assert.ok(told.held > 0 && told.held <= took, `${told.held}`);
+});
+
+for (const [what, stands] of [["fails", false], ["stands still", true]]) test(`a release's own last copy whose try of a file not saved ${what}: the computer goes once, within one stand-still, and its time is booked to there`, async (t) => {
+  const { told, deps } = copyLimits({ stillMs: 300, maxMs: 20_000, last: () => true });
+  heldCutTime.ms = (size) => (size > 128 * 1024 ? 1 : heldCutMs(size));
+  t.after(() => void (heldCutTime.ms = heldCutMs));
+  const saved = new FakeArchilDisk();
+  const { seen, answer, machine, pass, booked, store } = await desktop(t, { deps: { ...deps, workspace: heldFilesWorkspace(archilWorkspace(saved, SYNCED), heldRedactorOf(["not-a-secret-canary-release-1"], [])) } });
+  writeFileSync(join(machine.root, "big.log"), "a line of a log\n".repeat(20_000));
+  assert.equal((await answer.finalSync.copy()).ok, false);
+  if (stands) machine.hold = (method) => (method === "files.read" || method.startsWith("tar.") ? new Promise(() => {}) : undefined);
+  pass(10_000);
+  const from = performance.now();
+  await assert.rejects(answer.release(), stands ? /it did not finish in time/ : /big\.log is not saved/);
+  assert.ok(performance.now() - from < 3_000);
+  assert.deepEqual([seen.released, told.lost.length, syncFailed(seen).length], [["c1"], 1, 1]);
+  const intervals = await store.computerIntervals.forRun("run-1");
+  assert.deepEqual(intervals.map((one) => one.endedAt !== null), [true]);
+  pass(60_000);
+  await pause(50);
+  assert.deepEqual(await booked(), { c1: 10_000 }, "nothing is booked after it went");
 });
 
 test("a release's own last copy still moving at the most it may take: given up there, the computer let go, every file saved is whole, and said", async (t) => {

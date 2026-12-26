@@ -512,3 +512,28 @@ test("a close that comes during the copy before a look-back leaves it to the fin
   await window.hooksFor(root.harness)();
   assert.deepEqual([(await root.said()).length, lines.length], [1, 1]);
 });
+
+test("only the run's end asks its last copy as the last one: a park's and a hand-over's are as they were", async (t) => {
+  const root = await runRoot(t);
+  const asked = [];
+  const life = registered();
+  registerComputerRelease(life.register, { finalSync: { provider: "daytona", sync: async (how) => (asked.push(how), LANDED), copy: async () => LANDED } }, told([]));
+  const window = () => createReleaseWindow({ releaseBoundMs: 5_000 }, { gate: undefined, settled: undefined, specNow: { lifecycle: life }, parked: undefined, clearParked() {}, hostReleased: false });
+  await window().hooksFor(root.harness)();
+  await window().hooksFor(root.harness, "end")();
+  assert.deepEqual(asked, [undefined, { last: true }]);
+});
+
+test("a file not saved at the copy before the look-back is said by the final sync alone: nothing where that lands, once where it does not", async (t) => {
+  const unsaved = { ok: false, error: { code: "refused", message: "f is not saved", unsaved: { paths: ["f"] } } };
+  for (const [final, said] of [[LANDED, 0], [unsaved, 1]]) {
+    const root = await runRoot(t);
+    const lines = [];
+    const life = registered();
+    registerComputerRelease(life.register, { finalSync: { provider: "daytona", sync: async () => final, copy: async () => unsaved } }, told(lines));
+    await life.beforeJobEnd[0](root.harness, roomOf());
+    assert.deepEqual([(await root.said()).length, lines.length], [0, 0]);
+    await life.beforeRelease[0](root.harness, { ...roomOf(), ending: true });
+    assert.deepEqual([(await root.said()).length, lines.length], [said, said]);
+  }
+});

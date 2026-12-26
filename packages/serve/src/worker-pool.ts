@@ -9,13 +9,16 @@ import { Worker, type ResourceLimits } from "node:worker_threads";
 /** A worker's answer read: its value, or the name of what failed (never words that may quote the job's text). */
 export type PoolAnswer<Value> = { value: Value } | { failed: string };
 
+/** The error a job past its deadline is refused with. `alone`: it had the worker from its call, waiting behind none. */
+export type Late = (why: string, alone: boolean) => Error;
+
 export type PoolOptions<Value> = {
   /** The job's noun in a refusal's words ("cut": "the cut did not finish within 300 ms"). */
   noun: string;
   /** The error a job not served is refused with, from its words. */
   unserved: (why: string) => Error;
   /** The error a job past its deadline is refused with, from its words, when it is not unserved's. */
-  late?: (why: string) => Error;
+  late?: Late;
   /** A reply the worker posted (one that carries its job's `id`) read as its answer. */
   answer: (reply: { id: number }) => PoolAnswer<Value>;
   /** The worker's heap limits, when it has any: past them it fails and refuses the job it held. */
@@ -40,7 +43,9 @@ type Pending<Value> = {
   readonly resolve: (value: Value) => void;
   readonly reject: (error: Error) => void;
   /** This job's error past its deadline, when it has its own (the pool's late, else unserved). */
-  readonly late?: (why: string) => Error;
+  readonly late?: Late;
+  /** No job ran or waited as this one was asked. */
+  readonly alone: boolean;
   timer?: NodeJS.Timeout;
 };
 
@@ -76,9 +81,9 @@ export class WorkerPool<Job extends object, Value> {
 
   /** `job` run in the worker (posted with an `id` its reply names), or refused past `timeMs`: with `late`'s error when
    *  given, else the pool's. */
-  run(job: Job, timeMs: number, late?: (why: string) => Error): Promise<Value> {
+  run(job: Job, timeMs: number, late?: Late): Promise<Value> {
     return new Promise<Value>((resolve, reject) => {
-      const pending: Pending<Value> = { job: { ...job, id: this.#next++ }, resolve, reject, late };
+      const pending: Pending<Value> = { job: { ...job, id: this.#next++ }, resolve, reject, late, alone: this.#running === undefined && this.#queue.length === 0 };
       pending.timer = setTimeout(() => this.#late(pending, timeMs), timeMs);
       this.#queue.push(pending);
       this.#pump();
@@ -95,7 +100,7 @@ export class WorkerPool<Job extends object, Value> {
       this.#worker = undefined;
       void stopped?.terminate();
     } else return;
-    pending.reject((pending.late ?? this.#options.late ?? this.#options.unserved)(`the ${this.#options.noun} did not finish within ${timeMs} ms`));
+    pending.reject((pending.late ?? this.#options.late ?? this.#options.unserved)(`the ${this.#options.noun} did not finish within ${timeMs} ms`, pending.alone));
     this.#pump();
   }
 

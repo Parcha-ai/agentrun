@@ -102,7 +102,7 @@ import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js"
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
 import { logLine } from "../print.js";
 import { comeBack, type Ended, type Line, lineOf, RECONNECT, type ReconnectBounds, type Tried, within } from "./computer-reconnect.js";
-import { claimHolds, type CopyLost, FINAL_SYNC_MS, fencedStore, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, finalSyncFailedLine, type LostCopy, lostWithin, type ReleaseCopyBounds } from "./synced-folder.js";
+import { claimHolds, type CopyLost, FINAL_SYNC_MS, fencedStore, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, finalSyncFailedLine, type LostCopy, lostWithin, type ReleaseCopyBounds, type SyncHow } from "./synced-folder.js";
 import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, redactedProviderText, reworded } from "./provider-error-words.js";
 import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
 import { redactSecrets } from "../redact/secrets.js";
@@ -401,7 +401,7 @@ export interface ClaimComputer {
    *  further so far, so a copy still working is told from one that stands still. `lostAtKeep`: why the copy
    *  `keepRow` made for the park did not land, when that is why it answered false; undefined when it landed, or when
    *  something else kept nothing (the final sync's own failure among them, said already). */
-  readonly finalSync?: { readonly provider: string; sync(): Promise<Result<void> | undefined>; copy(): Promise<Result<void> | undefined>; copyLeft?(): void; moves?(): number | Promise<number>; lostAtKeep(): Promise<LostCopy | undefined> };
+  readonly finalSync?: { readonly provider: string; sync(how?: SyncHow): Promise<Result<void> | undefined>; copy(): Promise<Result<void> | undefined>; copyLeft?(): void; moves?(): number | Promise<number>; lostAtKeep(): Promise<LostCopy | undefined> };
   /** Opens `port` of the claim's computer through its provider's own tunnel (ComputerProvider.port): its URL and how the
    *  provider guards it. Only a desktop, a phone or a sandbox this claim made or took back through its provider opens one;
    *  a sandbox not made yet, or one whose provider opens no port, is refused unsupported in words. Absent: the claim's
@@ -3250,16 +3250,16 @@ type FinalTaken = { answered: "pending" | "ok" | "failed" };
 
 /** A claim's final sync of its synced folder (ClaimComputer.finalSync): made unless its release began already (its
  *  computer let go, or going: nothing to sync). `taken`: told once it is made, its answer filled in when it comes. */
-function finalSyncOf({ final, copy, copyLeft, moves, lostAtKeep }: { final(): Promise<Result<void>>; copy: (() => Promise<Result<void>>) | undefined; copyLeft: (() => void) | undefined; moves: (() => number) | undefined; lostAtKeep(): LostCopy | undefined }, provider: string, closing: ClaimRelease, taken: (made: FinalTaken) => void): NonNullable<ClaimComputer["finalSync"]> {
+function finalSyncOf({ final, copy, copyLeft, moves, lostAtKeep }: { final(how?: SyncHow): Promise<Result<void>>; copy: (() => Promise<Result<void>>) | undefined; copyLeft: (() => void) | undefined; moves: (() => number) | undefined; lostAtKeep(): LostCopy | undefined }, provider: string, closing: ClaimRelease, taken: (made: FinalTaken) => void): NonNullable<ClaimComputer["finalSync"]> {
   let made: FinalTaken | undefined;
   return {
     provider,
-    async sync() {
+    async sync(how) {
       if (!closing.available(final)) return undefined;
       if (!made) {
         const state: FinalTaken = (made = { answered: "pending" });
         taken(state);
-        void final().then((synced) => void (state.answered = synced.ok ? "ok" : "failed"), () => void (state.answered = "failed"));
+        void final(how).then((synced) => void (state.answered = synced.ok ? "ok" : "failed"), () => void (state.answered = "failed"));
       }
       return final();
     },

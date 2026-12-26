@@ -30,6 +30,9 @@ type Dependencies = Pick<FalJobDeps, "work" | "key" | "base" | "guard" | "fetch"
 
 const INPUT_MAX = 50 * 1024 * 1024;
 const REPLY_MAX = 16 * 1024;
+/** The most bytes one read of a stored file asks for. A run's process reads its files over its runner's channel, whose
+ *  message holds at most 32 MiB (run-channel.ts MAX_FRAME), so a larger file is read in pieces. */
+const READ_PIECE = 8 * 1024 * 1024;
 const hash = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex");
 const handle = ({ ref, bytes, mime }: MediaPin): MediaAsset => ({ ref, bytes, mime });
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -199,6 +202,12 @@ function plan(input: Record<string, JsonValue>, root: unknown, asset: (file: unk
   return pending;
 }
 
+/** A finished output that is in the run's files and could not be read back. Its job was made and paid for, so the caller
+ *  collects the same job again (media-effects.ts), never makes it again. */
+export class OutputUnread extends Error {
+  override name = "OutputUnread";
+}
+
 export function mediaAssets(deps: Dependencies) {
   const { work, signal } = deps;
   const urls = new Map<string, string>();
@@ -242,8 +251,16 @@ export function mediaAssets(deps: Dependencies) {
     if (!Number.isSafeInteger(size) || size <= 0 || size > SAVE_MAX_BYTES) throw new Error("Invalid media file size.");
     const stat = await work.stat(path);
     if (stat?.kind !== "file" || stat.size !== size) throw new Error("Missing or changed media file.");
-    const bytes = await work.read(path, { length: size });
-    if (bytes.byteLength !== size || sha256 && hash(bytes) !== sha256) throw new Error("Media file changed.");
+    // One buffer of the file's size, at most SAVE_MAX_BYTES, filled a piece at a time.
+    const bytes = new Uint8Array(size);
+    for (let at = 0; at < size; at += READ_PIECE) {
+      signal.throwIfAborted();
+      const length = Math.min(READ_PIECE, size - at);
+      const piece = await work.read(path, { offset: at, length });
+      if (piece.byteLength !== length) throw new Error("Media file changed.");
+      bytes.set(piece, at);
+    }
+    if (sha256 && hash(bytes) !== sha256) throw new Error("Media file changed.");
     return bytes;
   }
 
@@ -319,7 +336,10 @@ export function mediaAssets(deps: Dependencies) {
         const pin = await limited(async () => {
           if (!pathOk(file.path) || !file.path.startsWith("media/")) throw new Error("Invalid media output path.");
           const existing = pins.find((p) => p.path === file.path);
-          const bytes = await read(file.path, file.bytes, existing?.sha256);
+          const bytes = await read(file.path, file.bytes, existing?.sha256).catch((error: unknown) => {
+            signal.throwIfAborted();
+            throw new OutputUnread(error instanceof Error ? error.message : String(error), { cause: error });
+          });
           const type = typeFor(bytes, file.content_type, file.path);
           if ("refused" in type || !/^(image|video|audio|model)\//.test(type.type)) throw new Error("Invalid media output.");
           return existing ?? register({ ref: randomUUID(), path: file.path, sha256: hash(bytes), bytes: file.bytes, mime: type.type });

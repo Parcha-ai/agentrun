@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Push } from "../dist/push.js";
+import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 import { raw } from "./store-target.mjs";
 import { builtConsole, call, client, cookieOf, FAUX, follow, scratch, serve } from "./support.mjs";
 
@@ -44,10 +46,10 @@ async function expo(t, steer = {}) {
       if (status !== 200) return void res.writeHead(status).end("busy");
       const send = req.url.endsWith("/send");
       (send ? got.sends : got.receipts).push(body);
-      const data = send
+      const answered = send
         ? body.map((message) => steer.ticket?.(message) ?? { status: "ok", id: `ticket-${++n}` })
         : Object.fromEntries(body.ids.map((id) => [id, steer.receipt?.(id) ?? { status: "ok" }]));
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data }));
+      setTimeout(() => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: answered })), steer.delay?.() ?? 0).unref();
     });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -244,6 +246,56 @@ test("a key changes only the devices it registered, and a revoked key's device g
   await ask(server.api);
   await until(() => push.messages().length === 1, "the device pushed to under its new key");
   assert.equal(push.messages()[0].to, OTHER);
+});
+
+test("a server closed while the push service has a message: answered in time it is told once, else the next server sends it", { timeout: 120_000 }, async (t) => {
+  let delay = 700;
+  const push = await expo(t, { delay: () => delay });
+  const data = join(await scratch(t), "agents");
+  const start = () => serve(t, { ...ON, data, push: { target: push.url } });
+  const first = await start();
+  assert.equal((await register(first.api)).status, 204);
+  await asker(first.api);
+  await ask(first.api);
+  await until(() => push.messages().length === 1, "the push service has the message");
+  await first.close();
+  const second = await start();
+  await settle(2_000);
+  assert.equal(push.messages().length, 1, "told once");
+
+  // No answer while it closes: whether it arrived is not known, and silence would be worse than twice.
+  delay = 60_000;
+  await ask(second.api);
+  await until(() => push.messages().length === 2, "the push service has the second message");
+  const closing = Date.now();
+  await second.close();
+  assert.ok(Date.now() - closing < 10_000, "a silent push service does not hold a server up");
+  delay = 0;
+  await start();
+  await until(() => push.messages().length === 3, "sent by the next server");
+});
+
+test("a question that reads as gone in a closing server is asked for again by the next", { timeout: 30_000 }, async (t) => {
+  const push = await expo(t);
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
+  const server = () => new Push(store, Buffer.alloc(32, 1), () => undefined, { enabled: true, target: push.url, secretOf: () => "made-up" });
+  const first = server();
+  await first.register("owner", DEVICE, { platform: "android", token: TOKEN });
+  let answer;
+  const asked = new Promise((reading) => first.start(() => new Promise((resolve) => ((answer = resolve), reading()))));
+  assert.equal(await first.emit({ run_id: "run-1", pending: { kind: "question" } }, { kind: "question" }, "one"), "queued");
+  await asked;
+  const closing = first.close();
+  answer(undefined);
+  await closing;
+  assert.deepEqual(push.messages(), []);
+
+  const second = server();
+  t.after(() => second.close());
+  second.start(async () => ({ marker: "one", askedAt: new Date().toISOString() }));
+  await until(() => push.messages().length === 1, "the next server tells it", 5_000);
 });
 
 test("a server token given another value, under the same id, silences the devices the old one registered", { timeout: 120_000 }, async (t) => {

@@ -44,6 +44,31 @@ describe('a process known to have no running child', () => {
     assert.equal(await childless(10, 20, { ...table({ 10: PARENT }), listed: async () => { throw error('ENOENT'); } }), true, 'no list kept: read whole');
   });
 
+  /** A child that runs until it is read a second time, whose first reading comes back `ms` late; `looks`: how many were begun. */
+  const slow = (ms, then) => {
+    const it = { looks: 0, listed: async () => [], pids: async () => { it.looks += 1; return [10, 11]; }, stat: async (pid) => {
+      if (pid === 10) return PARENT;
+      if (it.looks > 1) return line(11, then, 10);
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      return line(11, 'S', 10);
+    } };
+    return it;
+  };
+  test('a look that began within the wait and comes back after it is not the last: the child it saw has ended since', async () => {
+    const seen = slow(80, 'Z');
+    assert.equal(await childless(10, 20, seen), true);
+    assert.equal(seen.looks, 2);
+  });
+  test('one look begins after the wait, and what it sees is said', async () => {
+    const seen = slow(80, 'S');
+    assert.equal(await childless(10, 20, seen), false);
+    assert.equal(seen.looks, 2);
+    const { childOf } = await import('../dist/host/childless.js');
+    assert.equal(await childOf(10, 0, slow(0, 'S')), 'running');
+    assert.equal(await childOf(10, 0, table({ 10: PARENT, 11: error('EACCES') })), 'unknown', 'a look that failed');
+    assert.equal(await childOf(10, 0, { pids: () => new Promise(() => {}), stat: async () => PARENT }, 30), 'unknown', 'a look that does not come back');
+  });
+
   test('the real process table: false while a child runs, true once it is killed', { skip: process.platform !== 'linux' && 'no /proc here' }, async () => {
     const parent = spawn(process.execPath, ['-e', "const c = require('child_process').spawn('sleep', ['60']); c.on('exit', () => console.log('ended')); console.log(c.pid); setInterval(() => {}, 1e6)"], { stdio: ['ignore', 'pipe', 'inherit'] });
     try {

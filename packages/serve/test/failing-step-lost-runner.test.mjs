@@ -13,7 +13,7 @@ import { acpAdapter, GROK_MCP_TOOLS, GROK_PROXY_ENV, grokFacts, grokProxy, museF
 import * as cap from "@parcha/agentrun-kernel/kernel/cap";
 import { fakeAnthropic } from "../../run-adapters-acp/test/fake-anthropic.mjs";
 import { fakeResponses } from "../../run-adapters-acp/test/fake-responses.mjs";
-import { fakeRecipe } from "../../run-adapters-acp/test/helpers.mjs";
+import { fakeEvents, fakeRecipe } from "../../run-adapters-acp/test/helpers.mjs";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 import { openRequestsOf } from "../dist/runner/metrics.js";
@@ -47,6 +47,13 @@ const PROGRAMS = {
   },
 };
 const RATES = { input: 1, output: 5 };
+const alive = (pid) => {
+  try {
+    return process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+};
 
 for (const [name, program] of Object.entries(PROGRAMS))
   for (const [lostAt, most] of [[[3], 5], [[1], 6], [[1, 2], 7]]) test(`${name}'s proxy: a step that breaks off each time, its runner lost during request ${lostAt.join(" and ")}, asks ${most} times at most, each booked once, and no hold stays`, { timeout: 120_000 }, async (t) => {
@@ -60,6 +67,8 @@ for (const [name, program] of Object.entries(PROGRAMS))
     let place;
     t.after(async () => {
       await Promise.all(runners.map((runner) => runner.close().catch(() => {})));
+      // A lost runner's program outlives its close for a moment and still writes in the folder the store's clean-up removes.
+      if (place) await until(() => !fakeEvents({ countFile: join(place, "events.jsonl") }).some(({ pid }) => alive(pid)), "every program started here to be gone", 20_000);
       // A lost runner leaves its work folder sealed.
       if (place) execFileSync("chmod", ["-R", "u+rwX", place]);
     });

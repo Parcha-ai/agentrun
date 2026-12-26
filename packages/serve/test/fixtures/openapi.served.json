@@ -5389,7 +5389,7 @@
                         "tools": {
                           "type": "array",
                           "maxItems": 20,
-                          "description": "The 20 tools with the most calls, by name on a tie; `errors` counts the calls that failed (an error, a result the tool reads as failed such as a refused fetch, or no result at all).",
+                          "description": "The 20 tools with the most calls, by name on a tie; `errors` counts the calls that failed (an error, a result the tool reads as failed such as a refused fetch, or no result at all), never one refused before it ran or one marked as closed by the run's end; a run that ended on an earlier version keeps the count stored at its end.",
                           "items": {
                             "type": "object",
                             "additionalProperties": false,

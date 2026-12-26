@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 const { heldRedactorOf } = await import("../dist/runner/redact.js");
-const { heldCuts, heldCutsPooled, heldCutTime, heldCutMs, heldCutStartWords, heldFilesWorkspace, heldFolderStore, HELD_BINARY_WORDS, HELD_INLINE_BYTES, HELD_STREAM_WORDS, HELD_UNSERVED_WORDS, REFUSED_FILE } = await import("../dist/workspace/held-files.js");
+const { heldCuts, heldCutsPooled, heldCutTime, heldCutMs, heldCutStartWords, heldFilesWorkspace, heldFolderStore, HELD_BINARY_WORDS, HELD_INLINE_BYTES, HELD_LATE_WORDS, HELD_STREAM_WORDS, HELD_UNSERVED_WORDS, REFUSED_FILE } = await import("../dist/workspace/held-files.js");
 const { heldCutAnswer } = await import("../dist/workspace/held-cut-worker.js");
 const { localWorkspace } = await import("../dist/workspace/index.js");
 const { falJob } = await import("../dist/fal-gateway.js");
@@ -135,7 +135,7 @@ test("a streamed piece whose check misses its deadline refuses the stream as unc
       yield binary(2 * MIB);
     }
     const got = await held.putStream("synced.bin", 2 * MIB, pieces());
-    assert.deepEqual(got, { ok: false, error: { code: "refused", message: `${REFUSED_FILE} ${HELD_UNSERVED_WORDS}` } });
+    assert.deepEqual(got, { ok: false, error: { code: "refused", message: `${REFUSED_FILE} ${HELD_LATE_WORDS}`, untilChanged: true } });
   } finally {
     heldCutTime.ms = heldCutMs;
   }
@@ -204,4 +204,33 @@ test("a fal job's video collected into a Mode 2 run's folder is checked off the 
   assert.equal(heldCutsPooled.data, before + 1, "the video was checked in the worker");
   assert.ok(heldMs < 1_000, `the loop was held ${Math.round(heldMs)} ms`);
   assert.ok(readFileSync(join(dir, answer.files[0].path)).equals(video), "the video landed as it came");
+});
+
+test("a sync's file whose check had the worker to itself is refused until it changes; one that waited behind another's is sent again, and lands", { timeout: 120_000 }, async () => {
+  const landed = [];
+  const store = { put: async (path) => (landed.push(path), { ok: true, value: undefined }), putStream: async (path, size, chunks) => {
+    for await (const chunk of chunks) void chunk;
+    return { ok: true, value: undefined };
+  } };
+  // Two runs' folders, one check at a time of the files this long (checks-apart.ts).
+  const [one, two] = [heldFolderStore(store, redactor()), heldFolderStore(store, redactor())];
+  const late = { ok: false, error: { code: "refused", message: `${REFUSED_FILE} ${HELD_LATE_WORDS}`, untilChanged: true } };
+  const again = { ok: false, error: { code: "refused", message: `${REFUSED_FILE} ${HELD_UNSERVED_WORDS}` } };
+  // The process of the check before is gone by then: the next starts as it is asked.
+  const processGone = () => new Promise((resolve) => setTimeout(resolve, 1_000));
+  await processGone();
+  heldCutTime.ms = () => 1;
+  try {
+    assert.deepEqual(await Promise.all([one.put("a.bin", binary(4 * MIB)), two.put("b.bin", binary(2 * MIB))]), [late, again]);
+    await processGone();
+    async function* pieces() {
+      yield binary(2 * MIB);
+    }
+    assert.deepEqual(await Promise.all([one.put("a.bin", binary(4 * MIB)), two.putStream("c.bin", 2 * MIB, pieces())]), [late, again]);
+  } finally {
+    heldCutTime.ms = heldCutMs;
+  }
+  assert.deepEqual(landed, []);
+  assert.deepEqual(await two.put("b.bin", binary(2 * MIB)), { ok: true, value: undefined });
+  assert.deepEqual(landed, ["b.bin"]);
 });
