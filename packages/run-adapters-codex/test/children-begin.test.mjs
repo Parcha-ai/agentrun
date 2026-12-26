@@ -8,7 +8,7 @@ import { Children } from '../dist/children.js';
 import { agent, CLASSIC, CODE, lookupBy, outputs, ROOT, skip, spawn, until, words, world } from './children-world.mjs';
 
 /** Holds back what Codex says of the sub-agents' own threads while `on`, from its next app-server on. `first`: the next call
- *  of that kind is heard of only after the turn it starts, with all that follows it. */
+ *  of that kind is heard of only after the turn it starts, with all that follows it, and with `kept` not before `go()`. */
 const late = { on: false, held: [], order: [], kinds: [], first: undefined };
 const read = AppServer.prototype.read;
 AppServer.prototype.read = function () {
@@ -35,21 +35,37 @@ AppServer.prototype.read = function () {
     if (n.method === 'turn/completed') begun.delete(threadId);
     if (parked && n.method === 'turn/started') {
       const { after } = parked;
-      parked = undefined;
-      after.forEach(hear);
+      late.go = () => {
+        parked = undefined;
+        after.forEach(hear);
+      };
+      if (!late.kept) late.go();
     }
   } };
   return read.call(this);
 };
 const hold = (t) => {
   Object.assign(late, { on: true, held: [], order: [], kinds: [] });
-  t.after(() => Object.assign(late, { on: false, first: undefined }));
+  t.after(() => Object.assign(late, { on: false, first: undefined, kept: false }));
 };
 const release = () => {
   late.on = false;
   for (const one of late.held.splice(0)) one();
 };
 const children = (w) => w.bodies.filter((one) => one.who !== ROOT);
+/** The mark that the call `name` gave the sub-agent `id` (child_a) work, in a log that is then cut by hand to before that work's
+ *  turn. The adapter leaves it out, or names a later turn, when it read the call's own line or the new turn's start first; that
+ *  is a matter of the moment. */
+const withMark = (records, name, id) => {
+  const batches = records.flatMap(({ data }) => data?.input?.streams ?? []);
+  const lines = batches.flatMap((streams) => Object.entries(streams).flatMap(([stream, { entries }]) => (stream.startsWith('rollout:') ? entries.map((one) => ({ streams, own: stream === `rollout:${id}`, line: JSON.parse(one.data) })) : [])));
+  const { streams, line } = lines.findLast((one) => !one.own && one.line.payload.type === 'function_call' && one.line.payload.name === name);
+  const turn = line.payload.call_id;
+  const given = { path: '/root/child_a', ...(name === 'spawn_agent' ? {} : { last: lines.find((one) => one.own && one.line.payload.type === 'task_started').line.payload.turn_id }) };
+  const mark = batches.flatMap((one) => one['codex.child-turn']?.entries ?? []).find((one) => one.data.given && one.data.turn === turn);
+  if (mark) mark.data.given = given;
+  else (streams['codex.child-turn'] ??= { from: 0, entries: [] }).entries.push({ data: { threadId: id, turn, given } });
+};
 const mainRests = () => until(() => late.order.at(-1) === 'main completed');
 
 for (const model of [CODE, CLASSIC]) for (const what of ['new', 'resting', 'new and written to']) test(`${model}: a turn waits for the work it gave a ${what} sub-agent, heard of only after the main thread rests`, { skip, timeout: 60_000 }, async (t) => {
@@ -251,6 +267,7 @@ for (const model of [CODE, CLASSIC]) test(`${model}: a stop before a sub-agent b
 /** The session's log as a crash leaves it before the sub-agent began: `kept` lines of its rollout in it, or nothing of it. */
 const cutLog = async (w, id, whole) => {
   const records = await w.store.read('s1');
+  withMark(records, 'spawn_agent', id);
   const turnOf = (one) => (one.data.includes('"task_started"') ? JSON.parse(one.data).payload.turn_id : undefined);
   // One started with its parent's history has the parent's turn in its own lines, under the parent's id.
   const others = new Set(records.flatMap(({ data }) => Object.entries(data?.input?.streams ?? {})).flatMap(([name, { entries }]) => (name.startsWith('rollout:') && name !== `rollout:${id}` ? entries.flatMap((one) => turnOf(one) ?? []) : [])));
@@ -315,6 +332,7 @@ for (const model of [CODE, CLASSIC]) test(`${model}: a message left as the runne
   await a.close();
   // The log without the marks that nothing was to begin, as a crash just before them leaves it.
   const records = await w.store.read('s1');
+  withMark(records, 'send_message', w.children().get('child_a').id);
   let given = 0;
   for (const { data } of records) {
     const marks = data?.input?.streams?.['codex.child-turn'];
@@ -459,6 +477,7 @@ for (const model of [CODE, CLASSIC]) for (const swapped of [false, true]) test(`
   await lose(a, first);
   // The log as a crash leaves it before the second turn's start is in it.
   const records = await w.store.read('s1');
+  withMark(records, 'followup_task', id);
   let turns = 0;
   for (const { data } of records) {
     const rollout = data?.input?.streams?.[`rollout:${id}`];
@@ -485,5 +504,62 @@ for (const model of [CODE, CLASSIC]) for (const swapped of [false, true]) test(`
   assert.equal(toldTo(w), 1, 'told once');
   assert.equal(children(w).length, 2, 'nothing of it runs again by itself');
   assert.equal(w.booked.length, w.asked.length, 'every request is booked once');
+  await c.close();
+});
+
+for (const model of [CODE, CLASSIC]) test(`${model}: work given again whose turn is in the log before the call is heard of leaves no mark, and is told as interrupted, once over two restarts`, { skip, timeout: 60_000 }, async (t) => {
+  let crashed = 0;
+  const w = world(t, model, async (who, k) => {
+    if (who !== ROOT) return k === 0 ? [words('first answer')] : new Promise(() => {});
+    if (crashed === 1) return new Promise(() => {});
+    if (crashed) return [words('all done')];
+    if (k === 2) {
+      hold(t);
+      Object.assign(late, { first: 'interacted', kept: true, go: undefined });
+    }
+    return [[spawn('child_a')], [agent('wait_agent', { timeout_ms: 20_000 })], [agent('followup_task', { target: 'child_a', message: 'go on' })]][k] ?? [words('main')];
+  });
+  const lose = async (session, stop) => {
+    stop.abort();
+    await session.turnEnd().catch(() => undefined);
+    await session.close();
+    Object.assign(late, { on: false, held: [], kept: false });
+  };
+  const told = () => w.bodies.filter((one) => one.who === ROOT).at(-1).body.input.filter((item) => /interrupted before they finished, and are not running now: \/root\/child_a\./.test(JSON.stringify(item))).length;
+  const first = new AbortController();
+  const a = await w.open_(first.signal);
+  await a.send('go');
+  await until(() => late.go && children(w).length === 2);
+  const { id } = w.children().get('child_a');
+  /** The turns begun in the log: the sub-agent's (`its`), or the main thread's. */
+  const starts = async (its) => (await w.store.read('s1')).flatMap(({ data }) => Object.entries(data?.input?.streams ?? {})).filter(([name]) => name.startsWith('rollout:') && name.endsWith(id) === its).flatMap(([, { entries }]) => entries).filter((one) => one.data.includes('"task_started"')).length;
+  await until(async () => (await starts(true)) === 2);
+  late.go();
+  await mainRests();
+  await lose(a, first);
+  assert.equal((await marksOf(w)).filter((one) => one.given).length, 1, 'the mark of its first work alone');
+  const [asked, booked, turns] = [w.asked.length, w.booked.length, await starts(false)];
+  assert.equal(booked, asked, 'each request before the crash is booked once');
+  crashed = 1;
+  const second = new AbortController();
+  const b = await w.open_(second.signal);
+  const before = w.bodies.length;
+  await b.recover();
+  await until(() => w.bodies.length > before);
+  assert.deepEqual([told(), toldTo(w)], [1, 0], 'told as interrupted, and of nothing as lost');
+  // Lost again once the turn that reads it is in the log.
+  await until(async () => (await starts(false)) > turns);
+  assert.equal(w.asked.length - asked, 1, 'asked once');
+  await lose(b, second);
+  crashed = 2;
+  const c = await w.open_();
+  await c.recover();
+  assert.equal((await c.turnEnd()).status, 'completed');
+  assert.deepEqual([told(), toldTo(w)], [1, 0], 'told once');
+  assert.equal(w.bodies.at(-1).body.input.filter((item) => item.type === 'agent_message' && JSON.stringify(item).includes('first answer')).length, 1, 'its first answer reached the main thread once');
+  assert.deepEqual([w.asked.length - asked, w.booked.length - booked], [2, 2], 'one request a restart, booked once each');
+  assert.equal(new Set([...w.asked.slice(asked), ...w.booked.slice(booked)]).size, 1, 'the main thread alone: nothing of the sub-agent is booked again');
+  assert.ok(!w.asked.slice(asked).includes(id));
+  assert.equal(children(w).length, 2, 'nothing of it runs again by itself');
   await c.close();
 });
