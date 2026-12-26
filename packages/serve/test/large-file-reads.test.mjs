@@ -8,14 +8,17 @@ import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, statSync,
 import { delimiter, join } from "node:path";
 import { duplexPair } from "node:stream";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { pdfPages } from "../dist/pdf-pages.js";
 import { ANSWER_BYTES, PIECE_BYTES, runBigWrites } from "../dist/runner/big-writes.js";
 import { Channel, MAX_FRAME } from "../dist/runner/run-channel.js";
 import { registerRunErrors } from "../dist/runner/run-errors.js";
 import { localWorkspace } from "../dist/workspace/index.js";
+import { fileTools, piEnv } from "../dist/workspace/pi-env.js";
 import { piecedWorkspace } from "../dist/workspace/pieced.js";
 import { READ_MAX } from "../dist/workspace/workspace.js";
 import { PNG } from "./fixtures/faux-web-files.mjs";
+import { hostToolsOf } from "./host-tools-of.mjs";
 import { scratch } from "./support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 
@@ -260,23 +263,66 @@ test("a failed read ends its turn: the next one waiting is made", async (t) => {
   assert.equal(sha(await next), want);
 });
 
-test("a read that waits is let go when the run is stopped, and lets no other in beside the one under way", async (t) => {
-  const run = new AbortController();
-  const { work, put, seen } = await heldFiles(t, { signal: run.signal });
+for (const attached of [false, true]) test(`a read that waits is let go when its tool call is cut, and one the run makes itself after that comes back whole${attached ? ", in a folder attached to a computer" : ""}`, { timeout: 60_000 }, async (t) => {
+  const run = new AbortController(), call = new AbortController();
+  const { work, put, seen } = await heldFiles(t, { attached, signal: run.signal });
   const [first, , , last] = names.map((name) => sha(put(name, randomBytes(MAX_FRAME + 1))));
   const { looked, asked, go, started } = piecesAsked(seen);
-  const reading = work.read("a.bin");
+  t.after(go);
+  const reading = work.read("a.bin", { signal: call.signal });
   await started;
   const stopped = new Error("the run was stopped");
-  const waiting = ["b.bin", "c.bin"].map((name) => assert.rejects(work.read(name), stopped));
+  const waiting = ["b.bin", "c.bin"].map((name) => assert.rejects(work.read(name, { signal: call.signal }), stopped));
   await waitingReads(looked, 3, work);
-  run.abort(stopped);
+  call.abort(stopped);
   await Promise.all(waiting);
-  await assert.rejects(work.read("d.bin"), stopped);
-  assert.deepEqual(asked, ["a.bin"], "none of them was begun");
+  const ending = work.read("d.bin");
+  await waitingReads(looked, 4, work);
+  assert.deepEqual([...new Set(asked)], ["a.bin"], "none was begun beside the one under way");
   go();
   assert.equal(sha(await reading), first, "the one under way ends as it would have");
-  assert.equal(sha(await work.read("d.bin")), last, "a read with none before it waits for nothing");
+  assert.equal(sha(await ending), last, "its turn is free after it");
+  assert.deepEqual([...new Set(asked)], ["a.bin", "d.bin"], "the two let go were never begun");
+});
+
+test("an edit of a large text file that waits to read it is let go when its call is stopped, the file as it was", { timeout: 60_000 }, async (t) => {
+  const { work, put, seen, at } = await heldFiles(t, { signal: new AbortController().signal });
+  put("a.bin", randomBytes(MAX_FRAME + 1));
+  const text = put("b.txt", Buffer.alloc(MAX_FRAME + 1, "x"));
+  const { looked, asked, go, started } = piecesAsked(seen);
+  t.after(go);
+  const reading = work.read("a.bin");
+  await started;
+  const env = piEnv(work, { cwd: "/workspace", env: {}, defaultTimeoutS: 120 }), call = new AbortController();
+  const [edit] = hostToolsOf({ env: async () => env }, ["edit"], ctx, new Map(), fileTools());
+  const editing = edit.call({ path: "b.txt", edits: [{ oldText: "xx", newText: "y" }] }, { callId: "c-1", signal: call.signal }).then((answer) => answer.isError, () => true);
+  await waitingReads(looked, 2, work);
+  call.abort();
+  assert.equal(await editing, true);
+  go();
+  await reading;
+  // One more read, whole, comes after any that still waits.
+  await work.read("a.bin");
+  assert.ok(!asked.includes("b.txt"), "its file was never read");
+  assert.equal(sha(readFileSync(at("b.txt"))), sha(text));
+});
+
+test("a read that waits is let go when the run's claim ends, with a tool call's signal or none", { timeout: 60_000 }, async (t) => {
+  const run = new AbortController();
+  const { work, put, seen } = await heldFiles(t, { signal: run.signal });
+  for (const name of names) put(name, randomBytes(MAX_FRAME + 1));
+  const { looked, asked, go, started } = piecesAsked(seen);
+  t.after(go);
+  const reading = work.read("a.bin");
+  await started;
+  const lost = new Error("the claim was lost");
+  const waiting = [work.read("b.bin"), work.read("c.bin", { signal: new AbortController().signal })].map((read) => assert.rejects(read, lost));
+  await waitingReads(looked, 3, work);
+  run.abort(lost);
+  await Promise.all(waiting);
+  assert.deepEqual(asked, ["a.bin"]);
+  go();
+  await reading;
 });
 
 test("reads that wait are let go when the run's channel ends", async (t) => {

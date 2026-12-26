@@ -27,14 +27,14 @@ export type Pieces = {
   readonly answer: number;
 };
 
-/** Runs `work` once no other work of the same turns is under way. */
-type InTurn = <T>(work: () => Promise<T>) => Promise<T>;
+/** Runs `work` once no other work of the same turns is under way, or never when `signal` aborts while it waits. */
+type InTurn = <T>(work: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
 
 /** Turns taken one after another, in the order asked for. One that fails ends its turn like one that doesn't, and one
- *  that waits is let go with `signal`'s reason when that aborts; the one under way keeps its turn until it ends. */
-function turns(signal?: AbortSignal): InTurn {
+ *  that waits is let go with its `signal`'s reason when that aborts; the one under way keeps its turn until it ends. */
+function turns(): InTurn {
   let last: Promise<void> | undefined;
-  return async (work) => {
+  return async (work, signal) => {
     const before = last;
     let end!: () => void;
     const mine = new Promise<void>((resolve) => { end = resolve; });
@@ -54,9 +54,10 @@ function turns(signal?: AbortSignal): InTurn {
  *  decodes it) with a write or a create of more than `pieces.piece` bytes made through the runner's pieced one, under
  *  `signal`: the runner pulls it a piece at a time. A smaller one is one call, as before. A read whose answer is over
  *  `pieces.answer` is made a piece at a time (readPieced), one such read after another: `inTurn` is the turn they share,
- *  with the attached Workspace's too. Its attach is the runner's pieced attach, so the attached
- *  Workspace is pieced the same way. No `pieces` (a runner that hands none): `remote` itself. */
-export function piecedWorkspace(remote: Workspace, pieces: Pieces | undefined, signal?: AbortSignal, inTurn: InTurn = turns(signal)): Workspace {
+ *  with the attached Workspace's too. One that waits is let go when `signal` aborts, or its caller's own (a tool call's,
+ *  which a stop of the run aborts). Its attach is the runner's pieced attach, so the attached Workspace is pieced the
+ *  same way. No `pieces` (a runner that hands none): `remote` itself. */
+export function piecedWorkspace(remote: Workspace, pieces: Pieces | undefined, signal?: AbortSignal, inTurn: InTurn = turns()): Workspace {
   if (!pieces || typeof pieces.write !== "function" || !Number.isSafeInteger(pieces.piece) || pieces.piece < 1) return remote;
   const { write: writePieces, writeNew: createPieces, attach: attachPieced, piece, answer } = pieces;
   /** `data` as the bytes the runner pulls, when it is more than one piece; undefined when it goes as one call. */
@@ -85,9 +86,10 @@ export function piecedWorkspace(remote: Workspace, pieces: Pieces | undefined, s
    *  file still being written to is read as it stands. One past that waits its turn, and is read a piece at a time into
    *  one buffer, between two looks at the file: one that changed in between is refused, never two versions joined. The
    *  limit is stat's own: a change that keeps the file's size and its time, as the backend gives it, goes unseen. */
-  const readPieced: Workspace["read"] = async (path, range) => {
-    const offset = range?.offset ?? 0;
-    const length = range?.length;
+  const readPieced: Workspace["read"] = async (path, asked) => {
+    // The caller's signal ends its wait here, and never crosses the channel.
+    const { signal: caller, ...range } = asked ?? {};
+    const { offset = 0, length } = range;
     // One piece or less, or a range the backend refuses in its own words.
     const larger = length === undefined || (Number.isSafeInteger(length) && length > piece && length <= READ_MAX);
     if (!larger || !Number.isSafeInteger(offset) || offset < 0) return remote.read(path, range);
@@ -113,7 +115,7 @@ export function piecedWorkspace(remote: Workspace, pieces: Pieces | undefined, s
       const after = await remote.stat(path);
       if (after?.kind !== "file" || after.size !== before.size || after.mtimeMs !== before.mtimeMs) throw changed();
       return bytes;
-    });
+    }, caller && signal ? AbortSignal.any([caller, signal]) : caller ?? signal);
   };
   const writeNew = remote.writeNew;
   return {
