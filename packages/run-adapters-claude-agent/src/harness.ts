@@ -1180,10 +1180,14 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               throw ctx.signal.reason ?? mirrorUnmapped('a batch the Agent SDK could not keep in the log');
             }
             // The CLI could not summarise its conversation to make room, or could (its `compact_result`). It says so nowhere
-            // else, and goes on: the person is told each time, and the turn ends once the CLI tries no more.
+            // else, and goes on: a joined terminal is told each time, the run's timeline of a failure alone, and the turn ends
+            // once the CLI tries no more.
             if (m.type === 'system' && m.subtype === 'status') {
               const { compact_result: summary, compact_error: why } = m as { compact_result?: unknown; compact_error?: unknown };
-              if (summary === 'success') failedSummaries = 0;
+              if (summary === 'success') {
+                failedSummaries = 0;
+                if (!ctx.signal.aborted) options.attach?.said(SUMMARISED);
+              }
               // `too_few_groups`: nothing to summarise yet (a long first message). It tries again by itself: no failure to tell.
               else if (summary === 'failed' && why !== 'too_few_groups' && !ctx.signal.aborted && !options.rests?.()) {
                 const over = ++failedSummaries >= SUMMARY_TRIES;
@@ -1412,6 +1416,9 @@ export class LoginRestart extends Restart {}
 
 /** The summaries in a row that fail before the pinned CLI tries no more in its process (measured). */
 const SUMMARY_TRIES = 3;
+
+/** What a joined terminal reads when the CLI summarised the conversation. */
+const SUMMARISED = 'The conversation got long, so its earlier part was summarised to make room. The work goes on from the summary.';
 
 /** What the person reads when the CLI could not summarise the conversation, with its reason: it goes on, or (`over`) the
  *  turn ends here. */
