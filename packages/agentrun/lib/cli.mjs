@@ -646,7 +646,7 @@ async function messageAndWait(client, req, runId, timeout) {
   // made for this command, a replayed answer is this command's own message, sent after the mark: the mark holds.
   const replayed = !sent.ownKey && sent.response.headers.get("idempotent-replayed") === "true";
   if (replayed) client.io.stderr.write(`The server answered this --idempotency-key with the message sent before (Idempotent-Replayed): waiting for its turn as \`agentrun runs wait ${runId} --message\` does.\n`);
-  return waitRun(client, runId, timeout === undefined ? undefined : Math.max(1, deadline - Date.now()), { message: messageIdOk(message) ? message : undefined, mark: replayed ? undefined : mark.value, replayed });
+  return waitRun(client, runId, timeout === undefined ? undefined : Math.max(1, deadline - Date.now()), { message: messageIdOk(message) ? message : undefined, mark: replayed ? undefined : mark.value, replayed, at: Date.parse(sent.response.headers.get("date")) });
 }
 
 /** How long `runs message` goes on sending a refused message again, from its first try: as long as a request with a key

@@ -300,7 +300,7 @@ function turnOf({ message, mark }) {
  *  before the message for a while, and that message may open the run again, so an end that may be the older one is none.
  *  Against the run as it was before the send (`mark`): one that was completed fails only on a later turn, and one that
  *  had failed or been cancelled has ended again once its end is a later one. Else the end is later than `since`, the
- *  server's clock at the wait's first read, which comes after the send. */
+ *  server's clock as it took the message (`turn.at`), or at the wait's first read, which comes after the send. */
 function endedSince(run, mark, since) {
   if (EXIT[run.status] !== 1) return false;
   if (mark?.status === "completed") return true;
@@ -354,8 +354,9 @@ function refusedSince(client, run, runId, code) {
  *  row counts: a server that took a message may go on answering the ended run, its last answer final, until the
  *  message's turn starts. An ended run no row of which names the message is read for what it says of it (isPast), and the
  *  wait ends at once when it is past it. A message the run refused ends the wait with its reason on stderr, nothing
- *  printed, exit 6. `turn.replayed`: a send the server answered as one before. With `refusals` (runs wait alone), a
- *  message refused after the run's answer is said on stderr too (refusedSince).
+ *  printed, exit 6. `turn.replayed`: a send the server answered as one before; `turn.at`: the server's
+ *  clock at its answer to the send. With `refusals` (runs wait alone), a message refused after the run's answer is said on
+ *  stderr too (refusedSince).
  *  With `unnamed` (a function), the caller holds a run it has not named (a start's): it is
  *  called before a read the server refuses, or one that reaches no server, ends the wait, so the run is named.
  *  A run that stays open for an attached terminal reads working and idle between turns: once it serves the turn's answer
@@ -384,9 +385,10 @@ async function waitFor(client, runId, timeoutMs, turn, failed, turnEnd, refusals
   // The message found behind the run by its read (isPast), and whether a read that does not say was told.
   let over = false;
   let told = false;
-  // The server's clock past this wait's first read; and where the last page said the run is, and how many such pages came
-  // since the run was read for the message (LOOK_EVERY).
-  let since;
+  // The server's clock past its answer to the send, else past this wait's first read: an answer's Date is cut to the
+  // second, so the next one is past it.
+  let since = turn?.at > 0 ? turn.at + 1000 : undefined;
+  // Where the last page said the run is, and how many such pages came since the run was read for the message (LOOK_EVERY).
   let phase = turn?.mark?.phase;
   let unread = 0;
   const finish = (run, code) => (turn?.replayed ? replayEnd(client, run, runId, turn.message, code) : refusals ? refusedSince(client, run, runId, code) : code);
@@ -416,7 +418,6 @@ async function waitFor(client, runId, timeoutMs, turn, failed, turnEnd, refusals
     if (got.code !== undefined) return failed(got.code);
     const page = got.value;
     after = page.next_after;
-    // The answer's Date is cut to the second: the next one is past the read.
     since ??= got.at + 1000;
     if (funds && !PERSON.has(page.status)) {
       funds = false;

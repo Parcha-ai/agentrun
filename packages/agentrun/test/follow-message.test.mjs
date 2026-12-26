@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { test } from "node:test";
+import { setTimeout as pause } from "node:timers/promises";
 import { cli, keptEnv } from "./support.mjs";
 
 const ENV = { ...keptEnv(), AGENTRUN_BOXES: "none", AGENTRUN_API_KEY: "fake-test-key" };
@@ -53,9 +54,10 @@ function asking() {
  *  before this command (an Idempotency-Key retried), so every read answers as after it, and the POST answers the first
  *  202 with `idempotent-replayed: true`. `answers`: what the first POSTs get in place of the 202, `{ status, body }` (a
  *  refusal, the message not taken), `{ drop: true }` (the message taken, then the connection closed with no answer) or
- *  `{ hold: true }` (taken, and never answered); a key whose message was taken is answered as a replay. `requests` lists what was asked, `messages` each POST's key and
+ *  `{ hold: true }` (taken, and never answered); a key whose message was taken is answered as a replay. `slow`: how long the
+ *  first timeline read after the message waits for its answer, in ms. `requests` lists what was asked, `messages` each POST's key and
  *  body, `taken` the key of every message the run got. */
-async function hosted(t, views, { stale = 3, reset = false, restart = false, replayed = false, answers = [] } = {}) {
+async function hosted(t, views, { stale = 3, reset = false, restart = false, replayed = false, answers = [], slow = 0 } = {}) {
   const requests = [];
   const messages = [];
   const taken = [];
@@ -66,7 +68,7 @@ async function hosted(t, views, { stale = 3, reset = false, restart = false, rep
   const placed = (r) => (restart && reads === 0 ? { ...r, seq: r.seq + 100 } : r);
   const json = (res, status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
   const prefix = `/${randomBytes(8).toString("hex")}`;
-  const server = createServer((req, res) => {
+  const server = createServer(async (req, res) => {
     if (!req.url.startsWith(`${prefix}/v2/`)) return void res.writeHead(404).end();
     const url = new URL(req.url.slice(prefix.length + 3), "http://host");
     requests.push(`${req.method} ${url.pathname}${url.search}`);
@@ -88,6 +90,7 @@ async function hosted(t, views, { stale = 3, reset = false, restart = false, rep
     }
     if (url.pathname === "/runs/r1/timeline") {
       if (sent && (!replayed || requests.some((r) => r.startsWith("POST")))) reads += 1;
+      if (slow && reads === 1) await pause(slow);
       const at = now();
       const after = Number(url.searchParams.get("after") ?? "0");
       const all = after === 0 || after > at.cursor || ((reset || restart) && sent && reads === 1);
@@ -445,6 +448,17 @@ test("a run that failed or was cancelled after the message ends both waits, exit
       }
     }
   }
+});
+
+test("a run that failed after it took the message, before the wait's first read was answered, ends runs message --wait", { timeout: 60_000 }, async (t) => {
+  const [old, working] = answered("0:e9");
+  let end;
+  // Its end is 1.5 s after the message, the first read's answer 3 s after it.
+  const read = () => ({ ended_at: (end ??= fromNow(-1500)) });
+  const server = await hosted(t, [{ ...working, rows: old.rows }, { ...old, status: "failed", answer: null, read }], { stale: 0, slow: 3000 });
+  const done = await run(server.base, ...SEND_AND_WAIT, "15");
+  assert.deepEqual([done.code, JSON.parse(done.out).status, server.messages.length], [1, "failed", 1], done.err);
+  assert.doesNotMatch(done.err, /is still/);
 });
 
 test("a failed end that may be older than the message never ends the wait: it says so once and goes on to --timeout", { timeout: 60_000 }, async (t) => {
