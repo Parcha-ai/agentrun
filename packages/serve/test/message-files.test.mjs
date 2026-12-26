@@ -197,7 +197,7 @@ test("a message taken while files were on is delivered with them, once, by a ser
 
 test("Mode 2: a message's files go from the server's uploads disk into the run's folder by its runner, in the runner's process and in the run's own", { timeout: 180_000 }, async (t) => {
   for (const more of [{}, { childRuns: {} }]) {
-    withEnv(t, { ARCHIL_API_KEY: "fake-test-key-archil-mf-0001" }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "AGENTRUN_SEAL_KEY", "AGENTRUN_UPLOAD_RETENTION"]);
+    withEnv(t, { ARCHIL_API_KEY: "fake-test-key" }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "AGENTRUN_SEAL_KEY", "AGENTRUN_UPLOAD_RETENTION"]);
     const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-files-"));
     const [data, ownData] = [join(root, "server"), join(root, "runner")];
     mkdirSync(ownData);
