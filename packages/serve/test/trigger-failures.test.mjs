@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { schemaProblems } from "./schema-support.mjs";
 import { follow, scratch, serve, withEnv } from "./support.mjs";
-import { RUN_EXEC, fakeClock, firings, keyOf, made, schedule } from "./trigger-support.mjs";
+import { fakeClock, firings, keyOf, made, schedule } from "./trigger-support.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 
 // The spec's own library, in the lockfile through the Anthropic SDK: what a receiver would install.
@@ -63,7 +63,7 @@ test("down across three times with a one-hour window: the latest fires once, to 
   await follow(second.api, caught.run_id, ["completed"]);
 });
 
-test("five failed firings in a row turn the trigger off; each sends one signed trigger.failed, the fifth saying so, and a restart sends none again; a started firing resets the count", { timeout: 180_000, skip: RUN_EXEC }, async (t) => {
+test("five failed firings in a row turn the trigger off; each sends one signed trigger.failed, the fifth saying so, and a restart sends none again; a started firing resets the count", { timeout: 180_000 }, async (t) => {
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") }, ["AGENTRUN_SEAL_KEY"]);
   const hook = await receiver(t);
   const dir = await scratch(t);
@@ -76,30 +76,33 @@ test("five failed firings in a row turn the trigger off; each sends one signed t
   const { body } = await api("POST", "/triggers", schedule("flaky", { every_s: 60, start_at: "2026-06-01T00:01:00Z" }));
   const id = body.id;
   const slot = (n) => `2026-06-01T00:${String(n).padStart(2, "0")}:00Z`;
-  const fire = async (n) => {
+  const fire = async (n, on = api) => {
     clock.to(slot(n));
-    return (await firings(api, id, n))[0];
+    return (await firings(on, id, n))[0];
   };
-  const archived = (on) => api("POST", `/agents/flaky/${on ? "archive" : "unarchive"}`);
+  // Switching to a harness this server does not run saves with a warning and fails each firing 409 agent_not_runnable;
+  // switching back lets a firing start a run. Archiving the agent is not used because archiving intentionally turns its
+  // triggers off in the same commit (disabled.reason "agent_archived").
+  const runnable = (on) => api("PUT", "/agents/flaky/definition", { definition: { instructions: "Answer.", skills: [], tools: [], harness: on ? "pi" : "claude-agent" } });
 
-  assert.equal((await archived(true)).status, 200);
+  assert.equal((await runnable(false)).status, 200);
   for (const n of [1, 2]) {
     const failed = await fire(n);
     assert.deepEqual([failed.status, failed.error.code], ["failed", "agent_not_runnable"]);
   }
   assert.equal((await api("GET", `/triggers/${id}`)).body.failures_in_a_row, 2);
-  assert.equal((await archived(false)).status, 200);
+  assert.equal((await runnable(true)).status, 200);
   const ok = await fire(3);
   assert.equal(ok.status, "started");
   assert.equal((await api("GET", `/triggers/${id}`)).body.failures_in_a_row, 0, "a started firing resets the count");
   await follow(api, ok.run_id, ["completed"]);
-  assert.equal((await archived(true)).status, 200);
+  assert.equal((await runnable(false)).status, 200);
   for (const n of [4, 5, 6, 7]) assert.equal((await fire(n)).status, "failed");
   assert.equal((await api("GET", `/triggers/${id}`)).body.enabled, true, "four in a row: still on");
   assert.equal((await fire(8)).status, "failed");
   const off = (await api("GET", `/triggers/${id}`)).body;
   assert.deepEqual([off.enabled, off.next_at, off.failures_in_a_row, off.disabled?.reason], [false, null, 5, "auto_paused"]);
-  assert.equal(clock.timer, null, "nothing armed");
+  await until(() => clock.timer === null, "nothing armed");
 
   const failedKeys = [1, 2, 4, 5, 6, 7, 8].map((n) => keyOf("schedule", id, slot(n)));
   const failures = () => hook.got.filter((r) => JSON.parse(r.body).type === "trigger.failed");
@@ -119,10 +122,14 @@ test("five failed firings in a row turn the trigger off; each sends one signed t
   await first.close();
   const second = await serve(t, { webhookPrivateTargets: true, data, triggerClock: clock });
   assert.equal((await second.api("GET", `/triggers/${id}`)).body.disabled.reason, "auto_paused");
-  await sleep(1_500);
-  assert.equal(failures().length, 7, "a restart sends none again");
   const on = await second.api("PATCH", `/triggers/${id}`, { enabled: true });
   assert.deepEqual([on.body.enabled, on.body.failures_in_a_row, on.body.disabled], [true, 0, null], "on again, a new count");
+  // Drive one new failure after restart and wait for its webhook so the restarted server's delivery loop has run without a fixed sleep.
+  const ninth = await fire(9, second.api);
+  assert.deepEqual([ninth.status, ninth.error.code], ["failed", "agent_not_runnable"]);
+  const ninthKey = keyOf("schedule", id, slot(9));
+  await until(() => failures().some((r) => JSON.parse(r.body).data.firing_key === ninthKey), "post-restart trigger.failed");
+  assert.equal(failures().length, 8, "a restart sends none of the prior seven again");
 });
 
 test("catchup_window_s is checked and taken by PATCH; overlap is no field: one given is refused", { timeout: 60_000 }, async (t) => {
