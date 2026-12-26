@@ -6216,7 +6216,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     interrupted: {
       const: true,
-      description: "On the `tool_result` row of a call that was cut off before it ended: the run was stopped or cancelled, or the process running it ended. The call may have done part of its work, and it did not fail by itself. Its `summary` ends \"interrupted\", with what it had put out in `tool_result_preview`. Its `tool_status` stays `failed`, or is null on one the run's end closed: a client shows it apart from a call that ran and failed. Never on a call that ended with an error of its own, nor beside `refused`. Absent on every other row.",
+      description: "On the `tool_result` row of a call that was cut off before it ended: the run was stopped or cancelled, or the process running it ended. The call may have done none or part of its work, and it did not fail by itself. Its `summary` ends \"interrupted\", with what it had put out in `tool_result_preview`. Its `tool_status` stays `failed`, or is null on one the run's end closed: a client shows it apart from a call that ran and failed. Never on a call that ended with an error of its own, nor beside `refused`. Absent on every other row.",
       "x-agentrun-serve": "interrupted/1",
     },
     turn_error: {

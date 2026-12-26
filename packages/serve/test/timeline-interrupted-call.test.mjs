@@ -60,3 +60,13 @@ test("Codex's and Claude Code's calls, by how their record ended: interrupted al
 test("a call left with no result when its run is over says it too", () => {
   assert.deepEqual(marks(timelineOf([user("Go.", 0), calls("left")], { settled: true })), { left: ["failed", true, undefined] });
 });
+
+test("a sub-agent a CLI harness started itself: cut off while it worked says it, one that failed or answered does not", () => {
+  const child = (id, conversation, state, more = {}) => ({ kind: JOURNAL.child, id: conversation * 10, conversationId: 1, data: { id, conversation, title: `Look at ${id}`, state, ...more } });
+  const rows = timelineOf(piShaped([
+    child("cut", 2, "running"), child("cut", 2, "unknown"), child("failed", 3, "running"), child("failed", 3, "idle", { failed: true }),
+    child("done", 4, "running"), child("done", 4, "idle"), child("working", 5, "running"),
+  ].map((entry, index) => ({ ...entry, id: index + 1 }))));
+  assert.deepEqual(marks(rows), { cut: ["failed", true, undefined], failed: ["failed", undefined, undefined], done: ["success", undefined, undefined] });
+  assert.match(rows.find((row) => row.kind === "tool_result" && row.tool_use_id === "cut").summary, / interrupted$/);
+});

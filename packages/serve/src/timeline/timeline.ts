@@ -74,7 +74,7 @@ export type TimelineEvent = {
    *  on a script's (codemode) or a tools_call's row that stopped at such a call (its host tool answered `refused`). */
   refused?: true;
   /** `true` on the `tool_result` row of a call that was cut off before it ended: by a stop or a cancel of the run, or
-   *  because the process running it ended. It may have done part of its work, and it did not fail by itself, though
+   *  because the process running it ended. It may have done none or part of its work, and it did not fail by itself, though
    *  `tool_status` stays `failed` (null on one the run's end closed). Never on a call that ended with an error of its own. */
   interrupted?: true;
   /** On the usage row, the run's cost. On a paid tool's charge row (a `phase` naming the tool), that charge alone. On a
