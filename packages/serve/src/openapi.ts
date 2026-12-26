@@ -6221,7 +6221,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     phase: {
       enum: [...PHASES],
-      description: "On a `phase` row, what it tells, so a client can place it or leave it out without reading its summary: `runner_claimed`, a runner took the run up, at its start or when it went on later. It never says which runner. Absent on every other row.",
+      description: "On a `phase` row, what it tells, so a client can place it or leave it out without reading its summary: `runner_claimed`, a runner took the run up, at its start or when it went on later (it never says which runner); `model_note`, the server told the run's model where its computer reaches or where the run's files are, which asks nothing of a person. Absent on every other row. Values may be added: show a row whose value you don't know.",
       "x-agentrun-serve": "rowphase/1",
     },
     origin: {

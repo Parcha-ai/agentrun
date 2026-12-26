@@ -197,3 +197,17 @@ describe("steps, a media job", () => {
     expect(s.filter((x) => x.row.usage).map((x) => x.row.id)).toEqual(["r2"]);
   });
 });
+
+describe("steps, what the server told the model about its computer", () => {
+  const server = (id: string, seq: number, summary: string, over: Partial<TimelineRow> = {}): TimelineRow =>
+    ({ ...row(id, seq, summary), kind: "phase", origin: "server", ...over });
+  it("is no step, while the server's other rows and an unknown phase stay", () => {
+    const rows = [
+      server("a:note", 1, "AgentRun: This sandbox is configured for no internet access.", { phase: "model_note" }),
+      server("b:note", 2, "AgentRun: The folder's last sync did not finish."),
+      server("c", 3, "Run by runner a", { phase: "runner_claimed" }),
+      server("d", 4, "A later kind of row", { phase: "of_a_later_server" as TimelineRow["phase"] }),
+    ];
+    expect(steps(rows).map((s) => s.row.id)).toEqual(["b:note", "c", "d"]);
+  });
+});
