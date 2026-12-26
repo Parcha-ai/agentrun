@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { duplexPair } from "node:stream";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -15,6 +16,8 @@ import { fakePhoneHarness, KEY as PHONE_KEY, PHONED_JAR } from "../../computer/t
 import { runCap, TOOL_SESSION } from "../../run-adapters/dist/kernel/cap/index.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { loopComputerOf, runChannelCall } from "../dist/runner/computer-channel.js";
+import { Channel } from "../dist/runner/run-channel.js";
+import { computerHere } from "../dist/runner/run-child-deps.js";
 import { journalSessions } from "../dist/runner/sessions.js";
 import { archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
 import { lineOf } from "../dist/workspace/computer-reconnect.js";
@@ -480,10 +483,9 @@ for (const [name, answer_, deleted] of [
   });
 }
 
-test("a machine that started again, that does not say, or whose folder reads back otherwise never passes for the same one", async (t) => {
+test("a machine that started again, or whose folder reads back otherwise never passes for the same one", async (t) => {
   for (const change of [
     (machine) => (machine.computer.upMs = 1_000),
-    (machine) => (machine.computer.overrides["exec.run"] = () => ({ exitCode: 1, stdout: "", stderr: "", timedOut: false, truncated: false })),
     (machine) => (machine.attach = ok({ id: "c1", name: "c1", spec: { image: "prepared", network: "none", mount: { kind: "bind", path: "/elsewhere" } } })),
   ]) {
     await t.test(String(change), async (t) => {
@@ -838,6 +840,94 @@ test("while a phone is waited for, the owner's calls answer timeout and never go
   assert.equal(last.error.code, "gone", JSON.stringify(last));
   await answer.release();
 });
+
+test("the same from the run's own process, the phone its runner's over their channel: a call cut on the way answers timeout, and gone only once the phone is lost", async (t) => {
+  const { answer, machine } = await phone(t, { reconnect: { ...BOUNDS, sayMs: 40, withinMs: 1_500 } });
+  const [runnerEnd, childEnd] = duplexPair();
+  const runner = new Channel(runnerEnd);
+  const child = new Channel(childEnd);
+  t.after(() => { child.close(); runner.close(); });
+  runner.expose("held", () => ({ computer: answer.computer }));
+  const there = await computerHere(await child.remote("held").computer());
+  const loop = loopComputerOf(there.computer, undefined);
+  const ask = async () => (await runChannelCall(loop, { method: "ping", params: {} }, AbortSignal.timeout(20_000))).answer;
+  assert.equal((await ask()).ok, true);
+  machine.cut();
+  let last = await ask();
+  assert.equal(last.error.code, "timeout", JSON.stringify(last));
+  for (let n = 0; n < 400 && last.error.code === "timeout"; n++) {
+    await pause(10);
+    last = await ask();
+  }
+  assert.equal(last.error.code, "gone", JSON.stringify(last));
+  await answer.release();
+});
+
+test("a phone whose check for a restart never answers is asked again to the end of the wait, then let go once, its time ended once at its last answer", async (t) => {
+  const { seen, answer, call, pass, machine, asked, lived } = await phone(t);
+  pass(10_000);
+  assert.equal((await call(...SHOT)).ok, true);
+  pass(5_000);
+  machine.computer.overrides["exec.run"] = () => ({ exitCode: 1, stdout: "", stderr: "", timedOut: false, truncated: false });
+  machine.cut(true);
+  for (let n = 0; n < 3; n++) assert.match((await call(...SHOT)).error.message, /its connection was cut and did not come back within .* no new one starts in this run\./);
+  assert.ok(asked().length > 1, `asked ${asked().length} times`);
+  await until(() => seen.released.length === 1);
+  pass(60_000);
+  await answer.settle();
+  await answer.release();
+  assert.deepEqual(await lived(), { c1: 10_000 });
+  assert.deepEqual([seen.created, [...new Set(seen.released)]], [["c1"], ["c1"]]);
+});
+
+test("a phone whose check for a restart does not answer at first, then does: the same phone, its time whole and in one piece", async (t) => {
+  const { seen, answer, call, pass, machine, lived } = await phone(t);
+  pass(10_000);
+  assert.equal((await call(...SHOT)).ok, true);
+  let silent = 3;
+  const { call: real } = machine.computer.client;
+  machine.computer.client.call = async (method, params, options) =>
+    method === "exec.run" && params.argv[2]?.includes("/proc/1/stat") && silent-- > 0 ? ok({ exitCode: 127, stdout: "", stderr: "", timedOut: false, truncated: false }) : real.call(machine.computer.client, method, params, options);
+  machine.cut(true);
+  assert.equal((await call(...SHOT)).ok, true);
+  assert.ok(silent < 0, "asked until it answered");
+  assert.deepEqual(seen.released, []);
+  pass(5_000);
+  assert.equal((await call(...SHOT)).ok, true);
+  await answer.release();
+  assert.deepEqual(await lived(), { c1: 15_000 });
+  assert.deepEqual([seen.created, seen.released], [["c1"], ["c1"]]);
+});
+
+for (const [name, lost] of [["fails every time", () => Promise.reject(new Error("the channel is closed"))], ["never comes", () => new Promise(() => {})]])
+  test(`whether a phone is lost, asked from the run's own process, ${name}: the owner's call answers timeout, never gone, and the runner still lets the phone go once, its time ended once`, async (t) => {
+    const { seen, answer, call, pass, machine, lived } = await phone(t);
+    pass(10_000);
+    assert.equal((await call(...SHOT)).ok, true);
+    pass(5_000);
+    const loop = { ...loopComputerOf(answer.computer, answer.held), lost };
+    const ask = async () => (await runChannelCall(loop, { method: "ping", params: {} }, AbortSignal.timeout(100))).answer;
+    machine.cut();
+    for (let n = 0; n < 8; n++) assert.equal((await ask()).error.code, "timeout");
+    await until(() => seen.released.length === 1);
+    assert.equal((await ask()).error.code, "timeout");
+    pass(60_000);
+    await answer.settle();
+    await answer.release();
+    assert.deepEqual(await lived(), { c1: 10_000 });
+    assert.deepEqual([seen.created, [...new Set(seen.released)]], [["c1"], ["c1"]]);
+  });
+
+for (const [what, make, shell, ask] of [["a phone", (t) => phone(t), "/system/bin/sh", SHOT], ["a sandbox", (t) => claim(t), "/bin/sh", STAT]])
+  test(`whether ${what} started again is asked with its own system's shell, ${shell}`, async (t) => {
+    const { seen, answer, call, machine, asked } = await make(t);
+    assert.equal((await call(...ask)).ok, true);
+    machine.cut(true);
+    for (let n = 0; n < 50 && asked().length === 0; n++) await call(...ask);
+    const shells = seen.sent.filter(([, method, params]) => method === "exec.run" && params.argv[2]?.includes("/proc/1/stat")).map(([, , params]) => params.argv[0]);
+    assert.deepEqual([...new Set(shells)], [shell]);
+    await answer.release();
+  });
 
 test("a phone whose connection is back at once: the owner's call that was cut answers timeout, not gone, and the next one runs", async (t) => {
   const { answer, machine, seen } = await phone(t);

@@ -42,8 +42,8 @@ export function triedOf(error: ComputerError): Tried {
 const AGE = `f() { s=$(cat "$1") && s=\${s##*) } && set -- $s && echo "\${20}"; }; a=$(f /proc/1/stat) && b=$(f /proc/self/stat) && echo "$a $b"`;
 
 /** Whether the machine started again within the last `sinceMs`: true, false, or undefined when it does not say. */
-async function startedSince(client: ComputerClient, sinceMs: number, signal: AbortSignal): Promise<Result<boolean | undefined>> {
-  const ran = await client.call("exec.run", { argv: ["/bin/sh", "-c", AGE], timeoutMs: 5_000 }, { signal });
+async function startedSince(client: ComputerClient, shell: string, sinceMs: number, signal: AbortSignal): Promise<Result<boolean | undefined>> {
+  const ran = await client.call("exec.run", { argv: [shell, "-c", AGE], timeoutMs: 5_000 }, { signal });
   if (!ran.ok) return ran;
   const said = /^(\d+) (\d+)\s*$/.exec(Buffer.from(ran.value.stdout, "base64").toString("utf8"));
   if (ran.value.exitCode !== 0 || !said) return { ok: true, value: undefined };
@@ -74,6 +74,8 @@ const UNHEARD: ReadonlySet<string> = new Set(["gone", "timeout", "aborted", "lim
 
 /** `first`, the connection to `ref` of `provider`, as a Line. */
 export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: ComputerConnection, now: () => number = Date.now): Line {
+  // Android keeps its shell in /system/bin, and promises no /bin.
+  const shell = first.hello.os === "android" ? "/system/bin/sh" : "/bin/sh";
   let current = first;
   let heard = now();
   let turns = 0;
@@ -120,7 +122,7 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
       let answered = heard;
       const [attached, restarted] = await Promise.all([
         provider.attach({ id: ref.id }, { signal }),
-        startedSince(fresh.client, now() - heard, signal)
+        startedSince(fresh.client, shell, now() - heard, signal)
           .catch((error: unknown): Result<never> => ({ ok: false, error: { code: "unreachable", message: String(error) } }))
           .finally(() => (answered = now())),
       ]);
@@ -128,7 +130,9 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
       if (!attached.ok) return leave(triedOf(attached.error));
       if (mount !== undefined && JSON.stringify(attached.value.spec.mount) !== mount) return leave({ is: "lost", error: { code: "stale", message: "the computer no longer holds the run's folder as it did" } });
       if (!restarted.ok) return leave({ is: "again", error: restarted.error });
-      if (restarted.value !== false) return leave({ is: "lost", error: { code: "stale", message: restarted.value ? "the computer started again since it last answered" : "the computer does not say whether it started again" } });
+      // One that does not say is asked again, to the end of the wait: a check that could not run is no sign of a restart.
+      if (restarted.value === undefined) return leave({ is: "again", error: { code: "timeout", message: "the computer does not say whether it started again" } });
+      if (restarted.value) return leave({ is: "lost", error: { code: "stale", message: "the computer started again since it last answered" } });
       if (closed || signal.aborted) return leave(late);
       const old = current;
       last = old.endedBy?.();
