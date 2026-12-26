@@ -49,7 +49,7 @@ async function expo(t, steer = {}) {
       const answered = send
         ? body.map((message) => steer.ticket?.(message) ?? { status: "ok", id: `ticket-${++n}` })
         : Object.fromEntries(body.ids.map((id) => [id, steer.receipt?.(id) ?? { status: "ok" }]));
-      setTimeout(() => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: answered })), steer.delay?.() ?? 0);
+      setTimeout(() => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: answered })), steer.delay?.() ?? 0).unref();
     });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
