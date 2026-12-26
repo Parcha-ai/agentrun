@@ -27,7 +27,6 @@ const { openSqliteStore, sealMcpCredential, sealRunLaunch } = await import("../d
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { OPENCODE_STANDIN_ENV } = await import("../dist/adapters.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
@@ -108,7 +107,7 @@ async function storeWith(t, body, launch, sealed = null) {
 /** run-1 run to its end by a runner whose dispatch resolves `harness` with `inner`; its row and its journal's text. */
 async function runThrough(t, { server, store }, harness, inner) {
   const runner = startRunner({
-    store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === harness ? inner(given) : undefined) }),
   });
   t.after(() => runner.close().catch(() => {}));

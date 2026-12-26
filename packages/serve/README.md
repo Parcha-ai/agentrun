@@ -4990,6 +4990,34 @@ save's `422` says, under a harness id when that harness's own MCP client would d
   the tools no price meters as `not_metered`.
 - **The timeline** shows each call as `<server> · <tool>`.
 
+## Push notifications to a phone
+
+Off unless the server starts with `AGENTRUN_PUSH_DEVICES=1` (`features.push_devices` in `GET /v2/capabilities`). Never on
+an API-only server. An app registers its Expo push token with a server token or an [API key](#api-keys-for-your-apps):
+
+```
+PUT    /v2/push/devices/{device_id}   {"platform": "ios" | "android", "token": "ExponentPushToken[...]"}   204
+DELETE /v2/push/devices/{device_id}                                                                       204
+```
+
+Each time a run comes to wait on a question, each device is sent this through [Expo's push
+service](https://docs.expo.dev/push-notifications/sending-notifications/), and nothing else of the run:
+
+```json
+{ "to": "<token>", "title": "AgentRun", "body": "A run needs your answer.", "data": { "run_id": "..." } }
+```
+
+The server needs to reach `exp.host` over HTTPS. A question answered before its message goes out is not sent; a 429 or a
+5xx is tried again after 1 s, 5 s, 30 s, 5 min, 30 min and 2 h; a device the service reports as `DeviceNotRegistered` is removed. Only the
+credential that registered a device changes or removes it. A device gets nothing more once its key is revoked, or its
+server token (`AGENTRUN_TOKEN`, or an entry of `AGENTRUN_TOKENS`) is removed or given another value. A server keeps at most
+100 devices, each token sealed under its seal key.
+
+Each device hears of every run on the server, whoever started it. It hears only of questions asked after it was
+registered, so a phone signed in today is not told of all that already waits; a new push token of the same device changes
+nothing. A backend that names its people with `AgentRun-Caller` tells the server when one of them is shut out, by sending
+the `DELETE` in their name: until then their device goes on hearing.
+
 ## Webhooks
 
 One URL hears of your runs without anyone watching the page. `PUT /v2/settings/webhook` with `{url}` sets it: an `http`
@@ -5819,6 +5847,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `POST /runs/{id}/browser/hand-back` | This server's own (`liveview/2`): the owner's answer to the agent's ask for them in its browser, `{outcome: "done" \| "cancelled"}`; the first answer wins, a different one is `409 handoff_answered` ([the live view](#the-browsers-live-view)). |
 | `GET /runs/{id}/computer` | This server's own (`computer/1`): the run's live computer view for the owner, one family for every kind, `{state: "off", hold, why?}`, `{state: "none", kind, hold}` or `{state: "live", kind, viewer, hold}`, its viewer under `/runs/{id}/computer/live/`; the browser is kind `browser` here, beside its own route ([the live view](#the-browsers-live-view)). |
 | `GET /computers/providers`, `POST` and `GET /computers/held`, `GET` and `DELETE /computers/held/{id}`, `POST /computers/held/{id}/call`, `POST /computers/held/{id}/exec`, `GET /computers/held/{id}/exec/{process_id}`, `POST /computers/held/{id}/push`, `GET /computers/volumes`, `DELETE /computers/volumes/{name}` | This server's own (`heldcomputers/1`): [a computer held for you](#a-computer-held-for-you), from the best provider here: the providers ranked for a kind and needs, each other one skipped saying why; a start that falls back past a provider that can't (201 once up, 202 with `wait: false`, an `Idempotency-Key` replaying it); the ones held; one read (a start's id moves it on); its protocol calls; a command in the background, held while it runs; its release, answered once its run ended. 409 `computer_unavailable`, `computer_cleanup_unconfirmed` and `computer_not_released` are theirs. |
+| `PUT` and `DELETE /push/devices/{device_id}` | [Push notifications to a phone](#push-notifications-to-a-phone), this server's own routes (`x-agentrun-serve: "pushdevices/1"`): off unless the server starts with `AGENTRUN_PUSH_DEVICES=1`. |
 | `GET` and `POST /settings/api-keys`, `DELETE /settings/api-keys/{api_key_id}` | [API keys for your apps](#api-keys-for-your-apps), this server's own routes (`x-agentrun-serve: "apikeys/1"`): the keys the owner makes in the console, each shown once and kept as a keyed hash. Making and revoking take the owner's signed-in session. |
 | `GET`, `PUT` and `DELETE /settings/webhook`, `POST /settings/webhook/test`, `GET /settings/webhook/deliveries` and `POST .../deliveries/{webhook_id}/redeliver` | [Webhooks](#webhooks), this server's own routes (`x-agentrun-serve: "webhook/1"`): the URL run notices are POSTed to, signed by the Standard Webhooks spec; never its secret but once. |
 | `GET` and `POST /triggers`, `GET`, `PATCH` and `DELETE /triggers/{id}`, `POST /triggers/{id}/fire`, `GET /triggers/{id}/firings`, `POST` and `PUT /triggers/{id}/secret`, `POST /hooks/{id}` (no token: [signed](#webhook-triggers)) | [Schedules](#schedules), this server's own routes (`x-agentrun-serve: "trigger/1"`): schedules that start an agent's capped runs, each firing once, and their history. |

@@ -636,8 +636,11 @@ export interface AdapterSession {
   /** Record the open turn as ended, interrupted, and send nothing: the turn is not to be resumed (a person stopped it, and
    *  an interrupt writes no end in the session). Only when `state` is `open_turn`; the session is `idle` after, here and
    *  when a later process opens it, and the next `send` is a turn of its own. A host that closes a cut turn of its own
-   *  prompt names it (`opening`): that one is withdrawn and never carried, and the rest is left as it is. */
-  settleOpenTurn(options?: { opening?: string }): Promise<void>;
+   *  prompt names it (`opening`): that one is withdrawn and never carried, and the rest is left as it is. `stopped`: a
+   *  person stopped the run, so each call the turn left with no answer is answered as stopped before the turn's end is
+   *  written, its sub-agents' too, and the next turn runs none of them. An adapter whose next turn never runs a call an
+   *  ended turn left has nothing to do for it. */
+  settleOpenTurn(options?: { opening?: string; stopped?: boolean }): Promise<void>;
   /** Resolves when the turn in flight ends. */
   turnEnd(): Promise<{ status: TurnStatus; error?: string }>;
   /** Stop the turn in flight; calls it left open end interrupted. With `drainMs`, a pause: no new turn is sent, and the
@@ -712,6 +715,10 @@ export interface AdapterFacts {
   readonly webSearchOff?: (model: string) => string | undefined;
   /** Its model is its own, chosen on its own wire's settings, never the host's default for the other harnesses. */
   readonly ownModel: boolean;
+  /** It summarises its own conversation as the window it is told fills, and holds that window to one it works well in: on
+   *  the host's gateway a model of its wire's vendor has the vendor's own window, up to the input its price first rises at,
+   *  never the gateway's stand-in for a window it does not raise. Absent: the window the host's model list says. */
+  readonly vendorWindow?: true;
   /** It runs the model's scripts itself (Codex's code mode, its nested calls the host's tools): the host's `codemode`
    *  beside it runs Python alone (the harness's own runs the JavaScript), on every session its adapter's `ownCodemode`
    *  does not answer false for (Codex's runs its code mode on some models only). Absent: the host's codemode is offered

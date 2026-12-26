@@ -225,6 +225,13 @@ export class TurnBudget {
     await this.#counting;
   }
 
+  /** The characters the window has left for every result since the last answer read, together (before `share`): what is
+   *  between that answer and resultsEnd. Undefined with no answer read, or no usable window. */
+  room(contextWindow: number | undefined): number | undefined {
+    if (!this.#facts || !usableWindow(contextWindow)) return undefined;
+    return Math.max(0, resultsEnd(contextWindow) - this.#facts.inputTokens - this.#facts.outputTokens) * RESULT_CHARS_PER_TOKEN;
+  }
+
   /**
    * The most characters call `callId`'s result may reach the model with, on a window of `contextWindow` tokens: its share
    * of the window left after what the context holds, and, in a turn whose answer was read, at most what is left of the
@@ -239,8 +246,7 @@ export class TurnBudget {
     const held = facts ? facts.inputTokens : (this.#fixedTokens ?? 0);
     const share = resultMaxChars({ contextWindow, baseInputTokens: held });
     if (!facts) return share;
-    const room = resultsEnd(contextWindow) - facts.inputTokens - facts.outputTokens;
-    const left = Math.max(0, room * this.#share * RESULT_CHARS_PER_TOKEN - this.#held);
+    const left = Math.max(0, this.room(contextWindow)! * this.#share - this.#held);
     const unanswered = Math.max(1, (facts.calls ?? 0) - this.#claims.size);
     const max = Math.min(share, Math.floor(left / unanswered));
     this.#claims.set(callId, { max, settled: false });

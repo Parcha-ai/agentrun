@@ -3,14 +3,23 @@ import type { Conversation, Harness, SubmissionRecord } from "@earendil-works/pi
 import type { AdapterSession } from "@parcha/agentrun-kernel";
 import type { MessageOrigin } from "../../timeline/index.js";
 import { durableWait } from "../../workflow/pi-versions.js";
-import { KINDS } from "../journal-kinds.js";
-import { commandRequest, type Gate, writesEntry, writesSubmission } from "../loop.js";
+import { type AnswerData, type AskData, KINDS } from "../journal-kinds.js";
+import { commandRequest, type entriesOf, findData, type Gate, writesEntry, writesSubmission } from "../loop.js";
 import type { CommandOutcome } from "../loop-contract.js";
 
 /** The request ids of the person's messages placed as turns (loop.ts commandRequest). */
 const COMMAND_REQUEST_PREFIX = commandRequest(0).replace(/0$/, "");
 /** How a session's turn ended (AdapterSession.turnEnd). */
 export type TurnEnd = Awaited<ReturnType<AdapterSession["turnEnd"]>>;
+
+/** Whether a call of the run still waits for its approval: asked about, with no answer on the record and no end (`ended`).
+ *  A run that failed while it waited leaves no answer, and its call ends with it: a later turn waits on none. */
+export const openAsk = (entries: Awaited<ReturnType<typeof entriesOf>>, ended: (callId: string) => boolean): boolean =>
+  entries.some((entry) => {
+    if (entry.kind !== KINDS.ask) return false;
+    const { callId } = entry.data as unknown as AskData;
+    return !ended(callId) && findData<AnswerData>(entries, KINDS.answer, (data) => data.callId === callId) === undefined;
+  });
 
 /** How long a turn's end waits for the runner to hand on the rows it has not yet (LoopDeps.deliverNow). */
 const DELIVER_NOW_MS = 5_000;
@@ -101,15 +110,20 @@ export function createTurnMessages(live: {
    *  request id. A runner lost before the record leaves the row untaken, and both ids come from the row: the next claim's
    *  steer() of the same row places nothing again, its resumed turn carries the steer if the CLI never had it, and the
    *  record is written once. Neither lost nor sent twice. */
-  const steerCli = async (theSession: AdapterSession, theRecord: SteerRecord, theGate: Gate, commandId: number | undefined, text: string, requestId: string, origin?: MessageOrigin, clientId?: string): Promise<CommandOutcome> => {
+  const steerCli = async (theSession: AdapterSession, theRecord: SteerRecord, theGate: Gate, commandId: number | undefined, text: string, requestId: string, origin?: MessageOrigin, clientId?: string, askOpen = false): Promise<CommandOutcome> => {
     if (live.turnsOver) return deferUntilRunEnd();
     const steerId = clientId ?? requestId;
     // The runner's own text has no row to take: its record entry is all it writes.
     if (commandId !== undefined) theGate.expect(writesCliMessage(origin, requestId), { take: [commandId] }).catch(() => undefined);
     // Waited on before it is placed: the model may take it before steer() resolves.
     const took = modelTook(steerId);
+    const placing = theSession.steer!(text, steerId, "steer", origin ? { origin } : undefined);
     try {
-      await theSession.steer!(text, steerId, "steer", origin ? { origin } : undefined);
+      // A resumed turn's CLI starts once its asked call is answered (`askOpen`), and the answer is delivered after this
+      // row: waited on here, the two would wait for each other. A placing that fails is tried again as the turn ends
+      // (cliSteerAnswered).
+      if (askOpen) placing.catch(() => undefined);
+      else await placing;
     } catch (error) {
       return steerFailure(theGate, error);
     }

@@ -343,3 +343,19 @@ test('the affected matrix covers the selected files and whole suites once, a fil
   timings.files[paths[0]] = 200;
   assert.equal(matrix(1), 1, 'one slow file still needs only one worker');
 });
+
+test("each test job in ci.yml, and each copy and try of one, keeps its results under a name of its own", () => {
+  const { jobs } = parse(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8'));
+  const kept = Object.entries(jobs).flatMap(([id, { strategy, steps }]) => steps.filter((step) => /^(test|pg)-results/.test(step.with?.name))
+    .map((step) => ({ id, copies: strategy?.matrix !== undefined, with: step.with })));
+  assert.ok(kept.length >= 9, `${kept.length}`);
+  // The lean shards run the test job's own steps; no shard is in both (above).
+  const names = kept.filter(({ id }) => id !== 'test-lean').map((step) => step.with.name);
+  assert.equal(new Set(names).size, names.length, names.join('\n'));
+  for (const { id, copies, with: { name, overwrite } } of kept) {
+    assert.equal(overwrite, undefined, `${id}: a taken name fails the upload`);
+    // A second try keeps its own beside the first's, whose red rows are the ones to read.
+    assert.ok(name.endsWith("${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}"), name);
+    if (copies) assert.match(name, /\$\{\{ (matrix|strategy)\./, id);
+  }
+});

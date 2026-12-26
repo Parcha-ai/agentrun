@@ -8,7 +8,7 @@
 // lock's connection until the job's limit.
 // AGENTRUN_TEST_PG_FILES, `all` or test files separated by spaces (`test/a.test.mjs`), runs those of them alone: a pull
 // request's CI sets it to the ones nearest its changes. A name that is no such file fails.
-// After the run it prints every failed test with its error and the totals, read from the run's results file, and fails a
+// After the run it prints every failed test and the totals, read from the run's results file, and fails a
 // run whose results are not whole (scripts/test-run.mjs). AGENTRUN_TEST_RESULTS names a folder to keep them in.
 // Name multi-process Postgres tests *-pg.test.mjs so the splitter spreads them across CI shards.
 import { dirname, join } from "node:path";
@@ -41,5 +41,5 @@ if (shardArgs.length) {
 }
 const env = { ...process.env, AGENTRUN_TEST_PG_URL: process.env.AGENTRUN_TEST_PG_URL || ["postgres", `://agentrun:agentrun@127.0.0.1:${process.env.AGENTRUN_TEST_PG_PORT || "55433"}/agentrun`].join("") };
 // The exit code is set, not process.exit: that would drop what stdout has not written yet.
-const flags = ["--import=./test/fixtures/sqlite-guard-register.mjs", "--test-concurrency=4", "--test-timeout=180000", ...args.filter((arg) => !shardArgs.includes(arg))];
+const flags = ["--import=./test/fixtures/sqlite-guard-register.mjs", "--test-force-exit", "--test-concurrency=4", "--test-timeout=180000", ...args.filter((arg) => !shardArgs.includes(arg))];
 process.exitCode = await runTests({ root, files, flags, env, folder: process.env.AGENTRUN_TEST_RESULTS });

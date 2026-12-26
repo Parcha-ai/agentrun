@@ -36,7 +36,7 @@ import type { IncomingHttpHeaders } from "node:http";
 import { catalogParameters } from "../schema.js";
 import { HELD_MOST, heldScript, isHeld, lostScript } from "../scripts.js";
 import { isCatalogWire, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
-import { addResponsesNote, fitResponsesBody, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesContentTokens, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, type ModelProxyOptions, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { addResponsesNote, fitResponsesBody, fitResponsesResults, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesBrokenRow, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesContentTokens, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, type ModelProxyOptions, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 export const CODEX_RESPONSES_ROUTES: readonly ProxyRoute[] = Object.freeze([
   { method: "GET", path: "/", local: 404 },
@@ -151,6 +151,9 @@ export interface CodexPolicyOptions {
   announce?: Announce;
   /** With `subagents`: the same for the answers of one sub-agent's thread. */
   announceIn?(threadId: string): Announce;
+  /** The characters the model's window has left for the results since its last answer (TurnBudget.room); undefined where
+   *  that is not known. The request for a summary of the session's own thread carries no more of them (isSummary). */
+  resultRoom?: () => number | undefined;
   /** The route is a person's ChatGPT plan (its access token the credential), whose Responses API keeps rules of its own:
    *  no `max_output_tokens` is sent (none is clamped or added: the proxy limits no output and counts no input on it), the
    *  keys it does not take are dropped (PLAN_DROPPED_KEYS), a system-role message is refused in words, each request names
@@ -493,6 +496,29 @@ function childThread(context: ProxyRequestContext | undefined): string | undefin
   return id;
 }
 
+/** The turn a request is asked in, as Codex's client names it. A sub-agent has a new one for each task it is given. */
+function turnOf(context: ProxyRequestContext): string | undefined {
+  try {
+    const { turn_id } = JSON.parse(String(context.headers?.["x-codex-turn-metadata"])) as { turn_id?: unknown };
+    return typeof turn_id === "string" ? turn_id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether a request asks for the summary Codex goes on from, as its client says of each request it sends
+ *  (`client_metadata`, 0.179: the turn's metadata, JSON, whose `request_kind` is `compaction`). */
+export function isSummary(body: Record<string, unknown>): boolean {
+  const said = isPlain(body.client_metadata) ? body.client_metadata["x-codex-turn-metadata"] : undefined;
+  if (typeof said !== "string") return false;
+  try {
+    const turn: unknown = JSON.parse(said);
+    return isPlain(turn) && turn.request_kind === "compaction";
+  } catch {
+    return false;
+  }
+}
+
 /** An event that is not whole by this many characters is not read: the answer is then reported as not watched. */
 const EVENT_CAP = 4 * 1024 * 1024;
 
@@ -642,6 +668,9 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       return usage && { ...usage, billing: "plan" as const };
     } : tokensOf,
     ended,
+    // Codex sends a call's arguments back as the model sent them. A script (its exec) is plain text: never counted.
+    brokenCalls: (body) => responsesBrokenRow(body),
+    taskOf: turnOf,
     ...(plan ? { finalError: planLimitOf } : {}),
     filtered,
     cut,
@@ -741,6 +770,11 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     }
     if (Array.isArray(out.input)) out.input = lostScriptsTold(out.input);
     const running = Array.isArray(out.input) ? runningIn(out.input, context) : undefined;
+    // Codex looks at its conversation's size between answers only, so what a script printed since the last one is whole in
+    // its summary's request, however large. That request alone is held to the window: the conversation goes on from the
+    // summary, so no later one carries these results.
+    const room = context?.host === undefined && !subagentRequest(context) && isSummary(body) ? options.resultRoom?.() : undefined;
+    if (room !== undefined) out.input = fitResponsesResults(out, room).input;
     if (Array.isArray(out.input) && out.input.some((item) => isPlain(item) && item.type === "additional_tools")) {
       // One script is live at a time. While one that yielded still runs, `exec` stays offered, as the tools open the request
       // and a provider's cache is lost from the first thing that changes; one the model writes then is held (`rewrite`). A

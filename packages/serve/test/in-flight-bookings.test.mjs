@@ -6,7 +6,7 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { DECISION_SESSION, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { purgeRun } from "../dist/agent-delete.js";
-import { runTimeline } from "../dist/store-reads/journal.js";
+import { runTimeline, SERVED_JOURNAL } from "../dist/store-reads/journal.js";
 import { metersOverStore, spendOverStore } from "../dist/store-reads/cap.js";
 import { usersOf } from "../dist/run-view.js";
 import { runReadRoutes } from "../dist/routes/run-read.js";
@@ -92,7 +92,7 @@ async function working(t, id = "working", env) {
         ahead.freeze();
         // Both the list projection and the view's whole journal must hit the same scan.
         assert.equal((await readRun(ahead.store, id, context, "whole")).costUsd ?? null, null);
-        const submissions = await journalSubmissions(ahead.store.readJournal(id), context);
+        const submissions = await journalSubmissions(ahead.store.readJournal(id, SERVED_JOURNAL), context);
         assert.equal(submissions.at(-1).reason, "aborted");
         assert.deepEqual(ahead.misses, []);
       } finally {

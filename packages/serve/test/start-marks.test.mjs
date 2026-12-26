@@ -38,7 +38,6 @@ for (const name of Object.keys(process.env)) if (/^(AGENT_MODEL|ANTHROPIC_|OPENA
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { archilWorkspace, claimComputer, computerForClaim, runKey, ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
 const { childLoops } = await import("../dist/runner/run-child-host.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
@@ -171,7 +170,7 @@ async function bashRun(t) {
   const computerDeps = { kinds: KINDS, providers: { daytona: () => vendor.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, log };
   const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf, computerForClaim: claimComputer, computerDeps, log, makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
   const createLoop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log });
-  runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000, createLoop });
+  runner = startRunner({ store, name: "runner-a", leaseMs: 60_000, stopMarginMs: 5_000, createLoop });
   const row = await until(async () => {
     const now = await server.runs.get(RUN);
     return ["ended", "failed", "stopped", "parked"].includes(now.state) && now.runner === null && now;

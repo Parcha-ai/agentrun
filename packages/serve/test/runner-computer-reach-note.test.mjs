@@ -21,7 +21,6 @@ import { KINDS } from "./workspace-kinds-fixture.mjs";
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { claimComputer, computerSpecOf } = await import("../dist/workspace/index.js");
@@ -85,8 +84,9 @@ function box() {
 
 /** run-1 on a Docker sandbox, its launch stamped with `boxAllow` (the run's box_allow), run by a runner on the pi spec
  *  with `script` as its model; `spec`, given, stands in for the server's spec builder; `body`, the agent's; `approvers`,
- *  given, the server's approvers row. Each pi request's body is kept in `requests`. */
-async function sandboxRun(t, { script, boxAllow, spec, body = { tools: ["read", "write"] }, approvers }) {
+ *  given, the server's approvers row; `startNow`, the sandbox starts at the claim, and is made once its first row is on the
+ *  timeline. Each pi request's body is kept in `requests`. */
+async function sandboxRun(t, { script, boxAllow, spec, body = { tools: ["read", "write"] }, approvers, startNow }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-reach-note-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -103,12 +103,24 @@ async function sandboxRun(t, { script, boxAllow, spec, body = { tools: ["read", 
   if (approvers !== undefined) await server.settings.put("approvers", { approvers });
   await server.flush?.();
   const docker = box();
+  if (startNow) {
+    const { create } = docker.provider;
+    docker.provider.create = async (made) => {
+      await until(async () => (await runTimeline(server, RUN, ctx)).some((r) => /^Starting a sandbox/.test(r.summary ?? "")), "the sandbox's first row");
+      return create(made);
+    };
+  }
   const requests = [];
   const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin(script, requests) };
-  const computerDeps = { kinds: KINDS, providers: { docker: () => docker.provider }, spec: spec ?? computerSpecOf({}), check: { readBackOf } };
+  const computerDeps = { kinds: KINDS, providers: { docker: () => docker.provider }, spec: spec ?? computerSpecOf({}), check: { readBackOf }, ...(startNow ? { startNow } : {}) };
   const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
-  runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) });
-  return { server, requests, docker };
+  const start = (name) => startRunner({ store, name, leaseMs: 30_000, stopMarginMs: 5_000, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) });
+  runner = start("runner-a");
+  const replace = async (name) => {
+    await runner.close();
+    runner = start(name);
+  };
+  return { server, requests, docker, replace };
 }
 
 /** Until the run rests in one of `states`, released; its row. */
@@ -202,4 +214,41 @@ test("the gate refuses a command before dispatch and its timeline report contain
   assert.equal(refused.next, "request_scoped_access");
   assert.match(refused.operation_id, /^[0-9a-f-]{36}$/);
   assert.doesNotMatch(JSON.stringify(rows), /curl|private|token=/);
+});
+
+test("a runner that takes a parked run up says so as the first one did, on a run with a computer too", { timeout: 120_000 }, async t => {
+  const one = await sandboxRun(t, {
+    script: [WRITE, { say: "done" }],
+    boxAllow: "none",
+    body: { tools: ["read", "write"], toolSettings: { write: { permission: "ask" } } },
+    approvers: true,
+  });
+  const parked = await rests(one, ["ended", "parked"]);
+  assert.equal(parked.state, "parked", JSON.stringify(parked));
+  const records = await journalRecords(one.server.journal({ runId: RUN, runner: "reader", epoch: parked.epoch, until: 0, from: parked.state }), ctx);
+  const [ask] = records.entries.filter((entry) => entry.kind === "agentrun.ask").map((entry) => entry.data);
+  await one.replace("runner-b");
+  await one.server.command(RUN, { kind: "approve", body: { approval: ask.callId } });
+  const row = await until(async () => {
+    const now = await one.server.runs.get(RUN);
+    return ["ended", "failed", "stopped"].includes(now.state) && now.runner === null && now;
+  }, "the run ends");
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  const rows = await runTimeline(one.server, RUN, ctx, { settled: true });
+  const told = JSON.stringify(rows.map((r) => [r.kind, r.summary, r.phase, r.sandbox?.surface]));
+  assert.deepEqual(rows.filter((r) => "phase" in r).map((r) => [r.kind, r.phase, r.summary.split(" (")[0]]), [
+    ["phase", "runner_claimed", "Run by runner runner-a"],
+    ["phase", "runner_claimed", "Run by runner runner-b"],
+  ], told);
+});
+
+test("a run whose computer starts before its isolation is known still says that a runner took it up", { timeout: 120_000 }, async t => {
+  const one = await sandboxRun(t, { script: [{ say: "done" }], boxAllow: "none", startNow: true });
+  assert.equal((await rests(one, ["ended"])).state, "ended");
+  const rows = await runTimeline(one.server, RUN, ctx, { settled: true });
+  const told = JSON.stringify(rows.map((r) => [r.kind, r.summary, r.phase, r.sandbox?.surface]));
+  assert.equal(rows[0].summary.split(" (")[0], "Run by runner runner-a", told);
+  assert.equal(rows[0].sandbox, undefined, "written before the record was known");
+  assert.deepEqual(rows.filter((r) => "phase" in r), [rows[0]], told);
+  assert.equal(rows[0].phase, "runner_claimed");
 });

@@ -1215,6 +1215,7 @@ __all__ = [
     "RefreshMcpServerResponseServerOauth",
     "RefreshMcpServerResponseServerToolsItem",
     "Region",
+    "RegisterPushDeviceBody",
     "RegisterRemoteConnectorBody",
     "RegisterRemoteConnectorBodyCapabilities",
     "RegisterRemoteConnectorResponse",
@@ -8934,6 +8935,11 @@ class ReceiveHookComposioResponseObject2FiringsItem2(TypedDict):
     ok: Literal["duplicate"]
 
 
+class RegisterPushDeviceBody(TypedDict):
+    platform: Literal["ios", "android"]
+    token: str
+
+
 class RestoreSuggestionResponse(TypedDict):
     id: str
     repo: str
@@ -11270,6 +11276,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     paused: Literal[True]
     refused: Literal[True]
     turn_error: Literal[True]
+    phase: Literal["runner_claimed"]
     origin: Literal["server", "trigger"]
     source: Literal["user_shell"]
     trigger: TimelineRowTrigger
@@ -11863,6 +11870,7 @@ class Features(_FeaturesRequired, total=False):
     harness_keys: FeaturesHarnessKeys
     mcp_client: FeaturesMcpClient
     tool_permissions: bool
+    push_devices: bool
     webhooks: FeaturesWebhooks
     workspaces: FeaturesWorkspaces
     fetch_budget: FeaturesFetchBudget
@@ -15897,6 +15905,7 @@ OPERATIONS: dict[str, Operation] = {
     "putSecretGrants": Operation(method="PUT", path="/settings/secret-grants", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "putWorkspaceArchil": Operation(method="PUT", path="/workspace/archil", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "receiveHook_composio": Operation(method="POST", path="/hooks/composio/{hook}", path_params=("hook",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("*/*",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "registerPushDevice": Operation(method="PUT", path="/push/devices/{device_id}", path_params=("device_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="none", secret=False, public_fields=(), tagged=False),
     "restoreSuggestion": Operation(method="POST", path="/suggestions/{suggestion_id}/restore", path_params=("suggestion_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "revokeApiKey": Operation(method="DELETE", path="/settings/api-keys/{api_key_id}", path_params=("api_key_id",), multi_segment=(), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "rotateComposioSecret": Operation(method="POST", path="/settings/mcp-servers/{name}/composio/rotate-secret", path_params=("name",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -15919,6 +15928,7 @@ OPERATIONS: dict[str, Operation] = {
     "testWorkspaceArchil": Operation(method="POST", path="/workspace/archil/test", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "turnOffClaudeLogin": Operation(method="DELETE", path="/settings/claude-login", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "turnOnClaudeLogin": Operation(method="PUT", path="/settings/claude-login", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "unregisterPushDevice": Operation(method="DELETE", path="/push/devices/{device_id}", path_params=("device_id",), multi_segment=(), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "deleteMcpServer": Operation(method="DELETE", path="/settings/mcp-servers/{name}", path_params=("name",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getMcpServer": Operation(method="GET", path="/settings/mcp-servers/{name}", path_params=("name",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listMcpServers": Operation(method="GET", path="/settings/mcp-servers", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -16593,6 +16603,10 @@ class LocalResource(Group):
         """Fire a Composio trigger: a request it checks, no token (POST /hooks/composio/{hook})."""
         return self._call("receiveHook_composio", (hook,), body, None, timeout=timeout, body_type=body_type)
 
+    def register_push_device(self, device_id: str, body: RegisterPushDeviceBody, *, timeout: float | None = None) -> None:
+        """Register a phone to be told when a run asks a question (PUT /push/devices/{device_id})."""
+        return self._call("registerPushDevice", (device_id,), body, None, timeout=timeout)
+
     def restore_suggestion(self, suggestion_id: str, *, timeout: float | None = None) -> RestoreSuggestionResponse:
         """Bring a discarded suggestion back (an undo) (POST /suggestions/{suggestion_id}/restore)."""
         return self._call("restoreSuggestion", (suggestion_id,), None, None, timeout=timeout)
@@ -16676,6 +16690,10 @@ class LocalResource(Group):
     def turn_on_claude_login(self, body: TurnOnClaudeLoginBody, *, timeout: float | None = None) -> TurnOnClaudeLoginResponse:
         """Turn on Claude Code's login on this machine for claude-agent's runs (PUT /settings/claude-login)."""
         return self._call("turnOnClaudeLogin", (), body, None, timeout=timeout)
+
+    def unregister_push_device(self, device_id: str, *, timeout: float | None = None) -> None:
+        """Stop pushing to a phone (DELETE /push/devices/{device_id})."""
+        return self._call("unregisterPushDevice", (device_id,), None, None, timeout=timeout)
 
 
 class McpServersResource(Group):

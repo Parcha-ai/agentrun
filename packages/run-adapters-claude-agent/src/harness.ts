@@ -628,6 +628,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         // What the model must hear once (a lost Drive), in the drive's first message, and what it described (to acknowledge exactly that).
         let notes = machine.notes.length ? machine.notes.join('\n\n') : undefined;
         let noteSent = false;
+        // The CLI's summaries of its conversation that failed since one worked.
+        let failedSummaries = 0;
         // The Drive's manifest: what the Files panel shows, kept in the log so it reads with no VM.
         const driveFiles = sandbox.files?.(ctx, machine);
 
@@ -791,6 +793,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
                     if (children?.stopped(hook.tool_use_id)) return deny('the sub-agent that made this call was stopped');
                     if (children && AGENT_TOOLS.includes(hook.tool_name)) {
                       const refused = ctx.signal.aborted ? 'the session stopped' : children.refusal(hook.tool_name, hook.tool_use_id, (hook.tool_input ?? {}) as Record<string, unknown>);
+                      const to = refused || hook.tool_name !== 'SendMessage' ? undefined : children.named(String((hook.tool_input as { to?: unknown }).to));
+                      if (to !== undefined) machine.message?.(to);
                       return refused ? deny(refused) : allow();
                     }
                     // A skill only loads text into the conversation: one of the session's own, by its plugin-qualified
@@ -1084,6 +1088,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // On a login, the request this message makes is admitted before the CLI has it (loginBooking).
           await booking?.sending();
           outstanding.add(uuid);
+          machine.message?.();
           input.push(cliUserMessage(text, uuid, how.priority));
           // Its clients see the turn's user message as the CLI got it, whoever sent it (the CLI does not echo it).
           options.attach?.message({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, session_id: sessionId }, first ?? (how.synthetic ? NOTE : undefined), carried);
@@ -1169,6 +1174,25 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               log('claude-agent: the SDK dropped a mirror batch', { error: String(m.error ?? '').slice(0, 200) });
               ctx.halt?.(mirrorUnmapped('a batch the Agent SDK could not keep in the log'));
               throw ctx.signal.reason ?? mirrorUnmapped('a batch the Agent SDK could not keep in the log');
+            }
+            // The CLI could not summarise its conversation to make room, or could (its `compact_result`). It says so nowhere
+            // else, and goes on: the person is told each time, and the turn ends once the CLI tries no more.
+            if (m.type === 'system' && m.subtype === 'status') {
+              const { compact_result: summary, compact_error: why } = m as { compact_result?: unknown; compact_error?: unknown };
+              if (summary === 'success') failedSummaries = 0;
+              // `too_few_groups`: nothing to summarise yet (a long first message). It tries again by itself: no failure to tell.
+              else if (summary === 'failed' && why !== 'too_few_groups' && !ctx.signal.aborted) {
+                const over = ++failedSummaries >= SUMMARY_TRIES;
+                const words = summaryFailed(why, over);
+                log('claude-agent: the CLI could not summarise its conversation', { tries: failedSummaries });
+                options.attach?.said(words);
+                if (over) {
+                  const error = new Error(words);
+                  ctx.halt?.(error);
+                  throw ctx.signal.reason ?? error;
+                }
+                ctx.live({ type: 'notice', text: words });
+              }
             }
             // Each event of a message's stream restarts the barrier's clock for the calls made in it (the mirror sends a
             // message's lines once the message ends).
@@ -1381,6 +1405,18 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
 /** The turn goes on in another CLI, on a new token of its login: a `Restart` no crash caused, so it counts against no limit
  *  of them (each comes after an answer on the token before it: `tokenRefused`). */
 export class LoginRestart extends Restart {}
+
+/** The summaries in a row that fail before the pinned CLI tries no more in its process (measured). */
+const SUMMARY_TRIES = 3;
+
+/** What the person reads when the CLI could not summarise the conversation, with its reason: it goes on, or (`over`) the
+ *  turn ends here. */
+export function summaryFailed(why: unknown, over: boolean): string {
+  const reason = (typeof why === 'string' && why.trim() ? why.trim() : 'no reason given').replace(/\.$/, '');
+  return over
+    ? `The conversation is too long to go on and could not be summarised (${reason}), so the turn stopped here.`
+    : `The conversation is long and could not be summarised to make room (${reason}). It is tried again at the next step.`;
+}
 
 /** Refuse a missing session attachment or a machine without the factory brand. */
 function sandboxRequired(): Unavailable {

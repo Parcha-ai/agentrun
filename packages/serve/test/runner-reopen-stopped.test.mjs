@@ -17,7 +17,6 @@ const { openSqliteStore, RunFinal } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
@@ -95,7 +94,7 @@ async function runner(t, stallAt = [1], answers, { computer = false } = {}) {
     stores.push(store);
     const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: Buffer.alloc(32, 7), routeOf: async () => route, computerForClaim: async () => ({ release: async () => {} }) };
     const running = startRunner({
-      store, name, ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+      store, name, leaseMs: 30_000, stopMarginMs: 5_000,
       createLoop: createDispatchLoop({
         launchOf: (runId) => store.runs.launch(runId),
         resolve: (harness, given) => (harness === "pi"

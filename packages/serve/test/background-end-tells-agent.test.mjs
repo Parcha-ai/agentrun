@@ -254,8 +254,9 @@ test("the ends a tool's answer gave are read from pi's result entry and from a C
 const lose = async (run) => (run.lost.abort(), Promise.race([run.ended.catch(() => undefined), quiet()]));
 
 /** A first claim whose model starts a command and then does `during` in that turn, its runner lost once the turn is over;
- *  `after` happens with no runner; then a later claim, with its own view of the box. */
-async function claimedAgain(t, { during, after, tools = boundTools, turn = "finish" }) {
+ *  `after` happens with no runner; then a later claim, with its own view of the box, which tells `tells` ends: it is waited
+ *  for those, however slow the store, and then a while longer for one too many. */
+async function claimedAgain(t, { during, after, tools = boundTools, turn = "finish", tells = 1 }) {
   const box = computer();
   const signal = async (handle) => (box.end(handle.slice(1), 143), {});
   box.hands.processes.signal = signal;
@@ -279,16 +280,18 @@ async function claimedAgain(t, { during, after, tools = boundTools, turn = "fini
   const lists = box.lists;
   const second = await scenario(t, { box: later, on: first });
   await until(() => second.sends.length >= 1 && box.lists > lists, "the later claim's look");
+  const texts = () => second.sends.map((one) => one.text).filter((text) => /^Background process/.test(text));
+  if (tells) await until(async () => texts().length >= tells && (await second.told()).length >= tells, "the end told");
   await quiet();
-  const texts = second.sends.map((one) => one.text).filter((text) => /^Background process/.test(text));
   await second.release();
-  return { box, texts, told: await second.told() };
+  return { box, texts: texts(), told: await second.told() };
 }
 const endedAsCalled = (box) => (name) => name !== "bash_background" && box.end("1", 1, "failed\n");
 
 for (const [tool, args] of [["bash_output", { id: "1" }], ["bash_list", {}], ["bash_signal", { id: "1", signal: "TERM" }]]) {
   test(`an end the model read with ${tool} is not told by a later claim`, { timeout: 30_000 }, async (t) => {
     const { texts, told } = await claimedAgain(t, {
+      tells: 0,
       during: async ({ box, call }) => {
         if (tool !== "bash_signal") box.beforeCall = endedAsCalled(box);
         assert.match((await call(tool, args)).text, /ended by signal TERM|exited with code 1/);
@@ -343,6 +346,7 @@ test("an end read in a turn that failed, its runner lost before the run ended: a
   const lists = box.lists;
   const second = await scenario(t, { box: { ...box, hands: { ...box.hands, processes: { ...box.hands.processes } } }, on: first, resumes: true });
   await until(() => second.sends.length >= 1 && box.lists > lists, "the later claim's look");
+  await until(async () => (await second.told()).length >= 1, "the end told");
   await quiet();
   assert.equal((await second.entries()).find((entry) => entry.kind === KINDS.turnEnd).data.status, "failed");
   assert.equal((await second.told()).length, 1);
@@ -385,6 +389,7 @@ test("a later claim that recovers the open turn and completes it writes nothing 
     const lists = box.lists;
     const next = await scenario(t, { box: { ...box, hands: { ...box.hands, processes: { ...box.hands.processes } } }, on, resumes });
     await until(() => next.sends.length >= 1 && box.lists > lists, "the claim's look");
+    if (!resumes) await until(async () => (await next.told()).length >= 1, "the end told"); // By this claim or the one before.
     await quiet();
     await lose(next);
     return next;
@@ -431,7 +436,7 @@ for (const [how, during] of [
 }
 
 test("an end read after the harness was started again is not told by a later claim", { timeout: 30_000 }, async (t) => {
-  const { told } = await claimedAgain(t, { during: async ({ box, call, io }) => (io.answerLost(), readIt({ box, call })) });
+  const { told } = await claimedAgain(t, { tells: 0, during: async ({ box, call, io }) => (io.answerLost(), readIt({ box, call })) });
   assert.deepEqual(told, []);
 });
 

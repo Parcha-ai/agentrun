@@ -1716,7 +1716,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // A harness that cannot take the request keeps its own default. Never substitute its highest level.
   const legacy = requestedEffort === "low" || requestedEffort === "medium" || requestedEffort === "high";
   const advertised = checkEffort && selectedEffort
-    ? (await import("./native-effort.js")).nativeEffortLevels(deps.planeEnv(), effortHarness, legacy ? undefined : modelRef)
+    ? (await import("./native-effort.js")).nativeEffortLevels(deps.planeEnv(), effortHarness, legacy ? undefined : modelRef, { saved: !requestedEffort })
     : undefined;
   if (checkEffort && requestedEffort && !legacy && !advertised?.includes(requestedEffort)) {
     throw deps.told(invalid([{ field: "effort", reason: "not_an_option", message: advertised?.length

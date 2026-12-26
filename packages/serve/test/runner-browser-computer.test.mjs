@@ -20,6 +20,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { fakeAxPage } from "../../pi-browser/test/fixtures/fake-ax-page.mjs";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { endsWith } from "./fixtures/endings.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { acpFakeTable, fauxTable } from "./fixtures/faux-table.mjs";
 import { connect as wsConnect } from "./fixtures/ws-client.mjs";
@@ -31,7 +32,6 @@ const { putSealedKey } = await import("../dist/server-keys.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { claimComputer } = await import("../dist/workspace/index.js");
@@ -120,7 +120,7 @@ async function storeWith(t, body, launch, keys = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-browser-computer-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
-  t.after(async () => {
+  endsWith(t, async () => {
     await store.close().catch(() => {});
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
@@ -142,10 +142,10 @@ test("pi: an agent whose computer is a Browserbase browser runs: its snapshot an
   const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin(script, requests) };
   const deps = { env: {}, data: opened.dir, journal: (claim) => opened.store.journal(claim), store: opened.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps: computerDepsOver(`${page.url}?${SIGNED}`, record) };
   const runner = startRunner({
-    store: opened.store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    store: opened.store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => opened.store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
   });
-  t.after(() => runner.close().catch(() => {}));
+  endsWith(t, () => runner.close().catch(() => {}));
   let last;
   const row = await until(async () => {
     const now = (last = await opened.server.runs.get(RUN));
@@ -216,10 +216,10 @@ async function cliClaim(t, harness, cdpUrl, record, tools, instructions = "Snaps
   const deps = { env, data: opened.dir, journal: (claim) => opened.store.journal(claim), store: opened.store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: claimComputer, computerDeps: computerDepsOver(cdpUrl, record) };
   const start = (name, timing = {}) => {
     const runner = startRunner({
-      store: opened.store, name, ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000, ...options.runner, ...timing,
+      store: opened.store, name, leaseMs: 30_000, stopMarginMs: 5_000, ...options.runner, ...timing,
       createLoop: createDispatchLoop({ launchOf: (runId) => opened.store.runs.launch(runId), resolve: (id, given) => (id === harness ? createAdapterLoop((claim, run) => cliRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
     });
-    t.after(() => runner.close().catch(() => {}));
+    endsWith(t, () => runner.close().catch(() => {}));
     return runner;
   };
   const rested = async (page, ms) => {
