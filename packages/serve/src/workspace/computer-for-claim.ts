@@ -2440,7 +2440,7 @@ export async function computerForClaim(
     copies: folder === "sync",
     ...(deps.signal ? { signal: deps.signal } : {}),
     note: (words) => deps.onComputerNote?.(words),
-    asked: (held, tried, ms) => (deps.log ?? stderrLog)(logLine("computer_reconnect", { run: launch.runId, provider: entry.id, computer: held.ref.name, found: tried.is, ...(tried.is === "back" ? {} : { code: tried.error.code, ...(tried.error.standing ? { standing: tried.error.standing } : {}), ...(tried.error.goneReason ? { reason: tried.error.goneReason } : {}) }), ms })),
+    asked: (held, tried, ms) => (deps.log ?? stderrLog)(logLine("computer_reconnect", { run: launch.runId, provider: entry.id, computer: held.ref.name, found: tried.is, ...(held.line.endedBy() ? { ended: held.line.endedBy() } : {}), ...(tried.is === "back" ? {} : { code: tried.error.code, ...(tried.error.standing ? { standing: tried.error.standing } : {}), ...(tried.error.goneReason ? { reason: tried.error.goneReason } : {}) }), ms })),
     timed: (held, silentFor) => void signs.set(signOf(entry.id, held.ref.id), silentFor),
     untimed: async (held) => {
       if (unsized(entry.id)) lastHeard.set(signOf(entry.id, held.ref.id), now() - Math.max(0, Date.now() - held.line.answeredAt()));

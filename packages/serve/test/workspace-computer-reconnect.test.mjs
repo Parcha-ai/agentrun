@@ -10,11 +10,14 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { PHONE_GROUPS, readBackOf } from "@parcha/agentrun-computer";
+import { create as createPhones, memoryLedger } from "../../computer/dist/phone-harness.js";
+import { fakePhoneHarness, KEY as PHONE_KEY, PHONED_JAR } from "../../computer/test/fake-phone-harness.mjs";
 import { runCap, TOOL_SESSION } from "../../run-adapters/dist/kernel/cap/index.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { loopComputerOf, runChannelCall } from "../dist/runner/computer-channel.js";
 import { journalSessions } from "../dist/runner/sessions.js";
 import { archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
+import { lineOf } from "../dist/workspace/computer-reconnect.js";
 import { FINAL_SYNC_MS } from "../dist/workspace/synced-folder.js";
 import { finalSyncRelease } from "../dist/runner/final-sync.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
@@ -112,7 +115,7 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
         },
         close() {},
       };
-      return ok({ client, hello: kind === "phone" ? { ...HELLO, os: "android", kind: "android", groups: [...PHONE_GROUPS] } : kind === "desktop" ? { ...HELLO, kind, groups: [...HELLO.groups, "screen", "input.pointer", "input.keys"] } : HELLO, close: async () => { seen.closed += 1; dead = true; machine.live.delete(end); end(); }, stay: () => void (stays = true) });
+      return ok({ client, hello: kind === "phone" ? { ...HELLO, os: "android", kind: "android", groups: [...PHONE_GROUPS] } : kind === "desktop" ? { ...HELLO, kind, groups: [...HELLO.groups, "screen", "input.pointer", "input.keys"] } : HELLO, close: async () => { seen.closed += 1; dead = true; machine.live.delete(end); end(); }, stay: () => void (stays = true), ...(kind === "phone" ? { endedBy: () => (dead ? machine.endedBy : undefined) } : {}) });
     },
     async attach({ id }) {
       seen.attaches += 1;
@@ -741,6 +744,34 @@ test("a phone's connection that dies: a tap on its way is never sent again and m
   await answer.release();
   assert.deepEqual(seen.released, ["c1"]);
   assert.deepEqual(await lived(), { c1: 30_000 });
+});
+
+test("each try's line says which end of a phone's connection broke, the first try after it is back as well", async (t) => {
+  const { seen, answer, call, machine, asked } = await phone(t);
+  for (const which of ["connection", "program"]) {
+    machine.endedBy = which;
+    machine.cut(true);
+    assert.equal((await call(...SHOT)).ok, true, "a screenshot waits for it");
+  }
+  assert.deepEqual(asked().map((line) => / (found=.*) ms=/.exec(line)[1]), ["found=back ended=connection", "found=back ended=program"]);
+  assert.deepEqual(seen.created, ["c1"]);
+  await answer.release();
+});
+
+test("the phone provider itself, over its vendor's fake: an ended phone is lost at the first try, one closing or failed too, one still starting is tried again", async () => {
+  const fake = fakePhoneHarness();
+  const provider = await createPhones({ apiKey: PHONE_KEY, fetch: fake.fetch, adb: fake.adb, ledger: memoryLedger(), now: fake.clock.now, sleep: fake.clock.sleep, phoned: PHONED_JAR });
+  const { value: ref } = await provider.create({ image: "android", lifetimeMs: 600_000, network: "open" }, { requestId: "one" });
+  const line = lineOf(provider, ref, (await provider.connect(ref)).value, fake.clock.now);
+  const session = fake.sessions.get(ref.id);
+  const tried = async () => (({ is, error }) => [is, error.goneReason ?? error.standing])(await line.reconnect(AbortSignal.timeout(20_000)));
+  for (const [state, said] of [["provisioning", ["again", "starting"]], ["error", ["lost", "failed"]], ["closing", ["lost", "stopped"]]]) {
+    Object.assign(session, { state, gets: -99, closingReads: 99 });
+    assert.deepEqual(await tried(), said, state);
+  }
+  fake.sessions.delete(ref.id);
+  assert.deepEqual(await tried(), ["lost", "provider_deleted"]);
+  await line.close();
 });
 
 test("a phone that never comes back: said plainly, let go, its time ends at its last answer, and no new one starts, however many calls follow", async (t) => {

@@ -1898,7 +1898,8 @@ that is no longer this run's, or that another run holds, is left alone and never
 the run's folder may lose what was written since the last copy, and the words of the loss say so. While the sandbox does not answer, its time is not charged: it
 is charged once, as before, when it comes back, and only up to its last answer when it does not. That time still counts
 against the run's spending limit. At the run's end a dead connection is tried again within the last copy's own time, so the
-files are copied before the sandbox is deleted. Each try is one line on the runner's log (`computer_reconnect`). This holds while
+files are copied before the sandbox is deleted. Each try is one line on the runner's log (`computer_reconnect`), which for a phone says which end broke
+(`ended`): `connection`, the way to the phone, or `program`, the driver on a phone still there. This holds while
 the same runner has the run: a run that another runner takes over starts a new sandbox, as before.
 A desktop that runs commands is waited for the same way. A click or a key press that was on its way when the connection
 was cut is not sent again, and its answer says that it is not known whether it happened; one made during the wait is not

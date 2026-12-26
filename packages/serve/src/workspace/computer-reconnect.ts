@@ -61,6 +61,8 @@ export type Line = {
   /** From here a computer that dials in is reached on its checked connection alone (ComputerConnection.stay): after a
    *  redial no call of any caller's is sent until reconnect has read the machine as the same one. */
   stay(): void;
+  /** Which end the last connection to end by itself had (ComputerConnection.endedBy), once known. */
+  endedBy(): "connection" | "program" | undefined;
   /** Told what the folder read back as, so a computer that comes back is held to the same. */
   readAs(mount: unknown): void;
   /** One try to connect again. Nothing is replaced once `signal` has aborted: a connection that comes late is closed. */
@@ -77,6 +79,7 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
   let turns = 0;
   let closed = false;
   let mount: string | undefined;
+  let last: "connection" | "program" | undefined;
   const client: ComputerClient = {
     async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> {
       const answered = await current.client.call(method, params, options);
@@ -98,6 +101,7 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
     stay() {
       current.stay?.();
     },
+    endedBy: () => current.endedBy?.() ?? last,
     readAs(read) {
       mount = JSON.stringify(read);
     },
@@ -127,6 +131,7 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
       if (restarted.value !== false) return leave({ is: "lost", error: { code: "stale", message: restarted.value ? "the computer started again since it last answered" : "the computer does not say whether it started again" } });
       if (closed || signal.aborted) return leave(late);
       const old = current;
+      last = old.endedBy?.();
       current = fresh;
       turns += 1;
       // When it answered, not when the slower of the two was done: a restart in between is found by the next check.

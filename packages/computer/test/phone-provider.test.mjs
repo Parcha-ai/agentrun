@@ -1120,6 +1120,56 @@ test("a connection to the phone that dies under the adb server is made anew by t
 	assert.deepEqual(fake.running(), []);
 });
 
+test("a phone that is not ready is not connected to, and the error says what its vendor said of it: ended is gone for good, failed or closing does not come back, starting does", async () => {
+	const { provider, fake } = await setup();
+	const { value: ref } = await provider.create(SPEC, req());
+	await (await provider.connect(ref)).value.close();
+	const session = fake.sessions.get(ref.id);
+	const said = async (what) => (({ code, goneReason, standing }) => [code, goneReason, standing])((await provider[what](ref)).error);
+	for (const [state, standing] of [["provisioning", "starting"], ["error", "failed"], ["closing", "stopped"]]) {
+		// A state that holds through the read (the fake moves a phone on by its reads).
+		Object.assign(session, { state, gets: -99, closingReads: 99 });
+		assert.deepEqual(await said("connect"), ["gone", undefined, standing], state);
+	}
+	assert.deepEqual(await said("attach"), ["gone", undefined, "stopped"]);
+	fake.sessions.delete(ref.id);
+	assert.deepEqual(await said("connect"), ["gone", "provider_deleted", undefined]);
+});
+
+test("a device list that can't be read says nothing of the connection: the connect fails, and the transport its other holder uses is left up", async () => {
+	const at = { broken: false };
+	const { provider, fake } = await setup();
+	const { value: ref } = await provider.create(SPEC, req());
+	const asked = fake.adb.server;
+	fake.adb.server = async (service, options) => (at.broken && service === "host:devices-l" ? { ok: false, error: { code: "timeout", message: "the adb server did not answer" } } : asked(service, options));
+	const first = (await provider.connect(ref)).value;
+	at.broken = true;
+	assert.equal((await provider.connect(ref)).error.code, "timeout");
+	assert.deepEqual(fake.serverCalls().filter((call) => call.startsWith("host:disconnect:")), []);
+	assert.deepEqual(await first.client.call("ping", {}), { ok: true, value: {} });
+	at.broken = false;
+	await first.close();
+});
+
+test("a connection that ended by itself says which end it had: the way to the phone, or phoned on a phone still there; one its holder closed says neither", async () => {
+	const { provider, fake } = await setup();
+	const { value: ref } = await provider.create(SPEC, req());
+	const settled = () => new Promise((resolve) => setTimeout(resolve, 5));
+	const first = (await provider.connect(ref)).value;
+	assert.equal(first.endedBy(), undefined, "it lives");
+	fake.phone.phoned.at(-1).stream.destroy();
+	await settled();
+	assert.equal(first.endedBy(), "program");
+	const second = (await provider.connect(ref)).value;
+	fake.dropConnection([...fake.phone.connected][0]);
+	await settled();
+	assert.deepEqual([second.endedBy(), first.endedBy()], ["connection", "program"]);
+	const third = (await provider.connect(ref)).value;
+	await Promise.all([first.close(), second.close(), third.close()]);
+	await settled();
+	assert.equal(third.endedBy(), undefined);
+});
+
 test("the next phoned on a phone starts once the last is gone: one that outstays its bound is killed first, and one a kill does not end fails the connect in words", async () => {
 	const waits = (fake) => fake.shells().filter((command) => /^p=\d+; t=\d+; alive\(\)/.test(command));
 	const starts = (fake) => fake.serverCalls().filter((call) => / exec:/.test(call)).length;
