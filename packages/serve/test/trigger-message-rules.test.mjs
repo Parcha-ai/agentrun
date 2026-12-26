@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { verify as hookRefusal } from "../dist/standard-webhooks.js";
 import { asOwner, follow, runDir, scratch, serve, withEnv } from "./support.mjs";
-import { MESSAGE_RUN, RUN_EXEC, firings, made } from "./trigger-support.mjs";
+import { MESSAGE_RUN, firings, made } from "./trigger-support.mjs";
 
 const { Webhook } = createRequire(import.meta.url)("standardwebhooks");
 const SEAL = { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") };
@@ -55,7 +55,7 @@ test("a message_run target must be a capped run: refused at create and at PATCH 
   assert.equal(rows.filter(isMessageRow).length, 1, "nothing sent");
 });
 
-test("a firing never answers a run that waits on a person: it is skipped with why, and the run still waits for its answer", { timeout: 120_000, skip: RUN_EXEC }, async (t) => {
+test("a firing never answers a run that waits on a person: it is skipped with why, and the run still waits for its answer", { timeout: 120_000 }, async (t) => {
   withEnv(t, SEAL);
   const { api, baseUrl } = await serve(t);
   await made(api, "asks", { tools: ["ask_person"] });

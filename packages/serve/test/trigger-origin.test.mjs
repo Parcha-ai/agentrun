@@ -263,7 +263,7 @@ test("a trigger named with a saved key's value titles its run without it: the ru
   await follow(api, firing.run_id, ["completed"]);
 });
 
-test("a webhook's message to a working run is queued for it at once and taken after its turn: its entry reads the trigger's origin, after the person's, once", { timeout: 120_000, skip: MESSAGE_RUN }, async (t) => {
+test("a webhook's message to a working run is queued for it at once and taken after its turn: its entry reads the trigger's origin, after the person's, once", { timeout: 120_000 }, async (t) => {
   withEnv(t, SEAL);
   const { api, baseUrl, store } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS) });
   const go = join(await scratch(t), "go");
