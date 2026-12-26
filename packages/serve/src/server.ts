@@ -160,7 +160,7 @@ import { workspaceRoutes } from "./routes/workspace.js";
 import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
 import { heldAccess } from "./runner/login-egress.js";
-import { sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, modelLoginKnown, offersRunnersRun, operatorSystemKnown, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
+import { sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, offersRunnersRun, operatorSystemKnown, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, heldEgressOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
@@ -766,6 +766,8 @@ export type ServeOptions = {
   /** Whether questions are pushed to the phones registered at /v2/push/devices (push.ts): off by default, the CLI's
    *  AGENTRUN_PUSH_DEVICES=1. Never on an API-only server or a share host. */
   pushDevices?: boolean;
+  /** Whether a message to a run may bring files (`file_ids`): off by default, the CLI's AGENTRUN_MESSAGE_FILES=1. */
+  messageFiles?: boolean;
   /** A test's seam: the push service in place of Expo's (an http address on this machine), its retry waits and how long
    *  after a ticket its receipt is read. */
   push?: { target: string; retryMs?: readonly number[]; receiptsAfterMs?: number };
@@ -2494,6 +2496,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     },
   });
   stops.push(() => push.close());
+  const messageFilesOn = options.messageFiles ?? process.env[MESSAGE_FILES_ENV] === "1";
   const uploads = new Uploads(join(data, UPLOADS_DIR));
   // Under the data directory's lock and before this server answers anything, so no PUT of its own is in flight: an upload
   // temp file found now is a crashed one's.
@@ -4278,6 +4281,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await refuseLoginEgressUnkept(store.runners, store.settings, env);
       return signInMoveOf((await store.runs.launch(run.id)).body, heldAccess(access, env));
     },
+    messageFilesOn,
     messageFiles: async (runId, ids) => {
       const kept = await uploadsHere();
       const files = (await kept.readyFiles(ids)).map((file) => file.file_id);
@@ -4434,7 +4438,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // features.messages.said, .learn and .expect_mode: whether every live runner's build knows the field (runner/presence.ts
       // messageFieldsKnown), since the runner that ends a run reads it, not this server; neither on a read that failed.
       const messageFields = await messageFieldsKnown(store.runners).catch(() => ({ said: false, learn: false, expect_mode: false }));
-      const messageFiles = await messageFilesKnown(store.runners, beside).catch(() => false);
+      const messageFiles = messageFilesOn && (await messageFilesKnown(store.runners, beside).catch(() => false));
       // features.run_tool_denies: whether every live runner's build knows a run's own tool_settings (runner/presence.ts
       // runToolDeniesKnown), since the runner that claims the run reads them, not this server; false on a read that failed.
       const runToolDenies = await runToolDeniesKnown(store.runners).catch(() => false);

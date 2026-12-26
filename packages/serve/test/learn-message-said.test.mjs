@@ -108,7 +108,7 @@ test("a follow-up with no said: its whole content is the correction, as before",
 test("the server says it takes said (features.messages.said); a said that is not a string, empty after trimming or past 4,000 characters is refused, 422 input_invalid on said, nothing written; one of 4,000 that content does not hold is taken", { timeout: 120_000 }, async (t) => {
   const { api, store } = await serve(t, { learning: "on", faux: LEARN });
   const caps = (await api("GET", "/capabilities")).body;
-  assert.deepEqual(caps.features.messages, { steer: true, answer: true, follow_up: true, steer_workflow_runs: false, said: true, learn: true, expect_mode: false, files: true }, JSON.stringify(caps.features.messages));
+  assert.deepEqual(caps.features.messages, { steer: true, answer: true, follow_up: true, steer_workflow_runs: false, said: true, learn: true, expect_mode: false, files: false }, JSON.stringify(caps.features.messages));
   await made(api, learner("refused"));
   const runId = await started(api, "refused", "Classify Acme Diner.");
   await ended(api, runId);
@@ -222,7 +222,7 @@ for (const harness of ["pi", "claude-agent"]) {
     const fake = await fakeAnthropic({ reply: async () => ({ text: "UNKNOWN" }) });
     t.after(() => fake.close());
     withEnv(t, { ANTHROPIC_API_KEY: "fake-test-key", ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENT_MODEL_STRONG"]);
-    const server = await serve(t, { learning: "on", faux: undefined });
+    const server = await serve(t, { learning: "on", faux: undefined, messageFiles: true });
     const { api, store } = server;
     await runnerKnowsLearn(store);
     await made(api, learner("walk", { harness, model: `anthropic/${MODEL}`, learning: { compile_after: 9 }, tools: ["read"] }));

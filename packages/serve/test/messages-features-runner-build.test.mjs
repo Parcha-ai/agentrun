@@ -35,7 +35,7 @@ async function messages(api) {
 const want = (said, learn, expectMode = false, files = false) => ({ ...OTHERS, said, learn, expect_mode: expectMode, files });
 
 test("a server with runners of their own (--no-runner): said and learn are true with no runner there; false while any live runner's build is below the field's floor (a refusing one too); true once every live runner's build knows it", { timeout: 120_000 }, async (t) => {
-  const { api, store } = await serve(t, { runner: false });
+  const { api, store } = await serve(t, { runner: false, messageFiles: true });
   assert.deepEqual(await messages(api), want(true, true, true, true), "no runner there yet: nothing runs until one comes");
   // A release before said (0.1.0-beta.63): it knows neither.
   await store.runners.put({ ...OLD, version: "0.1.0-beta.63" });
@@ -77,7 +77,7 @@ test("a server with runners of their own (--no-runner): said and learn are true 
 });
 
 test("a server with its runner beside it (no --no-runner): said and learn are true, that runner's row saying this build", { timeout: 120_000 }, async (t) => {
-  const { api, store } = await serve(t);
+  const { api, store } = await serve(t, { messageFiles: true });
   for (let i = 0; !(await store.runners.live(RUNNER_STALE_MS)).length; i++) {
     assert.ok(i < 600, "the runner beside the server says it is there");
     await sleep(50);

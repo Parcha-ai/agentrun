@@ -13,7 +13,7 @@ import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
-import { agent, client, FAUX, follow, runDir, serve, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
+import { agent, client, FAUX, follow, runDir, serve as serveOff, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { saveArchilSettings } = await import("../dist/archil-settings.js");
@@ -23,6 +23,9 @@ const { messageFileIds, placeMessageFiles, runnerMessageFiles } = await import("
 const { workspaceAt } = await import("../dist/workspace/index.js");
 
 const quiet = () => {};
+const soon = () => new Promise((resolve) => setTimeout(resolve, 50));
+/** A server whose operator turned files on a message on. */
+const serve = (t, more = {}) => serveOff(t, { messageFiles: true, ...more });
 
 /** POST /v2/files?path=<path> with `bytes` as the body: the answer's file. */
 async function upload({ baseUrl, token }, path, bytes) {
@@ -97,6 +100,80 @@ test("a message's file_ids are checked as a start's: 422 at the field, 503 besid
   await follow(api, runId, ["completed"]);
 });
 
+test("AGENTRUN_MESSAGE_FILES: only 1 turns files on a message on", { timeout: 90_000 }, async (t) => {
+  for (const [value, on] of [[undefined, false], ["", false], ["0", false], ["true", false], ["1", true]]) {
+    withEnv(t, value === undefined ? {} : { AGENTRUN_MESSAGE_FILES: value }, ["AGENTRUN_MESSAGE_FILES"]);
+    const { api, close } = await serveOff(t, { runner: false });
+    assert.equal((await api("GET", "/capabilities")).body.features.messages.files, on, String(value));
+    await close();
+  }
+});
+
+test("off, a message with files is refused before anything is written, to a run at rest and to a running turn; one without is taken as ever", { timeout: 90_000 }, async (t) => {
+  withEnv(t, {}, ["AGENTRUN_MESSAGE_FILES"]);
+  const fixture = (name) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-files-off-"));
+  const [release, noted] = [join(dir, "release"), join(dir, "requests")];
+  t.after(async () => {
+    // The turn's fetch waits for this file for good: a test that failed before it wrote it would never end.
+    await writeFile(release, "");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await rm(dir, { recursive: true, force: true });
+  });
+  withEnv(t, { [REQUESTS_ENV]: noted });
+  const server = await serveOff(t, { faux: fixture("faux-gate.mjs"), harnessTable: fauxTable(fixture("faux-gate.mjs")), fauxWeb: fixture("faux-gate-web.mjs") });
+  const { api, store } = server;
+  const ask = `Fetch http://public.example/ once ${release} exists.`;
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("message-files-off", { harness: "pi", instructions: ask, tools: ["web_fetch", "read"] })))).status, 201);
+  const runId = (await api("POST", "/agents/message-files-off/runs", { input: { content: ask } })).body.run_id;
+  for (const end = Date.now() + 30_000; !notedRequests(noted).length; await soon()) assert.ok(Date.now() < end, "the turn runs");
+  await follow(api, runId, ["working"]);
+  const file = await upload(server, "a.txt", Buffer.from("a"));
+  const now = async () => {
+    const { status, ended_at } = (await api("GET", `/runs/${runId}`)).body;
+    return { status, ended_at, state: (await store.runs.get(runId)).state, messages: await store.commands(runId, 0), requests: notedRequests(noted).length };
+  };
+  const refused = async (status) => {
+    const before = await now();
+    assert.equal(before.status, status);
+    const answer = await api("POST", `/runs/${runId}/messages`, { content: "Read it.", file_ids: [file.file_id] });
+    assert.deepEqual([answer.status, answer.body.error?.code, answer.body.error?.capability], [501, "unsupported_here", "messages.files"], JSON.stringify(answer.body));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.deepEqual(await now(), before, "no message, no turn and no model request");
+  };
+  await refused("working");
+  await writeFile(release, "");
+  await follow(api, runId, ["completed"]);
+  await refused("completed");
+  const plain = await whenFree(() => api("POST", `/runs/${runId}/messages`, { content: "No files.", file_ids: [] }));
+  assert.equal(plain.status, 202, JSON.stringify(plain.body));
+  assert.deepEqual((await store.commands(runId, 0)).at(-1).body, { text: "No files.", message_id: plain.body.message_id });
+  await said(api, runId, "No files.");
+});
+
+test("a message taken while files were on is delivered with them, once, by a server started with them off", { timeout: 90_000 }, async (t) => {
+  withEnv(t, {}, ["AGENTRUN_MESSAGE_FILES"]);
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-files-turned-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const data = join(root, "agents");
+  const first = await serve(t, { data, runner: false });
+  const stop = await startInProcessRunner(data, { faux: FAUX, mcpOwn: first.own });
+  const runId = await finished(first.api, "message-files-turned");
+  const spent = async ({ api }) => (await api("GET", `/runs/${runId}`)).body.cost.tokens.requests;
+  const before = await spent(first);
+  await stop();
+  const file = await upload(first, "a.txt", Buffer.from("kept"));
+  const sent = await first.api("POST", `/runs/${runId}/messages`, { content: "Read it.", file_ids: [file.file_id] });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await first.close();
+  const second = await serveOff(t, { data });
+  assert.equal((await second.api("GET", "/capabilities")).body.features.messages.files, false);
+  const path = `inputs/${sent.body.message_id}/a.txt`;
+  assert.ok((await said(second.api, runId, "Read it.")).includes(path));
+  assert.equal(await readFile(join(await runDir(data, runId), "work", path), "utf8"), "kept");
+  assert.equal(await spent(second), before + 1, "one turn");
+});
+
 test("Mode 2: a message's files go from the server's uploads disk into the run's folder by its runner, in the runner's process and in the run's own", { timeout: 180_000 }, async (t) => {
   for (const more of [{}, { childRuns: {} }]) {
     withEnv(t, { ARCHIL_API_KEY: "fake-test-key-archil-mf-0001" }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "AGENTRUN_SEAL_KEY", "AGENTRUN_UPLOAD_RETENTION"]);
@@ -110,7 +187,7 @@ test("Mode 2: a message's files go from the server's uploads disk into the run's
     };
     const fake = archilControlFetch({ region: "aws-us-east-1" });
     const control = { baseUrl: fake.baseUrl, fetch: fake.fetch };
-    const server = await startServe({ data, port: 0, faux: FAUX, runnerApart: true, mcpLoopback: true, drainTimeout: "5s", archilControl: { ...control, makeDisk } });
+    const server = await startServe({ data, port: 0, faux: FAUX, messageFiles: true, runnerApart: true, mcpLoopback: true, drainTimeout: "5s", archilControl: { ...control, makeDisk } });
     const store = await openSqliteStore({ dataDir: data, role: "runner" });
     let close;
     t.after(async () => {
@@ -199,7 +276,6 @@ function copied(hooks = {}) {
   const place = (stopped) => placeMessageFiles(from, workspace, { id: 1, kind: "steer", body: { text: "Read them.", message_id: "m1", file_ids: ["a.txt", "b.txt"] } }, true, quiet, stopped);
   return { place, plain, calls, names };
 }
-const soon = () => new Promise((resolve) => setTimeout(resolve, 50));
 
 for (const what of ["files", "list", "bytes", "write"]) {
   test(`a copy stopped while its ${what} call hangs asks nothing more of the workspace once that answers: what the next claim put there stays`, async () => {
