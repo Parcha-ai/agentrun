@@ -64,7 +64,7 @@ describe('real CLI', { concurrency: 3 }, () => {
   // The first summary comes while there is one long step to summarise: the pinned CLI finds nothing in it yet, and told no
   // window it then goes on to the model's whole million.
   test("forty long results at a time: no request past the next step's before a summary, no result withheld", options, async (t) => {
-    const s = await reader(t, { window: 1_000_000, atOnce: 40, answers: 5 });
+    const s = await reader(t, { window: 1_000_000, atOnce: 40, answers: 3 });
     const end = await s.turn('Read the files.');
     t.diagnostic(`requests ${s.seen.requests}, summaries asked at ${s.seen.asked}`);
     assert.deepEqual(end, { status: 'completed' });

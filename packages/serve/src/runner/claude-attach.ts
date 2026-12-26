@@ -34,6 +34,7 @@ import { BOX_CWD } from "./codex-attach.js";
 import { claudeProjectFolder } from "./pane-drivers.js";
 import type { PtyAsk, PtyProgram } from "./pty-host.js";
 import { installOf, portOf } from "./pane-jail.js";
+import type { ModelRoute } from "./model-route.js";
 import { type PtyPane, type PtyPaneCommon, type PtyPaneJailed, runnerMachineNote } from "./pty-pane.js";
 import type { SubagentPolicy } from "../subagents-setting.js";
 
@@ -118,6 +119,8 @@ export function claudePaneOutputTokens(env: NodeJS.ProcessEnv): number {
 }
 
 export type ClaudeAttachOptions = PtyPaneCommon & {
+  /** The model's price tiers too: where its conversation is summarised (claudeCompactEnv). */
+  readonly route: Pick<ModelRoute, "cost">;
   /** Claude Code's home (HOME): its conversations under claudeProjectFolder(cwd), kept by the caller. Its settings are
    *  written fresh here. Never removed here. */
   readonly home: string;
