@@ -13,6 +13,7 @@ import { test } from "node:test";
 
 const { heldRedactorOf } = await import("../dist/runner/redact.js");
 const { heldCuts, heldCutsPooled, heldCutTime, heldCutMs, heldCutStartWords, heldFilesWorkspace, heldFolderStore, HELD_BINARY_WORDS, HELD_INLINE_BYTES, HELD_LATE_WORDS, HELD_STREAM_WORDS, HELD_UNSERVED_WORDS, REFUSED_FILE } = await import("../dist/workspace/held-files.js");
+const { heldCutAnswer } = await import("../dist/workspace/held-cut-worker.js");
 const { localWorkspace } = await import("../dist/workspace/index.js");
 const { falJob } = await import("../dist/fal-gateway.js");
 const { bookedIn } = await import("../dist/paid-calls.js");
@@ -154,6 +155,21 @@ test("a check that misses its deadline refuses the write in words, and the runne
   const next = binary(MIB);
   await held.write("next.bin", next);
   assert.ok(readFileSync(join(dir, "next.bin")).equals(next), "a new worker took the next check");
+});
+
+test("a check that throws, the memory it asks for not there, is no answer: neither \"same\" nor a cut", () => {
+  const spec = { base: [CANARY], held: [] };
+  const text = `a plain line of text ${"and more of it ".repeat(1_000)}`;
+  assert.deepEqual(heldCutAnswer({ id: 1, kind: "data", spec, data: text }), { id: 1, same: true });
+  const { allocUnsafeSlow } = Buffer;
+  Buffer.allocUnsafeSlow = () => {
+    throw new RangeError("Array buffer allocation failed");
+  };
+  try {
+    assert.deepEqual(heldCutAnswer({ id: 2, kind: "data", spec, data: `${text}.` }), { id: 2, failed: "RangeError" });
+  } finally {
+    Buffer.allocUnsafeSlow = allocUnsafeSlow;
+  }
 });
 
 test("a fal job's video collected into a Mode 2 run's folder is checked off the loop: the loop keeps turning, and the video lands", { timeout: 120_000 }, async () => {
