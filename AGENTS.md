@@ -25,7 +25,8 @@ pnpm --filter @parcha/agentrun-dsl test   # one package
 
 - Do not run every suite (`pnpm run check`, `pnpm test`) before a push: the merge queue runs all of them on the merged
   commit, and a pull request runs only the checks its changes need ([CONTRIBUTING.md](CONTRIBUTING.md#what-ci-runs)).
-- Package suites import `dist/`, so rebuild before running one file with `node --test`.
+- Package suites import `dist/`, so rebuild before running one file with `node --test`; a file of
+  `packages/serve` also needs its guard ([the command](CONTRIBUTING.md)).
 - After changing workflow types: `pnpm run build`, then `node scripts/generate-schema.mjs`,
   `node scripts/generate-author-contract.mjs` and `node scripts/generate-author-references.mjs`.
 - Change dependencies with pnpm, never by editing `pnpm-lock.yaml`. Then run `pnpm run export:source` and commit
