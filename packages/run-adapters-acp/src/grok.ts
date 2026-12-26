@@ -176,7 +176,7 @@ export async function grokAgentHost(pid: number, rt: string, script: string, wai
   return undefined;
 }
 
-export interface GrokAdapterOptions extends Omit<AcpAdapterOptions, "recipe" | "proxy" | "beforeStart" | "resultMaxBytes">, Omit<GrokProxyOptions, "log" | "caller"> {
+export interface GrokAdapterOptions extends Omit<AcpAdapterOptions, "recipe" | "proxy" | "beforeStart" | "resultMaxBytes" | "turnShare">, Omit<GrokProxyOptions, "log" | "caller"> {
   /** The grok binary, absolute. Its sha256 is checked when the adapter is made and again before every start of a Grok
    *  process, and it is never run for the check. */
   binary: string;
@@ -207,6 +207,7 @@ export function grokAdapter(options: GrokAdapterOptions): AgentAdapter {
     ...rest,
     ...(contextWindow ? { contextWindow } : {}),
     resultMaxBytes: RESULT_MAX_BYTES,
+    turnShare: false,
     recipe,
     // Checked again before each process starts: a binary or a runtime file replaced since never runs unchecked.
     beforeStart: async (command, start) => {

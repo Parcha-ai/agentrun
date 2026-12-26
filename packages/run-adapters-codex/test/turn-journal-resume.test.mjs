@@ -1,7 +1,6 @@
-// A Codex session resumed in a fresh process answers the call its last answer left on that answer's facts, which the
-// session's journal kept (harness.ts driveOn: journalTurn): the resumed call gets only what the turn left, never the
-// share a budget that knows nothing would give it. On the stand-in app-server (fake-app-server.mjs) behind the
-// session's real proxy. No key, no network, no Codex.
+// A Codex session resumed in a fresh process answers the call its last answer left with its result whole, held to the
+// bound of one result alone, however much the conversation holds: Codex summarises by itself when its window fills. On
+// the stand-in app-server (fake-app-server.mjs) behind the session's real proxy. No key, no network, no Codex.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,7 +8,7 @@ import { join } from 'node:path';
 import { after, test as nodeTest } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { openDrive } from '@parcha/agentrun-kernel/kernel';
-import { answerReserve, journalTurn, NativeJournal, TurnBudget } from '@parcha/agentrun-kernel/process';
+import { journalTurn, NativeJournal, TurnBudget } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
 
@@ -20,9 +19,8 @@ const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-turn-journal-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 const MODELS = { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} };
 const WINDOW = 16_384;
-/** The input the interrupted answer's request held: what it leaves its one call, in characters. */
+/** The input the interrupted answer's request held: 288 tokens are left past it and the room kept for an answer. */
 const HELD = 12_000;
-const LEFT = (WINDOW - HELD - answerReserve(WINDOW)) * 3;
 const RESULT = 10_000;
 
 /** The session's journal given an answer's facts, as the process that read it journaled them before it stopped. */
@@ -43,8 +41,8 @@ async function rolloutOf(store, key) {
   return thread ? (await journal.read(`rollout:${thread.threadId}`)).map((record) => JSON.parse(record.data)) : [];
 }
 
-test("a parked call resumed in a fresh process gets only what its answer left (12,000 of 16,384 held), not a fresh budget's share", async (t) => {
-  // MUTATION: driveOn without journalTurn resumes the call on a budget that knows nothing: its 10k result goes back whole.
+test('a parked call resumed in a fresh process gets its result whole, with 12,000 of 16,384 held', async (t) => {
+  // MUTATION: the result held to what the answer left comes back cut to 864 characters.
   const dir = mkdtempSync(join(ROOT, 'park-'));
   const file = join(dir, 'script.json');
   writeFileSync(file, JSON.stringify(['call lookup {"q":"x"}']));
@@ -74,7 +72,7 @@ test("a parked call resumed in a fresh process gets only what its answer left (1
   const callId = asked[0].callId;
   await journaled(store, 's1', { inputTokens: HELD, outputTokens: 0, calls: 1 });
 
-  // The next claim, a fresh adapter session: the call runs on the journal's turn.
+  // The next claim, a fresh adapter session: the call runs.
   const b = await adapter.open(spec, { writer: await store.open('s1'), models: MODELS, signal: new AbortController().signal, onEvent: () => {}, gate: async () => 'allow' });
   t.after(() => b.close());
   await b.recover();
@@ -82,5 +80,5 @@ test("a parked call resumed in a fresh process gets only what its answer left (1
   await b.close();
   const [output] = (await rolloutOf(store, 's1')).filter((line) => line.payload?.type === 'function_call_output' && line.payload.call_id === callId).map((line) => line.payload.output);
   assert.ok(typeof output === 'string' && output.startsWith('START'), `its output reached Codex: ${String(output).slice(0, 200)}`);
-  assert.ok(output.length <= LEFT, `${output.length} characters, past what the turn left (${LEFT})`);
+  assert.equal(output.length, RESULT, 'whole');
 });

@@ -1170,6 +1170,30 @@ test('under a cap, a step is admitted with its output limited to what is left, a
   assert.equal(booking.spentUsd(), ends[0].usd);
 });
 
+test('a large result meets a cap with little left: the step that carries it is refused unsent and unbooked, on a hold of the whole result', async (t) => {
+  const withResult = (text) => {
+    const body = recorded('turn');
+    const block = resultBlock(body);
+    if (Array.isArray(block.content)) block.content[0].text = text;
+    else block.content = text;
+    return body;
+  };
+  // What the first step leaves of the cap holds a short result's step, not one of 100,000 characters.
+  const { origin, post, booking, ends } = await started(t, { cap: 0.12, usage: { input_tokens: 0, output_tokens: 4000 } });
+  assert.equal((await post(withResult('short'))).status, 200);
+  const spent = booking.spentUsd();
+  const large = withResult('word '.repeat(20_000));
+  const refused = await post(large);
+  assert.equal(refused.status, 400, refused.text);
+  assert.match(refused.text, /spend_cap_reached/);
+  const needed = Number(/needs at least \$(\d+\.\d+)/.exec(refused.text)?.[1]);
+  const input = (JSON.stringify(large).length / 4) * RATES.input / 1e6;
+  assert.ok(needed >= input, `held for $${needed}, its input alone is $${input}: ${refused.text}`);
+  assert.equal(origin.messages().length, 1, 'the provider never sees it');
+  assert.deepEqual([ends.length, booking.spentUsd()], [1, spent], 'and nothing is booked for it');
+  assert.equal((await post(withResult('short'))).status, 200, 'a step with a short result still fits');
+});
+
 test('the policy: routes, the key read either way Grok sends it, no beta, max_tokens clamped, and the calls an answer may hold', () => {
   const policy = grokPolicy({ model: MODEL, tools: ['echo'], maxOutputTokens: 64000 });
   assert.deepEqual(policy.routes.map((r) => `${r.method} ${r.path}${r.local ? ` (here, ${r.local})` : ''}`), ['GET /v1/models (here, 200)', 'POST /v1/messages']);

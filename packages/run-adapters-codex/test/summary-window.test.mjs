@@ -47,7 +47,7 @@ const script = (files) => [{ type: 'custom_tool_call', name: 'exec', input: `for
 /** A session on a window of 128,000 whose model is `answer(request)`: the items it says, or a Response of its own.
  *  Each request: its size in tokens as the provider reports it (`perToken` characters each), whether it asks for the
  *  summary, whose it is (a sub-agent's path), and how many results in it are withheld. */
-function world(t, { model = 'gpt-5.5', chars = 20_000, perToken = 4, window = 128_000, subagents, answer }) {
+function world(t, { model = 'gpt-5.5', chars = 20_000, perToken = 4, window = 128_000, subagents, answer, reading }) {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-summary-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const requests = [];
@@ -83,7 +83,10 @@ function world(t, { model = 'gpt-5.5', chars = 20_000, perToken = 4, window = 12
       ]);
     },
   });
-  const read = { name: 'read', description: 'Read a file.', inputSchema: { type: 'object', properties: { file: { type: 'number' } } }, replay: 'never', call: async ({ file }) => ({ text: `FILE-${file} ${'word '.repeat(chars / 5)}` }) };
+  const read = { name: 'read', description: 'Read a file.', inputSchema: { type: 'object', properties: { file: { type: 'number' } } }, replay: 'never', call: async ({ file }) => {
+    await reading?.(file);
+    return { text: `FILE-${file} ${'word '.repeat(chars / 5)}` };
+  } };
   const store = memorySessionStore();
   const open = async () => {
     const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [read], context: 'fresh', contextWindow: window }, {
@@ -118,10 +121,13 @@ for (const model of ['gpt-5.5', 'claude-haiku-5-5']) {
   });
 }
 
-test('five long reads at once: what does not fit is withheld in words, and the request after the summary has room again', { skip, timeout: 90_000 }, async (t) => {
+test('five long reads at once: Codex summarises before the next request, every request fits the window, and each read a step takes in is whole', { skip, timeout: 90_000 }, async (t) => {
+  // MUTATION: the results held to what the turn has left reach the model cut, then withheld.
   const requests = await longTurn(t, { reads: 60, chars: 48_000, atOnce: 5 });
-  assert.ok(requests.filter((one) => one.summary).length >= 2, sizes(requests));
-  requests.forEach((one, i) => one.summary && requests[i + 1] && assert.equal(requests[i + 1].withheld, 0, sizes(requests)));
+  assert.ok(requests.filter((one) => one.summary).length >= 4, sizes(requests));
+  assert.ok(Math.max(...requests.map((one) => one.size)) < 128_000, sizes(requests));
+  const steps = requests.filter((one) => !one.summary);
+  assert.deepEqual(steps.flatMap((one) => one.printed).filter((text) => text.length < 48_000), [], sizes(requests));
 });
 
 test("a code-mode model, whose scripts' reads no turn budget holds: every request, the summary's own included, fits the window", { skip, timeout: 90_000 }, async (t) => {
@@ -158,6 +164,33 @@ test('a session left above the point, opened again by a new process, is summaris
   assert.deepEqual(await again.turnEnd(), { status: 'completed' });
   assert.deepEqual(w.requests.map((one) => one.summary), [false, true, false], sizes(w.requests));
   assert.match(w.requests[2].text, /THE-SUMMARY/);
+});
+
+test('a process that ends after two long reads of a full conversation: the next one summarises, and that request holds what fits the window', { skip, timeout: 90_000 }, async (t) => {
+  // Codex writes an answer's token count once its calls are over, and the third read never is.
+  // MUTATIONS: without lostTokenCount the conversation is sent on, past the window, with no summary; driveOn without
+  // journalTurn sends the summary's request with both reads whole, past the window.
+  let third;
+  const reached = new Promise((resolve) => (third = resolve));
+  let asked = false;
+  const w = world(t, { chars: 90_000, reading: (file) => (file === 3 ? (third(), new Promise(() => {})) : undefined), answer: ({ summary }) => {
+    if (summary) return [words('THE-SUMMARY')];
+    if (asked) return [words('Done.')];
+    asked = true;
+    return lookup([1, 2, 3]);
+  } });
+  const first = await w.open();
+  await first.send(`Read the files.${' word'.repeat(64_000)}`);
+  await reached;
+  await first.close();
+  const again = await w.open();
+  await again.recover();
+  assert.deepEqual(await again.turnEnd(), { status: 'completed' }, sizes(w.requests));
+  const summary = w.requests.find((one) => one.summary);
+  assert.ok(summary, sizes(w.requests));
+  assert.ok(summary.size < 128_000, sizes(w.requests));
+  const room = (resultsEnd(128_000) - w.requests[0].size - 200) * 3;
+  assert.ok(total(summary.printed) <= room && total(summary.printed) > room * 0.9, `${total(summary.printed)} characters of results, room for ${room}`);
 });
 
 test('a stop while the summary is being written ends the turn as stopped, and the next message goes on', { skip, timeout: 90_000 }, async (t) => {
