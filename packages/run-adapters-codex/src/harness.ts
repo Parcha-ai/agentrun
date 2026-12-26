@@ -316,6 +316,10 @@ const APP_SERVER_GONE_MS = 2_000;
  *  gave up on the run 30 minutes later. Ten minutes is far past any pause of Codex's own between two steps (a retry's
  *  backoff says so in a notification), and short of a caller's own bound on a run that shows no progress. */
 export const CODEX_IDLE_MS = 10 * 60_000;
+
+/** How often Codex's rollout is looked at while a turn is open, ms: the less time a line waits, the less is missing from the
+ *  log when the process ends early. A look that finds nothing new reads the file's size alone. */
+const ROLLOUT_LOOK_MS = 200;
 /** How long a turn Codex went quiet in waits for Codex to end it on the interrupt, before the harness ends it itself. */
 export const CODEX_IDLE_GRACE_MS = 30_000;
 /** The item types that are work out of Codex's hands while they are open: its silence is not Codex's then. A dynamic tool
@@ -1019,7 +1023,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           .catch(() => {})
           .finally(() => ctx.halt?.(new RolloutTailError(err)));
       };
-      // The rollout, mirrored line by line: every 2 s while lines arrive
+      // The rollout, mirrored line by line: every ROLLOUT_LOOK_MS while lines arrive
       // (group commit keeps that to a batch or so), and at every barrier
       // (a tool call, a turn's end), where it is drained (`SYNC`) and flushed.
       /** What Codex wrote to its rollout since the last read, into the journal. `closing`: a drive a stop halted keeps its
@@ -1838,7 +1842,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       poll = setInterval(() => {
         mirror();
         mirrorChildren();
-      }, 2000);
+      }, ROLLOUT_LOOK_MS);
       mirror();
       if (options.attach) {
         // A thread with no turn yet has no rollout, and a client can't resume a thread with none: it is given one now, an
@@ -2206,7 +2210,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       }
     } finally {
       // A drive a stop halted (an attached client's Esc, a person's stop): what Codex wrote since the mirror last read it
-      // (every 2 s) is kept, bounded, on the session's close checkpoint, so the next drive resumes the thread as it stood.
+      // (every ROLLOUT_LOOK_MS) is kept, bounded, on the session's close checkpoint, so the next drive resumes the thread as it stood.
       // Otherwise an Esc in a thread's first seconds leaves it no line kept, and the next message starts a new thread.
       if (ctx.signal.aborted && tail && !tailBroken && !machine.signal.aborted) await finalMirror();
       if (linked) options.attach?.unlink(linked, ctx.signal);
