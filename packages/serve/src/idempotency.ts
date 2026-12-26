@@ -464,7 +464,8 @@ export function createIdempotency({
       scope: turnAction ? turnScope(runId) : messageScope(runId),
       key: sha256Hex(scopedSlot(slotOf(path, key))),
       fingerprint: "v1:" + fingerprintOf(stable(turnAction ? { action: turnAction, input } : input)),
-      lifetimeMs: turnAction ? null : (hosted && recoverable ? 7 : 1) * IDEMPOTENCY_TTL_S * 1000,
+      // One lifetime for all of a run's messages: a write clears the run's receipts older than its own (reserveReceipt).
+      lifetimeMs: turnAction ? null : (hosted ? 7 : 1) * IDEMPOTENCY_TTL_S * 1000,
     };
     const refused = () => new ApiError("precondition_failed", "The message was not admitted for this turn.", { details: { reason: answer ? "question_not_pending" : "mode_not_expected" } });
     const replay = (saved: MutationResult) => {

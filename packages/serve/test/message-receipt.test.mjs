@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { openStore } from "../dist/store/index.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { serverStoreOnTarget } from "./store-target.mjs";
+import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
@@ -45,6 +45,17 @@ async function behind(t, { apiOnly = true, runner = true, hang = false } = {}) {
     await at.server.close();
     if (forget) await rm(join(data, ".idempotency.json"), { force: true });
     await start({ runner });
+  };
+  /** Every stored receipt `ms` older, in the store itself (Postgres judges its age by the database's clock, which no test
+   *  moves), then the server again: the store alone answers. */
+  at.age = async (ms) => {
+    const db = await raw(onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(data, "store.sqlite"), { timeout: 15_000 });
+    try {
+      assert.ok((await db.run("UPDATE idempotency SET at = at - ?", ms)).changes > 0, "a stored receipt was aged");
+    } finally {
+      await db.close();
+    }
+    await at.restart();
   };
   return at;
 }
@@ -111,38 +122,66 @@ test("after a person's Stop: a message whose answer was lost is taken once, and 
   assert.deepEqual([await at.written(), at.posts().length], [1, 2]);
 });
 
-/** The clock the server and its store read, `ahead` milliseconds on. Set before the server opens. */
-function clock(t) {
-  const now = Date.now.bind(Date);
-  const at = { ahead: 0 };
-  t.mock.method(Date, "now", () => now() + at.ahead);
-  return at;
-}
-
 test("a hosted server answers the lookup for seven days, and no longer after them", { timeout: 100_000 }, async (t) => {
-  const time = clock(t);
   const at = await behind(t, { runner: false });
   assert.equal((await at.server.api("GET", "/capabilities")).body.features.messages.durable_after_message, true);
   const body = { after_message_id: null };
   const sent = await at.send(body, "kept");
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
-  time.ahead = 6 * DAY;
-  same(await at.look(body, "kept"), sent);
-  time.ahead = 7 * DAY + 60_000;
+  await at.age(7 * DAY - 60_000);
+  taken(await at.look(body, "kept"), sent);
+  await at.age(120_000);
   refused(await at.look(body, "kept"));
   assert.equal(await at.written(), 1);
 });
 
+test("after two days and a later plain message, a taken message is still looked up as its receipt", { timeout: 100_000 }, async (t) => {
+  const at = await behind(t, { runner: false });
+  const body = { after_message_id: null };
+  const sent = await at.send(body, "kept");
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await at.age(2 * DAY);
+  assert.equal((await at.send({}, "plain")).status, 202);
+  taken(await at.look(body, "kept"), sent);
+  taken(await at.send(body, "kept"), sent);
+  assert.equal(await at.written(), 2);
+});
+
+test("after two days and a later plain message, a refused key still refuses its delayed send: no model request", { timeout: 200_000 }, async (t) => {
+  const at = await behind(t);
+  await at.settle("completed");
+  refused(await at.look({ after_message_id: null }, "lost"));
+  await at.age(2 * DAY);
+  assert.equal((await at.send({}, "plain")).status, 202);
+  await at.settle("completed");
+  const posts = at.posts().length;
+  // The send first: a lookup would refuse the key anew.
+  refused(await at.send({ after_message_id: null }, "lost"));
+  refused(await at.look({ after_message_id: null }, "lost"));
+  assert.deepEqual([await at.written(), at.posts().length, (await at.read()).status], [1, posts, "completed"]);
+});
+
+test("a plain message sent again after two days answers as its first: one message, no second model request", { timeout: 200_000 }, async (t) => {
+  const at = await behind(t);
+  await at.settle("completed");
+  const sent = await at.send({}, "plain");
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await at.settle("completed");
+  const posts = at.posts().length;
+  await at.age(2 * DAY);
+  taken(await at.send({}, "plain"), sent);
+  assert.deepEqual([await at.written(), at.posts().length, (await at.read()).status], [1, posts, "completed"]);
+});
+
 test("a server that is not hosted keeps the receipt one day and does not name the feature", { timeout: 100_000 }, async (t) => {
-  const time = clock(t);
   const at = await behind(t, { apiOnly: false, runner: false });
   assert.equal((await at.server.api("GET", "/capabilities")).body.features.messages.durable_after_message, undefined);
   const body = { after_message_id: null };
   const sent = await at.send(body, "kept");
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
-  time.ahead = DAY - 60_000;
-  same(await at.look(body, "kept"), sent);
-  time.ahead = DAY + 60_000;
+  await at.age(DAY - 60_000);
+  taken(await at.look(body, "kept"), sent);
+  await at.age(120_000);
   refused(await at.look(body, "kept"));
   assert.equal(await at.written(), 1);
 });
@@ -160,18 +199,16 @@ async function receiptOf(t, body) {
   return { at, sent, key };
 }
 
-test("a message without after_message_id keeps the same answer, receipt and one day", { timeout: 100_000 }, async (t) => {
+test("a message without after_message_id keeps the same answer and receipt, on a hosted server seven days too", { timeout: 100_000 }, async (t) => {
   const { key } = await receiptOf(t, {});
-  assert.equal(key.lifetimeMs, DAY);
+  assert.equal(key.lifetimeMs, 7 * DAY);
 });
 
 test("a message that names after_message_id answers the same and keeps its receipt seven days, its key taken for that long", { timeout: 100_000 }, async (t) => {
-  const time = clock(t);
   const { at, sent, key } = await receiptOf(t, { after_message_id: null });
   assert.equal(key.lifetimeMs, 7 * DAY);
-  time.ahead = 2 * DAY;
-  await at.restart();
-  same(await at.send({ after_message_id: null }, "one"), sent);
+  await at.age(2 * DAY);
+  taken(await at.send({ after_message_id: null }, "one"), sent);
   const other = await at.send({ content: "Another.", after_message_id: null }, "one");
   assert.equal(other.body.error?.code, "idempotency_mismatch", JSON.stringify(other.body));
   const plain = await at.look({}, "plain");

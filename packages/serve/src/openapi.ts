@@ -7348,7 +7348,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   // question is not the one the run waits on.
   const sendMessage = (doc.paths["/runs/{run_id}/messages"] as Json).post as Json & { responses: Record<string, Json> };
   sendMessage.responses = { ...sendMessage.responses, ...errors(412) };
-  sendMessage["x-agentrun-serve-changed"] = { responses: "messagequestion/1" };
+  sendMessage.description = `${String(sendMessage.description ?? "").trimEnd()}\nHere a hosted server (\`features.messages.durable_after_message\`) keeps a message's \`Idempotency-Key\` for seven days, not \`limits.idempotency_ttl_s\`: the same key and body answers the first message, and another body is \`409 idempotency_mismatch\`.\n`.trimStart();
+  sendMessage["x-agentrun-serve-changed"] = { description: "durablemessage/1", responses: "messagequestion/1" };
   changed.push("POST /runs/{run_id}/messages");
   // A run create's key is kept with its run in the agent store (its origin), so it replays that run past the key's day.
   const createRun = (doc.paths["/agents/{agent_id}/runs"] as Json).post as Json;
