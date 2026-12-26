@@ -113,8 +113,8 @@ async function fullConversation(t, { summary, full = () => true, models, summari
     most = Math.max(most, count() - before);
     if (end.status !== 'completed' || before > 0) break;
   }
-  assert.ok(most > 0, 'Muse asked for a summary');
   t.diagnostic(`${asked.map(({ kind }) => kind).join(' ')} (most in a message: ${most}): ${ends.at(-1).slice(0, 200)}`);
+  assert.ok(most > 0, 'Muse asked for a summary');
   return { asked, covered, ends, ran };
 }
 
