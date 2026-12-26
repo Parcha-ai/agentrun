@@ -20,8 +20,11 @@ export const PARSE_HEAP_MB = 512;
 export const PARSE_THREAD_CHARS = 1024 * 1024;
 /** The least heap a process parses a larger body in (MiB): an ordinary feed of FEED_MAX_CHARS parsed in it. */
 const PARSE_LEAST_HEAP_MB = 160;
-/** The memory in force, and the most heap a process gets (a test sets others). */
-export const parseMemory = { now: memoryNow, heapMb: PARSE_HEAP_MB };
+/** The most characters a feed read comes to as JSON. The server reads that text on its own thread, in its own memory: this
+ *  is about half as much again as a list of short items in a body of FEED_MAX_CHARS comes to. */
+export const PARSED_MOST_CHARS = 24 * 1024 * 1024;
+/** The memory in force, the most heap a process gets, and the most characters of its answer (a test sets others). */
+export const parseMemory = { now: memoryNow, heapMb: PARSE_HEAP_MB, mostChars: PARSED_MOST_CHARS };
 
 /** A parse not made: past its deadline, or its worker failed or stopped. Its message names why, never the body. */
 export class FeedParseUnserved extends Error {
@@ -49,7 +52,7 @@ const apart = new WorkerPool<Omit<ParseJob, "id">, Parsed>(FILE, {
 /** `body` read as parseFeed reads it, in the server's feed parse worker, or a process of its own: throws
  *  FeedUnreadable as parseFeed does, or FeedParseUnserved past `timeMs` or when the worker fails. */
 export async function parseOffLoop(body: string, pointers: ListPointers = {}, timeMs = PARSE_MS): Promise<ParsedFeed> {
-  const parsed = await (body.length > PARSE_THREAD_CHARS ? apart : pool).run({ body, pointers, zone: process.env.TZ }, timeMs);
+  const parsed = await (body.length > PARSE_THREAD_CHARS ? apart : pool).run({ body, pointers, zone: process.env.TZ, mostChars: parseMemory.mostChars }, timeMs);
   if ("unreadable" in parsed) throw new FeedUnreadable(parsed.unreadable);
   return parsed.feed;
 }

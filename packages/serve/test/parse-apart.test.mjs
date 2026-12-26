@@ -7,7 +7,7 @@ import { fork } from "node:child_process";
 import { existsSync } from "node:fs";
 import { afterEach, test } from "node:test";
 import { parentWatchHere } from "@parcha/agentrun-kernel/host";
-import { FeedParseUnserved, PARSE_HEAP_MB, PARSE_THREAD_CHARS, parseMemory, parseOffLoop } from "../dist/feed/parse-pool.js";
+import { FeedParseUnserved, PARSE_HEAP_MB, PARSE_THREAD_CHARS, PARSED_MOST_CHARS, parseMemory, parseOffLoop } from "../dist/feed/parse-pool.js";
 import { LISTING_THREAD_BYTES, listingCheck } from "../dist/mcp-listing-pool.js";
 import { unechoedOff } from "../dist/mcp-probe.js";
 import { memoryNow } from "../dist/worker-apart.js";
@@ -31,7 +31,7 @@ const linux = process.platform === "linux" ? false : "reads /proc";
 const { ms } = listingCheck;
 
 afterEach(() => {
-  Object.assign(parseMemory, { now: memoryNow, heapMb: PARSE_HEAP_MB });
+  Object.assign(parseMemory, { now: memoryNow, heapMb: PARSE_HEAP_MB, mostChars: PARSED_MOST_CHARS });
   Object.assign(listingCheck, { ms, heapMb: 1024, memory: memoryNow });
 });
 
@@ -82,6 +82,20 @@ test("a feed past its process's heap, and one past its time, are refused, each p
   await assert.rejects(parseOffLoop(LARGE, {}, 20), (error) => error instanceof FeedParseUnserved && error.message === "the parse did not finish within 20 ms");
   assert.ok((await parseOffLoop(LARGE)).items.length > 0);
   await until(() => workersOf().length === 0);
+});
+
+test("a feed that comes to more than the server takes back is refused, large or small, and the next is read", async () => {
+  assert.equal(PARSED_MOST_CHARS, 24 * 1024 * 1024);
+  const whole = JSON.stringify(await parseOffLoop(LARGE)).length;
+  const refused = (error) => error instanceof FeedParseUnserved && error.message === "the parse failed (TooLarge)";
+  parseMemory.mostChars = whole - 1;
+  await assert.rejects(parseOffLoop(LARGE), refused);
+  parseMemory.mostChars = whole;
+  assert.ok((await parseOffLoop(LARGE)).items.length > 0);
+  parseMemory.mostChars = 100;
+  await assert.rejects(parseOffLoop(SMALL), refused);
+  parseMemory.mostChars = PARSED_MOST_CHARS;
+  assert.ok((await parseOffLoop(SMALL)).items.length > 0);
 });
 
 test("a large listing is checked in a process of its own: a clean one is answered, one that holds a value sent is not", async () => {
