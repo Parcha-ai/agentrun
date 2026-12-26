@@ -81,6 +81,7 @@ import { heldSnapshot } from "../open-steps.js";
 import { STALL_PROFILE_ENV, startStallProfile } from "../stall-profile.js";
 import { cgroupFields, cgroupReport } from "./cgroup-report.js";
 import { takeHostPeers } from "./host-peers.js";
+import { endCheckApart } from "../workspace/checks-apart.js";
 import { claimReserve, type ContainerMemory, containerMemory, memoryEventFiles, memoryGate, oomGroup, oomKills, oomKillTeller, startMemoryEnder } from "./memory-pressure.js";
 import { oomScoreOf, runOomScore } from "./oom-score.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
@@ -909,6 +910,8 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   console.log(logLine("runner_oom", { runner: started.runner.name, oom_score_adj: runnerScore ?? "unknown", run_oom_score_adj: runnerScore === undefined ? "unknown" : runOomScore(runnerScore), oom_group: group === undefined ? "unknown" : group ? 1 : 0, oom_kills: kills ?? "unknown", watched: events.length }));
   const ender = startMemoryEnder({
     read: () => containerMemory(),
+    // A big file's check is no run's: it is ended before any run is.
+    before: endCheckApart,
     runs: () => started.runner.endable(),
     write: (line) => outLine(line, null),
     runner: started.runner.name,

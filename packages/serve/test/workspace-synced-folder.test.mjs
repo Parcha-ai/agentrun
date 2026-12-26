@@ -19,6 +19,7 @@ import { DaemonClient, readBackOf, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES } from "@par
 import { archilWorkspace, resolveComputer, runKey } from "../dist/workspace/index.js";
 import { heldRedactorOf } from "../dist/runner/redact.js";
 import { heldCutMs, heldCutsPooled, heldCutTime, heldFilesWorkspace } from "../dist/workspace/held-files.js";
+import { apartWith } from "../dist/workspace/checks-apart.js";
 import { recordMeta, recordWords } from "../dist/workspace/synced-folder.js";
 import { computerdListening } from "../../computer/test/computerd-listening.mjs";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
@@ -583,7 +584,7 @@ async function checkedRun(t, { copyBounds } = {}) {
     next.run = work;
     return client.call("exec.run", { argv: ["true"], timeoutMs: 10_000 });
   };
-  return { canary, disk, root, run, client, command, slow, lines, stored: (path) => text(disk.files.get(`${ROOT}/${path}`)) };
+  return { canary, disk, root, run, computer, client, command, slow, lines, stored: (path) => text(disk.files.get(`${ROOT}/${path}`)) };
 }
 const UNSAVED = "big.log is not saved; files deleted since are kept in the saved copy until it is";
 
@@ -629,6 +630,36 @@ test("the run's last copy tries a file not saved once more: it lands with nothin
     assert.equal(stored("big.log") !== undefined, ok);
     await run.release();
   }
+});
+
+test("a file whose check was ended for memory is not checked again at each command, and the run's last copy tries it once more: it lands", { timeout: 120_000 }, async (t) => {
+  const real = { ...apartWith };
+  t.after(() => void Object.assign(apartWith, real));
+  const { root, run, computer, command, slow, stored } = await checkedRun(t);
+  // A file this long is pulled as a tar, which the fake computer has none of.
+  const { call } = computer.client;
+  computer.client.call = async (method, params, options) => {
+    if (method === "tar.pull.begin") return { ok: true, value: { id: params.path } };
+    if (method === "tar.pull.end") return { ok: true, value: {} };
+    if (method !== "tar.pull.read") return call(method, params, options);
+    const name = params.id.slice("/workspace/".length);
+    return { ok: true, value: { data: spawnSync("tar", ["-cf", "-", "-C", root, name], { maxBuffer: 8 * 1024 * 1024 }).stdout.toString("base64"), eof: true } };
+  };
+  slow.on = false;
+  // A check that goes on, and memory that is short once it is started.
+  let started = 0;
+  apartWith.memory = () => ({ usedBytes: started > 0 ? 85 : 10, limitBytes: 100 });
+  apartWith.file = () => (started++, new URL("./fixtures/check-apart-process.mjs", import.meta.url));
+  const big = `{"do":"hang"}\n${"a line of a log\n".repeat(80_000)}`;
+  const first = await command((plant) => (plant.file("/workspace/big.log", big), undefined));
+  assert.equal(first.value?.note, UNSAVED, JSON.stringify(first));
+  assert.equal((await command((plant) => (plant.file("/workspace/one", "one"), undefined))).value.note, UNSAVED);
+  assert.deepEqual([started, stored("one"), stored("big.log")], [1, "one", undefined]);
+  Object.assign(apartWith, real, { memory: () => ({ usedBytes: 10, limitBytes: 100 }) });
+  const last = await run.final({ last: true });
+  assert.equal(last.ok, true, JSON.stringify(last));
+  assert.equal(stored("big.log"), big);
+  await run.release();
 });
 
 test("a release that makes the last copy itself tries the files not saved once more, where its caller has the time; with none unsaved it checks nothing", { timeout: 120_000 }, async (t) => {
