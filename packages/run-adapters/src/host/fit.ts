@@ -42,7 +42,7 @@ export interface FitReport {
 
 const plain = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const bytesOf = (body: unknown): number => Buffer.byteLength(JSON.stringify(body), "utf8");
-const DROPPED = Symbol("dropped");
+export const DROPPED = Symbol("dropped");
 
 /** A part of an item's content or of a tool's output, with its data left out: an image's data URL or a file's data, as a
  *  line of text; anything else as it is. */
@@ -61,7 +61,7 @@ function partLeftOut(part: unknown, counts: { images: number; files: number }): 
 
 /** An input item with what fitting leaves out left out: DROPPED for a reasoning item; an image or a file, the item itself
  *  or a part of its content or of a tool's output, as a line of text; any other item as it is. */
-function itemLeftOut(item: unknown, counts: { reasoning: number; images: number; files: number }): unknown {
+export function itemLeftOut(item: unknown, counts: { reasoning: number; images: number; files: number }): unknown {
   if (!plain(item)) return item;
   if (item.type === "reasoning") {
     counts.reasoning++;
@@ -124,9 +124,9 @@ export function fitResponsesBody(body: Record<string, unknown>, max: number): { 
 }
 
 /** The input items that answer the model's calls. */
-const isResult = (item: unknown): item is Record<string, unknown> => plain(item) && (item.type === "function_call_output" || item.type === "custom_tool_call_output");
+export const isResult = (item: unknown): item is Record<string, unknown> => plain(item) && (item.type === "function_call_output" || item.type === "custom_tool_call_output");
 /** The input items the model said: what follows the last of them is new since its last answer. */
-const isSaid = (item: unknown): boolean => plain(item) && (item.type === "reasoning" || item.type === "function_call" || item.type === "custom_tool_call" || item.role === "assistant");
+export const isSaid = (item: unknown): boolean => plain(item) && (item.type === "reasoning" || item.type === "function_call" || item.type === "custom_tool_call" || item.role === "assistant");
 
 /**
  * `body` (a Responses request) with the results that follow the model's last answer held to `max` characters together: as

@@ -62,6 +62,8 @@ export interface OpenCodeAdapterOptions {
   /** How long a drive waits for OpenCode's event stream to open, on each of its three tries. Default 10 s. */
   eventConnectMs?: number;
   log?: (message: string, fields?: Record<string, unknown>) => void;
+  /** The host's cut of the secrets it holds, run on a long text before it is shortened for a summary (summaryFit). */
+  redact?: (text: string) => string;
   /** For tests: a command that speaks `opencode serve`'s protocol instead of OpenCode (needs AGENTRUN_OPENCODE_STANDIN=1
    *  under a test runner). */
   standIn?: { command: string; args?: string[]; env?: Record<string, string> };
@@ -69,11 +71,12 @@ export interface OpenCodeAdapterOptions {
   fetch?: typeof fetch;
 }
 
-/** The adapter's event for a harness live event, if it has one: exactly the four a host reads. A call's `tool_end`
+/** The adapter's event for a harness live event, if it has one: exactly those a host reads. A call's `tool_end`
  *  carries the result text the log recorded; names are the host's own (the bridge is keyed by them). */
 function adapterEvent(event: unknown): AdapterEvent | undefined {
   const e = event as { type?: string; delta?: unknown; name?: unknown; callId?: unknown; args?: unknown; isError?: unknown; result?: unknown; truncated?: unknown };
   if (e?.type === "text" && typeof e.delta === "string") return { type: "text", delta: e.delta };
+  if (e?.type === "notice" && typeof (e as { text?: unknown }).text === "string") return { type: "notice", text: (e as { text: string }).text };
   if (e?.type === "tool_start" && typeof e.name === "string") return { type: "tool_start", callId: String(e.callId ?? ""), name: e.name, args: e.args };
   if (e?.type === "tool_end" && typeof e.name === "string") return { type: "tool_end", callId: String(e.callId ?? ""), name: e.name, isError: e.isError === true, ...(typeof e.result === "string" ? { result: e.result } : {}), ...(e.truncated === true ? { truncated: true as const } : {}) };
   return undefined;
@@ -191,6 +194,7 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
         ...windowBudget(window, spec.system),
         ...(options.eventConnectMs ? { eventConnectMs: options.eventConnectMs } : {}),
         ...(options.log ? { log: options.log } : {}),
+        ...(options.redact ? { redact: options.redact } : {}),
         ...(options.fetch ? { fetch: options.fetch } : {}),
         // The host's gate, asked by the kernel's tool bridge before anything of a call is written.
         ...(io.gate ? { gate: (call: GateCall) => io.gate!(call) } : {}),

@@ -15,8 +15,9 @@
 // its own, never matched as text (codex's reader, the same Responses API). OpenAI counts cached tokens inside
 // `input_tokens`; they are booked apart. The watch reads each `function_call` item of an answer before OpenCode has it:
 // its call id, name and arguments, which tie the MCP call OpenCode makes next (it carries no call id) to the model's own.
+import { asksForSummary, isPriorSummary, summaryItems } from "./summary-text.js";
 import type { IncomingHttpHeaders } from "node:http";
-import { addResponsesNote, BROKEN_CALLS, lastObjectOf, limitResponsesOutput, ProxyRefusal, responsesBrokenRow, responsesContentBytes, responsesContentTokens, responsesEffort, responsesFiltered, responsesInputOverhead, responsesLocalInputTokens, responsesOutputAsked, responsesOutputLeast as responsesOutputLeastFor, responsesReasoningBytes, responsesReasoningHidden, responsesReportedCachedAfter, type ProviderPolicy, type ProxyRoute, type ProxyUsage, unparsed } from "@parcha/agentrun-kernel/host";
+import { addResponsesNote, BROKEN_CALLS, lastObjectOf, limitResponsesOutput, ProxyRefusal, summaryFit, type SummaryFitOptions, responsesBrokenRow, responsesContentBytes, responsesContentTokens, responsesEffort, responsesFiltered, responsesInputOverhead, responsesLocalInputTokens, responsesOutputAsked, responsesOutputLeast as responsesOutputLeastFor, responsesReasoningBytes, responsesReasoningHidden, responsesReportedCachedAfter, type ProviderPolicy, type ProxyRoute, type ProxyUsage, unparsed } from "@parcha/agentrun-kernel/host";
 
 /** The prefix OpenCode gives the adapter's MCP tools: the server is `hands`. */
 export const TOOL_PREFIX = "hands_";
@@ -53,6 +54,9 @@ export interface OpenCodePolicyOptions {
   /** The drive uses its own project directory. The environment shown to the model names the
    * host's working directory, where the session's tools operate, and reports no repository. */
   directory?: { opened: () => string | undefined; shown: string };
+  /** The model's window, in tokens, and the message whose turn it is: a request for a summary the provider refuses for its
+   *  length is made to fit the window (summaryFit). Absent: every such request goes out as OpenCode wrote it. */
+  summaries?: Pick<SummaryFitOptions, "window" | "redact" | "shortened"> & { turn: () => string | undefined };
 }
 
 const isPlain = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -252,6 +256,15 @@ export function responsesOutputLeast(body: Record<string, unknown>): number {
 export function openCodePolicy(options: OpenCodePolicyOptions): ProviderPolicy {
   const allowed = new Set(options.tools.map((name) => `${TOOL_PREFIX}${name}`));
   const maxOutputTokens = options.maxOutputTokens ?? 32_000;
+  const summaries = options.summaries && summaryFit({
+    ...options.summaries,
+    isSummary: asksForSummary,
+    items: summaryItems,
+    isEarlier: isPriorSummary,
+    of: () => ({ conversation: "", turn: options.summaries!.turn() ?? "" }),
+    // OpenCode asks again, the same body, on an error that says to.
+    again: { error: { message: "The request is asked again, shortened.", type: "server_error" }, headers: { "x-should-retry": "true", "retry-after-ms": "50" } },
+  });
   return {
     id: "opencode",
     routes: OPENCODE_RESPONSES_ROUTES,
@@ -288,8 +301,10 @@ export function openCodePolicy(options: OpenCodePolicyOptions): ProviderPolicy {
       const opened = context?.host === undefined ? options.directory?.opened() : undefined;
       if (opened !== undefined) out.input = shownDirectory(out.input, opened, options.directory!.shown);
       const asked = typeof out.max_output_tokens === "number" && out.max_output_tokens > 0 ? out.max_output_tokens : maxOutputTokens;
-      return { ...out, model: options.model, store: false, max_output_tokens: Math.min(asked, maxOutputTokens) };
+      const shaped = { ...out, model: options.model, store: false, max_output_tokens: Math.min(asked, maxOutputTokens) };
+      return summaries ? summaries.fit(shaped, body, context) : shaped;
     },
+    ...(summaries ? { answered: summaries.answered, settled: summaries.settled } : {}),
     usageOf,
     filtered,
     brokenCalls: (body) => brokenRow(body).row,

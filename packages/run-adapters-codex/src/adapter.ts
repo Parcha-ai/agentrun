@@ -31,7 +31,7 @@ import { APP_SERVER_RESTARTS, codexHarness, type CodexHarnessOptions, owedSubmis
 import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM, type ThreadRecord } from "./rollout.js";
 import { type ConfineChild, localMachine, type MachineSeed, sessionDir } from "./host/machine.js";
 import type { HeldStateSeed } from "./state-seed.js";
-import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
+import { hostHeaderProblems, serialWriter, startModelProxy, SUMMARY_SHORTENED, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
 import { codexPolicy, withWebSearches } from "./host/policy.js";
 import { toolImageProblems } from "./tool-images.js";
 import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAttachHub, DRIVE_DOWN, RUNNER_ID } from "./attach.js";
@@ -117,6 +117,8 @@ export interface CodexAdapterOptions {
   skills?: readonly HostSkill[];
   /** Diagnostics. */
   log?: (message: string, fields?: Record<string, unknown>) => void;
+  /** The host's cut of the secrets it holds, run on a long text before it is shortened for a summary (summaryFit). */
+  redact?: (text: string) => string;
   /** For tests: a command that speaks app-server's protocol instead of Codex (needs AGENTRUN_CODEX_STANDIN=1 under a test runner). */
   standIn?: { command: string; args?: string[]; env?: Record<string, string> };
   /** For tests: the clock a code-mode host's silence (HOST_SILENCE_MS) is timed on, which the test moves instead of waiting
@@ -410,6 +412,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             proxy: {
               hooks: io.models,
               ...(budget.resultBudget?.turn ? { turn: budget.resultBudget.turn, resultRoom: () => budget.resultBudget?.turn?.room(window) } : {}),
+              ...(window ? { summaries: { window, ...(options.redact ? { redact: options.redact } : {}), shortened: () => io.onEvent({ type: "notice", text: SUMMARY_SHORTENED }) } } : {}),
               tools: tools.map((t) => codexToolName(t.name)),
               ...(options.log ? { log: options.log } : {}),
               ...(options.price ? { price: options.price } : {}),

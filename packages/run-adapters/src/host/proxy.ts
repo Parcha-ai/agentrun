@@ -164,6 +164,13 @@ export interface ProviderPolicy {
   /** For a client that reads an answer's last event without the blank line after it: where the provider ends the answer
    *  whole on such an event, `rewrite` is given it as any other and it is passed on, ended. Absent: it is held back. */
   rewritesUnended?: boolean;
+  /** Given the provider's answer to a request of the harness's own, its ids kept and nothing of its body read, with the
+   *  context `apply` had: the answer its client gets, and, when that is another one, what the provider `said`, which it is
+   *  booked by (a request for a summary refused for its length: summary-fit.ts). `heard` is called for each piece read
+   *  here. A throw is the request's own failure. */
+  answered?(context: ProxyRequestContext, upstream: Response, heard: () => void): Promise<{ answer: Response; said?: string }>;
+  /** A sent request of the harness's own is booked, with the context `apply` had. */
+  settled?(context: ProxyRequestContext): void;
   /** Called when `watch` threw: this answer is not watched, so nothing the policy knew of an earlier one may stand for it. */
   unwatched?(conversation?: string): void;
   /** The model the body `apply` returned asks for, once `apply` checked it is one this session may use (its own, or a
@@ -2911,6 +2918,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let turnSpan: TurnSpan | undefined;
     let toolCalls = 0;
     const settled = (): void => {
+      if (host === undefined) policy.settled?.(context);
       turnSpan?.end();
       move({ kind: "settled" });
       if (finish.filter.kind !== "draining") return;
@@ -3112,7 +3120,13 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         }
       }
       move({ kind: "headers", reply: { ok: upstream.ok, status: upstream.status } });
-      const instead = upstream.ok || ends ? undefined : failedAnswerOf(upstream.status, errorType);
+      if (host === undefined && policy.answered) {
+        downstream.waitProvider();
+        const { answer, said } = await policy.answered(context, upstream, downstream.heard);
+        upstream = answer;
+        providerSaid = said;
+      }
+      const instead = upstream.ok || ends || providerSaid !== undefined ? undefined : failedAnswerOf(upstream.status, errorType);
       if (instead !== undefined) {
         providerSaid = await upstream.text().catch((error: unknown) => {
           if (controller.signal.aborted) throw error;
@@ -3333,7 +3347,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       ));
     } else {
       let unread = false;
-      const kept = length <= window ? tail : `${head}\n${lastOf(tail)}`;
+      const kept = providerSaid ?? (length <= window ? tail : `${head}\n${lastOf(tail)}`);
       try {
         usage = policy.usageOf(kept, body);
       } catch (error) {

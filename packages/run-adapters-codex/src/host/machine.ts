@@ -25,7 +25,7 @@ import type { AcquireMachine, AcquireMachineRequest, CacheDir, CacheFile, KillSi
 import { brandMachine } from "./process.js";
 import { parentWatched, peerModeOf, watchedEnv, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import type { CapCut } from "@parcha/agentrun-kernel";
-import { type Announce, codexPolicy, withWebSearches } from "./policy.js";
+import { type Announce, type CodexPolicyOptions, codexPolicy, withWebSearches } from "./policy.js";
 import type { TomlValue } from "../config.js";
 import { UNWATCHED } from "../scripts.js";
 import { type CodexCommand, MODEL_CATALOG_FILE, patchlessCatalog } from "../catalog.js";
@@ -90,6 +90,8 @@ export interface LocalMachineOptions {
     turn?: ModelProxyOptions["turn"];
     /** What the window has left for the results since the last answer (CodexPolicyOptions.resultRoom). */
     resultRoom?: () => number | undefined;
+    /** CodexPolicyOptions.summaries. */
+    summaries?: CodexPolicyOptions["summaries"];
     tools: readonly string[];
     price?: ModelProxyOptions["price"];
     maxOutputTokens?: number;
@@ -518,6 +520,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
           ...(options.proxy.maxOutputTokens ? { maxOutputTokens: options.proxy.maxOutputTokens } : {}),
           ...(options.proxy.plan ? { plan: true } : {}),
           ...(options.proxy.resultRoom ? { resultRoom: options.proxy.resultRoom } : {}),
+          ...(options.proxy.summaries ? { summaries: options.proxy.summaries } : {}),
           ...(search ? { webSearch: "live" as const, ...(options.searchAllowed ? { searchAllowed: options.searchAllowed } : {}) } : {}),
           announce: main.announce,
           ...(options.subagents ? { subagents: true, announceIn: (id: string) => threadOf(id).announce } : {}),

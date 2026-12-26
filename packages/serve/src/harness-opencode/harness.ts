@@ -23,7 +23,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
 import { SessionHalt, type DriveContext, type HostTool, type SessionState } from "@parcha/agentrun-kernel/kernel";
 import { journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
-import { peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { peerModeOf, startModelProxy, SUMMARY_SHORTENED, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { openCodeConfig } from "./config.js";
 import { askedForSummary, ownMessage, stopAtSummary, unfinishedSummaries, danglingCalls, settleCall } from "./transcript.js";
 import { startMcpServer } from "./host/mcp.js";
@@ -91,6 +91,8 @@ export interface OpenCodeHarnessOptions {
   /** How long one try of the event stream may take to open. Default EVENT_CONNECT_MS. */
   eventConnectMs?: number;
   log?: (message: string, fields?: Record<string, unknown>) => void;
+  /** The host's cut of the secrets it holds, run on a long text before it is shortened for a summary (summaryFit). */
+  redact?: (text: string) => string;
   /** For tests: the fetch the model proxy forwards with. */
   fetch?: typeof fetch;
   /** For tests: the environment the child's allowlist reads. */
@@ -401,7 +403,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     };
     const proxyKey = randomBytes(32).toString("base64url");
     const proxy = await startModelProxy({
-      policy: openCodePolicy({ model: options.model, tools: options.tools.map((t) => t.name), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(shown === undefined ? {} : { directory: { opened: () => driveDir, shown } }), onCall: (call) => calls.add(call) }),
+      policy: openCodePolicy({ model: options.model, tools: options.tools.map((t) => t.name), summaries: { window: options.contextWindow, turn: () => turns.current()?.messageID, ...(options.redact ? { redact: options.redact } : {}), shortened: () => ctx.live({ type: "notice", text: SUMMARY_SHORTENED }) }, ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(shown === undefined ? {} : { directory: { opened: () => driveDir, shown } }), onCall: (call) => calls.add(call) }),
       hooks,
       // The turn budget the bridge's calls share: the proxy opens it with each answer's facts.
       ...(options.resultBudget?.turn ? { turn: options.resultBudget.turn } : {}),

@@ -36,7 +36,7 @@ import type { IncomingHttpHeaders } from "node:http";
 import { catalogParameters } from "../schema.js";
 import { HELD_MOST, heldScript, isHeld, lostScript } from "../scripts.js";
 import { isCatalogWire, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
-import { addResponsesNote, fitResponsesBody, fitResponsesResults, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesBrokenRow, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesContentTokens, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, type ModelProxyOptions, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { addResponsesNote, fitResponsesBody, fitResponsesResults, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesBrokenRow, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, summaryFit, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesContentTokens, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, type ModelProxyOptions, type ProviderPolicy, type SummaryFitOptions, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 export const CODEX_RESPONSES_ROUTES: readonly ProxyRoute[] = Object.freeze([
   { method: "GET", path: "/", local: 404 },
@@ -154,6 +154,10 @@ export interface CodexPolicyOptions {
   /** The characters the model's window has left for the results since its last answer (TurnBudget.room); undefined where
    *  that is not known. The request for a summary of the session's own thread carries no more of them (isSummary). */
   resultRoom?: () => number | undefined;
+  /** The model's window, in tokens, by which a request for a summary the provider refuses for its length is made to fit
+   *  (summaryFit), with the host's `redact` and `shortened`, told of one so answered. Absent: every such request goes out
+   *  as Codex wrote it. */
+  summaries?: Pick<SummaryFitOptions, "window" | "redact" | "shortened">;
   /** The route is a person's ChatGPT plan (its access token the credential), whose Responses API keeps rules of its own:
    *  no `max_output_tokens` is sent (none is clamped or added: the proxy limits no output and counts no input on it), the
    *  keys it does not take are dropped (PLAN_DROPPED_KEYS), a system-role message is refused in words, each request names
@@ -506,6 +510,9 @@ function turnOf(context: ProxyRequestContext): string | undefined {
   }
 }
 
+/** How Codex's own summary of the conversation begins where it stands in a later request (0.179). */
+const EARLIER_SUMMARY = "Another language model started to solve this problem";
+
 /** Whether a request asks for the summary Codex goes on from, as its client says of each request it sends
  *  (`client_metadata`, 0.179: the turn's metadata, JSON, whose `request_kind` is `compaction`). */
 export function isSummary(body: Record<string, unknown>): boolean {
@@ -647,6 +654,19 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
   // Each thread's scripts, by the id Codex names it by, and the cell that ran when a request was asked.
   const scripts = new Map<string, ThreadScripts>();
   const runningAt = new WeakMap<ProxyRequestContext, string>();
+  const summaries = options.summaries && summaryFit({
+    ...options.summaries,
+    isSummary,
+    of: (body, context) => {
+      const said = isPlain(body.client_metadata) ? body.client_metadata : {};
+      return { conversation: String(context?.headers?.["thread-id"] ?? ""), turn: String(said.turn_id ?? "") };
+    },
+    isEarlier: (item) => isPlain(item) && item.role === "user" && JSON.stringify(item.content ?? "").includes(EARLIER_SUMMARY),
+    // Codex drops its oldest item and asks again on this code alone.
+    drops: true,
+    again: { error: { message: "Your input exceeds the context window of this model.", type: "invalid_request_error", param: "input", code: "context_length_exceeded" } },
+  });
+  const fitted = (body: Record<string, unknown>, sent: unknown, context: ProxyRequestContext | undefined) => (summaries && isPlain(sent) ? summaries.fit(body, sent, context) : body);
   return {
     id: "codex",
     routes: CODEX_RESPONSES_ROUTES,
@@ -660,9 +680,10 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       // The live search, offered by the request, goes only while the host says web_search may run now: read before this
       // request is shaped, never once for the session. A read that fails offers none.
       const asking = search && options.searchAllowed && isPlain(body) && Array.isArray(body.tools) && body.tools.some((tool) => isPlain(tool) && tool.type === "web_search");
-      if (!asking) return shaped(body, context, search);
-      return options.searchAllowed!().then((now) => shaped(body, context, now === true), () => shaped(body, context, false));
+      if (!asking) return fitted(shaped(body, context, search), body, context);
+      return options.searchAllowed!().then((now) => shaped(body, context, now === true), () => shaped(body, context, false)).then((out) => fitted(out, body, context));
     },
+    ...(summaries ? { answered: summaries.answered, settled: summaries.settled } : {}),
     usageOf: plan ? (text, body) => {
       const usage = tokensOf(text, body);
       return usage && { ...usage, billing: "plan" as const };
