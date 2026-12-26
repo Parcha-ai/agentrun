@@ -98,28 +98,33 @@ after(async () => {
   for (const entry of [...opened]) await closeEntry(entry);
 });
 
-/** The store at the test's place, as `role`: the file in `dir`, or on Postgres the schema `schema`. */
-const openAt = ({ file, schema }, role, now, busyTimeoutMs) => (schema ? openPostgresStore({ url: PG_URL, schema, role, testClock: now }) : openSqliteStore({ file, role, now, ...(busyTimeoutMs === undefined ? {} : { busyTimeoutMs }) }));
+/** The most connections in the pool of each store of a test that runs beside others of its file: with the default (10),
+ *  two such files at once came to more than the test database allows (scripts/test-pg-peak.mjs counts them). */
+const SIDE_BY_SIDE_POOL = 3;
+
+/** The store at the test's place, as `role`: the file in `dir`, or on Postgres the schema `schema`, its pool of `poolSize`. */
+const openAt = ({ file, schema, poolSize }, role, now, busyTimeoutMs) => (schema ? openPostgresStore({ url: PG_URL, schema, role, testClock: now, ...(poolSize === undefined ? {} : { poolSize }) }) : openSqliteStore({ file, role, now, ...(busyTimeoutMs === undefined ? {} : { busyTimeoutMs }) }));
 
 /**
  * A store file of its own: the server's store (schema set up), and `runners` more opened on the same file as runners.
  * Every store's clock is `time()` plus `clock.skewMs` (real time by default), so a test can move its deadlines explicitly.
- * `t`: the test it is for, where tests run side by side. A fixed time source keeps an intermediate backoff observable however long its assertion is scheduled after it.
+ * `t`: the test it is for, where tests run side by side; its stores then keep small pools (SIDE_BY_SIDE_POOL). A fixed time source keeps an intermediate backoff observable however long its assertion is scheduled after it.
  */
 export async function stores({ runners = 1, time = () => Date.now(), busyTimeoutMs, t } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-runner-"));
   const schema = onPostgres ? await freshSchema(t) : undefined;
   const file = schema ? `pg:${schema}` : join(dir, "store.sqlite");
+  const poolSize = t ? SIDE_BY_SIDE_POOL : undefined;
   const clock = { skewMs: 0 };
   const now = () => time() + clock.skewMs;
   const entry = { stores: [], dir, schema };
   opened.push(entry);
   atTestEnd(() => closeEntry(entry), t);
-  const server = await openAt({ file, schema }, "server", now, busyTimeoutMs);
+  const server = await openAt({ file, schema, poolSize }, "server", now, busyTimeoutMs);
   entry.stores.push(server);
   const forRunners = [];
   for (let i = 0; i < runners; i++) {
-    const store = await openAt({ file, schema }, "runner", now, busyTimeoutMs);
+    const store = await openAt({ file, schema, poolSize }, "runner", now, busyTimeoutMs);
     entry.stores.unshift(store);
     forRunners.push(store);
   }
