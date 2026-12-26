@@ -14,7 +14,8 @@
 // contents read alone, goes in on stdin and is revoked once the clone is done. The clone is partial (--filter=blob:none:
 // the default branch's full history, each file's contents fetched when git first needs it), in a private repository in
 // the exec machine's own /tmp, its tip's files fetched there with the header; then the header is gone, the files are
-// written into the workspace, and the repository's .git lands beside them in one rename. The default branch is a real
+// written into the workspace, the repository's .git beside them under another name, and once that command has answered a
+// second one renames it to .git (LAND_SCRIPT). The default branch is a real
 // local branch tracking origin, origin's URL is GitHub's plain https URL with no credential, and nothing removes the
 // clone at the claim's end. Where it runs:
 //   - Mode 2 (an Archil disk with serverless exec): one exec on the workspace, Archil's.
@@ -134,7 +135,8 @@ export const PUSH_WORDS = "You hold no GitHub token, so `git push` from here fai
  *  looked into, and a regular file on both sides with the same bytes is no conflict (a copy cut short, tried again).
  *
  *  The private repository is made whole, files checked out, then copied into the workspace with their owner, modes and
- *  times kept (cp -a), .git last under a name of its own and renamed into place. Archil's exec runs as root, and a
+ *  times kept (cp -a), .git last under a name of its own ($3's), which LAND_SCRIPT then renames ("copy": renamed here,
+ *  in the private folder). Archil's exec runs as root, and a
  *  computer's mount gives the tool user every path that is not its own, one chown at a time over FUSE: a clone of
  *  thousands of files outlasted the mount's bound. So, run as root, the script gives the private repository to the tool
  *  user first, on the exec machine's own disk, and the copy writes nothing that walk would have to change. Run as anyone
@@ -199,8 +201,36 @@ if [ -n "$mirror" ]; then
   if [ "$(id -u)" = 0 ]; then chown -h "$owner" "$t/objects/info/alternates" || { rm -rf "$t"; exit 10; }; fi
 fi
 if there; then rm -rf "$t"; printf 'present\\n'; exit 0; fi
-mv "$t" .git || { rm -rf "$t"; exit 10; }
+if [ "$copy" = copy ]; then mv "$t" .git || { rm -rf "$t"; exit 10; }; fi
 printf 'cloned %s %s\\n' "$branch" "$sha"
+`;
+
+/** A clone's id (randomUUID) as a shell pattern: a name of this form alone is a clone's own. */
+const CLONE_ID = [8, 4, 4, 4, 12].map((length) => "[0-9a-f]".repeat(length)).join("-");
+
+/** How long LAND_SCRIPT may take: a rename, and the removal of what cut clones left. */
+const LAND_MS = 60_000;
+
+/** The clone's .git put in place, an exec of its own once CLONE_SCRIPT's has answered, in the workspace's root: $1 the
+ *  clone's id. "present" when a .git is there: this clone's own goes. mv -T never moves it into a folder that came
+ *  meanwhile. Once this clone's .git stands ("landed"), what other clones left under their own names goes too, and not
+ *  before: one may be another pane's, still being made. Exit 10: it could not be put in place. */
+const LAND_SCRIPT = `set -u
+t=".git.agentrun-$1"
+there() { [ -e .git ] || [ -L .git ]; }
+if ! there; then
+  [ -d "$t" ] && [ ! -L "$t" ] || exit 10
+  if mv -T -- "$t" .git; then
+    for f in .git.agentrun-${CLONE_ID}; do
+      if [ -d "$f" ] && [ ! -L "$f" ]; then rm -rf -- "$f"; fi
+    done
+    printf 'landed\\n'
+    exit 0
+  fi
+  there || exit 10
+fi
+rm -rf -- "$t"
+printf 'present\\n'
 `;
 
 /** The clone's words for a pane's first thread, once it is cloned or found. */
@@ -223,6 +253,7 @@ export async function cloneAgentRepo(options: AgentRepoOptions & { readonly exec
   }
   if (repo === undefined || !REPO_NAME.test(repo)) return { cloned: false, note: repoNote(undefined, "The agent names no repository (its definition's repo, or the one its GitHub triggers bind it to), so nothing was cloned into it.") };
   const web = (options.web ?? GITHUB_WEB).replace(/\/+$/, "");
+  const present = (): AgentRepoNote => ({ cloned: false, note: repoNote(repo, "It holds a git repository (.git), so the server cloned nothing into it.") });
   const failed = (why: string): AgentRepoNote => ({ cloned: false, note: repoNote(repo, `The repository ${repo} could not be cloned into it (${why}), so it holds no repository yet: the server clones it again when the next pane starts while there is no .git.`) });
   const conflicted = (path: string): AgentRepoNote => {
     const named = path.length > 200 ? `${path.slice(0, 200)}...` : path;
@@ -251,32 +282,49 @@ export async function cloneAgentRepo(options: AgentRepoOptions & { readonly exec
   const deadline = Date.now() + timeoutMs;
   let made: string | undefined;
   let result: ExecResult;
+  // The clone's command is the token's one use: it goes once that has ended, whatever became of it, and once. A runner
+  // killed mid-clone leaves it to expire within its hour.
+  let revoked = false;
+  const revoke = async (): Promise<void> => {
+    if (revoked) return;
+    revoked = true;
+    if (got.token && options.revoke) await options.revoke(got.token).catch(() => {});
+  };
+  // What a clone that did not end well says: another start's .git may stand by now, and may be why.
+  const unless = async (said: AgentRepoNote): Promise<AgentRepoNote> => ((await workspace.stat(".git").catch(() => undefined)) === undefined ? said : present());
   try {
     const runIn = box ? box.workspace : local ? localWorkspace((made = await mkdtemp(join(tmpdir(), "agentrun-clone-")))) : workspace;
     const borrowing = borrow === undefined ? [] : [`/mnt/archil/${MIRROR_MOUNT}`, `${WORKSPACE_VIEW}/${borrow}`];
     result = await runIn.exec(["sh", "-c", CLONE_SCRIPT, "sh", `${web}/${repo}.git`, `${web}/`, claim, local ? "copy" : "in-place", CLONE_OWNER, ...borrowing], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), secretStdin: true, timeoutMs, ...(borrow === undefined ? {} : { mounts: { [MIRROR_MOUNT]: borrow } }), ...(options.signal ? { signal: options.signal } : {}) });
+    await revoke();
+    // Only once the clone's command has answered well: its .git takes its name.
+    if (!local && !result.timedOut && result.code === 0 && Buffer.from(result.stdout).toString("utf8").startsWith("cloned ")) {
+      const land = await runIn.exec(["sh", "-c", LAND_SCRIPT, "sh", claim], { env: checkoutEnv(), timeoutMs: LAND_MS, ...(options.signal ? { signal: options.signal } : {}) });
+      const said = Buffer.from(land.stdout).toString("utf8").trim();
+      if (said === "present") return present();
+      if (land.timedOut || land.code !== 0 || said !== "landed") return await unless(failed("its .git could not be put in place"));
+    }
   } catch (error) {
+    await revoke();
     if (made) await rm(made, { recursive: true, force: true });
     if (options.signal?.aborted) throw error;
-    return failed(`the clone could not run: ${tail(String((error as Error)?.message ?? error), got.secrets)}`);
+    return await unless(failed(`the clone could not run: ${tail(String((error as Error)?.message ?? error), got.secrets)}`));
   } finally {
-    // The clone is the token's one use: it goes now. A runner killed mid-clone leaves it to expire within its hour.
-    if (got.token && options.revoke) await options.revoke(got.token).catch(() => {});
     await box?.release().catch(() => {});
   }
   try {
-    if (result.timedOut) return failed(`it took more than ${Math.round(timeoutMs / 1000)} s`);
+    if (result.timedOut) return await unless(failed(`it took more than ${Math.round(timeoutMs / 1000)} s`));
     if (result.code !== 0) {
-      if (result.code === 14) return conflicted(Buffer.from(result.stdout).toString("utf8").trim().replace(/^conflict /, ""));
+      if (result.code === 14) return await unless(conflicted(Buffer.from(result.stdout).toString("utf8").trim().replace(/^conflict /, "")));
       const step = result.code === 10 ? "its folder could not be made" : result.code === 11 ? `${web}/${repo} did not give its default branch${got.token ? "" : `, fetched with no token: ${got.why}`}` : result.code === 12 ? "its default branch could not be checked out" : result.code === 13 ? `${web}/${repo} named no default branch${got.token ? "" : `, asked with no token: ${got.why}`}` : `git ended with ${result.code ?? result.signal}`;
       const said = tail(result.stderr, got.secrets);
-      return failed(said ? `${step}: ${said}` : step);
+      return await unless(failed(said ? `${step}: ${said}` : step));
     }
     const [what = "", branch = "", sha = ""] = Buffer.from(result.stdout).toString("utf8").trim().split(/\s+/);
-    if (what === "present") return { cloned: false, note: repoNote(repo, "It holds a git repository (.git), so the server cloned nothing into it.") };
+    if (what === "present") return present();
     if (made !== undefined) {
       // A .git that appeared while the clone ran (another pane's, the agent's own) is the workspace's: nothing is copied.
-      if ((await workspace.stat(".git").catch(() => ({ kind: "link" }))) !== undefined) return { cloned: false, note: repoNote(repo, "It holds a git repository (.git), so the server cloned nothing into it.") };
+      if ((await workspace.stat(".git").catch(() => ({ kind: "link" }))) !== undefined) return present();
       try {
         const clash = await clashOf(workspace, made, "");
         if (clash !== undefined) return conflicted(clash);

@@ -247,7 +247,7 @@ test("Mode 2 as root (Archil's exec): every file and folder the clone writes, it
   await mkdir(join(folder, "notes"));
   writeFileSync(join(folder, "notes", "mine.md"), "the agent's own notes\n");
   const state = join(dir, "fakeroot.state");
-  spyExec(t, (argv, options, exec) => exec([FAKEROOT, "-u", "-s", state, "--", ...argv], options));
+  spyExec(t, (argv, options, exec) => exec([FAKEROOT, "-u", ...(existsSync(state) ? ["-i", state] : []), "-s", state, "--", ...argv], options));
   const made = await cloneAgentRepo({ workspace, repo: "acme/private", ...gh.access });
   assert.equal(made.cloned, true, made.note);
   const asRoot = (...argv) => execFileSync(FAKEROOT, ["-u", "-i", state, "--", ...argv], { encoding: "utf8" });

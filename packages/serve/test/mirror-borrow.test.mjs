@@ -73,7 +73,8 @@ test("a clone borrows from the workspace's mirror: alternates at /ws/<key>/objec
   assert.equal(made.cloned, true, made.note);
   assert.match(made.note, /borrows every object from the workspace's mirror of the repository at \/ws\/repos\/acme\/private\.git/);
   assert.equal(minted, 0, "no token: nothing is fetched from GitHub");
-  const clone = s.execs.at(-1);
+  const [clone, land] = s.execs.slice(-2);
+  assert.equal(land.options.mounts, undefined, "the rename that puts its .git in place borrows nothing");
   assert.deepEqual(clone.options.mounts, { mirror: "repos/acme/private.git" });
   assert.deepEqual(clone.argv.slice(-2), ["/mnt/archil/mirror", "/ws/repos/acme/private.git"], "the exec reads its own mount, the pane /ws");
   const folder = join(s.disk, "agents/a/workspace");
