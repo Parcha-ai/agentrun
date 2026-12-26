@@ -48,8 +48,9 @@
 //   (a `modelRequest` step, {api, model, maxTokens, tools}: one request of the agent's own model through the session's
 //   model proxy, on the variables a proxy-billed recipe's agent is handed: api "anthropic" a Messages request as Goose
 //   sends one (ANTHROPIC_HOST, ANTHROPIC_API_KEY), "gemini" a turn request as agy sends one, offering the session's
-//   `tools` under the server `agentrun` (GOOGLE_GEMINI_BASE_URL, GEMINI_API_KEY); its answer read whole and dropped,
-//   and its status said, with the start of a refusal's words; the step's turn goes on;)
+//   `tools` under the server `agentrun` (GOOGLE_GEMINI_BASE_URL, GEMINI_API_KEY); or {headers, body}: that request as
+//   it is, to FAKE_MODEL_URL with FAKE_MODEL_KEY; its answer read whole and dropped, and its status said, with the start
+//   of a refusal's words, or that it broke off; the step's turn goes on;)
 //   models: the models session/new and session/load list ({modelId, name}), the first current; session/set_model
 //           takes one of them and refuses any other;
 //   loadUnknown: answer the load of a session it does not have as if it had it (its prompts then fail);
@@ -344,8 +345,10 @@ async function permitted(client, session, update) {
 
 /** One request of the agent's own model through the session's model proxy (a `modelRequest` step): its answer's status,
  *  and the start of what a refusal said. */
-async function askModel({ api, model, maxTokens = 32_000, tools = [] }) {
-  const [url, headers, body] = api === "gemini"
+async function askModel({ api, model, maxTokens = 32_000, tools = [], headers: sent, body: whole }) {
+  const [url, headers, body] = whole
+    ? [process.env.FAKE_MODEL_URL, { "x-api-key": process.env.FAKE_MODEL_KEY ?? "", authorization: `Bearer ${process.env.FAKE_MODEL_KEY}`, ...sent }, whole]
+    : api === "gemini"
     ? [
         `${process.env.GOOGLE_GEMINI_BASE_URL}/v1beta/models/${model}:streamGenerateContent?alt=sse`,
         { "x-goog-api-key": process.env.GEMINI_API_KEY ?? "" },
@@ -361,7 +364,8 @@ async function askModel({ api, model, maxTokens = 32_000, tools = [] }) {
         { model, max_tokens: maxTokens, messages: [{ role: "user", content: "Write the report." }], stream: true },
       ];
   const response = await fetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
-  const answer = await response.text();
+  const answer = await response.text().catch(() => undefined);
+  if (answer === undefined) return { status: response.status, broken: true };
   return response.ok ? { status: response.status } : { status: response.status, refused: answer.slice(0, 300) };
 }
 
