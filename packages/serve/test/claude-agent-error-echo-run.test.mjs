@@ -337,7 +337,8 @@ test("stopped after a message the CLI made itself, unmarked: its step shows no s
 });
 
 /** A run a client holds, its turn interrupted while the CLI's own message is held back (an attached client's Escape): the
- *  run stays open. `then` goes on from there, and the run is stopped after it. Returns the run's end, and its page and
+ *  run stays open. `open`: the state it is in then, or null where it goes on by itself and may have ended already.
+ *  `then` goes on from there, and the run is stopped after it. Returns the run's end, and its page and
  *  stream read by a server of their own. */
 async function escaped(t, then, { attached = {}, before, open = "running", end = "stopped" } = {}) {
   const made = ["sk", "ant", "api03", "Zq7".repeat(30)].join("-");
@@ -364,7 +365,7 @@ async function escaped(t, then, { attached = {}, before, open = "running", end =
       await interrupt();
       await until((now) => now.steps === 1, "the step, while the run is open");
       const held = await server.runs.get("run-1");
-      assert.equal(held.state, open, JSON.stringify(held));
+      if (open) assert.equal(held.state, open, JSON.stringify(held));
       await then({ server, until });
       if (end === "stopped") await server.command("run-1", { kind: "stop" });
     },
@@ -421,7 +422,7 @@ for (const held of [true, false]) test(`interrupted with a message already waiti
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
   };
-  await escaped(t, async ({ until }) => until((now) => now.said.some((said) => said.endsWith("go on")), "the waiting message's answer"), { before, attached: { held: () => held }, end: held ? "stopped" : "ended" });
+  await escaped(t, async ({ until }) => until((now) => now.said.some((said) => said.endsWith("go on")), "the waiting message's answer"), { before, attached: { held: () => held }, open: held ? "running" : null, end: held ? "stopped" : "ended" });
 });
 
 test("interrupted on a run that then pauses idle: the CLI's error is one step", { timeout: 120_000 }, async (t) => {

@@ -93,13 +93,24 @@ function toolWithChildren(seen, late, searches, asks, own) {
   };
 }
 
-/** A run of it under `gate`; `during(server, view)` once it parks. What ran, what each child read, and the run's record. */
-async function runOf(t, { gate = () => "allow", hooks = {}, state = "ended", during, working, late, searches, asks, turn, options } = {}) {
+/** A run of it under `gate`; `during(server, view)` once it parks. What ran, what each child read, and the run's record.
+ *  `ending(server)`: called once in the run's end, at its read of what a stop left unanswered, or (one that ends by
+ *  itself reads none) at its patch. */
+async function runOf(t, { gate = () => "allow", hooks = {}, state = "ended", during, working, late, searches, asks, turn, options, ending } = {}) {
   const opened = await stores({ runners: 1 });
   await queue(opened.server, "run-1");
   const [ran, seen] = [[], []];
   const lookup = { name: "lookup", description: "Look it up.", inputSchema: { type: "object" }, replay: "never", call: async ({ q }, { signal }) => (ran.push(q), await working?.(opened.server, q, signal), { text: `found ${q}` }) };
+  let reading = false;
+  const atEnd = async () => { reading = false; await ending(opened.server); };
+  const store = observed(opened.runners[0], recorder());
+  const heard = !ending ? store : new Proxy(store, { get: (target, key) => key !== "journal" ? Reflect.get(target, key) : (...args) => new Proxy(target.journal(...args), { get: (journal, name) => {
+    const value = Reflect.get(journal, name);
+    if (typeof value !== "function") return value;
+    return name !== "scanConversations" ? value.bind(journal) : async (...asked) => (reading && (await atEnd()), value.apply(journal, asked));
+  } }) });
   const createLoop = createAdapterLoop(() => ({
+    ...(ending ? { endPatch: async () => ((reading = true), state === "ended" && (await atEnd()), {}) } : {}),
     adapter: toolWithChildren(seen, late, searches, asks, turn),
     session: { key: "root", label: "root", system: [], tools: turn ? [lookup, { ...lookup, name: ASK_TOOL }] : [lookup], context: "fresh" },
     input: "Find them.",
@@ -108,7 +119,7 @@ async function runOf(t, { gate = () => "allow", hooks = {}, state = "ended", dur
     hooks: { beforeIntent: async () => {}, beforeResult: async () => {}, ...hooks },
     gate,
   }), options);
-  const runner = startRunner({ store: observed(opened.runners[0], recorder()), createLoop, name: "runner-a", ...STEADY });
+  const runner = startRunner({ store: heard, createLoop, name: "runner-a", ...STEADY });
   t.after(async () => {
     try { await runner.close(); } finally { await release(opened); }
   });
@@ -344,3 +355,46 @@ test("a child cut off as its call ran reads unknown until its harness says, and 
   assert.deepEqual(states, ["running", "unknown", "running", "idle"]);
   assert.equal(children.size, 3, "the same children, none made again");
 });
+
+// Each run ends as its child-b says it rests: a stop cut that child's call, and a run that ends by itself cut nothing.
+for (const [state, said] of [["stopped", "unknown"], ["ended", "idle"]]) {
+  test(`a child that says it rests while its run's end is written reads ${said} on a run that ${state === "ended" ? "ended by itself" : "a stop cut"}; one that rested before reads idle; each request booked once`, async (t) => {
+    let say;
+    let stoppedAt = Number.POSITIVE_INFINITY;
+    const turn = async (io, spec) => {
+      say = io.onEvent;
+      for (const id of ["child-a", "child-b"]) io.onEvent({ type: "child", id, callId: "spawn", state: "running" });
+      for (const conversation of ["child-a", "child-b"]) await io.models.afterRequest({ input: 1, output: 1, usd: 0 }, await io.models.beforeRequest({ model: "m-1", conversation }));
+      io.onEvent({ type: "child", id: "child-a", state: "idle" });
+      assert.equal(await io.gate({ callId: "look", tool: "lookup", args: { q: "look" }, conversation: "child-b" }), "allow");
+      await spec.tools[0].call({ q: "look" }, { callId: "look", signal: io.signal });
+    };
+    const statesOf = (records, child) => inLogOrder(records.entries).filter(({ kind, data }) => kind === KINDS.child && data.id === child).map(({ data }) => data.state);
+    let ended = 0;
+    const { children, records } = await runOf(t, {
+      state,
+      turn,
+      working: state === "ended" ? undefined : async (server, _q, signal) => {
+        const cut = new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+        await sendCommand(server, "run-1", { kind: "stop" });
+        await cut;
+        stoppedAt = Date.now();
+      },
+      ending: async (server) => {
+        ended++;
+        say({ type: "child", id: "child-b", state: "idle" });
+        await until(async () => statesOf(await journalRecords(server.readJournal("run-1"), BACKGROUND_CONTEXT), "child-b").at(-1) === "idle", "the child's word is on the record", 10_000);
+      },
+    });
+    assert.equal(ended, 1, "said in the run's end");
+    assert.deepEqual(statesOf(records, "child-b"), ["running", "idle", ...(state === "stopped" ? ["unknown"] : [])], "its own word, then the end's");
+    assert.equal(children.get("child-b").state, said);
+    assert.deepEqual(statesOf(records, "child-a"), ["running", "idle"], "ended before the run did: left as it said");
+    const of = (kind) => inLogOrder(records.entries).filter((entry) => entry.kind === kind).map(({ data }) => data);
+    const turns = of("runner.request").filter(({ conversation }) => conversation !== undefined);
+    assert.equal(turns.length, 2, "one request a child, none begun after");
+    assert.deepEqual(of("runner.turn").map(({ turn: booked }) => booked).sort(), of("runner.request").map(({ turn: asked }) => asked).sort(), "each booked once");
+    const began = records.entries.filter(({ kind }) => kind === "runner.request" || kind === KINDS.callStart).map(({ data }) => new Date(data.at).getTime());
+    assert.ok(began.length === 3 && began.every((at) => at <= stoppedAt), `no request and no call begun after the stop: ${began} ${stoppedAt}`);
+  });
+}

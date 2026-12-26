@@ -52,7 +52,7 @@ import { isStateHead, stateStub, withoutStateColumn } from "./state-record.js";
 import type { StoreConnection, Tx } from "../sqlite/connection.js";
 import { claimFence, storeNow } from "../fence.js";
 import { readableJson } from "../sqlite/run-launch.js";
-import { applyRunPatch, refuseLeftovers } from "../sqlite/run-patch.js";
+import { applyRunPatch, nameUnanswered, refuseLeftovers } from "../sqlite/run-patch.js";
 import { type Claim, CommandTaken, Fenced, type Journal, type Staged } from "../store.js";
 
 /** A run's claim, as the journal is opened under it: the run and the epoch its claim holds. */
@@ -647,6 +647,7 @@ export class RunStorage implements Journal {
             const effect = patching.find((write) => writeId(write) === staged.effect);
             if (effect?.type === "entry" && effect.value.kind === "agentrun.end") {
               const { data } = effect.value;
+              if (won === "cancelled" || staged.run.outcome === "cancelled") await nameUnanswered(tx, this.#runId, (data as { unanswered?: unknown } | undefined)?.unanswered, now);
               if (data && typeof data === "object" && !Array.isArray(data)) {
                 const record = { ...effect.value, data: { ...data, cancelPhase: true } };
                 await tx.run(`UPDATE ${T.entries} SET record = ? WHERE run_id = ? AND id = ?`, encodeJson(record), this.#runId, effect.value.id);

@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { startRunner } from "../dist/runner/runner.js";
 import { sendCommand } from "../dist/runner/commands.js";
-import { WITHDRAWN_BY_STOP } from "../dist/store/store.js";
+import { UNANSWERED_AT_CANCEL, WITHDRAWN_BY_STOP } from "../dist/store/store.js";
 import { commandRow, fauxLoops, observed, queue, recorder, stores, until } from "./runner-support.mjs";
 
 const TIMING = { leaseMs: 2_000, renewEveryMs: 40, stopMarginMs: 500, pollMs: 20, commandPollMs: 30, resumeTries: 3, resumeBackoffMs: 300 };
@@ -103,4 +103,20 @@ test("the loop's own end commit makes its run ending at once, its teardown inclu
   assert.match(record.ops.join(" | "), /ended run-1 \| flush \| release run-1/, `the end, then a flush, then the release: ${record.ops.join(" | ")}`);
   const run = await server.runs.get("run-1");
   assert.deepEqual([run.state, run.runner], ["ended", null]);
+});
+
+for (const kind of ["stop", "cancel"]) test(`a ${kind} finds a message and a raise waiting: ${kind === "cancel" ? "the message is refused in the cancel's words, the raise in the end's" : "both are refused in the end's words"}`, async (t) => {
+  const faux = fauxLoops({ turns: 1, turnMs: 10 });
+  const createLoop = (deps) => ({ ...faux.createLoop(deps), start: async () => { throw new Error("the harness could not start"); } });
+  const { server, runners: [store] } = await stores({ runners: 1 });
+  await queue(server, "run-1");
+  // Sent for its turn alone, so the stop's end refuses it too.
+  const message = await sendCommand(server, "run-1", { kind: "steer", body: { text: "Go on.", message_id: "m1", reopens: false } });
+  const raise = await sendCommand(server, "run-1", { kind: "raise", body: { capUsd: 5 } });
+  const end = await sendCommand(server, "run-1", { kind });
+  const runner = startRunner({ store, createLoop, name: "runner-a", ...TIMING });
+  t.after(() => runner.close());
+  await until(async () => (await server.runs.get("run-1")).endedAt !== null, "the end");
+  const stopped = "the run was stopped before this command was taken";
+  assert.deepEqual(await Promise.all([message, raise, end].map(async (one) => (await commandRow(server, "run-1", one.id)).refused)), [kind === "cancel" ? UNANSWERED_AT_CANCEL : stopped, stopped, null]);
 });

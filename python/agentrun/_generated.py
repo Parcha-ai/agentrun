@@ -11277,7 +11277,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     paused: Literal[True]
     refused: Literal[True]
     turn_error: Literal[True]
-    phase: Literal["runner_claimed"]
+    phase: Literal["runner_claimed", "model_note"]
     origin: Literal["server", "trigger"]
     source: Literal["user_shell"]
     trigger: TimelineRowTrigger

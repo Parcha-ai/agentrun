@@ -1443,8 +1443,12 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         t.over = true;
         t.done(end);
       };
+      /** The steers sent to Codex that no turn of it has taken yet. */
+      const untaken = new Set<string>();
       const onNotification = (n: RpcNotification) => {
         const p = n.params ?? {};
+        // The turn took the message: the model's next request holds it, and a stop from here on keeps it on the thread.
+        if (n.method === 'item/completed' && p.item?.type === 'userMessage' && untaken.delete(p.item.clientId)) ctx.live({ type: 'message_taken', ids: [p.item.clientId] });
         if (n.method === 'item/started' && p.item) void beginItem(p.item, typeof p.turnId === 'string' ? p.turnId : undefined);
         else if (n.method === 'item/completed' && p.item?.type === 'webSearch') {
           if (typeof p.item.id === 'string' && p.item.id) {
@@ -1936,7 +1940,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // after it does not end the turn completed.
         let hostFailure = hostFailures.has(outcome) ? outcome : undefined;
         for (let s = carry.shift(); s; s = carry.shift()) {
-          ctx.live({ type: 'message_taken', ids: [s.id] });
+          untaken.add(s.id);
           outcome = await codexTurn(s.text ?? '', s.id);
           if (!hostFailure && hostFailures.has(outcome)) hostFailure = outcome;
         }
@@ -1971,13 +1975,15 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
               for (const s of ctx.pending().filter((x) => x.kind === 'steer')) {
                 if (stopped) return;
                 await invocation.fg.run(() => placeSubmissions(ctx, [s]));
+                // Codex answers `turn/steer` once it holds the message, before the turn takes it: a stop in between drops it, so
+                // the host is told only once the turn has it (onNotification).
+                untaken.add(s.id);
                 try {
                   machine.message?.();
                   if (t.resting) await wake(t, s);
                   else await rpc.request('turn/steer', { threadId, expectedTurnId: t.id, clientUserMessageId: s.id, input: [{ type: 'text', text: s.text ?? '', text_elements: [] }] });
-                  // Codex holds it for the turn's next step: the host's record of the steer follows (message_taken).
-                  ctx.live({ type: 'message_taken', ids: [s.id] });
                 } catch {
+                  untaken.delete(s.id);
                   carry.push(s);
                 }
               }
@@ -2118,7 +2124,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (callsLeft) break;
         await placeSubmissions(ctx, [s]);
         // A steer that came between turns is a turn of its own: the host's record of it follows (message_taken).
-        if (s.kind === 'steer') ctx.live({ type: 'message_taken', ids: [s.id] });
+        if (s.kind === 'steer') untaken.add(s.id);
         await turn(s.text ?? '', s.id);
       }
       // The clients' hub lets app-server go before app-server is let go: a client that joins while this drive ends waits

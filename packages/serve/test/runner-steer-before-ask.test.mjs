@@ -1,7 +1,7 @@
 // A person's message that reaches a runner run while its turn is in flight, a turn whose answer then asks the person
 // (ask_person, which ends pi's turn): the message is taken into the live turn, so it is the person's word on the run and
 // must reach the model. It is never left taken and unread, with the run waiting on a question the person already answered.
-// Through the real runner, its dispatch and the pi spec, the model's first answer held until the message is taken, with
+// Through the real runner, its dispatch and the pi spec, the model's first answer held until the message is queued, with
 // and without a tool host holding for the person (the browser's session does, as the console's screen-steps flow's run).
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
+import { queuedInPi } from "./runner-support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -76,7 +77,7 @@ for (const holding of [false, true]) test(`${holding ? "with a tool host holding
     const body = JSON.parse(String(init.body ?? "{}"));
     requests.push(body);
     const n = requests.length;
-    // The first answer asks the person, once the message is taken; any later one answers whatever the person said.
+    // The first answer asks the person, once the message is queued; any later one answers whatever the person said.
     if (n === 1) return (await held, ask(0, body.model, "Shall I go on?"));
     return text(n - 1, body.model, `Thanks: ${userTexts(body).at(-1) ?? ""}`);
   };
@@ -95,7 +96,7 @@ for (const holding of [false, true]) test(`${holding ? "with a tool host holding
 
   await until(() => requests.length === 1, "the turn's first model request");
   const row = await server.command(RUN, { kind: "steer", body: { text: MESSAGE } });
-  await until(async () => (await server.commands(RUN, row.id - 1)).find((one) => one.id === row.id && one.takenAt !== null), "the message's row is taken");
+  await queuedInPi(server, row.id, "the message is queued in pi", 30_000);
   release();
 
   // The run comes to rest: its end, or a park on its question.

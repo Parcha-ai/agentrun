@@ -1087,7 +1087,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // when the CLI takes it at its next step), the host hears which submissions reached the model: a steer's record is
           // written there, after the tool call it was sent during, never when it was only queued.
           const carried = [...placed.map((p) => p.id), ...(how.covers ?? [])];
-          if (carried.length) void store.whenUser(uuid).then(() => ctx.live({ type: 'message_taken', ids: carried }));
+          // The log holds it by then: a stop drops a line that is only held, and the next turn resumes without it.
+          if (carried.length) void store.whenUser(uuid).then(() => store.flush()).then(() => ctx.live({ type: 'message_taken', ids: carried }), () => undefined);
           // On a login, the request this message makes is admitted before the CLI has it (loginBooking).
           await booking?.sending();
           outstanding.add(uuid);

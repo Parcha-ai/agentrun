@@ -46,9 +46,13 @@ export const WITHDRAWN_BY_STOP = "the run was stopped before this message was ta
  *  row still untaken): the tool may already have it, so it is never run a second time. */
 export const STOPPED_WHILE_SENDING = "the run was stopped as this message was being sent: it may have started, send it again if you still want it";
 
+/** Why a message is refused by a cancel, one the run had taken or one still waiting: no answered request held it, and the run
+ *  takes no more. */
+export const UNANSWERED_AT_CANCEL = "The run was cancelled before this message was answered: send it in a new run.";
+
 /** Whether `refused` is a reason the write that ended the run in `state` gave a row it refused: its own (endedReason), or a
  *  person's message a stop withdrew (WITHDRAWN_BY_STOP). The runner says each such row on its events. */
-export const refusedByEnd = (refused: string | null, state: FinalRunState): boolean => refused === endedReason(state) || (state === "stopped" && (refused === WITHDRAWN_BY_STOP || refused === STOPPED_WHILE_SENDING));
+export const refusedByEnd = (refused: string | null, state: FinalRunState): boolean => refused === endedReason(state) || (state === "stopped" && (refused === WITHDRAWN_BY_STOP || refused === STOPPED_WHILE_SENDING || refused === UNANSWERED_AT_CANCEL));
 
 /** A runner's hold on a run: the epoch every write it makes for the run carries, until `until` (ms) unless renewed. `from`:
  *  the run's state before this claim (queued; parked: woken by a command or its wake_at; running: released, or its last

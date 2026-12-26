@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
-import { queue, stores, until } from "./runner-support.mjs";
+import { queue, queuedInPi, stores, until } from "./runner-support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -45,8 +45,8 @@ test("pi through the adapter: a steer mid-answer lets the answer finish, and the
   t.after(() => runner.close());
   await midAnswer;
   const steer = await sendCommand(opened.server, "run-1", { kind: "steer", body: { text: STEER } });
-  // The steer is placed (its row taken) while the first answer is still out.
-  await until(async () => (await opened.server.commands("run-1", steer.id - 1)).find((command) => command.id === steer.id)?.takenAt !== null, "the steer placed mid-answer");
+  // The steer is queued in pi while the first answer is still out.
+  await queuedInPi(opened.server, steer.id, "the steer queued mid-answer");
   letFinish();
   const row = await until(async () => {
     const now = await opened.server.runs.get("run-1");
