@@ -2826,7 +2826,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     };
     sourcesBy.set(from.store, noted);
     return noted;
-  });
+  }, (line) => log?.(line));
   const runReadDepsFor = (origin: string, from?: ReadSources): ViewDeps => ({ ...viewDepsFor(origin, from), recordings: (from ?? readSources).recordings, artifactFile: (from ?? readSources).artifactFile });
   const ownOriginOf = (): string => options.publicUrl ?? url;
   // The run read routes (a run's files, its browser state, its workflow graph) over the one store (run-reads-over-store):
