@@ -167,13 +167,15 @@ test('a session left above the point, opened again by a new process, is summaris
 });
 
 test('a process that ends after two long reads of a full conversation: the next one summarises, and that request holds what fits the window', { skip, timeout: 90_000 }, async (t) => {
-  // Codex writes an answer's token count once its calls are over, and the third read never is.
+  // Codex writes an answer's token count once its calls are over, and the last read never is.
   // MUTATIONS: without lostTokenCount the conversation is sent on, past the window, with no summary; driveOn without
   // journalTurn sends the summary's request with both reads whole, past the window.
-  let third;
-  const reached = new Promise((resolve) => (third = resolve));
+  // The last is the one that begins last, whichever it is: Codex sends the three together, and they run one at a time.
+  let last;
+  const reached = new Promise((resolve) => (last = resolve));
+  let begun = 0;
   let asked = false;
-  const w = world(t, { chars: 90_000, reading: (file) => (file === 3 ? (third(), new Promise(() => {})) : undefined), answer: ({ summary }) => {
+  const w = world(t, { chars: 90_000, reading: () => (++begun === 3 ? (last(), new Promise(() => {})) : undefined), answer: ({ summary }) => {
     if (summary) return [words('THE-SUMMARY')];
     if (asked) return [words('Done.')];
     asked = true;
