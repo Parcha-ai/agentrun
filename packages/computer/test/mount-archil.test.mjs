@@ -798,13 +798,13 @@ test("archilMount with view, its folder held: the server's takeover runs with bo
 		return ok(undefined);
 	};
 	const self = { id: "new", name: "new" };
-	const holders = async () => ok([self]);
+	const holders = async () => ok([{ ref: self, state: "running" }]);
 	assert.deepEqual(await archilMount({ root, mount: PANE_MOUNT, self, releaseOlder: released(), timeoutMs: 1000, takeOver, holders }), ok(undefined));
 	assert.deepEqual(asked, [{ disk: MOUNT.disk, folder: PANE_MOUNT.folder, gone: true }], "only this computer records the folder: the holder's box is gone");
 	assert.deepEqual(verbsOf(root), ["preflight", "mount", "mount", "view", "serve"], "never a revoke");
 
 	// Another computer recording the folder (a paused box, or a live pane), or a listing that fails: not gone.
-	for (const [what, listed] of [["another box", ok([self, { id: "paused", name: "paused" }])], ["a failed listing", fail("vendor", "list failed")]]) {
+	for (const [what, listed] of [["another box", ok([{ ref: self, state: "running" }, { ref: { id: "paused", name: "paused" }, state: "paused" }])], ["a failed listing", fail("vendor", "list failed")]]) {
 		const seen = [];
 		await archilMount({ root: paneRoot({ mount: HELD_PANE }), mount: PANE_MOUNT, self, releaseOlder: released(), timeoutMs: 1000, holders: async () => listed, takeOver: async ({ boxGone }) => (seen.push(await boxGone()), fail("refused", "not taken")) });
 		assert.deepEqual(seen, [false], what);
@@ -826,4 +826,54 @@ test("archilMount with view, its folder held: the server's takeover runs with bo
 	const twin = await archilMount({ root: paneRoot({ mount: HELD_PANE }), mount: PANE_MOUNT, self, releaseOlder: async () => ok({ released: [], kept: [self, { id: "twin", name: "twin" }], unproven: [] }), timeoutMs: 1000, holders, takeOver: async () => ((tookOver = true), ok(undefined)) });
 	assert.match(twin.error.message, /held, and the run has twin at this claim's same epoch/);
 	assert.equal(tookOver, false);
+});
+
+test("boxGone asks for every state: one being deleted is waited for, one that ended is deleted first and read again, and a refusal names what still stands", async () => {
+	const self = { id: "new", name: "new" };
+	const other = (state, over) => ({ ref: { id: "m-old", name: "old" }, state, ...(over ? { over } : {}) });
+	const ask = async (reads, { deleteHolder, goneWaitMs = 60 } = {}) => {
+		let read = 0;
+		const deleted = [];
+		const seen = [];
+		let mounts = 0;
+		const result = await archilMount({
+			root: paneRoot({ mount: () => ok(mounts++ === 0 ? HELD_PANE : { exitCode: 0, output: "" }) }), mount: PANE_MOUNT, self, releaseOlder: released(), timeoutMs: 1000, goneWaitMs,
+			holders: async () => {
+				const now = reads[Math.min(read++, reads.length - 1)];
+				return Array.isArray(now) ? ok([{ ref: self, state: "running" }, ...now]) : now;
+			},
+			...(deleteHolder ? { deleteHolder: async (ref) => (deleted.push(ref.id), deleteHolder()) } : {}),
+			takeOver: async ({ boxGone }) => (seen.push(await boxGone()), seen[0] ? ok(undefined) : fail("refused", "not taken")),
+		});
+		return { result, gone: seen[0], deleted, reads: read };
+	};
+	const done = async () => ok(undefined);
+
+	for (const state of ["running", "starting", "stopped", "paused"]) {
+		const { result, gone, deleted } = await ask([[other(state)]], { deleteHolder: done });
+		assert.equal(gone, false, state);
+		assert.deepEqual(deleted, [], `${state}: never deleted`);
+		assert.match(result.error.message, new RegExp(`not taken; old \\(m-old\\) reads ${state}$`));
+	}
+
+	const leaves = await ask([[other("being deleted", "deleting")], []], { deleteHolder: done });
+	assert.deepEqual([leaves.gone, leaves.result.ok, leaves.deleted, leaves.reads], [true, true, [], 2]);
+	const stays = await ask([[other("being deleted", "deleting")]], { deleteHolder: done });
+	assert.deepEqual([stays.gone, stays.deleted], [false, []]);
+	assert.match(stays.result.error.message, /old \(m-old\) reads being deleted$/);
+
+	const ended = await ask([[other("ended or failed", "ended")], []], { deleteHolder: done });
+	assert.deepEqual([ended.gone, ended.result.ok, ended.deleted], [true, true, ["m-old"]], "deleted, asked again, mounted");
+	const going = await ask([[other("ended or failed", "ended")], [other("being deleted", "deleting")], []], { deleteHolder: async () => fail("timeout", "still there") });
+	assert.deepEqual([going.gone, going.deleted], [true, ["m-old"]], "a delete under way is waited for");
+	const kept = await ask([[other("ended or failed", "ended")]], { deleteHolder: async () => fail("vendor", "delete refused") });
+	assert.deepEqual([kept.gone, kept.deleted], [false, ["m-old"]], "asked once");
+	assert.match(kept.result.error.message, /old \(m-old\) reads ended or failed, and its delete failed: delete refused$/);
+
+	// Beside one that may still run, nothing is deleted.
+	const beside = await ask([[other("ended or failed", "ended"), { ref: { id: "m-2", name: "two" }, state: "paused" }]], { deleteHolder: done });
+	assert.deepEqual([beside.gone, beside.deleted], [false, []]);
+	const unread = await ask([fail("vendor", "read failed")], { deleteHolder: done });
+	assert.equal(unread.gone, false);
+	assert.match(unread.result.error.message, /could not be read: read failed$/);
 });

@@ -1049,3 +1049,25 @@ test("create with an agent's workspace on a workspace disk (view): the helper mo
 	assert.match(refused.error.message, /held by another client, and nothing here may take it over/);
 	assert.ok(!v2.fake.rootRuns.some(({ verb }) => verb === "revoke"), "never a revoke");
 });
+
+for (const [status, opens] of [["running", false], ["paused", false], ["stopping", false], ["pending", false], ["deleting", false], ["failed", true], ["exited", true], ["deleted", true]]) {
+	test(`a folder's takeover asks for every state: its last computer ${status} ${opens ? "lets the folder go" : "keeps it"}`, async () => {
+		const PANE = { ...ARCHIL_MOUNT, folder: "agents/a1/workspace", view: true, viewToken: "tok-archil-view-ro-fedcba9876543210" };
+		let tries = 0;
+		const { vendor, provider } = await setup({}, { goneMs: 300, host: { ...QUIET.host, archil: { mount: () => (tries++ === 1 ? { exitCode: 1, output: `mount failed: ${DISK}:/agents/a1/workspace has an outstanding delegation` } : { exitCode: 0, output: "" }) } } });
+		const { view: _view, viewToken: _viewToken, ...bare } = PANE;
+		const older = made(await provider.create(archilSpec({ mount: bare, labels: runLabels("r9876543210", 1) }), { requestId: `req-${++requests}` }));
+		vendor.records.get(older.id).status = status;
+		const seen = [];
+		const next = await provider.create(archilSpec({ mount: PANE }), {
+			requestId: `req-${++requests}`,
+			archilTakeOver: async ({ boxGone }) => (seen.push(await boxGone()), seen[0] ? { ok: true, value: undefined } : { ok: false, error: { code: "refused", message: "not taken" } }),
+		});
+		assert.deepEqual(seen, [opens]);
+		assert.equal(next.ok, opens);
+		if (!opens) assert.ok(next.error.message.includes(older.id), next.error.message);
+		assert.equal(vendor.records.get(older.id)?.status ?? "deleted", opens ? "deleted" : status, "only one that ended is deleted");
+		const listed = made(await provider.list({}));
+		assert.equal(listed.some(({ ref }) => ref.id === older.id), ["running", "paused", "stopping"].includes(status), "list() answers as before");
+	});
+}
