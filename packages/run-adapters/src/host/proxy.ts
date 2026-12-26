@@ -21,7 +21,7 @@ import { CONTENT_FILTERED, type CapCut, type CapCutAgain, type NoteRequest, type
 import { type Ended, type InputRead, type InputSize, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
 import { CAP_FINAL, SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import { BROKEN_CALLS, BROKEN_CALLS_CODE, BROKEN_CALLS_MOST, brokenCallCount } from "./broken-calls.js";
-import { type BilledRequest, CACHE_WARM_MS } from "./overhead.js";
+import { type BilledRequest, CACHE_WARM_MS, sealedMemory, type SealedTally, type SealedAnswer } from "./overhead.js";
 import { textInputSize } from "./input-size.js";
 import type { FitReport } from "./fit.js";
 import { onOpenRouter, openRouterAttribution } from "./openrouter-attribution.js";
@@ -190,7 +190,10 @@ export interface ProviderPolicy {
    *  provider did not count: no `countInput`, an upstream that is not its origin (a gateway), a side or host request, or a
    *  count that failed or said none. That request's input bound when it is below the byte bound. Undefined: the body has
    *  no local count (a model whose tokenizer the policy does not have), and keeps its byte bound. Absent: never counted. */
-  countInputLocally?(body: Record<string, unknown>): Promise<number | undefined> | number | undefined;
+  countInputLocally?(body: Record<string, unknown>, sealedOf?: (content: string) => SealedAnswer | undefined, tally?: SealedTally): Promise<number | undefined> | number | undefined;
+  /** The sealed reasoning one event of an answer ends, by the event's data (`responsesSealedIn`): the proxy remembers it
+   *  with the answer's output tokens and tells `countInputLocally` of it (`sealedMemory`). Absent: never remembered. */
+  sealedIn?(data: string): string | undefined;
   /** What the session's first request would otherwise wait on (the local count's vocabulary: o200kLoad), started when
    *  the proxy starts. Never awaited and never throws: a failure is left for that request, which meets it as before. */
   prepare?(): void;
@@ -1829,10 +1832,10 @@ export async function countedInputOf(policy: ProviderPolicy, origin: string, bod
  * keeps its byte bound) when the policy has none, says none for this body, or its count throws or is not a whole number
  * of tokens. Never throws.
  */
-export async function localInputOf(policy: ProviderPolicy, body: Record<string, unknown>, say: (message: string, detail?: Record<string, unknown>) => void = () => {}): Promise<number | undefined> {
+export async function localInputOf(policy: ProviderPolicy, body: Record<string, unknown>, say: (message: string, detail?: Record<string, unknown>) => void = () => {}, sealedOf?: (content: string) => SealedAnswer | undefined, tally?: SealedTally): Promise<number | undefined> {
   if (!policy.countInputLocally) return undefined;
   try {
-    const tokens = await policy.countInputLocally(body);
+    const tokens = await policy.countInputLocally(body, sealedOf, tally);
     if (tokens === undefined) return undefined;
     if (!Number.isSafeInteger(tokens) || tokens < 0) throw new Error(`not a token count: ${String(tokens).slice(0, 40)}`);
     return tokens;
@@ -2334,6 +2337,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
    *  count, the part of it read from and written to the cache, and when it was read (`policy.inputAfter` bounds a later
    *  request by it; `policy.cachedAfter` says what of a later request its provider is expected to read from the cache). */
   const billed = new Map<string, BilledRequest>();
+  /** The sealed reasoning of the answers this proxy read, for the local count (`policy.sealedIn`). */
+  const sealed = sealedMemory();
+  /** The longest event read for its sealed reasoning, which runs past the usage window at a high effort. */
+  const SEALED_EVENT_MAX = 2 * 1024 * 1024;
   /** The most conversations kept a billed request for: the oldest is let go past it. */
   const BILLED_KEPT = 16;
   /** The session's requests on its own model this proxy admitted, numbered from 1 for the input bound's log line. */
@@ -2603,6 +2610,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let inputTokensMax = initial.inputTokensMax;
     /** What set the input bound: its bytes, the provider's count, the local count, or an earlier billed request. */
     let boundBy: "bytes" | "count" | "local" | "earlier" = "bytes";
+    /** The local count, when one was taken, whatever then set the bound: for the input bound's log line. */
+    let localCount: number | undefined;
+    /** What that count says of the body's sealed reasoning items, where it says. */
+    const tally: SealedTally = {};
     // The check's verdict, before anything of the credential's (above).
     if (admitted !== undefined && !(await admitted)) return refuse(res, 403, NOT_THE_SESSION, req);
     // The provider's credential and its headers come before the runner is asked: a request that could not be sent is
@@ -2696,8 +2707,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // A request its provider did not count (no counter, a gateway, a side or host request, a count that failed): its input
     // bound is the policy's local count (countInputLocally, its margin included) when that is below its bytes.
     if (counted === undefined && !route.free && inputTokensMax !== undefined && policy.countInputLocally) {
-      const local = await localInputOf(policy, body, say);
+      const local = await localInputOf(policy, body, say, policy.sealedIn ? sealed.of : undefined, tally);
       if (res.destroyed) return;
+      localCount = local;
       if (local !== undefined && inputTokensMax !== undefined && local < inputTokensMax) {
         inputTokensMax = local;
         boundBy = "local";
@@ -2981,6 +2993,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     };
     /** The answer's events, whole, at most a window of each: what tellEvent reads. */
     const events = eventReader(window);
+    /** The hashes of the sealed reasoning this answer ends an item with, and what reads its events for them. */
+    const made: string[] = [];
+    const sealing = policy.sealedIn ? eventReader(SEALED_EVENT_MAX) : undefined;
     /** One whole event of a successful answer: whether it is the provider's error, read by streamErrorOf as the booking
      *  reads the answer's end, so the two never disagree on an event, and whether this proxy had aborted then. And when its
      *  data came on several lines, its stops, from its data on one `data:` line (a space where the format joins with a
@@ -3198,6 +3213,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           // first output, told once (a timing mark) of a paid stream of the harness's only: an event cut across pieces,
           // mid-JSON included, is read once its last piece is here.
           if (upstream.ok) {
+            for (const event of sealing?.push(text) ?? []) {
+              const content = policy.sealedIn!(event.data.join("\n"));
+              if (content !== undefined) made.push(sealed.hash(content));
+            }
             for (const event of events.push(text)) {
               tellEvent(event);
               if (outputUntold && eventStream && !route.free && host === undefined && event.text !== undefined && outputBeganIn(event.text)) {
@@ -3370,7 +3389,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // billed, numbers only, so a session's log shows the bound never under the bill.
       if (ownIndex !== undefined && policy.inputAfter && !unread && Number.isSafeInteger(billedInput) && billedInput > 0 && inputTokensMax !== undefined) {
         const parts = Object.entries(afterParts ?? {}).filter(([, value]) => typeof value === "number" && Number.isFinite(value));
-        say(`model proxy (${policy.id}): input bound`, { request: ownIndex, bound: inputTokensMax, by: boundBy, billed: billedInput, ...Object.fromEntries(parts) });
+        // The local count of the body as sent: with a note's bytes where the request carried one, as its bound has them.
+        const noted = plainPair && inputTokensMaxWithoutNote !== undefined ? inputTokensMax - inputTokensMaxWithoutNote : 0;
+        say(`model proxy (${policy.id}): input bound`, { request: ownIndex, bound: inputTokensMax, by: boundBy, billed: billedInput, ...(localCount === undefined ? {} : { local: localCount + noted, ...tally }), ...Object.fromEntries(parts) });
       }
       // The turn's facts, from an answer that reached its client whole: its input as billed (else the request's bound, the
       // provider's or the local count), its output, and its calls (a whole JSON body's read from it whole).
@@ -3388,6 +3409,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         finished = false;
         say(`model proxy (${policy.id}): whether the answer its client left had ended could not be read; it is not kept`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
       }
+      // The sealed reasoning of an answer that ended and said its usage, a side or host request's too: whoever carries it
+      // back is billed for the same reasoning.
+      if (finished && !unread && failed === undefined && translated === undefined && refusedIn === undefined) sealed.keep(made, usage.output);
       if (measuring && finished && !unread && failed === undefined && translated === undefined && refusedIn === undefined && host === undefined && Number.isSafeInteger(billedInput) && billedInput > 0) {
         billed.delete(billedKey);
         billed.set(billedKey, { body, inputTokens: billedInput, cacheRead: usage.cacheRead, ...(usage.cacheWrite === undefined ? {} : { cacheWrite: usage.cacheWrite }), at: clock(), ...(plainPair?.body ? { clientBody: plainPair.body } : {}) });
