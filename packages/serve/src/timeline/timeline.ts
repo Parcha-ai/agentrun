@@ -18,6 +18,9 @@ export type TimelineKind =
   /** A tool call that waited for a person's approval, after its result's row (serve's tool gate). */
   | "tool_approval_requested";
 
+/** What a `phase` row says it is (`TimelineEvent.phase`). */
+export const PHASES = ["runner_claimed"] as const;
+
 /** The public `TimelineEvent` (its 13 base fields) plus the open additions, all optional. */
 export type TimelineEvent = {
   id: string;
@@ -61,6 +64,9 @@ export type TimelineEvent = {
   paused?: true;
   /** `true` on a `phase` row that is a turn's error: what a harness reported as one, on a run or sub-agent that went on. */
   turn_error?: true;
+  /** On a `phase` row, what it tells, for the ones a client needs to know without reading the summary: `runner_claimed`,
+   *  a runner took the run up. Never which runner. */
+  phase?: (typeof PHASES)[number];
   /** `true` on the `tool_result` row of a call refused before it ran (its host's mark, CALL_REFUSED: a gate's deny, a
    *  person's, a call held for an approval the run ended or stopped without): it never ran, so it never failed, though
    *  `tool_status` stays `failed` (it did not do its work). A client shows it apart from a call that ran and failed. Also
@@ -1402,7 +1408,9 @@ function createProjector(options: TimelineOptions) {
       // A step can carry a harness's own words (a notice): redacted as an answer is, before the first line is taken of it.
       // A step that is a turn's error says so: a reader of `error` rows alone would pass it by.
       const sandbox = sandboxEvent(obj(entry.data)?.sandbox);
-      if (summary) add(make("phase", conv, base, { summary: firstLine(redactText(summary)), ...(obj(entry.data)?.turnError === true ? { turn_error: true as const } : {}), ...(sandbox ? { sandbox } : {}) }));
+      // Only the row naming a claim's runner keeps a `runner` beside its words (runner/adapter-loop.ts claimedByEntry).
+      const claimed = typeof obj(entry.data)?.runner === "string";
+      if (summary) add(make("phase", conv, base, { summary: firstLine(redactText(summary)), ...(obj(entry.data)?.turnError === true ? { turn_error: true as const } : {}), ...(claimed ? { phase: PHASES[0] } : {}), ...(sandbox ? { sandbox } : {}) }));
     } else if (entry.kind === USER_SHELL) {
       // A person's command and its output, as the model's record has them: redacted by the host once more before any cut,
       // as a person's message is. Its rows are a call's pair, the person's, so a client shows it as a command that ran.

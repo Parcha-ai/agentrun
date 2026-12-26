@@ -25,7 +25,7 @@ import { watchedProcessOf, type ParentWatch } from "@parcha/agentrun-kernel/host
 import { announceCall, announcedField, announcesAt, CallIds, declaresProperty, joinsByOne, mcpServerName, MCP_SERVER, namedPerStart, nameCall, namesTooLong, NATIVE_EFFECT_KINDS, otherServer, ourTool, ownToolRefused, permissionCallId, toolNotGranted, toolsLeftOut, ungrantedTool, type AcpAnnounces } from "./calls.js";
 import { ACP_CODES } from "./facts.js";
 import { allowFileText, homePath, OWN_EFFECTS, type AcpRecipe } from "./recipe.js";
-import { restoreState, STATE_STREAM, stateDropped, StateMirror, type StateRecord } from "./state.js";
+import { restoreState, STATE_RUN_CEILING, STATE_SESSION_BUDGET, STATE_STREAM, stateDropped, StateMirror, stateRestarted, stateRunEnded, type StateRecord } from "./state.js";
 import { configDeclaring, KEPT_SERVER, nameRefused, SERVER_STREAM, type ServerRecord } from "./server-name.js";
 import { startAgent, type AgentProcess } from "./host/agent.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
@@ -236,6 +236,8 @@ export interface AcpHarnessOptions {
   beforeStart?: (command: string, start: { readonly home: string; readonly work: string; readonly signal: AbortSignal }) => Promise<void>;
   callIdWaitMs?: number;
   startMs?: number;
+  /** How many model requests the session has asked for. Absent: not known, and an agent slow to open is not started again. */
+  asked?: () => number;
   log?: (message: string, fields?: Record<string, unknown>) => void;
   /** Log each call the agent announces ("acp: the agent announced a call": its toolCallId, kind, the word at the
    *  recipe's announces.tool and the tool of ours it named), on a recipe that declares announces, and again when a later
@@ -299,6 +301,9 @@ interface Runtime {
   told?: { text?: string; whole?: true };
   /** Why its model gave the last request of its turn no whole answer, in our words (AcpProxy's `failed`). */
   unanswered?: () => string | undefined;
+  /** The context note this session was opened to get: `owed` until a prompt carries it, `sent` with it, `heard` once that
+   *  prompt ended with neither a stop nor a refusal, and gone once its history was copied after that. */
+  note?: "owed" | "sent" | "heard";
   /** A turn begins (AcpProxy's `begin`). */
   begin?: (kept?: StepTries) => void;
   /** Why a turn the agent calls complete is not (AcpProxy's `nothing`). */
@@ -398,16 +403,27 @@ async function settledWithin(running: ReadonlySet<Promise<unknown>>, ms: number)
   return Promise.race([Promise.allSettled([...running]).then(() => true as const), late]).finally(() => clearTimeout(timer));
 }
 
+/** The agent session the run opened last (SESSION_STREAM). */
+const lastSession = (state: SessionState): string | undefined => journalRecords<{ sessionId?: unknown }>(state, SESSION_STREAM).map((r) => r.data?.sessionId).filter((id): id is string => typeof id === "string").at(-1);
+
 /** The submissions a drive marked as sent to the agent (PROMPT_STREAM), with those a recovery's send carried. */
 export function sentSubmissions(state: SessionState): Set<string> {
   const ids = journalRecords<{ submission?: unknown; covers?: unknown }>(state, PROMPT_STREAM).flatMap((r) => [r.data?.submission, ...(Array.isArray(r.data?.covers) ? r.data.covers : [])]);
   return new Set(ids.filter((s): s is string => typeof s === "string"));
 }
 
+/** A step that did not answer within its time. */
+class Late extends Error {}
+
+/** The agent did not start or open its session in time. `gone`: all it ran has ended since. */
+class SlowOpening extends Error {
+  gone = false;
+}
+
 /** `promise`, or a rejection once `ms` passed. */
 function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`${what} took longer than ${ms} ms`)), ms)));
+  const late = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Late(`${what} took longer than ${ms} ms`)), ms)));
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
@@ -542,11 +558,11 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
 
   /** Mirror the agent's session store into `journal` (the caller flushes); true once taken. A failure is said and never
    *  thrown: the next point takes the mirror again, and a turn's outcome is never lost to it. */
-  const mirrorInto = (rt: Runtime, journal: NativeJournal): boolean => {
+  const mirrorInto = (rt: Runtime, journal: NativeJournal, anew = false): boolean => {
     // A HOME removed with its process holds nothing to take: read now, it would say the agent deleted its whole store.
     if (rt.wiped) return false;
     try {
-      rt.mirror.take(journal);
+      rt.mirror.take(journal, undefined, anew, rt.sessionId || undefined);
       return true;
     } catch (error) {
       log("acp: the mirror of the agent's session store failed; the next point takes it again", { error: said(error) });
@@ -934,8 +950,25 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     return { text: result.text, isError: result.isError, ...(result.images?.length ? { images: result.images } : {}) };
   };
 
-  /** Start the agent for `ctx` and open its session. */
+  /** Start the agent for `ctx` and open its session. One too slow to open is ended and started once more, as long as no
+   *  model request has been asked for: nothing was paid, and nothing it was told is lost. */
   const start = async (ctx: DriveContext, journal: NativeJournal): Promise<Runtime> => {
+    const asked = options.asked?.();
+    const nothingAsked = () => asked !== undefined && options.asked!() === asked;
+    // What a start tells the person is told once, however often it starts.
+    const told = new Set<string>();
+    const tell = (text: string) => void (told.has(text) || (told.add(text), ctx.live({ type: "notice", text })));
+    try {
+      return await startOnce(ctx, journal, tell, nothingAsked);
+    } catch (error) {
+      if (!(error instanceof SlowOpening) || !error.gone || !nothingAsked() || ctx.signal.aborted) throw error;
+      log("acp: the agent did not open in time; it is started once more", { error: error.message });
+      return await startOnce(ctx, journal, tell);
+    }
+  };
+
+  /** One start. `another`: whether a start too slow to open has another after it; absent, this is the last. */
+  const startOnce = async (ctx: DriveContext, journal: NativeJournal, tell: (text: string) => void, another?: () => boolean): Promise<Runtime> => {
     const base = normalize(options.dir);
     if (!isAbsolute(base)) throw new Error("acp: the session directory must be an absolute path");
     if (options.cwd !== undefined && !isAbsolute(options.cwd)) throw new Error("acp: the working directory must be an absolute path");
@@ -987,6 +1020,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     }
     const records = (await journal.read<StateRecord>(STATE_STREAM)).map((r) => r.data);
     restoreState(home, records);
+    // Past its budget the state gives nothing back: the agent's last session is not there to load.
+    const givenUp = stateDropped(records, lastSession(ctx.state()));
     // Our server's name (server-name.ts): under a per-start name and a recipe that lists the configs its agent reads
     // (mcpConfigs), the one the run kept, unless one of them declares a server under it; then a fresh one, kept from now
     // on, and the run is told once. Under a per-start name and no list, nothing could check a config the agent wrote
@@ -1002,7 +1037,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         await journal.flush();
         if (refusal !== undefined) {
           log("acp: a config the agent reads has the run's server name refused; this start names ours afresh", { file: refusal.file, how: refusal.how, refused: kept, name: minted });
-          ctx.live({ type: "notice", text: nameRefused(recipe.label ?? recipe.id, refusal.file, kept!, minted, refusal.how) });
+          tell(nameRefused(recipe.label ?? recipe.id, refusal.file, kept!, minted, refusal.how));
         }
       }
     }
@@ -1010,7 +1045,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     if (capped.length) {
       const words = toolsLeftOut(recipe.label ?? recipe.id, announcesAt(recipe.announces, serverName)?.prefix ?? "", capped);
       log("acp: tools left out of the agent's listing, named past its cap", { tools: capped });
-      ctx.live({ type: "notice", text: words });
+      tell(words);
     }
     const own = new Set<string>();
     // The recipe's allowFile (Goose's permission file): the tools this start lists, in the agent's own form, and nothing
@@ -1038,15 +1073,18 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       chmodSync(join(home, clean), 0o500);
       own.add(clean.split("\\").join("/"));
     }
+    for (const path of recipe.rebuilt ?? []) own.add(homePath(path)!.split("\\").join("/"));
 
     const stopped = new AbortController();
     const signal = AbortSignal.any([ctx.signal, stopped.signal]);
     const key = randomBytes(32).toString("base64url");
-    const rt = { ctx, loading: false, fresh: true, wiped: false, firstBlocks: [], calls: new CallIds(), others: new Map(), server: serverName, announces: announcesAt(recipe.announces, serverName), counted: new Set(), claimed: new Set(), ownIds: new Set(), kinds: new Map(), effects: new Map(), sessionId: "", mirror: new StateMirror(home, (recipe.state ?? []).map((p) => homePath(p)!), own, records, log, (words) => (rt.current?.ctx ?? ctx).live({ type: "notice", text: words })) } as unknown as Runtime;
+    const rt = { ctx, loading: false, fresh: true, wiped: false, firstBlocks: [], calls: new CallIds(), others: new Map(), server: serverName, announces: announcesAt(recipe.announces, serverName), counted: new Set(), claimed: new Set(), ownIds: new Set(), kinds: new Map(), effects: new Map(), sessionId: "", mirror: new StateMirror(home, (recipe.state ?? []).map((p) => homePath(p)!), own, records, log, (words) => (rt.current?.ctx ?? ctx).live({ type: "notice", text: words }), STATE_SESSION_BUDGET, STATE_RUN_CEILING, true, lastSession(ctx.state())) } as unknown as Runtime;
     const mcp = await startMcpServer({ tools: listed.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema as Record<string, unknown> })), key, log, call: (name, args, callSignal) => onMcpCall(rt, name, args, callSignal) });
     let proxy: Awaited<ReturnType<NonNullable<AcpHarnessOptions["proxy"]>>> | undefined;
     let agent: AgentProcess | undefined;
     let disposed: Promise<void> | undefined;
+    /** Whether the agent and what it started had all ended by the end of `dispose`. */
+    let ended = false;
     /** Close the proxy this start holds, once: whoever comes first (the drive's end, or a start the stop overtook). */
     const closeProxy = async () => {
       const open = proxy;
@@ -1064,7 +1102,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     rt.dispose = () =>
       (disposed ??= (async () => {
         stopped.abort(new Error("the agent's drive ended"));
-        if (agent) await Promise.race([Promise.all([agent.exited, rt.ownEnded]), sleep(EXIT_WAIT_MS)]);
+        ended = !agent || (await Promise.race([Promise.all([agent.exited, rt.ownEnded]).then(() => true), sleep(EXIT_WAIT_MS).then(() => false)]));
         // The sealed work directory is the owner's again once the agent is gone: the host can remove it, and the next
         // start empties it.
         if (rt.sealed) ownersAgain(rt.sealed.root);
@@ -1301,7 +1339,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           const named = refusalIn(`${live.stderrTail()}\n${message(error)}`);
           if (named) throw new Error(named);
           if (!live.alive() || live.connection.signal.aborted) throw new Error(`${ACP_CODES.agentExited}: the agent ended during ${what}: ${whyEnded(live, error)}`);
-          throw new Error(`acp: ${what} failed: ${agentSaid(error)}`);
+          throw new (error instanceof Late ? SlowOpening : Error)(`acp: ${what} failed: ${agentSaid(error)}`);
         });
       const init: InitializeResponse = await ask("initialize", () =>
         live.connection.agent.request("initialize", { protocolVersion: PROTOCOL_VERSION, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "agentrun", version: "1" } }),
@@ -1333,7 +1371,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         try {
           await ask("authenticate", () => live.connection.agent.request("authenticate", { methodId: recipe.authMethod! }));
         } catch (error) {
-          if (signal.aborted || !live.alive()) throw error;
+          if (signal.aborted || !live.alive() || (error instanceof SlowOpening && another?.())) throw error;
           throw new Error(`${ACP_CODES.authFailed}: ${recipe.label ?? recipe.id} refused its sign-in method ${recipe.authMethod}: ${message(error).replace(/^acp: authenticate failed: /, "")}; no session was opened`);
         }
       }
@@ -1345,17 +1383,24 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       // The session's own, then the recipe's (how it runs the agent, which the agent cannot see).
       const instructions = [options.instructions, recipe.instructions].filter((each): each is string => !!each?.trim()).join("\n\n") || undefined;
       const systemPrompt: SystemPrompt | undefined = instructions && caps.sessionCapabilities?.systemPrompt ? { mode: "append", content: [{ type: "text", text: instructions }] } : undefined;
-      const last = journalRecords<{ sessionId?: unknown }>(ctx.state(), SESSION_STREAM).map((r) => r.data?.sessionId).filter((id): id is string => typeof id === "string").at(-1);
+      const last = lastSession(ctx.state());
       /** What session/load or session/new answered: the models it lists, for one. */
       let opening: unknown;
       // The digests the session to load started with: on its first record, when it had any.
       const startedWith = journalRecords<{ sessionId?: unknown; withdrawable?: unknown }>(ctx.state(), SESSION_STREAM).find((r) => r.data?.sessionId === last)?.data?.withdrawable;
       const restart = recipe.declares.load === true && !systemPrompt && last !== undefined && withdrawnSince(Array.isArray(startedWith) ? startedWith.filter((d): d is string => typeof d === "string") : undefined, options.withdrawable);
-      if (restart) ctx.live({ type: "notice", text: SESSION_RESTARTED });
-      // A session whose store is kept no more (stateDropped) is not asked for: this process's HOME holds nothing of it, and
-      // an agent may answer the load of a session it does not have and then refuse the prompt.
-      if (recipe.declares.load && last && !restart && stateDropped(records)) log("acp: the agent's session store is kept no more; a new session starts with the conversation so far", { sessionId: last });
-      else if (recipe.declares.load && last && !restart) {
+      if (restart) tell(SESSION_RESTARTED);
+      // Never asked for: an agent may answer the load of a session it does not have, and fail at the prompt.
+      if (recipe.declares.load && last && !restart && givenUp) {
+        // A run past its ceiling was told once, when it passed it, that every message starts so.
+        if (!stateRunEnded(records)) tell(stateRestarted);
+      }
+      // Opened to get the conversation in its first prompt (SESSION_STREAM), with no copy that holds it: that
+      // prompt was cut. Another new session gets it.
+      const opens = journalRecords<{ sessionId?: unknown; note?: unknown }>(ctx.state(), SESSION_STREAM).filter((r) => r.data?.sessionId === last);
+      const unheard = opens.some((r) => r.data?.note === "owed") && !opens.some((r) => r.data?.note === "heard");
+      if (recipe.declares.load && last && !restart && !givenUp && unheard) log("acp: the agent's last session never got the conversation so far; a new one starts with it");
+      if (recipe.declares.load && last && !restart && !givenUp && !unheard) {
         // The agent's history comes back as session/update notifications before the answer: kept off the timeline.
         stillSealed();
         rt.loading = true;
@@ -1364,7 +1409,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           rt.sessionId = last;
           rt.fresh = false;
         } catch (error) {
-          if (signal.aborted || !live.alive()) throw error;
+          if (signal.aborted || !live.alive() || (error instanceof SlowOpening && another?.())) throw error;
           log("acp: the agent did not load its session; a new one starts with the conversation so far", { error: agentSaid(error) });
         } finally {
           rt.loading = false;
@@ -1390,15 +1435,18 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         const opened = await ask("session/new", () => live.connection.agent.request("session/new", { cwd: root, mcpServers: [server], ...(systemPrompt ? { systemPrompt } : {}) }));
         rt.sessionId = opened.sessionId;
         // `prompted`: its instructions go in its first prompt, so a load checks they reached its history.
-        journal.append(SESSION_STREAM, { sessionId: opened.sessionId, ...(instructions && !systemPrompt ? { prompted: true } : {}), ...(options.withdrawable ? { withdrawable: [...options.withdrawable] } : {}) });
+        const context = contextNote(ctx.state());
+        journal.append(SESSION_STREAM, { sessionId: opened.sessionId, ...(context ? { note: "owed" } : {}), ...(instructions && !systemPrompt ? { prompted: true } : {}), ...(options.withdrawable ? { withdrawable: [...options.withdrawable] } : {}) });
         mirrorInto(rt, journal);
         await journal.flush();
         if (instructions && !systemPrompt) {
           rt.firstBlocks.push(`Instructions for this session, from the host that runs you:\n\n${instructions}`);
           rt.told = { text: recipeTold, whole: true };
         }
-        const context = contextNote(ctx.state());
-        if (context) rt.firstBlocks.push(context);
+        if (context) {
+          rt.firstBlocks.push(context);
+          rt.note = "owed";
+        }
         opening = opened;
       }
       if (recipe.model !== undefined) {
@@ -1425,6 +1473,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       // A proxy's halt that ended the agent here is the start's reason: given before the start is said to have failed.
       await rt.halting;
       await rt.dispose();
+      if (error instanceof SlowOpening) error.gone = ended;
       throw error;
     }
   };
@@ -1527,6 +1576,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       // answered (below): a crash before that leaves a copy without them, and the next load gives them again.
       const telling = agent.told;
       agent.told = undefined;
+      const carries = agent.note === "owed";
+      if (carries) agent.note = "sent";
       await journal.flush();
       const prompt: ContentBlock[] = [...agent.firstBlocks.splice(0), ...body].map((text) => ({ type: "text", text }));
       let ended!: () => void;
@@ -1574,7 +1625,15 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       }
       await agent.halting;
       if (ctx.signal.aborted) throw ctx.signal.reason;
-      if (mirrorInto(agent, journal) && telling && answer !== undefined) journal.append(INSTRUCTIONS_STREAM, { sessionId: agent.sessionId, ...telling });
+      // A prompt stopped or refused may be left out of the agent's history.
+      if (carries && answer !== undefined && answer.stopReason !== "cancelled" && answer.stopReason !== "refusal") agent.note = "heard";
+      const heard = agent.note === "heard";
+      const taken = mirrorInto(agent, journal, heard);
+      if (taken && telling && answer !== undefined) journal.append(INSTRUCTIONS_STREAM, { sessionId: agent.sessionId, ...telling });
+      if (taken && heard && agent.mirror.settled) {
+        journal.append(SESSION_STREAM, { sessionId: agent.sessionId, note: "heard" });
+        agent.note = undefined;
+      }
       // Cancelled by the session's interrupt: no end is written, the turn stays open (its host settles it).
       if (interrupting) {
         await journal.flush();

@@ -1,6 +1,7 @@
 // What the adapter's tests share: the fake ACP agent as a recipe, a session on an in-memory store, and readers of what
 // the fake said it did. No binary, no model, no network beyond loopback.
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after } from 'node:test';
@@ -149,6 +150,19 @@ export async function transcript(store, key = 's1') {
 export async function toolEffects(store, name, key = 's1') {
   const state = await stateOf(store, key);
   return state.effectOrder.filter((effect) => effect.name === `tool.${name}`);
+}
+
+/** Replace `name` on node:fs (its named exports too) for the length of `t`. */
+export function patchFs(t, name, wrap) {
+  const original = fs[name];
+  fs[name] = wrap(original);
+  syncBuiltinESMExports();
+  const restore = () => {
+    fs[name] = original;
+    syncBuiltinESMExports();
+  };
+  t.after(restore);
+  return restore;
 }
 
 /** `inner` as an engine leaves it that gave the session's state up at 8 MiB: that word last in its last batch, nothing of

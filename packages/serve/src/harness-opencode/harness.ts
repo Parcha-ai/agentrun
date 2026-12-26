@@ -828,6 +828,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         let promptFailure: { error: unknown } | undefined;
         const stop = () => { void abort(current, { status: "interrupted" }); };
         signal.addEventListener("abort", stop, { once: true });
+        proxy.message();
         void live.request("POST", `/session/${sessionID}/prompt_async`, {
           messageID: id,
           agent: AGENT,

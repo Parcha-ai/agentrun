@@ -20,6 +20,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { fakeAxPage } from "../../pi-browser/test/fixtures/fake-ax-page.mjs";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { endsWith } from "./fixtures/endings.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { acpFakeTable, fauxTable } from "./fixtures/faux-table.mjs";
 import { connect as wsConnect } from "./fixtures/ws-client.mjs";
@@ -119,7 +120,7 @@ async function storeWith(t, body, launch, keys = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-browser-computer-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
-  t.after(async () => {
+  endsWith(t, async () => {
     await store.close().catch(() => {});
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
@@ -144,7 +145,7 @@ test("pi: an agent whose computer is a Browserbase browser runs: its snapshot an
     store: opened.store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => opened.store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
   });
-  t.after(() => runner.close().catch(() => {}));
+  endsWith(t, () => runner.close().catch(() => {}));
   let last;
   const row = await until(async () => {
     const now = (last = await opened.server.runs.get(RUN));
@@ -218,7 +219,7 @@ async function cliClaim(t, harness, cdpUrl, record, tools, instructions = "Snaps
       store: opened.store, name, leaseMs: 30_000, stopMarginMs: 5_000, ...options.runner, ...timing,
       createLoop: createDispatchLoop({ launchOf: (runId) => opened.store.runs.launch(runId), resolve: (id, given) => (id === harness ? createAdapterLoop((claim, run) => cliRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
     });
-    t.after(() => runner.close().catch(() => {}));
+    endsWith(t, () => runner.close().catch(() => {}));
     return runner;
   };
   const rested = async (page, ms) => {

@@ -1616,6 +1616,7 @@ export type TimelineRow = {
   paused?: true;
   refused?: true;
   turn_error?: true;
+  phase?: "runner_claimed";
   origin?: "server" | "trigger";
   source?: "user_shell";
   trigger?: {

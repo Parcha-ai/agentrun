@@ -137,6 +137,8 @@ export interface SessionMachine {
   /** The harness opens a turn: the model proxy, which refuses answer requests once it has told the harness a turn's answer
    *  stopped, admits them again (ModelProxy.openTurn). */
   openTurn?(): void;
+  /** The harness gave Codex a message in the turn it is in (ModelProxy.message). */
+  message?(): void;
   /** Given Codex's `config.toml` settings before the harness writes them, to set what the session's own options decide
    *  and the harness does not (its web search, a key reserved from callers). */
   configure?(config: Record<string, TomlValue>): void;
