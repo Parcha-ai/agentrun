@@ -1581,7 +1581,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         journal.checkpointOnClose({ signal: AbortSignal.timeout(STOP_COPY_MS), deadline: Date.now() + STOP_COPY_MS });
         const taken = mirrorInto(agent, journal) && agent.mirror.settled;
         const from = Date.now();
-        copying = Promise.race([journal.flush().then(() => taken, () => false), sleep(STOP_COPY_MS).then(() => false)]).then((kept) =>
+        let kept = false;
+        copying = settledWithin(new Set([journal.flush().then(() => void (kept = taken))]), STOP_COPY_MS).then(() =>
           log(kept ? "acp: a stopped turn did not end in time; its last copy was kept" : "acp: a stopped turn did not end in time, and its last copy was not kept", { waitedMs: ms, copyMs: Date.now() - from }),
         );
         return false;

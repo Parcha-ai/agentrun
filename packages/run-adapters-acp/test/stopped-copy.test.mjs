@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { SESSION_COPY_BEHIND } from '@parcha/agentrun-harness-acp';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { STOP_COPY_MS } from '../dist/harness.js';
 import { fakeEvents, fakeRecipe, openSession, patchFs, scratch, until } from './helpers.mjs';
 
 const test = (name, fn) => nodeTest(name, { timeout: 60_000 }, fn);
@@ -51,10 +52,22 @@ const stopped = async (t, at, earlier = []) => {
     patchFs(t, 'readFileSync', (read) => (path, ...rest) => (at.on && path === `${store}-wal` ? Buffer.alloc(64, ++salt) : read(path, ...rest)));
   }
   at.on = true;
+  // The timers of the copy's window still set once the session is closed: each would keep this process up.
+  const left = new Set();
+  const [set, clear] = [globalThis.setTimeout, globalThis.clearTimeout];
+  globalThis.setTimeout = (run, ms, ...rest) => {
+    const timer = set(run, ms, ...rest);
+    if (ms === STOP_COPY_MS) left.add(timer);
+    return timer;
+  };
+  globalThis.clearTimeout = (timer) => (left.delete(timer), clear(timer));
+  t.after(() => void ([globalThis.setTimeout, globalThis.clearTimeout] = [set, clear]));
   await session.interrupt();
   at.on = false;
   assert.equal(session.state, 'open_turn');
   await session.close();
+  assert.equal(left.size, 0, 'no timer of the window is left');
+  [globalThis.setTimeout, globalThis.clearTimeout] = [set, clear];
   const settled = await claim([]);
   await settled.session.settleOpenTurn();
   await settled.session.close();
