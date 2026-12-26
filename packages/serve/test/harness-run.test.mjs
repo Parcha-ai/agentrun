@@ -87,9 +87,7 @@ test("a run whose runner dies mid-turn after a paid request resumes on the next 
   assert.deepEqual(["run_started", "run_ended"].map((event) => lines.filter((line) => line.includes(` event=${event} `) && line.includes(`run=${runId} `)).length), [1, 1]);
 });
 
-// SKIP (follow-up #2089): a turn the server's stop lets go mid-way is claimed by the next start's runner and never goes
-// on (it reads working/idle, as turn-record.test.mjs's drain case, skipped for #2089, does). Rewritten onto the runner.
-test.skip("a run that the server stopped mid-turn goes on at the next start", { timeout: 90_000 }, async (t) => {
+test("a run that the server stopped mid-turn goes on at the next start", { timeout: 90_000 }, async (t) => {
   const data = join(await scratch(t), "agents");
   const first = await serve(t, { data, harnessTable: fauxTable(FAUX_HARNESS) });
   const go = join(await scratch(t), "go");
@@ -101,8 +99,10 @@ test.skip("a run that the server stopped mid-turn goes on at the next start", { 
   // The whole start stopped, as the CLI's stop stops it: the runner drains, then lets the run go where the next runner
   // takes it up (released, never ended), then the server.
   await first.stop();
-  const next = await serve(t, { data, harnessTable: fauxTable(FAUX_HARNESS) });
+  // Before the next start: the faux harness looks for the file once, as its session opens, and a runner that claims the
+  // run ahead of the file would hold the turn for good.
   await writeFile(go, "");
+  const next = await serve(t, { data, harnessTable: fauxTable(FAUX_HARNESS) });
   const { rows } = await follow(next.api, runId, ["completed"], { deadlineMs: 55_000 });
   assert.equal(await answer(next.api, runId), "Done after the wait.");
   assert.deepEqual(usageOf(rows), { usd: 0.006, requests: 2 }, "the request before the stop and the one after it, once each");
@@ -428,9 +428,7 @@ test("another harness's file tools name the workspace's paths relative to it: a 
   for (const root of new Set([data, realpathSync(data)])) assert.deepEqual(results.filter(([, , text]) => text.includes(root)), [], `no result names ${root}`);
 });
 
-// SKIP (follow-up #2058): the reopened run completes, but its answer reads the earlier turn's ("Answer 1.") where its own
-// turn showed none: the store's answer is the run's last model text, not the last turn's.
-test.skip("a follow-up whose turn ends showing nothing (the Claude CLI's /compact) ends the run completed, its answer that turn's own (none), without waiting for another message", { timeout: 60_000 }, async (t) => {
+test("a follow-up whose turn ends showing nothing (the Claude CLI's /compact) ends the run completed, its answer that turn's own (none), without waiting for another message", { timeout: 60_000 }, async (t) => {
   const { api } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS) });
   const runId = await started(api, "answerless", "The second turn answers nothing.");
   await follow(api, runId, ["completed"], { deadlineMs: 55_000 });
@@ -439,7 +437,7 @@ test.skip("a follow-up whose turn ends showing nothing (the Claude CLI's /compac
   // Well inside the 60 s a message-less run sat working/idle before (key-custody probe, run3/run4).
   const { rows, last } = await follow(api, runId, ["completed"], { deadlineMs: 20_000 });
   assert.equal(last.status, "completed", JSON.stringify(rows.map((r) => [r.kind, r.summary])));
-  assert.equal(await answer(api, runId), "", "the turn's own answer: it showed no text, and the earlier turn's is not its");
+  assert.equal(await answer(api, runId), null, "the turn's own answer: it showed no text, and the earlier turn's is not its");
   assert.deepEqual(usageOf(rows), { usd: 0.003, requests: 3 }, "the follow-up's request counts");
 });
 
@@ -591,14 +589,11 @@ test("a cancel of a turn that has shown nothing reads working, then cancelled: n
   assert.ok(user >= 0 && entries.slice(user + 1).some((e) => e.kind === "runner.request"), "the case: the request was admitted after the person's message (its record is in the store)");
 });
 
-// SKIP (follow-up #2058): a message to a run that completed or was stopped answers 409 not_continuable: the store does not open the run again (the case also needs a runner beside each server, startInProcessRunner)
-test.skip("pi: after a stopped turn's commentary and a follow-up answered with nothing, the run's answer is that follow-up's own (empty), never the commentary or the earlier answer, on this server and the next", { timeout: 120_000 }, async (t) => {
+test("pi: after a stopped turn's commentary and a follow-up answered with nothing, the run's answer is that follow-up's own (empty), never the commentary or the earlier answer, on this server and the next", { timeout: 120_000 }, async (t) => {
   // Review F3: commentary that came with a call is no answer, though it is the run's newest text.
   const data = join(await scratch(t), "agents");
-  const one = await startServe({ data, port: 0, faux: FAUX, drainTimeout: "5s" });
-  let closed = false;
-  t.after(() => (closed ? undefined : one.close()));
-  const api = client(one.baseUrl, one.token);
+  const one = await serve(t, { data });
+  const { api } = one;
   assert.equal((await api("POST", "/agents", agent("reread", { tools: ["read"] }))).status, 201);
   const run = await api("POST", "/agents/reread/runs", { input: { content: "Answer, reread, then compact." } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
@@ -615,11 +610,9 @@ test.skip("pi: after a stopped turn's commentary and a follow-up answered with n
   assert.equal((await api("POST", `/runs/${runId}/messages`, { content: "/compact" })).status, 202);
   await follow(api, runId, ["completed"], { deadlineMs: 55_000 });
   assert.equal(await answer(api, runId), "", "the follow-up's own answer, empty: not the stopped turn's commentary, and not the earlier answer");
-  await one.close();
-  closed = true;
-  const two = await startServe({ data, port: 0, faux: FAUX, drainTimeout: "5s" });
-  t.after(() => two.close());
-  assert.equal(await answer(client(two.baseUrl, two.token), runId), "", "and on the next server, read from the run's store");
+  await one.stop();
+  const two = await serve(t, { data });
+  assert.equal(await answer(two.api, runId), "", "and on the next server, read from the run's store");
 });
 
 test("a write that names its file by an absolute path in the workspace reads by its name there (hello.md) in the tool rows and the Saved row; a path outside the run's directory stays as given; the call's arguments are kept", { timeout: 60_000 }, async (t) => {
