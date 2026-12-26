@@ -612,6 +612,7 @@
         "Features.runs.graph",
         "Features.runs.list",
         "Features.runs.kinds",
+        "Features.messages.durable_after_message",
         "Features.messages.durable_answer",
         "Features.messages.durable_follow_up",
         "Features.messages.durable_steer",
@@ -65604,6 +65605,11 @@
                 "type": "boolean",
                 "description": "Whether a steer reaches a run of a definition with a `workflow`. Hosted false today."
               },
+              "durable_after_message": {
+                "type": "boolean",
+                "description": "Keyed messages with after_message_id (null included) support resolve_only for seven days, with no expect_mode needed.",
+                "x-agentrun-serve": "durablemessage/1"
+              },
               "durable_answer": {
                 "type": "boolean",
                 "description": "Keyed messages with expect_mode answer and question_asked_at support atomic admission and resolve_only for seven days.",
@@ -76239,7 +76245,7 @@
           },
           "resolve_only": {
             "const": true,
-            "description": "With an Idempotency-Key and expect_mode steer, expect_mode answer with question_asked_at, or follow_up_after, return the original receipt, or refuse and prevent a delayed send under this key. Seven-day recovery requires the corresponding durable_steer, durable_answer or durable_follow_up capability.",
+            "description": "With an Idempotency-Key and expect_mode steer, expect_mode answer with question_asked_at, follow_up_after, or after_message_id (null included), return the original receipt, or refuse and prevent a delayed send under this key. Seven-day recovery requires the corresponding durable_steer, durable_answer, durable_follow_up or durable_after_message capability.",
             "x-agentrun-serve": "durablesteer/1"
           },
           "expect_mode": {
