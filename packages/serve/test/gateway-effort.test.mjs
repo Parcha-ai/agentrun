@@ -98,6 +98,44 @@ for (const model of ["openrouter/particle-ai/particle-1", "team/openai/gpt-6.1-s
   });
 }
 
+test("Pi offers and sends GLM 5.4's own levels under the gateway's bare name for it", async (t) => {
+  const gw = await startFauxGateway();
+  t.after(() => gw.close());
+  withEnv(t, { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL_API_KEY: KEY("gateway"), AGENT_MODEL: "glm-5.4" }, NAMES);
+  const { api } = await serve(t, { faux: undefined });
+  const pi = (await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === "pi");
+  const levels = ["low", "high", "max"];
+  assert.deepEqual(pi.effort_levels, levels);
+  assert.deepEqual(pi.model_effort_levels["agent-model/glm-5.4"], levels);
+  assert.equal((await api("POST", "/agents", agent("glm"))).status, 201);
+  assertLevels(await byLevel(api, gw, "glm", 60_000, levels), (body) => body.reasoning?.effort, "reasoning.effort", levels);
+  const refused = await api("POST", "/agents/glm/runs", { input: { content: "Say hi." }, effort: "xhigh" });
+  assert.equal(refused.status, 422, JSON.stringify(refused.body));
+  // An agent's own level is passed on, and Pi takes the nearest level the model has.
+  for (const [thinking, sent] of [["medium", "high"], ["xhigh", "max"], ["max", "max"]]) {
+    const id = `glm-${thinking}`;
+    assert.equal((await api("POST", "/agents", agent(id, { thinking }))).status, 201);
+    const before = gw.requests.length;
+    const started = await api("POST", `/agents/${id}/runs`, { input: { content: "Say hi." } });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    await follow(api, started.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
+    const bodies = gw.requests.slice(before).filter((r) => r.method === "POST").map((r) => r.body);
+    assert.ok(bodies.length >= 1, `the agent saved on ${thinking} asked the gateway`);
+    assert.deepEqual([...new Set(bodies.map((body) => body.reasoning?.effort))], [sent], `saved ${thinking}`);
+  }
+});
+
+test("the harnesses with their own levels keep them on a gateway's GLM model", async () => {
+  const { nativeEffortLevels } = await import("../dist/native-effort.js");
+  for (const harness of ["codex", "claude-agent", "opencode"]) {
+    assert.deepEqual(nativeEffortLevels({}, harness, "agent-model/glm-5.4"), nativeEffortLevels({}, harness), harness);
+  }
+  for (const id of ["glm-5.3", "glm-5.3-flash", "glm-5.4"]) {
+    assert.deepEqual(nativeEffortLevels({}, "pi", `agent-model/${id}`), ["low", "high", "max"], id);
+    assert.equal(nativeEffortLevels({}, "pi", `agent-model/${id}`, { saved: true }), undefined, id);
+  }
+});
+
 test("Pi forwards legacy effort through the gateway even if the picker omits that level", async (t) => {
   const gw = await startFauxGateway();
   t.after(() => gw.close());
