@@ -486,6 +486,55 @@ test('no call of an interrupted sub-agent runs after a crash', { skip, timeout: 
   await b.close();
 });
 
+/** The log of `w` as a crash leaves it at the first record after which `there` holds of its rollout lines. */
+const cutWhere = async (w, there) => {
+  const records = await w.store.read('s1');
+  const lines = (n) => journalRecords(foldSession('s1', records.slice(0, n))).flatMap(({ stream, data }) => (stream.startsWith('rollout:') ? [data] : []));
+  const n = records.findIndex((_, i) => there(lines(i + 1))) + 1;
+  assert.ok(n > 0, 'the log holds it');
+  return { records: records.slice(0, n), lines: lines(n) };
+};
+const interruptedIn = (lines) => lines.some((line) => line.includes('"kind":"interrupted"'));
+
+for (const [model, replay] of [[CLASSIC, 'never'], [CLASSIC, 'safe'], [CODE, 'never']]) {
+  for (const more of [false, true]) {
+    test(`${model}, ${replay}: a restart ${more ? 'goes on with the calls of a sub-agent given new work after' : 'runs no open call of a sub-agent after'} the main thread interrupted it`, { skip, timeout: 60_000 }, async (t) => {
+      const inLog = (q) => async () => JSON.stringify(await kept(w)).includes(q);
+      const script = async (who, k) => {
+        if (who !== ROOT) return w.more ? [lookupBy(model, 'new-x'), lookupBy(model, 'new-y')] : [lookupBy(model, 'old-x'), lookupBy(model, 'old-y')];
+        if (k === 0) return [spawn('child_a')];
+        if (k === 1) return await until(() => w.ran.length > 0), await until(inLog('old-y')), [agent('interrupt_agent', { target: '/root/child_a' })];
+        if (k === 2 && more) return (w.more = true), [agent('followup_task', { target: '/root/child_a', message: 'go on' })];
+        return new Promise(() => {});
+      };
+      const w = world(t, model, script, { replay, call: (_args, { signal }) => new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason), { once: true })) });
+      const stop = new AbortController();
+      const a = await w.open_(stop.signal);
+      await a.send('go');
+      await until(more ? inLog('new-y') : async () => (await kept(w)).some((item) => item?.type === 'turn_aborted'));
+      const { records, lines } = await cutWhere(w, more ? (all) => all.some((line) => line.includes('new-y')) : interruptedIn);
+      stop.abort();
+      await a.turnEnd().catch(() => undefined);
+      await a.close();
+      assert.ok(interruptedIn(lines));
+      if (!more) assert.ok(!lines.some((line) => line.includes('"turn_aborted"')), 'the main thread says it before the sub-agent does');
+
+      const b = world(t, model, async () => [words('done')], { replay });
+      await (await b.store.open('s1')).append(records);
+      const again = await b.open_();
+      await again.recover();
+      assert.equal((await again.turnEnd()).status, 'completed');
+      await again.close();
+      assert.ok(!b.ran.some((q) => q.startsWith('old')), 'none of the interrupted work');
+      if (model === CLASSIC) {
+        assert.equal(b.ran.includes('new-y'), more);
+        const answered = (await kept(b)).filter((item) => item?.type === 'function_call_output' && /agentrun: (not run|stopped)/.test(JSON.stringify(item.output)));
+        assert.equal(answered.length, more ? 0 : 2);
+      }
+    });
+  }
+}
+
 test("a sub-agent's web search is kept as it ends, while an earlier one is still being written", { skip, timeout: 60_000 }, async (t) => {
   let release;
   const held = new Promise((resolve) => (release = resolve));
