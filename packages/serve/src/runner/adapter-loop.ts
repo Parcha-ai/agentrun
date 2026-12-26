@@ -4222,6 +4222,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               turn = record ? cliSteerAnswered(session!, steered) : turnOfRequest(harness, root, steered);
               continue;
             }
+            // A turn its session still has open (AdapterSession.owedTurn): the run's end is that turn's, never this one's.
+            // Before anything is asked of the model again: its answer may be on its way.
+            const owed = cut ? undefined : session?.owedTurn?.();
+            if (owed) {
+              turn = owed;
+              continue;
+            }
             // A turn that ended of the model's own accord with no answer (saidNothing: no text after its last call) is none to
             // end on. The model is asked once to go on, in the same session (sendContinue): the turn is over, so every call it
             // made has its result in the history the continue is read with. Only on such a natural stop: not once the run
