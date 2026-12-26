@@ -6221,7 +6221,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     reason: {
       enum: [...FAILURE_CAUSES],
-      description: "On the `error` row of the turn a coding agent's run failed in (every harness but pi, whose row is its model's own answer): the class of its failure, the one the run's own error carries as `details.reason`, so a client can word the row without reading the harness's own words in it. Absent on every other row, on an error the run went on from, and on a run an earlier version ended.",
+      description: "On the `error` row of the turn a coding agent's run failed in (every harness but pi, whose row is its model's own answer): the class of its failure, the one the run's own error carries as `details.reason`, so a client can word the row without reading the harness's own words in it. Absent on every other row, on an error the run went on from, on a run whose error has a code or a reason of its own instead (`moderated`, `spend_cap_reached`, `output_limit`), and on a run an earlier version ended.",
       "x-agentrun-serve": "errorrowreason/1",
     },
     turn_error: {
