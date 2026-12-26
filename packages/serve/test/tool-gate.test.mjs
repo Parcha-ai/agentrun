@@ -15,7 +15,9 @@ import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { asksByDefault, hostToolNames } from "../dist/tool-list.js";
+import { journalEntries } from "../dist/runner/journal-reader.js";
 import { BOX_WORK } from "../dist/place.js";
 import { deniedText } from "../dist/tool-gate.js";
 import { liveSettings, resolveOnBuiltin, runnerGate } from "./gate-support.mjs";
@@ -1083,35 +1085,56 @@ test.skip("a stop or a cancel that lands after an answer, before the run's proce
   assert.deepEqual(await dialled(), [], "no call ran");
 });
 
-test("a stop or a cancel cuts an approved call in flight: the tool sees the abort (monid is asked to stop the run), its result never reaches the model, and the row says withdrawn", { timeout: 150_000, skip: "MONEY: waits on the runner cutting an approved paid call in flight on a stop and booking it exactly once (gate-reds-1)" }, async (t) => {
+test("a stop or a cancel cuts an approved paid call in flight: monid is asked once to stop the run, its result never reaches the model, it is booked once, and the row says withdrawn", { timeout: 150_000 }, async (t) => {
   const log = join(await scratch(t), "monid-calls.jsonl");
   withEnv(t, { MONID_API_KEY: MONID_KEY, AGENTRUN_TEST_FAUX_MONID_CALLS: log });
   const server = await serve(t, { accounts: true, openSetup: true, fauxMonid: fixture("faux-monid.mjs") });
   const answer = await owner(server);
   const { api } = server;
   const calls = async () => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
-  for (const [end, said] of [["stop", "stopped"], ["cancel", "cancelled"]]) {
-    // A monid endpoint asks by default: the call parks; monid's /slow then runs until its caller stops it.
-    assert.equal((await retried(api)("POST", "/agents",agent(`slow-${end}`, { tools: ["monid:faux/slow"] }))).status, 201);
-    const runId = (await retried(api)("POST", `/agents/slow-${end}/runs`, { input: { content: "Run monid's /slow." } })).body.run_id;
+  for (const [end, said, decision] of [["stop", "stopped", "withdrawn"], ["cancel", "cancelled", "canceled"]]) {
+    // A monid endpoint asks by default: the call parks; monid's /used then runs until its caller stops it, and bills what it used.
+    assert.equal((await retried(api)("POST", "/agents", agent(`used-${end}`, { tools: ["monid:faux/used"] }))).status, 201);
+    const runId = (await retried(api)("POST", `/agents/used-${end}/runs`, { input: { content: "Run monid's /used." } })).body.run_id;
     const { view } = await parked(api, runId);
     const before = (await calls()).length;
     assert.equal((await answer(runId, view.pending.id, { decision: "allow" })).status, 204);
     // The approved call is in flight: monid's run started, and it runs until stopped.
-    for (const until = Date.now() + 30_000; !(await calls()).slice(before).some((call) => call.path === "/v1/run"); await sleep(50)) assert.ok(Date.now() < until, `${end}: the approved call is in flight`);
+    for (const until = Date.now() + 30_000; !(await calls()).slice(before).some((call) => call.method === "POST" && call.path === "/v1/run" && call.endpoint === "/used"); await sleep(50)) assert.ok(Date.now() < until, `${end}: the approved call is in flight`);
     if (end === "stop") assert.equal((await api("POST", `/runs/${runId}/stop`, {})).body.stopped, true);
-    else {
-      assert.equal((await api("POST", `/runs/${runId}/cancel`)).status, 202);
-      // The cancel overrode an answer the run's process was acting on, and waited for its gate to cut that call.
-      assert.deepEqual(JSON.parse(await readFile(join(runDir(server.data, runId), "serve.json"), "utf8")).cancel_waits_for, [view.pending.id], "the cancel says it waits for the approved call to be cut");
+    else assert.equal((await api("POST", `/runs/${runId}/cancel`)).status, 202);
+    // Wait for the run to rest on the store: no fixed sleep decides the result.
+    let runRow;
+    for (const until = Date.now() + 30_000; ; await sleep(50)) {
+      runRow = await server.store.runs.get(runId);
+      if (runRow && runRow.state === "stopped" && runRow.runner === null) break;
+      assert.ok(Date.now() < until, `${end}: run never rested stopped: ${JSON.stringify(runRow)}`);
     }
-    for (const until = Date.now() + 15_000; !(await calls()).slice(before).some((call) => /^\/v1\/runs\/[^/]+\/stop$/.test(call.path)); await sleep(50)) assert.ok(Date.now() < until, `${end}: the tool saw the abort, and monid was asked to stop the run`);
-    await sleep(2_000);
+    assert.deepEqual([runRow.state, runRow.outcome], ["stopped", said], `${end}: run ended ${said}`);
+    const endedView = (await api("GET", `/runs/${runId}`)).body;
+    assert.deepEqual(
+      [endedView.status, endedView.state, endedView.pending],
+      end === "stop" ? ["input_required", "idle", { kind: "stopped" }] : ["cancelled", "idle", null],
+      `${end}: API view matches ${said}`,
+    );
+    const runCalls = (await calls()).slice(before);
+    assert.equal(runCalls.filter((call) => call.method === "POST" && call.path === "/v1/run" && call.endpoint === "/used").length, 1, `${end}: monid /v1/run called once`);
+    assert.equal(runCalls.filter((call) => call.method === "POST" && /^\/v1\/runs\/[^/]+\/stop$/.test(call.path)).length, 1, `${end}: monid asked once to stop its run: ${JSON.stringify(runCalls)}`);
+    const entries = await journalEntries(server.store.readJournal(runId), BACKGROUND_CONTEXT);
+    const answers = entries.filter((entry) => entry.kind === "agentrun.answer").map((entry) => entry.data);
+    assert.deepEqual(answers.map((a) => [a.decision, a.superseded?.decision ?? null]), [["allow", null], [decision, "allow"]], `${end}: answer superseded: ${JSON.stringify(answers)}`);
+    const modelTurns = entries.filter((entry) => entry.kind === "pi.assistant");
+    assert.equal(modelTurns.length, 1, `${end}: no new model turn started`);
+    const paidHolds = entries.filter((entry) => entry.kind === "runner.request" && String(entry.data?.model ?? "").startsWith("paid:"));
+    assert.equal(paidHolds.length, 1, `${end}: one paid hold: ${JSON.stringify(entries.filter((e) => e.kind.startsWith("runner.")).map((e) => [e.kind, e.data]))}`);
+    const paidCloses = entries.filter((entry) => entry.kind === "runner.turn" && entry.conversationId === paidHolds[0].conversationId && entry.data?.turn === paidHolds[0].data.turn);
+    assert.equal(paidCloses.length, 1, `${end}: exactly one close of the paid hold: ${JSON.stringify(entries.filter((e) => e.kind.startsWith("runner.")).map((e) => [e.kind, e.data]))}`);
+    assert.equal(paidCloses[0].data.usd, 0.001, `${end}: booked at what monid says it used before the stop`);
     const rows = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
     assert.equal(rows.filter((row) => row.kind === "user_message").length, 1, `${end}: no resume turn`);
     assert.deepEqual(resumeRows(rows), [], `${end}: no resume`);
     assert.ok(!rows.some((row) => row.kind === "final_answer" && row.text === "Ran."), `${end}: the result never reached the model`);
-    assert.match(rows.find((row) => row.kind === "tool_approval_requested").summary, new RegExp(`^Withdrawn when the run was ${said}`), end);
+    assert.match(rows.find((row) => row.kind === "tool_approval_requested")?.summary ?? "", new RegExp(`^Withdrawn when the run was ${said}`), end);
   }
 });
 
