@@ -1129,3 +1129,21 @@ test("a computer call in words, as the run page and a movie's caption say it: th
   ]);
   assert.equal(callWords(call({ method: "ui.act", steps: [{ do: "nav", nav: "back" }, { do: "press", error: "stale" }] })), "Went back, could not press an element");
 });
+
+test("a command at work says so, and says what it ran once its result is in or it was cut off", () => {
+  const summaryOf = (rows) => rows.filter((r) => r.kind === "tool_use").map((r) => r.summary);
+  const asked = assistant([call("a", "bash", { command: "npm test" }), call("b", "codemode", { code: "1" }), call("c", "bash", { command: "make" }), call("d", "read", { path: "x" })], 0);
+  assert.deepEqual(summaryOf(timelineOf([asked])), ["Running `npm test`", "Running a script", "Running `make`", "Read x"]);
+  const ended = [asked, result("a", "bash", "ok", 60), result("b", "codemode", "2", 61)];
+  assert.deepEqual(summaryOf(timelineOf(ended)), ["Ran `npm test`", "Ran a script", "Running `make`", "Read x"]);
+  const settled = timelineOf(ended, { settled: true });
+  assert.deepEqual(summaryOf(settled), ["Ran `npm test`", "Ran a script", "Ran `make`", "Read x"]);
+  assert.equal(settled.find((r) => r.interrupted)?.summary, "Ran `make` interrupted");
+
+  // Live, a client that keeps the rows it was given gets the call's row again with its new words, under the same id.
+  const reducer = timelineReducer({ conversationId: 1 });
+  const first = reducer.apply([{ type: "message_end", entry: asked }]).rows.find((r) => r.tool_use_id === "c");
+  assert.equal(first.summary, "Running `make`");
+  const then = reducer.apply([{ type: "tool_execution_end", toolCallId: "c", toolName: "bash" }]).rows;
+  assert.deepEqual(then.filter((r) => r.tool_use_id === "c").map((r) => [r.kind, r.id === first.id, r.summary]), [["tool_use", true, "Ran `make`"], ["tool_result", false, "Ran `make` interrupted"]]);
+});
