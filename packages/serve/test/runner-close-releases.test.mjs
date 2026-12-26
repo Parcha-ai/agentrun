@@ -17,10 +17,11 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { EPOCH_LABEL, RUN_LABEL, readBackOf } from "@parcha/agentrun-computer";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { endsWith } from "./fixtures/endings.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
+import { storeOn } from "./store-helpers.mjs";
 
-const { openSqliteStore } = await import("../dist/store/index.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
@@ -91,17 +92,17 @@ function stderrLines(t) {
 /** The lines of `said` that call a browser charge uncounted. */
 const uncountedOf = (said) => said.filter((line) => line.includes("browser_spend_uncounted"));
 
-/** A new data directory with a server and a runner store on it, closed and removed after the test. */
+/** A store of the tests' helpers (a file, or on Postgres a schema) on the wall clock, closed as the test ends, before
+ *  what was given to end earlier. `file` is the place of an earlier one, for another process's store on it. */
+const storeAt = (t, options = {}) => storeOn({ after: (step) => endsWith(t, step) }, { clock: { get now() { return Date.now(); } }, ...options });
+
+/** A new data directory, and a server's and a runner's store on one place (`file`), gone after the test. */
 async function stores(t, prefix) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), prefix));
-  const server = await openSqliteStore({ dataDir: dir, role: "server" });
-  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
-  t.after(async () => {
-    await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
-  });
-  return { dir, server, store };
+  endsWith(t, () => rmSync(dir, { recursive: true, force: true }));
+  const { store: server, file } = await storeAt(t);
+  const { store } = await storeAt(t, { file, role: "runner" });
+  return { dir, file, server, store };
 }
 
 /** The run's journal records as they stand, read as the server reads them. */
@@ -197,7 +198,7 @@ async function piRun(t, prefix, { runnerOptions = {}, launch = {}, env = {}, ori
       store: journaled, name, ...TIMING, ...runnerOptions,
       createLoop: loopOf(name, createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (harness, given) => (harness === "pi" ? createAdapterLoop((claim, run) => launchFor(given, run, claim)) : undefined) })),
     });
-    t.after(() => runner.close().catch(() => {}));
+    endsWith(t, () => runner.close().catch(() => {}));
     return runner;
   };
   const runner = start("runner-a");
@@ -599,7 +600,7 @@ function fauxDesktops(faux) {
 /** A claude-agent run (the faux harness) on a priced faux desktop, held in its turn after its first request, under a
  *  runner of `runnerOptions`; `hooks` makes the spec's beforeRelease from the one it built (the computer's settle). */
 async function cliRun(t, prefix, { runnerOptions = {}, hooks = (registered) => registered } = {}) {
-  const { dir, server, store } = await stores(t, prefix);
+  const { dir, file, server, store } = await stores(t, prefix);
   const gw = await startFauxGateway();
   t.after(() => gw.close());
   // The turn's first request, then a hold with no request open (writing `<at>.held`) until `<at>` exists: never, here.
@@ -621,9 +622,9 @@ async function cliRun(t, prefix, { runnerOptions = {}, hooks = (registered) => r
     store, name: "runner-a", ...TIMING, ...runnerOptions,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "claude-agent" ? createAdapterLoop((claim, run) => specOf(claim, run, given)) : undefined) }),
   });
-  t.after(() => runner.close().catch(() => {}));
+  endsWith(t, () => runner.close().catch(() => {}));
   await until(() => existsSync(`${at}.held`), "the turn holds after its first request");
-  return { dir, server, runner };
+  return { file, server, runner };
 }
 
 test("claude-agent (faux harness): a runner's graceful close books the run's priced computer's last stretch before close() resolves, every hold settled, with no beforeRelease refused", { timeout: 120_000 }, async (t) => {
@@ -698,9 +699,9 @@ test("a release that takes just under a provider's cleanup bound is awaited, und
   assert.deepEqual(cutsOf(records), [], "nothing was cut");
 });
 
-/** A runner on `dir`'s store that claims what it can and records each claim, its loops ending at their stop. */
-async function bystander(t, dir, name) {
-  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+/** A runner of its own store on `file` that claims what it can and records each claim, its loops ending at their stop. */
+async function bystander(t, file, name) {
+  const { store } = await storeAt(t, { file, role: "runner" });
   const claims = [];
   const runner = startRunner({
     store, name, ...TIMING, leaseMs: 4_000, renewEveryMs: 500, stopMarginMs: 1_000,
@@ -711,10 +712,7 @@ async function bystander(t, dir, name) {
       return { start: async (claim) => (claims.push({ runId: claim.runId, at: Date.now() }), ended), command: async () => ({ taken: true }), stop: async () => end({ state: "interrupted" }) };
     },
   });
-  t.after(async () => {
-    await runner.close().catch(() => {});
-    await store.close().catch(() => {});
-  });
+  endsWith(t, () => runner.close().catch(() => {}));
   return { runner, claims };
 }
 
@@ -835,8 +833,8 @@ test("the close's window runs from its start: a drain, then a release that never
   // The window keeps the release's margin after the cut (longer than the stop's), for the cut's booking.
   const windowMs = releaseBy + Math.max(window.stopMarginMs, RELEASE_MARGIN_MS);
   assert.equal(runnerStopBy(0, window.drainMs, window.leaseMs, window.stopMarginMs, CLEANUP_MS, RELEASE_MARGIN_MS), windowMs);
-  const { dir, server, runner } = await cliRun(t, "runner-close-window-", { runnerOptions: window, hooks: (registered) => [...registered, () => new Promise(() => {})] });
-  const other = await bystander(t, dir, "runner-b");
+  const { file, server, runner } = await cliRun(t, "runner-close-window-", { runnerOptions: window, hooks: (registered) => [...registered, () => new Promise(() => {})] });
+  const other = await bystander(t, file, "runner-b");
 
   const began = Date.now();
   await runner.close();
