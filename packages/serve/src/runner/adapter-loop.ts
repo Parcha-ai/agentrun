@@ -5066,7 +5066,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // patch clears its runner), and a message sent the moment the run reads ended reopens it onto a new session on the
     // same thread, never beside this one still closing. Closed before the end's patch and its late stop are read, so a
     // stop that comes while it closes is this end's; what its close writes (a turn it halts) lands above the end.
-    if (cliRecord) await closeCliSession();
+    if (cliRecord) {
+      await closeCliSession();
+      // The last words of a turn a stop cut may still wait behind an earlier write of the record: the end goes after them.
+      // Bounded as a stop's settle is, and over with the Session: past that the end is asked for without them.
+      const { race, timer } = settleRace(Promise.race([cliRecord.written(), on.closed.catch(() => undefined)]), specNow?.stopSettleMs ?? STOP_SETTLE_MS);
+      await race;
+      clearTimeout(timer);
+    }
     // Each computer's time booked up to now, the project capture's and the checkout's and session's close included,
     // before the end's patch reads the cost (releaseHost's `end` left it owed).
     await settleHost(on);
