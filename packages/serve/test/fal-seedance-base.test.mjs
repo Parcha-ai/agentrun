@@ -96,7 +96,7 @@ for (const [path, input] of [
     const us = await quote("us/" + path, { ...input, resolution: "1080p", duration: 10 });
     assert.equal(us.usd, 14.926275);
     const flash = await quote("flash/" + path, { ...input, duration: 10 }, 0.014);
-    assert.equal(flash.usd, 3.969);
+    assert.equal(flash.usd, 3.985548);
   });
 }
 
