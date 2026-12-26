@@ -676,6 +676,34 @@ test("a desktop's end while its connection is dead, with no loss found yet: char
   assert.deepEqual([...new Set(seen.released)], ["c1"]);
 });
 
+test("a desktop its provider says stopped is given up at the first try and deleted at once, charged once up to its last answer", async (t) => {
+  const { seen, answer, call, pass, machine, asked, booked } = await desktop(t);
+  pass(10_000);
+  assert.equal((await call(...SHOT)).ok, true);
+  pass(5_000);
+  machine.connect = err("gone", { standing: "stopped" });
+  machine.cut();
+  assert.equal((await call(...SHOT)).error.code, "gone");
+  assert.equal(asked().length, 1);
+  await until(() => seen.released.length === 1);
+  await answer.settle();
+  await assert.rejects(answer.release(), /the final sync failed/);
+  assert.deepEqual([[...new Set(seen.released)], seen.hows[0], seen.created], [["c1"], "delete", ["c1"]]);
+  assert.deepEqual(await booked(), { c1: 10_000 });
+});
+
+test("a desktop that is another's is lost to the run and never deleted, at once or at the run's end", async (t) => {
+  const { seen, answer, call, machine } = await desktop(t);
+  assert.equal((await call(...SHOT)).ok, true);
+  machine.connect = err("refused", { standing: "other" });
+  machine.cut();
+  assert.equal((await call(...SHOT)).error.code, "gone");
+  await pause(60);
+  await answer.settle();
+  await assert.rejects(answer.release(), /the final sync failed/);
+  assert.deepEqual([seen.released, seen.created], [[], ["c1"]]);
+});
+
 test("a stop ends a desktop's wait at once", async (t) => {
   const stop = new AbortController();
   const { answer, call, machine } = await desktop(t, { signal: stop.signal, reconnect: { ...BOUNDS, withinMs: 3_000 } });
