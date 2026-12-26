@@ -49,6 +49,9 @@ test("one turn with one call of our tool: Muse asks by the call's id, the tie al
     assert.equal(step.body.store, false);
     assert.deepEqual(step.body.tools.map((ns) => [ns.type, ns.tools.map((tool) => tool.name)]), [['namespace', ['echo']]], 'our tools alone');
     assert.match(step.body.tools[0].name, /^mcp__ar[0-9a-f]{6}$/, "this start's own server name");
+    const told = JSON.stringify(step.body.input);
+    assert.doesNotMatch(told, /<skill-catalog>|<skill id=/, 'its bundled skills are not listed: no tool here loads one');
+    assert.match(told, /system-reminder source=\\"built-in\\"/, 'its built-in rules are still told');
   }
   assert.equal(booked.length, 2, 'each step booked');
 });
@@ -509,8 +512,9 @@ async function longConversation(t, { summary, messages, reload = [] }) {
   t.after(() => origin.close());
   const sessionsDir = join(scratch(), 'sessions');
   let store;
+  // The window is the size at which Muse sums up after the messages these rows name: it goes with what Muse tells its model first.
   const open = async () => {
-    const adapter = museAdapter({ binary: MUSE, model: 'muse-spark-1.3', contextLimit: 60_000, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: () => 0.01, sessionsDir, env: HOST_ENV });
+    const adapter = museAdapter({ binary: MUSE, model: 'muse-spark-1.3', contextLimit: 53_300, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: () => 0.01, sessionsDir, env: HOST_ENV });
     const opened = await openSession(t, undefined, { adapter, ...(store ? { store } : {}), tools: [{ ...ECHO, call: async () => ({ text: 'ECHO' }) }], gate: async () => 'allow' });
     store = opened.store;
     return opened.session;
