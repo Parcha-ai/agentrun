@@ -1496,7 +1496,9 @@ for (const [id, cloud] of Object.entries(CLOUD_BROWSERS)) {
 		const recoverMs = Date.now() - lostAt;
 		assert.equal(b.ok, false, "the lost create");
 		const waited = asked.reduce((sum, ms) => sum + ms, 0);
-		assert.ok(waited <= cleanupMs / 2, `B waited ${waited} ms in all (${asked.join(", ")}), within half its ${cleanupMs} ms bound`);
+		// A timer can end up to 1 ms early by Date.now(), and the next wait asks for that millisecond again: 1 ms for each wait after the first.
+		const early = asked.length - 1;
+		assert.ok(waited <= cleanupMs / 2 + early, `B waited ${waited} ms in all (${asked.join(", ")}), within half its ${cleanupMs} ms bound and ${early} ms for early timers`);
 		assert.ok(recoverMs < cleanupMs + 900, `B's recovery answered in ${recoverMs} ms, within its ${cleanupMs} ms bound`);
 	});
 }

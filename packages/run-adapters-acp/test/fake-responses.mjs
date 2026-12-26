@@ -1,6 +1,7 @@
 // A scripted OpenAI Responses origin on plain-http loopback, as Muse Code's proxy forwards to one: it records every
-// request (method, path, headers, body) and answers each `POST /v1/responses` with a stream of the script's next step,
-// shaped as the Responses API streams one. No real model, no spend. The default script reads the request:
+// request (method, path, headers, body), but not one outside /v1/ without a credential, and answers each
+// `POST /v1/responses` with a stream of the script's next step, shaped as the Responses API streams one. No real model,
+// no spend. The default script reads the request:
 //   - a function_call_output last in its input        -> text "TOOL_RESULT_SEEN: <its first 80 characters>"
 //   - "CALL_ECHO" in its last user message             -> a call of the offered tool whose name ends in "echo",
 //                                                         named `<namespace>.<tool>` as Muse's model names it
@@ -65,6 +66,9 @@ export async function fakeResponses({ step = defaultStep, usage: usageOf = { inp
     req.on('end', async () => {
       let body = {};
       try { body = raw ? JSON.parse(raw) : {}; } catch { /* kept raw */ }
+      // A request outside the API's paths that carries no credential is not the proxy's, so it is not counted. One that
+      // carries one is: a test sees what the proxy should not have forwarded.
+      if (!req.url?.startsWith('/v1/') && req.headers.authorization === undefined) { res.writeHead(404); res.end(); return; }
       requests.push({ method: req.method, path: req.url, headers: { ...req.headers }, body, raw });
       if (req.method !== 'POST' || req.url !== '/v1/responses') { res.writeHead(404, { 'content-type': 'application/json' }); res.end('{}'); return; }
       const id = String(++n).padStart(3, '0');
