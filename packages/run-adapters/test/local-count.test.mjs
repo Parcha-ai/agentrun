@@ -367,15 +367,22 @@ test("two conversations through one proxy: each sealed item counts at its own an
   }
 });
 
-test("a sealed item counts at its bytes after a proxy restart, and from an answer that was broken off", async (t) => {
+test("a sealed item counts at its bytes after a proxy restart", async (t) => {
   const first = await sealedSession(t);
-  const [kept, lost] = [reasoningItem(sealedText(), 1), reasoningItem(sealedText(), 2)];
-  await first.answer([user], [kept], 300);
-  await first.answer([user], [lost], 300, undefined, { broken: true });
-  assert.equal(await first.held([user, kept]), await unsealed([user, kept]) + 300);
-  assert.equal(await first.held([user, lost]), await unsealed([user, lost]) + 4_000);
+  const item = reasoningItem(sealedText(), 1);
+  await first.answer([user], [item], 300);
+  assert.equal(await first.held([user, item]), await unsealed([user, item]) + 300);
   const restarted = await sealedSession(t);
-  assert.equal(await restarted.held([user, kept]), await unsealed([user, kept]) + 4_000);
+  assert.equal(await restarted.held([user, item]), await unsealed([user, item]) + 4_000);
+});
+
+test("a sealed item from an answer broken off before its end counts at its bytes", async (t) => {
+  const { answer, held } = await sealedSession(t);
+  const [kept, lost] = [reasoningItem(sealedText(), 1), reasoningItem(sealedText(), 2)];
+  await answer([user], [kept], 300);
+  await answer([user], [lost], 300, undefined, { broken: true });
+  assert.equal(await held([user, kept]), await unsealed([user, kept]) + 300);
+  assert.equal(await held([user, lost]), await unsealed([user, lost]) + 4_000);
 });
 
 test("a sealed item still counts at its answer's output when the tool list changes in between", async (t) => {
