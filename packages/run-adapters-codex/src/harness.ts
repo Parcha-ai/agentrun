@@ -191,6 +191,11 @@ export interface CodexHarnessOptions {
    * inbox.
    */
   attach?: AttachPoint;
+  /** Whether the steer of this submission id waits for the model's answer in flight to end. Codex stops the request it is
+   *  streaming when a `turn/steer` comes, and asks again: right for a person, who wants to be heard now, and not for
+   *  words nobody waits on. One that waits goes in once that answer ended and a call holds the turn: while the call runs, or
+   *  before its result goes back. With none, it is a turn of its own at the turn's end. Default: none waits. */
+  waits?(id: string): boolean;
   /** Called once each session turn's end is in the log (a drive that holds after it runs on). */
   onTurnEnd?: () => void;
 }
@@ -315,6 +320,9 @@ export const CODEX_IDLE_GRACE_MS = 30_000;
 const OUT_ITEMS = new Set(['commandExecution', 'fileChange', 'mcpToolCall']);
 /** How many of Codex's last notifications a quiet turn's line names (their methods and times only). */
 const IDLE_RECENT = 8;
+/** The longest a tool's result waits for the answer that made its call to end, with a steer that waits for that end
+ *  (`CodexHarnessOptions.waits`): the end usually follows its last call at once. */
+const ANSWER_END_MS = 1_000;
 /** Re-attaches after a lost link within one invocation (the session factory has its own bound too). */
 const MAX_RELINKS = 3;
 /** How often one turn rebuilds a drive whose app-server died mid-drive (`Restart`), as a run's runner resumes a run whose
@@ -1101,6 +1109,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       const recent: { method: string; at: number }[] = [];
       let requestsOut = 0;
       let modelOut = 0;
+      /** The main thread's requests out: while there is one, a steer that waits is held (`options.waits`). */
+      let ownOut = 0;
+      /** Told as the main thread's last request out ends. */
+      const answerEnds = new Set<() => void>();
       const itemsOut = new Map<string, string>();
       let idleTimer: unknown;
       const heard = (method: string) => {
@@ -1108,6 +1120,17 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         recent.push({ method, at: lastHeard });
         if (recent.length > IDLE_RECENT) recent.shift();
       };
+      /** The end of the main thread's requests out, at most ANSWER_END_MS on. */
+      const answerEnd = () =>
+        new Promise<void>((resolve) => {
+          const done = () => {
+            answerEnds.delete(done);
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(done, ANSWER_END_MS);
+          answerEnds.add(done);
+        });
       const workOut = () => requestsOut > 0 || modelOut > 0 || itemsOut.size > 0 || code.withHost();
       const idleStop = () => {
         if (idleTimer !== undefined) idleClock.clearTimeout(idleTimer);
@@ -1147,9 +1170,12 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (n.method === 'item/started') itemsOut.set(item.id, String(item.type));
         else if (n.method === 'item/completed') itemsOut.delete(item.id);
       };
-      machine.onModelInflight?.((open) => {
+      machine.onModelInflight?.((open, own) => {
         heard(open > modelOut ? 'model request' : 'model answer end');
         modelOut = open;
+        const ended = ownOut > 0 && own === 0;
+        ownOut = own;
+        if (ended) for (const told of [...answerEnds]) told();
       });
 
       /**
@@ -1635,7 +1661,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           case 'item/tool/call': {
             mainCalls += 1;
             const answered = await hostCall(p, mainLane).finally(() => (mainCalls -= 1));
-            // A person's steer that came while the call ran: with Codex before the result, so the step after the call has it.
+            // A steer that came while the call ran: with Codex before the result, so the step after the call has it.
             await steerNow?.();
             return answered;
           }
@@ -1965,6 +1991,13 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       };
       // Steers that arrive while a turn runs go into it (`turn/steer`).
       const steer = (t: ActiveTurn) => {
+        /** Tool results held back until the steers are in (steerNow). */
+        let results = 0;
+        /** Whether Codex is on something other than the model: a call, a command or a script out, a result held back, or its
+         *  sub-agents. With nothing out and no request either, its next request is about to go, and a steer would stop that. */
+        const between = () => ownOut === 0 && (results > 0 || mainCalls > 0 || itemsOut.size > 0 || code.withHost() || Boolean(t.resting));
+        /** The steers that may go in now, in order. One that waits is left to the turn's end if no such moment comes. */
+        const ready = () => ctx.pending().filter((s) => s.kind === 'steer' && (between() || !options.waits?.(s.id)));
         let stopped = false;
         let running: Promise<void> | undefined;
         const check = () => {
@@ -1972,7 +2005,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           running = (async () => {
             try {
               await ctx.refresh();
-              for (const s of ctx.pending().filter((x) => x.kind === 'steer')) {
+              // Read again after each: a request may have begun meanwhile, or ended.
+              for (let s = ready()[0]; s; s = ready()[0]) {
                 if (stopped) return;
                 await invocation.fg.run(() => placeSubmissions(ctx, [s]));
                 // Codex answers `turn/steer` once it holds the message, before the turn takes it: a stop in between drops it, so
@@ -1998,19 +2032,34 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const off = ctx.onHint?.((h) => {
           if (h.eventType === 'hook_received' || h.eventType === 'reconnect') check();
         });
+        const onAnswered = () => {
+          if (ctx.pending().some((s) => s.kind === 'steer')) check();
+        };
+        answerEnds.add(onAnswered);
         const timer = setInterval(check, options.inboxPollMs ?? (off ? 5000 : 500));
         steerNow = async () => {
-          await running;
-          await ctx.refresh();
-          if (!stopped && ctx.pending().some((x) => x.kind === 'steer')) {
-            check();
+          results += 1;
+          try {
             await running;
+            await ctx.refresh();
+            // One that waits, and a call that ended before the answer that made it was read whole: that end is waited for,
+            // briefly, so a turn of quick calls has the steer at its next step and not only at its end.
+            if (!stopped && ownOut > 0 && ctx.pending().some((s) => s.kind === 'steer') && ready().length === 0) await answerEnd();
+            // The look that end started may have found nothing ready before this result was counted.
+            await running;
+            if (!stopped && ready().length > 0) {
+              check();
+              await running;
+            }
+          } finally {
+            results -= 1;
           }
         };
         return {
           async stop() {
             steerNow = undefined;
             stopped = true;
+            answerEnds.delete(onAnswered);
             off?.();
             clearInterval(timer);
             await running;

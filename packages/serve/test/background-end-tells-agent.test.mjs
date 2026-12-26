@@ -72,7 +72,7 @@ const PLACED_AFTER = { "being placed": 200, "landing in the hold": 600 };
 /** A CLI session that is idle between turns (or has its first turns open, `open` of them; true is one), and the run's loop over it, a client
  *  attached until `state.release()`. `cap`: the run's cap as it is read, each turn then one priced request. `real`: a
  *  harness's own adapter in place of the session in the test's hand (`state.session`, once it is open). */
-async function scenario(t, { box, open = false, steers = false, cap, redact = (text) => text, on, nobody = false, real, later = false, tools = [], resumes = false, endPatch = async () => ({ costUsd: 0, metrics: {} }) }) {
+async function scenario(t, { box, open = false, steers = false, cap, redact = (text) => text, on, nobody = false, real, later = false, tools = [], resumes = false, endPatch = async () => ({ costUsd: 0, metrics: {} }), priced = PRICED }) {
   const clock = on?.clock ?? { now: T0 };
   const { store } = on ?? (await storeOn(t, { clock }));
   if (!on) await queued(store);
@@ -135,7 +135,7 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
   const loop = createAdapterLoop(() => ({
     adapter, record: "loop", hooks, input: "Job", agentId: "agent-1",
     session: { key: "root", label: "root", system: [], tools, context: "fresh" },
-    runCap: { capUsd: () => cap?.(), modelOf: () => (cap ? PRICED : undefined) },
+    runCap: { capUsd: () => cap?.(), modelOf: () => (cap ? priced : undefined) },
     // `nobody`: no terminal is attached, and only a background command still running (the front's `alive`) holds the run;
     // in a `later` claim, whose front no terminal has joined, only one whose end was promised.
     attached: { tasks: (list) => state.lists.push(list), held: () => (nobody ? state.held && (!later || state.promised === true) && backgroundWatched(box.hands) : state.held), used: () => {}, promised: () => (state.promised = true) },
@@ -1031,6 +1031,54 @@ test("the pinned Codex, idle, a terminal attached: a command that fails starts a
     assert.deepEqual(items.map((item) => [item.type, item.text]), [["agentMessage", "The suite failed."]], "the agent says so; its cue is not drawn as typed");
   } finally {
     for (const close of after.reverse()) await close();
+    await run.release();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the pinned Codex, streaming a long answer with no tool call: an end that comes meanwhile stops nothing, is told once at the turn's end, and every request ends answered", { timeout: 60_000, skip: noCodex }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "agentrun-codex-background-"));
+  const asked = [];
+  const sse = (events) => new TextEncoder().encode(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""));
+  const usage = { input_tokens: 1_000, input_tokens_details: { cached_tokens: 0 }, output_tokens: 1_000, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 2_000 };
+  const real = codexAdapter({
+    model: "gpt-test",
+    provider: { origin: "https://provider.invalid", credential: () => "k" },
+    price: () => 0.002,
+    sessionsDir: join(dir, "sessions"),
+    fetch: async (_url, init) => {
+      const one = { input: JSON.stringify(JSON.parse(init.body).input), cut: false };
+      const n = asked.push(one);
+      const item = { type: "message", role: "assistant", id: `msg_${n}`, content: [{ type: "output_text", text: `Answer ${n}.` }] };
+      return new Response(new ReadableStream({ start(stream) {
+        let over = false;
+        init.signal?.addEventListener("abort", () => { if (!over) { one.cut = over = true; stream.error(new Error("aborted")); } }, { once: true });
+        stream.enqueue(sse([{ type: "response.created", response: { id: `resp_${n}` } }, { type: "response.output_item.added", item: { ...item, content: [] } }, { type: "response.output_text.delta", item_id: item.id, delta: "Ans" }]));
+        one.finish = () => { if (!over) { over = true; stream.enqueue(sse([{ type: "response.output_item.done", item }, { type: "response.completed", response: { id: `resp_${n}`, status: "completed", output: [item], usage } }])); stream.close(); } };
+        if (n > 1) one.finish();
+      } }), { status: 200, headers: { "content-type": "text/event-stream" } });
+    },
+    attach: { linkWaitMs: 20_000 },
+  });
+  const box = computer();
+  box.start("1", "bash suite.sh", "");
+  armBackground(box.hands);
+  const run = await scenario(t, { box, real, cap: () => 100, priced: { ...PRICED, id: "gpt-test", api: "openai-responses" } });
+  try {
+    await until(() => asked[0]?.finish, "the answer streaming", 30_000);
+    box.end("1", 1, "failed\n");
+    await quiet(1_500);
+    assert.deepEqual([asked.length, asked[0].cut], [1, false], "the answer goes on");
+    asked[0].finish();
+    await until(async () => (await run.told()).length === 1, "the end told", 30_000);
+    await until(async () => (await run.entries()).filter((entry) => entry.kind === KINDS.turnEnd).length === 2, "its turn over", 30_000);
+    await quiet(500);
+    assert.deepEqual(asked.map((one) => [one.cut, one.input.split("Background process 1 ended").length - 1]), [[false, 0], [false, 1]]);
+    assert.equal((await run.told()).length, 1);
+    const booked = (await run.entries()).filter((entry) => entry.kind === "runner.turn").map((entry) => [entry.data.rule, entry.data.bookedUsd]);
+    assert.deepEqual(booked, [["answered", 0.002], ["answered", 0.002]]);
+  } finally {
+    for (const one of asked) one.finish?.();
     await run.release();
     rmSync(dir, { recursive: true, force: true });
   }

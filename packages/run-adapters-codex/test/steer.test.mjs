@@ -295,7 +295,7 @@ test('a steer of a turn Codex had finished, the runner lost before the host\'s r
 // script's yield, the request made while the tool is still running.
 const binary = verifyCodexBinary(findCodex());
 const skip = binary instanceof Error && env.AGENTRUN_CODEX_REQUIRE_BINARY !== '1' ? binary.message : false;
-test('code mode: a steer that comes while a script waits on a tool reaches the model at the script\'s yield, before the tool returns', { skip, timeout: 240_000 }, async () => {
+for (const [whose, how] of [['a person\'s', undefined], ['the host\'s own', { origin: { kind: 'server', reason: 'background_ended' } }]]) test(`code mode: ${whose} steer that comes while a script waits on a tool reaches the model at the script\'s yield, before the tool returns`, { skip, timeout: 240_000 }, async () => {
   const usage = { input_tokens: 10, input_tokens_details: null, output_tokens: 2, output_tokens_details: null, total_tokens: 12 };
   const sse = (k, items) => [{ type: 'response.created', response: { id: `resp_${k}` } }, ...items.map((item) => ({ type: 'response.output_item.done', item })), { type: 'response.completed', response: { id: `resp_${k}`, usage } }].map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join('');
   const { tool, begun, release } = waiting();
@@ -317,7 +317,7 @@ test('code mode: a steer that comes while a script waits on a tool reaches the m
   const a = await codex.open(spec, { store, writer: await store.open('cm'), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
   await a.send('wait, then answer');
   await begun;
-  await a.steer('change of plan', 'steer-cm');
+  await a.steer('change of plan', 'steer-cm', 'steer', how);
   await until(() => seen.some((r) => JSON.stringify(r.body.input ?? []).includes('change of plan')), 'a request that holds the steer', 60_000);
   const first = seen.find((r) => JSON.stringify(r.body.input ?? []).includes('change of plan'));
   assert.equal(first.toolDone, false, 'the model had it at the yield, while the tool still ran');
