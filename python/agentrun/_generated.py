@@ -11277,6 +11277,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     sandbox: TimelineRowSandbox
     paused: Literal[True]
     refused: Literal[True]
+    interrupted: Literal[True]
     turn_error: Literal[True]
     phase: Literal["runner_claimed", "model_note"]
     origin: Literal["server", "trigger"]
