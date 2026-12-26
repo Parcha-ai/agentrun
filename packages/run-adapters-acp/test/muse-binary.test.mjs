@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { test as nodeTest } from 'node:test';
-import { ACP_CODES, MUSE_SIDE_LOGGED, MUSE_TOOLS_SAID, museAdapter } from '@parcha/agentrun-harness-acp';
+import { ACP_CODES, MUSE_SIDE_LOGGED, STEP_FAILED, STEP_FAILED_CODE, MUSE_TOOLS_SAID, museAdapter, stepRefused } from '@parcha/agentrun-harness-acp';
 import { modelPortFor } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
@@ -98,8 +98,9 @@ async function fullConversation(t, { summary, full = () => true, models, summari
     usage: (body) => ({ input_tokens: !full() ? 6_000 : JSON.stringify(body.input).includes('SECOND') ? 45_000 : 20_000, output_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } }),
   });
   t.after(() => origin.close());
+  const gone = [];
   const ran = [];
-  const adapter = museAdapter({ binary: MUSE, model: 'muse-spark-1.3', contextLimit: 60_000, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: (_model, usage) => (usage.input * 1.25 + usage.output * 10) / 1e6, sessionsDir: join(scratch(), 'sessions'), env: HOST_ENV });
+  const adapter = museAdapter({ binary: MUSE, model: 'muse-spark-1.3', contextLimit: 60_000, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: (_model, usage) => (usage.input * 1.25 + usage.output * 10) / 1e6, sessionsDir: join(scratch(), 'sessions'), env: HOST_ENV, log: (message, fields) => void (/ended by itself/.test(message) && gone.push(fields.status)) });
   const { session } = await openSession(t, undefined, { adapter, ...(models ? { models } : {}), tools: [{ ...ECHO, call: async (args) => (ran.push(args), { text: 'ECHO' }) }], gate: async () => 'allow' });
   const ends = [];
   const count = summaries ?? (() => asked.filter(({ kind }) => kind === 'summary').length);
@@ -113,8 +114,8 @@ async function fullConversation(t, { summary, full = () => true, models, summari
     most = Math.max(most, count() - before);
     if (end.status !== 'completed' || before > 0) break;
   }
+  t.diagnostic(`${asked.map(({ kind }) => kind).join(' ')} (most in a message: ${most}): ${ends.at(-1).slice(0, 200)}${gone.map((status) => `; the program ended: ${status}`).join('')}`);
   assert.ok(most > 0, 'Muse asked for a summary');
-  t.diagnostic(`${asked.map(({ kind }) => kind).join(' ')} (most in a message: ${most}): ${ends.at(-1).slice(0, 200)}`);
   return { asked, covered, ends, ran };
 }
 
@@ -170,6 +171,52 @@ test("a summary the cap has no room for is refused, unsent and unbooked: Muse go
     if (fits) assert.ok(ends.every((end) => end === 'completed'), ends.join(' | '));
     else assert.match(ends.at(-1), /spend_cap_reached/);
   }
+});
+
+/** Muse's turn on a step that `plan(ms)` answers, then a next message the model answers: when each try came, how the turn
+ *  ended and in what words, and what was booked. */
+async function failingStep(t, plan, { stepFailingMs, next = () => ({ text: 'BACK' }) } = {}) {
+  const [from, tries, booked] = [Date.now(), [], []];
+  const origin = await fakeResponses({
+    step: (body) => {
+      if (JSON.stringify(body.input).includes('NEXT_MESSAGE')) return next();
+      tries.push(Date.now() - from);
+      return plan(tries.at(-1));
+    },
+  });
+  t.after(() => origin.close());
+  let held = 0;
+  const models = { beforeRequest: async () => (held++, { turn: 0 }), afterRequest: async (...args) => { held--; booked.push(args); } };
+  const adapter = museAdapter({ binary: MUSE, model: 'muse-spark-1.3', provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: () => 0.001, sessionsDir: join(scratch(), 'sessions'), env: HOST_ENV, ...(stepFailingMs === undefined ? {} : { stepFailingMs }) });
+  const { session, events } = await openSession(t, undefined, { adapter, models, tools: [ECHO], gate: async () => 'allow' });
+  await session.send('FIRST_MESSAGE');
+  const end = await session.turnEnd();
+  t.diagnostic(`tries at ${tries.map((ms) => (ms / 1000).toFixed(1)).join(' ')} s; ended at ${((Date.now() - from) / 1000).toFixed(1)} s, ${end.status}: ${end.error}`);
+  assert.deepEqual([booked.length, held], [tries.length, 0], 'each try booked, nothing left held');
+  await session.send('NEXT_MESSAGE');
+  return { tries, end, after: await session.turnEnd(), text: events.filter((e) => e.type === 'text').map((e) => e.delta).join('') };
+}
+const NOT_ANSWERING = `${STEP_FAILED_CODE}: ${STEP_FAILED}`;
+
+test("a step whose answers keep breaking off is paid for five times, then Muse's turn ends in our words and the next message is answered", async (t) => {
+  const { tries, end, after } = await failingStep(t, () => ({ text: 'half', broken: true }));
+  assert.deepEqual([tries.length, end.status, end.error, after.status], [5, 'failed', NOT_ANSWERING, 'completed']);
+});
+
+test("a step the provider keeps failing ends Muse's turn in our words once its time is up; a refused request of a later turn is told in words of its own, never the provider's", async (t) => {
+  const down = { refused: { status: 503, error: { message: 'down', type: 'server_error' } } };
+  const { tries, end, after } = await failingStep(t, () => down, { stepFailingMs: 6_000, next: () => ({ refused: { status: 400, error: { message: 'A_WRONG_REQUEST', type: 'invalid_request_error' } } }) });
+  assert.ok(tries.length > 1 && tries.at(-1) - tries[0] < 6_000, 'asked again within its time, never after');
+  assert.deepEqual([end.status, end.error, after.status], ['failed', NOT_ANSWERING, 'failed']);
+  assert.ok(after.error.endsWith(stepRefused(400)), after.error);
+  assert.doesNotMatch(after.error, /A_WRONG_REQUEST/, "never the provider's own words");
+  assert.doesNotMatch(after.error, /not answering/);
+});
+
+test('a step the provider fails for a while goes on once it answers, nothing said of it', async (t) => {
+  const { end, after, text } = await failingStep(t, (ms) => (ms < 8_000 ? { refused: { status: 503, error: { message: 'down', type: 'server_error' } } } : { text: 'WELL_AGAIN' }));
+  assert.deepEqual([end.status, after.status, text.split('WELL_AGAIN').length - 1], ['completed', 'completed', 1]);
+  assert.doesNotMatch(text, /not answering|down/);
 });
 
 /** A step that calls the offered tool named `name` with `args` on "CALL_<name>", else the default script's. */

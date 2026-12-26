@@ -1171,7 +1171,7 @@ export const KEEPALIVE_MS = 60_000;
 const KEEPALIVE = ": keepalive\n\n";
 /** The words of that answer: none of the words a client takes as worth asking again (a status, "timeout", "terminated"),
  *  so the client ends the turn in them, where a transport's cut would have it ask again. */
-export const stalledWords = (ms: number): string => `the model sent nothing for ${Math.round(ms / 1000)} s, so the request was stopped`;
+export const stalledWords = (ms: number): string => `the model sent nothing for ${Math.round(ms / 1000)} s, so the request was stopped. Try again in a few minutes`;
 /** That answer as the last event of a stream already begun, an error to a client of either API: Messages' `error` event
  *  reads its `error` object, Responses' `error` event its `code` and `message`. */
 const stalledEvent = (words: string): string =>

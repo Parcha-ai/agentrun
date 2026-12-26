@@ -38,6 +38,9 @@ export const STEP_FAILED = `the model service is not answering: this step was tr
 export const STEP_BROKE_ONCE = `the model's answer broke off before its end. ${LATER}`;
 /** The same after more than one. */
 export const STEP_BROKE_OFF = `the model's answer broke off before its end, and asking again did not mend it. ${LATER}`;
+/** The code and the words of a turn whose last answer was cut at the model's output limit: the service did answer. */
+export const STEP_LIMIT_CODE = "MODEL_OUTPUT_LIMIT";
+export const STEP_LIMIT = "the model's answer reached its output limit before its end. Try again, or ask for a shorter answer";
 /** The words a turn ends in when the provider turned its last try away for asking too often. */
 export const STEP_TURNED_AWAY = `the model service is turning requests away for now. ${LATER}`;
 /** What the person is told when nothing was heard of a step for STEP_WAITING_MS. */
@@ -66,8 +69,8 @@ const neverSent = (error: unknown): boolean => {
 /** What a turn ends in when its model's calls kept arriving so that none could be run (StepApi.unread). */
 export const STEP_CALLS_UNREAD = "The model kept sending an incomplete tool call. None of these calls was run. Try again in a few minutes.";
 
-/** The words a step's next try is refused in, unsent: each ends the agent's turn alone, never the run. */
-export const STEP_ENDS: ReadonlySet<string> = new Set([STEP_FAILED, STEP_CALLS_UNREAD]);
+/** The words a step's next try is refused in, unsent, each with the turn's code: they end the agent's turn alone, never the run. */
+export const STEP_ENDS: ReadonlyMap<string, string> = new Map([[STEP_FAILED, STEP_FAILED_CODE], [STEP_CALLS_UNREAD, STEP_FAILED_CODE], [STEP_LIMIT, STEP_LIMIT_CODE]]);
 
 /** The characters kept of a piece's end, so an end cut across two pieces is read. */
 const CARRY = 64;
@@ -86,15 +89,17 @@ export interface StepApi {
   /** Whether a 200's body, read to its end, is the provider's refusal and none of an answer: nothing was paid for it. */
   refusal?(body: string): boolean;
   /** Reads the answer to `body`, for an agent that asks on after one that gives it nothing: told each event, it says
-   *  whether the answer so far is one to go on with. Without it every answer that ended is, but for its unread calls. */
-  reads?(body: Record<string, unknown>): (event: string) => boolean;
+   *  whether the answer so far is one to go on with, and tells `limit` of one cut at its output limit. Without it every
+   *  answer that ended is, but for its unread calls. */
+  reads?(body: Record<string, unknown>, limit: () => void): (event: string) => boolean;
 }
 
 /** The tries that may have been paid in a row with no answer to go on with; `unread`: the last was an answer whose calls
- *  could not be run. */
+ *  could not be run; `limit`: it was cut at its output limit. */
 export interface StepTries {
   readonly tries: number;
   readonly unread?: true;
+  readonly limit?: true;
 }
 
 /** What the session is told of the turn's steps (AcpProxySession.step). */
@@ -154,10 +159,14 @@ export function failingStep(options: FailingStepOptions): FailingStep {
   let calls = { whole: false, unread: false };
   /** The last answer gave nothing so far (StepApi.reads). */
   let empty = false;
+  /** It was cut at its output limit. */
+  let cut = false;
   /** What the next step begins at. */
   let next: StepTries = { tries: 0 };
   let unread = false;
-  let noted = 0;
+  /** The last try of the row was cut at its output limit. */
+  let limit = false;
+  let noted: StepTries = { tries: 0 };
   let why: string | undefined;
   let waiting: NodeJS.Timeout | undefined;
   let waited = false;
@@ -179,14 +188,14 @@ export function failingStep(options: FailingStepOptions): FailingStep {
     paid = 0;
   };
   const note = (count: StepTries) => {
-    if (count.tries === noted) return;
-    noted = count.tries;
+    if (count.tries === noted.tries && count.limit === noted.limit) return;
+    noted = count;
     told?.tries?.(count);
   };
-  const of = (tries: number): StepTries => ({ tries, ...(unread && { unread }) });
+  const of = (tries: number): StepTries => ({ tries, ...(unread && { unread }), ...(limit && { limit }) });
   const tally = () => {
     if (ended === undefined) return;
-    next = calls.unread && !calls.whole ? { tries: ended + 1, unread: true } : { tries: empty ? ended + 1 : 0 };
+    next = calls.unread && !calls.whole ? { tries: ended + 1, unread: true } : { tries: empty ? ended + 1 : 0, ...(empty && cut && { limit: true }) };
     note(next);
   };
   /** One try of the step of now, its end told once: an answer read on after its step is over tells nothing. */
@@ -198,6 +207,7 @@ export function failingStep(options: FailingStepOptions): FailingStep {
     ended = undefined;
     calls = { whole: false, unread: false };
     empty = false;
+    cut = false;
     next = { tries: 0 };
     // In a row already, it is counted as it is sent: a process lost while it is under way has paid it too.
     if (paid > 0) note(of(paid + 1));
@@ -209,11 +219,17 @@ export function failingStep(options: FailingStepOptions): FailingStep {
     const fail = (words: string | undefined) => {
       since = since === undefined ? heard : since + (heard - (first ?? heard));
       why = words;
+      limit = false;
     };
     return {
       reads: (useful: boolean) => {
         if (step !== mine || empty === !useful) return;
         empty = !useful;
+        tally();
+      },
+      limit: () => {
+        if (step !== mine || cut) return;
+        cut = true;
         tally();
       },
       heard: () => {
@@ -229,7 +245,7 @@ export function failingStep(options: FailingStepOptions): FailingStep {
       final: (words: string | undefined) => once(() => (quiet(), (why = words))),
     };
   };
-  const named = (words: string) => `${STEP_FAILED_CODE}: ${words}`;
+  const named = (words: string) => `${STEP_ENDS.get(words) ?? STEP_FAILED_CODE}: ${words}`;
   /** Why a step is not over whose `tries`th paid answer broke off or held nothing. */
   const broken = (tries: number) => named(tries > 1 ? STEP_BROKE_OFF : STEP_BROKE_ONCE);
   /** `body`'s pieces as they come, its end counted. One its client left was paid as one that broke off is. */
@@ -284,7 +300,7 @@ export function failingStep(options: FailingStepOptions): FailingStep {
       ended = undefined;
       clear();
       next = kept;
-      noted = kept.tries;
+      noted = kept;
       why = undefined;
     },
     call(whole) {
@@ -303,12 +319,13 @@ export function failingStep(options: FailingStepOptions): FailingStep {
       if (!again || ended !== undefined) {
         paid = next.tries;
         unread = next.unread === true;
+        limit = next.limit === true;
         ended = undefined;
       }
       why = undefined;
       if (paid >= STEP_TRIES_MOST || (since !== undefined && now() - since >= failingMs)) {
         quiet();
-        const words = unread ? STEP_CALLS_UNREAD : STEP_FAILED;
+        const words = unread ? STEP_CALLS_UNREAD : limit ? STEP_LIMIT : STEP_FAILED;
         why = named(words);
         return words;
       }
@@ -334,7 +351,7 @@ export function failingStep(options: FailingStepOptions): FailingStep {
           tell.paid(broken(paid + 1));
           return response;
         }
-        return new Response(counted(response.body, tell, api.reads?.(body)), { status: response.status, statusText: response.statusText, headers: response.headers });
+        return new Response(counted(response.body, tell, api.reads?.(body, tell.limit)), { status: response.status, statusText: response.statusText, headers: response.headers });
       }
       const text = await response.text();
       if (gatewayKeyRefusalOf(response.status, text) !== undefined) tell.final(undefined);
@@ -348,7 +365,7 @@ export function failingStep(options: FailingStepOptions): FailingStep {
       headers.delete("content-length");
       return new Response(text, { status: response.status, statusText: response.statusText, headers });
     },
-    nothing: () => (ended === undefined ? why : empty ? broken(ended + 1) : undefined),
+    nothing: () => (ended === undefined ? why : empty ? (cut ? named(STEP_LIMIT) : broken(ended + 1)) : undefined),
     failed: () => why,
     close: quiet,
   };

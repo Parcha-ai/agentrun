@@ -45,6 +45,7 @@ import { randomBytes } from "node:crypto";
 import { addResponsesNote, limitResponsesOutput, peerModeOf, ProxyRefusal, responsesContentBytes, responsesContentTokens, responsesEffort, responsesEnd, responsesFiltered, responsesInputAfter, responsesInputOverhead, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, responsesReportedCachedAfter, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 import type { AcpProxySession } from "../adapter.js";
 import { MCP_SERVER } from "../calls.js";
+import { type FailingStep, failingStep, mayAskAgain, STEP_ENDS, type StepApi } from "./failing-step.js";
 
 /** The keys every request of Muse 1.5.1's carries, and nothing else. */
 export const MUSE_BODY_KEYS: ReadonlySet<string> = new Set(["include", "input", "instructions", "max_output_tokens", "model", "prompt_cache_key", "reasoning", "store", "stream", "tools"]);
@@ -213,9 +214,10 @@ export function applyMuse(body: unknown, options: MusePolicyOptions, context?: P
   return limitResponsesOutput({ ...body, input: toolsSaid(body.input as unknown[]), store: false }, options.maxOutputTokens ?? MUSE_MAX_OUTPUT_TOKENS);
 }
 
-/** The words a refusal ends the run in (ModelProxyOptions.onRefused): any but a side call's, which ends nothing. */
+/** The words a refusal ends the run in (ModelProxyOptions.onRefused): any but a side call's, which ends nothing, and that
+ *  of a step that kept failing, which ends Muse's turn alone. */
 export function museRefusedWords(refusal: { status: number; message: string }): string | undefined {
-  if (refusal.message === MUSE_SIDE_REFUSED) return undefined;
+  if (refusal.message === MUSE_SIDE_REFUSED || STEP_ENDS.has(refusal.message)) return undefined;
   return `model_request_refused: the runner refused Muse's request before it was sent (${refusal.status}): ${refusal.message.slice(0, 200)}`;
 }
 
@@ -231,6 +233,13 @@ function straySaid(item: unknown, ours: ReadonlySet<string>): string | undefined
 
 /** An event that is not whole by this many characters is not read: the answer then ends the run, unread. */
 const EVENT_CAP = 4 * 1024 * 1024;
+
+/** The output items an event names: its own, or the terminal response's. */
+const itemsOf = (event: Record<string, unknown>): unknown[] => ("item" in event ? [event.item] : isPlain(event.response) && Array.isArray(event.response.output) ? event.response.output : []);
+
+/** Whether an output item is a call, or a message with words. */
+const saysOrCalls = (item: unknown): boolean =>
+  isPlain(item) && (item.type === "function_call" || (item.type === "message" && Array.isArray(item.content) && item.content.some((part) => isPlain(part) && typeof (part.text ?? part.refusal) === "string" && (part.text ?? part.refusal) !== "")));
 
 /** Reads an answer's server-sent events as they pass (each line ends in CRLF, LF or CR, as the format allows; an event is
  *  its `data:` lines, ended by a blank line, or by the answer's end): each output item an event names
@@ -259,8 +268,7 @@ function watchCalls(ours: ReadonlySet<string>, told: (words: string) => void): {
       return;
     }
     if (!isPlain(event)) return;
-    const items = "item" in event ? [event.item] : isPlain(event.response) && Array.isArray(event.response.output) ? event.response.output : [];
-    for (const item of items) {
+    for (const item of itemsOf(event)) {
       const why = straySaid(item, ours);
       if (why) return stray(why);
     }
@@ -290,6 +298,35 @@ function watchCalls(ours: ReadonlySet<string>, told: (words: string) => void): {
     },
   };
 }
+
+/** Muse's steps, for the count of their tries: they stream, where its summaries do not. */
+export const MUSE_STEPS: StepApi = {
+  isStep: (body) => body.stream === true,
+  inputOf: (body) => body.input,
+  ends: /(?:^|[\r\n])event: ?response\.(?:completed|incomplete)[\r\n]|"type": ?"response\.(?:completed|incomplete)"/,
+  // Muse asks the same again after an answer with neither words nor a call (thoughts alone, too), and after one cut at its
+  // output limit, words and all, each paid.
+  reads: (_body, limit) => {
+    let said = false;
+    let cut = false;
+    return (event) => {
+      const data = event.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5)).join("\n");
+      try {
+        const told: unknown = said && !data.includes("response.incomplete") ? undefined : JSON.parse(data);
+        if (isPlain(told)) {
+          cut ||= told.type === "response.incomplete";
+          if (cut && isPlain(told.response) && isPlain(told.response.incomplete_details) && told.response.incomplete_details.reason === "max_output_tokens") limit();
+          said ||= told.type === "response.output_text.delta" ? told.delta !== "" : itemsOf(told).some(saysOrCalls);
+        }
+      } catch {
+        // No event of ours to read.
+      }
+      return said && !cut;
+    };
+  },
+};
+/** The proxy's log line when a step's next try is refused, as it kept failing (failingStep). */
+export const MUSE_STEP_ENDED = "muse proxy: Muse's step kept failing at the provider; its next try is refused, and its turn ends";
 
 /** The proxy's log line for a summary that did not finish, handed on with no text. */
 export const MUSE_SUMMARY_UNFINISHED = "muse proxy: Muse's summary did not finish; it is handed on empty, so Muse keeps its history";
@@ -400,10 +437,7 @@ export function musePolicy(options: MusePolicyOptions): ProviderPolicy {
     // It asks a written-out summary again for minutes on a 408, 409, 429, a 5xx, a 400 whose error is not typed
     // `invalid_request_error`, or an answer that breaks off (each of those paid), its turn waiting. On a 402 it goes on at
     // once with its history whole, as it does after its other summary fails, and its next message asks for a summary again.
-    failedAnswer: (status, body, errorType) => {
-      const again = [408, 409, 429].includes(status) || status >= 500 || (status === 400 && errorType !== "invalid_request_error");
-      return again && isWrittenOut(body) ? MUSE_SUMMARY_FAILED : undefined;
-    },
+    failedAnswer: (status, body, errorType) => (mayAskAgain(status, errorType) && isWrittenOut(body) ? MUSE_SUMMARY_FAILED : undefined),
     filtered: (text, lineStarts) => responsesFiltered(lf(text), lfStarts(lineStarts)),
     cut,
     watch: options.onStray ? () => watchCalls(ours, options.onStray!) : undefined,
@@ -448,6 +482,8 @@ export interface MuseProxyOptions {
   maxOutputTokens?: number;
   /** The context limit its models list names. Default MUSE_CONTEXT_LIMIT. */
   contextLimit?: number;
+  /** How long a step may keep failing before its next try is refused. Default STEP_FAILING_MS. */
+  stepFailingMs?: number;
   log?: (message: string, fields?: Record<string, unknown>) => void;
   /** The fetch the proxy forwards with (a test's recorder); absent, the network. */
   fetch?: typeof fetch;
@@ -458,6 +494,11 @@ export interface MuseProxyStarted {
   env: Record<string, string>;
   baseUrl: string;
   close(): Promise<void>;
+  failed(): string | undefined;
+  /** Why a turn Muse ended well gave nothing (FailingStep.nothing). */
+  nothing(): string | undefined;
+  /** A turn begins (FailingStep.begin). */
+  begin: FailingStep["begin"];
   admit(pid: number): void;
 }
 
@@ -468,8 +509,17 @@ export interface MuseProxyStarted {
 export function museProxy(options: MuseProxyOptions): (session: AcpProxySession) => Promise<MuseProxyStarted> {
   return async (session) => {
     const halt = (words: string) => session.halt(new Error(words));
+    const steps = failingStep({ api: MUSE_STEPS, ...(options.log ? { log: options.log } : {}), ...(session.step ? { told: session.step } : {}), ...(options.stepFailingMs === undefined ? {} : { failingMs: options.stepFailingMs }) });
+    const counted = (policy: ProviderPolicy): ProviderPolicy => ({
+      ...policy,
+      apply: async (body, route, context) => {
+        const applied = await policy.apply(body, route, context);
+        const words = steps.refused(applied);
+        return words === undefined ? applied : refuse(402, words);
+      },
+    });
     const proxy = await startModelProxy({
-      policy: musePolicy({ model: options.model, tools: session.tools, onStray: halt, ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.contextLimit ? { contextLimit: options.contextLimit } : {}) }),
+      policy: counted(musePolicy({ model: options.model, tools: session.tools, onStray: halt, ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.contextLimit ? { contextLimit: options.contextLimit } : {}) })),
       hooks: session.models,
       ...(session.turn ? { turn: session.turn } : {}),
       model: options.model,
@@ -479,12 +529,13 @@ export function museProxy(options: MuseProxyOptions): (session: AcpProxySession)
       ...(options.provider.headers ? { headers: options.provider.headers } : {}),
       ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
       ...(options.log ? { log: options.log } : {}),
-      fetch: finishedSummary(() => options.log?.(MUSE_SUMMARY_UNFINISHED, {}), options.fetch),
+      fetch: steps.fetch(finishedSummary(() => options.log?.(MUSE_SUMMARY_UNFINISHED, {}), options.fetch)),
       onFiltered: halt,
       onFinal: halt,
       onRefused: (refusal) => {
         const words = museRefusedWords(refusal);
         if (words) halt(words);
+        else if (STEP_ENDS.has(refusal.message)) options.log?.(MUSE_STEP_ENDED, {});
         // A side call ends nothing, but each is said: a Muse that asks its judge or a reminder again shows here.
         else options.log?.(MUSE_SIDE_LOGGED, { status: refusal.status });
       },
@@ -492,6 +543,6 @@ export function museProxy(options: MuseProxyOptions): (session: AcpProxySession)
       // the Muse process (admit), never from its children (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(process.env), ...(session.runId !== undefined ? { session: session.runId } : {}) },
     }, randomBytes(32).toString("base64url"));
-    return { env: { META_API_KEY: proxy.key }, baseUrl: `${proxy.url}/v1`, close: () => proxy.close(), admit: (pid) => proxy.admitProcess(pid) };
+    return { env: { META_API_KEY: proxy.key }, baseUrl: `${proxy.url}/v1`, close: () => (steps.close(), proxy.close()), failed: steps.failed, nothing: steps.nothing, begin: steps.begin, admit: (pid) => proxy.admitProcess(pid) };
   };
 }

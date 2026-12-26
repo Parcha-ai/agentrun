@@ -81,6 +81,12 @@ async function rawProxy(origin, booking, { check, stallMs } = {}) {
   return { env: { [GROK_PROXY_ENV.url]: `${server.url}/v1`, [GROK_PROXY_ENV.key]: server.key }, close: () => server.close() };
 }
 
+/** Grok's recorded step as the `n`th of its session, each a step of its own of the same size. */
+const stepNo = (n) => {
+  const body = recorded('turn');
+  body.messages.at(-1).content.push({ type: 'text', text: `step ${String(n).padStart(4, '0')}` });
+  return body;
+};
 /** One answer through a proxy as Grok reads it, and its booking: `left` when Grok left once it read `leaveAt`, `broken`
  *  when the answer broke, else its status; how it ended, its usage as booked, and what the cap counted for it. */
 async function answerOnce(s, leaveAt) {
@@ -90,7 +96,7 @@ async function answerOnce(s, leaveAt) {
   let outcome;
   let text = '';
   try {
-    const response = await fetch(`${s.url}/messages`, { method: 'POST', headers: headersOf('turn', s.key), body: JSON.stringify(recorded('turn')), signal: leave.signal });
+    const response = await fetch(`${s.url}/messages`, { method: 'POST', headers: headersOf('turn', s.key), body: JSON.stringify(stepNo(count)), signal: leave.signal });
     const decoder = new TextDecoder();
     for await (const piece of response.body) {
       text += decoder.decode(piece, { stream: true });

@@ -23,7 +23,7 @@ const KEY = 'session-key-for-tests';
 const STALL_MS = 60_000;
 /** The proxy's words and code for a request it stopped at the bound, as a client reads them. */
 const MODEL_STALLED = 'model_stalled';
-const stalledWords = (ms) => `the model sent nothing for ${Math.round(ms / 1000)} s, so the request was stopped`;
+const stalledWords = (ms) => `the model sent nothing for ${Math.round(ms / 1000)} s, so the request was stopped. Try again in a few minutes`;
 /** The default bound: 4 minutes. */
 const MODEL_STALL_MS = 240_000;
 const policy = {
@@ -138,7 +138,7 @@ test('the stall bound is 4 minutes, under the 5 minutes Node fetch waits, and it
   assert.equal(host.stalledWords?.(MODEL_STALL_MS), stalledWords(MODEL_STALL_MS));
   // pi-ai's retry reads a status code, "timeout"/"timed out", "terminated" or a stream's early end as worth asking again.
   assert.doesNotMatch(stalledWords(MODEL_STALL_MS), /(?<![a-z0-9])(?:429|500|502|503|504|520|524)(?![a-z0-9])|timed? out|timeout|terminated|ended without|stream ended/i);
-  assert.equal(stalledWords(MODEL_STALL_MS), 'the model sent nothing for 240 s, so the request was stopped');
+  assert.equal(stalledWords(MODEL_STALL_MS), 'the model sent nothing for 240 s, so the request was stopped. Try again in a few minutes');
 });
 
 test('an answer whose provider goes silent after its first event is stopped at the bound: the client reads an error event in the stall\'s words and the end, it is booked once, and the host ends the turn', async (t) => {

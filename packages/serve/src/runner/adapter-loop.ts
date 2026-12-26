@@ -4126,14 +4126,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const said = outcome.error?.trim();
             turnFailedLine(spec.adapter.id, said ?? "", "the run ends failed");
             // Its class: a CLI's turn ended on a limit of its own where its harness reads those words as its refusal of an
-            // input over its window (its facts' refusedForItsWindow); on its model's provider's error where the words start
+            // input over its window (its facts' refusedForItsWindow); on a model service that did not answer where its harness
+            // reads them so (its facts' modelNotAnswering); on its model's provider's error where the words start
             // with the HTTP status the model request failed with, in the CLI's envelope (key-refusal.ts providerStatus: the
             // Claude CLI's `API Error: 404`, Codex's `unexpected status 404`), as pi's does; on its host's model login where
             // they start with that login's code (endedOnModelLogin); else on its harness's own error. pi's, on its model's
             // provider's (its last answer's error, the run's error row), or on a limit of its own where that answer is a
             // request its model's window kept from being sent (port-models.ts
             // refusedForItsWindow). Neither limit asked a provider.
-            const cause = spec.record === "loop" ? (said && spec.facts?.refusedForItsWindow?.(said) ? "limit" : providerStatus(said) !== undefined ? "model_error" : endedOnModelLogin(said) ? "harness_signin" : "harness_error") : refusedForItsWindow(settledEntries as never) ? "limit" : "model_error";
+            const cause = spec.record === "loop" ? (said && spec.facts?.refusedForItsWindow?.(said) ? "limit" : said && spec.facts?.modelNotAnswering?.(said) ? "model_not_answering" : providerStatus(said) !== undefined ? "model_error" : endedOnModelLogin(said) ? "harness_signin" : "harness_error") : refusedForItsWindow(settledEntries as never) ? "limit" : "model_error";
             data = { state: "failed", summary: said ? cutWhole(said, TURN_ERROR_MAX) : spec.record !== "loop" && piRefused(settledEntries) ? CONTENT_FILTERED : noAnswerEnd(outcome.status), cause };
             // pi's: the newest answer's error, the one the run read serves (store-view.ts endErrorOf), held for the trace.
             if (!said && spec.record !== "loop") modelError = piModelError(settledEntries);

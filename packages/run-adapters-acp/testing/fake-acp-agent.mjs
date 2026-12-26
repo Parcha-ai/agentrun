@@ -48,8 +48,9 @@
 //   (a `modelRequest` step, {api, model, maxTokens, tools}: one request of the agent's own model through the session's
 //   model proxy, on the variables a proxy-billed recipe's agent is handed: api "anthropic" a Messages request as Goose
 //   sends one (ANTHROPIC_HOST, ANTHROPIC_API_KEY), "gemini" a turn request as agy sends one, offering the session's
-//   `tools` under the server `agentrun` (GOOGLE_GEMINI_BASE_URL, GEMINI_API_KEY); its answer read whole and dropped,
-//   and its status said, with the start of a refusal's words; the step's turn goes on;)
+//   `tools` under the server `agentrun` (GOOGLE_GEMINI_BASE_URL, GEMINI_API_KEY); or {headers, body}: that request as
+//   it is, to FAKE_MODEL_URL with FAKE_MODEL_KEY; its answer read whole and dropped, and its status said, with the start
+//   of a refusal's words, or that it broke off; the step's turn goes on;)
 //   models: the models session/new and session/load list ({modelId, name}), the first current; session/set_model
 //           takes one of them and refuses any other;
 //   loadUnknown: answer the load of a session it does not have as if it had it (its prompts then fail);
@@ -97,7 +98,7 @@
 // command or a daemon is; said as {type: "spawned", command}; `spawnOwnGroup` starts it in a session of its own,
 // `spawnArgv0` names its first argument, `spawnEnv` ({NAME: value}) adds to the environment it inherits;)
 // A script step {hang: true} is a model that never answers (until a cancel the agent heeds). A step {lastWords, afterMs}
-// closes the agent's stdout, says `lastWords` on stderr `afterMs` later (default 300), then exits 1.
+// closes the agent's stdout, says `lastWords` on stderr `afterMs` later (default 300), then exits 1. A step {fail} answers the prompt with an error in those words, the agent alive.
 // The step the model takes is the number it took before: its session's history (calls, native calls, answers), plus the
 // calls a recovery or context note names that its history does not hold, as a resumed model reads its conversation.
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -348,8 +349,10 @@ async function permitted(client, session, update) {
 
 /** One request of the agent's own model through the session's model proxy (a `modelRequest` step): its answer's status,
  *  and the start of what a refusal said. */
-async function askModel({ api, model, maxTokens = 32_000, tools = [] }) {
-  const [url, headers, body] = api === "gemini"
+async function askModel({ api, model, maxTokens = 32_000, tools = [], headers: sent, body: whole }) {
+  const [url, headers, body] = whole
+    ? [process.env.FAKE_MODEL_URL, { "x-api-key": process.env.FAKE_MODEL_KEY ?? "", authorization: `Bearer ${process.env.FAKE_MODEL_KEY}`, ...sent }, whole]
+    : api === "gemini"
     ? [
         `${process.env.GOOGLE_GEMINI_BASE_URL}/v1beta/models/${model}:streamGenerateContent?alt=sse`,
         { "x-goog-api-key": process.env.GEMINI_API_KEY ?? "" },
@@ -365,7 +368,8 @@ async function askModel({ api, model, maxTokens = 32_000, tools = [] }) {
         { model, max_tokens: maxTokens, messages: [{ role: "user", content: "Write the report." }], stream: true },
       ];
   const response = await fetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
-  const answer = await response.text();
+  const answer = await response.text().catch(() => undefined);
+  if (answer === undefined) return { status: response.status, broken: true };
   return response.ok ? { status: response.status } : { status: response.status, refused: answer.slice(0, 300) };
 }
 
@@ -497,6 +501,7 @@ async function takeTurn(client, session, prompt, signal) {
       said({ type: "die" });
       process.kill(process.pid, "SIGKILL");
     }
+    if ("fail" in s) throw RequestError.internalError(undefined, s.fail);
     if ("lastWords" in s) {
       // Its stdout closed first, its last words on stderr `afterMs` later, then exit 1: an agent whose connection ends
       // before its stderr does, as a dying process's pipes can be read in either order.

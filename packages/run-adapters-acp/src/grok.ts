@@ -197,7 +197,7 @@ async function refuseWritable(rt: string): Promise<void> {
 /** Grok Build as a harness adapter (id `grok`): its pinned binary and runtime checked, its recipe for the run's model,
  *  and a Messages model proxy of its own for each Grok process, on the session's booking, admitting its agent host. */
 export function grokAdapter(options: GrokAdapterOptions): AgentAdapter {
-  const { binary, runtime, contextWindow, model, provider, price, maxOutputTokens, fetch, ...rest } = options;
+  const { binary, runtime, contextWindow, model, provider, price, maxOutputTokens, stepFailingMs, fetch, ...rest } = options;
   const release = GROK_PIN.releases[acpPlatform() ?? "linux-x86_64"];
   if (!release?.runtime || !acpPlatform()) throw unpinned("Grok Build", GROK_PIN.version);
   verifyPinnedBinary(binary, release.sha256);
@@ -216,6 +216,6 @@ export function grokAdapter(options: GrokAdapterOptions): AgentAdapter {
       await refuseWritable(rt);
       await placeGrokSessions(start.home, start.work, recipe.env!.GROK_AGENT!, start.signal);
     },
-    proxy: grokProxy({ model, provider, ...(price ? { price } : {}), ...(maxOutputTokens ? { maxOutputTokens } : {}), ...(fetch ? { fetch } : {}), ...(rest.log ? { log: rest.log } : {}), caller: (pid) => grokAgentHost(pid, rt, GROK_PIN.scripts.supervisor) }),
+    proxy: grokProxy({ model, provider, ...(price ? { price } : {}), ...(maxOutputTokens ? { maxOutputTokens } : {}), ...(stepFailingMs === undefined ? {} : { stepFailingMs }), ...(fetch ? { fetch } : {}), ...(rest.log ? { log: rest.log } : {}), caller: (pid) => grokAgentHost(pid, rt, GROK_PIN.scripts.supervisor) }),
   });
 }

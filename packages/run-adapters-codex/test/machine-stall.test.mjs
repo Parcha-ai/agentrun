@@ -21,7 +21,7 @@ const RECORDED_REQUEST = JSON.parse(readFileSync(new URL('./fixtures/responses-r
 /** The machine's bound in this test (the test's own timeout is far short of the default bound, so a machine that
  *  drops it fails): short, as the run waits on it in real time. */
 const STALL_MS = 1_000;
-const WORDS = 'the model sent nothing for 1 s, so the request was stopped';
+const WORDS = 'the model sent nothing for 1 s, so the request was stopped. Try again in a few minutes';
 
 test("the machine's proxy stops a request at the bound the host gives it: Codex reads the stall's error event, and the host's turn ends in its words", { timeout: 60_000 }, async (t) => {
   const halted = [];
