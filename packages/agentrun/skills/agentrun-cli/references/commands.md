@@ -1096,6 +1096,17 @@ Route: `POST /hooks/composio/{hook}`.
 - `--body JSON|@FILE|-` (`*/*`, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of `*/*`; any type is sent as given.
 
+### `agentrun local register-push-device DEVICE_ID`
+
+Register a phone to be told when a run asks a question.
+
+Route: `PUT /push/devices/{device_id}`.
+
+- `--platform ios|android` (string, one of these, required)
+- `--token STRING` (string, required): The device's Expo push token.
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json.
+
 ### `agentrun local restore-suggestion SUGGESTION_ID`
 
 Bring a discarded suggestion back (an undo).
@@ -1131,6 +1142,12 @@ Route: `POST /computers/{provider}/test`.
 Test the Archil account key at its region's control plane.
 
 Route: `POST /workspace/archil/test`.
+
+### `agentrun local unregister-push-device DEVICE_ID`
+
+Stop pushing to a phone.
+
+Route: `DELETE /push/devices/{device_id}`.
 
 ## login
 

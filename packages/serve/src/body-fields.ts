@@ -89,6 +89,7 @@ export const BODY_FIELDS = {
   scanForSuggestions: ["repo", "start", "run_id", "scan"],
   createSuggestedAgent: ["name"],
   createApiKey: ["name"],
+  registerPushDevice: ["platform", "token"],
   saveWebhook: ["url"],
   saveSlack: ["url", "events"],
   createTrigger: TRIGGER_FIELDS,

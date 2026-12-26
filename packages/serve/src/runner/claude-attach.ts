@@ -34,6 +34,7 @@ import { BOX_CWD } from "./codex-attach.js";
 import { claudeProjectFolder } from "./pane-drivers.js";
 import type { PtyAsk, PtyProgram } from "./pty-host.js";
 import { installOf, portOf } from "./pane-jail.js";
+import type { ModelRoute } from "./model-route.js";
 import { type PtyPane, type PtyPaneCommon, type PtyPaneJailed, runnerMachineNote } from "./pty-pane.js";
 import type { SubagentPolicy } from "../subagents-setting.js";
 
@@ -83,12 +84,14 @@ export const RUNNER_CWD_ENV = "AGENTRUN_PANE_RUNNER_CWD";
  *  spend nearly all a capped run had left. */
 export const CLAUDE_PANE_OUTPUT_TOKENS = 32_000;
 
-/** Where a pane's Claude Code summarises its conversation (CLAUDE_CODE_AUTO_COMPACT_WINDOW): at the model's own context
- *  window. Unset, the pinned CLI summarises a 1M model's near 400K tokens. It holds the number to the window it knows a
- *  Claude model by (200K for Haiku 4.5), so the largest serves every one. The route's window does not: a gateway's catalog
- *  lists Claude at 128K. For a model it does not know, the pinned CLI assumes 1M: one that is not Claude is held to 200K. */
-export function claudeCompactEnv(model: string): Record<string, string> {
-  return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: /^(?:anthropic\/)?claude-/.test(model) ? "1000000" : "200000" };
+/** Where a pane's Claude Code summarises its conversation (CLAUDE_CODE_AUTO_COMPACT_WINDOW): at 400K tokens, as the pinned
+ *  CLI does by itself on a 1M model until a summary has nothing to summarise yet. It holds the number to the window it knows
+ *  a Claude model by (200K for Haiku 4.5). The route's window does not serve: a gateway's catalog lists Claude at 128K. For
+ *  a model it does not know, the pinned CLI assumes 1M: one that is not Claude is held to 200K. Never past the input where
+ *  the model's price first rises (`cost.tiers`), which the CLI does not know. */
+export function claudeCompactEnv(model: string, cost?: { tiers?: readonly { inputTokensAbove: number }[] }): Record<string, string> {
+  const window = /^(?:anthropic\/)?claude-/.test(model) ? 400_000 : 200_000;
+  return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(Math.min(window, ...(cost?.tiers ?? []).map((tier) => tier.inputTokensAbove))) };
 }
 
 /** What the cap bounds the input of a pane's first turn request at (its bytes: no count on a route that is not
@@ -116,6 +119,8 @@ export function claudePaneOutputTokens(env: NodeJS.ProcessEnv): number {
 }
 
 export type ClaudeAttachOptions = PtyPaneCommon & {
+  /** The model's price tiers too: where its conversation is summarised (claudeCompactEnv). */
+  readonly route: Pick<ModelRoute, "cost">;
   /** Claude Code's home (HOME): its conversations under claudeProjectFolder(cwd), kept by the caller. Its settings are
    *  written fresh here. Never removed here. */
   readonly home: string;
@@ -349,7 +354,7 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
         CLAUDE_CODE_SUBAGENT_MODEL: opts.route.model,
         ...claudeSubagentEnv(opts.subagents),
         CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(opts.outputTokens ?? CLAUDE_PANE_OUTPUT_TOKENS),
-        ...claudeCompactEnv(opts.route.model),
+        ...claudeCompactEnv(opts.route.model, opts.route.cost),
         // Each on by default in the pinned CLI: thinking told as progress updates (this pane shows none), an MCP call run as
         // a task of its own, and the shell's start-up files run before a command is approved.
         CLAUDE_CODE_THINKING_DISPLAY_UPDATES: "0",

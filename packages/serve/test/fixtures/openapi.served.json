@@ -211,6 +211,8 @@
         "GET /settings/api-keys",
         "POST /settings/api-keys",
         "DELETE /settings/api-keys/{api_key_id}",
+        "PUT /push/devices/{device_id}",
+        "DELETE /push/devices/{device_id}",
         "GET /settings/webhook",
         "PUT /settings/webhook",
         "DELETE /settings/webhook",
@@ -594,6 +596,7 @@
         "Features.harness_keys",
         "Features.mcp_client",
         "Features.tool_permissions",
+        "Features.push_devices",
         "Features.webhooks",
         "Features.workspaces",
         "Features.fetch_budget",
@@ -710,6 +713,7 @@
         "ErrorCode.learning_off",
         "ErrorCode.runner_refused",
         "ErrorCode.api_keys_full",
+        "ErrorCode.push_devices_full",
         "ErrorCode.local_model_pulling",
         "ErrorCode.run_exists",
         "ErrorCode.harness_not_allowed",
@@ -39630,6 +39634,126 @@
         "x-agentrun-audience": "owner"
       }
     },
+    "/push/devices/{device_id}": {
+      "put": {
+        "x-agentrun-serve": "pushdevices/1",
+        "operationId": "registerPushDevice",
+        "tags": [
+          "local"
+        ],
+        "summary": "Register a phone to be told when a run asks a question",
+        "parameters": [
+          {
+            "name": "device_id",
+            "in": "path",
+            "required": true,
+            "description": "The app's own random id for this device: 8 to 128 letters, digits, `.`, `_` or `-`.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._-]{8,128}$"
+            }
+          }
+        ],
+        "description": "Saves the device's platform and Expo push token, replacing what it registered before. Each time a run comes to wait on a question, each registered device is sent, through Expo's push service, `{to, title: \"AgentRun\", body: \"A run needs your answer.\", data: {run_id}}` once, and nothing else of the run. The token is kept sealed and never answered. Only the credential that registered a device changes or removes it (403 forbidden to another), until that credential is revoked or its secret changes, when the device gets nothing more. A device hears of every run on the server, whoever started it, but only of questions asked after it was registered. A device Expo reports as not registered is removed. At most 100 devices (409 push_devices_full). 501 unsupported_here unless the server was started with AGENTRUN_PUSH_DEVICES=1 (features.push_devices).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "platform",
+                  "token"
+                ],
+                "properties": {
+                  "platform": {
+                    "enum": [
+                      "ios",
+                      "android"
+                    ]
+                  },
+                  "token": {
+                    "type": "string",
+                    "pattern": "^Expo(nent)?PushToken\\[[A-Za-z0-9_:-]{1,180}\\]$",
+                    "description": "The device's Expo push token."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Registered."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "501": {
+            "$ref": "#/components/responses/Unsupported"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      },
+      "delete": {
+        "x-agentrun-serve": "pushdevices/1",
+        "operationId": "unregisterPushDevice",
+        "tags": [
+          "local"
+        ],
+        "summary": "Stop pushing to a phone",
+        "parameters": [
+          {
+            "name": "device_id",
+            "in": "path",
+            "required": true,
+            "description": "The app's own random id for this device: 8 to 128 letters, digits, `.`, `_` or `-`.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._-]{8,128}$"
+            }
+          }
+        ],
+        "description": "Removes the device's registration, as a sign-out does. 204 too for a device not registered. 403 forbidden for one another credential registered.",
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "501": {
+            "$ref": "#/components/responses/Unsupported"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      }
+    },
     "/settings/webhook": {
       "get": {
         "x-agentrun-serve": "webhook/1",
@@ -63727,6 +63851,7 @@
           "learning_off",
           "runner_refused",
           "api_keys_full",
+          "push_devices_full",
           "local_model_pulling",
           "run_exists",
           "harness_not_allowed",
@@ -66035,6 +66160,11 @@
             "type": "boolean",
             "description": "Whether a tool setting may carry a permission (allow, ask, deny), which the tool gate holds every tool call to.",
             "x-agentrun-serve": "providers/1"
+          },
+          "push_devices": {
+            "type": "boolean",
+            "description": "Whether this server pushes a waiting question to the phones registered at /push/devices/{device_id}: true when it was started with AGENTRUN_PUSH_DEVICES=1. Absent on an earlier server, which has no such route.",
+            "x-agentrun-serve": "pushdevices/1"
           },
           "webhooks": {
             "type": "object",

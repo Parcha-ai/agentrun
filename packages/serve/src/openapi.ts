@@ -88,6 +88,7 @@ import "./email/routes.js";
 import "./calendar/routes.js";
 import { MCP_SETTINGS_PAGE } from "./mcp-oauth.js";
 import { ATTEMPTS_KEPT, MESSAGE_TYPES, WEBHOOK_EVENTS } from "./webhooks.js";
+import { DEVICE_ID, EXPO_TOKEN, PUSH_DEVICES_LIMIT, PUSH_PLATFORMS } from "./push.js";
 import { SLACK_EVENTS, SLACK_HOST, SLACK_MESSAGE_TYPES } from "./slack.js";
 import { DEFAULT_SCHEME, SCHEME_NAMES, SIGNATURE_SCHEMES } from "./trigger-signatures.js";
 import { HOOK_BODY_MS } from "./push-handler.js";
@@ -1233,6 +1234,7 @@ const AGENT_TOOLS = {
   },
   "x-agentrun-serve": "providers/1",
 };
+const PUSH_DEVICE_ID = { name: "device_id", in: "path", required: true, description: "The app's own random id for this device: 8 to 128 letters, digits, `.`, `_` or `-`.", schema: { type: "string", pattern: DEVICE_ID.source } };
 const API_KEY_ID = { name: "api_key_id", in: "path", required: true, description: "The key, as the list names it (`id`).", schema: { type: "string" } };
 /** An API key as every read answers it (api-keys.ts): never its value, a prefix, a length or a hash. */
 const API_KEY_FIELDS = {
@@ -5048,6 +5050,23 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "apikeys/1",
     },
   },
+  "/push/devices/{device_id}": {
+    put: {
+      operationId: "registerPushDevice", tags: ["local"], summary: "Register a phone to be told when a run asks a question",
+      parameters: [PUSH_DEVICE_ID],
+      description: `Saves the device's platform and Expo push token, replacing what it registered before. Each time a run comes to wait on a question, each registered device is sent, through Expo's push service, \`{to, title: "AgentRun", body: "A run needs your answer.", data: {run_id}}\` once, and nothing else of the run. The token is kept sealed and never answered. Only the credential that registered a device changes or removes it (403 forbidden to another), until that credential is revoked or its secret changes, when the device gets nothing more. A device hears of every run on the server, whoever started it, but only of questions asked after it was registered. A device Expo reports as not registered is removed. At most ${PUSH_DEVICES_LIMIT} devices (409 push_devices_full). 501 unsupported_here unless the server was started with AGENTRUN_PUSH_DEVICES=1 (features.push_devices).`,
+      requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["platform", "token"], properties: { platform: { enum: [...PUSH_PLATFORMS] }, token: { type: "string", pattern: EXPO_TOKEN.source, description: "The device's Expo push token." } } } } } },
+      responses: { "204": { description: "Registered." }, ...errors(401, 403, 409, 422, 429, 500, 501) },
+      "x-agentrun-serve": "pushdevices/1",
+    },
+    delete: {
+      operationId: "unregisterPushDevice", tags: ["local"], summary: "Stop pushing to a phone",
+      parameters: [PUSH_DEVICE_ID],
+      description: "Removes the device's registration, as a sign-out does. 204 too for a device not registered. 403 forbidden for one another credential registered.",
+      responses: { "204": { description: "Removed." }, ...errors(401, 403, 429, 500, 501) },
+      "x-agentrun-serve": "pushdevices/1",
+    },
+  },
   "/settings/webhook": {
     get: {
       operationId: "getWebhook", tags: ["local"], summary: "The webhook this server POSTs run notices to, if one is set; never its secret",
@@ -6771,6 +6790,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "mcpservers/1",
     },
     tool_permissions: { type: "boolean", description: "Whether a tool setting may carry a permission (allow, ask, deny), which the tool gate holds every tool call to.", "x-agentrun-serve": "providers/1" },
+    push_devices: { type: "boolean", description: "Whether this server pushes a waiting question to the phones registered at /push/devices/{device_id}: true when it was started with AGENTRUN_PUSH_DEVICES=1. Absent on an earlier server, which has no such route.", "x-agentrun-serve": "pushdevices/1" },
     webhooks: {
       type: "object", additionalProperties: false, required: ["routes", "events", "signing", "at_rest"],
       properties: { routes: { type: "boolean" }, events: { type: "array", items: { enum: [...WEBHOOK_EVENTS] } }, signing: { const: "standard-webhooks/v1" }, at_rest: { const: "sealed" }, env: { type: "boolean", description: "Whether the webhook is the one the server was started with (AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET): its messages are signed with that secret, a read says `signing: \"env\"`, and a PUT, a rotation or a removal is 409 key_set_by_server. Absent on an earlier server, which has no such setting.", "x-agentrun-serve": "webhookenv/1" } },

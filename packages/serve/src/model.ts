@@ -1059,8 +1059,8 @@ const GATEWAY_WINDOW = 128_000;
 /** The gateway models whose catalog window they take (catalogWindow), by vendor: OpenAI's gpt-6.1, gpt-6.2 and gpt-6.3
  *  models, Particle's own route, and Qwen4 Max on Fireworks, which serves 262,144 tokens
  *  (https://fireworks.ai/models/fireworks/qwen4-max, read 2026-12-13) and bills them at one price. Every other model keeps
- *  GATEWAY_WINDOW. Claude's route falls back to Vertex, whose window is not known, and the catalog's 1M for it would let a
- *  conversation grow several times larger before pi compacts it, at Anthropic's long-context price. Other OpenAI models'
+ *  GATEWAY_WINDOW. Claude's 1M would let a conversation grow several times larger before pi compacts it, each request
+ *  paying for all of it; a harness that summarises at a window of its own takes it (vendorWindow). Other OpenAI models'
  *  routes state no window. Raising any of those is a decision of its own. */
 const RAISED_WINDOWS: ReadonlyMap<string, RegExp> = new Map([["openai", /^gpt-6[.-][1-3]-/], ["particle", /^particle-1$/], ["fireworks", /^qwen4-max$/]]);
 
@@ -1093,10 +1093,24 @@ function raisedEntry(catalog: ReadonlyMap<string, readonly Listed[]>, id: string
  *  threshold (OpenAI bills 2x input and 1.5x output above it, and serves more), not the model's whole window. Undefined
  *  for any other model: GATEWAY_WINDOW. */
 export function catalogWindow(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, named: string | undefined): number | undefined {
-  const entry = raisedEntry(catalog, id, named);
+  return windowUnderTier(raisedEntry(catalog, id, named));
+}
+
+/** A listed model's window, never past the input where its price first rises. */
+export function windowUnderTier(entry: { contextWindow?: number; cost?: { tiers?: ModelCost["tiers"] } } | undefined): number | undefined {
   if (!entry?.contextWindow) return undefined;
-  const tiers = (entry.cost.tiers ?? []).map((tier) => tier.inputTokensAbove).filter((above) => Number.isSafeInteger(above) && above > 0);
+  const tiers = (entry.cost?.tiers ?? []).map((tier) => tier.inputTokensAbove).filter((above) => Number.isSafeInteger(above) && above > 0);
   return Math.min(entry.contextWindow, ...tiers);
+}
+
+/** The window of `vendor`'s own model that the gateway's `id` names, under its first price tier, for a harness that
+ *  summarises at a window of its own (AdapterFacts.vendorWindow). Undefined for an id that names another vendor's route or
+ *  none the catalog lists under `vendor`. */
+export function vendorWindow(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, vendor: string): number | undefined {
+  const segments = id.split("/");
+  const own = segments.at(-1)!;
+  if (segments.length > 1 && segments.at(-2) !== vendor) return undefined;
+  return windowUnderTier([own, ...flippedForms(own)].flatMap((form) => catalog.get(form) ?? []).find((listed) => listed.provider === vendor && listed.contextWindow));
 }
 
 /** The output ceiling of a gateway model nothing lists an output max for (gatewayOutputCeiling). */
