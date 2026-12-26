@@ -45,6 +45,7 @@ export type Step = { row: TimelineRow; ms?: number; saved?: string; times?: numb
  *  - A question's `ask_person` rows fold away behind its own waiting row (the waiting row's id is its row's, plus
  *    ":waiting"), so an ask with no waiting row (one interrupted) still shows.
  *  - A failure repeated in a row is said once, with how many times: the same message, detail and agent.
+ *  - What the server told the model about its computer (`phase: "model_note"`) asks nothing of a person: no step.
  *  - Of the cumulative "cost so far" rows, only the last stays, at the end. */
 export function steps(rows: readonly TimelineRow[]): Step[] {
   const results = new Map(rows.filter((r) => r.kind === "tool_result" && r.tool_use_id).map((r) => [r.tool_use_id!, r]));
@@ -58,7 +59,7 @@ export function steps(rows: readonly TimelineRow[]): Step[] {
   // The step the row before this one belongs to: a phase's saved file goes to the step of the result it follows.
   let before: Step | undefined;
   for (const r of rows) {
-    if (r.kind === "usage") continue;
+    if (r.kind === "usage" || r.phase === "model_note") continue;
     if (r.tool_name === "ask_person" && (r.kind === "tool_use" || r.kind === "tool_result") && asked(r)) { before = undefined; continue; }
     // A result whose call is on the timeline folds into the call's step.
     if (r.kind === "tool_result" && r.tool_use_id && called.has(r.tool_use_id)) { before = byCall.get(r.tool_use_id); continue; }

@@ -19,7 +19,7 @@ export type TimelineKind =
   | "tool_approval_requested";
 
 /** What a `phase` row says it is (`TimelineEvent.phase`). */
-export const PHASES = ["runner_claimed"] as const;
+export const PHASES = ["runner_claimed", "model_note"] as const;
 
 /** The public `TimelineEvent` (its 13 base fields) plus the open additions, all optional. */
 export type TimelineEvent = {
@@ -65,7 +65,8 @@ export type TimelineEvent = {
   /** `true` on a `phase` row that is a turn's error: what a harness reported as one, on a run or sub-agent that went on. */
   turn_error?: true;
   /** On a `phase` row, what it tells, for the ones a client needs to know without reading the summary: `runner_claimed`,
-   *  a runner took the run up. Never which runner. */
+   *  a runner took the run up, never which runner; `model_note`, the server told the run's model where its computer
+   *  reaches or where the run's files are, which asks nothing of a person. */
   phase?: (typeof PHASES)[number];
   /** `true` on the `tool_result` row of a call refused before it ran (its host's mark, CALL_REFUSED: a gate's deny, a
    *  person's, a call held for an approval the run ended or stopped without): it never ran, so it never failed, though
@@ -1228,7 +1229,10 @@ function createProjector(options: TimelineOptions) {
       const data = obj(entry.data);
       const told = str(data?.words);
       const words = told && entry.kind === CAP_WRAPUP && data?.capUsd !== undefined && options.costWords === false ? CAP_WRAPUP_UNPRICED : told;
-      if (words) add(make("phase", conv, `${base}${NOTE_SUFFIX}`, { summary: `AgentRun: ${words}`, text: words, origin: "server" }));
+      // Where the computer reaches and where its files are (the marks runner/adapter-loop.ts writes): words for the model
+      // alone. A replaced computer's note has neither mark: what was on the old one is gone, which a person should see.
+      const forModel = entry.kind === COMPUTER_NOTE && (data?.reach === true || data?.files === true);
+      if (words) add(make("phase", conv, `${base}${NOTE_SUFFIX}`, { summary: `AgentRun: ${words}`, text: words, origin: "server", ...(forModel ? { phase: "model_note" as const } : {}) }));
       return out;
     }
     const metered = meter.push(entry);
@@ -1410,7 +1414,7 @@ function createProjector(options: TimelineOptions) {
       const sandbox = sandboxEvent(obj(entry.data)?.sandbox);
       // Only the row naming a claim's runner keeps a `runner` beside its words (runner/adapter-loop.ts claimedByEntry).
       const claimed = typeof obj(entry.data)?.runner === "string";
-      if (summary) add(make("phase", conv, base, { summary: firstLine(redactText(summary)), ...(obj(entry.data)?.turnError === true ? { turn_error: true as const } : {}), ...(claimed ? { phase: PHASES[0] } : {}), ...(sandbox ? { sandbox } : {}) }));
+      if (summary) add(make("phase", conv, base, { summary: firstLine(redactText(summary)), ...(obj(entry.data)?.turnError === true ? { turn_error: true as const } : {}), ...(claimed ? { phase: "runner_claimed" as const } : {}), ...(sandbox ? { sandbox } : {}) }));
     } else if (entry.kind === USER_SHELL) {
       // A person's command and its output, as the model's record has them: redacted by the host once more before any cut,
       // as a person's message is. Its rows are a call's pair, the person's, so a client shows it as a command that ran.

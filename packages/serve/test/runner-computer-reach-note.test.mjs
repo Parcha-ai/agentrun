@@ -130,7 +130,10 @@ const rests = (one, states) => until(async () => {
 }, `the run rests (${states.join(", ")})`);
 
 const count = (requests) => requests.map((body) => (JSON.stringify(body).match(NOTES) ?? []).length);
-const reachRows = async (one) => (await runTimeline(one.server, RUN, ctx)).map((entry) => entry.summary).filter((summary) => /^AgentRun: This \w+ is configured for/.test(summary ?? ""));
+const reachRows = async (one) => (await runTimeline(one.server, RUN, ctx)).filter((row) => /^AgentRun: This \w+ is configured for/.test(row.summary ?? "")).map((row) => {
+  assert.equal(row.phase, "model_note", "the row says it was words for the model");
+  return row.summary;
+});
 
 const WRITE = { call: "write", args: { path: "notes.txt", content: "looked" } };
 
@@ -238,6 +241,7 @@ test("a runner that takes a parked run up says so as the first one did, on a run
   const told = JSON.stringify(rows.map((r) => [r.kind, r.summary, r.phase, r.sandbox?.surface]));
   assert.deepEqual(rows.filter((r) => "phase" in r).map((r) => [r.kind, r.phase, r.summary.split(" (")[0]]), [
     ["phase", "runner_claimed", "Run by runner runner-a"],
+    ["phase", "model_note", rowOf(NONE).split(" (")[0]],
     ["phase", "runner_claimed", "Run by runner runner-b"],
   ], told);
 });
@@ -249,6 +253,6 @@ test("a run whose computer starts before its isolation is known still says that 
   const told = JSON.stringify(rows.map((r) => [r.kind, r.summary, r.phase, r.sandbox?.surface]));
   assert.equal(rows[0].summary.split(" (")[0], "Run by runner runner-a", told);
   assert.equal(rows[0].sandbox, undefined, "written before the record was known");
-  assert.deepEqual(rows.filter((r) => "phase" in r), [rows[0]], told);
+  assert.deepEqual(rows.filter((r) => r.phase === "runner_claimed"), [rows[0]], told);
   assert.equal(rows[0].phase, "runner_claimed");
 });
