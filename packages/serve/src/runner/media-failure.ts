@@ -6,6 +6,14 @@ import { falModelIdIssue } from "../fal-gateway-models.js";
 export const MEDIA_FAILED = "media_failed";
 /** The most media calls one program makes, each list, search, upload, run and save counted as one. */
 export const MEDIA_MAX_CALLS = 64;
+/** What was wrong with a file the caller gave: not in an accepted form (`form`; `upload_form` for media.upload, which
+ *  takes no asset), not an asset of this run's as a call returned it (`asset`), not there or not open to this run
+ *  (`unreadable`), larger than an input may be (`too_large`), no media file (`type`), another file than the run first read
+ *  (`changed`), one file too many for a call (`too_many`), or given where the model's schema takes none (`undeclared`). */
+export type InputFileFault = "form" | "upload_form" | "asset" | "unreadable" | "too_large" | "type" | "changed" | "too_many" | "undeclared";
+/** The most input files one media call takes, and the most MiB each may be. */
+export const INPUT_FILES_MAX = 20;
+export const INPUT_FILE_MIB = 50;
 export type MediaFailure =
   | { kind: "jail" | "save_path" | "save_extension" | "save_exists" }
   // The cap's room for a step: the run's own budget spent (`by` absent), or the step's provider allowance and the run's
@@ -14,6 +22,9 @@ export type MediaFailure =
   // The caller's own program or input, each named by its kind alone: no script text, file reference, inline data or fal
   // answer crosses into the sentence.
   | { kind: "program" | "sequential" | "inline_data" | "arguments" | "disk_path" | "model_unknown" | "model_input" | "content_policy" | "prompt_empty" }
+  // A file the caller gave a call that can't be used (`why`), and the field it was given in (`field`), named only where the
+  // model's own schema declares it: never the reference, the address or a field name the program made up.
+  | { kind: "input_file"; why: InputFileFault; field?: string }
   // The program asked for one more media call than a program may make (`limit`), with `finished` calls answered before it.
   | { kind: "call_limit"; limit: number; finished: number }
   // The program used its whole script time (`seconds`), waits for a model apart, with `finished` calls answered before it.
@@ -69,12 +80,12 @@ const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "U
 export const GATEWAY_REFUSED_WORDS = "Media submission refused. No job was made for that step.";
 
 /** The kinds that are the caller's own program or input, each by name: an error in its own code, a second media call
- *  before the first finished, more media calls or script time than a program may take (call_limit, time_limit), inline data, invalid arguments, a disk path, a malformed or retired model id or one its
+ *  before the first finished, more media calls or script time than a program may take (call_limit, time_limit), inline data, a file it gave that can't be used (input_file), invalid arguments, a disk path, a malformed or retired model id or one its
  *  catalog row says fal does not have (model_unknown), fal's refusal of its input (model_input), its provider's content
  *  policy's refusal of it (content_policy), an empty prompt, a catalog query it made wrong, a model the agent does not list, input fields its schema does not take, and an output
  *  path or name it gave that is reserved, does not match or is taken. A kind not named here is never the caller's. */
 const CALLER_KINDS: ReadonlySet<MediaFailure["kind"]> = new Set<MediaFailure["kind"]>([
-  "program", "sequential", "call_limit", "time_limit", "inline_data", "arguments", "disk_path", "model_unknown", "model_input", "content_policy", "prompt_empty",
+  "program", "sequential", "call_limit", "time_limit", "inline_data", "input_file", "arguments", "disk_path", "model_unknown", "model_input", "content_policy", "prompt_empty",
   "catalog_query", "model_not_listed", "input_fields", "save_path", "save_extension", "save_exists",
 ]);
 
@@ -106,6 +117,27 @@ export function mediaFailureCause(reason: MediaFailure): "setup" | "limit" | "pl
 
 /** A stored model id as its sentence names it: the id where it reads as one, else none. */
 const modelNamed = (model: unknown): string | undefined => typeof model === "string" && falModelIdIssue(model) === undefined ? model : undefined;
+
+// The forms every call takes. media.upload makes an asset and takes none, so the asset is named for the other calls alone.
+const FILE_FORMS = " Give a file as { file_id }, { attachment_id }, { context_path } or { run_id, path }, or as a public https:// address with no sign-in and no redirect.";
+const INPUT_FILE_SAID: Record<InputFileFault, (file: string) => string> = {
+  form: (file) => `${file} is empty or not in a form a media call takes.${FILE_FORMS} An asset a media call returned is taken too, whole.`,
+  upload_form: () => `The file given to media.upload is empty or not in a form it takes.${FILE_FORMS}`,
+  asset: (file) => `${file} is not an asset of this run, or was modified. Pass the whole asset as the media call returned it.`,
+  unreadable: (file) => `${file} could not be read: it does not exist, this run may not open it, or its address is not public or redirects.${FILE_FORMS}`,
+  too_large: (file) => `${file} is larger than ${INPUT_FILE_MIB} MiB, the most an input file may be. Give a smaller file.`,
+  type: (file) => `${file} is not an image, audio, video or 3D file a media call takes, or its content does not match its stated type. Give another file.`,
+  changed: (file) => `${file} has changed since the run first read it. Run the program again with the file as it is now.${RERUN}`,
+  too_many: () => `The call gives more than ${INPUT_FILES_MAX} input files, the most one media call takes. Give fewer files.`,
+  undeclared: (file) => `${file} holds a file, a link or raw data where the model's input schema takes none. Check its file fields with media.search({ id }).`,
+};
+/** The sentence for a file the caller gave that can't be used; none for a stored end that names no known fault. The field
+ *  is named where it reads as a schema's field name, checked again on read. */
+function inputFileSaid(why: unknown, field: unknown): string | undefined {
+  if (typeof why !== "string" || !Object.hasOwn(INPUT_FILE_SAID, why)) return undefined;
+  const file = typeof field === "string" && /^[a-z][a-z0-9_]{0,63}$/i.test(field) ? `The input ${field}` : "An input of this call";
+  return INPUT_FILE_SAID[why as InputFileFault](file) + " No job was made and nothing was charged for this call.";
+}
 
 /** A media run's error from its kind: its code and sentence (mediaSentence), and, for a `media_failed` or a media
  *  output's `output_invalid` (a path or name the program gave), the class of the failure as `details.reason`
@@ -156,6 +188,10 @@ function mediaSentence(reason: MediaFailure): { code: string; retryable: boolean
     }
     case "inline_data":
       return refused("Use a media file reference instead of inline data. Stage the file with media.upload and pass the asset it returns. Nothing was sent." + ENDS);
+    case "input_file": {
+      const said = inputFileSaid(reason.why, reason.field);
+      return said ? refused(said + ENDS) : undefined;
+    }
     case "arguments":
       return refused("A media call had invalid arguments. Check each call against the media declarations. Nothing was sent for that call." + ENDS);
     case "disk_path":

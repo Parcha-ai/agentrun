@@ -35,6 +35,7 @@ test("the runner's log line names which refusal a refused submit was, and never 
 test("a media failure's class is the caller's for its program or input, and ours for the catalog, an output or a refused submit", () => {
   const refused = [
     { kind: "program" }, { kind: "sequential" }, { kind: "call_limit", limit: 5, finished: 5 }, { kind: "time_limit", seconds: 5, finished: 5 }, { kind: "inline_data" }, { kind: "arguments" }, { kind: "disk_path" },
+    { kind: "input_file", why: "form" }, { kind: "input_file", why: "unreadable", field: "image_url" },
     { kind: "model_unknown" }, { kind: "model_input" }, { kind: "content_policy" }, { kind: "prompt_empty" }, { kind: "catalog_query" },
     { kind: "submission" }, { kind: "submission", gate: "input_media_unreadable" }, { kind: "submission", gate: "moderation_blocked" },
     { kind: "model_not_listed", model: "demo/x" }, { kind: "input_fields", model: "demo/x" },
@@ -55,6 +56,21 @@ test("a media failure's class is the caller's for its program or input, and ours
   // split refused it, which is ours to look at, so it pages.
   assert.equal(mediaFailureCause({ kind: "budget", hold: 1, available: 0, by: "allowance" }), "platform");
   assert.equal(mediaFailureCause({ kind: "jail" }), "setup");
+});
+
+test("a wrong file's reason is rebuilt from its fault and field alone, and a stored one that names neither says nothing of its own", () => {
+  for (const why of ["form", "asset", "unreadable", "too_large", "type", "changed", "too_many", "undeclared"]) {
+    const error = mediaRunError({ kind: "input_file", why, field: "image_url" });
+    assert.deepEqual([error.code, error.retryable, error.details], ["media_failed", false, { reason: "refused" }], why);
+    assert.equal(error.message.startsWith("The input image_url "), why !== "too_many", error.message);
+  }
+  for (const field of ["https://x.example", "a b", "", 7, "x".repeat(65)]) {
+    assert.ok(mediaRunError({ kind: "input_file", why: "form", field }).message.startsWith("An input of this call "), String(field));
+  }
+  // media.upload takes no asset, so its sentence and an unreadable file's (either call's) name none.
+  assert.match(mediaRunError({ kind: "input_file", why: "form" }).message, /asset/);
+  for (const why of ["upload_form", "unreadable"]) assert.doesNotMatch(mediaRunError({ kind: "input_file", why }).message, /asset/);
+  for (const why of [undefined, "constructor", "private words"]) assert.equal(mediaRunError({ kind: "input_file", why }), undefined);
 });
 
 test("a media_failed error serves its class as details.reason, and a moderation block serves none", () => {
