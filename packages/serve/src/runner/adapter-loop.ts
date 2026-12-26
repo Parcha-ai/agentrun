@@ -68,6 +68,14 @@ export const lastRootStep = <T extends { readonly kind: string; readonly data?: 
   // A lower cap's raise entry is bookkeeping too: the claim that reopened the run writes it before the turn's message.
   entries.findLast((entry) => !CLAIM_BOOKKEEPING.has(entry.kind) && !(entry.kind === KINDS.raise && (entry.data as RaiseData | undefined)?.lowers !== undefined));
 
+/** The summary of a run paused because its usage could not be read afresh, on its row and its root (HOST_PHASE). */
+const STALE_USAGE = "Usage is stale. Send a message after usage refreshes to continue.";
+const isUsagePause = (entry: { readonly kind: string; readonly data?: unknown }): boolean =>
+  entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === STALE_USAGE;
+/** Whether the run paused for fresh usage after its last raise: that raise's follow-up was sent, and the pause closed it. */
+const pausedSinceRaise = (entries: readonly { readonly kind: string; readonly data?: unknown }[]): boolean =>
+  entries.findLastIndex(isUsagePause) > entries.findLastIndex((entry) => entry.kind === KINDS.raise && (entry.data as RaiseData | undefined)?.lowers === undefined);
+
 /** A learned workflow's handback is the server's message to the agent, never the person's. */
 const HANDED_BACK_ORIGIN: MessageOrigin = { kind: "server", reason: "handed_back" };
 /** A raised run's follow-up is the server's message (the kernel cap's followUpOf), never the person's. */
@@ -2232,9 +2240,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // retrying on the third consecutive stale read, even for clients
         // willing to retry a 503 forever. A fresh admission resets the count.
         let staleReads = 0;
-        const staleUsage = "Usage is stale. Send a message after usage refreshes to continue.";
         const checkUsage: BeforeRequest = async request => {
-          if (staleReads >= 3) throw new Error(staleUsage);
+          if (staleReads >= 3) throw new Error(STALE_USAGE);
           try {
             const answer = await theCap().before(request);
             staleReads = 0;
@@ -2246,7 +2253,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               return terminal;
             }
             if (spec.runCap.turnBudget && error instanceof Error && error.name === "UsageCutUnavailable" && ++staleReads >= 3) {
-              throw new Error(staleUsage);
+              throw new Error(STALE_USAGE);
             }
             throw error;
           }
@@ -3399,6 +3406,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // (anything on the root after the end, or a root input in flight: a takeover or a drain mid follow-up) is no reopen:
         // its session recovers that turn as any open turn.
         let endBeforeReopen: EndData | undefined;
+        // Woken from a pause for fresh usage: with no message placed, the run ends on the turn that was refused.
+        let usagePaused = false;
         if (restarts === 0) {
           const rootId = root.id;
           // Read before this claim's own writes (foundEntries), and past the bookkeeping any claim writes on the root before
@@ -3455,6 +3464,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (!endsRoot && !inFlight && (spec.attached?.woken || (spec.attached?.pausedOnce && session!.state === "open_turn")) && !(await firstTurnFailed())) {
             if (session!.state === "open_turn") await session!.settleOpenTurn();
             if (session!.state === "idle") reopen = {};
+          }
+          // Paused for fresh usage in the run's first turn: the pause closed that turn, and pi's session reads it open on
+          // every later claim. Settled, never recovered (its end would be told as the run's). With no turn since, the message
+          // that woke the run is this claim's turn; else the newest message's is, however it ended (idleTurnOf).
+          const pausedAt = spec.record === "loop" || endsRoot || inFlight || session!.state !== "open_turn" ? -1 : foundEntries.findLastIndex(isUsagePause);
+          if (pausedAt >= 0) {
+            await session!.settleOpenTurn();
+            usagePaused = pausedAt > (lastInRoot ? foundEntries.lastIndexOf(lastInRoot) : -1);
+            if (usagePaused) reopen = {};
           }
         }
         opened();
@@ -3525,9 +3543,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // A raise that resumed its pause, whose follow-up this claim did not send: a runner lost after the raise entry's
           // commit, before the follow-up's submission or with its turn still open. Sent under its own id, so pi answers
           // one already placed from its submission and never places it twice; and the turn this claim runs, whose end is
-          // the run's, is the follow-up's, never the first input's.
+          // the run's, is the follow-up's, never the first input's. One a pause for fresh usage closed is over: the turn is
+          // the message's that woke the run.
           const state = await raiseStateOf();
-          if (state.pause === undefined && state.lastRaise?.pause !== undefined) {
+          if (state.pause === undefined && state.lastRaise?.pause !== undefined && !pausedSinceRaise(await entriesOf(gate.journal, root.id, context))) {
             const followUp = spec.cap.followUpOf(state.lastRaise.to).text;
             const followUpId = raiseFollowUpId(state.lastRaise.pause);
             await markServerFollowUp(harness, root, followUp, followUpId);
@@ -3840,7 +3859,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           void tick();
           stopLooking = () => (clearInterval(look), unsubscribe());
         }
-        let turn: Promise<TurnEnd | "lapsed"> = alone ? new Promise<never>(() => {}) : firstFromClient ? firstClientTurn(gate) : placed ? session!.turnEnd() : idleTurnOf(harness, root);
+        let turn: Promise<TurnEnd | "lapsed"> = alone ? new Promise<never>(() => {}) : firstFromClient ? firstClientTurn(gate) : placed ? session!.turnEnd() : usagePaused ? Promise.resolve({ status: "failed" }) : idleTurnOf(harness, root);
         // Set on every way out of the loop below but parkOn's, which returns before it is read.
         let data!: EndData;
         /** The first client's message, waited for while the run holds for its clients (codex-run-front.ts
@@ -3996,10 +4015,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // A client can also give up before the retry limit. This pause
             // needs fresh usage, so it must not ask for a cap raise.
             closeParkAdmission(gate);
-            const parked = gate.expect(writesEntry(HOST_PHASE), { run: { state: "parked", summary: staleUsage } });
+            const parked = gate.expect(writesEntry(HOST_PHASE), { run: { state: "parked", summary: STALE_USAGE } });
             parked.catch(() => undefined);
             await harness.commit(tx => tx.appendEntry(ROOT_CONVERSATION_ID, {
-              kind: HOST_PHASE, data: { summary: staleUsage, at: now() },
+              kind: HOST_PHASE, data: { summary: STALE_USAGE, at: now() },
             }), context);
             await parked;
             return await parkClaim(harness, gate, "stale");
