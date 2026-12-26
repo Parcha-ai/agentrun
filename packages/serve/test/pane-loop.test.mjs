@@ -42,7 +42,6 @@ const { openSqliteStore, openStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { childLoops } = await import("../dist/runner/run-child-host.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { createPaneLoop, LAYER_READ_RETRIES, mirrorThreads, ownGrowth, paneBoxLedger, paneModel, pushThroughBox, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
 clockHook.deregister();
@@ -655,7 +654,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, layerM
   const claimed = new Proxy(store, { get: (target, key) => (key === "journal" ? (claim) => journalOf(target.journal(claim)) : key === "watchCommands" ? watched(target) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
   const runnerOf = (name, deps) => {
     const one = startRunner({
-      store: claimed, name, ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000, ...(unheard ? { commandPollMs: 600_000 } : {}),
+      store: claimed, name, leaseMs: 30_000, stopMarginMs: 5_000, ...(unheard ? { commandPollMs: 600_000 } : {}),
       // `ownProcesses`: claimed as a server's runner claims (run-child-host.ts childLoops), where each run that does not stay
       // in its runner is a process of its own; else the pane loop alone, in this process.
       createLoop: ownProcesses || isolation

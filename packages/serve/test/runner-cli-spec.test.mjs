@@ -27,7 +27,6 @@ const { readAgentAttach } = await import("../dist/agent-attach.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords, messagesOf } = await import("../dist/runner/journal-reader.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { CODEX_STANDIN_ENV, OPENCODE_STANDIN_ENV, startCodexStateSeed } = await import("../dist/adapters.js");
@@ -132,7 +131,6 @@ async function runOn(t, { harness, model, env: envOf, prepare, launch: more = {}
   runner = startRunner({
     store,
     name: "runner-a",
-    ...CONFORMANCE_TIMING,
     leaseMs: 30_000,
     stopMarginMs: 5_000,
     createLoop: createDispatchLoop({

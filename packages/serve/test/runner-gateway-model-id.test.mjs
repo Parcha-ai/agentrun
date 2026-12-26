@@ -22,7 +22,6 @@ const { adapterRunSpecFromLaunch, capModelOf, PI_WIRES } = await import("../dist
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { providerFromRoute } = await import("../dist/runner/workflow-spec.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { chooseModel, runModels, MODEL_PROVIDER } = await import("../dist/model.js");
 const { LEARNED_WORKFLOW_TOOL } = await import("../dist/learned-workflow.js");
 
@@ -165,7 +164,7 @@ for (const row of ROWS) {
     const { dir, server, store } = await storeWith(t, revision, launch, [{ name: "answer", description: "Answers a question as a number", workflow: answerFlow }]);
     const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: async () => ({ release: async () => {} }) };
     const runner = startRunner({
-      store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000,
+      store, name: "runner-a", leaseMs: 60_000, stopMarginMs: 5_000,
       createLoop: createDispatchLoop({
         launchOf: (runId) => store.runs.launch(runId),
         resolve: (name, given) => (name === harness ? createAdapterLoop((claim, run) => cliRunSpecFromLaunch(given, run, deps, claim)) : undefined),

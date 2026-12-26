@@ -402,7 +402,6 @@ test("across epochs: epoch N+1's open from its claim read is its own, N keeps N'
 
 test("two runs claimed at once by one runner, each in a process of its own: each run's process is handed its own run's token, never the other's", { timeout: 180_000 }, async (t) => {
   const { startRunner } = await import("../dist/runner/runner.js");
-  const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
   const { computerForClaim } = await import("../dist/workspace/index.js");
   const { childLoops } = await import("../dist/runner/run-child-host.js");
   const { routeOf } = await import("../dist/runner/model-route.js");
@@ -450,7 +449,7 @@ test("two runs claimed at once by one runner, each in a process of its own: each
   const computerDeps = { kinds: KINDS, providers: {}, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, log };
   const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey, routeOf, computerForClaim, computerDeps, log };
   const createLoop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log });
-  runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000, createLoop, redact });
+  runner = startRunner({ store, name: "runner-a", leaseMs: 60_000, stopMarginMs: 5_000, createLoop, redact });
   const end = Date.now() + 150_000;
   let rows;
   for (;;) {

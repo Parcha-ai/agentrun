@@ -6,7 +6,7 @@
 // and a selection that cannot be worked out fails the shard rather than running a different plan.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
@@ -127,6 +127,35 @@ test("AGENTRUN_TEST_RESULTS keeps each node --test suite's results by name, and 
   const text = readFileSync(join(kept, 'any-1.stall.ndjson'), 'utf8');
   assert.match(text, /"type":"pass","name":"is whole"/);
   assert.doesNotMatch(text, /planted/);
+});
+
+test("a suite that runs as a whole gets a folder of its own for its results: pi-browser's script keeps them there, and fails for a file that exits with 0 before its last test", { timeout: 90_000 }, async (t) => {
+  const kept = join(scratch, 'whole-results');
+  const run = async (name, files) => {
+    // pi-browser's own script in a package of its own, beside this repository's runner.
+    const root = repo(name, files, 'node scripts/run-tests.mjs');
+    write(join(root, 'scripts/ci-shards.json'), { rootSuites: ['test:release'], whole: { stall: 'node scripts/run-tests.mjs' }, pools: { any: { shards: 1 } } });
+    mkdirSync(join(root, 'packages/stall/scripts'));
+    cpSync(join(dirname(script), '../packages/pi-browser/scripts/run-tests.mjs'), join(root, 'packages/stall/scripts/run-tests.mjs'));
+    mkdirSync(join(root, 'packages/serve'));
+    symlinkSync(join(dirname(script), '../packages/serve/scripts'), join(root, 'packages/serve/scripts'));
+    return shard(t, root, 'any-1', { CI_SHARD_TIMEOUT_MS: '30000', AGENTRUN_TEST_RESULTS: join(kept, name) });
+  };
+  const whole = "import test from 'node:test'; test('is whole', () => { console.log('planted-line'); }); test('has no folder of its own', () => { if (process.env.AGENTRUN_TEST_RESULTS) throw new Error('it has'); });";
+  const good = await run('whole-good', { 'test/deep/whole.test.mjs': whole });
+  assert.equal(good.status, 0, good.output);
+  assert.match(good.output, /^test-run: 1 of 1 files ended; 2 tests, 2 passed/m, good.output);
+  assert.deepEqual(readdirSync(join(kept, 'whole-good')).sort(), ['any-1.stall', 'any-1.test-release.ndjson']);
+  const text = readFileSync(join(kept, 'whole-good/any-1.stall/results.ndjson'), 'utf8');
+  assert.match(text, /"type":"pass","name":"is whole"/);
+  assert.doesNotMatch(text, /planted/);
+  const cut = await run('whole-cut', {
+    'test/cut.test.mjs': "import test from 'node:test'; test('leaves', async () => { await new Promise((r) => setTimeout(r, 50)); process.exit(0); }); test('never ran', () => {});",
+    'test/whole.test.mjs': whole,
+  });
+  assert.equal(cut.status, 1, cut.output);
+  assert.match(cut.output, /^test-run: INCOMPLETE .*cut\.test\.mjs has no end/m, cut.output);
+  assert.match(cut.output, /^failed: npm run test -w stall$/m, cut.output);
 });
 
 test("a failed test's error, a hook's too, is in the log of a shard its own file then holds to the limit, and not in its kept results", { timeout: 90_000 }, async (t) => {

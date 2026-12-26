@@ -9,7 +9,7 @@
 import type { DriveContext } from "./kernel.js";
 
 export {
-  askGate, BuiltinCalls, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, replayBy, restartEvent, resumeUnstartedCalls, toolBridge,
+  askGate, BuiltinCalls, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, replayBy, restartEvent, resumeUnstartedCalls, stoppedCalls, toolBridge,
   toolKey, unstartedCalls, waitForSubmissions, zodShapeFromJsonSchema,
 } from "@parcha/agentrun-kernel/process";
 export type { CallOutcome, DanglingCall, JournalRecord, ToolBridge, TranscriptEntry } from "@parcha/agentrun-kernel/process";
@@ -54,6 +54,9 @@ export interface SessionMachine {
    *  CLI runs on a person's own login. */
   readonly modelUrl?: string;
   readonly modelKey?: string;
+  /** The harness gave the CLI a message, or let one through to the sub-agent `conversation` (ModelProxy.message). None on
+   *  a machine with no proxy. */
+  message?(conversation?: string): void;
   /** What the model must hear about this machine (none locally), and its acknowledgement key. */
   readonly notes: readonly string[];
   readonly notesKey?: string;
