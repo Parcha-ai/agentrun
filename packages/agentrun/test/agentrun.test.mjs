@@ -1075,7 +1075,7 @@ test("the setup skill's model step offers ChatGPT, a capped key, then a local Ol
   assert.match(model, /Never start a model download\./);
   assert.match(model, /offer it only when a model with tool calling is already pulled/);
   assert.match(model, /Ollama must be running \(`ollama serve`, or its app\)\. AgentRun lists its\s+models itself, with no key, no gateway and no restart/);
-  assert.match(model, /`inkling-2-mini` \(it needs Ollama 0\.40\.17 or later\)/);
+  assert.match(model, /`inkling-2-mini` \(it needs Ollama 0\.40\.18 or later\)/);
   const [install] = shellBlocks(model);
   assert.equal(install, "~/.agentrun/bin/agentrun service install --env OLLAMA_HOST=<host:port>\n");
   assert.match(model, /\| OLLAMA_HOST=<host:port> sh/);

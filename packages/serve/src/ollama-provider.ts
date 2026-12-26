@@ -301,6 +301,31 @@ export async function ollamaVersion(env: NodeJS.ProcessEnv, { fetch: send = glob
   }
 }
 
+/** Where Ollama is installed, and updated, from. */
+export const OLLAMA_DOWNLOAD = "https://ollama.com/download";
+/** Where Ollama's releases are listed, pre-releases among them. */
+export const OLLAMA_RELEASES = "https://github.com/ollama/ollama/releases";
+
+/**
+ * Ollama's refusal of a model that needs a newer Ollama, in words a person acts on, or undefined where `said` is no such
+ * refusal. Ollama says it in one of two forms:
+ *   - the registry's, which every Ollama passes on from its manifest request (`pull model manifest: 412: The model you are
+ *     attempting to pull requires a newer version of Ollama.`, with `that may be in pre-release` where the version it
+ *     needs is not out yet). It names no version.
+ *   - Ollama's own, from 0.40.0, read from the model's config (server/images.go checkPullRequires: `model requires ollama
+ *     version vX.Y.Z or newer (current version is vA.B.C)`). It names both.
+ * The words name the Ollama running (its own words, else `running`, else none), the version the model needs only where
+ * Ollama named it, and where to update.
+ */
+export function ollamaTooOld(said: string, tag: string, running: string | undefined): string | undefined {
+  const own = /model requires ollama version v?(\d+\.\d+\.\d+[0-9A-Za-z.+-]*) or newer(?: \(current version is v?([^)\s]+)\))?/i.exec(said);
+  if (!own && !/requires a newer version of Ollama/i.test(said)) return undefined;
+  const version = own?.[2] ?? running;
+  const needs = own ? `, which needs Ollama ${own[1]} or newer` : "";
+  const prerelease = /pre-release/i.test(said) ? ` The version it needs may still be a pre-release: see ${OLLAMA_RELEASES}.` : "";
+  return `${version ? `Ollama ${version}` : "The Ollama here"} is too old for ${tag}${needs}. Update Ollama from ${OLLAMA_DOWNLOAD}, then pull ${tag} again.${prerelease}`;
+}
+
 /** One line of a pull's progress as Ollama streams it (POST /api/pull): its status, and a layer's digest with its bytes. */
 export type OllamaPullLine = { readonly status: string; readonly digest?: string; readonly total?: number; readonly completed?: number };
 
@@ -318,7 +343,8 @@ export const PULL_LINE_MAX = 64 * 1024;
 /**
  * Pulls `tag` through the Ollama `env` names (POST /api/pull, streamed as NDJSON), each line of progress to `onLine` as it
  * comes. Resolves once Ollama says `success`; throws, in Ollama's words, on an `error` line, a refusal, a stream that ends
- * before `success`, or `signal`; in its own, on `stallMs` with no byte from Ollama (the answer's head or a chunk of the
+ * before `success`, or `signal`, except a refusal of a model that needs a newer Ollama, which is said in words naming the
+ * Ollama running and what to do (ollamaTooOld); in its own, on `stallMs` with no byte from Ollama (the answer's head or a chunk of the
  * stream), `verifyStallMs` once Ollama says it is verifying the digest, or a line past PULL_LINE_MAX. No deadline on the
  * whole: a model is gigabytes, and a pull that moves is let run.
  */
@@ -369,6 +395,9 @@ export async function ollamaPull(env: NodeJS.ProcessEnv, tag: string, onLine: (l
     if (!succeeded) throw new Error("the pull ended before Ollama said success");
   } catch (error) {
     if (stall.signal.aborted && !signal?.aborted) throw new Error(`Ollama sent nothing for ${Math.round(quietMs / 1000)} s, so the pull stopped. Press Pull again.`);
+    // An Ollama too old for the model: said so, with the version running (asked only now, never on a pull that works).
+    const said = error instanceof Error ? error.message : "";
+    if (ollamaTooOld(said, tag, undefined)) throw new Error(ollamaTooOld(said, tag, await ollamaVersion(env, { fetch: send })), { cause: error });
     throw error;
   } finally {
     clearTimeout(timer);
