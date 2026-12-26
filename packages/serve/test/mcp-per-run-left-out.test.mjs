@@ -15,6 +15,7 @@ import { test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { HOLD, OFFERED_ENV, RELEASE_ENV } from "./fixtures/faux-mcp-offered.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
+import { queuedInRun } from "./queued-in-run.mjs";
 import { agent, follow, retried, scratch, serve as serveOf, withEnv } from "./support.mjs";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 
@@ -126,12 +127,11 @@ test("pi: a message that hands no credential, sent while the run's turn is going
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const runId = started.body.run_id;
   await follow(api, runId, ["working"], { deadlineMs: 60_000, done: (rows) => notesOf(rows).length === 1 });
-  // The turn is held until the row is taken: steered into it. Held for the next turn, it is never taken while this one
-  // is held.
+  // The turn is held until the message is queued in pi for it: steered into it. Held for the next turn, it is never
+  // queued while this one is held.
   const sent = await api("POST", `/runs/${runId}/messages`, { content: "Say done." });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
-  const steeredIn = async () => (await store.commands(runId, 0)).some((row) => row.kind === "steer" && row.takenAt !== null);
-  for (const end = Date.now() + 30_000; !(await steeredIn()); await new Promise((resolve) => setTimeout(resolve, 50))) assert.ok(Date.now() < end, "the message was not taken into the turn going on");
+  for (const end = Date.now() + 30_000; !(await queuedInRun(store, runId, "Say done.")); await new Promise((resolve) => setTimeout(resolve, 50))) assert.ok(Date.now() < end, "the message was not taken into the turn going on");
   writeFileSync(release, "");
 
   const { rows } = await follow(api, runId, ["completed", "failed"], { after: 0, deadlineMs: 60_000 });
@@ -166,11 +166,11 @@ test("pi: a message sent after one that waits for the run's next turn waits behi
   const first = await api("POST", `/runs/${runId}/messages`, { content: FIRST, mcp_auth: { ...mailOnly, ...handed } });
   assert.equal(first.status, 202, JSON.stringify(first.body));
   await follow(api, runId, ["working"], { deadlineMs: 60_000, done: (rows) => notesOf(rows).includes(connectedLaterWords(["gw"])) });
-  // The second hands mail's alone, so gw is unconnected again at its own check: it still waits behind the first, its row
-  // never taken into the turn still going.
+  // The second hands mail's alone, so gw is unconnected again at its own check: it still waits behind the first,
+  // never queued in pi for the turn still going.
   const second = await api("POST", `/runs/${runId}/messages`, { content: SECOND, mcp_auth: mailOnly });
   assert.equal(second.status, 202, JSON.stringify(second.body));
-  const secondTaken = async () => (await store.commands(runId, 0)).some((row) => row.kind === "steer" && row.takenAt !== null && JSON.stringify(row.body ?? {}).includes(SECOND));
+  const secondTaken = () => queuedInRun(store, runId, SECOND);
   for (const end = Date.now() + 3_000; Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 100))) {
     assert.ok(!(await secondTaken()), "the second message was put into the turn still going, ahead of the first");
   }

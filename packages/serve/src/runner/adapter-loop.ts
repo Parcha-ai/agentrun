@@ -5070,7 +5070,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const { costUsd, costUpperBound } = admissionsComplete ? patch : { costUsd: null, costUpperBound: false };
     // What a cancel, this one or one that comes while the run waits, names as not answered. Read before the late stop is
     // looked for, so no stop comes between that look and the end; a late stop's own list is read after it.
-    const notAnswered = async () => unansweredMessages(theGate.journal, conversation.id, await messageEntries(theGate.journal, context), context);
+    // The sub-agents at work are listed ahead of it: one that only stops because it was cut says so while this reads.
+    let atWork: ReturnType<CliRecord["cutChildren"]> = [];
+    const notAnswered = async () => {
+      atWork = cliRecord?.cutChildren() ?? [];
+      return unansweredMessages(theGate.journal, conversation.id, await messageEntries(theGate.journal, context), context);
+    };
     const held = base.state === "stopped" ? await notAnswered() : undefined;
     // A person's stop that came while the end waited (its host's release, its bookings, its patch's reads, up to
     // END_PATCH_MS on a busy store) is this end's, as a stop during any earlier await of the end path is: the run ends
@@ -5127,7 +5132,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // written first. Marked `withRun`: a park or a stop failed nothing, so its row reads interrupted, never failed.
     while (ownWrites.size > 0) await Promise.allSettled([...ownWrites]);
     const cutOpen = ends.openCalls();
-    const cutChildren = ends.cutChildren();
+    const running = ends.cutChildren();
+    const cutChildren = [...running, ...atWork.filter(({ id }) => !running.some((child) => child.id === id))];
     const ended = theGate.expect(writesEntry(KINDS.end), { run, ...(also.length ? { also } : {}), ...(take.length ? { take } : {}) });
     // A seal while the end is committed fails it before it is awaited: handled here, read by the await below.
     ended.catch(() => undefined);

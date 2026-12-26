@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
+import { queuedInRun } from "./queued-in-run.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -96,8 +97,6 @@ async function runOn(t, { answerOf, looksBack = false, step, answered = () => {}
   return { server, requests };
 }
 
-/** The message's row once the runner has taken or settled it, or undefined at `ms`. */
-const settledRow = (server, id, ms) => until(async () => (await server.commands(RUN, id - 1)).find((one) => one.id === id && one.takenAt !== null), "the message's row settles", ms).catch(() => undefined);
 const ended = (server) => until(async () => {
   const now = await server.runs.get(RUN);
   return ["ended", "failed", "stopped"].includes(now.state) && now.runner === null && now;
@@ -121,7 +120,7 @@ test("a message sent while the run's turn is in flight reaches it: placed into t
   const { server, requests } = await runOn(t, { answerOf: async (_body, n) => (n === 1 ? (await held, "First answer.") : "Second answer.") });
   await until(() => requests.length === 1, "the turn's first model request");
   const row = await server.command(RUN, { kind: "steer", body: { text: "Also this." } });
-  await settledRow(server, row.id, 15_000);
+  await until(() => queuedInRun(server, RUN, "Also this."), "the message is queued in pi");
   release();
   const end = await ended(server);
   assert.equal(end.state, "ended", JSON.stringify(end));
