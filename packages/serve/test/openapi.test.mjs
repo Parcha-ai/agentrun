@@ -360,14 +360,15 @@ test("the contract's operations are as vendored; this server's own are added and
     if (op.operationId === "sendMessage") {
       // messagequestion/1: a message naming its question (MessageCreate.question_asked_at) is 412 once that question is
       // not the one the run waits on, a response the contract does not have; every other as vendored.
-      assert.deepEqual(changes, { responses: "messagequestion/1" });
+      assert.deepEqual(changes, { description: "durablemessage/1", responses: "messagequestion/1" });
+      // durablemessage/1: how long a message's receipt answers, said in its description.
       const { "412": stale, ...vendoredAnswers } = op.responses;
       assert.deepEqual([original.responses["412"], stale.$ref], [undefined, "#/components/responses/PreconditionFailed"]);
       assert.deepEqual(vendoredAnswers, original.responses);
       assert.equal(doc.components.schemas.MessageCreate.properties.question_asked_at["x-agentrun-serve"], "messagequestion/1");
-      const { responses: _a, ...same } = rest;
-      const { responses: _b, ...vendoredSame } = original;
-      assert.ok(isDeepStrictEqual(same, vendoredSame), "sendMessage is the contract's but for its 412");
+      const { description: _a, responses: _r, ...same } = rest;
+      const { description: _b, responses: _s, ...vendoredSame } = original;
+      assert.ok(isDeepStrictEqual(same, vendoredSame), "sendMessage is the contract's but for its description and its 412");
       continue;
     }
     if (op.operationId === "cancelRun" || op.operationId === "stopRun") {
