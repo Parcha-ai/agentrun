@@ -10,7 +10,7 @@ import { modelPortFor } from '@parcha/agentrun-kernel';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { AGY_MODELS, agyAdapter } from '../dist/index.js';
 import { stateDropped } from '../dist/state.js';
-import { openSession, scratch, streamRecords, until } from './helpers.mjs';
+import { givenUp, openSession, scratch, streamRecords, until } from './helpers.mjs';
 
 const AGY = process.env.AGENTRUN_TEST_AGY;
 const skip = AGY ? false : 'AGENTRUN_TEST_AGY names no agy binary';
@@ -69,16 +69,18 @@ async function dropped(t, api, reads) {
   api.reads.left = reads;
   assert.equal((await say('FIRST_TASK: read the log part by part.')).status, 'completed');
   await session.close();
-  assert.equal(stateDropped(await streamRecords(store, 'acp.state')), true);
-  return store;
+  const passed = await givenUp(store);
+  assert.equal(stateDropped(await streamRecords(passed, 'acp.state')), true);
+  return passed;
 }
-const sessions = async (store) => (await streamRecords(store, 'acp.session')).map(({ sessionId }) => sessionId);
+/** Its sessions, each once: one has a record when it opens and one when it has heard the conversation. */
+const sessions = async (store) => [...new Set((await streamRecords(store, 'acp.session')).map(({ sessionId }) => sessionId))];
 
-test('a conversation its records no longer hold: each later message is answered in one new session, told the conversation so far, each request booked once', { skip, timeout: 120_000 }, async (t) => {
+test('a conversation its records no longer hold: the next message is answered in one new session, told the conversation so far, and the ones after it load that session, each request booked once', { skip, timeout: 120_000 }, async (t) => {
   const api = await gemini(t);
   // Its parts are far past what a new session is told of them.
   const store = await dropped(t, api, 70);
-  const firsts = [];
+  let last;
   for (const [n, message] of ['SECOND_MESSAGE', 'THIRD_MESSAGE', 'FOURTH_MESSAGE'].entries()) {
     api.reads.left = 1;
     const before = api.requests.length;
@@ -87,12 +89,16 @@ test('a conversation its records no longer hold: each later message is answered 
     const end = await next.say(message);
     assert.equal(end.status, 'completed', end.error);
     const after = api.requests.slice(before);
-    assert.equal((await sessions(store)).length, had + 1, 'one new session');
+    assert.equal((await sessions(store)).length, had + (n === 0 ? 1 : 0), n === 0 ? 'one new session' : 'the session kept again');
+    assert.equal(stateDropped(await streamRecords(store, 'acp.state')), false, 'the mark is lifted');
     assert.equal(after.length, 2);
     assert.deepEqual(next.booked.map((u) => [u.input + u.cacheRead, u.cacheRead]), after.map(({ prompt, cached }) => [prompt, cached]));
     for (const each of ['FIRST_TASK', 'READ_IT', ...(n > 0 ? ['SECOND_MESSAGE'] : [])]) assert.ok(after[0].text.includes(each), `${message} knows ${each}`);
     assert.equal(after[0].text.split(message).length - 1, 1, 'the message once');
-    firsts.push(after[0].prompt);
+    // Loaded, it holds what the message before it ended with and the new message, nothing twice.
+    if (last !== undefined) assert.ok(after[0].prompt - last < 500, `${after[0].prompt} tokens after ${last}`);
+    if (last !== undefined) assert.ok(after[0].cached > after[0].prompt * 0.8, 'mostly from the cache');
+    last = after.at(-1).prompt;
     t.diagnostic(`${message}: ${after.map(({ prompt, cached }) => `${prompt} tokens, ${cached} cached`).join('; ')}; $${next.booked.reduce((sum, u) => sum + costOf(MODEL, u), 0).toFixed(6)}`);
     // An ordinary follow-up, in the same process.
     if (n === 2) {
@@ -102,12 +108,11 @@ test('a conversation its records no longer hold: each later message is answered 
     }
     await next.session.close();
   }
-  assert.ok(Math.max(...firsts) < Math.min(...firsts) * 1.05, `no larger from message to message: ${firsts.join(', ')}`);
 });
 
 test('a new start with no room for its first request under the cap: refused in words, nothing sent, nothing booked', { skip, timeout: 120_000 }, async (t) => {
   const api = await gemini(t);
-  const store = await dropped(t, api, 46);
+  const store = await dropped(t, api, 70);
   const before = api.requests.length;
   const { say, booked, shown } = await talk(t, api, store, 0.001);
   const end = await say('SECOND_MESSAGE');
@@ -117,7 +122,7 @@ test('a new start with no room for its first request under the cap: refused in w
 
 test('a process lost in that new start: the next one answers the message, and what was asked before it is not asked again', { skip, timeout: 120_000 }, async (t) => {
   const api = await gemini(t);
-  const store = await dropped(t, api, 46);
+  const store = await dropped(t, api, 70);
   const lost = await talk(t, api, store);
   api.reads.left = 1;
   const before = api.requests.length;
