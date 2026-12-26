@@ -2,7 +2,7 @@
 // each tool's name where calls are counted (nameOf), from the timeline's label registry.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { callFailed, nameOf, registerOutcome, runMetricsOf, timelineOf } from "../dist/timeline/index.js";
+import { CALL_ENDED_WITH_RUN, CALL_REFUSED, callFailed, nameOf, registerOutcome, runMetricsOf, timelineOf } from "../dist/timeline/index.js";
 import { assistant, call, result, user } from "./timeline-lib-support.mjs";
 
 const usage = (input, output, total = 0.01) => ({ input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output, cost: { total } });
@@ -75,4 +75,45 @@ test("search outcomes only parse possible JSON objects, including after JSON whi
   assert.equal(failed(' \t\r\n{"error":"unavailable"}'), true);
   assert.equal(failed('{"error":"incomplete"'), false);
   assert.equal(failed('\u00a0{"error":"not JSON whitespace"}'), false);
+});
+
+const REFUSED = { isError: true, details: { [CALL_REFUSED]: true } };
+const CLOSED = { isError: true, details: { [CALL_ENDED_WITH_RUN]: true } };
+const statuses = (entries) => timelineOf(entries, { settled: true }).filter((r) => r.kind === "tool_result").map((r) => [r.tool_use_id, r.tool_status, r.summary]);
+
+test("a call refused before it ran counts as a call, never as an error", () => {
+  const entries = [answer([call("r1", "write", { path: "deny.md" })], usage(10, 5)), result("r1", "write", "write was denied", 0, REFUSED)];
+  assert.deepEqual(runMetricsOf(entries).tools, { write: { calls: 1, errors: 0 } });
+});
+
+test("a call the run's end closed counts as a call, never as an error", () => {
+  const entries = [answer([call("e1", "exec")], usage(10, 5)), result("e1", "exec", "interrupted", 0, CLOSED)];
+  assert.deepEqual(runMetricsOf(entries).tools, { exec: { calls: 1, errors: 0 } });
+});
+
+test("a mark counts only when it is true and on an error: elsewhere the result counts as it did", () => {
+  const refusedFetch = JSON.stringify({ ok: false, url: "http://127.0.0.1/", refused: "refused: 127.0.0.1 is not a public host" });
+  for (const mark of [CALL_REFUSED, CALL_ENDED_WITH_RUN]) {
+    const entries = [
+      answer([call("m1", "read"), call("m2", "web_fetch", { url: "http://127.0.0.1/" }), call("m3", "bash")], usage(10, 5)),
+      result("m1", "read", "ok", 0, { details: { [mark]: true } }),
+      result("m2", "web_fetch", refusedFetch, 0, { details: { [mark]: true } }),
+      result("m3", "bash", "exit 1", 0, { isError: true, details: { [mark]: false } }),
+    ];
+    assert.deepEqual(runMetricsOf(entries).tools, { read: { calls: 1, errors: 0 }, web_fetch: { calls: 1, errors: 1 }, bash: { calls: 1, errors: 1 } }, mark);
+  }
+});
+
+test("one run with a failed, a refused and a closed call: three calls, one error, as its rows say", () => {
+  const entries = [
+    user("Run three."),
+    answer([call("b1", "bash", { command: "false" }), call("b2", "bash", { command: "rm x" }), call("b3", "bash", { command: "sleep 60" })], usage(10, 5)),
+    result("b1", "bash", "exit 1", 0, { isError: true }), result("b2", "bash", "bash was denied", 0, REFUSED), result("b3", "bash", "interrupted", 0, CLOSED),
+  ];
+  const metrics = runMetricsOf(entries);
+  assert.deepEqual(metrics.tools, { bash: { calls: 3, errors: 1 } });
+  assert.deepEqual([metrics.requests, metrics.input, metrics.output], [1, 10, 5], "the request and its tokens count as they did");
+  const rows = statuses(entries);
+  assert.deepEqual([rows[0][1], rows[2][1]], ["failed", null]);
+  assert.match(rows[1][2], /^Refused/);
 });
