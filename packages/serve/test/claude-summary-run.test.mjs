@@ -17,13 +17,14 @@ const SETTLED = ["completed", "failed", "input_required"];
 const asksSummary = (request) => /Respond with TEXT ONLY/.test(JSON.stringify((request.body?.messages ?? []).slice(-3)));
 
 /** A server whose model reads one long file at each answer until it was summarised, and a run on it: `asked` holds each
- *  model request the gateway saw, its size in tokens and what it billed. `refusing`: summaries are refused. */
-async function reading(t, { refusing = false, ...fields } = {}) {
+ *  model request the gateway saw, its size in tokens and what it billed. `refusing`: whether the n-th ask for a summary
+ *  (from 1) is refused; the CLI asks four times before it says one failed. */
+async function reading(t, { refusing = () => false, ...fields } = {}) {
   const asked = [];
-  let cached = 0;
+  let cached = 0, summaries = 0;
   const options = { usage: {}, text: (request) => (asksSummary(request) ? "<summary>THE-SUMMARY of the file</summary>" : "all read") };
   options.refuse = (request) => {
-    if (!refusing || !asksSummary(request)) return undefined;
+    if (!asksSummary(request) || !refusing(++summaries)) return undefined;
     asked.push({ summary: true, refused: true, usd: 0 });
     return { status: 400, message: "this request is refused" };
   };
@@ -62,7 +63,7 @@ async function reading(t, { refusing = false, ...fields } = {}) {
 const summaryRows = (rows) => rows.filter((row) => /summarised/.test(row.summary ?? "")).map((row) => row.kind);
 
 test("a run whose summaries the provider refuses fails once, in words that say so, and asks the model for nothing more", { skip, timeout: 120_000 }, async (t) => {
-  const { api, store, asked, runId, view, bookedOnce } = await reading(t, { refusing: true });
+  const { api, store, asked, runId, view, bookedOnce } = await reading(t, { refusing: () => true });
   const { rows } = await follow(api, runId, SETTLED, { deadlineMs: 90_000 });
   const run = await view();
   assert.equal(run.status, "failed", JSON.stringify(run));
@@ -92,11 +93,34 @@ test("a run whose cap has no room for the summary rests at the cap, in the cap's
   await bookedOnce();
   const count = asked.length;
   assert.equal((await api("PATCH", `/runs/${runId}`, { max_cost_usd: 20 })).status, 200);
-  await follow(api, runId, ["completed", "failed"], { after, deadlineMs: 60_000 });
+  const later = await follow(api, runId, ["completed", "failed"], { after, deadlineMs: 60_000 });
+  // The CLI reads its refusals after the run already reads as resting: what it says of them would be in these rows.
+  assert.deepEqual(summaryRows(later.rows), [], "nor once the CLI has read the cap's refusal");
   const done = await view();
   t.diagnostic(JSON.stringify({ since: asked.slice(count), cost: done.cost.usd }));
   assert.equal(done.status, "completed", JSON.stringify(done.error));
   assert.equal(asked.filter((one) => one.summary).length, 1, "summarised once");
   assert.ok(asked.at(-1).size < 100_000, "and it goes on with the shorter conversation");
+  await bookedOnce();
+});
+
+test("two summaries the provider refuses, then one the cap refuses: the run rests at the cap, and after a raise the provider's refusals are counted anew", { skip, timeout: 170_000 }, async (t) => {
+  // Asked again after a refusal, the summary is held with no cached part, so at the most: the cap has room for that at the
+  // first two tries, and none at the third, as each step between them costs some.
+  const { api, asked, runId, view, bookedOnce } = await reading(t, { refusing: (n) => n <= 14, max_cost_usd: 11, cap_pricing: "expected" });
+  const { rows, after } = await follow(api, runId, SETTLED, { deadlineMs: 90_000 });
+  const rests = await view();
+  assert.equal(asked.filter((one) => one.refused).length, 10, "two whole tries reached the provider, and two asks of the third");
+  assert.deepEqual([rests.status, rests.pending?.kind, rests.pending?.held_usd], ["input_required", "budget", 0], JSON.stringify(rests));
+  assert.match(rests.pending.said, /^Not sent: this run has spent /);
+  await bookedOnce();
+  assert.equal((await api("PATCH", `/runs/${runId}`, { max_cost_usd: 20 })).status, 200);
+  const later = await follow(api, runId, ["completed", "failed"], { after, deadlineMs: 60_000 });
+  const done = await view();
+  assert.equal(done.status, "completed", JSON.stringify(done.error));
+  const told = [...rows, ...later.rows].filter((row) => /summarised/.test(row.summary ?? ""));
+  assert.deepEqual(told.map((row) => row.kind), ["phase", "phase", "phase"], "told of the provider's three, never of the cap's");
+  for (const row of told) assert.match(row.summary, /this request is refused\)\. It is tried again at the next step\.$/);
+  assert.equal(asked.filter((one) => one.summary && !one.refused).length, 1, "summarised once");
   await bookedOnce();
 });

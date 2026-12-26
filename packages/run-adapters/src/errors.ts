@@ -31,6 +31,15 @@ export class TurnParked extends Error {
   }
 }
 
+/** The host takes no more requests of a run that rests or ended (parked, or its end written): nothing was sent. */
+export class AdmissionClosed extends Error {
+  readonly code = "ADMISSION_CLOSED";
+  constructor(message: string) {
+    super(message);
+    this.name = "AdmissionClosed";
+  }
+}
+
 /** A node that delivered no record. `final` says a second attempt would end the same way, so a recovery driver gives
  *  it none: the runner's own bounds (the turn cap, no progress, a refusal) are final; an abort, a timeout or a model
  *  error is not. */

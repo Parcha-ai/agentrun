@@ -2,7 +2,7 @@
 // the Claude CLI from its result, an ACP agent (Goose, agy) from its prompt's stopReason max_tokens. Neither says that
 // the run's cap limited that answer's output, so the adapter keeps what the runner's cap said of the last answer request
 // it admitted, and a turn that ends cut says it on its turn_end (capCut).
-import { raiseFigure } from "../kernel/cap/words.js";
+import { raiseFigure, SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import type { CapCut, CapCutAgain, ModelPort } from "../types.js";
 
 /** A ticket's or a turn entry's `capCut` (ModelTicket.capCut) when it is one: two money figures of 0 or more. */
@@ -36,15 +36,41 @@ export function capCutAgain(cut: CapCut & { again?: CapCutAgain }, tokens: numbe
   return typeof grown === "number" && Number.isFinite(grown) && grown >= 0 ? { capUsd, raiseToUsd: Math.max(raiseToUsd, raiseFigure(capUsd, grown)) } : { capUsd, raiseToUsd };
 }
 
+/** Whether a request's admission refused it for the run's spend cap, read from the error's fields alone: the cap's own
+ *  error (CapRefused, its `code`), or the runner's stop for the cap's verdict (HarnessRunError, its `refusal`: the
+ *  verdict's Refusal.code). Never from its words. */
+export const capRefusal = (error: unknown): boolean => {
+  const fields = error as { code?: unknown; refusal?: unknown } | undefined;
+  return fields?.code === SPEND_CAP_REACHED || fields?.refusal === SPEND_CAP_REACHED;
+};
+
+/** Whether a request's admission refused it because the run rests, ended or was stopped (its cap, a park, a stop), by the
+ *  error's fields alone. Any other refusal is the request's own. */
+const restRefusal = (error: unknown): boolean => {
+  const fields = error as { code?: unknown; reason?: unknown } | undefined;
+  return capRefusal(error) || fields?.code === "ADMISSION_CLOSED" || fields?.code === "TURN_PARKED" || fields?.reason === "aborted";
+};
+
 /** The runner's hooks, keeping the cap's cut (ModelTicket.capCut) of the last answer request they admitted: a request
  *  of the turn's own (never a side call, nor one that answers no turn). A turn whose final answer is cut asks these
- *  (`capCut`) at its end; `reset` at each turn's start. `asked`: every request asked for so far, side calls too. */
-export function keptCapCuts(hooks: ModelPort): { hooks: ModelPort; capCut: () => CapCut | undefined; asked: () => number; reset: () => void } {
+ *  (`capCut`) at its end; `reset` at each turn's start. `asked`: every request asked for so far, side calls too.
+ *  `rests`: whether the main conversation's last request, a summary of it too, was refused because the run rests: what
+ *  its client then says failed is no failure of the provider's. The next one admitted ends that. */
+export function keptCapCuts(hooks: ModelPort): { hooks: ModelPort; capCut: () => CapCut | undefined; asked: () => number; rests: () => boolean; reset: () => void } {
   let asked = 0;
   let last: CapCut | undefined;
+  let rests = false;
   const beforeRequest: ModelPort["beforeRequest"] = async (request) => {
     asked += 1;
-    const ticket = await hooks.beforeRequest(request);
+    const main = !request.side && request.host === undefined && request.conversation === undefined;
+    let ticket: Awaited<ReturnType<ModelPort["beforeRequest"]>>;
+    try {
+      ticket = await hooks.beforeRequest(request);
+    } catch (error) {
+      if (main) rests = restRefusal(error);
+      throw error;
+    }
+    if (main) rests = false;
     if (!request.side && !request.unanswered) last = capCutOf((ticket as { capCut?: unknown } | undefined)?.capCut);
     return ticket;
   };
@@ -55,5 +81,5 @@ export function keptCapCuts(hooks: ModelPort): { hooks: ModelPort; capCut: () =>
       return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
     },
   });
-  return { hooks: kept, capCut: () => last, asked: () => asked, reset: () => void (last = undefined) };
+  return { hooks: kept, capCut: () => last, asked: () => asked, rests: () => rests, reset: () => void (last = undefined) };
 }

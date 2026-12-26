@@ -6,6 +6,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
+import { AdmissionClosed } from '@parcha/agentrun-kernel';
+import { CapRefused } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { claudeAgentAdapter, verifyClaudeAgent } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic } from '@parcha/agentrun-harness-claude/testing';
@@ -19,8 +21,8 @@ const tokensOf = (request) => Math.ceil(JSON.stringify(request.body).length / 4)
 const asksSummary = (request) => /Respond with TEXT ONLY/.test(JSON.stringify(request.messages.slice(-3).map((m) => m.content)));
 
 /** A session whose model reads long files, `atOnce` in an answer, for `answers` answers a turn. `summary`: what the
- *  provider answers the n-th ask for a summary with (from 1). */
-async function reader(t, { model = 'claude-opus-5-6', window, atOnce, answers, summary = () => ({ text: '<summary>THE-SUMMARY</summary>' }) }) {
+ *  provider answers the n-th ask for a summary with (from 1). `admit`: the host's word on each request before it is sent. */
+async function reader(t, { model = 'claude-opus-5-6', window, atOnce, answers, summary = () => ({ text: '<summary>THE-SUMMARY</summary>' }), admit = () => {} }) {
   const root = mkdtempSync(join(tmpdir(), 'agentrun-claude-window-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const seen = { summaries: 0, withheld: 0, answered: 0, requests: [], asked: [] };
@@ -36,7 +38,7 @@ async function reader(t, { model = 'claude-opus-5-6', window, atOnce, answers, s
   const tool = { name: 'read', description: 'Reads the next file.', inputSchema: { type: 'object', properties: {} }, replay: 'never', call: async () => ({ text: 'word '.repeat(9_600) }) };
   const store = memorySessionStore(), events = [], frames = [];
   const adapter = claudeAgentAdapter({ model, provider: { origin: provider.url, credential: () => 'provider-secret' }, sessionsDir: root, attach: true });
-  const session = await adapter.open({ key: 'step:window', label: 'window', system: ['Answer briefly.'], tools: [tool], context: 'fresh', contextWindow: window }, { store, writer: await store.open('step:window'), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: (event) => events.push(event) });
+  const session = await adapter.open({ key: 'step:window', label: 'window', system: ['Answer briefly.'], tools: [tool], context: 'fresh', contextWindow: window }, { store, writer: await store.open('step:window'), models: { beforeRequest: async () => admit(seen), afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: (event) => events.push(event) });
   t.after(() => session.close());
   session.attach({ send: (frame) => void frames.push(frame) }, { submit: async () => {}, interrupt: async () => {} });
   const turn = async (text) => {
@@ -106,6 +108,43 @@ describe('real CLI', { concurrency: 3 }, () => {
     assert.deepEqual(await s.turn('word '.repeat(80_000)), { status: 'completed' });
     assert.ok(s.seen.requests[0] > 95_000 && s.seen.summaries === 1, `${s.seen.summaries} summaries, ${s.seen.requests[0]} tokens at first`);
     assert.deepEqual([s.notices(), s.screen(), s.seen.withheld], [[], [], 0]);
+  });
+
+  // The provider refuses the first summary (four asks), one step follows, and from the next summary on the host refuses.
+  const refusedByHost = (error, onRefused = () => {}) => {
+    let since = 0;
+    return (seen) => {
+      if (seen.summaries < 4 || ++since === 1) return;
+      onRefused(since - 1);
+      throw error();
+    };
+  };
+  const closed = () => new AdmissionClosed('the run parked before the request could be sent');
+  for (const [why, error, told] of [
+    ['its cap', () => new CapRefused('Not sent: no room.', { forGood: false, spentUsd: 1 }), 1],
+    ['a park', closed, 1],
+    ['a reason of the request itself', () => new Error('this request cannot be sent'), 2],
+  ]) {
+    test(`a summary the host refuses for ${why}: ${told === 1 ? 'told of the provider\'s refusal before it alone' : 'told as any that failed'}`, options, async (t) => {
+      const s = await reader(t, { model: 'another-vendors-model', window: 128_000, atOnce: 5, answers: 25, summary: () => REFUSED, admit: refusedByHost(error) });
+      const end = await s.turn('Read the files.');
+      assert.equal(end.status, 'failed', JSON.stringify(end));
+      assert.equal(s.seen.summaries, 4, 'none the host refused was sent');
+      assert.equal(s.notices().length, told, JSON.stringify(s.notices()));
+      assert.deepEqual(s.screen().filter((words) => /summarised/.test(words)), s.notices());
+      assert.doesNotMatch(end.error, /summarised/);
+    });
+  }
+
+  test('a stop that comes only after the host refused the summary several times: the turn ends stopped, and nobody is told of a failure', options, async (t) => {
+    const late = Promise.withResolvers();
+    const s = await reader(t, { model: 'another-vendors-model', window: 128_000, atOnce: 5, answers: 25, summary: () => REFUSED, admit: refusedByHost(closed, (n) => n === 5 && late.resolve()) });
+    const ended = s.turn('Read the files.');
+    await late.promise;
+    await s.session.interrupt();
+    const end = await ended;
+    assert.equal(end.status, 'interrupted', JSON.stringify(end));
+    assert.equal(s.notices().length, 1, "the provider's refusal before it alone");
   });
 
   test('a stop while the summary is asked for ends the turn as a stop, and nobody is told of a failure', options, async (t) => {
