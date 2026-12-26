@@ -24,7 +24,7 @@ import { NATIVE_BINDING, NATIVE_RUN, NATIVE_PATHS } from "./native/schema.js";
 // says why (`x-agentrun-browser-only`).
 import { readFileSync } from "node:fs";
 import { audienceOf, BROWSER_ONLY } from "./audience.js";
-import { CALL_RESULT_CHARS, CALLS_PAGE_ROWS, TRIGGER_SOURCES } from "./timeline/index.js";
+import { CALL_RESULT_CHARS, CALLS_PAGE_ROWS, PHASES, TRIGGER_SOURCES } from "./timeline/index.js";
 import { EMAIL_SCOPES, PASSWORD_MAX, SCOPED_TOOLS, SEND_CAP } from "./email/names.js";
 import { PAYLOAD_KEPT_BYTES, type TriggerAdapter } from "./trigger-adapter.js";
 import { TEMPERATURE_EVENT } from "./trigger-device.js";
@@ -6199,6 +6199,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       const: true,
       description: "On a `phase` row that is a turn's error: what the harness reported as an error in a turn of the run or of a sub-agent, where no `error` row says it because what it ran in went on. A reader that counts errors counts it too. Absent on every other row.",
       "x-agentrun-serve": "turnerror/1",
+    },
+    phase: {
+      enum: [...PHASES],
+      description: "On a `phase` row, what it tells, so a client can place it or leave it out without reading its summary: `runner_claimed`, a runner took the run up, at its start or when it went on later. It never says which runner. Absent on every other row.",
+      "x-agentrun-serve": "rowphase/1",
     },
     origin: {
       enum: ["server", "trigger"],
