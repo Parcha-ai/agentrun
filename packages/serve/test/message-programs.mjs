@@ -18,10 +18,11 @@ export const until = async (done, what, ms = 60_000) => {
   }
 };
 const frames = (events) => events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
-/** The calls a step makes: "read", "ask", or a list of calls in one answer ("ask-1", "write-1", "read-1"), each tool by the
+/** The calls a step makes: "read", "ask", or a list of calls in one answer ("ask-1", "write-1", "read-1", "sub-1"), each tool by the
  *  name the program offers it under, and its input. */
 const callsOf = (body, step) => (Array.isArray(step) ? step : step === "read" || step === "ask" ? [step] : []).map((one, k) => {
   const [name, input] = one.startsWith("ask") ? [/ask_person$/i, { question: `Which ${one === "ask" ? "one" : one}?` }]
+    : one.startsWith("sub") ? [/^subagent$/i, { prompt: `Look into ${one}.` }]
     : one.startsWith("write") ? [/write$/i, { path: `${one}.md`, content: one }] : [/read$/i, { path: one === "read" ? "notes.md" : `${one}.md` }];
   return { name: (body.tools ?? []).flatMap((tool) => [tool, ...(tool.tools ?? [])]).map((tool) => tool.name).find((given) => name.test(given ?? "")), input: JSON.stringify(input), id: `${k}` };
 });
