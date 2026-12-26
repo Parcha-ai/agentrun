@@ -420,7 +420,7 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
 }
 
 /** How a sync is made: `last`, the folder's last before its computer is let go for good (FolderSync.sync). */
-export type SyncHow = { readonly last?: true };
+export type SyncHow = { readonly last?: true; readonly quiet?: true };
 type FolderSyncs = (asked?: SyncAsked, how?: SyncHow) => Promise<Result<void>>;
 
 /** The sync of the folder `held` holds when it runs, one at a time (syncingClient's after each change, and the final one
@@ -440,7 +440,7 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): Fold
         let listed = 0;
         const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
         try {
-          const once = () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => void (held.moves = (held.moves ?? 0) + 1) });
+          const once = () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => void (held.moves = (held.moves ?? 0) + 1) });
           // One whose connection died under it is made again, once: its calls wait for the connection first
           // (computer-for-claim.ts lostAware's ownOf), and fail at once where the computer was lost.
           const folder = held.folder;
@@ -530,8 +530,10 @@ export const MOVED_EVERY_MS = 1_000;
 
 /** How long a release waits for the last copy it makes itself: `stillMs` standing still, `maxMs` in all. `held` is told
  *  what it takes past `stillMs` while it still moves, as it takes it (LoopDeps.releaseHeld: a stop's grace grows by it).
- *  `sayMs`: how long the release then waits, its computer gone, for CopyLost to be told (default COPY_SAY_MS). */
-export type ReleaseCopyBounds = { readonly stillMs?: number; readonly maxMs?: number; readonly sayMs?: number; readonly held?: (ms: number) => void };
+ *  `sayMs`: how long the release then waits, its computer gone, for CopyLost to be told (default COPY_SAY_MS).
+ *  `last`: whether that copy tries the files not saved once more (FolderSync.sync), asked as the release begins; absent,
+ *  it does not. */
+export type ReleaseCopyBounds = { readonly stillMs?: number; readonly maxMs?: number; readonly sayMs?: number; readonly held?: (ms: number) => void; readonly last?: () => boolean };
 export const COPY_SAY_MS = 5_000;
 
 /** `copy`, the last one, waited for by the release that made it (no hook made one before the run's end or park), on the

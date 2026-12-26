@@ -314,17 +314,19 @@ export class FolderSync {
 	 * sink landed. A sync that waits, or whose call failed, tells nothing, so a caller can tell one still working from one
 	 * that stands still. A file refused until it changes is skipped while it is as it was, and holds back every delete.
 	 * `last`: the folder's last sync. Once everything else landed, each file it skipped is tried once more, alone, in a
-	 * sync of its own: a try cut short takes nothing with it.
+	 * sync of its own, the smallest first: a try cut short takes nothing with it but the larger files' tries.
+	 * `quiet`: those tries tell `moved` nothing, so a caller that waits while the sync moves waits for them all as for one
+	 * stand-still.
 	 */
-	async sync(options: SyncOptions & { last?: boolean } = {}): Promise<Result<SyncCounts>> {
-		const stood = options.last ? [...this.#unsaved] : [];
+	async sync(options: SyncOptions & { last?: boolean; quiet?: boolean } = {}): Promise<Result<SyncCounts>> {
+		const stood = options.last ? [...this.#unsaved].sort(([, a], [, b]) => a.size - b.size) : [];
 		let synced = await this.#sync(options);
 		for (const [path, was] of stood) {
 			// Changed, saved or gone since, or refused by the sync above: tried already.
 			if (this.#unsaved.get(path) !== was) continue;
 			if ((!synced.ok && synced.error.code === "gone") || options.signal?.aborted) break;
 			this.#unsaved.delete(path);
-			synced = await this.#sync(options);
+			synced = await this.#sync(options.quiet ? { ...options, moved: undefined } : options);
 		}
 		return synced;
 	}

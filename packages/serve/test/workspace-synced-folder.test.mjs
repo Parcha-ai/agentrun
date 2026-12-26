@@ -564,7 +564,7 @@ describe("a synced folder against computerd in a user namespace", { skip }, () =
 });
 
 /** A started run whose folder is checked for a fake value, a file of more than 128 KiB never in time while `slow.on`. */
-async function checkedRun(t, { exec } = {}) {
+async function checkedRun(t, { copyBounds } = {}) {
   const canary = "not-a-secret-canary-unsaved-1";
   const disk = new FakeArchilDisk();
   const root = scratch();
@@ -576,7 +576,7 @@ async function checkedRun(t, { exec } = {}) {
   const side = claim(() => computer);
   const resolved = await resolveComputer(DAYTONA, 2, KINDS, side);
   const lines = [];
-  const run = await resolved.start({ ...startOf(heldFilesWorkspace(archilWorkspace(disk, ROOT), heldRedactorOf([canary], []))), tell: { runId: "run-unsaved", log: (line) => lines.push(line) } });
+  const run = await resolved.start({ ...startOf(heldFilesWorkspace(archilWorkspace(disk, ROOT), heldRedactorOf([canary], []))), tell: { runId: "run-unsaved", log: (line) => lines.push(line) }, ...(copyBounds ? { copyBounds } : {}) });
   const { client } = run.computer.computer;
   /** One command, which does `work` to the folder. */
   const command = (work) => {
@@ -629,4 +629,35 @@ test("the run's last copy tries a file not saved once more: it lands with nothin
     assert.equal(stored("big.log") !== undefined, ok);
     await run.release();
   }
+});
+
+test("a release that makes the last copy itself tries the files not saved once more, where its caller has the time; with none unsaved it checks nothing", { timeout: 120_000 }, async (t) => {
+  const big = "a line of a log\n".repeat(20_000);
+  for (const [last, unsaved, checks, lands] of [[() => true, true, 1, true], [() => false, true, 0, false], [undefined, true, 0, false], [() => true, false, 0, true]]) {
+    const { run, command, slow, stored } = await checkedRun(t, last ? { copyBounds: { last } } : {});
+    slow.on = unsaved;
+    await command((plant) => (plant.file("/workspace/big.log", big), undefined));
+    assert.equal(stored("big.log") === undefined, unsaved);
+    slow.on = false;
+    const before = heldCutsPooled.data;
+    if (lands) await run.release();
+    else await assert.rejects(run.release(), /big\.log is not saved/);
+    assert.equal(heldCutsPooled.data - before, checks);
+    assert.equal(stored("big.log") !== undefined, lands);
+  }
+});
+
+test("the last copy tries the smallest first: one that stands still leaves the smaller ones saved, and the end names it alone", { timeout: 120_000 }, async (t) => {
+  const { run, command, slow, stored } = await checkedRun(t);
+  const names = ["one.log", "two.log", "three.log"];
+  // One a command, so each check has the worker alone.
+  for (const [name, lines] of [["a-big.log", 30_000], ...names.map((name) => [name, 20_000])]) await command((plant) => (plant.file(`/workspace/${name}`, "a line of a log\n".repeat(lines)), undefined));
+  assert.deepEqual(names.map(stored), [undefined, undefined, undefined]);
+  slow.on = false;
+  heldCutTime.ms = (size) => (size > 400_000 ? 1 : heldCutMs(size));
+  const last = await run.final({ last: true });
+  assert.equal(last.ok, false);
+  assert.deepEqual([last.error.message, last.error.unsaved.paths], ["a-big.log is not saved; files deleted since are kept in the saved copy until it is", ["a-big.log"]]);
+  assert.ok(names.every((name) => stored(name) !== undefined));
+  await run.release();
 });

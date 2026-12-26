@@ -916,8 +916,9 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         moves: () => held.moves ?? 0,
         async release() {
           if (guarded.made()) return launched.release();
-          // Waited for as the hook's copy is (releaseCopy): one that stands still, or never ends, is given up.
-          const { synced, lateMs } = await releaseCopy(guarded.final(), () => held.moves ?? 0, () => launched.cut?.() === true, copyBounds);
+          // Waited for as the hook's copy is (releaseCopy): one that stands still, or never ends, is given up. The tries
+          // it makes of files not saved (ReleaseCopyBounds.last) have one such stand-still in all.
+          const { synced, lateMs } = await releaseCopy(guarded.final(copyBounds?.last?.() ? { last: true, quiet: true } : undefined), () => held.moves ?? 0, () => launched.cut?.() === true, copyBounds);
           // Said on the runner's log as an alert before the computer goes, so a delete that fails too still leaves it: the
           // run's end may be written before this release, so the run reads as ended while writes since its last sync may be
           // lost. Ids and a code alone. Said on the run too, where the caller can (copyLost); the delete never waits on it.

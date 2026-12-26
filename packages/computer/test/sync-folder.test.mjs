@@ -707,6 +707,29 @@ test("the last sync tries a file not saved once more, alone and after everything
 			assert.deepEqual(sink.calls, [["put", "n", "A"]]);
 		}
 	}
+	// Several: the smallest first, whatever order they were refused in.
+	const several = { entries: [] };
+	const all = slowSink(new Set(["a", "b", "c"]));
+	const three = new FolderSync(scripted(several), all);
+	await three.baseline();
+	several.entries = [file("a", 3), file("b", 1), file("c", 2)];
+	await three.sync();
+	all.checks.length = 0;
+	await three.sync({ last: true });
+	assert.deepEqual(all.checks, ["b", "c", "a"]);
+	// `quiet`: what those tries do is no movement, the sync before them is.
+	for (const quiet of [false, true]) {
+		let moves = 0;
+		all.checks.length = 0;
+		const during = [];
+		const put = all.put;
+		all.put = async (...args) => (during.push(moves), put(...args));
+		await three.sync({ last: true, quiet, moved: () => void (moves += 1) });
+		all.put = put;
+		assert.deepEqual(all.checks, ["b", "c", "a"]);
+		assert.equal(during[0] < during[2], !quiet, JSON.stringify(during));
+		assert.equal(moves === during[0], quiet);
+	}
 	// One refused for the first time by the last sync itself is not tried twice in it.
 	const state = { entries: [] };
 	const sink = slowSink(new Set(["big"]));
