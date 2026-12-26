@@ -27,7 +27,6 @@ const { readAgentAttach } = await import("../dist/agent-attach.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords, messagesOf } = await import("../dist/runner/journal-reader.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { CODEX_STANDIN_ENV, OPENCODE_STANDIN_ENV, startCodexStateSeed } = await import("../dist/adapters.js");
@@ -132,7 +131,6 @@ async function runOn(t, { harness, model, env: envOf, prepare, launch: more = {}
   runner = startRunner({
     store,
     name: "runner-a",
-    ...CONFORMANCE_TIMING,
     leaseMs: 30_000,
     stopMarginMs: 5_000,
     createLoop: createDispatchLoop({
@@ -688,6 +686,8 @@ for (const crashed of [false, true]) test(`a CLI run's Timeline names the runner
   const rows = await runTimeline(server, RUN, ctx, { settled: true });
   const named = rows.filter((r) => /^Run by runner /.test(r.summary ?? ""));
   assert.deepEqual(named.map((r) => r.summary), [`Run by runner runner-a (agentrun ${version})`], `one row names the claim's runner and build: ${JSON.stringify(rows.map((r) => [r.kind, r.summary]))}`);
+  assert.deepEqual(rows.filter((r) => "phase" in r), named, "it alone says a runner took the run up");
+  assert.equal(named[0].phase, "runner_claimed");
   if (crashed) {
     const resumed = rows.findIndex((r) => /runner-dead/.test(r.summary ?? ""));
     assert.ok(resumed > rows.indexOf(named[0]), `the new runner's row, said before its spec is built, then the takeover row: ${JSON.stringify(rows.map((r) => r.summary))}`);
@@ -704,6 +704,7 @@ test("a CLI run whose spec fails at its claim still names the runner that claime
   assert.equal(row.state, "failed", `the run failed: ${JSON.stringify(row)}`);
   const rows = await runTimeline(server, RUN, ctx, { settled: true });
   assert.ok(rows.some((r) => /^Run by runner runner-a \(agentrun [^)]+\)$/.test(r.summary ?? "")), `the runner's row is there: ${JSON.stringify(rows.map((r) => [r.kind, r.summary]))}`);
+  assert.deepEqual(rows.filter((r) => "phase" in r).map((r) => [r.phase, /^Run by runner runner-a /.test(r.summary)]), [["runner_claimed", true]], "and says what it is, once");
 });
 
 // A claim's start sweeps what earlier claims of its run left (a killed runner's): its own folder and another run's stay.

@@ -40,7 +40,6 @@ const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalSessions } = await import("../dist/runner/sessions.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
@@ -1459,7 +1458,7 @@ async function cliRun(t, { sure = true } = {}) {
   const env = { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, AGENT_MODEL_PRICE: "1,2,0.5", AGENTRUN_HARNESS_TABLE: fauxTable(FAUX_HARNESS), NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1" };
   const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: async () => ({ release: async () => {} }) };
   runner = startRunner({
-    store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000,
+    store, name: "runner-a", leaseMs: 60_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({
       launchOf: (runId) => store.runs.launch(runId),
       resolve: (name, given) => (name === HARNESS ? createAdapterLoop((claim, run) => cliRunSpecFromLaunch(given, run, deps, claim)) : undefined),

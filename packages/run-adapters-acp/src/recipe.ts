@@ -110,6 +110,9 @@ export interface AcpRecipe {
   /** Where in HOME the agent keeps its own sessions: mirrored into the session's records, so another runner's agent
    *  loads them (session/load). Credential files under them are never mirrored. */
   readonly state?: readonly string[];
+  /** Where under `state` the agent keeps what it makes again from the rest when it loads a session (an index, a view it
+   *  writes whole at each step): never mirrored, so it costs the session's records nothing. */
+  readonly rebuilt?: readonly string[];
   /** The MCP config files the agent reads, each JSON with an `mcpServers` object (one that is not JSON, Grok's TOML, has
    *  the name refused when its text holds it): `~/<path>` or `$HOME/<path>` in its
    *  private HOME, else a path in the work directory (Cursor 2026.11.13: `~/.cursor/mcp.json` and `.cursor/mcp.json`).
@@ -250,6 +253,7 @@ export function recipeProblems(recipe: AcpRecipe): string[] {
   } else if (billing?.kind !== "proxy") problems.push('billing is { kind: "plan", maxTurns, maxToolCalls } or { kind: "proxy" }');
   for (const path of Object.keys(recipe.files ?? {})) if (!homePath(path)) problems.push(`the file ${JSON.stringify(path)} must be inside the private HOME`);
   for (const path of recipe.state ?? []) if (!homePath(path)) problems.push(`the state path ${JSON.stringify(path)} must be inside the private HOME`);
+  for (const path of recipe.rebuilt ?? []) if (!homePath(path)) problems.push(`the rebuilt path ${JSON.stringify(path)} must be inside the private HOME`);
   const configs: unknown = recipe.mcpConfigs;
   if (configs !== undefined && !Array.isArray(configs)) problems.push("mcpConfigs must be a list of paths");
   else for (const path of configs ?? []) if (!mcpConfigPath(path)) problems.push(`the mcpConfigs path ${JSON.stringify(path)} must be ~/<a path inside the private HOME> or a path inside the work directory`);

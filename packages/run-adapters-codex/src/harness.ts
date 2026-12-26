@@ -25,6 +25,7 @@ import {
   restartEvent,
   type ResultBudget,
   resumeUnstartedCalls,
+  STOPPED_CALL,
   type SessionMachine,
   type SessionProcess,
   settleAbandonedModelSteps,
@@ -1971,6 +1972,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
                 if (stopped) return;
                 await invocation.fg.run(() => placeSubmissions(ctx, [s]));
                 try {
+                  machine.message?.();
                   if (t.resting) await wake(t, s);
                   else await rpc.request('turn/steer', { threadId, expectedTurnId: t.id, clientUserMessageId: s.id, input: [{ type: 'text', text: s.text ?? '', text_elements: [] }] });
                   // Codex holds it for the turn's next step: the host's record of the steer follows (message_taken).
@@ -2300,8 +2302,7 @@ const quote = (t: string) =>
     .map((l) => `> ${l}`)
     .join('\n');
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-/** What Codex is told of a host call its turn's stop came before: the call was never run. */
-export const STOPPED_CALL = 'agentrun: not run: the turn was stopped before this call ran';
+export { STOPPED_CALL };
 
 /** How long a halted drive's final mirror may take for each of its reads and writes (finalMirror). */
 const FINAL_MIRROR_MS = 2_000;

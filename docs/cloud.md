@@ -116,7 +116,7 @@ Read from `https://api.agentrun.ai/v2` on 2026-12-11: its `GET /openapi.json` an
 
 ### Commands
 
-Cloud serves 103 of the CLI's 199 API commands. Signed in to Cloud, `agentrun help` lists only these; `agentrun help --all` lists every one.
+Cloud serves 103 of the CLI's 201 API commands. Signed in to Cloud, `agentrun help` lists only these; `agentrun help --all` lists every one.
 
 #### On Cloud
 
@@ -149,7 +149,7 @@ Cloud answers these 501 `unsupported_here`, saying whether only a server of your
 - `harness-keys`: list
 - `home`: write
 - `learning`: corrections, cost, replay, reset, retire, workflow-revisions, write-corrections
-- `local`: create-pairing, delete-composio-subscription, delete-computer, delete-workspace-archil, disconnect-git-hub, get-mcp-server-composio-id, get-model-gateway, get-prices, get-secret-grants, get-workspace-archil, list-composio-events, list-computer-choices, receive-hook-composio, rotate-composio-secret, test-computer, test-workspace-archil
+- `local`: create-pairing, delete-composio-subscription, delete-computer, delete-workspace-archil, disconnect-git-hub, get-mcp-server-composio-id, get-model-gateway, get-prices, get-secret-grants, get-workspace-archil, list-composio-events, list-computer-choices, receive-hook-composio, register-push-device, rotate-composio-secret, test-computer, test-workspace-archil, unregister-push-device
 - `mcp-servers`: oauth-client, private-hosts, refresh
 - `Observations`: get-observations
 - `rollouts`: list

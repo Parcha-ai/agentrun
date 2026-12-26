@@ -145,7 +145,7 @@ async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCou
   return { url: `http://127.0.0.1:${server.address().port}`, requests, gate, release: () => held.splice(0).forEach((res) => res.end()), close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
 }
 
-async function started(t, { origin: originOptions, server, tools = ['echo'], auth, asks, before, log, contextWindow, fetch: sends } = {}) {
+async function started(t, { origin: originOptions, server, tools = ['echo'], auth, gateway, asks, before, log, contextWindow, fetch: sends } = {}) {
   const origin = await fakeGemini(originOptions);
   t.after(() => origin.close());
   const store = memorySessionStore();
@@ -154,7 +154,7 @@ async function started(t, { origin: originOptions, server, tools = ['echo'], aut
   // `before`: the host's admission of each request (a run cap's beforeRequestOf), else none.
   const booking = await modelPortFor(writer, { key: 's1', onEvent: (event) => { if (event.type === 'request_end') ends.push(event.usage); }, ...(before ? { beforeRequest: before } : {}) });
   const halted = [];
-  const factory = geminiProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY, ...(auth ? { auth } : {}) }, price, ...(log ? { log } : {}), ...(sends ? { fetch: sends } : {}) });
+  const factory = geminiProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY, ...(auth ? { auth } : {}), ...(gateway ? { gateway } : {}) }, price, ...(log ? { log } : {}), ...(sends ? { fetch: sends } : {}) });
   // `asks`: each request the proxy asks the session's booking to admit (its input bound, its output), as it asked.
   const models = asks ? new Proxy(booking.models, { get: (target, name) => (name === 'beforeRequest' ? (request) => { asks.push(request); return target.beforeRequest(request); } : typeof target[name] === 'function' ? target[name].bind(target) : target[name]) }) : booking.models;
   const proxy = await factory({ models, tools, ...(contextWindow ? { contextWindow } : {}), ...(server ? { server } : {}), halt: (reason) => halted.push(reason) });
@@ -1475,3 +1475,22 @@ test('agy is written no comment line by its proxy, neither the proxy\'s own on a
 test('agy is the version its thresholds were measured on', () => {
   assert.equal(AGY_PIN.version, '1.5.14', 'a new agy: run test/agy-binary.test.mjs on its binary (AGENTRUN_TEST_AGY) before this line is changed. It skips without one, and says whether agy still sums a long conversation up in time (AGY_FULL, asksSummary)');
 });
+
+for (const [what, words] of [['step', 'go on'], ["conversation's summary", 'Write a continuation summary']])
+  test(`a gateway's count of a ${what}'s input is no try of it: one whose answers break off is asked ${STEP_TRIES_MOST} times`, async (t) => {
+    const asked = { count: 0, model: 0 };
+    const broken = () => new ReadableStream({ async start(out) {
+      out.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'HALF' }] } }] })}\n\n`));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      out.close();
+    } });
+    const { post, turn } = await started(t, { gateway: 'litellm', fetch: async (input) => {
+      const counts = String(input).endsWith(':countTokens');
+      asked[counts ? 'count' : 'model'] += 1;
+      return counts ? Response.json({ totalTokens: 1_000, litellm_count_source: 'provider' }) : new Response(broken(), { headers: { 'content-type': 'text/event-stream' } });
+    } });
+    const body = agyBody();
+    body.contents = [...body.contents, { role: 'user', parts: [{ text: words }] }];
+    for (let n = 0; n < STEP_TRIES_MOST + 2; n += 1) await post(turn, body).catch(() => undefined);
+    assert.deepEqual(asked, { count: STEP_TRIES_MOST, model: STEP_TRIES_MOST });
+  });

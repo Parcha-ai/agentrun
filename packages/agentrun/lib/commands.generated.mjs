@@ -3446,6 +3446,47 @@ export const COMMANDS = [
   {
     "command": [
       "local",
+      "register-push-device"
+    ],
+    "operationId": "registerPushDevice",
+    "method": "PUT",
+    "path": "/push/devices/{device_id}",
+    "pathParams": [
+      "device_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "platform",
+        "type": "string",
+        "enum": [
+          "ios",
+          "android"
+        ],
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "token",
+        "type": "string",
+        "required": true,
+        "description": "The device's Expo push token."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Register a phone to be told when a run asks a question"
+  },
+  {
+    "command": [
+      "local",
       "restore-suggestion"
     ],
     "operationId": "restoreSuggestion",
@@ -3569,6 +3610,28 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Test the Archil account key at its region's control plane"
+  },
+  {
+    "command": [
+      "local",
+      "unregister-push-device"
+    ],
+    "operationId": "unregisterPushDevice",
+    "method": "DELETE",
+    "path": "/push/devices/{device_id}",
+    "pathParams": [
+      "device_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Stop pushing to a phone"
   },
   {
     "command": [
