@@ -429,8 +429,8 @@ test("a message that declines a waiting call brings its files; refused for a fil
   assert.equal(await readFile(join(await runDir(server.data, runId), "work", path), "utf8"), "cached");
 });
 
-/** A run whose turn stays open until \`release\` exists, and a message to it whose file never finishes copying. */
-async function copyingForever(t, id, more = {}) {
+/** A run whose turn stays open until `release` exists. */
+async function heldTurn(t, id, more = {}) {
   const fixture = (name) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-files-held-"));
   const [release, noted] = [join(dir, "release"), join(dir, "requests")];
@@ -438,17 +438,24 @@ async function copyingForever(t, id, more = {}) {
   withEnv(t, { [REQUESTS_ENV]: noted });
   const server = await serve(t, { faux: fixture("faux-gate.mjs"), harnessTable: fauxTable(fixture("faux-gate.mjs")), fauxWeb: fixture("faux-gate-web.mjs"), ...more });
   const { api } = server;
+  const ask = `Fetch http://public.example/ once ${release} exists.`;
+  assert.equal((await whenFree(() => api("POST", "/agents", agent(id, { harness: "pi", instructions: ask, tools: ["web_fetch", "read"] })))).status, 201);
+  const runId = (await api("POST", `/agents/${id}/runs`, { input: { content: ask } })).body.run_id;
+  for (const end = Date.now() + 30_000; !notedRequests(noted).length; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, "the turn runs");
+  await follow(api, runId, ["working"]);
+  return { ...server, runId, release, requests: () => notedRequests(noted) };
+}
+
+/** A held run (heldTurn) and a message to it whose file never finishes copying. */
+async function copyingForever(t, id, more = {}) {
   // The runner reads the bytes, for a run in a process of its own too.
   let begun = () => {};
   const copying = new Promise((resolve) => (begun = resolve));
   let answer = () => {};
   const answered = new Promise((resolve) => (answer = () => resolve(Buffer.from("a"))));
   t.mock.method(Uploads.prototype, "piece", () => (begun(), answered));
-  const ask = `Fetch http://public.example/ once ${release} exists.`;
-  assert.equal((await whenFree(() => api("POST", "/agents", agent(id, { harness: "pi", instructions: ask, tools: ["web_fetch", "read"] })))).status, 201);
-  const runId = (await api("POST", `/agents/${id}/runs`, { input: { content: ask } })).body.run_id;
-  for (const end = Date.now() + 30_000; !notedRequests(noted).length; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, "the turn runs");
-  await follow(api, runId, ["working"]);
+  const server = await heldTurn(t, id, more);
+  const { api, runId } = server;
   const file = await upload(server, "a.txt", Buffer.from("a"));
   const sent = await whenFree(() => api("POST", `/runs/${runId}/messages`, { content: "Read what never comes.", file_ids: [file.file_id] }));
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
@@ -459,7 +466,39 @@ async function copyingForever(t, id, more = {}) {
     await new Promise((resolve) => setTimeout(resolve, 500));
     return readdir(join(await runDir(server.data, runId), "work", "inputs", sent.body.message_id)).catch(() => []);
   };
-  return { ...server, runId, release, late, messageId: sent.body.message_id, requests: () => notedRequests(noted) };
+  return { ...server, late, messageId: sent.body.message_id };
+}
+
+for (const [where, more] of [["in the runner's process", {}], ["in the run's own process", { childRuns: {} }]]) {
+  test(`a message whose files were copied, taken back unread by a stop: the run goes on with it once, its files there once, ${where}`, { timeout: 90_000 }, async (t) => {
+    const read = Uploads.prototype.piece;
+    let copies = 0;
+    t.mock.method(Uploads.prototype, "piece", function (...given) { copies++; return read.apply(this, given); });
+    const server = await heldTurn(t, "message-files-taken-back", more);
+    const { api, runId, release, requests } = server;
+    const file = await upload(server, "a.txt", Buffer.from("the file"));
+    const sent = await api("POST", `/runs/${runId}/messages`, { content: "Read this one.", file_ids: [file.file_id] });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    const { message_id: messageId } = sent.body;
+    const inputs = join(await runDir(server.data, runId), "work", "inputs");
+    await until(() => existsSync(join(inputs, messageId, "a.txt")), "the file copied", 30_000);
+    // pi has the message queued behind the turn.
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    assert.deepEqual([requests().length, copies], [1, 1], "copied, and no request has it yet");
+    assert.ok((await api("POST", `/runs/${runId}/stop`, {})).status < 300);
+    await until(() => requests().length === 2, "the run goes on by itself", 30_000);
+    await writeFile(release, "");
+    const { rows } = await follow(api, runId, ["completed"], { done: (all) => all.some((one) => one.kind === "user_message" && (one.text ?? one.summary ?? "").includes("Read this one.")) });
+    const told = rows.filter((one) => one.kind === "user_message" && (one.text ?? one.summary ?? "").includes("Read this one.")).map((one) => one.text ?? one.summary);
+    assert.equal(told.length, 1, JSON.stringify(told));
+    assert.equal(told[0].split(`inputs/${messageId}/a.txt`).length, 2, `named once: ${told[0]}`);
+    for (const { roles } of requests().slice(1)) assert.equal(roles.split("u").length - 1, 2, `the job and the message, once: ${roles}`);
+    assert.deepEqual((await api("GET", `/runs/${runId}`)).body.refused_messages, []);
+    assert.equal(copies, 2, "copied again for the turn that read it");
+    // Beside the job's own text (message.md), which its start wrote.
+    assert.deepEqual((await readdir(inputs, { recursive: true })).filter((name) => name !== "message.md").sort(), [messageId, `${messageId}/a.txt`]);
+    assert.equal(await readFile(join(inputs, messageId, "a.txt"), "utf8"), "the file");
+  });
 }
 
 for (const [where, more] of [["in the runner's process", {}], ["in the run's own process", { childRuns: {} }]]) {
