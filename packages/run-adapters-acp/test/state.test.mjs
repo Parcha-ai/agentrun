@@ -211,9 +211,9 @@ test("a SQLite store that rewrites the same rows at each step (agy's conversatio
   assert.ok(bytesOf(j.records) < STATE_BUDGET / 4, `the records hold ${bytesOf(j.records)} bytes for eight turns`);
   assert.ok(![...stateFiles(j.records).keys()].some((path) => path.endsWith('-wal')), 'the store alone: its WAL folded in');
   /** The store the records give back, opened as the next agent process opens it: its turns, and the last one's reply. */
-  const restored = () => {
+  const restored = (records = j.records) => {
     const next = join(scratch(), 'home');
-    restoreState(next, j.records);
+    restoreState(next, records);
     const again = new DatabaseSync(join(next, '.agent', 'store.db'));
     try {
       assert.equal(again.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
@@ -229,11 +229,29 @@ test("a SQLite store that rewrites the same rows at each step (agy's conversatio
   assert.equal(back.n, 8, 'every turn');
   assert.ok(back.last.equals(reply), 'the last step of the last turn');
 
-  // A WAL past the most the mirror reads is never read: the store is left as last recorded, whole.
+  // A WAL past the most the mirror reads is never read. Without it the store would open and miss its newest turns: a
+  // session is given up, a pane keeps the copy it has.
+  const pane = { records: [...j.records], append: (_stream, data) => pane.records.push(data) };
+  const kept = new StateMirror(home, ['.agent'], new Set(), [...j.records], () => {}, () => {}, STATE_SESSION_BUDGET, STATE_RUN_CEILING, false);
   while (fs.statSync(join(dir, 'store.db-wal')).size <= MAX_SQLITE_WAL) put.run(9, randomBytes(24 * 1024));
+  kept.take(pane);
+  assert.equal(restored(pane.records).n, 8, 'as last recorded');
   mirror.take(j);
-  assert.equal(restored().n, 8, 'as last recorded');
+  assert.equal(stateDropped(j.records), true);
+  assert.equal(stateFiles(j.records).size, 0, 'nothing of it is opened again');
+  assert.deepEqual(said, [stateBudgetPassed(MAX_STATE_FILE)]);
   assert.ok(logged.some((message) => /too large to read/.test(message)), logged.join('\n'));
+  // The next session's store, a WAL beside it: opened again, it has the last message written to it.
+  for (const name of fs.readdirSync(dir)) fs.unlinkSync(join(dir, name));
+  const next = new DatabaseSync(join(dir, 'store.db'));
+  t.after(() => next.close());
+  next.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE steps (turn INTEGER PRIMARY KEY, body BLOB)');
+  for (let n = 1; n <= 3; n++) next.prepare('INSERT INTO steps VALUES (?, ?)').run(n, (reply = randomBytes(24 * 1024)));
+  assert.ok(fs.statSync(join(dir, 'store.db-wal')).size > 3 * 24 * 1024, 'its WAL holds them');
+  mirror.take(j, undefined, true);
+  const again = restored();
+  assert.equal(again.n, 3);
+  assert.ok(again.last.equals(reply), 'the last message');
 });
 
 test("a store folded with its WAL is the store SQLite's own reader sees: every committed page, never a torn or stale frame after the last valid commit", () => {
@@ -440,8 +458,8 @@ test("a fake agent whose store grows each turn past the old bound: every turn co
   assert.equal(files.get('.fake-acp/sessions/store.db-wal')?.length, last, "a resume gets the store's last take back");
 });
 
-test("a fake agent whose store grows a step at a time: past a session's limit it is told whole again and goes on; past the run's, every message is answered from the conversation told again, in words that say so", async (t) => {
-  const recipe = fakeRecipe(scratch(), { script: Array.from({ length: 30 }, (_, i) => ({ say: `turn ${i + 1}` })), grow: { bytes: 2 * 1024 * 1024 } });
+test("a fake agent whose store is written over at each step: past a session's limit it is told whole again and goes on; past the run's, every message is answered from the conversation told again, in words that say so", async (t) => {
+  const recipe = fakeRecipe(scratch(), { script: Array.from({ length: 30 }, (_, i) => ({ say: `turn ${i + 1}` })), grow: { bytes: 2 * 1024 * 1024, over: true } });
   const sessionsDir = join(scratch(), 'sessions');
   const first = await openSession(t, recipe, { sessionsDir });
   const { store } = first;
@@ -513,6 +531,78 @@ test("one message whose session alone passes its limit is one start and one prom
     assert.deepEqual(fakeEvents(recipe).slice(past).filter((e) => ['new', 'load', 'prompt'].includes(e.type)).map((e) => e.type), ['new', 'prompt'], say);
   }
   assert.ok(bytesOf(await resolvedRecords(store, 'acp.state')) < 1024 * 1024, 'none of it kept');
+});
+
+for (const first of [false, true]) test(`an agent's file ${first ? 'past the most one may be after its first message' : 'grown past the most one may be'}: its session is given up in words, the next message is told the conversation, and the one after it loads that session`, async (t) => {
+  const dir = scratch();
+  const script = Array.from({ length: 5 }, (_, i) => ({ say: `turn ${i + 1}` }));
+  const sessionsDir = join(scratch(), 'sessions');
+  let store;
+  const seen = [];
+  const sizes = [];
+  const says = first ? ['say heron', 'say egret', 'say stork'] : ['say heron', 'say egret', 'say stork', 'say crane', 'say finch'];
+  for (const [n, say] of says.entries()) {
+    // Two saves a message. It grows until its session is given up.
+    const bytes = first ? (n === 0 ? 10 : 0) : n < 3 ? 3 : 0;
+    const recipe = fakeRecipe(dir, { script, ...(bytes ? { grow: { bytes: bytes * 1024 * 1024, text: true } } : {}) });
+    const past = fakeEvents(recipe).length;
+    const { session, events, store: now } = await openSession(t, recipe, { sessionsDir, ...(store ? { store } : {}) });
+    store = now;
+    await session.send(say);
+    const end = await session.turnEnd();
+    await session.close();
+    assert.equal(end.status, 'completed', `${say}: ${end.error}`);
+    const mine = fakeEvents(recipe).slice(past).filter((e) => ['new', 'load', 'prompt'].includes(e.type));
+    assert.deepEqual([mine.length, mine[1].type], [2, 'prompt'], `${say}: one start and one prompt`);
+    const text = JSON.stringify(mine[1].text);
+    assert.equal(text.split(say).length - 1, 1, 'the new message once');
+    sizes.push(text.length);
+    seen.push([mine[0].type, says.slice(0, n).filter((each) => text.includes(each)), events.filter((e) => e.type === 'notice').map((e) => e.text)]);
+  }
+  const past = [stateBudgetPassed(MAX_STATE_FILE)];
+  assert.deepEqual(seen, [
+    ...(first ? [['new', [], past]] : [['new', [], []], ['load', [], []], ['load', [], past]]),
+    ['new', says.slice(0, -2), [stateRestarted]],
+    ['load', [], []],
+  ]);
+  assert.ok(sizes.at(-1) <= sizes[0], `the last message is asked alone, the conversation not told again: ${sizes}`);
+});
+
+const beside = (file, bytes, wal) => {
+  writeFileSync(file, 'a store');
+  fs.truncateSync(file, bytes);
+  if (wal === undefined) return;
+  writeFileSync(`${file}-wal`, 'what the store needs');
+  fs.truncateSync(`${file}-wal`, wal);
+};
+for (const [what, { recorded = true, grow }] of Object.entries({
+  'a store that grew': { grow: (file) => beside(file, MAX_STATE_FILE + 1) },
+  'a store that grew, a WAL beside it': { grow: (file) => beside(file, MAX_STATE_FILE + 1, 64) },
+  'a store first seen': { recorded: false, grow: (file) => beside(file, MAX_STATE_FILE + 1, 64) },
+  'a store whose WAL alone is, and does not fold': { grow: (file) => beside(file, 4096, MAX_STATE_FILE + 1) },
+  'a store whose WAL is past what is read': { grow: (file) => beside(file, 4096, MAX_SQLITE_WAL + 1) },
+  'a WAL without its store': { recorded: false, grow: (file) => (beside(file, 0, MAX_STATE_FILE + 1), fs.unlinkSync(file)) },
+})) for (const pane of [false, true]) test(`too large to mirror, ${what}: ${pane ? 'a pane keeps the copy it has, and takes the next one that fits' : 'a session is given up once, stays so when the file shrinks again, and a new one is taken whole'}`, () => {
+  const home = join(scratch(), 'home');
+  const file = join(home, '.agent', 'store.db');
+  mkdirSync(join(home, '.agent'), { recursive: true });
+  const [j, said] = [journal(), []];
+  const mirror = new StateMirror(home, ['.agent'], new Set(), [], () => {}, (words) => said.push(words), STATE_SESSION_BUDGET, STATE_RUN_CEILING, !pane);
+  const back = () => [...stateFiles(j.records)].map(([path, bytes]) => [path, String(bytes)]);
+  if (recorded) writeFileSync(file, 'the first store');
+  mirror.take(j);
+  grow(file);
+  for (let take = 0; take < 2; take++) {
+    mirror.take(j);
+    assert.deepEqual(back(), pane && recorded ? [['.agent/store.db', 'the first store']] : [], 'never a store without its WAL, nor the WAL alone');
+  }
+  assert.deepEqual([stateDropped(j.records), said], pane ? [false, []] : [true, [stateBudgetPassed(MAX_STATE_FILE)]]);
+  fs.rmSync(`${file}-wal`, { force: true });
+  writeFileSync(file, 'the next store');
+  mirror.take(j);
+  assert.deepEqual([stateDropped(j.records), said.length, back()], pane ? [false, 0, [['.agent/store.db', 'the next store']]] : [true, 1, []]);
+  mirror.take(j, undefined, true);
+  assert.deepEqual([stateDropped(j.records), said.length, back()], [false, pane ? 0 : 1, [['.agent/store.db', 'the next store']]]);
 });
 
 /** The records of `takes` as an engine after this one may write them: each piece packed, and a file's list told as what

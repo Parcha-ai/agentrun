@@ -92,7 +92,7 @@ for (const [way, first] of Object.entries(WAYS)) for (const cut of ['the model r
   });
 }
 
-test('a file too large to copy, there at every start, does not hold the session back: it is loaded by the next message', async (t) => {
+test('a file too large to copy among the sessions at every start: no session is kept, and each message is asked once, told the conversation', async (t) => {
   const dir = scratch();
   const countFile = join(dir, 'events.jsonl');
   const store = memorySessionStore();
@@ -101,15 +101,19 @@ test('a file too large to copy, there at every start, does not hold the session 
     writeFileSync(join(home, '.large'), '');
     truncateSync(join(home, '.large'), MAX_STATE_FILE + 1);
   };
-  const say = async (words, recipe = {}) => {
-    const { session } = await openSession(t, fakeRecipe(dir, { script: OK, countFile }, { state: ['.fake-acp', '.large'], ...recipe }), { store, options: { beforeStart } });
+  const say = async (words) => {
+    const past = fakeEvents({ countFile }).length;
+    const { session } = await openSession(t, fakeRecipe(dir, { script: OK, countFile }, { state: ['.fake-acp', '.large'] }), { store, options: { beforeStart } });
     await session.send(words);
     const end = await session.turnEnd();
     await session.close();
     assert.equal(end.status, 'completed', end.error);
-    return fakeEvents({ countFile }).filter((e) => e.type === 'new' || e.type === 'load').at(-1).type;
+    const [start, prompt, ...more] = fakeEvents({ countFile }).slice(past).filter((e) => ['new', 'load', 'prompt'].includes(e.type));
+    assert.deepEqual([start.type, prompt.type, more.length], ['new', 'prompt', 0], words);
+    return ['heron', 'egret', 'stork', 'crane'].filter((word) => JSON.stringify(prompt.text).includes(word));
   };
-  assert.equal(await say('say heron', { state: [] }), 'new');
-  assert.equal(await say('say egret'), 'new', 'setup: the first session cannot be loaded, so a new one gets the conversation');
-  assert.deepEqual([await say('say stork'), await say('say crane')], ['load', 'load']);
+  assert.deepEqual(await say('say heron'), ['heron']);
+  assert.deepEqual(await say('say egret'), ['heron', 'egret']);
+  assert.deepEqual(await say('say stork'), ['heron', 'egret', 'stork']);
+  assert.deepEqual(await say('say crane'), ['heron', 'egret', 'stork', 'crane']);
 });

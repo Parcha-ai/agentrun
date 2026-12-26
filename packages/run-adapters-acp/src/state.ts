@@ -19,7 +19,9 @@
 //    while a reply streams) grows it by megabytes a turn while the store barely changes, and recorded as it is, one
 //    turn passed the budget. Folded, a take
 //    costs the store's changed pieces (SQLITE_PIECE, a pane's PANE_SQLITE_PIECE). A pair that does not fold is recorded as it was read. A WAL past
-//    MAX_SQLITE_WAL is never read: its store is left as last recorded.
+//    MAX_SQLITE_WAL is never read.
+//  - A file too large to mirror gives an ACP session up, as past its budget: its older copy would open without what was
+//    said last. A pane's is left as last recorded.
 //  - A file whose name says it holds a credential (a token, a key, an auth or credentials file) is never mirrored, and the
 //    recipe's own files (written fresh at every start) and the credentials it names (whatever their names) are not either.
 //  - A take writes at most STATE_BUDGET bytes of records, a session's mirror holds at most STATE_SESSION_BUDGET, and a
@@ -268,8 +270,9 @@ const skipped = (path: string, skip: ReadonlySet<string>): boolean => skip.has(p
 
 /** Every file under `paths` in `home`, by its path in HOME (POSIX separators). A link is never followed: a state path
  *  whose directories in HOME include one (the agent made `.agent/store` a link out of HOME) is skipped whole, and a link
- *  inside the walk is neither a file nor a directory. `left`: the files too large to read. */
-function filesUnder(home: string, paths: readonly string[], skip: ReadonlySet<string>, log: (message: string, fields?: Record<string, unknown>) => void, over = new Set<string>(), left = new Set<string>()): Map<string, Buffer> {
+ *  inside the walk is neither a file nor a directory. `over`: the WALs past MAX_SQLITE_WAL, and `left`: the
+ *  other files too large to read, each with its size. */
+function filesUnder(home: string, paths: readonly string[], skip: ReadonlySet<string>, log: (message: string, fields?: Record<string, unknown>) => void, over = new Map<string, number>(), left = new Map<string, number>()): Map<string, Buffer> {
   const out = new Map<string, Buffer>();
   const visit = (absolute: string) => {
     const stat = unlessGone(() => lstatSync(absolute));
@@ -285,12 +288,12 @@ function filesUnder(home: string, paths: readonly string[], skip: ReadonlySet<st
     // bounded by MAX_SQLITE_WAL, and one past that is never read: `over` names it.
     if (WAL.test(name) && stat.size > MAX_STATE_FILE) {
       if (stat.size > MAX_SQLITE_WAL) {
-        over.add(path);
+        over.set(path, stat.size);
         return;
       }
     } else if (stat.size > MAX_STATE_FILE) {
       log("acp: a state file too large to mirror was skipped", { path, bytes: stat.size });
-      left.add(path);
+      left.set(path, stat.size);
       return;
     }
     // A directory on the way swapped for a link after the check below: the file's own resolved path says so.
@@ -532,26 +535,32 @@ export class StateMirror {
     this.settled = this.paths.length === 0;
     const again = this.dropped && anew && !this.ended;
     if (this.paths.length === 0 || (this.dropped && !again)) return 0;
-    const over = new Set<string>();
-    const left = new Set<string>();
+    const over = new Map<string, number>();
+    const left = new Map<string, number>();
     const now = filesUnder(this.home, this.paths, this.skip, this.log, over, left);
     // Each store with its WAL, read again as one pair; one that kept moving is left as last recorded (`held`).
     const held = new Set<string>();
     let moving = false;
     const folded = new Set<string>();
-    // A store whose WAL is past MAX_SQLITE_WAL: left as last recorded, never a store without the WAL it needs.
-    for (const walPath of over) {
+    // A store whose WAL is past MAX_SQLITE_WAL: never a store without the WAL it needs.
+    for (const [walPath, size] of over) {
       const dbPath = walPath.replace(WAL, "");
       if (now.has(dbPath)) held.add(dbPath).add(walPath);
-      this.log("acp: a SQLite WAL too large to read was skipped; its store is left as last recorded", { path: walPath });
+      left.set(walPath, size);
+      this.log("acp: a SQLite WAL too large to read was skipped", { path: walPath });
     }
     for (const walPath of [...now.keys()].filter((path) => WAL.test(path))) {
       const dbPath = walPath.replace(WAL, "");
+      // Its store is too large to mirror: never the WAL without it.
+      if (left.has(dbPath)) {
+        held.add(walPath);
+        continue;
+      }
       if (!now.has(dbPath)) {
         // A WAL without its store is a file like any other, under the same bound.
         if ((now.get(walPath)?.length ?? 0) > MAX_STATE_FILE) {
           this.log("acp: a state file too large to mirror was skipped", { path: walPath, bytes: now.get(walPath)?.length });
-          left.add(walPath);
+          left.set(walPath, now.get(walPath)!.length);
           now.delete(walPath);
         }
         continue;
@@ -562,7 +571,8 @@ export class StateMirror {
       } catch (error) {
         if (!(error instanceof TooLarge)) throw error;
         held.add(dbPath).add(walPath);
-        this.log("acp: a SQLite WAL too large to read was skipped; its store is left as last recorded", { path: walPath });
+        left.set(walPath, MAX_SQLITE_WAL + 1);
+        this.log("acp: a SQLite WAL too large to read was skipped", { path: walPath });
         continue;
       }
       const store = pair && this.fold(dbPath, pair);
@@ -574,9 +584,10 @@ export class StateMirror {
         now.set(dbPath, pair.db);
         now.set(walPath, pair.wal);
       } else if (pair) {
-        // Too large to mirror, folded or not: left as last recorded, never a store without the WAL it needs.
+        // Too large to mirror, folded or not: never a store without the WAL it needs.
         held.add(dbPath).add(walPath);
-        this.log("acp: a SQLite store too large to mirror is left as last recorded", { path: dbPath, bytes: (store ?? pair.wal).length });
+        left.set(dbPath, (store ?? pair.wal).length);
+        this.log("acp: a SQLite store too large to mirror was skipped", { path: dbPath, bytes: (store ?? pair.wal).length });
       } else {
         held.add(dbPath).add(walPath);
         moving = true;
@@ -585,6 +596,21 @@ export class StateMirror {
     }
     const whole = held.size === 0 && left.size === 0;
     if (again && !whole) return 0;
+    // `paths` are where the agent keeps its sessions. One a file of which is too large to mirror could only be opened
+    // without what was said last, or not at all: it is given up, and the next start is told the conversation. A pane
+    // keeps the copies it has.
+    const [large] = left;
+    if (large && this.startsFresh) {
+      const dropped: DroppedRecord = { dropped: true, bytes: large[1], limit: MAX_STATE_FILE };
+      journal.append(stream, dropped);
+      this.spent += sizeOf(dropped);
+      this.runSpent += sizeOf(dropped);
+      this.dropped = true;
+      this.log("acp: a file of the agent's session is too large to mirror; it is mirrored no more, and a resume starts fresh", { path: large[0], bytes: large[1], limit: MAX_STATE_FILE });
+      this.say(stateBudgetPassed(MAX_STATE_FILE));
+      return 1;
+    }
+    for (const path of left.keys()) held.add(path);
     // A session this engine opened after that one: named, or the next start would take its records for another's.
     const renamed = this.short !== undefined && session !== undefined && this.short !== session;
     // The take's records, written only once all of them are known to fit: one batch, never part of a take. `base`: after
