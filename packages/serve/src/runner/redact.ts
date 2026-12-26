@@ -6,7 +6,7 @@
 import { isUtf8 } from "node:buffer";
 import { widestForm } from "../held-form.js";
 import { heldNumber, redactedAnswer } from "../key-refusal.js";
-import { heldNeedles, MIN_SECRET, valueMatcher } from "../redact/secrets.js";
+import { heldNeedles, MIN_SECRET, redactSecrets, valueMatcher } from "../redact/secrets.js";
 import { cutAt, maybeIn, merged } from "../redact/match.js";
 import { heldSpans } from "../secret-rules.js";
 import { handedSecret, hostSecrets, keptSecrets, offeredHostSecrets, SECRET_NAMES } from "../secrets.js";
@@ -34,7 +34,7 @@ function withOffered<R extends Redact>(cut: R, offered: () => readonly string[])
   return Object.defineProperty(cut, "offered", { value: offered, enumerable: false });
 }
 
-/** What leaves text as it is: a runner given no secrets to cut. */
+/** What leaves text as it is, for a caller that asks for no cut by name. */
 export const keepText: Redact = withHeldValues((text) => text, () => []);
 
 /** Whether a redactor can cut `value`: one shorter than MIN_SECRET, whitespace aside, matches too much text by chance (a
@@ -58,14 +58,20 @@ export function offeredSecrets(env: NodeJS.ProcessEnv, extra: readonly string[] 
   return offeredHostSecrets(env, [...SECRET_NAMES.map((name) => env[name] ?? ""), ...extra]);
 }
 
+const NONE: readonly string[] = [];
+
+/** `text` cut by secret shapes alone, where no value is held. One that holds no shape is itself, read whole: an answer's
+ *  read in pieces (redactedAnswer) withholds a long run it finds no place to cut, an image's base64 say, for a held
+ *  value that may be split there, and here is none. One that holds a shape is cut as it is beside a held value. */
+const shapesCut = (text: string): string => (!text || redactSecrets(text, NONE, Number.POSITIVE_INFINITY) === text ? text : redactedAnswer(text, NONE));
+
 /** The redactor over `values`: each one, in every form, replaced with "[redacted]"; one shorter than MIN_SECRET,
- *  whitespace aside, is left out. With none, text is left as it is. `offered`: each one it can cut, read apart from what
- *  it keeps (mustSeed). */
+ *  whitespace aside, is left out. Secret-shaped text is replaced too, whatever `values` holds: with none, by its shape
+ *  alone. `offered`: each one it can cut, read apart from what it keeps (mustSeed). */
 export function secretRedactor(values: readonly string[]): Redact {
   const kept = [...new Set(values.filter(cuttable))];
   const offered = [...new Set(values.filter(cuttable))];
-  if (offered.length === 0) return keepText;
-  return withOffered(withHeldValues((text) => (text && kept.length ? redactedAnswer(text, kept) : text), () => kept), () => offered);
+  return withOffered(withHeldValues((text) => (kept.length ? redactedAnswer(text, kept) : shapesCut(text)), () => kept), () => offered);
 }
 
 /** The redactor over every secret this process's environment holds (offeredSecrets): a runner's default when it is
@@ -450,7 +456,8 @@ export function heldRedactor(base: Redact): HeldRedact {
   /** Each run's carried values and their cut, made at its first use after a carry. */
   const carried = new Map<string, { values: Set<string>; cut?: Redact }>();
   const cut = ((text: string) => {
-    const once = base(text);
+    // A base that holds none cuts by shape alone, which the held values' cut does too: one read, not two.
+    const once = heldList.length && base.heldValues?.().length === 0 ? text : base(text);
     return once && heldList.length ? redactedAnswer(once, heldList) : once;
   }) as HeldRedact;
   /** Every value handed to `hold` that a redactor can cut, read apart from what it keeps (mustSeed). */
