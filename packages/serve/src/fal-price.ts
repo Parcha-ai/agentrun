@@ -21,6 +21,7 @@
 // fal's hosted server also keeps one submission_key journal per fal account, which refuses a key it has seen with another
 // request: a server at fal's own host scopes each key to the run before it leaves (falKeys).
 import { createHash } from "node:crypto";
+import type { ChargeEvidence } from "@parcha/agentrun-kernel";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 import type { McpEnded, McpKeys, McpMeter, McpOpenJob, McpQuote, McpResults } from "./mcp-gateway.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
@@ -67,6 +68,10 @@ export type FalBatchItem = {
   unitUsd?: number;
   /** Held at an estimated length (Priced.estimated): what its units are priced within (estimatedUnitsUsd). */
   limits?: EstimatedLimits;
+  /** Held at an exact quote: the units it pins and fal's listed rate, as McpQuote's `units`, `listedUsd` and `listedUnit`. */
+  units?: number;
+  listedUsd?: number;
+  listedUnit?: string;
   estimate: boolean;
   result(item: unknown): McpOpenJob;
 };
@@ -181,6 +186,34 @@ export function estimatedEntryCost(entry: Record<string, unknown>, unitUsd: numb
   if ("usd" in priced) return priced.usd;
   kept?.(priced.unpriced);
   return undefined;
+}
+
+/** What a later answer's entry for a job charged at a known price costs, read by its receipt alone on any claim: the
+ *  figure the claim that submitted it books for the same entry (chargeOfJob), where the receipt can tell it. A job fal
+ *  refused on its input is $0; a completed one is its fractional units (fractionalFalCost), else its reported cost, else
+ *  the units its output states, as a share of the units it was quoted at (`evidence`) of its charge `ceilingUsd`. None
+ *  for a job that ended any other way (failed, cancelled, refused on fal's content policy) or states nothing: it stays
+ *  at its charge, which the caller never raises. A length is read only where the entry names its endpoint, whose lengths
+ *  fal may bill in whole steps (BILLING_STEP). `kept`: told why fractional units left it at its charge. */
+export function pricedEntryCost(entry: Record<string, unknown>, ceilingUsd: number, evidence?: ChargeEvidence, kept?: (why: FalFractionKept) => void): number | undefined {
+  if (entry.submission_replayed === true) return;
+  if (refusedOnInput(entry)) return 0;
+  if (entry.status !== "completed") return;
+  const endpoint = typeof entry.endpoint_id === "string" ? entry.endpoint_id : undefined;
+  const stated = entry.billable_units ?? (isObject(entry.result) ? entry.result.billable_units : undefined);
+  const judged = fractionalFalCost(endpoint, typeof stated === "number" ? falFractionSaid(stated) : undefined, ceilingUsd, evidence);
+  if (judged && "usd" in judged) return judged.usd;
+  if (judged) kept?.(judged.kept);
+  const cost = reportedJobCost(entry);
+  if (cost !== undefined) return cost;
+  if (!evidence || !positive(evidence.quotedUnits)) return;
+  const unit = evidence.listedUnit;
+  const said = unitsAfter(unit, entry.result);
+  if (said === undefined) return;
+  const length = unit === "seconds" || unit === "minutes";
+  if (length && !endpoint) return;
+  const step = length ? BILLING_STEP.get(endpoint!) : undefined;
+  return micro((ceilingUsd * (step ? roundedUp(said, unit, step) : said)) / evidence.quotedUnits);
 }
 
 /** An estimated job fal's answer left at its estimate (EstimateKept): counted, never with its input or fal's words. */
@@ -2980,6 +3013,13 @@ const pinnedUnits = (quote: Priced | Unpriced): number | undefined =>
   "holdUsd" in quote && !quote.admissionOnly && !quote.bounded && !quote.book && positive(quote.holdUsd) && positive(quote.units) &&
     !(quote.job.endpoint !== undefined && TOKEN_BILLED.has(quote.job.endpoint)) ? quote.units : undefined;
 
+/** Those units, with fal's listed rate and its unit where the quote read them. */
+const pinnedQuote = (quote: Priced | Unpriced): { units?: number; listedUsd?: number; listedUnit?: string } => {
+  const units = pinnedUnits(quote);
+  if (units === undefined || !("holdUsd" in quote)) return {};
+  return { units, ...(quote.listedUsd === undefined ? {} : { listedUsd: quote.listedUsd, listedUnit: quote.unit }) };
+};
+
 /** What a job is booked at when nothing says what it cost (no reported cost, no units its output states): its hold, an
  *  estimated length's (Priced.estimated) included, its estimate; null for one with no price or held at an estimate of
  *  its settings (admissionOnly). */
@@ -4116,6 +4156,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
             basis: "words" in quote ? quote.words : "a reservation for a job without a known price",
             ...(quote.unitUsd === undefined ? {} : { unitUsd: quote.unitUsd }),
             ...("limits" in quote && quote.limits ? { limits: quote.limits } : {}),
+            ...pinnedQuote(quote),
             estimate: "admissionOnly" in quote && !!quote.admissionOnly,
             result: (item) => jobResult(quote, item),
           })),
@@ -4130,8 +4171,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
         },
         ...(quotes.length === 1 && quotes[0]!.unitUsd ? { unitUsd: quotes[0]!.unitUsd } : {}),
         ...(quotes.length === 1 && "limits" in quotes[0]! && quotes[0].limits ? { limits: quotes[0].limits } : {}),
-        ...(quotes.length === 1 && pinnedUnits(quotes[0]!) !== undefined ? { units: pinnedUnits(quotes[0]!) } : {}),
-        ...(quotes.length === 1 && pinnedUnits(quotes[0]!) !== undefined && (quotes[0] as Priced).listedUsd !== undefined ? { listedUsd: (quotes[0] as Priced).listedUsd!, listedUnit: (quotes[0] as Priced).unit } : {}),
+        ...(quotes.length === 1 ? pinnedQuote(quotes[0]!) : {}),
         ...(estimates ? { estimates } : {}),
         ...(estimatedLengths ? { estimatedLengths } : {}),
         ...(unpriced ? { unpriceable: unpriced.why, unpricedJobs: quotes.length - priced.length } : {}),

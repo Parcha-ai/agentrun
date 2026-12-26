@@ -39,7 +39,7 @@ import { dispatchMcp, type McpApproval, type McpTools } from "./mcp-admission.js
 import { flushToolOutcomes } from "./tool-admission.js";
 import { type FalProjection, sendFalBatch } from "./fal-batch.js";
 import type { FalBatchItem } from "./fal-price.js";
-import { estimatedEntryCost, type EstimatedLimits, refusedOnInput, reportedJobCost, falAdmission, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalMeterName, logEstimateKept, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
+import { estimatedEntryCost, type EstimatedLimits, pricedEntryCost, refusedOnInput, reportedJobCost, falAdmission, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalFractionKept, type FalMeterName, logEstimateKept, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
@@ -979,10 +979,20 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
   /** The steps left open (McpQuote.openOf), each by its server and the request id of each of its jobs still running:
    *  settled once every job has a charge (an answer that says it ended, or its hold at settleOpen). */
   const receiptKey = (server: string, id: string) => falReceiptKey(options.run, server, id);
-  type OpenStep = { receipt?: AwaitingCharge; server: string; id: string; paid: PaidBooking; jobs: McpOpenJob[]; charges: (number | null | undefined)[]; settled: boolean; settling?: Promise<boolean> };
+  /** The receipt of the job `request` names, by its own quote. */
+  const receiptOf = (server: string, request: string, quote: Pick<McpQuote, "limits" | "unitUsd" | "units" | "listedUsd" | "listedUnit">): AwaitingCharge => ({
+    key: receiptKey(server, request), ...receiptRates(quote.limits, quote.unitUsd),
+    ...(!quote.limits && quote.units !== undefined && quote.listedUsd !== undefined && quote.listedUnit !== undefined
+      ? { listedUsd: quote.listedUsd, listedUnit: quote.listedUnit, quotedUnits: quote.units } : {}),
+  });
+  type OpenStep = { receipt?: AwaitingCharge; server: string; id: string; paid: PaidBooking; jobs: McpOpenJob[]; charges: (number | null | undefined)[]; settled: boolean; priced?: true; unsaid?: true; settling?: Promise<boolean> };
   const open = new Map<string, { step: OpenStep; at: number }>();
   /** The jobs whose steps this claim opened and settled: a later answer for one is a replay here, not another claim's job. */
   const closedHere = new Set<string>();
+  /** Each job's step, by its server and request id. Two steps that name one job can't be told apart by its answer:
+   *  neither keeps a receipt that lowers a known price, and the earlier one closes at its hold. */
+  const stepOf = new Map<string, OpenStep>();
+  const shared = new Set<OpenStep>();
   /** Another claim's jobs whose kept fractional units this claim has counted: a repeated answer counts each once. */
   const countedKept = new Set<string>();
   const openKey = (server: string, requestId: string) => `${server}\0${requestId}`;
@@ -1000,7 +1010,10 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // lowered keeps none.
     const only = step.jobs.length === 1 ? step.jobs[0] : undefined;
     const atEstimate = total !== null && total > 0 && step.receipt?.limitUsd !== undefined && only !== undefined && "requestId" in only && only.atHoldUsd === total;
-    const receipt = total === null && step.receipt ? step.receipt : atEstimate ? { ...step.receipt!, ceilingUsd: total } : undefined;
+    // A job held at its price that no answer said ended by the claim's end (`unsaid`) keeps its receipt the same way. One
+    // fal's own answer settled keeps none, whatever the figure.
+    const atPrice = total !== null && total > 0 && step.unsaid && step.receipt?.limitUsd === undefined && !shared.has(step);
+    const receipt = total === null && step.receipt ? step.receipt : step.receipt && (atEstimate || atPrice) ? { ...step.receipt, ceilingUsd: total! } : undefined;
     step.settling = step.paid.settle(step.id, total, receipt ? { awaitingCharge: receipt } : undefined).then(() => true, () => false).then((landed) => {
       step.settling = undefined;
       if (landed) {
@@ -1023,17 +1036,26 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       if (!held || held.step.settled) {
         // A job refused on its input is read too: an estimated job's receipt lowers to $0 by it (estimatedEntryCost).
         if ((entry.status === "completed" || refusedOnInput(entry)) && entry.submission_replayed !== true) {
-          // A priced job whose step another claim opened left no quote here to judge fractional units by: its charge stays,
-          // and the gap is counted.
+          // Fractional units are judged by the evidence the job's receipt kept. One with no such receipt stays at its
+          // charge, and the gap is counted, once a job.
           const stated = entry.billable_units ?? (typeof entry.result === "object" && entry.result !== null ? (entry.result as Record<string, unknown>).billable_units : undefined);
           const key = openKey(name, requestId);
-          if (!held && !closedHere.has(key) && !countedKept.has(key) && entry.endpoint_id === FAL_FRACTION_ENDPOINT && typeof stated === "number" && falFractionSaid(stated) !== undefined) {
+          const countKept = (why: FalFractionKept) => {
+            if (countedKept.has(key)) return;
             countedKept.add(key);
-            logFalFractionKept(options.run, "mcp", "no_evidence");
-          }
+            logFalFractionKept(options.run, "mcp", why);
+          };
+          let judged = false;
           // A receipt naming limits is an estimated job's (ReceiptLimits): its billed units priced within them, or none.
-          await paidLedger()?.amend?.(receiptKey(name, requestId), (unit, _receipt, _ceiling, _evidence, limits) =>
-            limits ? estimatedEntryCost(entry, unit, limits, (why) => logEstimateKept(options.run, "mcp", why)) : entry.status === "completed" ? reportedJobCost(entry, unit) : undefined);
+          // One with a ceiling alone is a job charged at its price, lowered to what its own claim would have booked.
+          await paidLedger()?.amend?.(receiptKey(name, requestId), (unit, _receipt, ceiling, evidence, limits) => {
+            if (limits) return estimatedEntryCost(entry, unit, limits, (why) => logEstimateKept(options.run, "mcp", why));
+            if (ceiling === undefined) return entry.status === "completed" ? reportedJobCost(entry, unit) : undefined;
+            judged = true;
+            return pricedEntryCost(entry, ceiling, evidence, countKept);
+          });
+          if (judged) countedKept.add(key);
+          else if (!held && !closedHere.has(key) && entry.endpoint_id === FAL_FRACTION_ENDPOINT && typeof stated === "number" && falFractionSaid(stated) !== undefined) countKept("no_evidence");
         }
         continue;
       }
@@ -1046,20 +1068,38 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
   /** A step `stepped` left open (paidStep's `open`), its jobs by `openOf` the reply: kept until its jobs end. */
   const keepOpen = async (name: string, id: string, paid: PaidBooking, jobs: McpOpenJob[], receipt?: AwaitingCharge, confirmed?: Map<string, Submission>) => {
     const step: OpenStep = { ...(receipt ? { receipt } : {}), server: name, id, paid, jobs, charges: jobs.map((job) => ("charge" in job ? job.charge : undefined)), settled: false };
-    for (const [at, job] of jobs.entries()) if ("requestId" in job) open.set(openKey(name, job.requestId), { step, at });
+    for (const [at, job] of jobs.entries()) {
+      if (!("requestId" in job)) continue;
+      const key = openKey(name, job.requestId);
+      const other = stepOf.get(key);
+      if (other) {
+        shared.add(other).add(step);
+        // `open` holds the later alone, and the earlier's receipt is saved: it closes now, with none.
+        if (other.priced && !other.settled) {
+          other.charges = other.jobs.map((was) => ("requestId" in was ? was.atHoldUsd : was.charge));
+          if (!(await settleStep(other))) await settleStep(other);
+        }
+      }
+      stepOf.set(key, step);
+      open.set(key, { step, at });
+    }
     // A later claim can see a poll without seeing this submit again. Keep the
     // receipt before returning the reply, but leave this claim's step open.
     // A job held at an estimate (its receipt names its limits) is cut at that hold on a claim change; its receipt, kept
     // with that hold as its ceiling, lets a later claim's answer lower it once, never raise it.
     const only = jobs.length === 1 ? jobs[0] : undefined;
     const estimated = only && "requestId" in only && only.atHoldUsd !== null && receipt?.limitUsd !== undefined ? only.atHoldUsd : undefined;
-    const kept = receipt && jobs.some((job) => "requestId" in job && job.atHoldUsd === null) ? receipt : receipt && estimated !== undefined ? { ...receipt, ceilingUsd: estimated } : undefined;
+    // So is one held at its price.
+    const priced = only && "requestId" in only && only.atHoldUsd !== null && only.atHoldUsd > 0 && receipt?.limitUsd === undefined && !shared.has(step) ? only.atHoldUsd : undefined;
+    if (priced !== undefined) step.priced = true;
+    const ceiling = estimated ?? priced;
+    const kept = receipt && jobs.some((job) => "requestId" in job && job.atHoldUsd === null) ? receipt : receipt && ceiling !== undefined ? { ...receipt, ceilingUsd: ceiling } : undefined;
     if (kept) {
       const remember = async () => paid.rememberCharge?.(id, kept);
       // An accepted job must still return its id and let the batch save the other
       // receipts. A live claim can still settle this one from its open step.
       await remember().catch(remember).catch(() => console.warn("[fal] Could not save a pending receipt for recovery."));
-      const member = only && "requestId" in only && confirmed?.get(only.requestId);
+      const member = priced === undefined && only && "requestId" in only && confirmed?.get(only.requestId);
       if (member && only && "requestId" in only) await submissions?.remember(id, { ...member, atHoldUsd: only.atHoldUsd }, kept);
     }
     if (!(await settleStep(step)) && jobs.every((job) => "charge" in job)) await settleStep(step);
@@ -1242,7 +1282,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         async book(id, item, reply) {
           const request = reply?.request_id;
           const awaiting = typeof request === "string" && request && reply?.submission_replayed !== true
-            ? { key: receiptKey(server, request), ...receiptRates(item.limits, item.unitUsd) }
+            ? receiptOf(server, request, item)
             : undefined;
           await keepOpen(server, id, metered, [item.result(reply)], awaiting, confirmed);
         },
@@ -1257,7 +1297,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       ...(single && { tool: `fal.${tool}.single` }), awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const, ...(unknown ? { pendingEstimate: true as const } : {}) } : {}) }, () => call(unknown), () => {
       if (!went) return 0;
       const request = quote.requestOf?.(raw);
-      if (request) receipt = { key: receiptKey(server, request), ...receiptRates(quote.limits, quote.unitUsd) };
+      if (request) receipt = receiptOf(server, request, quote);
       jobs = quote.openOf?.(raw);
       return jobs ? LEFT_OPEN : quote.chargeOf(raw);
     });
@@ -1331,7 +1371,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       const steps = new Set([...open.values()].map((held) => held.step));
       for (const step of steps) {
         // A job no answer said ended at its hold; one an answer charged (its settle refused then) at that charge.
-        for (const [at, job] of step.jobs.entries()) if (step.charges[at] === undefined && "requestId" in job) step.charges[at] = job.atHoldUsd;
+        for (const [at, job] of step.jobs.entries()) {
+          if (step.charges[at] !== undefined || !("requestId" in job)) continue;
+          step.charges[at] = job.atHoldUsd;
+          step.unsaid = true;
+        }
         // A settle the ledger refuses is asked once more. One refused again stays open and unbooked here; a later claim
         // of the run that opens its ledger books it at its hold (the kernel's cut, PENDING_AT_HOLD).
         if (!(await settleStep(step))) await settleStep(step);
