@@ -12,7 +12,7 @@ import { E2B } from "./descriptors/e2b.js";
 import { DEADLINE_LABEL, show } from "./drift.js";
 import { installedProxy, type ProxyEnv, proxyFor, proxyForDomain } from "./env-proxy.js";
 import { createHash } from "node:crypto";
-import { type HostCall, HostError, type HostFacts, type ListedBake, type Machine, type MachineBake, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
+import { type HostCall, type HostDescriptor, HostError, type HostFacts, type ListedBake, type Machine, type MachineBake, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { deadlineOf, HostedProvider, type HostedOptions, type HostedTimeouts, isoOf, MAX_LABEL, timeoutsOf } from "./hosted/provider.js";
 import { httpsBase, type Rest, rest } from "./hosted/rest.js";
 import { dialLaunch } from "./hosted/scripts.js";
@@ -109,7 +109,28 @@ export interface E2BOptions extends Omit<E2BProviderOptions, "Sandbox"> {
 	Sandbox?: E2BSandboxClass;
 }
 
+/**
+ * A cloud that speaks E2B's API and envd's, but whose timer is an idle window rather than an end (a Cube cluster's,
+ * cube.ts): E2B's host with its own descriptor, where the janitor ends each machine at its deadline label. Its sandboxes
+ * are made and reconnected with that timer off (timeout -1), since a bridge sits silent for minutes and the window would
+ * end the machine under it. Its API keeps no label change, so the deadline can't move (no extend). Nothing of E2B's
+ * snapshots or template builds is used: the cloud's own differ (no bake, no buildImage).
+ */
+export interface E2BCompatible {
+	descriptor: HostDescriptor;
+	/** The longest the janitor lets a machine live, with no vendor cap above it. */
+	maxLifetimeMs: number;
+	arch: "amd64" | "arm64";
+	/**
+	 * The provider's configured cap, at most maxLifetimeMs: the one the janitor's sweep reads a deadline against
+	 * (capabilities().maxLifetimeMs), so an unknown machine's deadline is read the same way here (machineOf).
+	 */
+	sweepCapMs?: number;
+}
+
 const DEFAULT_DOMAIN = "e2b.app";
+/** The timeout, in ms, that the SDK sends as -1 seconds (timeoutToSeconds, index.mjs:502-504): a compatible cloud's "never". */
+const NEVER_MS = -1_000;
 
 /** The server's name for the setting that fills `option` (its descriptor's key), for words that name what to fix. */
 const settingName = (option: string): string => E2B.keys.find((key) => key.option === option)?.name ?? option;
@@ -130,11 +151,12 @@ export function connectionOptions({ apiKey, domain, apiUrl }: { apiKey: string; 
  * The SDK takes sandboxUrl from E2B_SANDBOX_URL when it is given none (index.mjs:1152, 1183-1185), and no option can
  * clear it: it would send every envd call (the upload, commands, the bridge) there. So the provider refuses to start
  * while it is set in process.env, which the SDK reads. This read is a guard and not a setting, one of the library's two
- * touches of the environment (README, Settings); it only reads, and writes nothing.
+ * touches of the environment (README, Settings); it only reads, and writes nothing. Exported for every provider over
+ * E2B's SDK (cube.ts), which the variable misleads the same way.
  */
-function ambientProblem(): string | undefined {
+export function ambientProblem(label = "E2B"): string | undefined {
 	if (process.env.E2B_SANDBOX_URL) {
-		return "the E2B provider refuses to start while E2B_SANDBOX_URL is set: the SDK would send every call into a sandbox there. Unset it";
+		return `the ${label} provider refuses to start while E2B_SANDBOX_URL is set: the SDK would send every call into a sandbox there. Unset it`;
 	}
 	return undefined;
 }
@@ -218,22 +240,43 @@ function createdEnd({ metadata, startedAt }: { metadata: Record<string, string>;
 /** The earliest end a moved timer gives E2B: a second past create's end and its rounding, so deadlineOf reads it as moved. */
 const clearOf = (created: number) => created + END_SLACK_MS + 1_000;
 
+/** Clock skew a deadline may carry past now + maxLifetimeMs before the janitor counts it unreadable (its SKEW_MS). */
+const SKEW_MS = 60_000;
+
+/** Whether a machine's deadline is ahead and readable, as the janitor's sweep reads one: a later one it would end. */
+function dueAhead(labels: Record<string, string>, maxLifetimeMs: number): boolean {
+	const time = deadlineOf({ labels })?.getTime() ?? Number.NaN;
+	const now = Date.now();
+	return !Number.isNaN(time) && time > now && time <= now + maxLifetimeMs + SKEW_MS;
+}
+
 /**
  * A sandbox as the adapter reads a machine, from getInfo or the listing alike: E2B's state (a paused one is stopped), its
  * start, its end. E2B keeps no metadata change, so once an extend moved its timer clear of create's end (extend), the
  * deadline label reads that end, up to the most the computer may live: a restarted provider reads the extend all the same.
+ * A compatible cloud's (`janitorMs`, its maxLifetimeMs: the janitor ends its machines) has no end of the vendor's: its
+ * timer is off. Its "unknown" (Cube's: still creating, or a node it can't read for now, as well as a main process that
+ * exited) is never gone, since a machine read gone is one the janitor no longer ends, and nothing else would. While its
+ * deadline is ahead it is starting, so create waits on a machine still booting. Once the sweep would end it (its
+ * deadline passed, or missing or unreadable, as the janitor reads one) it is stopped: provider.list() keeps only running
+ * and stopped machines, and the sweep deletes from that list, so the machine stays where the sweep finds it, and
+ * stopped is never ready.
  */
-function machineOf(info: SandboxInfo): Machine {
+function machineOf(info: SandboxInfo, janitorMs?: number): Machine {
+	const janitor = janitorMs !== undefined;
 	const labels = { ...(info.metadata ?? {}) };
-	const end = dateOf(info.endAt);
-	const created = createdEnd({ metadata: labels, startedAt: info.startedAt });
+	const end = janitor ? undefined : dateOf(info.endAt);
+	const created = janitor ? undefined : createdEnd({ metadata: labels, startedAt: info.startedAt });
 	// An end within END_SLACK_MS of create's is create's own, rounded: a moved timer never leaves E2B's end there (clearOf).
 	if (end !== undefined && created !== undefined && end.getTime() > created + END_SLACK_MS && isoOf(labels[DEADLINE_LABEL]) !== undefined) {
 		const most = isoOf(labels[MAX_LABEL])?.getTime() ?? Number.POSITIVE_INFINITY;
 		labels[DEADLINE_LABEL] = new Date(Math.min(end.getTime(), most)).toISOString();
 	}
 	const started = dateOf(info.startedAt);
-	const state = info.state === "running" ? "running" : info.state === "paused" ? "stopped" : "gone";
+	// The SDK types E2B's two states; a compatible cloud's answer may carry others, read as they are.
+	const vendorState: string = info.state;
+	const unknown = janitor && dueAhead(labels, janitorMs) ? "starting" : "stopped";
+	const state = vendorState === "running" ? "running" : vendorState === "paused" ? "stopped" : janitor && vendorState === "unknown" ? unknown : "gone";
 	// What E2B says the sandbox was given (SandboxInfo's cpuCount and memoryMB), where it says it; E2B's answer has no disk.
 	const [cpus, memoryMb] = [positive(info.cpuCount), positive(info.memoryMB)];
 	const resources = { ...(cpus === undefined ? {} : { cpus }), ...(memoryMb === undefined ? {} : { memoryMb }) };
@@ -257,13 +300,18 @@ const bareName = (full: string): string => full.replace(/:[^:/]*$/, "").split("/
 /** The most pages of E2B's snapshots a sweep's listing reads (MachineBake.images). */
 const SNAPSHOT_PAGES = 50;
 
-/** E2B's sandboxes as a MachineHost (./host.ts). */
-class E2BHost implements MachineHost {
-	readonly descriptor = E2B;
+/**
+ * E2B's sandboxes as a MachineHost (./host.ts); with `compatible`, a cloud that speaks E2B's API whose timer is an idle
+ * window (E2BCompatible): exported for that cloud's provider (cube.ts).
+ */
+export class E2BHost implements MachineHost {
+	readonly descriptor: HostDescriptor = E2B;
 	readonly facts: HostFacts;
 	/** connect exec alone: a dial host has neither (HostFacts.connect). */
 	readonly exec?: MachineHost["exec"];
 	readonly upload?: MachineHost["upload"];
+	/** E2B's own alone: a compatible cloud keeps no label change, so its deadline can't move. */
+	readonly extend?: MachineHost["extend"];
 	readonly #Sandbox: SdkSandboxClass;
 	readonly #connection: E2BConnectionOptions;
 	readonly #requestMs: number;
@@ -271,26 +319,33 @@ class E2BHost implements MachineHost {
 	readonly #rest: Rest;
 	/** Each sandbox create or connect gave, by id, for envd's commands and files: let go of at its delete. */
 	readonly #sandboxes = new Map<string, Sandbox>();
+	/** A compatible cloud's: the janitor ends its machines, and its timer is off (E2BCompatible). */
+	readonly #janitor: boolean;
+	/** The cap a compatible cloud's deadline is read against, when #janitor, as the janitor reads it (machineOf). */
+	readonly #janitorMs: number | undefined;
 
-	constructor(Sandbox: E2BSandboxClass, connection: E2BConnectionOptions, requestMs: number, connect: "exec" | "dial", fetcher: typeof fetch, TemplateSdk?: E2BTemplateClass) {
+	constructor(Sandbox: E2BSandboxClass, connection: E2BConnectionOptions, requestMs: number, connect: "exec" | "dial", fetcher: typeof fetch, TemplateSdk?: E2BTemplateClass, compatible?: E2BCompatible) {
 		this.#Sandbox = Sandbox as SdkSandboxClass;
+		if (compatible) this.descriptor = compatible.descriptor;
+		this.#janitor = compatible !== undefined;
+		this.#janitorMs = compatible ? (compatible.sweepCapMs ?? compatible.maxLifetimeMs) : undefined;
 		const templates = TemplateSdk as Partial<Pick<SdkTemplate, "build" | "exists">> | undefined;
 		// A caller's image from a spec, where the SDK's Template builds one: exec alone, as a dial machine's start is the box
-		// template's agentrun-dial.
-		if (connect === "exec" && typeof TemplateSdk === "function" && typeof templates?.build === "function" && typeof templates.exists === "function") {
+		// template's agentrun-dial. E2B's alone: a compatible cloud builds its templates its own way.
+		if (!compatible && connect === "exec" && typeof TemplateSdk === "function" && typeof templates?.build === "function" && typeof templates.exists === "function") {
 			const builder = TemplateSdk as SdkTemplate;
 			this.buildImage = (spec, name, say, ctx) => this.#buildImage(builder, spec, name, say, ctx);
 			this.hasImage = (name, ctx) => builder.exists(name, this.#api(ctx.timeoutMs, ctx.signal));
 		}
 		this.#connection = connection;
 		this.#requestMs = requestMs;
-		this.#rest = rest({ base: connection.apiUrl, headers: () => ({ "X-API-KEY": connection.apiKey, Accept: "application/json" }), vendor: E2B.id, fetch: fetcher, timeoutMs: requestMs });
+		this.#rest = rest({ base: connection.apiUrl, headers: () => ({ "X-API-KEY": connection.apiKey, Accept: "application/json" }), vendor: this.descriptor.id, fetch: fetcher, timeoutMs: requestMs });
 		this.facts = {
 			daemon: "child",
 			isolation: "microvm",
-			lifetime: "vendor",
-			maxLifetimeMs: PRO_MAX_MS,
-			arch: "amd64",
+			lifetime: compatible ? "janitor" : "vendor",
+			maxLifetimeMs: compatible?.maxLifetimeMs ?? PRO_MAX_MS,
+			arch: compatible?.arch ?? "amd64",
 			vendorAgentPorts: [ENVD_PORT],
 			// The box template has xfwm4 (box/install.sh's desktop step), as E2B Desktop's has: the apps an agent opens are framed and focused.
 			windowManager: true,
@@ -303,11 +358,14 @@ class E2BHost implements MachineHost {
 			this.exec = (id, argv, ctx) => this.#exec(id, argv, ctx);
 			this.upload = (id, path, bytes, ctx) => this.#upload(id, path, bytes, ctx);
 		}
+		if (!compatible) this.extend = (id, end, ctx) => this.#extend(id, end, ctx);
 		// Snapshots where the SDK has them (e2b 2.x's Sandbox.createSnapshot and deleteSnapshot), scoped to the key's
 		// account: a hash of the API and the key, never the key itself.
 		// listSnapshots, where the SDK has it, finds a bake's image by its name after a restart (MachineBake.find).
+		// E2B's alone: a bake's sweep reads each snapshot's age through E2B's template aliases (#lastUse), which a compatible
+		// cloud may answer in another shape (Cube's lacks the aliases field).
 		const sdk = this.#Sandbox as Partial<Pick<SdkSandboxClass, "createSnapshot" | "deleteSnapshot" | "listSnapshots">>;
-		if (connect === "exec" && typeof sdk.createSnapshot === "function" && typeof sdk.deleteSnapshot === "function") {
+		if (!compatible && connect === "exec" && typeof sdk.createSnapshot === "function" && typeof sdk.deleteSnapshot === "function") {
 			this.bake = {
 				scope: createHash("sha256").update(`e2b\n${connection.domain}\n${connection.apiUrl}\n${connection.apiKey}`).digest("hex"),
 				snapshot: (id, name, ctx) => this.#snapshot(id, name, ctx),
@@ -440,9 +498,13 @@ class E2BHost implements MachineHost {
 
 	/** An E2B template is a name or id: letters, digits and ._:/- (no shell word, no path out); its size is the template's. */
 	check(spec: Partial<ComputerSpec>): Refusal[] {
-		const refusals = sizeRefusals(spec, "an E2B computer", "template");
+		const { label } = this.descriptor;
+		const refusals = sizeRefusals(spec, this.#janitor ? `a ${label} computer` : "an E2B computer", "template");
 		if (typeof spec.image === "string" && spec.image !== "" && !TEMPLATE.test(spec.image)) {
-			refusals.push({ field: "image", message: `an image is the name or id of an E2B template, such as "${boxE2bTemplate()}" (the box template) or "desktop" (E2B Desktop)` });
+			const message = this.#janitor
+				? `an image is the name or id of a ${label} template`
+				: `an image is the name or id of an E2B template, such as "${boxE2bTemplate()}" (the box template) or "desktop" (E2B Desktop)`;
+			refusals.push({ field: "image", message });
 		}
 		return refusals;
 	}
@@ -452,14 +514,15 @@ class E2BHost implements MachineHost {
 	 * label for its end's arithmetic; no internet access unless the adapter asks egress (an Archil computer's root, or the
 	 * egress proxy of a network open or a list), no
 	 * public traffic (a project's default may let it in: E2B docs, network/restrict-public-access), and kill at the
-	 * timeout, never a pause that keeps the computer (index.mjs:5674-5699).
+	 * timeout, never a pause that keeps the computer (index.mjs:5674-5699). A compatible cloud's timer is an idle window:
+	 * off (NEVER_MS), and no timeout label, since the janitor ends the machine at its deadline label.
 	 */
 	async create(req: MachineRequest, ctx: HostCall): Promise<{ id: string }> {
-		const timeoutMs = Math.ceil(req.lifetimeMs / 1000) * 1000;
+		const timeoutMs = this.#janitor ? NEVER_MS : Math.ceil(req.lifetimeMs / 1000) * 1000;
 		const options: SandboxOpts = {
 			...this.#api(ctx.timeoutMs),
 			timeoutMs,
-			metadata: { ...req.labels, [TIMEOUT_LABEL]: String(timeoutMs) },
+			metadata: this.#janitor ? { ...req.labels } : { ...req.labels, [TIMEOUT_LABEL]: String(timeoutMs) },
 			envs: {},
 			allowInternetAccess: req.egress,
 			network: { allowPublicTraffic: false },
@@ -490,7 +553,7 @@ class E2BHost implements MachineHost {
 
 	/** getInfo; a sandbox E2B does not have (SandboxNotFoundError, index.mjs:5431) is not_found, which the adapter reads as none. */
 	async get(id: string, ctx: HostCall): Promise<Machine | undefined> {
-		return machineOf(await this.#Sandbox.getInfo(id, this.#api(ctx.timeoutMs, ctx.signal)));
+		return machineOf(await this.#Sandbox.getInfo(id, this.#api(ctx.timeoutMs, ctx.signal)), this.#janitorMs);
 	}
 
 	/**
@@ -508,7 +571,7 @@ class E2BHost implements MachineHost {
 			if (!Array.isArray(items)) throw new Error("Sandbox.list: a page that is not a list of sandboxes");
 			for (const sb of items) if (typeof sb?.sandboxId === "string") found.set(sb.sandboxId, sb);
 		}
-		return [...found.values()].map(machineOf);
+		return [...found.values()].map((info) => machineOf(info, this.#janitorMs));
 	}
 
 	/** Sandbox.kill, never signalled: a kill that cleans up after an abort must outlive it. */
@@ -521,13 +584,17 @@ class E2BHost implements MachineHost {
 	 * A connected Sandbox for envd's commands and files: the one create gave, or Sandbox.connect, whose timeout is a
 	 * little under what is left: E2B moves a running sandbox's timer only to a longer one (index.d.mts:10250-10255), so
 	 * connecting never moves the end. The adapter connects only to a sandbox it read running: connect resumes a paused one.
+	 * A compatible cloud's connect takes its timer off again (NEVER_MS; Cube's -1 is no expiry), and there is no end to read.
 	 */
 	async #sandbox(id: string, ctx: HostCall): Promise<Sandbox> {
 		const known = this.#sandboxes.get(id);
 		if (known !== undefined) return known;
-		const info = await this.#Sandbox.getInfo(id, this.#api(ctx.timeoutMs, ctx.signal));
-		const left = info.endAt instanceof Date ? info.endAt.getTime() - Date.now() : 0;
-		const timeoutMs = Math.max(1_000, Math.floor(left / 1000) * 1000 - 2_000);
+		let timeoutMs = NEVER_MS;
+		if (!this.#janitor) {
+			const info = await this.#Sandbox.getInfo(id, this.#api(ctx.timeoutMs, ctx.signal));
+			const left = info.endAt instanceof Date ? info.endAt.getTime() - Date.now() : 0;
+			timeoutMs = Math.max(1_000, Math.floor(left / 1000) * 1000 - 2_000);
+		}
 		const sandbox = await this.#Sandbox.connect(id, { ...this.#api(ctx.timeoutMs, ctx.signal), timeoutMs });
 		this.#sandboxes.set(id, sandbox);
 		return sandbox;
@@ -633,7 +700,7 @@ class E2BHost implements MachineHost {
 	async port(id: string, port: number, ctx: HostCall): Promise<PortOpen> {
 		const sandbox = await this.#sandbox(id, ctx);
 		const token = sandbox.trafficAccessToken;
-		if (typeof token !== "string" || token === "") throw new HostError("refused", `E2B gave ${id} no traffic token, so its ports would be public; none is opened`);
+		if (typeof token !== "string" || token === "") throw new HostError("refused", `${this.descriptor.label} gave ${id} no traffic token, so its ports would be public; none is opened`);
 		return { url: `https://${sandbox.getHost(port)}`, auth: { type: "provider_token", header: "e2b-traffic-access-token", value: token } };
 	}
 
@@ -641,9 +708,9 @@ class E2BHost implements MachineHost {
 	 * Moves E2B's timer (setTimeout, index.mjs:5529-5541) in the whole seconds E2B takes: up to clear create's end, so
 	 * the end reads as moved (deadlineOf), and down at the most the computer may live (its max-deadline label), so E2B's
 	 * timer never passes it by this machine's clock. A timer that would end before the deadline held now, or within
-	 * create's rounding, is refused as limit, and nothing moves.
+	 * create's rounding, is refused as limit, and nothing moves. E2B's alone (the constructor).
 	 */
-	async extend(id: string, end: Date, ctx: HostCall): Promise<void> {
+	async #extend(id: string, end: Date, ctx: HostCall): Promise<void> {
 		const info = await this.#Sandbox.getInfo(id, this.#api(ctx.timeoutMs, ctx.signal));
 		const machine = machineOf(info);
 		const most = new Date(machine.labels[MAX_LABEL] ?? Number.NaN);
