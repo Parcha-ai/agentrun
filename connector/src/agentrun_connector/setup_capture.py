@@ -757,7 +757,16 @@ def _capture_model_and_mcp(harness, project_dir, secrets):
     return model, mcp_servers
 
 
-def capture_setup(harness, *, project_path=None, fallback_model=None, display_name=None, secrets=(), require_project_dir=False):
+def capture_setup(
+    harness,
+    *,
+    project_path=None,
+    fallback_model=None,
+    display_name=None,
+    secrets=(),
+    require_project_dir=False,
+    share_project_name=True,
+):
     """Capture bounded, secret-scrubbed agent instructions, skills, model, and MCP metadata."""
     canonical = normalize_harness(harness)
     if canonical not in ALL_HARNESSES:
@@ -766,7 +775,7 @@ def capture_setup(harness, *, project_path=None, fallback_model=None, display_na
     project_dir = Path(project_path).resolve() if (project_path and Path(project_path).is_dir()) else None
     if require_project_dir and project_dir is None:
         raise ValueError("No local project directory is available for setup capture. Start a session in your project and retry.")
-    raw_project_name = project_dir.name if project_dir else None
+    raw_project_name = project_dir.name if project_dir and share_project_name else None
     clean_project_name = clean(raw_project_name, secrets)[:120] if raw_project_name else None
 
     instruction_parts = []

@@ -31,6 +31,22 @@ class SessionLabels(unittest.TestCase):
         self.assertNotIn('/private', json.dumps(payload)); self.assertNotIn('PRIVATE PROMPT', json.dumps(payload))
         self.assertNotIn('display_name', candidate.public(), 'local discovery retains its existing privacy contract')
 
+    def test_project_identity_is_stable_metadata_while_its_name_needs_detail_consent(self):
+        candidate = self.candidate(name='Private task title')
+        queue = Queue(self.directory); self.addCleanup(queue.close)
+
+        queue.observe('source', candidate, collect_project_identity=True)
+        metadata = queue.batch()[0]['metadata']
+        self.assertEqual(metadata['project_id'], candidate.project_id)
+        self.assertNotIn('project_name', metadata)
+        self.assertNotIn('display_name', metadata)
+
+        queue.acknowledge([event['event_id'] for event in queue.batch()])
+        queue.observe('source', candidate, collect_project_identity=True, collect_labels=True)
+        metadata = queue.batch()[0]['metadata']
+        self.assertEqual(metadata['project_id'], candidate.project_id)
+        self.assertEqual(metadata['project_name'], 'console')
+
     def test_delegated_task_basename_and_metadata_nickname_are_readable(self):
         candidate = self.candidate(agentNickname='Ada', source={'subAgent': {'thread_spawn': {'agent_path': '/root/console_review'}}})
         self.assertEqual(candidate.display_name, 'Console review · Ada')
@@ -163,6 +179,8 @@ class SessionLabels(unittest.TestCase):
             return response_payload(json.dumps(value), 'GET', '/connectors/capabilities')
         self.assertFalse(parse(self.capabilities())['session_labels'])
         self.assertTrue(parse(self.capabilities(session_labels=True))['session_labels'])
+        self.assertFalse(parse(self.capabilities())['project_identity'])
+        self.assertTrue(parse(self.capabilities(project_identity=True))['project_identity'])
         for invalid in ['true', 1, None]:
             with self.subTest(value=invalid), self.assertRaises(InvalidResponse):
                 parse(self.capabilities(session_labels=invalid))
@@ -174,7 +192,8 @@ class SessionLabels(unittest.TestCase):
                 candidate = candidates(state, 'codex', [{'id': 'session', 'cwd': '/private/console',
                                       'name': 'Native title', 'status': {'type': 'idle'}}])[0]
                 selected = [{'source_id': candidate.id, 'harness': 'codex', 'mode': 'session',
-                             'external_session_id': candidate.id, 'include_future_sessions': False}]
+                             'external_session_id': candidate.id, 'include_future_sessions': False,
+                             'share_session_details': True}]
                 state.data.update(origin='http://127.0.0.1:1', workspace_id='personal:test', connector_id='connector',
                                   credential='test-credential', selections_revision=1, selections=selected,
                                   approved_selections=selected, observing=True)
@@ -188,7 +207,7 @@ class SessionLabels(unittest.TestCase):
                     if path.partition('?')[0].endswith('/capabilities'):
                         if mode == 'unavailable':
                             raise OSError('fixture unavailable')
-                        return response_payload(json.dumps(self.capabilities(**({'session_labels': True} if mode == 'supported' else {}))), method, path)
+                        return response_payload(json.dumps(self.capabilities(**({'session_labels': True, 'project_identity': True} if mode == 'supported' else {}))), method, path)
                     if path.endswith('/heartbeat'):
                         return {'selections_revision': 1, 'selections': selected}
                     delivered.extend(body['events'])
@@ -197,4 +216,5 @@ class SessionLabels(unittest.TestCase):
                     self.assertEqual(daemon.tick(state, queue), 'delivered')
                 self.assertEqual(len(delivered), 1)
                 self.assertEqual('display_name' in delivered[0]['metadata'], mode == 'supported')
+                self.assertEqual('project_id' in delivered[0]['metadata'], mode == 'supported')
                 self.assertEqual(queue.count(), 0, 'older receivers must not be given unsupported metadata')

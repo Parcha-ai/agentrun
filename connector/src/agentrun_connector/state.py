@@ -34,7 +34,12 @@ class State:
             if self.path.exists():
                 self.data = self._read()
             else:
-                self.data = {"installation_id": str(uuid4()), "identities": {}, "projects": {}}
+                self.data = {
+                    "installation_id": str(uuid4()),
+                    "identities": {},
+                    "projects": {},
+                    "project_identities": {},
+                }
                 self._save()
         self.baseline = copy.deepcopy(self.data)
 
@@ -53,8 +58,18 @@ class State:
             if not isinstance(value, dict) or not isinstance(value.get("installation_id"), str) or any(
                 not isinstance(value.get(name), dict) or not all(isinstance(key, str) and isinstance(item, str) for key, item in value[name].items())
                 for name in ("identities", "projects")
+            ) or (
+                "project_identities" in value
+                and (
+                    not isinstance(value["project_identities"], dict)
+                    or not all(
+                        isinstance(key, str) and isinstance(item, str)
+                        for key, item in value["project_identities"].items()
+                    )
+                )
             ):
                 raise ValueError("unsafe_state")
+            value.setdefault("project_identities", {})
             return value
 
     @contextmanager
@@ -78,7 +93,7 @@ class State:
     def save(self):
         with self._locked():
             latest = self._read()
-            canonical = {"installation_id", "identities", "projects"}
+            canonical = {"installation_id", "identities", "projects", "project_identities"}
             latest.update({key: value for key, value in self.data.items() if key not in canonical and (key not in self.baseline or value != self.baseline[key])})
             for removed in self.baseline.keys() - self.data.keys() - canonical:
                 latest.pop(removed, None)
@@ -180,7 +195,11 @@ class State:
             if key not in mapping:
                 if len(mapping) >= 4096:
                     raise ValueError("candidate_limit")
-                mapping[key] = str(uuid4())
+                mapping[key] = (
+                    latest["project_identities"].get(key, str(uuid4()))
+                    if collection == "projects"
+                    else str(uuid4())
+                )
                 self._save(latest)
             self.data["installation_id"] = latest["installation_id"]
             self.data[collection] = copy.deepcopy(mapping)
@@ -197,7 +216,9 @@ class State:
             return []
         with self._locked():
             latest = self._read()
-            identities, directories = latest['identities'], latest['projects']
+            identities = latest['identities']
+            directories = latest['projects']
+            project_identities = latest['project_identities']
             resolved, changed = [], False
             for native_id, cwd in rows:
                 native, directory = harness + ':' + native_id, harness + ':' + cwd
@@ -207,17 +228,28 @@ class State:
                         continue
                     identities[native] = str(uuid4())
                     changed = True
-                if projects and directory not in directories:
+                if directory in directories:
+                    project_id = directories[directory]
+                elif projects:
                     if len(directories) >= 4096:
                         resolved.append(None)
                         continue
-                    directories[directory] = str(uuid4())
+                    project_id = project_identities.get(directory, str(uuid4()))
+                    directories[directory] = project_id
                     changed = True
-                resolved.append((identities[native], directories.get(directory, 'unknown')))
+                else:
+                    if directory not in project_identities:
+                        if len(project_identities) >= 4096:
+                            resolved.append(None)
+                            continue
+                        project_identities[directory] = str(uuid4())
+                        changed = True
+                    project_id = project_identities[directory]
+                resolved.append((identities[native], project_id))
             if changed:
                 self._save(latest)
             self.data['installation_id'] = latest['installation_id']
-            for collection in ('identities', 'projects'):
+            for collection in ('identities', 'projects', 'project_identities'):
                 self.data[collection] = copy.deepcopy(latest[collection])
                 self.baseline[collection] = copy.deepcopy(latest[collection])
             return resolved

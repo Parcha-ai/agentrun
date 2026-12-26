@@ -14,6 +14,7 @@ from unittest import mock
 from agentrun_connector import adapters, daemon
 from agentrun_connector.daemon import process_commands, run, stop
 from agentrun_connector.harnesses import ALL_HARNESSES
+from agentrun_connector.network import response_payload
 from agentrun_connector.queue import Queue
 from agentrun_connector.state import State
 
@@ -110,17 +111,28 @@ class EarlyCaptureSetupTests(unittest.TestCase):
         self._env_patch.start()
         self.addCleanup(self._env_patch.stop)
 
-    def _connected_state(self, name: str, selections: list[dict], *, extra: dict | None = None) -> tuple[State, Queue]:
+    def _connected_state(
+        self,
+        name: str,
+        selections: list[dict],
+        *,
+        extra: dict | None = None,
+        share_project_names: bool = True,
+    ) -> tuple[State, Queue]:
         state_dir = self.root / name
         state = State(state_dir)
+        wire_selections = [
+            {**selection, **({"share_session_details": True} if share_project_names else {})}
+            for selection in selections
+        ]
         payload = {
             "origin": "http://127.0.0.1:1",
             "workspace_id": "ws-1",
             "connector_id": "conn-1",
             "credential": "arc_" + "a" * 64,
             "credential_expires_at": "2027-01-01T00:00:00Z",
-            "selections": selections,
-            "approved_selections": selections,
+            "selections": wire_selections,
+            "approved_selections": wire_selections,
             "selections_revision": 1,
             "allow_remote_commands": True,
             "remote_tools": "read-only",
@@ -140,7 +152,7 @@ class EarlyCaptureSetupTests(unittest.TestCase):
 
         def fake_request(_origin, _token, method, path, body=None):
             if path.endswith("/commands/poll"):
-                return {"commands": list(commands)}
+                return response_payload(json.dumps({"commands": list(commands)}), method, path)
             if path.endswith("/complete"):
                 assert body is not None
                 cid = path.split("/commands/", 1)[1].split("/", 1)[0]
@@ -152,7 +164,7 @@ class EarlyCaptureSetupTests(unittest.TestCase):
             result = process_commands(state, queue, state.heartbeat_epoch(), stopping=stopping)
         return result, completions
 
-    def test_early_capture_setup_harness_subscription_discovers_uningested_claude_session(self):
+    def test_metadata_only_capture_hides_project_name_while_reading_setup(self):
         secret = "sk-ant-testsecretvalue1234567890"
         project = _write_project(
             self.root,
@@ -172,7 +184,7 @@ class EarlyCaptureSetupTests(unittest.TestCase):
             "external_session_id": None,
             "include_future_sessions": True,
         }]
-        state, queue = self._connected_state("state-early-claude", selections)
+        state, queue = self._connected_state("state-early-claude", selections, share_project_names=False)
         self.assertEqual(state.data.get("session_locations"), None)
 
         cmds = [{"command_id": "cmd-claude-1", "lease_id": "lease-1", "kind": "capture_setup", "harness": "claude", "external_session_id": None}]
@@ -183,7 +195,8 @@ class EarlyCaptureSetupTests(unittest.TestCase):
         done = completions["cmd-claude-1"]
         self.assertEqual(done["status"], "completed")
         bundle = done["setup_bundle"]
-        self.assertEqual(bundle["project_name"], "alpha-app")
+        self.assertIsNone(bundle["project_name"])
+        self.assertNotIn("alpha-app", bundle["display_name"])
         self.assertEqual(bundle["instruction_files"], ["CLAUDE.md"])
         self.assertIn("Verify all API schemas before editing.", bundle["instructions"])
         self.assertNotIn(secret, bundle["instructions"])
@@ -467,6 +480,7 @@ class EarlyCaptureSetupTests(unittest.TestCase):
             "mode": "project",
             "external_session_id": None,
             "include_future_sessions": True,
+            "share_session_details": True,
         }]
         state.complete_connection({**state.data, "selections": selections, "approved_selections": selections})
 
@@ -499,6 +513,59 @@ class EarlyCaptureSetupTests(unittest.TestCase):
         self.assertIn("not authorized", comp_other["cmd-proj-other-sess"]["error"])
         self.assertNotIn("setup_bundle", comp_other["cmd-proj-other-sess"])
 
+    def test_capture_setup_project_id_selects_one_of_multiple_subscribed_projects(self):
+        first = _write_project(
+            self.root,
+            "first-proj",
+            instruction_file="CLAUDE.md",
+            instruction_text="First project guidelines.",
+            skill_name="first-skill",
+        )
+        second = _write_project(
+            self.root,
+            "second-proj",
+            instruction_file="CLAUDE.md",
+            instruction_text="Second project guidelines.",
+            skill_name="second-skill",
+        )
+        now = time.time()
+        _write_claude_session(self.claude_dir, "first", "sess-first", first, mtime=now - 120)
+        _write_claude_session(self.claude_dir, "second", "sess-second", second, mtime=now - 2)
+        state, queue = self._connected_state("state-two-projects", [])
+        first_id = state.project("claude", str(first))
+        second_id = state.project("claude", str(second))
+        selections = [
+            {
+                "source_id": project_id,
+                "harness": "claude",
+                "mode": "project",
+                "external_session_id": None,
+                "include_future_sessions": True,
+                "share_session_details": True,
+            }
+            for project_id in (first_id, second_id)
+        ]
+        state.complete_connection({**state.data, "selections": selections, "approved_selections": selections})
+
+        with mock.patch("agentrun_connector.adapters.command_json", return_value=None):
+            _, completions = self._run_commands(
+                state,
+                queue,
+                [{
+                    "command_id": "cmd-first",
+                    "lease_id": "l-1",
+                    "kind": "capture_setup",
+                    "harness": "claude",
+                    "external_session_id": None,
+                    "project_id": first_id,
+                }],
+            )
+
+        bundle = completions["cmd-first"]["setup_bundle"]
+        self.assertEqual(bundle["project_name"], "first-proj")
+        self.assertIn("First project guidelines.", bundle["instructions"])
+        self.assertNotIn("Second project guidelines.", bundle["instructions"])
+
     def test_early_capture_setup_subscribe_project_without_session_uses_project_dir_or_fails_if_missing(self):
         sub_proj = _write_project(
             self.root,
@@ -515,6 +582,7 @@ class EarlyCaptureSetupTests(unittest.TestCase):
             "mode": "project",
             "external_session_id": None,
             "include_future_sessions": True,
+            "share_session_details": True,
         }]
         state.complete_connection({**state.data, "selections": selections, "approved_selections": selections})
 
@@ -576,6 +644,7 @@ class EarlyCaptureSetupTests(unittest.TestCase):
             "mode": "session",
             "external_session_id": sid_a,
             "include_future_sessions": False,
+            "share_session_details": True,
         }]
         state.complete_connection({**state.data, "selections": selections, "approved_selections": selections})
 
@@ -612,6 +681,7 @@ class EarlyCaptureSetupTests(unittest.TestCase):
             "mode": "harness",
             "external_session_id": None,
             "include_future_sessions": True,
+            "share_session_details": True,
         }]
         state, queue = self._connected_state("state-empty-disk", selections)
         cmds = [{"command_id": "cmd-none", "lease_id": "l-1", "kind": "capture_setup", "harness": "claude", "external_session_id": None}]
@@ -765,6 +835,7 @@ class EarlyCaptureSetupTests(unittest.TestCase):
             "mode": "harness",
             "external_session_id": None,
             "include_future_sessions": True,
+            "share_session_details": True,
         }]
         state, _queue = self._connected_state("state-live-daemon", selections)
 

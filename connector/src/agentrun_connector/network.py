@@ -54,6 +54,7 @@ class Capabilities(Envelope):
     privacy: dict
     token_usage: dict | None = None
     session_labels: bool = False
+    project_identity: bool = False
     session_details: bool = False
     commands: bool = False
     session_replies: bool = False
@@ -90,6 +91,7 @@ class LeasedCommand(Envelope):
     kind: Literal["reply", "start_session", "capture_setup"]
     harness: HarnessLiteral
     external_session_id: Identifier | None = None
+    project_id: Identifier | None = None
     message: str | None = None
 
 

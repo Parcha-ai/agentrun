@@ -22,6 +22,20 @@ def allocate(directory, barrier, results):
 
 
 class StateBoundaries(unittest.TestCase):
+    def test_existing_state_without_project_identity_map_remains_compatible(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = State(directory)
+            saved = state.data.copy()
+            saved.pop("project_identities")
+            state._save(saved)
+
+            reopened = State(directory)
+            self.assertEqual(reopened.data["project_identities"], {})
+            project_id = reopened.candidate_ids(
+                "codex", [("native-session", "/fixture/new-project")], projects=False
+            )[0][1]
+            self.assertNotEqual(project_id, "unknown")
+
     def test_concurrent_discoveries_return_the_same_persisted_opaque_ids(self):
         with tempfile.TemporaryDirectory() as directory:
             ctx = multiprocessing.get_context('fork')

@@ -1,4 +1,4 @@
-"""Candidate discovery does bounded state IO without caching consent or opaque IDs."""
+"""Candidate discovery does bounded state IO without expanding selectable projects."""
 import multiprocessing
 from pathlib import Path
 import tempfile
@@ -22,6 +22,19 @@ def concurrent_candidates(directory, barrier, results, start, end):
 
 
 class CandidateBatchTests(unittest.TestCase):
+    def test_harness_subscription_assigns_stable_project_identity_without_adding_a_project_choice(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = State(directory)
+            selection = [{"harness": "codex", "mode": "harness", "include_future_sessions": True}]
+            first = candidates(state, "codex", rows(0, 1), selections=selection)[0]
+            self.assertNotEqual(first.project_id, "unknown")
+            saved = State(directory).data
+            self.assertEqual(saved["projects"], {}, "observation must not add an enrollable project choice")
+
+            second = candidates(State(directory), "codex", rows(0, 1), selections=selection)[0]
+            self.assertEqual(second.project_id, first.project_id)
+            self.assertEqual(State(directory).project("codex", "/fixture/project-0"), first.project_id)
+
     def test_known_candidates_read_state_once_without_writing_or_refreshing_consent(self):
         for observing in (False, True):
             with self.subTest(observing=observing), tempfile.TemporaryDirectory() as directory:
