@@ -1,5 +1,3 @@
-import { providerStatus } from "../provider-status.js";
-import { tooLongWords } from "../too-long.js";
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
@@ -1270,12 +1268,8 @@ function createProjector(options: TimelineOptions) {
         // words alone.
         const proxied = proxyAnswerOf(message.errorMessage);
         const own = proxied?.code === PLAN_LIMIT_CODE || proxied?.code === MODEL_STALLED_CODE || proxied?.code === MODEL_REFUSED_CODE || proxied?.code === CONTENT_FILTER_CODE ? proxied.message : undefined;
-        // A refusal for its length keeps the provider's status before our words: a failed run's read takes its own from this
-        // row (end-evidence.ts modelFailureOf).
-        const raw = str(message.errorMessage);
-        const [long, status] = [tooLongWords(message), providerStatus(raw)];
-        const plain = long !== undefined && status !== undefined ? `${status}: ${long}` : long;
-        const why = redactedWhy(own || (plain ?? raw ?? "unknown error"));
+        // The server may hand a refusal in a person's words beside the provider's (too-long.ts withTooLongWords).
+        const why = redactedWhy(own || (str(message.shownError) ?? str(message.errorMessage) ?? "unknown error"));
         // One with no price of its own (a provider's refusal sends none) is a cost unknown, never $0: the provider may
         // still bill it (run-adapters answeredUnpriced). Its row says so, as the usage row counts it "not priced".
         const priced = Number.isFinite(obj(obj(message.usage)?.cost)?.total);

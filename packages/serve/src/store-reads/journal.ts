@@ -27,6 +27,7 @@ import type { JournalReadOptions, RunRow, Store } from "../store/store.js";
 import { LIGHT_STRING_KEEP, lightKeepOf } from "../store/journal/light-record.js";
 import { costOfRun } from "./runs.js";
 import { mcpNameOf, mcpToolName } from "../tool-names.js";
+import { withTooLongWords } from "../too-long.js";
 import { Turns } from "../turns.js";
 import { ByteLru } from "../byte-lru.js";
 import { PANE_STATE, ROLLOUT } from "../runner/pane-rollout.js";
@@ -341,7 +342,7 @@ export async function runTimeline(store: Store, runId: string, context: Context,
       // Read here, once a render, so the rows kept carry them: what they're read from (the journal, its meters and its end)
       // and the cut their model goes through are the memo's key, and a read that takes kept rows reads no job again.
       const jobs = mediaJobsOf(shown);
-      const said = withPaidCosts(withFeedback(joinedAnswers(piShaped(mediaShaped(shown, jobs)))));
+      const said = withTooLongWords(withPaidCosts(withFeedback(joinedAnswers(piShaped(mediaShaped(shown, jobs))))));
       return cutsSettled(asked, async (cut) => withMediaJobs(feedbackMarked(await timelineOfYielding(said, cut), entries), shown, jobs, cut.redact));
     };
     if (!slot || at === undefined) return make();
