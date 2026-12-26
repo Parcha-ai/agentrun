@@ -24,6 +24,8 @@ const keeps = (name: string) => {
 const escapeHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 const WORKSPACE = "/workspace/";
+/** The start of an HTML tag's address of a workspace file: its `sandbox:` goes, as a Markdown link's does (AS_READ). */
+const WORKSPACE_ADDRESS = /(\s(?:href|src)\s*=\s*["']?)sandbox:(?=\/workspace\/)/gi;
 
 // Markdown as the console reads it, everywhere it renders some (markdown() below). A single line break is a break: an
 // answer asked for in three lines shows three (marked joined them into one). A tag the sanitizer would drop is text: an
@@ -41,7 +43,7 @@ const AS_READ: MarkedExtension = {
   },
   renderer: { html: ({ text, block }) => {
     let kept = 0;
-    const out = text.replace(/<\/?([A-Za-z][\w:-]*)[^<>]*>/g, (tag, name: string) => (keeps(name) ? (kept++, tag) : escapeHtml(tag)));
+    const out = text.replace(/<\/?([A-Za-z][\w:-]*)[^<>]*>/g, (tag, name: string) => (keeps(name) ? (kept++, tag.replace(WORKSPACE_ADDRESS, "$1")) : escapeHtml(tag)));
     return block && !kept && out !== text ? `<p>${out.trim().replace(/\n/g, "<br>\n")}</p>\n` : out;
   } },
 };

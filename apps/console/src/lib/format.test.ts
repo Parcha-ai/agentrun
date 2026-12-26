@@ -332,6 +332,13 @@ describe("workspace Markdown", () => {
     expect(markdown('<img src="/workspace/chart.png" width="300" alt="chart">', files)).toContain('width="300"');
   });
 
+  it("reads an HTML image or link of a workspace file as the Markdown ones", () => {
+    const html = markdown(`<img src="sandbox:/workspace/chart.png" alt="chart"> <a href='sandbox:/workspace/change.patch'>patch</a>`, files);
+    expect(html).toContain('<img src="/files/chart.png" alt="chart" data-run-embed="chart.png">');
+    expect(html).toContain('data-run-file="change.patch">patch</button>');
+    expect(markdown('<img src="sandbox:/workspace/none.png" alt="none"> <img src="sandbox:/other/chart.png" alt="other">', files)).not.toMatch(/src=|data-run-/);
+  });
+
   it("distinguishes a relative workspace directory from the workspace root", () => {
     const div = document.createElement("div");
     div.innerHTML = markdown("[a](workspace/x) [b](/workspace/x) [c](sandbox:/workspace/workspace/x)", { paths: ["x", "workspace/x"] });
