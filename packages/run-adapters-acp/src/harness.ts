@@ -296,6 +296,8 @@ interface Runtime {
   agent: AgentProcess;
   mcp: McpServer;
   sessionId: string;
+  /** Whether nothing was asked of the model for the turn this process was started for, by it or before it. */
+  unasked: () => boolean;
   /** A new agent session (no load): an id an earlier call already took is a different call. */
   fresh: boolean;
   /** What the next prompt carries ahead of its own words (the instructions, the context note), once. */
@@ -570,6 +572,16 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     const status = agent.ended() ?? "its end is not known yet";
     log("acp: the agent ended by itself", { status });
     return hushed ? `${status}; what it printed is kept nowhere on this run` : lastWords(agent.stderrTail()) || lastWords(message(error)) || "it said nothing";
+  };
+
+  /** The failure of an agent that ended by itself during `what`. Where nothing was asked of its model (`unasked`) the
+   *  person is told that plainly, and the log has the code and what the agent said. One whose end is not seen, or that
+   *  never ran (its launch leaves 126 or 127), is named as it is. */
+  const endedItself = (agent: { stderrTail(): string; ended(): string | undefined }, what: string, error: unknown, unasked: boolean): string => {
+    const why = whyEnded(agent, error);
+    if (!unasked || !/^(?:signal |exit status (?!12[67]$))/.test(agent.ended() ?? "")) return `${ACP_CODES.agentExited}: the agent ended during ${what}: ${why}`;
+    log("acp: the agent ended before any request to its model", { code: ACP_CODES.agentExited, during: what, said: why });
+    return `${recipe.label ?? recipe.id} stopped by itself before it could start. Nothing was sent to the model. Try again.`;
   };
 
   /** Mirror the agent's session store into `journal` (the caller flushes); true once taken. A failure is said and never
@@ -971,20 +983,25 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
   const start = async (ctx: DriveContext, journal: NativeJournal): Promise<Runtime> => {
     const asked = options.asked?.();
     const nothingAsked = () => asked !== undefined && options.asked!() === asked;
+    // A turn that goes on may have asked before, in a process that is gone.
+    const since = openTurn(ctx.state())?.since;
+    const goesOn = since !== undefined && journalRecords(ctx.state(), PROMPT_STREAM).some((r) => r.at > since);
+    const unasked = () => !goesOn && nothingAsked();
     // What a start tells the person is told once, however often it starts.
     const told = new Set<string>();
     const tell = (text: string) => void (told.has(text) || (told.add(text), ctx.live({ type: "notice", text })));
     try {
-      return await startOnce(ctx, journal, tell, nothingAsked);
+      return await startOnce(ctx, journal, tell, unasked, nothingAsked);
     } catch (error) {
       if (!(error instanceof SlowOpening) || !error.gone || !nothingAsked() || ctx.signal.aborted) throw error;
       log("acp: the agent did not open in time; it is started once more", { error: error.message });
-      return await startOnce(ctx, journal, tell);
+      return await startOnce(ctx, journal, tell, unasked);
     }
   };
 
-  /** One start. `another`: whether a start too slow to open has another after it; absent, this is the last. */
-  const startOnce = async (ctx: DriveContext, journal: NativeJournal, tell: (text: string) => void, another?: () => boolean): Promise<Runtime> => {
+  /** One start. `unasked`: whether nothing was asked of the model for this turn yet. `another`: whether a start too slow
+   *  to open has another after it; absent, this is the last. */
+  const startOnce = async (ctx: DriveContext, journal: NativeJournal, tell: (text: string) => void, unasked: () => boolean, another?: () => boolean): Promise<Runtime> => {
     const base = normalize(options.dir);
     if (!isAbsolute(base)) throw new Error("acp: the session directory must be an absolute path");
     if (options.cwd !== undefined && !isAbsolute(options.cwd)) throw new Error("acp: the working directory must be an absolute path");
@@ -1094,7 +1111,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     const stopped = new AbortController();
     const signal = AbortSignal.any([ctx.signal, stopped.signal]);
     const key = randomBytes(32).toString("base64url");
-    const rt = { ctx, loading: false, fresh: true, wiped: false, firstBlocks: [], calls: new CallIds(), others: new Map(), server: serverName, announces: announcesAt(recipe.announces, serverName), counted: new Set(), claimed: new Set(), ownIds: new Set(), kinds: new Map(), effects: new Map(), sessionId: "", mirror: new StateMirror(home, (recipe.state ?? []).map((p) => homePath(p)!), own, records, log, (words) => (rt.current?.ctx ?? ctx).live({ type: "notice", text: words }), STATE_SESSION_BUDGET, STATE_RUN_CEILING, true, lastSession(ctx.state())) } as unknown as Runtime;
+    const rt = { ctx, unasked, loading: false, fresh: true, wiped: false, firstBlocks: [], calls: new CallIds(), others: new Map(), server: serverName, announces: announcesAt(recipe.announces, serverName), counted: new Set(), claimed: new Set(), ownIds: new Set(), kinds: new Map(), effects: new Map(), sessionId: "", mirror: new StateMirror(home, (recipe.state ?? []).map((p) => homePath(p)!), own, records, log, (words) => (rt.current?.ctx ?? ctx).live({ type: "notice", text: words }), STATE_SESSION_BUDGET, STATE_RUN_CEILING, true, lastSession(ctx.state())) } as unknown as Runtime;
     const mcp = await startMcpServer({ tools: listed.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema as Record<string, unknown> })), key, log, call: (name, args, callSignal) => onMcpCall(rt, name, args, callSignal) });
     let proxy: Awaited<ReturnType<NonNullable<AcpHarnessOptions["proxy"]>>> | undefined;
     let agent: AgentProcess | undefined;
@@ -1354,7 +1371,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           await stderrRead(live);
           const named = refusalIn(`${live.stderrTail()}\n${message(error)}`);
           if (named) throw new Error(named);
-          if (!live.alive() || live.connection.signal.aborted) throw new Error(`${ACP_CODES.agentExited}: the agent ended during ${what}: ${whyEnded(live, error)}`);
+          if (!live.alive() || live.connection.signal.aborted) throw new Error(endedItself(live, what, error, unasked()));
           throw new (error instanceof Late ? SlowOpening : Error)(`acp: ${what} failed: ${agentSaid(error)}`);
         });
       const init: InitializeResponse = await ask("initialize", () =>
@@ -1683,7 +1700,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         // Why its model gave no whole answer, in our words: the agent's own may be the provider's, and are only logged.
         const unanswered = named === undefined && agent.agent.alive() ? agent.unanswered?.() : undefined;
         if (unanswered !== undefined) log("acp: the turn ended on a request its model did not answer whole", { said: agentSaid(failure) });
-        outcome = { status: "failed", error: named ?? unanswered ?? (agent.agent.alive() && !agent.agent.connection.signal.aborted ? `acp: session/prompt failed: ${agentSaid(failure)}` :`${ACP_CODES.agentExited}: the agent ended during the turn: ${whyEnded(agent.agent, failure)}`) };
+        outcome = { status: "failed", error: named ?? unanswered ?? (agent.agent.alive() && !agent.agent.connection.signal.aborted ? `acp: session/prompt failed: ${agentSaid(failure)}` : endedItself(agent.agent, "the turn", failure, agent.unasked())) };
       } else {
         const reason = answer?.stopReason;
         const nothing = reason === "end_turn" ? agent.nothing?.() : undefined;
