@@ -19,7 +19,7 @@ async function behind(t, { apiOnly = true, runner = true, hang = false } = {}) {
   const gateway = await startFauxGateway({ text: "Answered.", hang: () => hang && posts().length === 1 });
   const posts = () => gateway.requests.filter((request) => request.method === "POST");
   t.after(() => gateway.close());
-  withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PRICE: "10,20", AGENT_MODEL_API_KEY: "not-a-secret-model-key" }, NAMES);
+  withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PRICE: "10,20", AGENT_MODEL_API_KEY: "not-a-secret" }, NAMES);
   const data = join(await scratch(t), "agents");
   const at = { posts, data };
   const start = async (options) => Object.assign(at, { server: await serve(t, { data, apiOnly, faux: undefined, openStore: async (opts) => (at.db = await openStore(opts)), ...options }) });
