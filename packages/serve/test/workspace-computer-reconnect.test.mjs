@@ -882,6 +882,24 @@ test("a phone its vendor has ended is not connected to again: lost at once, and 
   await answer.release();
 });
 
+for (const standing of ["failed", "stopped"]) {
+  test(`a phone its vendor says ${standing} is given up at the first try and still ended at the vendor, its time up to its last answer`, async (t) => {
+    const { seen, answer, call, pass, machine, asked, lived } = await phone(t);
+    pass(10_000);
+    assert.equal((await call(...SHOT)).ok, true);
+    pass(5_000);
+    machine.connect = err("gone", { standing });
+    machine.cut();
+    assert.equal((await call(...SHOT)).error.code, "gone");
+    assert.equal(asked().length, 1);
+    await until(() => seen.released.length === 1);
+    assert.deepEqual([seen.released, seen.hows.at(-1), seen.created], [["c1"], "delete", ["c1"]]);
+    await answer.settle();
+    await answer.release();
+    assert.deepEqual(await lived(), { c1: 10_000 });
+  });
+}
+
 test("a stop ends a phone's wait at once", async (t) => {
   const stop = new AbortController();
   const { answer, call, machine } = await phone(t, { signal: stop.signal, reconnect: { ...BOUNDS, withinMs: 3_000 } });
