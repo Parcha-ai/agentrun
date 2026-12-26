@@ -599,10 +599,11 @@ export function messagesOf(commands: readonly Command[]): TakenMessage[] {
     // with its text would pair with it and keep the grade's words in place of its own.
     if (command.refused !== null || typeof text !== "string" || !text.trim() || body.origin !== undefined || body.feedback !== undefined) return [];
     const request = commandRequest(command.id);
-    return [{ ids: [request, `${request}:again`, ...(typeof body.message_id === "string" ? [body.message_id] : [])], text: text.trim(), ...(typeof body.said === "string" ? { said: body.said } : {}), ...(body.learn === false ? { learn: false as const } : {}) }];
+    return [{ ids: [request, ...(typeof body.message_id === "string" ? [body.message_id] : [])], text: text.trim(), ...(typeof body.said === "string" ? { said: body.said } : {}), ...(body.learn === false ? { learn: false as const } : {}) }];
   });
 }
 
+const AGAIN = /(?::again)+$/;
 /** The request id each message of a run went under, by its row's id: a CLI's entry carries it, pi's submission names its
  *  entry. None for one written before a CLI's every message carried it. */
 export function requestsOf(entries: readonly EntryLike[], submissions: readonly { readonly conversationId?: unknown; readonly requestId?: string; readonly entry?: unknown }[]): ReadonlyMap<string, string> {
@@ -617,7 +618,7 @@ export function requestsOf(entries: readonly EntryLike[], submissions: readonly 
 
 /** A person's words of each of `rows` (their messages after the job's first, in order). A `user_message` row is paired
  *  with its message of `taken` by the request id it went under (`requests`, requestsOf), whatever its text became on the
- *  way (the runner names a message's files after its words). A row with none is paired with the first message not yet
+ *  way (the runner names a message's files after its words). A row no id finds one for is paired with the first message not yet
  *  paired whose text, as the row shows it (timeline.ts shownMessage: cut at CAPS.text), is the row's, so a long message's
  *  cut row still finds its own and the same text sent twice keeps each its own. A paired row's words are the message's
  *  `said` when sent with one, else its whole text, never the row's; null when it was sent with `learn: false` (nothing of
@@ -632,9 +633,11 @@ function personWords(rows: readonly TimelineEvent[], taken: readonly TakenMessag
       if (at >= 0) pairs.set(row, left.splice(at, 1)[0]!);
     }
   };
-  // Every id first, so no row's text takes a message another row names.
+  // Every id first, so no row's text takes a message another row names. A withdrawn message goes again under its id and
+  // AGAIN, once for each time it was withdrawn (turn-messages.ts), so its row is found by the id without them.
   pair((_, request) => (request === undefined ? undefined : (one) => one.ids?.includes(request) === true));
-  pair((row, request) => (request !== undefined || row.text === null ? undefined : (one) => shownMessage(one.text) === row.text));
+  pair((_, request) => (request === undefined ? undefined : (one) => one.ids?.includes(request.replace(AGAIN, "")) === true));
+  pair((row) => (row.text === null ? undefined : (one) => shownMessage(one.text) === row.text));
   return new Map(rows.map((row) => {
     const message = pairs.get(row);
     return [row, !message ? String(row.text ?? row.summary ?? "") : message.learn === false ? null : message.said ?? message.text];

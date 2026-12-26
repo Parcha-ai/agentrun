@@ -88,12 +88,36 @@ export function messageFilesWhereHeld(deps: Deps, runId: string, log: Log): Mess
   return at ? { list: (id) => at.messageFiles(id), read: (id, index, offset) => at.messageFile(id, index, offset) } : runnerMessageFiles(deps, runId, log);
 }
 
-/** How long a message's files may take to copy before the message is refused: room for the most a message may bring
- *  (MAX_FILES_PER_RUN files of the largest size), while the messages after it wait. */
+/** How long a message's files may take to copy before the message is refused, since the messages after it wait. A choice,
+ *  not a measure: the most a message may bring (MAX_FILES_PER_RUN files of the largest size) may not fit on a slow disk,
+ *  and is then refused. */
 export const MESSAGE_FILES_MS = 120_000;
 
+/** A message's files that could not be put there, in words for its sender. `clear`: its folder removed, for a message
+ *  refused for good on a run that goes on, by the copy that emptied that folder alone, and once that copy has let go of it
+ *  (one that hangs for good leaves what it wrote). Never waited on. `goesOn` is asked right before: a later claim may have
+ *  put the files there again, and a computer let go must not be woken for it. */
+export class NotDelivered extends Error {
+  constructor(message: string, readonly clear: (goesOn: () => boolean) => void) {
+    super(message);
+  }
+}
+
+/** `workspace` as a copy may use it: once `over` is aborted every call is refused before it is made, so a copy left behind
+ *  asks nothing more of it, whichever of its waits ends late. */
+const whileCopying = (workspace: Workspace, over: AbortSignal): Workspace => new Proxy(workspace, {
+  get(on, name) {
+    const own: unknown = Reflect.get(on, name, on);
+    if (typeof own !== "function") return own;
+    return (...given: unknown[]): unknown => {
+      over.throwIfAborted();
+      return Reflect.apply(own, on, given);
+    };
+  },
+});
+
 /** Puts `command`'s files into `workspace` and answers the command as the agent is to read it: its words, then where its
- *  files are, as a run's first message names its own (run-manifest.ts). Throws, in words, when one cannot be put there,
+ *  files are, as a run's first message names its own (run-manifest.ts). Throws NotDelivered when one cannot be put there,
  *  and when the copy takes longer than MESSAGE_FILES_MS. `stopped` ends it at once: the rows after this one wait for it, so
  *  a read or write that hangs is left behind, never waited on. `readable` false: the agent has no tool that
  *  reads files (opensFiles). */
@@ -112,10 +136,13 @@ export async function placeMessageFiles(from: MessageFiles, workspace: Workspace
   const timer = setTimeout(() => over.abort(new NotPlaced(`it took longer than ${limitMs / 1000} s`)), limitMs);
   stopped?.addEventListener("abort", stop, { once: true });
   if (stopped?.aborted) stop();
+  const into = whileCopying(workspace, over.signal);
+  let emptied = false;
   const copy = async (): Promise<Command> => {
     const files = given(await from.list(command.id));
-    await workspace.remove(dir, { recursive: true, force: true });
-    const placed = await copyFilesInto(workspace, files, async (file) => {
+    await into.remove(dir, { recursive: true, force: true });
+    emptied = true;
+    const placed = await copyFilesInto(into, files, async (file) => {
       const index = files.indexOf(file);
       const pieces: Uint8Array[] = [];
       for (let at = 0; at < file.size_bytes; ) {
@@ -131,11 +158,18 @@ export async function placeMessageFiles(from: MessageFiles, workspace: Workspace
     const field = command.kind === "deny" ? "note" : "text";
     return { ...command, body: { ...body, [field]: `${String(body[field] ?? "")}\n\n${line}` } } as Command;
   };
+  let copying: Promise<unknown> = Promise.resolve();
   try {
     over.signal.throwIfAborted();
-    return await Promise.race([copy(), new Promise<never>((_, reject) => over.signal.addEventListener("abort", () => reject(over.signal.reason), { once: true }))]);
+    const copied = copy();
+    copying = copied.catch(() => undefined);
+    return await Promise.race([copied, new Promise<never>((_, reject) => over.signal.addEventListener("abort", () => reject(over.signal.reason), { once: true }))]);
   } catch (error) {
-    throw new Error(`The message was not delivered: its files could not be copied into the run's workspace: ${wordsOf(error, log)}`);
+    throw new NotDelivered(`The message was not delivered: its files could not be copied into the run's workspace: ${wordsOf(error, log)}`, (goesOn) => {
+      void copying.then(async () => {
+        if (emptied && goesOn()) await workspace.remove(dir, { recursive: true, force: true });
+      }).catch((failure: unknown) => log(`a refused message's files could not be removed: ${failure instanceof Error ? failure.message : String(failure)}`));
+    });
   } finally {
     clearTimeout(timer);
     stopped?.removeEventListener("abort", stop);

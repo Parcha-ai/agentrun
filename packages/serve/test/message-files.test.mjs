@@ -3,7 +3,7 @@
 // words then say where they are. In both of the server's storage modes, in the runner's process and in a run's own.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
 import { readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -182,6 +182,86 @@ test("a system error at a message's files is the server's log's alone: the refus
   assert.match(await refusal(workspaceAt(work)), /EISDIR|not a file/);
 });
 
+/** A message naming a.txt and b.txt: `hooks.files` and `hooks.bytes` run at the server's answers, the others at the
+ *  workspace's own calls, which are noted. */
+function copied(hooks = {}) {
+  const files = ["a.txt", "b.txt"].map((path) => ({ file_id: path, path, size_bytes: 1 }));
+  const from = { list: async () => (await hooks.files?.(), { value: files }), read: async (_, index) => (await hooks.bytes?.(index)) ?? { value: Buffer.from("x") } };
+  const plain = hooks.workspace ?? workspaceAt(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-files-work-")));
+  const calls = [];
+  const noted = (name) => async (...given) => {
+    calls.push(name);
+    await hooks[name]?.();
+    return plain[name](...given);
+  };
+  const workspace = Object.assign(Object.create(plain), { list: noted("list"), remove: noted("remove"), write: noted("write"), mkdir: noted("mkdir") });
+  const names = async () => (await plain.list("inputs/m1").catch(() => [])).map((entry) => entry.name);
+  const place = (stopped) => placeMessageFiles(from, workspace, { id: 1, kind: "steer", body: { text: "Read them.", message_id: "m1", file_ids: ["a.txt", "b.txt"] } }, true, quiet, stopped);
+  return { place, plain, calls, names };
+}
+const soon = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+for (const what of ["files", "list", "bytes", "write"]) {
+  test(`a copy stopped while its ${what} call hangs asks nothing more of the workspace once that answers: what the next claim put there stays`, async () => {
+    let go, reached;
+    const held = new Promise((resolve) => (go = resolve));
+    const at = new Promise((resolve) => (reached = resolve));
+    const old = copied({ [what]: () => (reached(), held) });
+    const stop = new AbortController();
+    const refused = assert.rejects(old.place(stop.signal), /the run was stopped/);
+    await at;
+    stop.abort();
+    await refused;
+    const before = [...old.calls];
+    // The claim was lost: the next one hands the message on again, into the same folder.
+    const next = copied({ workspace: old.plain });
+    await next.place();
+    go();
+    await soon();
+    assert.deepEqual(old.calls, before, "nothing more");
+    assert.deepEqual(await next.names(), ["a.txt", "b.txt"]);
+  });
+}
+
+test("a refused message's files are cleared by the copy that wrote them, and only while the run goes on", async () => {
+  const refusal = (one) => one.place().then(() => assert.fail("placed"), (error) => error);
+  const one = copied({ bytes: (index) => (index === 1 ? { refused: "There is no file b." } : undefined) });
+  const error = await refusal(one);
+  error.clear(() => false);
+  await soon();
+  assert.deepEqual(await one.names(), ["a.txt"], "left for the next claim, or its computer let go: kept");
+  error.clear(() => true);
+  await soon();
+  assert.deepEqual(await one.names(), []);
+  // A copy refused before it emptied the folder made nothing in it: what is there is another's.
+  await copied({ workspace: one.plain }).place();
+  (await refusal(copied({ workspace: one.plain, files: () => { throw new Error("EIO"); } }))).clear(() => true);
+  await soon();
+  assert.deepEqual(await one.names(), ["a.txt", "b.txt"]);
+});
+
+for (const [where, more] of [["in the runner's process", {}], ["in the run's own process", { childRuns: {} }]]) {
+  test(`a message refused at its second file leaves the first nowhere in the run's folder, ${where}`, { timeout: 90_000 }, async (t) => {
+    const server = await serve(t, more);
+    const { api, data } = server;
+    const runId = await finished(api, "message-files-second");
+    const inputs = join(await runDir(data, runId), "work", "inputs");
+    let first = false;
+    t.mock.method(Uploads.prototype, "piece", async (file) => {
+      if (file.path === "a.txt") return Buffer.from("a");
+      first = (await readdir(inputs, { recursive: true })).some((name) => name.endsWith("a.txt"));
+      throw new ApiError("not_found", "There is no file b.");
+    });
+    const file_ids = [];
+    for (const name of ["a.txt", "b.txt"]) file_ids.push((await upload(server, name, Buffer.from(name[0]))).file_id);
+    const sent = await whenFree(() => api("POST", `/runs/${runId}/messages`, { content: "Read both.", file_ids }));
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    assert.deepEqual((await refusedBy(api, runId)).refused_messages.map((one) => one.message_id), [sent.body.message_id]);
+    assert.ok(first, "the first file was there when the second was refused");
+    for (const end = Date.now() + 10_000; existsSync(join(inputs, sent.body.message_id)); await soon()) assert.ok(Date.now() < end, "the first file is still there");
+  });
+}
+
 test("a message's files never leave the run's folder: inputs, or the message's own folder in it, made a link to elsewhere refuses the message, and nothing there is removed or written", { timeout: 60_000 }, async () => {
   const command = { id: 1, kind: "steer", body: { text: "Read it.", message_id: "m1", file_ids: ["f1"] } };
   const from = { list: async () => ({ value: [{ file_id: "f1", path: "a.txt", size_bytes: 1 }] }), read: async () => ({ value: Buffer.from("a") }) };
@@ -264,7 +344,9 @@ async function copyingForever(t, id, more = {}) {
   // The runner reads the bytes, for a run in a process of its own too.
   let begun = () => {};
   const copying = new Promise((resolve) => (begun = resolve));
-  t.mock.method(Uploads.prototype, "piece", () => (begun(), new Promise(() => {})));
+  let answer = () => {};
+  const answered = new Promise((resolve) => (answer = () => resolve(Buffer.from("a"))));
+  t.mock.method(Uploads.prototype, "piece", () => (begun(), answered));
   const ask = `Fetch http://public.example/ once ${release} exists.`;
   assert.equal((await whenFree(() => api("POST", "/agents", agent(id, { harness: "pi", instructions: ask, tools: ["web_fetch", "read"] })))).status, 201);
   const runId = (await api("POST", `/agents/${id}/runs`, { input: { content: ask } })).body.run_id;
@@ -274,13 +356,19 @@ async function copyingForever(t, id, more = {}) {
   const sent = await whenFree(() => api("POST", `/runs/${runId}/messages`, { content: "Read what never comes.", file_ids: [file.file_id] }));
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   await copying;
-  return { ...server, runId, release, messageId: sent.body.message_id, requests: () => notedRequests(noted) };
+  /** What the message's folder holds half a second after its file's bytes came after all. */
+  const late = async () => {
+    answer();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    return readdir(join(await runDir(server.data, runId), "work", "inputs", sent.body.message_id)).catch(() => []);
+  };
+  return { ...server, runId, release, late, messageId: sent.body.message_id, requests: () => notedRequests(noted) };
 }
 
 for (const [where, more] of [["in the runner's process", {}], ["in the run's own process", { childRuns: {} }]]) {
   for (const [what, status] of [["stop", "input_required"], ["cancel", "cancelled"]]) {
     test(`a ${what} sent while a message's files are copied ends the run at once, its message refused in words, and no model request follows, ${where}`, { timeout: 90_000 }, async (t) => {
-      const { api, runId, messageId, requests } = await copyingForever(t, `message-files-${what}`, more);
+      const { api, runId, messageId, requests, late } = await copyingForever(t, `message-files-${what}`, more);
       const before = requests().length;
       const at = Date.now();
       const ended = await api("POST", `/runs/${runId}/${what}`, {});
@@ -293,6 +381,7 @@ for (const [where, more] of [["in the runner's process", {}], ["in the run's own
       assert.match(view.refused_messages[0].reason, /^The message was not delivered: .*stopped/);
       assert.equal(requests().length, before, "no request after it");
       assert.equal((await api("GET", `/runs/${runId}`)).body.cost.tokens.requests, 1, "the request it cut is booked once");
+      assert.deepEqual(await late(), [], "bytes that come once the run is over are written nowhere");
     });
   }
 }
@@ -300,12 +389,13 @@ for (const [where, more] of [["in the runner's process", {}], ["in the run's own
 test("a copy that never ends refuses its message at the limit, and the next message goes on", { timeout: 90_000 }, async (t) => {
   uploadTestHooks.messageFilesMs = 1_000;
   t.after(() => delete uploadTestHooks.messageFilesMs);
-  const { api, runId, release, messageId } = await copyingForever(t, "message-files-limit");
+  const { api, runId, release, messageId, late } = await copyingForever(t, "message-files-limit");
   const next = await api("POST", `/runs/${runId}/messages`, { content: "Go on without it." });
   assert.equal(next.status, 202, JSON.stringify(next.body));
   const view = await refusedBy(api, runId);
   assert.deepEqual(view.refused_messages.map((one) => one.message_id), [messageId]);
   assert.match(view.refused_messages[0].reason, /^The message was not delivered: .*longer than 1 s/);
+  assert.deepEqual(await late(), [], "nor are bytes that come after the limit");
   await writeFile(release, "");
   await said(api, runId, "Go on without it.");
 });

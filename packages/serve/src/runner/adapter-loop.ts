@@ -157,6 +157,7 @@ import { type FeedbackData, feedbackOf, pendingFeedbackOf } from "./feedback-rou
 import { servedAnswerOf, servedAnswerText, WORKFLOW_FIRST, WORKFLOW_FIRST_CALL, type WorkflowFirst, type WorkflowFirstData, type WorkflowRevise } from "./workflow-first.js";
 import type { Withheld } from "./learning-served.js";
 import { unsentWhile } from "./unsent-models.js";
+import { NotDelivered } from "./message-files.js";
 
 /** The end of a harness's own call (Claude Code's WebSearch) the gate held and then let run: the host ran nothing of it,
  *  and the harness's next call runs it. */
@@ -1273,7 +1274,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
 
   /** `command` with its files in the run's inputs/ and named after its words. Files that can't be put there refuse it, so
    *  its sender reads why and the agent never gets half a message; a claim ending meanwhile leaves it for the next. A
-   *  person's stop or cancel ends the copy (the runner hands it on past this row) and refuses the message. */
+   *  person's stop or cancel ends the copy (the runner hands it on past this row) and refuses the message. What a refused
+   *  copy wrote is cleared only while the run goes on with its computer: after a stop nothing is asked of either. */
   const withFiles = async (command: Command): Promise<{ command: Command } | CommandOutcome> => {
     const ending = () => !gate || !session || gate.sealed || leftForNextClaim();
     try {
@@ -1281,6 +1283,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       return ending() ? { later: "the run is parking: the message waits for its resume" } : { command: placed };
     } catch (error) {
       if (ending()) return { later: "the run is parking: the message waits for its resume" };
+      if (error instanceof NotDelivered) error.clear(() => !ending() && !hostReleased && !stopAbort.signal.aborted && !deps.signal.aborted);
       return { refused: deps.redact((error as Error).message) };
     }
   };

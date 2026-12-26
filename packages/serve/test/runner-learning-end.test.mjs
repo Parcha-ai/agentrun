@@ -612,6 +612,14 @@ test("messagesOf + ownerWords + traceFrom: a message sent with learn: false (a s
   assert.deepEqual(traceFrom(rows, [], messagesOf(commands)).feedback.length, 2, "the unmarked two are in the trace");
 });
 
+test("ownerWords: a message withdrawn twice, its row no longer its text, is found by its id: learn: false keeps nothing of it; a row whose id finds no message is found by its text", () => {
+  const steer = (id, text) => ({ id, kind: "steer", body: { text, learn: false }, refused: null });
+  const taken = messagesOf([steer(7, "Freight goes to 6400."), steer(8, "Mail goes to 4215.")]);
+  const rows = [row("0:1", "user_message", { text: "Question 1" }), row("0:2", "final_answer", { text: "42" }), row("0:5", "user_message", { text: 'Freight goes to 6400.\n\nFiles for this message: "inputs/m1/a.txt" (1 B).' }), row("0:7", "user_message", { text: "Mail goes to 4215." })];
+  const submissions = [{ conversationId: 0, entry: 5, requestId: "agentrun:command:7:again:again" }, { conversationId: 0, entry: 7, requestId: "another" }];
+  assert.deepEqual(ownerWords([], rows, taken, submissions), []);
+});
+
 test("ownerWords: a subagent's task prompt (a child conversation's user_message) is not the owner's; a root message after the answer still is", () => {
   const job = [row("0:1", "user_message", { text: "Question 1" })];
   const child = row("1:1", "user_message", { text: "Research the freight rates", conversation_id: 1, parent_tool_use_id: "toolu_spawn" });
