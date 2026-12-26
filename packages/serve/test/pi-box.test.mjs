@@ -199,3 +199,14 @@ test("pi-box: output the sandbox dropped fails a file's read (an edit never writ
   await boxExec(client, "echo whole", "/workspace", (data) => whole.push(data.toString()));
   assert.equal(whole.join(""), "whole\n");
 });
+
+test("pi-box: what the sandbox's folder says after a command (a file not saved) follows its output, and its exit code stays its own", async (t) => {
+  const { client } = sandbox(t);
+  const noting = { call: async (method, params, options) => {
+    const result = await client.call(method, params, options);
+    return method === "process.wait" && result.ok ? { ...result, value: { ...result.value, note: "f is not saved" } } : result;
+  } };
+  const out = [];
+  assert.equal(await boxExec(noting, "echo out; exit 3", "/workspace", (data) => out.push(data.toString())), 3);
+  assert.equal(out.join(""), "out\n\n[f is not saved]\n");
+});

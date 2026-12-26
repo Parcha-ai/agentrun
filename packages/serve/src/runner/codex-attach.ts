@@ -30,6 +30,7 @@ import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { startUpstream } from "./codex-upstream.js";
 import { IMAGE_ENV_FILE, type CallOptions, type ComputerClient } from "@parcha/agentrun-computer";
+import { noteLine } from "../workspace/workspace.js";
 import type { codexPolicy as CodexPolicy } from "@parcha/agentrun-harness-codex";
 import { excludedName, RAN_UNLISTED, SHELL_ENVIRONMENT_POLICY, withDefaultsAsBefore } from "@parcha/agentrun-harness-codex/facts";
 import { ProxyRefusal, type ModelProxyHooks, type ProviderPolicy, type ProxyRequestContext } from "@parcha/agentrun-kernel/host";
@@ -1126,12 +1127,12 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
         try {
           const r = await longCall((held) => {
             dispatched = true;
-            return call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(
+            return call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean; note?: string }>(
               client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(boxEnv || env ? { env: { ...env, ...boxEnv } } : {}), ...(maxOutput ? { maxOutput } : {}) },
               { signal: signal ? AbortSignal.any([held, signal]) : held },
             );
           });
-          return { exitCode: r.exitCode, stdout: unb64(r.stdout), stderr: unb64(r.stderr), timedOut: r.timedOut === true };
+          return { exitCode: r.exitCode, stdout: unb64(r.stdout), stderr: `${unb64(r.stderr)}${r.note === undefined ? "" : noteLine(r.note)}`, timedOut: r.timedOut === true };
         } catch (error) {
           // Losing the claim after dispatch withholds the result, but cannot undo the command.
           if (dispatched) throw new CommandOutcomeUnknown();

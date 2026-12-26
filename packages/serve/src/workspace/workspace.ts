@@ -160,7 +160,12 @@ export type ExecResult = {
   readonly timedOut: boolean;
   /** stdout or stderr went past `maxOutput`, and was cut. */
   readonly truncated: boolean;
+  /** What the computer's folder has to say after the command (a file not saved), shown after its output (noteLine). */
+  readonly note?: string;
 };
+
+/** A note as a line of its own, behind a command's output. */
+export const noteLine = (note: string): string => `\n[${note}]\n`;
 
 /** The most bytes one read returns (a read asking for more, or of a bigger file with no `length`, is TOO_LARGE). */
 export const READ_MAX = 64 * 1024 * 1024;

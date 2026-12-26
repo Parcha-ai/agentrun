@@ -82,6 +82,17 @@ export interface ComputerError {
 	 * caller tells it from capacity by this, never by the words.
 	 */
 	readonly rateLimited?: true;
+	/**
+	 * A sink's answer to a file (SyncSink.put, putStream): its check ran out of a time it had whole, so the same bytes
+	 * would again. The sync does not send the file again until it changes.
+	 */
+	readonly untilChanged?: true;
+	/**
+	 * A sync whose every failure is a file refused `untilChanged`: `paths`, those files, relative to the folder. All else
+	 * landed but deletes, which wait. `found`: one of them was refused by this sync. `links`: the folder holds links, so
+	 * two paths may be one file.
+	 */
+	readonly unsaved?: { readonly paths: readonly string[]; readonly found?: true; readonly links?: true };
 	/** With code limit, the concurrent sessions the account allows, when the provider reported it. */
 	readonly sessionLimit?: number;
 }
@@ -118,3 +129,9 @@ export const failAs = (error: ComputerError, message: string, code: ComputerErro
 
 /** `failed`, a refused create, marked as the provider's refusal of the spec itself (ComputerError.spec). */
 export const specRefused = <T>(failed: Result<T>): Result<T> => (failed.ok || failed.error.code !== "refused" ? failed : { ok: false, error: { ...failed.error, spec: true } });
+
+/** What syncingClient says beside a call's own answer (its value's `note`): the files of the folder not saved, or none. */
+export const noteOf = (value: unknown): string | undefined => {
+	const note = (value as { note?: unknown } | null | undefined)?.note;
+	return typeof note === "string" && note !== "" ? note : undefined;
+};

@@ -41,7 +41,7 @@ import type { Recording, RecordWatch } from "../computer-record.js";
 import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
 import { within } from "./computer-reconnect.js";
-import { COPY_SAY_MS, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncWords, type FolderStore, finalGuarded, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncWords, type FolderStore, finalGuarded, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { stderrLog } from "./computer-intervals.js";
@@ -851,7 +851,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       // Not made yet (a lazy sandbox): its folder is neither recorded nor synced, and nothing of it is let go.
       const unmade = async (): Promise<boolean> => launched.lazy !== undefined && !(await launched.lazy.made());
       // One that can't hold the folder lets the computer go.
-      let sync: ((asked?: SyncAsked) => Promise<Result<void>>) | undefined;
+      let sync: ((asked?: SyncAsked, how?: SyncHow) => Promise<Result<void>>) | undefined;
       const own = launched.own ?? launched.client;
       if (store && own) {
         if (!launched.lazy) {
@@ -864,7 +864,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         }
         // Each sync a step mark (computer.sync), with the call that asked it.
         const synced = syncOf(held, mark, told.runId);
-        sync = launched.lazy ? async (asked) => ((await unmade()) ? { ok: true, value: undefined } : synced(asked)) : synced;
+        sync = launched.lazy ? async (asked, how) => ((await unmade()) ? { ok: true, value: undefined } : synced(asked, how)) : synced;
       }
       // The final delta and every sync after it (synced-folder.ts finalGuarded): a sync asked while the final one has not
       // answered, or a copy before a look-back is past its deadline, fails at once, never queued behind one its hook left.

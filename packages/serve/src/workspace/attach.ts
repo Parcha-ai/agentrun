@@ -478,10 +478,13 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
         signal?.removeEventListener("abort", onAbort);
       }
       if (aborted) throw abortError(signal);
+      // What the runner's sync after the program's end says (D's syncingClient), beside the daemon's own answer.
+      const { note } = exit as ProcessExit & { readonly note?: string };
       return {
         stdout: Buffer.concat(kept.stdout), stderr: Buffer.concat(kept.stderr).toString("utf8"),
         // computerd names a signal without SIG ("TERM"); the port says it as Node does ("SIGTERM").
         code: timedOut ? null : exit.exitCode, signal: exit.signal === null ? (timedOut ? "SIGKILL" : null) : `SIG${exit.signal.replace(/^SIG/, "")}`, timedOut, truncated,
+        ...(note === undefined ? {} : { note }),
       };
     },
 

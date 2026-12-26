@@ -564,3 +564,163 @@ test("moved: told as the listing, a file's bytes and each write come; a sync who
 	assert.equal(moves, atPut, "nor is one that failed");
 	sink.put = put;
 });
+
+/** A sink whose check of the paths in `slow` runs out of its own time (`untilChanged`), or, with `waited`, behind another's. */
+const slowSink = (slow, { waited = new Set() } = {}) => {
+	const sink = fakeSink();
+	const real = sink.put;
+	sink.checks = [];
+	sink.put = async (path, body) => {
+		sink.checks.push(path);
+		if (waited.has(path)) return { ok: false, error: { code: "refused", message: "not in time" } };
+		return slow.has(path) ? { ok: false, error: { code: "refused", message: "not in time", untilChanged: true } } : real(path, body);
+	};
+	return sink;
+};
+const notSaved = (names, { found, links } = {}) => ({
+	ok: false,
+	error: {
+		code: "refused",
+		message: `${names.join(", ")} ${names.length === 1 ? "is" : "are"} not saved; files deleted since are kept in the saved copy until ${names.length === 1 ? "it is" : "they are"}`,
+		unsaved: { paths: names, ...(found ? { found: true } : {}), ...(links ? { links: true } : {}) },
+	},
+});
+
+test("a file whose check ran out of its own time is checked once, however many syncs follow, and each says it is not saved", async () => {
+	const state = { entries: [] };
+	const sink = slowSink(new Set(["big"]));
+	const sync = new FolderSync(scripted(state), sink);
+	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
+	state.entries = [file("big"), file("a")];
+	assert.deepEqual(await sync.sync(), notSaved(["big"], { found: true }));
+	assert.deepEqual(sink.calls, [["put", "a", "A"]], "the others land");
+	state.entries = [file("big"), file("a"), file("n"), dir("e")];
+	assert.deepEqual(await sync.sync(), notSaved(["big"]));
+	assert.deepEqual(await sync.sync(), notSaved(["big"]));
+	assert.equal(sink.checks.filter((path) => path === "big").length, 1);
+	assert.deepEqual(sink.calls, [["put", "a", "A"], ["put", "n", "A"], ["mkdir", "e"]]);
+	// A new runner's sync knows nothing of it, and checks it once more.
+	const next = new FolderSync(scripted(state), sink);
+	next.adopt([["a", "file"]]);
+	assert.equal((await next.sync()).ok, false);
+	assert.equal(sink.checks.filter((path) => path === "big").length, 2);
+});
+
+test("a file refused behind another's check is sent again at the next sync, and lands", async () => {
+	const state = { entries: [] };
+	const waited = new Set(["b"]);
+	const sink = slowSink(new Set(["a"]), { waited });
+	const sync = new FolderSync(scripted(state), sink);
+	await sync.baseline();
+	state.entries = [file("a"), file("b")];
+	const first = await sync.sync();
+	assert.equal(first.error.unsaved, undefined, "a change that is sent again fails the sync as before");
+	assert.match(first.error.message, /^1 of the folder's changes did not land, and are sent again at the next sync: b: not in time; a is not saved/);
+	waited.clear();
+	assert.deepEqual(await sync.sync(), notSaved(["a"]));
+	assert.deepEqual(sink.calls, [["put", "b", "A"]]);
+	assert.deepEqual(sink.checks.toSorted(), ["a", "b", "b"]);
+});
+
+test("while a file is not saved every delete waits: parts joined into it, a file moved and grown; they land together once it does", async () => {
+	const state = { entries: [file("p1"), { ...file("p2"), mode: 0o600 }, file("old"), dir("d"), file("d/x"), link("l", "p1")] };
+	const slow = new Set(["whole", "new"]);
+	const sink = slowSink(slow);
+	const sync = new FolderSync(scripted(state), sink);
+	await sync.baseline();
+	state.entries = [file("whole", 2), file("new", 9), { ...file("s"), mode: 0o755 }];
+	assert.deepEqual(await sync.sync(), notSaved(["new", "whole"].toSorted((a, b) => ["whole", "new"].indexOf(a) - ["whole", "new"].indexOf(b)), { found: true }));
+	assert.deepEqual(sink.calls, [
+		["put", "s", "A"],
+		// p2 is still there, with the mode it was saved with; the refused ones have none.
+		["meta", { modes: { p2: 0o600, s: 0o755 }, links: {} }],
+	]);
+	slow.delete("new");
+	state.entries = [file("whole", 2), { ...file("new", 9), mtimeMs: 7 }, { ...file("s"), mode: 0o755 }];
+	assert.deepEqual(await sync.sync(), notSaved(["whole"]));
+	assert.equal(sink.calls.some(([method]) => method === "remove"), false);
+	// Made small: checked again as it changed, and every waiting delete lands with it.
+	slow.clear();
+	state.entries[0] = { ...file("whole", 1), mtimeMs: 8 };
+	const before = sink.calls.length;
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 1, mkdir: 0, removed: 5, meta: true } });
+	assert.deepEqual(sink.calls.slice(before).map(([method, path]) => (method === "meta" ? method : `${method} ${path}`)), ["put whole", "remove d/x", "remove d", "remove old", "remove p1", "remove p2", "meta"]);
+});
+
+test("a file not saved and then deleted holds nothing back: the waiting deletes land in that sync", async () => {
+	const state = { entries: [file("p1")] };
+	const sink = slowSink(new Set(["whole"]));
+	const sync = new FolderSync(scripted(state), sink);
+	await sync.baseline();
+	state.entries = [file("whole")];
+	assert.equal((await sync.sync()).ok, false);
+	state.entries = [];
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 1, meta: false } });
+	assert.deepEqual(sink.calls, [["remove", "p1", "file"]]);
+});
+
+test("an older version of a file not saved stays on the sink, its mode with it; an emptied directory is recorded once its files' deletes land", async () => {
+	const state = { entries: [{ ...file("f"), mode: 0o600 }, dir("d"), file("d/x")] };
+	const slow = new Set(["f"]);
+	const sink = slowSink(slow);
+	const sync = new FolderSync(scripted(state), sink);
+	await sync.baseline();
+	state.entries = [{ ...file("f", 5), mode: 0o644, mtimeMs: 3 }, dir("d")];
+	assert.deepEqual(await sync.sync(), notSaved(["f"], { found: true }));
+	assert.deepEqual(await sync.sync(), notSaved(["f"]));
+	assert.deepEqual(sink.calls, []);
+	slow.clear();
+	state.entries[0] = { ...state.entries[0], mtimeMs: 4 };
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 1, mkdir: 1, removed: 1, meta: true } });
+	assert.deepEqual(sink.calls, [["put", "f", "A"], ["mkdir", "d"], ["remove", "d/x", "file"], ["meta", { modes: {}, links: {} }]]);
+});
+
+test("a deleted file whose place a new folder needs goes though another file is not saved", async () => {
+	const state = { entries: [file("p"), file("q")] };
+	const sink = slowSink(new Set(["big"]));
+	const sync = new FolderSync(scripted(state), sink);
+	await sync.baseline();
+	state.entries = [file("big"), dir("p"), link("l", "x")];
+	assert.deepEqual(await sync.sync(), notSaved(["big"], { found: true, links: true }));
+	assert.deepEqual(sink.calls, [["remove", "p", "file"], ["mkdir", "p"], ["meta", { modes: {}, links: { l: "x" } }]]);
+});
+
+test("the last sync tries a file not saved once more, alone and after everything else: landed, the waiting deletes land too; refused again, it says so", async () => {
+	for (const lands of [true, false]) {
+		const state = { entries: [file("p")] };
+		const slow = new Set(["big"]);
+		const sink = slowSink(slow);
+		const sync = new FolderSync(scripted(state), sink);
+		await sync.baseline();
+		state.entries = [file("big")];
+		await sync.sync();
+		if (lands) slow.clear();
+		state.entries = [file("big"), file("n")];
+		sink.checks.length = 0;
+		const last = await sync.sync({ last: true });
+		assert.deepEqual(sink.checks, ["n", "big"]);
+		if (lands) {
+			assert.deepEqual(last, { ok: true, value: { put: 1, mkdir: 0, removed: 1, meta: false } });
+			assert.deepEqual(sink.calls, [["put", "n", "A"], ["put", "big", "A"], ["remove", "p", "file"]]);
+		} else {
+			assert.deepEqual(last, notSaved(["big"], { found: true }));
+			assert.deepEqual(sink.calls, [["put", "n", "A"]]);
+		}
+	}
+	// One refused for the first time by the last sync itself is not tried twice in it.
+	const state = { entries: [] };
+	const sink = slowSink(new Set(["big"]));
+	const sync = new FolderSync(scripted(state), sink);
+	await sync.baseline();
+	state.entries = [file("big")];
+	assert.equal((await sync.sync({ last: true })).ok, false);
+	assert.deepEqual(sink.checks, ["big"]);
+});
+
+test("a file not saved whose name holds a control character is named quoted, on one line", async () => {
+	const state = { entries: [] };
+	const sync = new FolderSync(scripted(state), slowSink(new Set(["a\nb"])));
+	await sync.baseline();
+	state.entries = [file("a\nb")];
+	assert.match((await sync.sync()).error.message, /^"a\\nb" is not saved; /);
+});

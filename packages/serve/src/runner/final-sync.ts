@@ -140,11 +140,12 @@ function finalSyncHooks(final: Pick<FinalSync, "provider" | "sync" | "moves" | "
   let waiting: { readonly began: number; cut: boolean; saying?: Promise<void> } | undefined;
   return {
     async release(harness, room) {
+      const how = room?.ending ? { last: true as const } : undefined;
       const mine: NonNullable<typeof waiting> = (waiting = { began: performance.now(), cut: false });
       const say = (lost: LostCopy, deadlineMs: number): Promise<void> => (mine.cut ? Promise.resolve() : (mine.saying = tellLost(lost, final.provider, deadlineMs, told, harness)));
       const under = room && { extend: (ms: number) => room.extend(ms), leaving: () => mine.cut || room.leaving?.() === true };
       try {
-        await copyHook(() => final.sync(), final, told, spare, leftOf(final), say)(harness, under);
+        await copyHook(() => final.sync(how), final, told, spare, leftOf(final), say)(harness, under);
       } finally {
         if (waiting === mine) waiting = undefined;
       }
@@ -186,7 +187,12 @@ export function registerComputerRelease(register: { beforeRelease(hook: (harness
   const { finalSync, settle, ending } = computer;
   if (finalSync) {
     const spare: Spare = { ms: SPARE_MS };
-    register.beforeJobEnd(copyHook(() => finalSync.copy(), finalSync, told, spare, leftOf(finalSync)));
+    // A copy that left only files refused until they change says nothing: the final sync comes after it, and tries them.
+    const copy = async () => {
+      const copied = await finalSync.copy();
+      return copied && !copied.ok && copied.error.unsaved ? { ok: true as const, value: undefined } : copied;
+    };
+    register.beforeJobEnd(copyHook(copy, finalSync, told, spare, leftOf(finalSync)));
     const final = finalSyncHooks(finalSync, told, spare);
     register.beforeRelease(final.release);
     register.releaseCut(final.cut);

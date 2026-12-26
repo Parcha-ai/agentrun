@@ -419,16 +419,20 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
   };
 }
 
+/** How a sync is made: `last`, the folder's last before its computer is let go for good (FolderSync.sync). */
+export type SyncHow = { readonly last?: true };
+type FolderSyncs = (asked?: SyncAsked, how?: SyncHow) => Promise<Result<void>>;
+
 /** The sync of the folder `held` holds when it runs, one at a time (syncingClient's after each change, and the final one
  *  at release), as syncingClient takes it. `held` is set before the first. `mark`: the run's step marks, told each sync
  *  (computer.sync) with the call that asked it (`why`: its computerd method; `claim`, the claim's own, asked by none), the
  *  entries the computer listed, the entries it put (files and directories), whether its answer is shared by more than
- *  one call (`coalesced`), and `failed` where it failed. `runId`: each sync is open under it while it runs (open-steps.ts),
+ *  one call (`coalesced`), `failed` where it failed, and how many files it left not saved (`unsaved`) where that is all. `runId`: each sync is open under it while it runs (open-steps.ts),
  *  with the bytes it has taken of its budget, for a runner's stall profile. */
-export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): (asked?: SyncAsked) => Promise<Result<void>> {
-  let last: Promise<unknown> = Promise.resolve();
-  return (asked) => {
-    const run = last
+export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): FolderSyncs {
+  let before: Promise<unknown> = Promise.resolve();
+  return (asked, how) => {
+    const run = before
       .then(async () => {
         const at = stepNow();
         const why = asked?.why ?? "claim";
@@ -436,13 +440,13 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): (ask
         let listed = 0;
         const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
         try {
-          const once = () => held.folder!.sync({ ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => void (held.moves = (held.moves ?? 0) + 1) });
+          const once = () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => void (held.moves = (held.moves ?? 0) + 1) });
           // One whose connection died under it is made again, once: its calls wait for the connection first
           // (computer-for-claim.ts lostAware's ownOf), and fail at once where the computer was lost.
           const folder = held.folder;
           let synced = await once();
           if (!synced.ok && synced.error.code === "gone" && held.folder === folder) synced = await once();
-          mark?.("computer.sync", at, synced.ok ? { why, listed, put: synced.value.put + synced.value.mkdir, coalesced } : { why, listed, coalesced, failed: 1 });
+          mark?.("computer.sync", at, synced.ok ? { why, listed, put: synced.value.put + synced.value.mkdir, coalesced } : { why, listed, coalesced, failed: 1, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved.paths.length } : {}) });
           return synced;
         } catch (error) {
           mark?.("computer.sync", at, { why, listed, coalesced, failed: 1 });
@@ -451,8 +455,8 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): (ask
           open?.close();
         }
       })
-      .then((synced) => (synced.ok ? ok(undefined) : fail(synced.error.code, synced.error.message)), (error: unknown) => fail("refused", message(error)));
-    last = run;
+      .then((synced) => (synced.ok ? ok(undefined) : { ok: false as const, error: { code: synced.error.code, message: synced.error.message, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved } : {}) } }), (error: unknown) => fail("refused", message(error)));
+    before = run;
     return run;
   };
 }
@@ -468,7 +472,7 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): (ask
  *  when the final one is given up too: every sync asked before then and not answered fails as well, so nothing of the
  *  run's end waits behind a copy its hook left. `made`: whether the final one was made, so the release after it makes
  *  none. */
-export function finalGuarded(sync: (asked?: SyncAsked) => Promise<Result<void>>): { sync: (asked?: SyncAsked) => Promise<Result<void>>; copy: () => Promise<Result<void>>; left: () => void; final: () => Promise<Result<void>>; made: () => boolean } {
+export function finalGuarded(sync: FolderSyncs): { sync: (asked?: SyncAsked) => Promise<Result<void>>; copy: () => Promise<Result<void>>; left: () => void; final: (how?: SyncHow) => Promise<Result<void>>; made: () => boolean } {
   let made: Promise<Result<void>> | undefined;
   let answered = false;
   /** The last copy made: whether it answered, and, once it did or its hook gave it up, whether it was given up. */
@@ -504,7 +508,7 @@ export function finalGuarded(sync: (asked?: SyncAsked) => Promise<Result<void>>)
       for (const leave of waiting) leave();
       waiting.clear();
     },
-    final: () => (made ??= sync().finally(() => void (answered = true))),
+    final: (how) => (made ??= sync(undefined, how).finally(() => void (answered = true))),
     made: () => made !== undefined,
   };
 }

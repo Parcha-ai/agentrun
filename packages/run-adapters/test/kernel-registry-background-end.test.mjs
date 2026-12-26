@@ -213,3 +213,18 @@ test("an answer that says a process ended names it, for the run's record: none f
   assert.deepEqual(await read("bash_list", {}), [keys.get("1")]);
   assert.deepEqual(await read("bash_signal", { id: "2", signal: "TERM" }), [keys.get("2")]);
 });
+
+test("what the computer adds to say follows each background tool's own words", async (t) => {
+  const { hands } = localHands({ processes: true });
+  t.after(() => hands.processes.reap());
+  const r = registry();
+  for (const name of ["start", "read", "write"]) {
+    const real = hands.processes[name].bind(hands.processes);
+    hands.processes[name] = async (...args) => ({ ...(await real(...args)), note: "f is not saved" });
+  }
+  for (const [tool, args] of [["bash_background", { command: "cat" }], ["bash_input", { id: "1", text: "hi\n" }], ["bash_output", { id: "1" }]]) {
+    const answer = await r.invoke(tool, args, { hands });
+    assert.match(answer.text, /[^\n]\n+\[f is not saved\]$/, tool);
+    assert.notEqual(answer.isError, true, tool);
+  }
+});

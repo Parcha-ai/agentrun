@@ -7,8 +7,9 @@ import type { Gate } from "../loop.js";
 
 type PassRelease = (how: { readonly parked?: ParkCause }) => Promise<void>;
 /** What a hook that waits on a last copy is lent: `extend`, `ms` more on the bound it runs under, for work that still gets
- *  further; `leaving`, whether it should stop waiting, for one whose work the release takes on. */
-export type ReleaseRoom = { extend(ms: number): void; leaving?(): boolean };
+ *  further; `leaving`, whether it should stop waiting, for one whose work the release takes on; `ending`: this is the
+ *  run's end, so its computer goes for good, not a park or a hand-over. */
+export type ReleaseRoom = { extend(ms: number): void; leaving?(): boolean; readonly ending?: true };
 type ReleaseHook = (harness: Harness, room?: ReleaseRoom) => void | Promise<void>;
 /** A computer's settle (runner/final-sync.ts registerComputerRelease): its time booked up to now. At a park, a shutdown
  *  or a lost claim it runs among the beforeRelease hooks, where it was registered (hostLifecycle); at the run's end it is
@@ -156,7 +157,7 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
       const running = (async () => {
         for (const stop of hooks) {
           if (cut) return;
-          await invoke(stop, phase === "settle" ? "settle" : "beforeRelease", room);
+          await invoke(stop, phase === "settle" ? "settle" : "beforeRelease", phase === "end" ? { ...room, ending: true } : room);
           finished += 1;
         }
       })();

@@ -77,3 +77,11 @@ test("hands: stat, read, write, append and list are the port's; a link is a link
   assert.deepEqual(listed.map(({ mtimeMs, ...entry }) => entry), [{ name: "a", kind: "dir", size: 0 }]);
   assert.equal(await hands.grep("two", "a"), "a/b.txt:1:onetwo");
 });
+
+test("hands.exec: what the folder says after a command (a file not saved) comes last on stderr, its output and its end as they were", async () => {
+  const workspace = { exec: async (argv, { onOutput }) => (onOutput({ stream: "stdout", data: Buffer.from("out") }), onOutput({ stream: "stderr", data: Buffer.from("err") }), { stdout: Buffer.alloc(0), stderr: "", code: 3, signal: null, timedOut: false, truncated: false, note: "f is not saved" }) };
+  const chunks = [];
+  const ran = await handsOf(workspace, { maxExecS: 1, env: {} }).exec("x", { timeoutS: 1, onOutput: ({ stream, data }) => chunks.push([stream, data]) });
+  assert.deepEqual(ran, { exitCode: 3, signal: null, timedOut: false });
+  assert.deepEqual(chunks, [["stdout", "out"], ["stderr", "err"], ["stderr", "\n[f is not saved]\n"]]);
+});
