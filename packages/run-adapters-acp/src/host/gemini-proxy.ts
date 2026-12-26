@@ -853,7 +853,7 @@ export const AGY_STEPS: StepApi = {
   refusal: (body) => streamFailureOf(body)?.afterWords === false,
   // agy asks on after an answer with neither words nor a call (thoughts alone, too), at a call of a tool it was not
   // given, whatever was said beside it, and at a call in an answer cut at its output limit. Its words alone end its turn.
-  reads: (body) => {
+  reads: (body, limit) => {
     const given = new Set(toolsGiven(body));
     let words = false;
     let runs = false;
@@ -864,7 +864,10 @@ export const AGY_STEPS: StepApi = {
         if (isPlain(part.functionCall)) given.has(part.functionCall.name) ? (runs = true) : (lost = true);
         else if (part.thought !== true && typeof part.text === "string" && part.text !== "") words = true;
       }
-      cut ||= /"finishReason": ?"MAX_TOKENS"/.test(event);
+      if (!cut && /"finishReason": ?"MAX_TOKENS"/.test(event)) {
+        cut = true;
+        limit();
+      }
       return cut ? words && !runs && !lost : runs || (words && !lost);
     };
   },

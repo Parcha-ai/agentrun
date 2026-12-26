@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { modelPortFor } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { AGY_MODELS, agyAdapter, STEP_AGAIN, STEP_BROKE_OFF, STEP_BROKE_ONCE, STEP_FAILED, STEP_FAILED_CODE, STEP_TRIES_MOST } from '../dist/index.js';
+import { AGY_MODELS, agyAdapter, STEP_AGAIN, STEP_BROKE_OFF, STEP_BROKE_ONCE, STEP_FAILED, STEP_FAILED_CODE, STEP_LIMIT, STEP_LIMIT_CODE, STEP_TRIES_MOST } from '../dist/index.js';
 import { contextNote, NOTE_UNFINISHED } from '../dist/harness.js';
 import { givenUp, openSession, scratch, stateOf, transcript, until } from './helpers.mjs';
 
@@ -183,6 +183,7 @@ row('a process lost between two tries: the next one goes on with the count', asy
 
 // An answer that ends whole and holds nothing agy goes on with: it asks on, its input a little longer each time.
 const CALL = (name) => ({ functionCall: { name, args: { text: 'x', toolSummary: 'Echo' } } });
+const LIMITED = `${STEP_LIMIT_CODE}: ${STEP_LIMIT}`;
 const NOTHING = { finish: 'STOP' };
 const RUNS = { finish: 'STOP', parts: (tool) => [CALL(tool)] };
 const UNKNOWN = { finish: 'STOP', parts: () => [{ text: 'let me look' }, CALL('no_such_tool')] };
@@ -209,7 +210,7 @@ for (const [ending, answer] of Object.entries(ENDINGS))
     t.diagnostic(`${ending}: ${api.asked.length} asked, ${seen.booked.length} booked, ${seen.ran} ran, ${end.status} ${end.error ?? ''}`);
     assert.deepEqual([api.asked.length, seen.booked.length, seen.open, seen.ran], [STEP_TRIES_MOST, STEP_TRIES_MOST, 0, 0]);
     // agy itself asks a call cut at the limit five times, and calls its turn complete.
-    assert.deepEqual([end.status, end.error], ['failed', answer.finish === 'MAX_TOKENS' && answer.parts ? `${STEP_FAILED_CODE}: ${STEP_BROKE_OFF}` : ENDED]);
+    assert.deepEqual([end.status, end.error], ['failed', answer.finish === 'MAX_TOKENS' ? LIMITED : ENDED]);
     assert.deepEqual(await answers(), []);
   });
 
@@ -225,7 +226,7 @@ for (const [title, plan, ran, status] of [
     const end = await say('FIRST');
     t.diagnostic(`${api.asked.length} asked, ${seen.booked.length} booked, ${seen.ran} ran, ${end.status} ${end.error ?? ''}`);
     const asked = plan.length + (status ? 0 : 1);
-    assert.deepEqual([api.asked.length, seen.booked.length, seen.open, seen.ran, end.status, end.error], [asked, asked, 0, ran, status ?? 'completed', status && ENDED]);
+    assert.deepEqual([api.asked.length, seen.booked.length, seen.open, seen.ran, end.status, end.error], [asked, asked, 0, ran, status ?? 'completed', status && LIMITED]);
     assert.deepEqual(await answers(), status ? [] : ['ALL_OF_IT']);
   });
 
