@@ -180,7 +180,8 @@ function commandHelp(entry) {
     flags.push(["--body-type TYPE", `the body's type: ${entry.bodyTypes.join(", ")} (default ${entry.rawBody ? "application/octet-stream, its bytes as they are; JSON when a field flag is given" : defaultType(entry.bodyTypes)})${asGiven(entry.bodyTypes)}`]);
   }
   const filled = entry.bodyFill ? `\n\n${fillLine(entry.bodyFill)}` : "";
-  const help = `${helpOf(entry, [...flags, ...(FLAGS[entry.operationId]?.help ?? [])])}${filled}`;
+  const own = FLAGS[entry.operationId];
+  const help = `${helpOf(entry, [...flags, ...(own?.help ?? [])])}${filled}${own?.fieldsNote ? `\n\n${own.fieldsNote}` : ""}`;
   // The document's working body, ready to paste: single-quoted for a POSIX shell.
   return entry.example === undefined ? help : `${help}\n\nExample:\n  ${usageOf(entry)} --body '${JSON.stringify(entry.example).replace(/'/g, "'\\''")}'`;
 }
@@ -1049,7 +1050,8 @@ async function stopAndSettle(client, req, runId) {
  *  (retryAfterOf: `retryable: true`, such as a run still starting, a busy store or an install restarting, or a 409
  *  `idempotency_in_progress`) is sent again with the same body and the same Idempotency-Key, after the wait it names
  *  (else 2 s), backing off, until that bound: the server answers a retry with the run it started, never a second one.
- *  Past the bound it exits 1 naming the key, and the run when the refusal named one. A start whose connection closed before its answer (CLOSED_MID_ANSWER:
+ *  Past the bound it exits 1 naming the key, and the run when the refusal named one. A wait that ended past the bound (the
+ *  process was suspended) is not followed by a try. A start whose connection closed before its answer (CLOSED_MID_ANSWER:
  *  the server may have taken it) is sent again the same way, after the backoff. Any other failure is not: before any
  *  answer (no server reached, a failed TLS handshake) it is exit 3 at once; after one, it gives up naming the key. The key is
  *  --idempotency-key's, else one made once for this command; a trigger firing's start (`trigger_firing` in the body)
@@ -1088,12 +1090,14 @@ async function startAndWait(client, req, agentId, timeout, waiting) {
       // A connection closed mid-answer was made: the server may hold the start, so a later failure names the key.
       reached = true;
       const wait = backoff(tries);
-      if (Date.now() + wait < deadline) {
-        io.stderr.write(`The connection closed before the server answered the start (${cause}); sending it again in ${wait / 1000} s with the same ${same}.\n`);
-        await pause(wait);
-        continue;
-      }
-      throw new Exit(3, `The connection closed before the server answered the start (${cause}), ${tries} tries in ${Math.round((Date.now() - began) / 1000)} s; the run may already be running: ${again}`);
+      const over = () => {
+        throw new Exit(3, `The connection closed before the server answered the start (${cause}), ${tries} tries in ${Math.round((Date.now() - began) / 1000)} s; the run may already be running: ${again}`);
+      };
+      if (Date.now() + wait >= deadline) return over();
+      io.stderr.write(`The connection closed before the server answered the start (${cause}); sending it again in ${wait / 1000} s with the same ${same}.\n`);
+      await pause(wait);
+      if (Date.now() >= deadline) return over();
+      continue;
     }
     reached = true;
     if (started.retryAfterMs !== undefined) {
@@ -1101,19 +1105,22 @@ async function startAndWait(client, req, agentId, timeout, waiting) {
       // At the concurrency limit the start waits for a free slot until --timeout, with none for as long as it takes, as
       // the run's own wait does: each wait the one the 429 asks for (Retry-After), backing off to 30 s at most.
       const slot = started.response.status === 429 && jsonOf(started.bytes)?.value?.error?.details?.reason === CONCURRENCY_LIMIT;
-      if (Date.now() + wait < (slot && timeout === undefined ? Infinity : deadline)) {
-        io.stderr.write(slot
-          ? `At the concurrency limit (${limitOf(started.bytes)}); sending the start again in ${wait / 1000} s with the same ${same}, until a run ends and frees a slot.\n`
-          : `The server has not started the run yet (${started.response.status} ${reasonOf(started.bytes)}); sending the start again in ${wait / 1000} s with the same ${same}.\n`);
-        slotted = slot && timeout === undefined;
-        await pause(wait);
-        continue;
-      }
-      const code = client.refused(started.response, started.bytes);
-      const runId = namedRunOf(started.bytes);
-      const named = runId === undefined ? "" : ` The server named its run ${runId}: wait for it with \`agentrun runs wait ${runId}\`.`;
-      io.stderr.write(`The server still had not started the run after ${Math.round((Date.now() - began) / 1000)} s (${tries} tries); the run may already be running: ${again}${named}\n`);
-      return code;
+      const until = slot && timeout === undefined ? Infinity : deadline;
+      const over = () => {
+        const code = client.refused(started.response, started.bytes);
+        const runId = namedRunOf(started.bytes);
+        const named = runId === undefined ? "" : ` The server named its run ${runId}: wait for it with \`agentrun runs wait ${runId}\`.`;
+        io.stderr.write(`The server still had not started the run after ${Math.round((Date.now() - began) / 1000)} s (${tries} tries); the run may already be running: ${again}${named}\n`);
+        return code;
+      };
+      if (Date.now() + wait >= until) return over();
+      io.stderr.write(slot
+        ? `At the concurrency limit (${limitOf(started.bytes)}); sending the start again in ${wait / 1000} s with the same ${same}, until a run ends and frees a slot.\n`
+        : `The server has not started the run yet (${started.response.status} ${reasonOf(started.bytes)}); sending the start again in ${wait / 1000} s with the same ${same}.\n`);
+      slotted = slot && timeout === undefined;
+      await pause(wait);
+      if (Date.now() >= until) return over();
+      continue;
     }
     if (started.code !== undefined) {
       if (key !== undefined) io.stderr.write(`${keyLine(key)}\n`);
