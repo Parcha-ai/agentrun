@@ -1982,8 +1982,9 @@ export function startRunner(options: RunnerOptions): Runner {
       if (end.state === "interrupted") emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: shutdown.closed && !closedItself ? "drain" : "interrupted" });
       if (isFinalRunState(end.state)) await announceEnd(claim, end.state === "failed" ? causeOfEnd(end) : undefined, held.asked());
     } catch (error) {
-      // Another runner took the run while this one's loop was ending: a renewal's refusal is not read then (loseClaim), so
-      // the loss is said here, once. Only said: the claim that took the run over keeps what it read of this one's attempt.
+      // The claim was lost while its loop was ending: its lease ran out, whether or not another runner has the run by now.
+      // A renewal's refusal is not read then (loseClaim), so the loss is said here, once, and only said: the next claim
+      // reads this one's attempt as before.
       const { lost, landed: over } = held.fence.state;
       if (isFenced(error) && !lost && !over && !endedItself && !shutdown.closed) emit({ type: "claim-lost", runId: claim.runId, epoch: claim.epoch, why: "fenced" });
       emit({ type: "error", runId: claim.runId, step: isFenced(error) ? "release (fenced)" : "release", message: message(error) });

@@ -579,6 +579,19 @@ for (const [how, ends] of [["interrupted", (one) => one.end({ state: "interrupte
   });
 }
 
+test("a run nobody took over yet, its lease run out as its loop ended: the lost claim is said once, and the next claim takes the run", async (t) => {
+  const one = await endingLate(t);
+  await one.late();
+  one.end({ state: "interrupted" });
+  await one.over();
+  assert.deepEqual(lost(one.events).map(({ epoch, why }) => ({ epoch, why })), [{ epoch: 1, why: "fenced" }]);
+  await one.take();
+  one.held.open();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(lost(one.events).length, 1);
+  assert.equal((await one.server.runs.get("run-1")).runner, "runner-b");
+});
+
 test("a run whose own end landed and a message opened again, its release refused after it: no lost claim is said", async (t) => {
   const one = await endingLate(t);
   await one.raw.runs.update(one.claim, { state: "ended", summary: "done" });
