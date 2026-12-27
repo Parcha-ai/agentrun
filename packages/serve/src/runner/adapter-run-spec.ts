@@ -1206,6 +1206,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     ...(route.local ? { local: true } : {}),
     redact: cut,
   }, {
+    runId: claim.runId,
     // Read when the session opens (pi.ts), so the browser's extension pushed by bindNonHandTools below is in it.
     extensions: native,
     tools: piTools,
