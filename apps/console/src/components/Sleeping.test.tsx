@@ -14,7 +14,7 @@ import type { Wake } from "@/lib/wake";
 let root: ReturnType<typeof createRoot> | undefined;
 afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.innerHTML = ""; vi.useRealTimers(); });
 
-const AT = "2026-11-18T06:02:03Z";
+const AT = "2036-11-18T06:02:03Z";
 const WAKE: Wake = { trigger_id: "t1", why: "Check that the old link is refused", at: AT };
 const base: Run = {
   sha: null, updated_at: "2026-11-18T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" }, learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
@@ -37,6 +37,11 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
   });
   it("one that waits for its pull request names no time", () => {
     expect(shown(run({ wake: { ...WAKE, at: null } }))).toContain("Until its pull request changes: Check that the old link is refused");
+  });
+  it("once its time has come it says that it wakes now, never a time that is past", () => {
+    const text = shown(run({ wake: { ...WAKE, at: "2026-11-18T06:02:03Z" } }));
+    expect(text).toContain("Waking now: Check that the old link is refused");
+    expect(text).not.toContain("Until ");
   });
   it("a run that needs a person says that, not Sleeping", () => {
     const text = shown(run({ wake: WAKE, review: REVIEW }));

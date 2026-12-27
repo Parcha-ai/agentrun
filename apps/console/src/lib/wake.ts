@@ -10,5 +10,6 @@ export type Wake = { trigger_id: string; why: string; at: string | null };
 export const wakeOf = (run: Pick<Run, "status"> & { review?: unknown; wake?: Wake | null }): Wake | null =>
   run.status === "completed" && !run.review ? run.wake ?? null : null;
 
-/** Until when it sleeps, and why. */
-export const sleepWords = (wake: Wake) => `Until ${wake.at === null ? "its pull request changes" : when(wake.at)}: ${wake.why}`;
+/** Until when it sleeps, and why. A time that has come (an event sets its own) says that the run wakes now. */
+export const sleepWords = ({ at, why }: Wake) =>
+  `${at === null ? "Until its pull request changes" : Date.parse(at) <= Date.now() ? "Waking now" : `Until ${when(at)}`}: ${why}`;
