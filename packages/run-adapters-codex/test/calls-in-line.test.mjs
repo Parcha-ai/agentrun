@@ -22,7 +22,7 @@ after(() => rmSync(ROOT, { recursive: true, force: true }));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** A session whose first answer asks `do` once per entry of `calls`, on the stand-in. `during(name, claim)`: what a call does. */
-function line(t, calls, lagMs, { during = async () => {}, next = [] } = {}) {
+function line(t, calls, lagMs, { during = async () => {}, next = [], replay = 'never', gate = async () => 'allow' } = {}) {
   const dir = mkdtempSync(join(ROOT, 't-'));
   const file = join(dir, 'script.json');
   writeFileSync(file, JSON.stringify([`together ${JSON.stringify(calls.map(({ name, ...one }) => ({ tool: 'do', ...one, args: { name } })))}`, ...next]));
@@ -36,8 +36,8 @@ function line(t, calls, lagMs, { during = async () => {}, next = [] } = {}) {
   const w = { ran: [], store: memorySessionStore(), claims: 0 };
   w.open = async ({ signal = new AbortController().signal, writer = (one) => one } = {}) => {
     const claim = (w.claims += 1);
-    const tool = { name: 'do', description: 'Do it.', inputSchema: { type: 'object', properties: { name: { type: 'string' } } }, replay: 'never', call: async ({ name }) => { w.ran.push(`${claim}:${name}`); await during(name, claim); return { text: `did ${name}` }; } };
-    const session = await adapter.open({ key: 's1', label: 'root', system: [], tools: [tool], context: 'fresh' }, { writer: writer(await w.store.open('s1')), models: { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} }, signal, onEvent: () => {}, gate: async () => 'allow' });
+    const tool = { name: 'do', description: 'Do it.', inputSchema: { type: 'object', properties: { name: { type: 'string' } } }, replay, call: async ({ name }) => { w.ran.push(`${claim}:${name}`); await during(name, claim); return { text: `did ${name}` }; } };
+    const session = await adapter.open({ key: 's1', label: 'root', system: [], tools: [tool], context: 'fresh' }, { writer: writer(await w.store.open('s1')), models: { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} }, signal, onEvent: () => {}, ...(gate ? { gate } : {}) });
     t.after(() => session.close());
     return session;
   };
@@ -62,6 +62,14 @@ for (const [what, calls, ran] of [
   await session.send('go');
   assert.equal((await session.turnEnd()).status, 'completed');
   assert.deepEqual(w.ran, ran);
+});
+
+test("calls that need no look at the log first (they may run again, and no host asks about them) run in the model's order too", { timeout: 60_000 }, async (t) => {
+  const w = line(t, [{ name: 'one', at: 60 }, { name: 'two', at: 0 }], 0, { replay: 'safe', gate: false });
+  const session = await w.open();
+  await session.send('go');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  assert.deepEqual(w.ran, ['1:one', '1:two']);
 });
 
 test('an earlier call that comes after the bound: the later one has gone in, and each runs once', { timeout: 60_000 }, async (t) => {
