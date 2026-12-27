@@ -8,6 +8,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { raw } from "./store-target.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
@@ -190,7 +191,6 @@ for (const [kind, order] of [["stop", "close, then the signal"], ["stop", "the s
 // $0.50: the end at the close books the cut request once, at its hold, and keeps the run's booking as its cost
 // (runner.ts bookedOf), as every end with no loop does. No next claim runs to book it, and a cost an earlier end left on
 // the row (a run reopened by a follow-up) is never its final cost.
-const { commitWrites } = await import("@earendil-works/pi-durable/testing");
 const HARNESS_SESSION = "harness";
 /** Appends, under the claim that holds `journal`, a request answered at `usd` for each of `answered`, then one sent and
  *  never answered, held at `heldUsd`: the run's conversations and its session first, when `fresh`. */
