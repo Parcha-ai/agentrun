@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test as nodeTest } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { fakeRecipe, openSession, scratch, streamRecords, until } from './helpers.mjs';
+import { fakeEvents, fakeRecipe, openSession, scratch, streamRecords, until } from './helpers.mjs';
 
 const test = (name, fn) => nodeTest(name, { timeout: 60_000 }, fn);
 
@@ -32,5 +32,8 @@ for (const after of ['the next message', 'a start of its own']) {
       await second.session.turnEnd();
     }
     assert.deepEqual(ran, []);
+    const told = fakeEvents(recipe).filter((one) => one.type === 'prompt').at(-1).text.join('\n');
+    assert.equal(told.split('not run: the turn was stopped before this call ran').length - 1, 1, `the agent is told so once: ${told}`);
+    assert.match(told, /- write\(\{\}\), call \S+: stopped with the turn\. Its answer:/);
   });
 }
