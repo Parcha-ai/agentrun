@@ -82,6 +82,10 @@ export function removeAtEnd(dir) {
 /** The environment the tests run in, with nothing of DROPPED in it. */
 export const keptEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !DROPPED.includes(key)));
 
+/** A cache folder in `dir` whose path has 90 characters, or more where `dir` is that long itself: a Unix socket in a
+ *  command's own folder there has a path longer than a system takes, wherever this machine's temp folder is. */
+export const longCache = (dir) => join(dir, "c".repeat(Math.max(89 - dir.length, 20)));
+
 /** A scratch directory (agentrun-NAME-*, removed at the file's end) as HOME and its .config, in keptEnv with no boxes:
  *  `{dir, env}`. */
 export function scratch(name) {
