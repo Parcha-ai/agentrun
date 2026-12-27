@@ -1876,12 +1876,13 @@ export function startRunner(options: RunnerOptions): Runner {
       clearTimeout(waited);
     }
     advance(held.fence, { type: "seal" });
+    // The loop's own final end, which gives the claim up: a refusal after it is expected.
+    const endedItself = !threw && isFinalRunState(end.state);
     try {
       if (shutdown.killed) return;
       // A loop that came back with a final end wrote it: its end commit landed, and a write that makes the run final is its
       // release (the store's rule). A renew answered Fenced after that commit is expected, never a lost claim: the end goes
       // on as any end does, made durable (a flush) before the runner says released. Any other lost claim writes nothing.
-      const endedItself = !threw && isFinalRunState(end.state);
       if (held.fence.state.lost && !endedItself) return;
       // A parked run brought back (a raise, an approval) whose loop threw before it could start stays parked: its waking
       // row keeps one more try, and the run is claimable again after a backoff; after the last try that row is refused
@@ -1981,6 +1982,11 @@ export function startRunner(options: RunnerOptions): Runner {
       if (end.state === "interrupted") emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: shutdown.closed && !closedItself ? "drain" : "interrupted" });
       if (isFinalRunState(end.state)) await announceEnd(claim, end.state === "failed" ? causeOfEnd(end) : undefined, held.asked());
     } catch (error) {
+      // The claim was lost while its loop was ending: its lease ran out, whether or not another runner has the run by now.
+      // A renewal's refusal is not read then (loseClaim), so the loss is said here, once, and only said: the next claim
+      // reads this one's attempt as before.
+      const { lost, landed: over } = held.fence.state;
+      if (isFenced(error) && !lost && !over && !endedItself && !shutdown.closed) emit({ type: "claim-lost", runId: claim.runId, epoch: claim.epoch, why: "fenced" });
       emit({ type: "error", runId: claim.runId, step: isFenced(error) ? "release (fenced)" : "release", message: message(error) });
     } finally {
       // Only its own entry: a run this runner lost and claimed again holds a new one under the same id. Its own keys go

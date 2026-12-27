@@ -42,6 +42,10 @@ export function endedReason(state: FinalRunState): string {
  *  and the person may send it again. */
 export const WITHDRAWN_BY_STOP = "the run was stopped before this message was taken, so it did not run: send it again";
 
+/** How the server's message for a run's own wake opens: the first sentence of run-wakes.ts WAKE_WORDS, which a run's process
+ *  can't import here. */
+export const WAKE_OPENS = "You are awake again because of a wake you set yourself. ";
+
 /** Why a person's message is refused by a stop that came as the message was being sent (its intent mark is on the root, its
  *  row still untaken): the tool may already have it, so it is never run a second time. */
 export const STOPPED_WHILE_SENDING = "the run was stopped as this message was being sent: it may have started, send it again if you still want it";
@@ -1412,8 +1416,9 @@ export interface Triggers {
    *  final or gone; any other never while an earlier event of its conversation is due (ahead); one waiting behind such an
    *  event (waits_on names a firing that holds no room) once none is; any other, waiting for its trigger's room, once
    *  fewer of what holds that room (roomTaken) than its max_active_runs, or no max_active_runs (cleared while the firing
-   *  waited: the engine's own check decides). One read for all of them. */
-  waiting(now: number): Promise<(FiringRow & { readonly free: boolean })[]>;
+   *  waited: the engine's own check decides). `parked`: it waits for the turn of a run that no runner works on now, one
+   *  that waits for a person. One read for all of them. */
+  waiting(now: number): Promise<(FiringRow & { readonly free: boolean; readonly parked: boolean })[]>;
   /** The newest due firing of the trigger recorded before firing `key` that is an event of the same conversation (its
    *  attrs' `conversation`): an earlier event not answered yet, which `key`'s is handed after (triggers.ts drive). One
    *  read; undefined when there is none, or `key` names no conversation. */

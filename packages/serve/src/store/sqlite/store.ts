@@ -1837,7 +1837,7 @@ class SqliteStore implements Store, LeaseStore {
       // started nor taken by the host with no run) is free once no earlier event of its conversation is due; any other
       // waiter once its trigger has room, and never while an earlier event of its conversation is due.
       waiting: async (clockNow) =>
-        (await db.all<FiringRecord & { free: number | boolean }>(
+        (await db.all<FiringRecord & { free: number | boolean; parked: number | boolean }>(
           `SELECT ${FIRING_COLUMNS.split(", ").map((c) => `f.${c}`).join(", ")},
              (NOT EXISTS (SELECT 1 FROM trigger_firings e WHERE ${earlierInConversation("e", "f", d)})
                AND CASE WHEN substr(f.waits_on, 1, 5) = 'turn:' THEN NOT EXISTS (SELECT 1 FROM runs w WHERE w.id = substr(f.waits_on, 6) AND w.state NOT IN (${FINAL_SQL}))
@@ -1845,12 +1845,13 @@ class SqliteStore implements Store, LeaseStore {
                        AND (h.status = 'started' OR (h.status = 'sent' AND h.run_id IS NULL))))
                  OR t.max_active_runs IS NULL OR (SELECT COUNT(*) FROM runs r WHERE ${roomRun("r", "f.trigger_id")})
                    + (SELECT COUNT(*) FROM trigger_firings s WHERE s.trigger_id = f.trigger_id AND ${holdsRoom("s")})
-                   + (SELECT COUNT(DISTINCT s.run_id) FROM trigger_firings s WHERE s.trigger_id = f.trigger_id AND ${reopensRun("s")}) < t.max_active_runs) END) AS free
+                   + (SELECT COUNT(DISTINCT s.run_id) FROM trigger_firings s WHERE s.trigger_id = f.trigger_id AND ${reopensRun("s")}) < t.max_active_runs) END) AS free,
+             (substr(f.waits_on, 1, 5) = 'turn:' AND EXISTS (SELECT 1 FROM runs p WHERE p.id = substr(f.waits_on, 6) AND p.state = 'parked')) AS parked
            FROM trigger_firings f JOIN triggers t ON t.id = f.trigger_id
            WHERE f.status = 'due' AND f.waits_on IS NOT NULL ORDER BY f.at, f.${d.firingOrder}`,
           clockNow, clockNow,
         // A comparison reads 1 on SQLite and true on Postgres.
-        )).map((r) => ({ ...firingOf(r), free: r.free === 1 || r.free === true })),
+        )).map((r) => ({ ...firingOf(r), free: r.free === 1 || r.free === true, parked: r.parked === 1 || r.parked === true })),
       ahead: async (triggerId, key) =>
         (await db.get<{ key: string }>(
           `SELECT e.key FROM trigger_firings f JOIN trigger_firings e ON ${earlierInConversation("e", "f", d)}
