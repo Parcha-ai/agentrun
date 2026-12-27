@@ -3174,6 +3174,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     upstream: (kind) => (kind === "composio" ? composioTriggers : undefined),
     ...(options.launchHook ? { launchHook: options.launchHook } : {}),
     ...(runWakes(env) ? { wakes: true } : {}),
+    runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
     // API-only, a firing with no hook to go to fails, never started on this server's keys (triggers.ts HOOKLESS).
     ...(options.apiOnly === true ? { hostOnly: true, ...(embeddedGrant ? { embeddedGrant } : {}) } : {}),
   });

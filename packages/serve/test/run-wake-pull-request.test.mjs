@@ -25,7 +25,7 @@ const closed = (merged = true) => ({ ...base, action: "closed", number: PULL, pu
 const pushed = (sha) => ({ ...base, action: "synchronize", number: PULL, pull_request: pull({ head: { sha } }) });
 
 /** A server with GitHub connected, each run in a process of its own as the CLI's are, and a run asleep until something happens on its pull request. */
-async function waiting(t, { hold } = {}) {
+async function waiting(t, { hold, until: last } = {}) {
   withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
   await serverStoreOnTarget();
   const clock = fakeClock(new Date().toISOString());
@@ -33,13 +33,14 @@ async function waiting(t, { hold } = {}) {
   await connect(server);
   const { webhook_secret: webhookSecret } = server.github.app;
   const { api } = server;
-  const words = `Calls ${JSON.stringify([["wake", { action: "set", reason: "Mend what the review asks.", pull_request: { repository: REPO, number: PULL } }]])}${hold ? `\nHold until ${hold}.` : ""}`;
+  const words = `Calls ${JSON.stringify([["wake", { action: "set", reason: "Mend what the review asks.", pull_request: { repository: REPO, number: PULL }, ...(last ? { until: last } : {}) }]])}${hold ? `\nHold until ${hold}.` : ""}`;
   const made = await api("POST", "/agents", agent("mender", { instructions: words, tools: ["wake"] }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const run = (await api("POST", "/agents/mender/runs", { input: { content: words }, max_cost_usd: 1 })).body.run_id;
   const wake = await until(async () => (await api("GET", "/triggers")).body.triggers.find((one) => one.target.run_id === run), 30_000, "the wake is set");
   if (!hold) await follow(api, run, ["completed"], { deadlineMs: 60_000 });
-  const send = async (event, payload) => (await deliver(server.baseUrl, webhookSecret, event, payload)).body;
+  const answer = (event, payload) => deliver(server.baseUrl, webhookSecret, event, payload);
+  const send = async (event, payload) => (await answer(event, payload)).body;
   const settle = async () => {
     await until(() => clock.timer !== null, 30_000, "the timer is armed"); // A look under way would miss it.
     clock.to(new Date(clock.now() + 31_000).toISOString());
@@ -50,7 +51,7 @@ async function waiting(t, { hold } = {}) {
     await sleep(1_000);
     assert.equal((await told(n)).length, n, "nobody was woken");
   };
-  return { slug: server.github.app.slug, api, store: server.store, run, wake, send, settle, told, quiet, read: async () => (await api("GET", `/runs/${run}`)).body };
+  return { slug: server.github.app.slug, api, store: server.store, clock, run, wake, answer, send, settle, told, quiet, read: async () => (await api("GET", `/runs/${run}`)).body };
 }
 
 test("a review wakes the run with names and links alone, and it sleeps on; the merge is the last it hears", { timeout: 180_000 }, async (t) => {
@@ -124,6 +125,34 @@ test("what happens while the run works is told once its turn is over, in one mes
   assert.match(got[1], /^Check "unit" ended failure/m);
   await sleep(1_500);
   assert.equal((await told(2)).length, 2);
+});
+
+test("after its last time a wake hears nothing more, a push neither; what came before it is told once", { timeout: 180_000 }, async (t) => {
+  const hold = join(await scratch(t), "go");
+  const last = new Date(Date.now() + 600_000).toISOString();
+  const { api, clock, run, wake, answer, settle, told, read } = await waiting(t, { hold, until: last });
+  const before = await answer("check_run", check("unit"));
+  assert.equal(before.body.firings.length, 1);
+  await until(() => clock.timer !== null, 30_000, "the timer is armed");
+  clock.to(last);
+  const waits = async () => (await api("GET", `/triggers/${wake.id}/firings`)).body.firings.map((one) => [one.key, one.status]);
+  // At its last time already, and after it: a review, a push that would take the check back, the close.
+  for (const [event, payload] of [["pull_request_review", review()], ["pull_request", pushed(NEWER)], ["pull_request", closed()]]) {
+    const after = await answer(event, payload);
+    assert.deepEqual([after.status, after.body.firings.length], [before.status, 1], `GitHub is answered as before: ${JSON.stringify(after.body)}`);
+    assert.deepEqual(await waits(), [[before.body.firings[0].key, "due"]], `${event} changes nothing`);
+  }
+  assert.equal((await read()).status, "working");
+  await writeFile(hold, "");
+  await told(1);
+  await settle();
+  const got = await told(2);
+  assert.match(got[1], /^Check "unit" ended failure/m);
+  assert.doesNotMatch(got[1], /A review:|The pull request was/);
+  await settle();
+  await sleep(1_500);
+  assert.equal((await told(2)).length, 2, "told once");
+  assert.equal((await api("GET", `/runs/${run}`)).body.wake, undefined);
 });
 
 test("a run on a server with no GitHub App is told so, and no body can name a pull request", { timeout: 120_000 }, async (t) => {

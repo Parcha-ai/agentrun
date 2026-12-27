@@ -28,14 +28,14 @@ async function server(t, options = {}) {
   withEnv(t, ON);
   await serverStoreOnTarget();
   const clock = fakeClock(new Date().toISOString());
-  const { api } = await serve(t, { triggerClock: clock, faux: FAUX_WAKE, harnessTable: fauxTable(FAUX_WAKE), childRuns: {}, ...options });
+  const { api, store } = await serve(t, { triggerClock: clock, faux: FAUX_WAKE, harnessTable: fauxTable(FAUX_WAKE), childRuns: {}, ...options });
   // A run's wake is set by its runner, on the machine's clock: time goes on from there, however long the run took to start,
   // and only once the timer is armed, since a look under way would miss it.
   const on = async (seconds) => {
     await until(() => clock.timer !== null, 30_000, "the timer is armed");
     clock.to(new Date(Math.max(clock.now(), Date.now()) + seconds * 1000).toISOString());
   };
-  return { api, clock, on };
+  return { api, store, clock, on };
 }
 /** A run of a new agent `id` that made `calls` and went to sleep, by its id. */
 async function asleep(api, id, calls, { harness, hold, cap = 1 } = {}) {
@@ -207,6 +207,117 @@ test("a server killed while the run sleeps wakes it once when it is back", { tim
   const third = await processOn(t, data, [CLI, "--data", data, "--port", "0", "--faux", FAUX_WAKE]);
   await sleep(2_000);
   assert.equal((await messages(third.api, run, 2)).length, 2, "nothing fired again");
+});
+
+test("a wake's reason is cut on every read", { timeout: 120_000 }, async (t) => {
+  const held = "made-up-held-value-0123456789abcdef";
+  withEnv(t, { PARALLEL_API_KEY: held });
+  const { api, store } = await server(t);
+  const run = await asleep(api, "sleeper", [setIn(3600)]);
+  const [{ id }] = await wakesOf(api, run);
+  // As a run that came by the value in its work writes it: what the store keeps is the run's own words.
+  const { target } = await store.triggers.get(id);
+  await store.triggers.update(id, { target: { ...target, wake: { ...target.wake, reason: `Look with ${held} at the page.` } } });
+  assert.ok((await store.triggers.get(id)).target.wake.reason.includes(held));
+  const reads = {
+    "GET /triggers": () => api("GET", "/triggers"),
+    "GET /triggers/{id}": () => api("GET", `/triggers/${id}`),
+    "PATCH /triggers/{id}": () => api("PATCH", `/triggers/${id}`, { name: "renamed" }),
+    "PATCH /triggers/{id}, off": () => api("PATCH", `/triggers/${id}`, { enabled: false }),
+    "GET /runs/{id}": () => api("GET", `/runs/${run}`),
+    "GET /agents/{id}/runs": () => api("GET", "/agents/sleeper/runs"),
+    "GET /runs": () => api("GET", "/runs"),
+    "GET /agents/{id}/package": () => api("GET", "/agents/sleeper/package"),
+    "GET /triggers/{id}/firings": () => api("GET", `/triggers/${id}/firings`),
+  };
+  for (const [name, read] of Object.entries(reads)) {
+    const { status, body } = await read();
+    assert.equal(status, 200, `${name}: ${JSON.stringify(body)}`);
+    assert.equal(JSON.stringify(body).includes(held), false, `${name} shows it`);
+  }
+  assert.match((await api("GET", `/triggers/${id}`)).body.target.wake.reason, /^Look with \S+ at the page\.$/, "the rest of it stands");
+});
+
+test("a wake whose run can't be read back shows no reason, and hides no other trigger", async (t) => {
+  const { Triggers } = await import("../dist/triggers.js");
+  const { wakeTarget } = await import("../dist/run-wakes.js");
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "agent-1", name: "A" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look." } });
+  const cuts = { fine: async () => ({ values: ["held-value"] }), unreadable: async () => "unreadable", failing: async () => { throw new Error("not read yet"); } };
+  for (const runId of Object.keys(cuts)) {
+    await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" });
+    const at = new Date(Date.now() + 3_600_000);
+    await store.triggers.create({ id: `trg-${runId}`, agentId: "agent-1", name: runId, enabled: true, source: { kind: "schedule", at: at.toISOString() }, target: wakeTarget(runId, { by: "run", reason: "Look with held-value.", until: at.toISOString() }), nextAt: at.getTime(), catchupWindowS: null });
+  }
+  const engine = new Triggers({ store, clock: fakeClock(new Date().toISOString()), wakes: true, runCut: (runId) => cuts[runId](), settings: () => undefined, targetIssues: async () => [], say: () => {} });
+  t.after(() => engine.close());
+  const withheld = "Its reason is withheld: this server can't read back a sign-in the run was handed.";
+  const want = { fine: "Look with [redacted].", unreadable: withheld, failing: withheld };
+  const { triggers } = await engine.list();
+  assert.deepEqual(Object.fromEntries(triggers.map((one) => [one.target.run_id, one.target.wake.reason])), want);
+  for (const runId of Object.keys(cuts)) assert.equal((await engine.get(`trg-${runId}`)).target.wake.reason, want[runId]);
+});
+
+/** wakeCall for run `run-1` of a new store that has a GitHub App connected, at the time `clock.now` says. */
+async function caller(t, clock) {
+  const { wakeCall } = await import("../dist/runner/wake-rows.js");
+  const { GITHUB_FIELDS } = await import("../dist/github.js");
+  const { store } = await storeOn(t, { clock });
+  await store.agents.create({ id: "agent-1", name: "A" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look." } });
+  for (const id of ["run-1", "run-2"]) await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" });
+  const rows = { triggers: store.triggers, runs: store.runs, commands: (...args) => store.commands(...args), triggerSettings: { get: async () => [{ field: GITHUB_FIELDS.webhookSecret }] } };
+  let calls = 0;
+  const set = async (args, runId = "run-1") => {
+    const { output, isError } = await wakeCall(rows, { runId, agentId: "agent-1", capped: true }, { action: "set", reason: "Look.", ...args }, `call-${++calls}`, clock.now);
+    const text = output.map((one) => one.text).join("");
+    return isError ? { refused: text } : JSON.parse(text);
+  };
+  return { store, set };
+}
+const pullOf = (number, repository = "acme/widgets") => ({ pull_request: { repository, number } });
+
+test("a wake for a pull request stands beside a timer, set before it or after, and beside another's; the same one twice is refused", async (t) => {
+  const { set } = await caller(t, { now: Date.parse("2026-12-01T12:00:00Z") });
+  assert.equal((await set({ in_s: 3600 })).wakes?.length, 1);
+  assert.equal((await set(pullOf(12))).wakes?.length, 2, "after a timer");
+  assert.equal((await set(pullOf(13))).wakes?.length, 3, "another pull request");
+  assert.equal((await set(pullOf(12, "acme/gadgets"))).wakes?.length, 4, "the same number elsewhere");
+  assert.match((await set(pullOf(12))).refused, /a wake for this pull request already/);
+  assert.match((await set(pullOf(12, "Acme/Widgets"))).refused, /a wake for this pull request already/);
+  assert.equal((await set(pullOf(12), "run-2")).wakes?.length, 1, "another run's");
+  assert.equal((await set({ every_s: 3600 }, "run-2")).wakes?.length, 2, "before a timer");
+});
+
+test("a repeating wake first comes 60 s from now or later, at the time the run is told; its later times keep their grid", async (t) => {
+  const clock = { now: 0 };
+  const { store, set } = await caller(t, clock);
+  const { schedule } = await import("../dist/trigger-schedule.js");
+  for (const [now, args, first, second, runId] of [
+    ["2026-12-01T12:00:59Z", { cron: "* * * * *" }, "2026-12-01T12:02:00.000Z", "2026-12-01T12:03:00.000Z"],
+    ["2026-12-01T12:00:00Z", { cron: "* * * * *" }, "2026-12-01T12:01:00.000Z", "2026-12-01T12:02:00.000Z"],
+    ["2026-12-01T12:00:00.001Z", { cron: "* * * * *" }, "2026-12-01T12:02:00.000Z", "2026-12-01T12:03:00.000Z"],
+    ["2026-12-01T12:00:00.900Z", { every_s: 60 }, "2026-12-01T12:01:01.000Z", "2026-12-01T12:02:01.000Z"],
+    ["2026-12-01T12:00:00Z", { every_s: 60 }, "2026-12-01T12:01:00.000Z", "2026-12-01T12:02:00.000Z"],
+    ["2026-12-01T12:00:59.500Z", { every_s: 3600 }, "2026-12-01T13:01:00.000Z", "2026-12-01T14:01:00.000Z", "run-2"],
+  ]) {
+    clock.now = Date.parse(now);
+    const made = await set(args, runId);
+    const told = made.wakes?.find((one) => one.id === made.set)?.next_at;
+    const kept = await store.triggers.get(made.set);
+    assert.deepEqual([told, new Date(kept.nextAt).toISOString()], [first, first], `${now} ${JSON.stringify(args)}: ${JSON.stringify(made)}`);
+    assert.equal(new Date(schedule.clock(kept.source).next(kept.nextAt)).toISOString(), second, `${now} ${JSON.stringify(args)}, its second time`);
+  }
+  clock.now = Date.parse("2026-12-01T12:00:59Z");
+  assert.match((await set({ cron: "* * * * *", until: "2026-12-01T12:01:59.500Z" }, "run-2")).refused, /never come before until/, "its first time moved past until");
+});
+
+test("a last time 60 s from now or sooner is refused, for a pull request too; a second later is taken", async (t) => {
+  const { store, set } = await caller(t, { now: Date.parse("2026-12-01T12:00:00Z") });
+  for (const args of [{ every_s: 60 }, { cron: "* * * * *" }, pullOf(12)]) {
+    for (const until of ["2026-12-01T11:00:00Z", "2026-12-01T12:00:30Z", "2026-12-01T12:01:00Z"]) assert.match((await set({ ...args, until })).refused ?? "", /until is more than 60 s from now/, `${JSON.stringify(args)} ${until}`);
+  }
+  assert.deepEqual(await store.triggers.list("agent-1"), [], "nothing refused was written");
+  for (const args of [{ every_s: 60 }, { cron: "* * * * *" }, pullOf(12)]) assert.ok((await set({ ...args, until: "2026-12-01T12:01:01Z" })).set, JSON.stringify(args));
 });
 
 test("what a run may set: the bounds, the most, no cap, the same call twice, a wake a person took away", async (t) => {

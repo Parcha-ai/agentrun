@@ -13,7 +13,7 @@ import type { Source } from "../trigger-adapter.js";
 import { schedule } from "../trigger-schedule.js";
 import type { Json } from "../validate.js";
 import { WAKE_TOOL } from "../wake-names.js";
-import { pullSource, watchedPull } from "../wake-pull-request.js";
+import { pullSource, type WatchedPull, watchedPull } from "../wake-pull-request.js";
 import { GITHUB_FIELDS, GITHUB_SCOPE } from "../github.js";
 
 const DAY_MS = 86_400_000;
@@ -51,12 +51,14 @@ function timed(args: Record<string, unknown>, now: number, until: number): { sou
     // Up to the next whole second: never sooner than asked.
     body = { kind: "schedule", at: iso(Math.ceil((now + (args.in_s as number) * 1000) / 1000) * 1000) };
   } else if (given === "at") body = { kind: "schedule", at: args.at };
-  else if (given === "every_s") body = { kind: "schedule", every_s: args.every_s, start_at: iso(now) };
+  // From the next whole second, as in_s: its first time is a whole interval away.
+  else if (given === "every_s") body = { kind: "schedule", every_s: args.every_s, start_at: iso(Math.ceil(now / 1000) * 1000) };
   else body = { kind: "schedule", cron: args.cron, ...(args.timezone == null ? {} : { timezone: args.timezone }) };
   const issues: InputIssue[] = [];
   const source: Source | undefined = schedule.parse(body, now, (field, reason_, message) => void issues.push({ field, reason: reason_, message }), issues);
   if (!source || issues.length) return { refused: issues[0]?.message ?? "that is no time a wake can have." };
-  const next = schedule.clock!(source).next(now);
+  // A repeating wake's first time is its first that is far enough from now: a time sooner than that is passed over.
+  const next = schedule.clock!(source).next(repeats ? soonest - 1 : now);
   if (next === null) return { refused: "that time never comes." };
   if (!repeats && next < soonest) return { refused: `a wake comes ${WAKE_MIN_S} s from now or later.` };
   if (!repeats && next > latest) return { refused: `a wake comes at most ${WAKE_DAYS_MAX} days from now.` };
@@ -99,11 +101,13 @@ export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, u
   const latest = now + WAKE_DAYS_MAX * DAY_MS;
   const until = args.until == null ? latest : instant(args.until);
   if (until === undefined) return refuse("until is an ISO date-time with an offset.");
+  if (until <= now + WAKE_MIN_S * 1000) return refuse(`until is more than ${WAKE_MIN_S} s from now.`);
   if (until > latest) return refuse(`until is at most ${WAKE_DAYS_MAX} days from now: ${iso(latest)}.`);
   let source: Source;
   let next: number | null = null;
   if (pull) {
-    if (live.some((row) => JSON.stringify((row.source as Source).pull_request).toLowerCase() === JSON.stringify(pull).toLowerCase())) return refuse("you have a wake for this pull request already: list shows it.");
+    const same = (other: WatchedPull | undefined) => other?.number === pull.number && other.repository.toLowerCase() === pull.repository.toLowerCase();
+    if (live.some((row) => same((row.source as { pull_request?: WatchedPull }).pull_request))) return refuse("you have a wake for this pull request already: list shows it.");
     // An event is matched to a pull request by its repository's name alone, so a run of one workspace among several would
     // hear of any repository the server's App is installed on.
     if ((await store.runs.workspace(run.runId)) != null) return refuse("on this server a run can't wait for a pull request: set a time and look at it then.");

@@ -44,6 +44,8 @@ import { RUN_DELETED } from "./store/trigger-firings.js";
 import { type Handed, handToHost, HookFailed, type HookFiring, type HookMessage, LAUNCH_HOOK_LATE_START_MS, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
 import { API_ONLY_ENV } from "./env-switch.js";
 import { MAX_EVERY_S } from "./trigger-schedule.js";
+import { shownReason } from "./run-wake-view.js";
+import type { RunCut } from "./run-cut.js";
 import { OFF_BY_PERSON, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, wakeToldWith } from "./run-wakes.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { GivenSecret } from "./trigger-signatures.js";
@@ -296,6 +298,8 @@ export type TriggerDeps = {
   /** Runs are woken here (AGENTRUN_RUN_WAKES). Without it a wake stays in the store as it is: its time passes, nothing is
    *  recorded and nothing fires, until a server with it comes. */
   wakes?: true;
+  /** What everything served of a run is cut of (run-cut.ts): a wake's reason is the run's own words (view). */
+  runCut?(runId: string): Promise<RunCut>;
   /** The server serves the run API only (AGENTRUN_API_ONLY=1, api-only.ts): its runs are its backend's to start. With no
    *  launch hook, a firing that would start a run here fails in HOOKLESS words, never started: a trigger kept from before
    *  the hook went (a restart without its settings) never starts a run on this server's own keys. */
@@ -574,7 +578,11 @@ export class Triggers {
   /** Every trigger's view, or only those of the triggers whose agent `keep` takes (a scoped request's: trigger-scope.ts):
    *  no view is built for the rest. */
   async list(keep?: (agentId: string) => boolean) {
-    return { triggers: await Promise.all((await this.all()).filter((t) => !removedWake(t) && (keep === undefined || keep(t.agentId))).map((t) => this.view(t))) };
+    // A run's cut is read once for all its wakes.
+    const cuts = new Map<string, Promise<RunCut>>();
+    const read = this.deps.runCut;
+    const cut = read && ((runId: string) => cuts.get(runId) ?? cuts.set(runId, read(runId)).get(runId)!);
+    return { triggers: await Promise.all((await this.all()).filter((t) => !removedWake(t) && (keep === undefined || keep(t.agentId))).map((t) => this.view(t, cut))) };
   }
 
   async get(id: string) {
@@ -874,13 +882,16 @@ export class Triggers {
 
   /** receive, for a wake that waits for a pull request (wake-pull-request.ts): kept due for WAKE_SETTLE_MS, told with what
    *  else comes by then. A push (`moved`) wakes nobody: a check of an older commit not told yet is dropped with it. A
-   *  closed pull request is the wake's last event. */
+   *  closed pull request is the wake's last event. One that comes once the wake's last time is over is ignored, a push
+   *  too: what came before it and waits is told as it was. */
   private async receiveWake(trigger: Trigger, key: string, payload: string, attrs: Record<string, string> = {}): Promise<{ created: boolean; firing: ReturnType<typeof firingView> | { ok: "duplicate" }; settled?: boolean }> {
     const { id } = trigger;
     const now = this.clock.now();
     const { moved, closed } = attrs;
-    const recorded = await this.record(trigger, { key, by: trigger.source.kind, nominalAt: Math.floor(now / 1000) * 1000, attrs, ...(moved ? { status: "ignored" as const, shown: false } : { status: "due" as const, payload: cut(payload) }) }, { room: !moved });
-    if (moved) {
+    const over = now >= Date.parse(wakeOf(trigger.target)!.until);
+    const recorded = await this.record(trigger, { key, by: trigger.source.kind, nominalAt: Math.floor(now / 1000) * 1000, attrs, ...(moved || over ? { status: "ignored" as const, shown: false } : { status: "due" as const, payload: cut(payload) }) }, { room: !moved && !over });
+    if (over && recorded.created) return { created: true, firing: firingView(recorded.firing), settled: true };
+    if (moved && !over) {
       for (const firing of await this.store.triggers.pending(id)) {
         const head = (firing.attrs as { head?: unknown } | null)?.head;
         if (firing.status === "due" && head !== undefined && head !== moved) await this.store.triggers.settle(id, firing.key, { status: "skipped", reason: WAKE_MOVED });
@@ -2525,8 +2536,10 @@ export class Triggers {
 
   /** A trigger as the API answers it: its fields (openapi.ts TRIGGER), named one by one, with its newest firing; a pushed
    *  source's, where its sender posts (`hook_url`: its own hook, or its source's one hook when its settings are the
-   *  server's). */
-  private async view(trigger: Trigger) {
+   *  server's). A wake's reason is cut as its run's reads are (run-wake-view.ts). */
+  private async view(trigger: Trigger, cut = this.deps.runCut) {
+    const wake = wakeOf(trigger.target);
+    const target = wake && trigger.target.kind === "message_run" ? { ...trigger.target, wake: { ...wake, reason: await shownReason(wake.reason, trigger.target.run_id, cut) } } : trigger.target;
     const [last] = await this.store.triggers.firings(trigger.id);
     const adapter = adapterIn(this.adapters, trigger.source.kind);
     const hook = adapter?.push ? `/v2/hooks/${adapter.hookOf?.(trigger.source) ?? (adapter.settings?.scope === "server" ? adapter.id : trigger.id)}` : undefined;
@@ -2535,7 +2548,7 @@ export class Triggers {
     return {
       ...(hook ? { hook_url: `${this.deps.publicUrl ?? ""}${hook}` } : {}),
       ...(adapter?.poll ? { last_check: check ? { at: check.at, ok: check.ok, message: check.message } : null } : {}),
-      id: trigger.id, name: trigger.name, enabled: trigger.enabled, source: adapter?.shown ? adapter.shown(trigger.source) : trigger.source, target: trigger.target, catchup_window_s: trigger.catchupWindowS ?? CATCHUP_WINDOW_S,
+      id: trigger.id, name: trigger.name, enabled: trigger.enabled, source: adapter?.shown ? adapter.shown(trigger.source) : trigger.source, target, catchup_window_s: trigger.catchupWindowS ?? CATCHUP_WINDOW_S,
       max_active_runs: trigger.maxActiveRuns ?? null, failures_in_a_row: trigger.failuresInARow, disabled: trigger.disabled ?? null, next_at: trigger.nextAt === null ? null : iso(trigger.nextAt), last_run_id: trigger.lastRunId,
       created_at: iso(trigger.createdAt), updated_at: iso(trigger.updatedAt), last_firing: last ? firingView(last) : null,
     };

@@ -8,8 +8,15 @@ import { wakeOf } from "./run-wakes.js";
 import type { Store } from "./store/index.js";
 
 export type NextWake = { trigger_id: string; why: string; /** When it comes; null for one that waits on an event. */ at: string | null };
-/** What its reason reads as while this server can't read back what to cut from it. */
+/** What a wake's reason reads as while this server can't read back what to cut from it. */
 const WHY_WITHHELD = "Its reason is withheld: this server can't read back a sign-in the run was handed.";
+
+/** The reason of a wake of run `runId` as any read shows it: cut as everything served of that run is, or withheld while
+ *  what to cut can't be read back. Never a refusal: one wake that can't be read hides no other. */
+export async function shownReason(reason: string, runId: string, cut: ((runId: string) => Promise<RunCut>) | undefined): Promise<string> {
+  const read = await cut?.(runId).catch(() => "unreadable" as const);
+  return read === undefined || read === "unreadable" ? WHY_WITHHELD : redacted(reason, read.values);
+}
 
 type Shown = { readonly run_id?: unknown; readonly agent_id?: unknown; readonly status?: unknown; readonly archived_at?: unknown };
 /** `wake` of each of `runs` that is completed and has one still to come, by run id: the soonest by time, else one that waits
@@ -35,8 +42,7 @@ export async function nextWakes(store: Pick<Store, "triggers">, runs: readonly J
     if (!soonest.has(runId) || at < soonest.get(runId)!.at) soonest.set(runId, { id: row.id, why: wakeOf(row.target)!.reason, at });
   }
   for (const [runId, { id, why, at }] of soonest) {
-    const read = await cut(runId);
-    next.set(runId, { trigger_id: id, why: read === "unreadable" ? WHY_WITHHELD : redacted(why, read.values), at: at === Infinity ? null : new Date(at).toISOString() });
+    next.set(runId, { trigger_id: id, why: await shownReason(why, runId, cut), at: at === Infinity ? null : new Date(at).toISOString() });
   }
   return next;
 }
