@@ -114,7 +114,9 @@ test("what happens while the run works is told once its turn is over, in one mes
   await told(1);
   settle(); // The server looks again at what waits for a turn, by the triggers' clock.
   const got = await told(2);
-  assert.match(got[1], /A review: ada[\s\S]*Check "unit"/);
+  // Both came within one second: which stands first is not said.
+  assert.match(got[1], /^A review: ada asked for changes/m);
+  assert.match(got[1], /^Check "unit" ended failure/m);
   await sleep(1_500);
   assert.equal((await told(2)).length, 2);
 });
