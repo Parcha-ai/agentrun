@@ -55,8 +55,8 @@ export async function listingKeepOf(store: Store, run: RunRow, deps: ViewDeps): 
 }
 
 /** What a run writes to its journal when its status may change while its row still reads running: its job's end, kept before
- *  its look-back; an ask of its person and its answer; a park at its cap, and a raise; a pause. */
-const STATUS_KINDS: ReadonlySet<string> = new Set([KINDS.jobEnd, KINDS.end, KINDS.ask, KINDS.answer, KINDS.personAsked, KINDS.handover, COMPUTER_HANDOVER_KIND, KINDS.budget, KINDS.raise, KINDS.pause, KINDS.pausePending, KINDS.resume]);
+ *  its look-back; an ask of its person and its answer; a park at its cap, or a turn that ended at it, and a raise; a pause. */
+const STATUS_KINDS: ReadonlySet<string> = new Set([KINDS.jobEnd, KINDS.end, KINDS.turnEnd, KINDS.ask, KINDS.answer, KINDS.personAsked, KINDS.handover, COMPUTER_HANDOVER_KIND, KINDS.budget, KINDS.raise, KINDS.pause, KINDS.pausePending, KINDS.resume]);
 
 /** Most rows one read of a pass reads. */
 const PASS_ROWS = 32;

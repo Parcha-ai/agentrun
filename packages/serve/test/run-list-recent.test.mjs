@@ -152,7 +152,7 @@ test("a run whose job ended while it still learns is built at once: completed, a
 
 test("a run whose journal says its status may have changed is built at once, whatever its row says", async (t) => {
   const { store, page } = await lists(t);
-  for (const kind of [KINDS.ask, KINDS.answer, KINDS.personAsked, KINDS.handover, KINDS.budget, KINDS.raise, KINDS.pause, KINDS.resume, "computer.handover"]) {
+  for (const kind of [KINDS.turnEnd, KINDS.ask, KINDS.answer, KINDS.personAsked, KINDS.handover, KINDS.budget, KINDS.raise, KINDS.pause, KINDS.resume, "computer.handover"]) {
     const run = await working(store, kind);
     await page();
     await write(run, kind, { callId: "call-1", id: "ask-1", tool: "shell", args: {}, pending: { kind: "budget", cap_usd: 1 }, words: "At its cap." });
