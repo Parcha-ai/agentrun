@@ -728,8 +728,10 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a turn a pers
     if (says) assert.equal(told(run, NOT_RUN), round.length);
   });
   if (harness === "pi") for (const how of ["", ", the terminal still there", ", the next message on another runner", ", a message waiting", ", a message waiting in Pi's own queue"]) test(`an approval asked for beside a call that runs, its terminal's stop then${how}: the approval goes with the turn, and the next message is answered once`, { timeout: 120_000 }, async (t) => {
-    const run = await open(t, harness, ["read-1", "write-1"], { approval: true, stopped: true, lose: how.includes("another") });
-    await until(async () => run.ran.length === 1 && (await run.recordOf()).some((one) => one.kind === "agentrun.ask"), "asked, the other call running");
+    // The approval is asked for once the other call runs: asked first, it parks the run and that call does not begin.
+    let run;
+    run = await open(t, harness, ["read-1", "write-1"], { approval: true, stopped: true, lose: how.includes("another"), held: { write: () => until(() => run?.ran.length === 1, "the other call running") } });
+    await run.untilSeen(async () => run.ran.length === 1 && (await run.recordOf()).some((one) => one.kind === "agentrun.ask"), "asked, the other call running");
     run.here.now = true;
     if (how.includes("waiting")) await run.answer();
     if (how.includes("queue")) await until(async () => (await run.submitted()).length === 2, "the message in Pi's queue");
