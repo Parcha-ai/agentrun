@@ -47,7 +47,7 @@ import { liveRelays } from "./runner/presence.js";
 import { type MintedTokenRow, type MintedTokens, type PairedComputerRow, type PairedComputers, RUNNER_STALE_MS, type Runners } from "./store/index.js";
 import { type EmbeddedGrant, type EmbeddedGrants, embeddedPairingId, grantedDevice, matchesProfile, reservedPairing } from "./workspace/embedded-grant.js";
 import { pairedOf, PAIRED_ID_PREFIX, RUNNER_APART_WORDS, servesNoKind } from "./workspace/attached-computers.js";
-import { allRoutes, EMPTY_ROUTE, notAttachedWords, PAIRED_BRING_MS, replaceRoute, ROUTE_COMES_BACK, type Route, type RouteSettings, routeKeyOf, routeRestartedWords, seeRoute } from "./workspace/paired-route.js";
+import { allRoutes, DROPPED_RUN_MS, droppedRunOf, EMPTY_ROUTE, notAttachedWords, PAIRED_BRING_MS, replaceRoute, ROUTE_COMES_BACK, type Route, type RouteSettings, routeKeyOf, routeRestartedWords, seeRoute } from "./workspace/paired-route.js";
 import type { PairedPresence } from "./workspace/paired-presence.js";
 
 // Where they were first defined, for the readers that import them from here.
@@ -795,7 +795,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
         let was = seen;
         let current = route;
         for (let tried = 0; tried < 5; tried++) {
-          if (await replaceRoute(settings!, row.id, was, stale ? { ...EMPTY_ROUTE, run: route.run, refused: words } : { ...current, refused: words })) return true;
+          if (await replaceRoute(settings!, row.id, was, stale ? { ...EMPTY_ROUTE, run: route.run, until: now() + DROPPED_RUN_MS, refused: words } : { ...current, refused: words })) return true;
           const again = await seeRoute(settings!, row.id);
           if (again.route.runner !== route.runner || again.route.incarnation !== route.incarnation || again.route.run !== route.run) return false;
           ({ seen: was, route: current } = again);
@@ -945,6 +945,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
       if (attachSubprotocolOf(asked) === undefined) return deny("426 Upgrade Required", upgradeRefusal(dialer.computer, asked), { "sec-websocket-protocol": ATTACH_SUBPROTOCOL });
       // A paired computer on the server: its route says where its socket goes (no route, or a run's of the runner beside
       // this server: this hub).
+      const holds = hub.holds(dialer.computer.id);
       const routed = row !== undefined && !options.owner && settings !== undefined ? await seeRoute(settings, row.id) : undefined;
       if (socket.destroyed || closing) return void socket.destroy();
       if (machine !== undefined) machineDials.add(req);
@@ -965,7 +966,8 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
           ws.once("close", (code) => {
             if (home.get(computer.id) !== ws) return;
             home.delete(computer.id);
-            if (code === ATTACH_CLOSE.stopped) personStopped(row!, routed.route.runner === null ? routed.route.run : undefined);
+            // Once any run took the box on this socket, the note it dialed with names none.
+            if (code === ATTACH_CLOSE.stopped) personStopped(row!, hub.holds(computer.id) === holds ? routed.route : undefined);
             left(computer.id);
           });
         }
@@ -1007,20 +1009,22 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
 
   /** The person at paired computer `row` pressed Stop there: its socket here, in this hub or relayed, closed with
    *  ATTACH_CLOSE.stopped. The run that holds it is stopped in the store, so it ends whichever server or runner has it,
-   *  and the run's route says why, for a claim still waiting for the box. `dropped`: the run whose route was dropped as its
-   *  runner went, when this socket dialed. A computer no run holds, nor held so, stops none. */
-  function personStopped(row: PairedComputerRow, dropped?: string | null): void {
+   *  and the run's route says why, for a claim still waiting for the box. `dropped`: the route as this socket
+   *  dialed, whose note may name the run it was dropped from (droppedRunOf). A computer no run holds, nor held so, stops
+   *  none. */
+  function personStopped(row: PairedComputerRow, dropped: Route = EMPTY_ROUTE): void {
     if (options.onPersonStop === undefined || reservedPairing(row)) return;
     const claimed = hub.claimed(row.id)?.[RUN_LABEL];
+    const pressed = now();
     const work = (async () => {
       let run = claimed;
       let held = true;
       for (let tried = 1; ; tried++) {
         try {
           if (run === undefined) {
-            const route = settings === undefined ? undefined : (await seeRoute(settings, row.id)).route;
-            run = route?.run ?? dropped ?? undefined;
-            held = route !== undefined && route.runner !== null;
+            const route = settings === undefined ? EMPTY_ROUTE : (await seeRoute(settings, row.id)).route;
+            held = route.runner !== null;
+            run = (held ? route.run : (droppedRunOf(route, pressed) ?? droppedRunOf(dropped, pressed))) ?? undefined;
           }
           if (run !== undefined) await options.onPersonStop!(run, held);
           break;

@@ -49,12 +49,13 @@ async function pair(t, onActions, onPersonStop) {
   const servers = Object.fromEntries(names.map((name) => {
     const hub = new AttachHub();
     const presence = new PairedPresence(store.settings, name);
-    const routes = createAttachRoutes({ store, hub, runnerApart: true, presence, relay: { runners: store.runners, reach: liveReachOf({}, sealKey) }, onPersonStop });
+    const events = [];
+    const routes = createAttachRoutes({ store, hub, runnerApart: true, presence, relay: { runners: store.runners, reach: liveReachOf({}, sealKey) }, onPersonStop, log: (event) => void events.push(event) });
     let tick = Promise.resolve();
     const ticks = setInterval(() => void (tick = tick.then(() => routes.tick())), 50);
     let closed;
     const close = () => (closed ??= (clearInterval(ticks), tick.then(() => routes.close())));
-    return [name, { hub, routes, presence, dials: 0, close }];
+    return [name, { hub, routes, presence, events, dials: 0, close }];
   }));
   const next = { to: undefined };
   let turn = 0;
@@ -194,6 +195,44 @@ test("Stop pressed while the run is between two runners: its first runner gone a
   await until("it stopped", () => a.hub.stopped(computer));
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(stops.length, 1, "no run to stop");
+});
+
+test("a Stop pressed after the run between two runners is no longer the computer's names no run: another run took it and let it go, or the note's time was over", { timeout: 60_000 }, async (t) => {
+  const stops = [];
+  const { store, a, next, computer, driver } = await pair(t, undefined, async (run, held) => void stops.push([run, held]));
+  next.to = "a";
+  let told = 0;
+  /** Starts the driver, waits for its socket on a, and presses Stop once `before` is done. */
+  const pressed = async (before) => {
+    driver.start();
+    await until("the computer on a", () => a.hub.online(computer) && !a.hub.stopped(computer));
+    await before?.();
+    told += 1;
+    driver.pressStop();
+    await until("a let it go", () => !a.hub.online(computer) && a.hub.stopped(computer));
+    await until("the Stop is told", () => a.events.filter((event) => event === "computer_stopped_by_person").length === told);
+  };
+  /** The note a route leaves once its runner went, naming run-1 until `until`. */
+  const dropped = async (until) => {
+    await store.settings.remove(`paired_route:${computer}`);
+    assert.equal(await replaceRoute(store.settings, computer, undefined, { runner: null, incarnation: null, run: "run-1", until, refused: "runner runner-gone is gone" }), true);
+  };
+
+  await dropped(Date.now() + 60_000);
+  await pressed();
+  assert.deepEqual(stops, [["run-1", false]], "in the note's time, and no other run had it: run-1 is stopped");
+
+  await dropped(Date.now() + 60_000);
+  await pressed(async () => {
+    const hold = a.hub.claim(computer, { run: "run-2" });
+    assert.ok(hold);
+    assert.equal(await a.hub.unclaim(computer, hold), true);
+  });
+  assert.equal(stops.length, 1, "run-2 took it and let it go: run-1 goes on");
+
+  await dropped(Date.now() - 1);
+  await pressed();
+  assert.equal(stops.length, 1, "the note's time was over: run-1 goes on");
 });
 
 test("a paired computer removed through one server is closed on the other, and its driver stops", { timeout: 60_000 }, async (t) => {
