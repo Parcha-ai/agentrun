@@ -644,6 +644,10 @@ export interface AdapterSession {
    *  written, its sub-agents' too, and the next turn runs none of them. An adapter whose next turn never runs a call an
    *  ended turn left has nothing to do for it. */
   settleOpenTurn(options?: { opening?: string; stopped?: boolean }): Promise<void>;
+  /** Answer as stopped each call the open turn left with no answer, its sub-agents' too, and leave the turn open: a person
+   *  stopped the turn and the session goes on, so what comes next runs none of them. A call whose end is recorded keeps it.
+   *  Only when `state` is `open_turn`. Absent: the harness's next turn never runs a call an earlier turn left. */
+  stopCalls?(): Promise<void>;
   /** Resolves when the turn in flight ends. */
   turnEnd(): Promise<{ status: TurnStatus; error?: string }>;
   /** Asked once a turn ended: the end of a turn the session's records still hold open, or whose input they hold with no

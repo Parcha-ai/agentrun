@@ -741,6 +741,11 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           // client whose send is still queued (not yet in the log) waits on.
           hub?.drop((id) => !drive.state().submissions.some((s) => s.id === id));
         },
+        async stopCalls() {
+          if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no open turn");
+          await ready();
+          await answerStoppedCalls(drive, await resumedRollout(new NativeJournal(drive), spec.withdrawable));
+        },
         turnEnd: session.turnEnd,
         owedTurn() {
           if (session.phase === "closed" || !holdsTurn(drive.state())) return undefined;

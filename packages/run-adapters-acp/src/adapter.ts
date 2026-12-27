@@ -13,7 +13,7 @@ import type { AdapterEvent, AgentAdapter, CapCut, GateCall, ModelPort, TurnStatu
 import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, eachResultBudget, keptCapCuts, recoveryNote, settleTurn, transcriptOf, type TurnBudget, windowBudget } from "@parcha/agentrun-kernel/process";
 import { serialWriter, type ParentWatch } from "@parcha/agentrun-kernel/host";
-import { acpHarness, sentSubmissions, type DriveControl } from "./harness.js";
+import { acpHarness, answerStoppedCalls, sentSubmissions, type DriveControl } from "./harness.js";
 import { recipeProblems, type AcpRecipe } from "./recipe.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
 import type { ConfineChild } from "./host/child.js";
@@ -253,6 +253,11 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
           const unsent = (recoveryNote(folded)?.turn.placed ?? []).filter((id) => !sent.has(id));
           await settleTurn(drive, { unsent, ...(settle.opening === undefined ? {} : { host: settle.opening }) });
           session.settled();
+        },
+        async stopCalls() {
+          if (session.state !== "open_turn") throw new Error("acp: there is no open turn");
+          await ready();
+          await answerStoppedCalls(drive);
         },
         turnEnd: session.turnEnd,
         async interrupt() {
