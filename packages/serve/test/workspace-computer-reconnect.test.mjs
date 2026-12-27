@@ -1868,9 +1868,9 @@ test("a command answered at its limit, its KILL the first to find its computer l
   const [atLimit, output] = [gate(), gate()];
   let reads = 0;
   let failed = 0;
-  machine.hold = (method) => (method === "process.read" ? ((reads += 1) <= 2 ? output.shut : atLimit.shut) : undefined);
+  machine.hold = (method) => (method === "process.read" ? ((reads += 1) <= 2 ? output.shut : atLimit.shut).then(() => void (failed += 1)) : undefined);
   goneAt(machine, "process.signal");
-  machine.computer.overrides["process.read"] = { get result() { failed += 1; return err("gone", { goneReason: "provider_deleted" }); } };
+  goneAt(machine, "process.read");
   const command = copiedShell(one, "command", client, { timeoutMs: 100 });
   await until(() => !machine.up);
   await pause(20);
