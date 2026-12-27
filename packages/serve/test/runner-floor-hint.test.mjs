@@ -13,6 +13,7 @@ import { openSqliteStore } from "../dist/store/index.js";
 import { SCHEMA_VERSION } from "../dist/store/schema.js";
 import { STORE_FILE } from "../dist/store/sqlite/store.js";
 import { fauxLoops, until } from "./runner-support.mjs";
+import { raw } from "./store-target.mjs";
 
 const SEAL = randomBytes(32).toString("base64");
 
@@ -103,10 +104,11 @@ test("a runner whose floor timer is an hour away stops within seconds of the flo
   const dir = await serverData(t);
   const started = await startRunnerProcess({ dataDir: dir, env: { AGENTRUN_SEAL_KEY: SEAL }, name: "runner-hint", loops: 1, createLoop: fauxLoops().createLoop, floorEveryMs: 3_600_000 });
   t.after(() => started.close());
-  // A later release's server upgraded the file (on SQLite a runner's floor is the version).
-  const db = new DatabaseSync(join(dir, STORE_FILE), { timeout: 10_000 });
-  db.prepare("UPDATE store_meta SET schema_version = ?").run(SCHEMA_VERSION + 1);
-  db.close();
+  // A later release's server upgraded the file (on SQLite a runner's floor is the version). Through raw(): the runner's
+  // store is this process's own, and commits from this thread (fixtures/sqlite-guard.mjs).
+  const db = await raw(join(dir, STORE_FILE), { timeout: 10_000 });
+  await db.run("UPDATE store_meta SET schema_version = ?", SCHEMA_VERSION + 1);
+  await db.close();
   const why = await within(started.outdated, FLOOR_HINT_GAP_MS + 4_000);
   assert.notEqual(why, "never", "read on the store's hint, not at the hour's timer");
   assert.match(why, new RegExp(`runner floor rose to ${SCHEMA_VERSION + 1}, above the version this runner \\(agentrun [^)]+\\) knows \\(${SCHEMA_VERSION}\\)`));

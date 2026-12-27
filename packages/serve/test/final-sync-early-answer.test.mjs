@@ -13,7 +13,6 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { after, describe, test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
@@ -22,6 +21,7 @@ import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { sleep, until } from "./runner-support.mjs";
+import { raw } from "./store-target.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
@@ -502,9 +502,10 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
 
     test(`a claim lost in the wait before a park on ${why}: its runner writes nothing more, and waits for nothing`, { timeout: 300_000 }, async (t) => {
       const { run, states } = await inWait(t);
-      const db = new DatabaseSync(join(run.dir, "store.sqlite"), { timeout: 5_000 });
-      db.prepare("UPDATE runs SET epoch = epoch + 1, runner = 'runner-b', claimed_until = ? WHERE id = ?").run(Date.now() + 600_000, RUN);
-      db.close();
+      // Through raw(): the runner's store is this process's own, and commits from this thread (fixtures/sqlite-guard.mjs).
+      const db = await raw(join(run.dir, "store.sqlite"), { timeout: 10_000 });
+      await db.run("UPDATE runs SET epoch = epoch + 1, runner = 'runner-b', claimed_until = ? WHERE id = ?", Date.now() + 600_000, RUN);
+      await db.close();
       await until(() => run.events.some((event) => event.type === "claim-lost"), "the claim is lost", 10_000);
       const at = Date.now();
       await run.runner.close();
