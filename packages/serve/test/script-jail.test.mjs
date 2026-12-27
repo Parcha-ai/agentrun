@@ -112,9 +112,12 @@ for (const [language, run, script] of [
 
   test(`after a ${language} script, an idle child of its language waits, and the next script runs in it`, { skip: realOnly, timeout: 60_000 }, async () => {
     jailed(REAL);
-    await run(script, nestedCalls().nested);
+    let first;
+    await run(script, nestedCalls(async () => (first = hosts(language))).nested);
+    assert.equal(first?.length, 1, `one ${language} host while the first script ran: ${JSON.stringify(first)}`);
+    // The child just ended can show in /proc while the idle one, started in the same step, does not yet.
     let idle;
-    await until(async () => (idle = hosts(language)).length === 1, "an idle child", 10_000);
+    await until(async () => (idle = hosts(language).filter((pid) => pid !== first[0])).length === 1, "an idle child", 10_000);
     const during = [];
     const answer = await run(script, nestedCalls(async () => during.push(...hosts(language))).nested);
     assert.equal(answer.structured, "done", answer.text);

@@ -13,7 +13,7 @@ import { test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { follow, scratch, serve, withEnv } from "./support.mjs";
-import { droppingServer, fakeClock, firings, hookServer, made, onlyLooks, schedule, until } from "./trigger-support.mjs";
+import { armed, droppingServer, fakeClock, firings, hookServer, made, onlyLooks, schedule, until } from "./trigger-support.mjs";
 
 /** A firing's reason when its hook drops the connection unanswered: unreachable, with the code the fetch gave. */
 const UNREACHED = /^hook_failed \(unreachable\): the launch hook was not reached \(UND_ERR_SOCKET\)/;
@@ -1433,8 +1433,7 @@ test("a hook that fails is a failed try under the trigger's retry policy: a 5xx 
 
   let firing = first;
   for (const [i, cause] of [/^hook_failed \(timeout\): the launch hook did not answer in 10 s/, /^hook_failed \(503\)/, /^hook_failed \(503\)/, /^hook_failed \(503\)/].entries()) {
-    const at = Date.parse(firing.retry_at);
-    assert.ok(await until(() => clock.timer !== null && clock.timer.at <= at), `the timer armed for its retry_at, ${firing.retry_at}`);
+    await armed(clock, Date.parse(firing.retry_at), 5_000);
     clock.to(firing.retry_at);
     if (i === 0) {
       assert.ok(await until(() => hook.got.length === 2), "the silent host has the second try");

@@ -117,16 +117,18 @@ const SOL_WINDOW = 272_000;
 /** What the parent and its reviewers spent before the merge request: its first step, billed at Sol's list price. */
 const SPENT_BEFORE_MERGE = 0.62;
 
-test("a code review's merge step on sol through a router: a pi parent at $2 with $0.62 spent, whose merge request carries a pasted 281 KB TypeScript diff and eight reviewers' findings, is never sent: the window the route names for it (272,000 tokens, under its price tier) leaves no room to answer, and the run fails in the window's words at $0 more", { timeout: 90_000 }, async (t) => {
+test("a code review's merge step on sol through a router: a pi parent at $2 with $0.62 spent, whose merge request carries a pasted 281 KB TypeScript diff and eight reviewers' findings, is never sent: the window the route names for it (272,000 tokens, under its price tier) leaves no room to answer, so pi summarises up to its last answer and the run goes on under its cap, each request held and booked once", { timeout: 90_000 }, async (t) => {
   const sent = [];
   let billed = 0;
-  // Step 0 starts the eight reviewers (one tool call each), billed $0.62; step 1 merges their findings and answers,
-  // billed for the body's own o200k count.
+  // Step 0 starts the eight reviewers (one tool call each), billed $0.62; the summary and step 1, which merges their
+  // findings and answers, are each billed for the diff's own o200k count.
   const fetch = async (url, init = {}) => {
     if (String(url).includes("count_tokens")) return new Response("{}", { status: 404 });
     const text = String(init.body ?? "");
     const body = JSON.parse(text);
-    sent.push({ body, bytes: Buffer.byteLength(text, "utf8") });
+    const summary = JSON.stringify(body.system ?? "").includes("context summarization assistant");
+    sent.push({ body, bytes: Buffer.byteLength(text, "utf8"), summary });
+    if (summary) return answer(body, 1, { input_tokens: billed, output_tokens: 400 });
     const step = (body.messages ?? []).filter((message) => message.role === "assistant").length;
     if (step === 0) {
       const calls = Array.from({ length: 8 }, (_, n) => [
@@ -161,12 +163,17 @@ test("a code review's merge step on sol through a router: a pi parent at $2 with
   assert.ok(Math.abs(price(SOL, { input: 260_000, output: 10_000 }) - SPENT_BEFORE_MERGE) < 1e-9, "the first step is billed $0.62");
   // A route through a router names the model's window under its price tier (model-route.ts translatedWindow: 272,000),
   // and the first step's 260,000 tokens and the findings leave the merge no room to answer in it: the request is refused
-  // before it is sent, never held or booked, and the run fails in the window's words.
-  assert.equal(sent.length, 1, "only the first step was sent: the merge request never was");
+  // before it is sent, never held or booked, in the window's words. Pi then summarises the diff, and the next request
+  // carries that summary and the reviewers' findings alone.
+  assert.deepEqual(sent.map((one) => one.summary), [false, true, false], "the first step, one summary, one answer: the merge request with the diff never was sent");
+  const merge = JSON.stringify(sent[2].body);
+  assert.ok(sent[2].bytes < 10_000, `the diff is not in it: ${sent[2].bytes} bytes`);
+  assert.ok(Array.from({ length: 8 }, (_, n) => `Reviewer ${n + 1}: `).every((finding) => merge.includes(finding)), "every reviewer's finding is");
   assert.deepEqual(asked.filter((one) => one.answer && "refuse" in one.answer), [], "the cap refused nothing: the window did");
-  assert.equal(asked.length, 1, "the cap was asked of the first step alone");
-  assert.ok(Math.abs(spent - SPENT_BEFORE_MERGE) < 1e-9, `nothing past the first step is booked: $${spent}`);
-  assert.equal(row.state, "failed", JSON.stringify(row));
+  assert.equal(asked.length, sent.length, "the cap was asked once for each request sent, never for the one held back");
+  const more = 2 * price(SOL, { input: billed, output: 400 });
+  assert.ok(Math.abs(spent - SPENT_BEFORE_MERGE - more) < 1e-9 && spent < CODE_CAP, `the summary and the answer are each booked once, under the cap: $${spent}`);
+  assert.equal(row.state, "ended", JSON.stringify(row));
   assert.match(JSON.stringify(await rootEntries(store)), /Not sent: the input fills openai\/gpt-6\.1-sol's context window of 272,000 tokens: it leaves [\d,]+ tokens? for the answer, under the least of 1,024/);
 });
 

@@ -1825,6 +1825,65 @@ test("a codex run with a background command running does not pause until it ends
   assert.equal(askedWith(server.gw, "Background process 1 ended"), 1, "told before the pause");
 });
 
+const takeoverGrace = 10_000;
+
+async function heldMessageRun(t) {
+  const answer = Promise.withResolvers();
+  const server = await codexServe(t, {}, { attachGraceMs: takeoverGrace }, async () => { await answer.promise; return server.gw.seen.length === 1 ? "First answer." : "Welcome back."; });
+  const { api, gw } = server;
+  const id = (await api("POST", "/agents/coder/runs", { input: { content: "first words" } })).body.run_id;
+  await until(() => gw.seen.length === 1, "the first turn in flight", 60_000);
+  const tui = await dial(t, server, id);
+  answer.resolve();
+  assert.ok(tui);
+  await until(async () => (await read(api, id)).state === "idle", "held after the first answer", 60_000);
+  return { server, id, tui };
+}
+
+for (const returns of [true, false]) test(`a held message run taken over ${returns ? "answers a returning client" : "completes only after the reconnect grace"}`, { timeout: 180_000 }, async (t) => {
+  const { server, id } = await heldMessageRun(t);
+  const { api, store } = server;
+  const [{ at }] = await store.agentAttaches.of(id);
+  const db = await raw(join(server.data, "store.sqlite"));
+  await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}'`);
+  await db.close();
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.at > at)
+    || (await store.runs.get(id)).state === "ended", "the next claim opens its front or ends", 60_000);
+  await new Promise((resolve) => setTimeout(resolve, returns ? 2_000 : takeoverGrace - 1_000));
+  assert.equal((await read(api, id)).status, "working");
+  if (returns) {
+    const client = await dial(t, server, id);
+    assert.ok(client);
+    await client.turn("back again");
+    assert.equal(askedWith(server.gw, "back again"), 1);
+    assert.match(JSON.stringify(client.got), /Welcome back/);
+  } else {
+    await follow(api, id, ["completed"], { deadlineMs: 10_000 });
+  }
+});
+
+test("a never attached message run taken over after its turn completes without grace", { timeout: 90_000 }, async (t) => {
+  const { api, store, data, gw } = await codexServe(t, {}, { attachGraceMs: 60_000 });
+  // Lose the first claim at the turn end, before it can also commit the run end.
+  const db = await raw(join(data, "store.sqlite"));
+  await db.exec(`CREATE TRIGGER lose_claim AFTER INSERT ON pi_entries WHEN json_extract(NEW.record, '$.kind') = 'agentrun.turn.end'
+    BEGIN UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = 1; END`);
+  await db.close();
+  const id = (await api("POST", "/agents/coder/runs", { input: { content: "first words" } })).body.run_id;
+  await follow(api, id, ["completed"], { deadlineMs: 40_000 });
+  assert.ok((await store.runs.get(id)).epoch > 1);
+  assert.equal(gw.seen.length, 1);
+});
+
+test("a held message run reopened through the API after its end completes without grace", { timeout: 120_000 }, async (t) => {
+  const { server: { api, gw }, id, tui } = await heldMessageRun(t);
+  await tui.close();
+  await follow(api, id, ["completed"], { deadlineMs: 30_000 });
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "after the end" })).status, 202);
+  await follow(api, id, ["completed"], { deadlineMs: takeoverGrace });
+  assert.equal(askedWith(gw, "after the end"), 1);
+});
+
 // A woken claim can be handed back (a lost lease, a deploy) after it wrote the pause's words off the row.
 test("a woken run whose claim is lost mid-turn pauses again on the next claim, never ends for want of a client", { timeout: 300_000 }, async (t) => {
   let asked = 0, release;

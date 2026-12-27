@@ -158,6 +158,8 @@ export interface RunFrontOptions {
   /** A claim that woke a run paused idle: its clients are not attached yet, so it holds `firstMs` from its last turn for
    *  the first of them, and is idle, never over, when none comes. */
   readonly woken?: boolean;
+  /** A previous claim held this run between turns. Give its clients the usual grace to reconnect. */
+  readonly heldSinceEnd?: boolean;
   /** A line the run's clients are told once, such as that its computer is the one kept for it: a `warning` on the thread
    *  of the first Codex client whose thread is answered once there are words (`words`, undefined while there are none or
    *  once told), then `told`. Claude Code's screen is told none. */
@@ -297,7 +299,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   };
   const openedAt = Date.now();
   let joined = false;
-  let leftAt = -Infinity;
+  let leftAt = opts.heldSinceEnd ? openedAt : -Infinity;
   let promised = false;
   let usedAt = openedAt;
   const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {

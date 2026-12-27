@@ -15,6 +15,7 @@
 // A key goes into the server-side provider call alone (the provider's create() options): the spec a computer is made
 // with names no key, no account key and no database or Redis credential, and carries no environment at all.
 import type { RunnerDial } from "../dial-handover.js";
+import type { HostStep } from "../timeline/index.js";
 import { isIP } from "node:net";
 import { posix } from "node:path";
 import { type AttachHub, type ComputerSpec, DEFAULT_DOCKER_IMAGE, DEFAULT_MAX_TUNNELS, DOCKER_RECIPE, DOCKER_RECIPE_HAS, type DockerVolume, MAX_TUNNELS_CEILING, maxTunnelsOf, PROVIDERS, providerFor, readBackOf, servingRefusals, SETTING_KINDS } from "@parcha/agentrun-computer";
@@ -372,9 +373,10 @@ export const computerReadyWords = ({ provider, kind, hello, replaced, kept }: Co
   return `${ready}${why} It's a new ${kind}${before}${replaced.folderKept ? " The run folder is kept." : ""}`;
 };
 
-/** What computerReadyWords' row tells (HostStep): the computer is ready. Undefined where the words say more, that it is
- *  the one kept or replaced an earlier one: a reader that leaves ready rows out must still show those. */
-export const computerReadyTells = ({ replaced, kept }: ComputerSaid): "computer_ready" | undefined => (replaced || kept ? undefined : "computer_ready");
+/** What computerReadyWords' row tells (HostStep): the computer is ready; where the words say more, that it is the one kept,
+ *  or replaced an earlier one, with or without the run's folder. */
+export const computerReadyTells = ({ replaced, kept }: ComputerSaid): HostStep =>
+  kept ? "computer_kept" : !replaced ? "computer_ready" : replaced.folderKept ? "computer_replaced_folder_kept" : "computer_replaced";
 
 /** The run's timeline phase as its run parks with its computer kept (ClaimComputer.keeps), such as "The desktop is kept
  *  for 10 minutes while you decide." */

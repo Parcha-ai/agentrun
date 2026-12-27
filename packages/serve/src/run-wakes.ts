@@ -9,17 +9,17 @@ import type { Json } from "./validate.js";
 import { isObject } from "./validate.js";
 
 /** What the server keeps of a wake, beside what every trigger has. */
-export type Wake = { readonly by: "run"; readonly reason: string; /** The last time it may wake the run, RFC 3339. */ readonly until: string };
+export type Wake = { readonly by: "run"; readonly reason: string; /** The last time it may wake the run, RFC 3339; none when the run named none. */ readonly until?: string };
 
-/** The most wakes one run has set at once. */
-export const WAKES_MAX = 5;
+/** The most wakes one run has set at once: those due together are one message, and a message holds 20,000 characters
+ *  (routes/run-commands.ts MAX_MESSAGE), as many as ten notes of WAKE_REASON_MAX take with their times. */
+export const WAKES_MAX = 10;
 /** The soonest a wake may come, from now, and the shortest time between two of its times. */
 export const WAKE_MIN_S = 60;
-/** The latest day of a wake, from when it is set. */
-export const WAKE_DAYS_MAX = 30;
 /** The most characters of a wake's reason. */
 export const WAKE_REASON_MAX = 1_000;
-/** The spent wakes (their one time come) a run keeps as its triggers' history; an older one goes when it sets the next. */
+/** The ended wakes a run keeps as its triggers' history, those whose one time has come and those the server put to rest
+ *  together; an older one goes when it sets the next. One a person ended stays. */
 export const WAKES_SPENT_KEPT = 5;
 /** How long after its last day a wake that still waits (the run at work, its host not ready) is kept: past it, dropped. */
 export const WAKE_KEPT_PAST_MS = 86_400_000;
@@ -30,8 +30,10 @@ export const WAKE_SETTLE_MS = 30_000;
 /** The wake `target` is, or undefined for any other trigger's. */
 export function wakeOf(target: unknown): Wake | undefined {
   const wake = isObject(target) && target.kind === "message_run" ? target.wake : undefined;
-  return isObject(wake) && wake.by === "run" && typeof wake.reason === "string" && typeof wake.until === "string" ? (wake as Wake) : undefined;
+  return isObject(wake) && wake.by === "run" && typeof wake.reason === "string" && (wake.until === undefined || typeof wake.until === "string") ? (wake as Wake) : undefined;
 }
+/** The last time `wake` may come, in ms; Infinity for one that names none. */
+export const lastOf = (wake: Wake): number => (wake.until === undefined ? Infinity : Date.parse(wake.until));
 
 /** What a run is told when it wakes: the server's words alone. */
 export const WAKE_WORDS = "You are awake again because of a wake you set yourself. The server wrote this message; no person did. Go on with the task you were given. If there is nothing left to do, say so in one line and end your turn.";

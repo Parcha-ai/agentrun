@@ -42310,8 +42310,7 @@
                                     "additionalProperties": false,
                                     "required": [
                                       "by",
-                                      "reason",
-                                      "until"
+                                      "reason"
                                     ],
                                     "properties": {
                                       "by": {
@@ -42324,7 +42323,7 @@
                                       "until": {
                                         "type": "string",
                                         "format": "date-time",
-                                        "description": "The last time it may wake the run."
+                                        "description": "The last time it may wake the run; absent when the run named none."
                                       }
                                     },
                                     "description": "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",
@@ -44776,8 +44775,7 @@
                               "additionalProperties": false,
                               "required": [
                                 "by",
-                                "reason",
-                                "until"
+                                "reason"
                               ],
                               "properties": {
                                 "by": {
@@ -44790,7 +44788,7 @@
                                 "until": {
                                   "type": "string",
                                   "format": "date-time",
-                                  "description": "The last time it may wake the run."
+                                  "description": "The last time it may wake the run; absent when the run named none."
                                 }
                               },
                               "description": "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",
@@ -46217,8 +46215,7 @@
                               "additionalProperties": false,
                               "required": [
                                 "by",
-                                "reason",
-                                "until"
+                                "reason"
                               ],
                               "properties": {
                                 "by": {
@@ -46231,7 +46228,7 @@
                                 "until": {
                                   "type": "string",
                                   "format": "date-time",
-                                  "description": "The last time it may wake the run."
+                                  "description": "The last time it may wake the run; absent when the run named none."
                                 }
                               },
                               "description": "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",
@@ -48665,8 +48662,7 @@
                               "additionalProperties": false,
                               "required": [
                                 "by",
-                                "reason",
-                                "until"
+                                "reason"
                               ],
                               "properties": {
                                 "by": {
@@ -48679,7 +48675,7 @@
                                 "until": {
                                   "type": "string",
                                   "format": "date-time",
-                                  "description": "The last time it may wake the run."
+                                  "description": "The last time it may wake the run; absent when the run named none."
                                 }
                               },
                               "description": "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",
@@ -76147,9 +76143,27 @@
               "runner_claimed",
               "model_note",
               "computer_starting",
-              "computer_ready"
+              "computer_ready",
+              "computer_kept",
+              "computer_replaced",
+              "computer_replaced_folder_kept",
+              "computer_held",
+              "computer_replaced_note",
+              "cap_near",
+              "free_limit_near",
+              "browsers_released",
+              "browsers_unreleased",
+              "folder_sync_failed",
+              "cap_raised",
+              "approval",
+              "handed_back",
+              "output_retry",
+              "continue",
+              "output_continue",
+              "background_ended",
+              "approval_declined"
             ],
-            "description": "On a `phase` row, what it tells, so a client can place it or leave it out without reading its summary: `runner_claimed`, a runner took the run up, at its start or when it went on later (it never says which runner); `model_note`, the server told the run's model where its computer reaches or where the run's files are, which asks nothing of a person; `computer_starting`, the run's computer is being made or connected to; `computer_ready`, it is there, on a row that says nothing was lost with an earlier one. Absent on every other row. Values may be added: show a row whose value you don't know.",
+            "description": "On a `phase` row, what it tells, so a client can place it or leave it out without reading its summary: `runner_claimed`, a runner took the run up, at its start or when it went on later (it never says which runner); `model_note`, the server told the run's model where its computer reaches or where the run's files are, which asks nothing of a person; `computer_starting`, the run's computer is being made or connected to; `computer_ready`, it is there, on a row that says nothing was lost with an earlier one; `computer_kept`, it is there, the one kept while the run waited; `computer_replaced`, it is there in place of an earlier one, and nothing that was on that one is on it, or `computer_replaced_folder_kept`, the same with the run's folder kept; `computer_held`, the run pauses and its computer is kept for it. On the server's notes (`origin` `server`): `computer_replaced_note`, the model was told that its computer was replaced, which the computer's own row says too; `cap_near`, the model was told to finish near the run's spend cap, and `free_limit_near`, near its limit of free requests; `browsers_released`, browsers left running were let go, and `browsers_unreleased`, not all of them were; `folder_sync_failed`, the last copy of the run's files did not land (the run's `folder_sync_failed` says why). On a message the server wrote to the agent, why: `cap_raised`, the spend cap was raised; `approval` or `approval_declined`, a person decided a call; `handed_back`, a learned workflow gave the job back; `output_retry`, `continue` or `output_continue`, an answer did not fit its schema, was empty or was cut; `background_ended`, a background process ended. Absent on every other row, and on rows written before their value was added. Values may be added: show a row whose value you don't know.",
             "x-agentrun-serve": "rowphase/1"
           },
           "origin": {

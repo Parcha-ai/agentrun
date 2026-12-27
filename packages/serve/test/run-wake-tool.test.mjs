@@ -164,6 +164,22 @@ test("a run whose cap is spent, with a wake that repeats: the first time pauses 
   assert.equal(notedRequests(file).length, 4, "one request for each of the two turns");
 });
 
+test("a run with no cap wakes itself, as often as it asked to", { timeout: 120_000 }, async (t) => {
+  const { api, on } = await server(t);
+  const run = await asleep(api, "worker", [["wake", { action: "set", reason: NOTE, every_s: 60 }]], { cap: 0 });
+  assert.equal((await read(api, run)).cost.cap_usd ?? null, null, "no cap");
+  for (const n of [2, 3]) {
+    await on(75);
+    assert.ok((await messages(api, run, n)).at(-1).includes(NOTE));
+    await follow(api, run, ["completed"], { deadlineMs: 60_000 });
+  }
+  const [wake] = await wakesOf(api, run);
+  assert.deepEqual([wake.enabled, wake.disabled, "until" in wake.target.wake], [true, null, false]);
+  // A person's own trigger to such a run is refused as before.
+  const mine = await api("POST", "/triggers", { name: "mine", source: { kind: "schedule", every_s: 3_600 }, target: { kind: "message_run", run_id: run, input: { content: "Look." } } });
+  assert.deepEqual([mine.status, mine.body.error.fields[0].field], [422, "target.run_id"]);
+});
+
 test("each waking is a turn of the run's own: its answer is on the run's bill once and counts towards its cap, and how often it was woken is in its wakes' firings", { timeout: 180_000 }, async (t) => {
   const file = join(await scratch(t), "requests");
   withEnv(t, { [REQUESTS_ENV]: file });
@@ -494,7 +510,7 @@ async function caller(t, clock) {
   const rows = { triggers: store.triggers, runs: store.runs, commands: (...args) => store.commands(...args), triggerSettings: { get: async () => [{ field: GITHUB_FIELDS.webhookSecret }] } };
   let calls = 0;
   const set = async (args, runId = "run-1") => {
-    const { output, isError } = await wakeCall(rows, { runId, agentId: "agent-1", capped: true }, { action: "set", reason: "Look.", ...args }, `call-${++calls}`, clock.now);
+    const { output, isError } = await wakeCall(rows, { runId, agentId: "agent-1" }, { action: "set", reason: "Look.", ...args }, `call-${++calls}`, clock.now);
     const text = output.map((one) => one.text).join("");
     return isError ? { refused: text } : JSON.parse(text);
   };
@@ -546,7 +562,7 @@ test("a last time 60 s from now or sooner is refused, for a pull request too; a 
   for (const args of [{ every_s: 60 }, { cron: "* * * * *" }, pullOf(12)]) assert.ok((await set({ ...args, until: "2026-12-01T12:01:01Z" })).set, JSON.stringify(args));
 });
 
-test("what a run may set: the bounds, the most, no cap, the same call twice, a wake a person took away", async (t) => {
+test("what a run may set: the bounds, the most, no last time, the same call twice, a wake a person took away", async (t) => {
   const { wakeCall } = await import("../dist/runner/wake-rows.js");
   const storeClock = { now: Date.parse("2026-12-01T12:00:00Z") };
   const { store } = await storeOn(t, { clock: storeClock });
@@ -554,7 +570,7 @@ test("what a run may set: the bounds, the most, no cap, the same call twice, a w
   await store.agents.create({ id: agentId, name: "A" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look." } });
   await store.runs.create({ id: runId, agentId, revisionId: "rev-1" });
   const NOW = Date.parse("2026-12-01T12:00:00Z");
-  const as = { runId, agentId, capped: true };
+  const as = { runId, agentId };
   const call = async (args, id, run = as, now = NOW) => {
     const { output, isError } = await wakeCall(store, run, args, id, now);
     const text = output.map((one) => one.text).join("");
@@ -563,23 +579,26 @@ test("what a run may set: the bounds, the most, no cap, the same call twice, a w
   const set = (extra) => ({ action: "set", reason: "Look.", ...extra });
   for (const [args, why] of [
     [set({ in_s: 59 }), /60 or more/],
-    [set({ in_s: 30 * 86_400 + 1 }), /at most 30 days/],
+    [set({ in_s: Number.MAX_SAFE_INTEGER }), /year 9999/],
     [set({ at: "2026-12-01T12:00:30Z" }), /60 s from now or later/],
-    [set({ every_s: 3600, until: "2027-02-01T00:00:00Z" }), /at most 30 days/],
+    [set({ every_s: 3600, until: "2026-12-01T12:00:30Z" }), /more than 60 s from now/],
     [set({ every_s: 30 }), /60/],
     [set({ cron: "* * * * *", in_s: 60 }), /exactly one/],
     [{ action: "set", in_s: 60 }, /reason/],
     [set({ in_s: 60, run_id: "another" }), /run_id/],
   ]) assert.match((await call(args, "no")).refused ?? "", why, JSON.stringify(args));
-  assert.match((await call(set({ in_s: 60 }), "no", { ...as, capped: false })).refused, /no spend cap/);
   assert.deepEqual((await call({ action: "list" })).wakes, [], "nothing refused was written");
   const one = await call(set({ in_s: 60 }), "call-1");
   assert.equal((await call(set({ in_s: 60 }), "call-1")).set, one.set, "a call run again finds its own");
   assert.equal((await call({ action: "list" })).wakes.length, 1);
-  for (const n of [2, 3, 4, 5]) assert.equal((await call(set({ every_s: 3600 }), `call-${n}`)).wakes.length, n);
-  assert.match((await call(set({ in_s: 60 }), "call-6")).refused, /the most there can be/);
+  const far = await call(set({ at: "2028-12-01T12:00:00Z" }), "far");
+  assert.deepEqual([far.wakes.at(-1).next_at, "until" in far.wakes.at(-1)], ["2028-12-01T12:00:00.000Z", false], "years away, with no last time");
+  const daily = await call(set({ every_s: 86_400, until: "2029-01-01T00:00:00Z" }), "daily");
+  assert.equal(daily.wakes.at(-1).until, "2029-01-01T00:00:00.000Z");
+  for (const n of [4, 5, 6, 7, 8, 9, 10]) assert.equal((await call(set({ every_s: 3600 }), `more-${n}`)).wakes.length, n);
+  assert.match((await call(set({ in_s: 60 }), "call-6")).refused, /10 wakes set, the most there can be/);
   assert.match((await call({ action: "remove", id: one.set }, "x", { ...as, runId: "another" })).refused, /no wake with that id/);
-  assert.equal((await call({ action: "remove", id: one.set }, "call-7")).wakes.length, 4);
+  assert.equal((await call({ action: "remove", id: one.set }, "call-7")).wakes.length, 9);
   // A person's removal keeps the row, off (triggers.ts): the run sets none like it until that person writes to it.
   const mine = (await call({ action: "list" })).wakes[0].id;
   await store.triggers.update(mine, { enabled: false, nextAt: null, disabled: { at: new Date(storeClock.now).toISOString(), reason: "removed_by_person" } });
@@ -587,4 +606,53 @@ test("what a run may set: the bounds, the most, no cap, the same call twice, a w
   storeClock.now += 1_000;
   await store.command(runId, { kind: "steer", body: { content: "Do go on looking." } });
   assert.ok((await call(set({ in_s: 60 }), "call-9")).set);
+});
+
+test("ten wakes with the longest notes and twenty times each, told at once, are a message a run takes", async () => {
+  const { wakeInput } = await import("../dist/run-wakes.js");
+  const { MAX_MESSAGE } = await import("../dist/routes/run-commands.js");
+  const times = Array.from({ length: 20 }, () => "2026-12-01T12:00:00Z");
+  const told = Array.from({ length: 10 }, (_, n) => ({ id: `trg_${String(n).repeat(24)}`, source: "schedule", reason: "x".repeat(1_000), times }));
+  assert.ok(wakeInput(told).content.length <= MAX_MESSAGE, String(wakeInput(told).content.length));
+});
+
+test("a run's ended wakes: the newest five stay, spent and at rest together, and never one a person ended or one not told yet goes", async (t) => {
+  const { wakeCall } = await import("../dist/runner/wake-rows.js");
+  const { wakeTarget } = await import("../dist/run-wakes.js");
+  const NOW = Date.parse("2026-12-01T12:00:00Z"), clock = { now: NOW - 100 * 60_000 };
+  const { store } = await storeOn(t, { clock });
+  await store.agents.create({ id: "agent-1", name: "A" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look." } });
+  const at = new Date(NOW - 60_000).toISOString();
+  const rests = { at, reason: "wake_rests", detail: "not_ready" };
+  /** The ids left of run `runId`'s ended wakes `kinds`, set in this order, once it sets another. */
+  const left = async (runId, kinds, before = async () => {}) => {
+    await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" });
+    for (const [id, disabled] of kinds) {
+      clock.now += 60_000;
+      await store.triggers.create({ id: `${runId}-${id}`, agentId: "agent-1", name: `${runId} ${id}`, enabled: true, source: { kind: "schedule", at }, nextAt: NOW - 60_000, catchupWindowS: 3_600, target: wakeTarget(runId, { by: "run", reason: "Look." }) });
+      await store.triggers.update(`${runId}-${id}`, { enabled: false, nextAt: null, disabled });
+    }
+    await before();
+    return next(runId);
+  };
+  const next = async (runId) => {
+    const { isError, output } = await wakeCall(store, { runId, agentId: "agent-1" }, { action: "set", reason: "Again.", in_s: 60 }, `next-${runId}`, NOW);
+    const ids = (await store.triggers.list("agent-1")).map((row) => row.id).filter((id) => id.startsWith(`${runId}-`)).map((id) => id.slice(runId.length + 1)).sort();
+    return { ids, refused: isError ? output[0].text : undefined };
+  };
+  assert.deepEqual(await left("rest", [1, 2, 3, 4, 5, 6, 7].map((n) => [`r${n}`, rests])), { ids: ["r3", "r4", "r5", "r6", "r7"], refused: undefined });
+  assert.deepEqual(await left("both", [["s1", null], ["r2", rests], ["s3", null], ["r4", rests], ["r5", rests], ["s6", null], ["r7", rests]]), { ids: ["r4", "r5", "r7", "s3", "s6"], refused: undefined });
+  const person = (reason) => ({ at, reason });
+  const kept = await left("person", [["gone", person("removed_by_person")], ["off", person("turned_off_by_person")], ...[1, 2, 3, 4, 5, 6].map((n) => [`r${n}`, rests])]);
+  assert.match(kept.refused, /a person took a wake of yours away/);
+  clock.now = NOW;
+  await store.command("person", { kind: "steer", body: { content: "Go on." } });
+  assert.deepEqual(await next("person"), { ids: ["gone", "off", "r2", "r3", "r4", "r5", "r6"], refused: undefined });
+  const waits = (id, settled) => async () => {
+    await store.triggers.record(id, [{ key: "fir_1", by: "schedule", nominalAt: NOW - 60_000, status: "due" }]);
+    if (settled) await store.triggers.settle(id, "fir_1", settled);
+  };
+  const spent = [1, 2, 3, 4, 5, 6].map((n) => [`s${n}`, null]);
+  assert.ok((await left("due", spent, waits("due-s1"))).ids.includes("s1"), "due");
+  assert.ok((await left("host", spent, waits("host-s1", { status: "sent", runId: "host", startBy: NOW + 60_000 }))).ids.includes("s1"), "at its host");
 });
