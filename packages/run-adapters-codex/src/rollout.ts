@@ -104,6 +104,8 @@ export function summarizeRollout(lines: readonly string[]): RolloutSummary {
   let threadId: string | undefined;
   let started = 0;
   let ended = 0;
+  // Not the two counts compared: a turn that a crash cut off never gets its end in the log.
+  let idle = true;
   let lastTurn: RolloutSummary['lastTurn'];
   let lastTurnClientIds = new Set<string>();
   let lastAgentMessage: string | undefined;
@@ -123,14 +125,17 @@ export function summarizeRollout(lines: readonly string[]): RolloutSummary {
     } else if (line.type === 'event_msg') {
       if (p.type === 'task_started') {
         started++;
+        idle = false;
         lastTurnClientIds = new Set();
         lastAgentMessage = undefined;
       } else if (p.type === 'task_complete') {
         ended++;
+        idle = true;
         lastTurn = 'completed';
         lastAgentMessage = typeof p.last_agent_message === 'string' ? p.last_agent_message : undefined;
       } else if (p.type === 'turn_aborted') {
         ended++;
+        idle = true;
         lastTurn = 'aborted';
         lastAgentMessage = undefined;
       } else if (p.type === 'item_completed') {
@@ -150,10 +155,10 @@ export function summarizeRollout(lines: readonly string[]): RolloutSummary {
     clientIds,
     turnsStarted: started,
     turnsEnded: ended,
-    idle: ended >= started,
+    idle,
     ...(lastTurn ? { lastTurn } : {}),
     lastTurnClientIds,
-    ...(ended >= started && lastAgentMessage !== undefined ? { lastAgentMessage } : {}),
+    ...(idle && lastAgentMessage !== undefined ? { lastAgentMessage } : {}),
   };
 }
 

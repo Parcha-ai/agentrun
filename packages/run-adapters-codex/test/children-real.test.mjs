@@ -650,6 +650,44 @@ for (const [model, replay] of [[CLASSIC, 'never'], [CLASSIC, 'safe'], [CODE, 'ne
   }
 }
 
+// Codex ends an interrupted call itself, "cancelled", and the look has that in the log within a fraction of a second.
+for (const replay of ['never', 'safe']) {
+  test(`${replay}: a restart runs no call of an interrupted sub-agent that Codex has ended itself, and keeps Codex's one answer to it`, { skip, timeout: 60_000 }, async (t) => {
+    const w = world(t, CLASSIC, async (who, k) => {
+      if (who !== ROOT) return [lookupBy(CLASSIC, 'old-x'), lookupBy(CLASSIC, 'old-y')];
+      if (k === 0) return [spawn('child_a')];
+      if (k === 1) return await until(async () => w.ran.length > 0 && JSON.stringify(await kept(w)).includes('old-y')), [agent('interrupt_agent', { target: '/root/child_a' })];
+      return new Promise(() => {});
+    }, { replay, call: (_args, { signal }) => new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason), { once: true })) });
+    const answers = (items) => {
+      const asked = items.flatMap((item) => (item?.type === 'function_call' && item.name === 'lookup' ? [item.call_id] : []));
+      return asked.map((id) => items.filter((item) => item?.type === 'function_call_output' && item.call_id === id).map((item) => JSON.stringify(item.output)));
+    };
+    const stop = new AbortController();
+    const a = await w.open_(stop.signal);
+    await a.send('go');
+    await until(async () => (await kept(w)).some((item) => item?.type === 'turn_aborted'));
+    const { records, lines } = await cutWhere(w, (all) => {
+      const each = answers(all.map((line) => JSON.parse(line).payload));
+      return each.length === 2 && each.every((one) => one.length === 1);
+    });
+    stop.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+    const before = answers(lines.map((line) => JSON.parse(line).payload));
+    assert.ok(before.every(([one]) => one.includes('cancelled')), `Codex's own words: ${JSON.stringify(before)}`);
+
+    const b = world(t, CLASSIC, async () => [words('done')], { replay });
+    await (await b.store.open('s1')).append(records);
+    const again = await b.open_();
+    await again.recover();
+    assert.equal((await again.turnEnd()).status, 'completed');
+    await again.close();
+    assert.deepEqual(b.ran, [], 'neither call runs');
+    assert.deepEqual(answers(await kept(b)), before, 'one answer each, the one it had');
+  });
+}
+
 test("a sub-agent's web search is kept as it ends, while an earlier one is still being written", { skip, timeout: 60_000 }, async (t) => {
   let release;
   const held = new Promise((resolve) => (release = resolve));
