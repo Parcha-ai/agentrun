@@ -33,6 +33,8 @@ type Readback = "restart" | "read-and-restart" | "read-and-notify" | "restart-af
 const RECORDING_REREAD_MS = 3_000;
 /** How often a sleeping run is read, so its next turn shows by itself. */
 const SLEEPING_REREAD_MS = 5_000;
+/** The least wait before a read that failed is made again (the server's own wait, when it names a longer one). */
+const FAILED_REREAD_MS = 3_000;
 
 /** A run from the live server: its record, its timeline followed from the cursor, its files, and stop, cancel and
  *  messages. A write's acceptance is not its effect: the page shows what the run and its timeline say afterwards.
@@ -48,7 +50,12 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   const [inFlight, setInFlight] = useState<InFlightItem[]>([]);
   const [rows, setRows] = useState<TimelineRow[]>([]);
   const [files, setFiles] = useState<RunFile[]>([]);
+  // What a person did here and the server refused: said until they act again.
   const [error, setError] = useState<Failure | null>(null);
+  // A read of the run (with its files) or of its timeline that failed: said until that same read goes well.
+  const [runError, setRunError] = useState<Failure | null>(null);
+  const [timelineError, setTimelineError] = useState<Failure | null>(null);
+  const readError = runError ?? timelineError;
   const [busy, setBusy] = useState<"stop" | "cancel" | "archive" | "wake" | null>(null);
   const [followGeneration, setFollowGeneration] = useState(0);
 
@@ -75,8 +82,8 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
     const n = runReads.begin();
     try {
       const [r, f] = await Promise.all([v2.getRun(runId), v2.listFiles(runId)]);
-      if (runReads.current(n)) { setRun(r); setFiles(f.files); return r; }
-    } catch (e) { if (runReads.current(n) && !quiet) setError(failure(e)); }
+      if (runReads.current(n)) { setRun(r); setFiles(f.files); setRunError(null); return r; }
+    } catch (e) { if (runReads.current(n) && !quiet) setRunError(failure(e)); }
   };
   const restartFollow = () => setFollowGeneration((n) => n + 1);
   // The holder reads the run's card after the snapshot. A computer action can report its answer and restart the
@@ -102,6 +109,15 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   // Back after the server was away (a restart): the run and its files are read again, as the run may have moved on
   // meanwhile; the timeline's own read, which waited, carries on from its cursor.
   useResumed(() => { void refresh(); });
+  // A failed read of the timeline ends its follow, and nothing else may read a quiet run again: while the page shows the
+  // run, a read whose failure can pass is made again until it goes well.
+  const hasRun = !!run, passing = [runError, timelineError].find((f) => f?.api.retryable);
+  useEffect(() => {
+    if (!hasRun || !passing) return;
+    const asked = passing.cause instanceof ClientError ? passing.cause.retryAfterMs ?? 0 : 0;
+    const timer = setTimeout(() => { void completeReadback("read-and-restart"); }, Math.max(FAILED_REREAD_MS, asked));
+    return () => clearTimeout(timer);
+  }, [hasRun, passing]); // eslint-disable-line react-hooks/exhaustive-deps
   // A recording being written grows, and is finished a few seconds after the run's end (its encoder lets go of it after
   // the end is saved): while one is unfinished the run is read again, so Export comes once its file is done.
   const recording = run?.recordings?.some((r) => !r.finished) === true;
@@ -138,11 +154,12 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
       // A move of the run's own (it started, waits, or ended; not the first look at it) is told to whoever holds this view
       // too, once the run is read back, as a person's act here is: the board beside it shows the move, not 10 s later.
       onPage: (p) => {
+        setTimelineError(null);
         if (p.cost) setPageCost(p.cost); setInFlight(p.final ? [] : [...(p.in_flight ?? [])]);
         const s = `${p.status}/${p.state}`, moved = status.current !== "" && s !== status.current;
         if (s !== status.current || (p.status === "input_required" && !p.unchanged)) { status.current = s; void refresh().then(() => { if (moved) changed.current?.(); }); }
       },
-    }).catch((e) => { if (!ctl.signal.aborted) setError(failure(e)); });
+    }).catch((e) => { if (!ctl.signal.aborted) setTimelineError(failure(e)); });
     return () => ctl.abort();
   }, [runId, followGeneration]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -212,12 +229,13 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   const [said, setSaid] = useState<Said | null>(null);
   const graphData = withSaid(graph.data, graph.readAt, said);
   if (!run) {
-    if (!error) return <RunSkeleton />;
+    if (!readError) return <RunSkeleton />;
     // A run this server has no record of: said so, with the runs list to find it in.
-    if (error.cause instanceof ClientError && error.cause.status === 404) return <NotHere what="run" id={runId} list={{ href: "#/runs", label: "Open the runs list" }} />;
+    if (readError.cause instanceof ClientError && readError.cause.status === 404) return <NotHere what="run" id={runId} list={{ href: "#/runs", label: "Open the runs list" }} />;
     // Try again reads the run and its files, and follows its timeline again (a failed first read ended that).
-    return <ProblemCard problem={problem(error.cause, "the run")} onRetry={() => { setError(null); void completeReadback("read-and-restart"); }} />;
+    return <ProblemCard problem={problem(readError.cause, "the run")} onRetry={() => { setRunError(null); setTimelineError(null); void completeReadback("read-and-restart"); }} />;
   }
+  const failed = error ?? readError;
   // While it works, the run with the newest page's cost; ended, the run as its own read says (the end-of-run read).
   const final = isTerminalStatus(run.status);
   // An ended workflow run's record carries its final cost (its graph's totals agree); while it goes, only the graph has it.
@@ -226,7 +244,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   const shown = headed === run.status ? costed : { ...costed, status: headed };
   return (
     <div className="flex h-full min-h-0 flex-col short:h-auto">
-      {error && <div className="border-b p-3"><RunError title={error.title} error={error.api} /></div>}
+      {failed && <div className="border-b p-3"><RunError title={failed.title} error={failed.api} /></div>}
       <RunDetail key={run.run_id} run={shown} agentName={agentName(run.agent_id)} embedded={embedded} inFlight={final ? [] : inFlight} decisionAt={decisionIn(graph.data)} messages={offer.messages} harnessSteers={offer.steers}
         graphView={run.kind === "workflow" && !noGraph ? <LiveGraph v2={v2} runId={runId} graph={graph} data={graphData} onSaid={setSaid} onMoved={() => { void completeReadback("read-and-notify"); }} /> : undefined}
         costText={run.kind === "workflow" && !final && graph.data ? graphCostText(graph.data) : undefined}
