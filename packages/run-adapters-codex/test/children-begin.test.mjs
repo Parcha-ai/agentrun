@@ -66,7 +66,14 @@ const withMark = (records, name, id) => {
   if (mark) mark.data.given = given;
   else (streams['codex.child-turn'] ??= { from: 0, entries: [] }).entries.push({ data: { threadId: id, turn, given } });
 };
-const mainRests = () => until(() => late.order.at(-1) === 'main completed');
+/** The log holds the main thread's call `name` and `turns` starts of a turn in the sub-agent `id`'s file (a parent's history opens
+ *  with one of its own): Codex may write a thread's file after it says what is in it, and a log cut by hand needs both. */
+const bothInLog = (w, name, id, turns) => until(async () => {
+  const lines = (await w.store.read('s1')).flatMap(({ data }) => Object.entries(data?.input?.streams ?? {})).flatMap(([stream, { entries }]) => (stream.startsWith('rollout:') ? entries.map((one) => [stream === `rollout:${id}`, one.data]) : []));
+  return lines.filter(([own, line]) => own && line.includes('"task_started"')).length >= turns && lines.some(([own, line]) => !own && line.includes('"function_call"') && line.includes(`"name":"${name}"`));
+});
+/** The main thread's turn is over, whatever a sub-agent's turn says before or after it. */
+const mainRests = () => until(() => late.order.findLast((one) => one.startsWith('main ')) === 'main completed').catch((error) => assert.fail(`${error.message}; heard: ${late.order.join(', ')}`));
 
 for (const model of [CODE, CLASSIC]) for (const what of ['new', 'resting', 'new and written to']) test(`${model}: a turn waits for the work it gave a ${what} sub-agent, heard of only after the main thread rests`, { skip, timeout: 60_000 }, async (t) => {
   const w = world(t, model, async (who, k) => {
@@ -303,6 +310,7 @@ for (const swapped of [false, true]) for (const model of [CODE, CLASSIC]) for (c
   await a.send('go');
   await mainRests();
   const { id } = w.children().get('child_a');
+  await bothInLog(w, 'spawn_agent', id, fork === 'all' ? 2 : 1);
   stop.abort();
   await a.turnEnd().catch(() => undefined);
   await a.close();
@@ -315,7 +323,7 @@ for (const swapped of [false, true]) for (const model of [CODE, CLASSIC]) for (c
   const b = await w.open_();
   await b.recover();
   assert.equal((await b.turnEnd()).status, 'completed');
-  assert.ok(w.again, 'the main thread was told');
+  assert.ok(w.again, `the main thread was told: ${JSON.stringify(w.bodies.at(-1).body.input).match(/These sub-agents [^"]*/g)}`);
   const after = children(w).slice(before);
   assert.equal(after.length, 1, 'one request of the sub-agent: its work was given once');
   assert.equal(w.booked.length - booked, w.asked.length - asked, 'nothing from before the crash is booked again');
@@ -470,10 +478,12 @@ for (const model of [CODE, CLASSIC]) for (const swapped of [false, true]) test(`
   const first = new AbortController();
   const a = await w.open_(first.signal);
   await a.send('go');
-  await until(() => late.on && late.order.at(-1) === 'main completed');
+  await until(() => late.on);
+  await mainRests();
   await until(() => children(w).length === 2);
   assert.equal(late.first, undefined);
   const { id } = w.children().get('child_a');
+  await bothInLog(w, 'followup_task', id, 2);
   await lose(a, first);
   // The log as a crash leaves it before the second turn's start is in it.
   const records = await w.store.read('s1');

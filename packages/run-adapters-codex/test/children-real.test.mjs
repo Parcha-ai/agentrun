@@ -130,7 +130,7 @@ for (const model of [CODE, CLASSIC]) {
     assert.deepEqual(w.ran, ['parent'], 'the parent\'s call is not run again for a fork of it');
     const note = w.bodies.at(-1).body.input.filter((item) => item.role === 'developer' && JSON.stringify(item).includes('interrupted before they finished'));
     assert.equal(note.length, 1);
-    assert.match(JSON.stringify(note[0]), /\/root\/child_a.*\/root\/child_b/);
+    assert.deepEqual(JSON.stringify(note[0]).match(/\/root\/child_\w/g).toSorted(), ['/root/child_a', '/root/child_b'], 'each is named once, in the order Codex was heard to tell of them');
     await a.close();
   });
 }
@@ -540,12 +540,12 @@ test('a call of a sub-agent interrupted while the gate looks at it is not run', 
   await a.close();
 });
 
-/** The rollouts are not read by themselves (harness.ts ROLLOUT_LOOK_MS): the log holds what a call, an interrupt or a turn's
+/** The rollouts are not read by themselves (harness.ts ROLLOUT_LOOK_MS) until `on`: the log holds what a call, an interrupt or a turn's
  *  end put there, in that order on every machine. The returned count shows that a look was held back. */
 const noLooks = (t) => {
   const every = globalThis.setInterval;
   const looks = { held: 0 };
-  t.mock.method(globalThis, 'setInterval', (work, ms, ...args) => every(ms === 200 ? (looks.held++, () => {}) : work, ms, ...args));
+  t.mock.method(globalThis, 'setInterval', (work, ms, ...args) => every(ms === 200 ? (looks.held++, () => looks.on && work()) : work, ms, ...args));
   return looks;
 };
 
@@ -589,10 +589,23 @@ const cutWhere = async (w, there) => {
   return { records: records.slice(0, n), lines: lines(n) };
 };
 const interruptedIn = (lines) => lines.some((line) => line.includes('"kind":"interrupted"'));
+/** The log of `w` as a crash leaves it when `short`, 'main' or 'child', is the thread whose lines from the main thread's word of
+ *  the interrupt on had not come into it, the sub-agent's from its own end of a call or of the turn on if that is stamped
+ *  earlier. Codex writes each thread's file by itself, so either can come first. */
+const cutAtWord = async (w, short) => {
+  const records = structuredClone(await w.store.read('s1'));
+  const child = `rollout:${w.children().get('child_a').id}`;
+  const ends = journalRecords(foldSession('s1', records)).filter(({ stream, data }) => (stream === child ? short === 'child' && /"turn_aborted"|_call_output"/.test(data) : stream.startsWith('rollout:') && interruptedIn([data])));
+  const at = ends.map(({ data }) => JSON.parse(data).timestamp).toSorted()[0];
+  for (const { data } of records) for (const [stream, rollout] of Object.entries(data?.input?.streams ?? {})) {
+    if (stream.startsWith('rollout:') && (stream === child) === (short === 'child')) rollout.entries = rollout.entries.filter((one) => JSON.parse(one.data).timestamp < at);
+  }
+  return { records, lines: journalRecords(foldSession('s1', records)).flatMap(({ stream, data }) => (stream.startsWith('rollout:') ? [data] : [])) };
+};
 
 for (const [model, replay] of [[CLASSIC, 'never'], [CLASSIC, 'safe'], [CODE, 'never']]) {
-  for (const more of [false, true]) {
-    test(`${model}, ${replay}: a restart ${more ? 'goes on with the calls of a sub-agent given new work after' : 'runs no open call of a sub-agent after'} the main thread interrupted it`, { skip, timeout: 60_000 }, async (t) => {
+  for (const [more, short] of [[false, 'child'], [false, 'main'], [true]]) {
+    test(`${model}, ${replay}: a restart ${more ? 'goes on with the calls of a sub-agent given new work after' : 'runs no open call of a sub-agent after'} the main thread interrupted it${short === 'main' ? ", its own end in the log before the main thread's word" : ''}`, { skip, timeout: 60_000 }, async (t) => {
       const looks = noLooks(t);
       const inLog = (q) => async () => JSON.stringify(await kept(w)).includes(q);
       const script = async (who, k) => {
@@ -606,14 +619,19 @@ for (const [model, replay] of [[CLASSIC, 'never'], [CLASSIC, 'safe'], [CODE, 'ne
       const stop = new AbortController();
       const a = await w.open_(stop.signal);
       await a.send('go');
-      await until(more ? inLog('new-y') : async () => (await kept(w)).some((item) => item?.type === 'turn_aborted'));
+      await until(more ? inLog('new-y') : inLog('"turn_aborted"'));
+      // The main thread's own file may be behind.
+      looks.on = true;
+      await until(async () => {
+        const lines = (await kept(w)).map((item) => JSON.stringify(item));
+        return interruptedIn(lines) && lines.some((line) => line.includes(more ? 'new-y' : '"turn_aborted"'));
+      });
       assert.ok(looks.held > 0, 'the look is held back');
-      const { records, lines } = await cutWhere(w, more ? (all) => all.some((line) => line.includes('new-y')) : interruptedIn);
+      const { records, lines } = await (more ? cutWhere(w, (all) => interruptedIn(all) && all.some((line) => line.includes('new-y'))) : cutAtWord(w, short));
       stop.abort();
       await a.turnEnd().catch(() => undefined);
       await a.close();
-      assert.ok(interruptedIn(lines));
-      if (!more) assert.ok(!lines.some((line) => line.includes('"turn_aborted"')), 'the main thread says it before the sub-agent does');
+      assert.deepEqual([interruptedIn(lines), lines.some((line) => line.includes('"turn_aborted"'))], [short !== 'main', short !== 'child'], 'who said it');
 
       const b = world(t, model, async () => [words('done')], { replay });
       await (await b.store.open('s1')).append(records);
@@ -622,10 +640,11 @@ for (const [model, replay] of [[CLASSIC, 'never'], [CLASSIC, 'safe'], [CODE, 'ne
       assert.equal((await again.turnEnd()).status, 'completed');
       await again.close();
       assert.ok(!b.ran.some((q) => q.startsWith('old')), 'none of the interrupted work');
+      if (!more) assert.match(JSON.stringify(b.bodies.at(-1).body.input), short === 'main' ? /the session stopped while this call ran. It may have taken effect: check list_agents/ : /interrupted before they finished, and are not running now: \/root\/child_a/, 'the main thread hears of it');
       if (model === CLASSIC) {
         assert.equal(b.ran.includes('new-y'), more);
         const answered = (await kept(b)).filter((item) => item?.type === 'function_call_output' && /agentrun: (not run|stopped)/.test(JSON.stringify(item.output)));
-        assert.equal(answered.length, more ? 0 : 2);
+        assert.equal(answered.length, short === 'child' ? 2 : 0);
       }
     });
   }
