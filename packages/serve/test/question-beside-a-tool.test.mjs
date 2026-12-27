@@ -152,6 +152,8 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
   };
   startOne(0);
   const recordOf = async () => (await journalRecords(server.readJournal(RUN), ctx)).entries;
+  /** The messages Pi was given, one still waiting in its queue included. */
+  const submitted = async () => (await journalRecords(server.readJournal(RUN), ctx)).submissions.filter((one) => one.type === "input");
   const rest = (what) => {
     let last;
     let quiet = 0;
@@ -206,7 +208,7 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
       await command("stop", {});
       await until(async () => (await server.runs.get(RUN)).state === "stopped", "the run stopped", 30_000);
     },
-    reopen: () => server.runs.reopen(RUN, { kind: "steer", body: { text: WORDS, message_id: "m-1" } }), llm, look, untilSeen, command, recordOf, hung, now, timeline, usage: () => runUsageOverStore(server, RUN),
+    reopen: () => server.runs.reopen(RUN, { kind: "steer", body: { text: WORDS, message_id: "m-1" } }), llm, look, untilSeen, command, recordOf, submitted, hung, now, timeline, usage: () => runUsageOverStore(server, RUN),
     loseRunner: () => (runners[0].kill(), startOne(1)),
     answer: () => command("steer", { text: WORDS, message_id: "m-1" }),
     raise: async () => ((shut = false), command("raise", { capUsd: 50 })),
@@ -558,6 +560,25 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a turn a pers
     assert.deepEqual([after.state, after.sent, run.ran], ["ended", 2, []]);
     assert.ok(after.calls.length > 0 && after.calls.every((one) => one === "write:failed"), `shown as not done: ${after.calls}`);
     if (says) assert.equal(told(run, NOT_RUN), round.length);
+  });
+  if (harness === "pi") for (const how of ["", ", the terminal still there", ", the next message on another runner", ", a message waiting", ", a message waiting in Pi's own queue"]) test(`an approval asked for beside a call that runs, its terminal's stop then${how}: the approval goes with the turn, and the next message is answered once`, { timeout: 120_000 }, async (t) => {
+    const run = await open(t, harness, ["read-1", "write-1"], { approval: true, stopped: true, lose: how.includes("another") });
+    await until(async () => run.ran.length === 1 && (await run.recordOf()).some((one) => one.kind === "agentrun.ask"), "asked, the other call running");
+    run.here.now = true;
+    if (how.includes("waiting")) await run.answer();
+    if (how.includes("queue")) await until(async () => (await run.submitted()).length === 2, "the message in Pi's queue");
+    await run.here.session.interrupt();
+    run.here.now = how.includes("still");
+    if (!how.includes("waiting")) {
+      const stopped = await run.look("stopped");
+      assert.deepEqual([stopped.state, stopped.pending, stopped.sent], ["stopped", "stopped", 1]);
+      if (how.includes("another")) run.loseRunner();
+      await run.reopen();
+      run.here.now = false;
+    }
+    const after = await run.look("after the next message");
+    assert.deepEqual([after.state, after.words, run.ran, after.calls], ["ended", [0, 1], ["read-1.md"], ["read:failed", "write:failed"]]);
+    bookedOnce(await run.recordOf());
   });
   if (harness === "pi") return;
   for (const how of ["the run's stop", "its terminal's", "its terminal's, the runner lost then", "its terminal's, a message waiting"]) for (const round of [["write-1", "write-2"], ["write-1", "write-2", "write-3"]]) {

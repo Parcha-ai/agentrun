@@ -3987,6 +3987,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (end === "parked") {
             claimPhase.move({ type: "wait-for-siblings" });
             await claimPhase.siblingsSettled(harness, spec);
+            if (!loopStop.snapshot.reason && !deps.signal.aborted && specNow?.attached && session!.stopped) {
+              // A client's stop cut the turn meanwhile, the parked call with it: there is nothing left to approve. The run
+              // ends as such a turn does, the ask withdrawn, and the next message is a turn of its own. pi's turn is over
+              // first, so that no later claim finds it open; one that does not settle parks as it stands.
+              const { race, timer } = settleRace(harness.waitForIdle(context).then(() => true as const, () => true as const), spec.stopSettleMs ?? STOP_SETTLE_MS);
+              const settled = await race;
+              clearTimeout(timer);
+              if (settled && !loopStop.snapshot.reason && !deps.signal.aborted) return await writeEnd(harness, root, gate, { state: "stopped", outcome: "stopped", summary: "the turn was interrupted" }, []);
+            }
             if (loopStop.snapshot.reason?.kind !== "command") return await parkClaim(harness, gate, "approval");
             end = "stop";
           }
