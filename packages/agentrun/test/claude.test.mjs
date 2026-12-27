@@ -546,6 +546,17 @@ test("the run's end closes the TUI and says so; a message too large for the run'
   assert.deepEqual(readdirSync(join(dir, "tmp")), [], "its launch folder removed");
 });
 
+test("a close that refuses the terminal (1008, 4401, 4403) is said by its reason alone, never with the command to attach again, exit 1", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-refused-close");
+  for (const code of [4403, 1008, 4401]) {
+    const { base } = await standIn(t, { closeWith: { code, reason: "this terminal may not attach", afterMs: 300 } });
+    const out = await cli({ ...env, FAKE_STAY_MS: "30000" }, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
+    assert.equal(out.code, 1, out.err);
+    assert.ok(out.err.endsWith("agentrun claude: this terminal may not attach\n"), out.err);
+    assert.doesNotMatch(out.err, /To attach again/);
+  }
+});
+
 /** A platform package as npm publishes the SDK's (package/claude), its binary FAKE_CLAUDE; and a registry serving it. */
 async function registry(t, bytes) {
   const asked = [];
