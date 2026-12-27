@@ -7,6 +7,8 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { runEntries } from "../dist/store-reads/journal.js";
 import { isMessageRow } from "../dist/timeline/index.js";
+import { fakeDesktopProvider } from "./computer-live-support.mjs";
+import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { connect, connectable, deliver } from "./github-support.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
@@ -25,16 +27,16 @@ const closed = (merged = true) => ({ ...base, action: "closed", number: PULL, pu
 const pushed = (sha) => ({ ...base, action: "synchronize", number: PULL, pull_request: pull({ head: { sha } }) });
 
 /** A server with GitHub connected, each run in a process of its own as the CLI's are, and a run asleep until something happens on its pull request. */
-async function waiting(t, { hold, until: last } = {}) {
+async function waiting(t, { hold, until: last, desktop } = {}) {
   withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
   await serverStoreOnTarget();
   const clock = fakeClock(new Date().toISOString());
-  const server = await connectable(t, { triggerClock: clock, faux: FAUX_WAKE, childRuns: {} });
+  const server = await connectable(t, { triggerClock: clock, faux: FAUX_WAKE, childRuns: {}, ...(desktop ? { computers: { load: desktop.load } } : {}) });
   await connect(server);
   const { webhook_secret: webhookSecret } = server.github.app;
   const { api } = server;
-  const words = `Calls ${JSON.stringify([["wake", { action: "set", reason: "Mend what the review asks.", pull_request: { repository: REPO, number: PULL }, ...(last ? { until: last } : {}) }]])}${hold ? `\nHold until ${hold}.` : ""}`;
-  const made = await api("POST", "/agents", agent("mender", { instructions: words, tools: ["wake"] }));
+  const words = `Calls ${JSON.stringify([["wake", { action: "set", reason: "Mend what the review asks.", pull_request: { repository: REPO, number: PULL }, ...(last ? { until: last } : {}) }]])}${hold ? `\nHold until ${hold}.` : ""}\nGo.`;
+  const made = await api("POST", "/agents", agent("mender", { instructions: words, tools: ["wake"], ...(desktop ? { computer: { kind: "desktop", provider: "e2b" } } : {}) }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const run = (await api("POST", "/agents/mender/runs", { input: { content: words }, max_cost_usd: 1 })).body.run_id;
   const wake = await until(async () => (await api("GET", "/triggers")).body.triggers.find((one) => one.target.run_id === run), 30_000, "the wake is set");
@@ -87,8 +89,14 @@ test("checks that fail together are one message, naming each", { timeout: 120_00
   await quiet(2);
 });
 
-test("what is no news wakes nobody: a push, an old commit's check, a cancelled or passed one, its own App's review, a stranger's, another pull request's", { timeout: 120_000 }, async (t) => {
-  const { send, quiet, slug } = await waiting(t);
+test("what is no news wakes nobody: a push, an old commit's check, a cancelled or passed one, its own App's review, a stranger's, another pull request's; and it costs the run nothing", { timeout: 120_000 }, async (t) => {
+  const file = join(await scratch(t), "requests");
+  withEnv(t, { [REQUESTS_ENV]: file, E2B_API_KEY: "fake-test-key" });
+  const desktop = fakeDesktopProvider({ resources: { cpus: 2, memoryMb: 4096 } });
+  const { api, run, send, quiet, slug } = await waiting(t, { desktop });
+  const usage = async () => (await api("GET", `/runs/${run}/usage`)).body;
+  await until(async () => (await usage()).computer_intervals[0]?.ended_at, 30_000, "its computer is let go");
+  const before = await usage();
   await send("pull_request", pushed(NEWER));
   await send("check_run", check("old", { sha: HEAD, head: NEWER }));
   await send("check_run", check("cancelled", { conclusion: "cancelled" }));
@@ -98,6 +106,8 @@ test("what is no news wakes nobody: a push, an old commit's check, a cancelled o
   await send("pull_request_review", review({}, { pull_request: pull({ number: 13 }) }));
   await send("pull_request_review", review({}, { repository: { full_name: "acme/other" } }));
   await quiet(1);
+  assert.deepEqual([notedRequests(file).length, desktop.record.created.length], [2, 1], "no model request, no computer");
+  assert.deepEqual(await usage(), before);
 });
 
 test("a failed check that a push overtook before the run heard of it is not told", { timeout: 120_000 }, async (t) => {

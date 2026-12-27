@@ -19,7 +19,7 @@
 // turn the trigger off. A firing past its trigger's max_active_runs is no failure: it waits (waits_on, no try counted) and
 // is driven again once a run of the trigger ends, read from the store by one query per tick for every waiting firing (the runner is another process: the
 // store is all the two share). One timer, at the soonest next time of an enabled trigger, next try of a due firing, or
-// WAIT_POLL_MS while a firing waits, is armed again after each change. A next time is reckoned from the last nominal time, never from the clock, so a
+// WAIT_POLL_MS while a firing waits (LOOK_MS when it waits for a run that itself waits for a person), is armed again after each change. A next time is reckoned from the last nominal time, never from the clock, so a
 // late timer does not drift. Of the times that came while the server was down, or its timer late past LATE_MS, the
 // latest fires if it is within the trigger's catch-up window and the rest are one `missed` row; the schedule goes on from
 // now. A failed firing queues a trigger.failed webhook message.
@@ -102,7 +102,8 @@ export const FAILURES_TO_PAUSE = 5;
 export const BACKOFF_MS = [5_000, 15_000, 60_000, 300_000] as const;
 /** The answers a try is retried on: the server or its store busy for now. Any other failure ends the firing failed. */
 const RETRYABLE = new Set(["rate_limited", "home_busy", "unavailable"]);
-/** How often the store is read for the waiting firings whose trigger has room again: one read for all of them. */
+/** How often the store is read for the waiting firings whose trigger has room again: one read for all of them. One behind a
+ *  run that waits for a person, which can be days, is read with the next look (LOOK_MS). */
 export const WAIT_POLL_MS = 500;
 /** The longest a server's timer sleeps. Servers on one store tell each other nothing: each reads it at least this often, so
  *  a time saved by a server that has gone since, or by a run's runner, is found by another. */
@@ -529,7 +530,8 @@ export class Triggers {
   /** While more is due than one read takes: when the first of those reads was. All that was due then is judged by that
    *  time, so none is missed only for the reads before its own. */
   private dueAsOf: number | undefined;
-  /** Whether a firing waits for its trigger's room (max_active_runs): the timer then reads the store every WAIT_POLL_MS. */
+  /** Whether a firing waits for its trigger's room (max_active_runs), or a wake for a run at work: the timer then reads the
+   *  store every WAIT_POLL_MS. */
   private waiting = false;
   /** The triggers whose day-kept keys are at their cap, said once until they are under it again. */
   private readonly seenFull = new Set<string>();
@@ -1099,10 +1101,10 @@ export class Triggers {
   }
 
   /** The wakes of run `runId` put to rest, in words: a person stopped, cancelled or archived it. The run sets new ones once
-   *  it goes on with a person's message. */
-  async restWakes(agentId: string, runId: string, detail: string): Promise<void> {
+   *  it goes on with a person's message. `setBy`: only those set by then. */
+  async restWakes(agentId: string, runId: string, detail: string, setBy = Infinity): Promise<void> {
     for (const row of await this.store.triggers.list(agentId)) {
-      if (!wakeOf(row.target) || (row.target as { run_id: string }).run_id !== runId || row.disabled !== null) continue;
+      if (!wakeOf(row.target) || (row.target as { run_id: string }).run_id !== runId || row.disabled !== null || row.createdAt > setBy) continue;
       await this.store.triggers.update(row.id, { enabled: false, nextAt: null, disabled: { at: iso(this.clock.now()), reason: WAKE_RESTS, detail } });
       await this.dropDue(row.id, detail);
     }
@@ -1217,7 +1219,7 @@ export class Triggers {
         else if (state.kind === "due" && state.waitsOn === null && (state.retryAt === null || state.retryAt <= now)) this.lineUp(firing.triggerId, firing.key);
       }
       const waiting = (await this.store.triggers.waiting(now)).filter((f) => !asleep.has(f.triggerId));
-      this.waiting = waiting.length > 0;
+      this.waiting = waiting.some((f) => !f.parked);
       for (const firing of waiting) if (firing.free) this.lineUp(firing.triggerId, firing.key);
     } catch (error) {
       // The store did not answer: the timer tries again after the backoff table's first wait.

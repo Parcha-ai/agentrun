@@ -9,7 +9,7 @@ import type { Store } from "./store/index.js";
 
 export type NextWake = { trigger_id: string; why: string; /** When it comes; null for one that waits on an event. */ at: string | null };
 /** What a wake's reason reads as while this server can't read back what to cut from it. */
-const WHY_WITHHELD = "Its reason is withheld: this server can't read back a sign-in the run was handed.";
+const WHY_WITHHELD = "Its reason is withheld: this server can't read now what has to be cut from it.";
 
 /** The reason of a wake of run `runId` as any read shows it: cut as everything served of that run is, or withheld while
  *  what to cut can't be read back. Never a refusal: one wake that can't be read hides no other. */

@@ -159,16 +159,17 @@ export interface EndRequest {
   readonly lastMessageId?: string;
 }
 
-/** Writes a stop or a cancel, once for its key and only for the turn its sender saw. "replayed": a command of this kind
- *  under the key is in the store already, written by a try whose answer was lost; a second one would stop whatever turn
+/** Writes a stop or a cancel, once for its key and only for the turn its sender saw. `sentAt`: a command of this kind
+ *  under the key is in the store already, written then by a try whose answer was lost; a second one would stop whatever turn
  *  runs by then. "final": the run is over, so nothing was written. A newer message than `lastMessageId` is 412, nothing
  *  written. The key is looked up before the run's state, so a retry after the run ended or opened again still finds its
  *  command. Written only while no command it was judged on has a newer one (CommandRaced), else read again. */
-async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "cancel", { key, lastMessageId }: EndRequest, now = Date.now()): Promise<"written" | "replayed" | "final" | "ended"> {
+async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "cancel", { key, lastMessageId }: EndRequest, now = Date.now()): Promise<"written" | "final" | "ended" | { readonly sentAt: number }> {
   for (let tries = 1; ; tries++) {
     const commands = key === undefined && lastMessageId === undefined ? [] : await store.commands(moment.id, 0);
     const newest = (of: string): number => commands.findLast((command) => command.kind === of)?.id ?? 0;
-    if (key !== undefined && commands.some((command) => command.kind === kind && isObject(command.body) && command.body.key === key && now - command.createdAt <= IDEMPOTENCY_TTL_S * 1000)) return "replayed";
+    const sent = key === undefined ? undefined : commands.find((command) => command.kind === kind && isObject(command.body) && command.body.key === key && now - command.createdAt <= IDEMPOTENCY_TTL_S * 1000);
+    if (sent) return { sentAt: sent.createdAt };
     // A run that reads over takes neither, whichever turn was meant.
     if (moment.terminal || (kind === "cancel" && moment.cancelled)) return "ended";
     if (lastMessageId !== undefined) {
@@ -193,12 +194,13 @@ async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "canc
  *  tool call waiting for approval, and ends the run stopped). A stop always lands — one command, no second path. An imported
  *  run, or one that reads ended (`moment.terminal`: one looking back after its job's end among them, whose end its
  *  look-back never undoes), has none to stop: `stopped` false, nothing written (and store.command refuses a final run,
- *  RunFinal). `request`: its key and the message it was sent after (sendEnd). */
-export async function stop(store: RunsStore, moment: RunMoment, request: EndRequest = {}): Promise<{ stopped: boolean; replayed?: true }> {
+ *  RunFinal). `request`: its key and the message it was sent after (sendEnd). `replayed`: when an earlier try under the
+ *  key wrote it. */
+export async function stop(store: RunsStore, moment: RunMoment, request: EndRequest = {}): Promise<{ stopped: boolean; replayed?: { readonly sentAt: number } }> {
   if (moment.importedSource !== undefined) return { stopped: false };
   await refuseSdkStop(store, moment.id);
   const sent = await sendEnd(store, moment, "stop", request);
-  return { stopped: sent === "written" || sent === "replayed", ...(sent === "replayed" ? { replayed: true as const } : {}) };
+  return typeof sent === "object" ? { stopped: true, replayed: sent } : { stopped: sent === "written" };
 }
 
 /** Cancels the run: one cancel command row, which the run's runner reads and applies (it ends the run cancelled, aborting
@@ -206,14 +208,14 @@ export async function stop(store: RunsStore, moment: RunMoment, request: EndRequ
  *  cancel's checks and their result, verbatim: an imported run, or one already ended or ending, has none to cancel (false,
  *  nothing written). A run's first end is its last, so a cancel that races the end is the runner's to drop. `request`: its
  *  key and the message it was sent after (sendEnd). */
-export async function cancel(store: RunsStore, moment: RunMoment, request: EndRequest = {}): Promise<{ requested: boolean; replayed?: true }> {
+export async function cancel(store: RunsStore, moment: RunMoment, request: EndRequest = {}): Promise<{ requested: boolean; replayed?: { readonly sentAt: number } }> {
   if (moment.importedSource !== undefined) return { requested: false };
   await refuseSdkStop(store, moment.id);
   const sent = await sendEnd(store, moment, "cancel", request);
   // A person's stop that still stands reads idle, not ended, yet its row is final: no command can be written for it, so
   // the cancel ends it in the store itself (cancelStopped). Any other final run was already ended: false.
   if (sent === "final") return { requested: await store.runs.cancelStopped(moment.id) };
-  return { requested: sent !== "ended", ...(sent === "replayed" ? { replayed: true as const } : {}) };
+  return typeof sent === "object" ? { requested: true, replayed: sent } : { requested: sent !== "ended" };
 }
 
 /** Older rows can lack launch metadata. Only that typed absence leaves their controls unchanged; a failed read

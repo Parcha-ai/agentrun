@@ -286,6 +286,48 @@ test("with run wakes off, a wake that has come stays as it is, and a hundred of 
   assert.equal(one.clock.timer.at - one.clock.t, LOOK_MS, "nor is the timer kept busy by them");
 });
 
+test(`a wake behind a run that waits for a person is looked at every ${LOOK_MS / 1000} s, one behind a run at work every half second, and it is told once the run is over`, async (t) => {
+  const one = await server(t, undefined, { wakes: true });
+  await agentWithRevision(one.store);
+  const db = await raw(one.file);
+  t.after(() => db.close());
+  const stands = (state) => db.run("UPDATE runs SET state = ? WHERE id = 'run-1'", state);
+  await one.store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
+  await stands("parked");
+  await dueRows(one.store, 1, { name: "behind", nextAt: T0 + 1_000, target: wake("run-1") });
+  one.clock.t = T0 + 1_000;
+  await one.engine.start();
+  const firing = async () => (await one.store.triggers.firings("trg-behind-00000"))[0];
+  const armedFor = (ms) => until(() => one.clock.timer !== null && one.clock.timer.at - one.clock.t === ms, 5_000, `armed for ${ms} ms`);
+  /** The timer that is armed now fires, and the tick it begins ends. */
+  const next = async () => {
+    const { at: time } = one.clock.timer;
+    one.clock.to(at(time));
+    await until(() => one.clock.timer !== null && one.clock.timer.at > time, 5_000, "armed again");
+  };
+  await until(async () => (await firing())?.waitsOn === "turn:run-1", 5_000, "it waits for the run's turn");
+  // The wait itself is followed by one soon look: it reads where the run stands.
+  await armedFor(500);
+  await next();
+  await armedFor(LOOK_MS);
+  await next();
+  await armedFor(LOOK_MS);
+  assert.deepEqual(one.did, []);
+  // The person answered: the run works again.
+  await stands("running");
+  await next();
+  await armedFor(500);
+  await next();
+  await armedFor(500);
+  assert.deepEqual(one.did, []);
+  await stands("ended");
+  const over = one.clock.timer.at;
+  one.clock.to(at(over));
+  await until(() => one.did.length === 1, 5_000, "told once the run is over");
+  assert.equal(one.did[0], (await firing()).key);
+  assert.equal(one.clock.t, over);
+});
+
 test("a firing in line here whose try failed on another server is not tried here before its next try", async (t) => {
   let open;
   const held = new Promise((resolve) => (open = resolve));
