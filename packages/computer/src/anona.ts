@@ -1,7 +1,8 @@
 // Anona Compute: sandboxes on Anona's microVMs, through E2B's API. Anona speaks it, so this is E2B's host (./e2b.ts) at
 // Anona's domain, every call through the same `e2b` package, with the three things Anona's templates change: a Linux
 // sandbox from the `base` template by default, /opt root's alone beside E2B's paths (a template there lets the sandbox user
-// own it), and no seed snapshot, since Anona refuses network settings on a create from one. Nothing else is Anona's own.
+// own it), and a network block that states egress (an empty denyOut), since on a create from the seed snapshot Anona keeps
+// the seed's network policy unless the block itself states egress. Nothing else is Anona's own.
 import { ANONA, ANONA_TEMPLATE } from "./descriptors/anona.js";
 import { createFor, E2BProvider, type E2BOptions, type E2BProviderOptions, type E2BVariant } from "./e2b.js";
 
@@ -17,8 +18,9 @@ const ANONA_VARIANT: E2BVariant = {
 	template: () => ANONA_TEMPLATE,
 	kind: "linux",
 	rootOnly: ["/opt"],
-	bake: false,
+	bake: true,
 	builds: false,
+	egressInNetwork: true,
 };
 
 /** The Anona provider's options: E2B's, less the ones Anona has no use for (exec is its one way in, and it builds no image). */

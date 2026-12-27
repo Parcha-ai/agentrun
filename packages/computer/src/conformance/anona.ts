@@ -41,7 +41,7 @@ export function settingsFromEnv(env: Env = process.env): AnonaSettings {
 }
 
 export const conformanceNotes: string[] = [
-	"anona: every computer is an Anona Compute sandbox (a microVM) started from the base template unless COMPUTER_ANONA_TEMPLATE names another, through the e2b SDK against Anona's domain; the daemon is a child of the sandbox's envd, started as a background command, its upload through envd's file API; the sandbox's timeout is its lifetime, capped at 30 minutes for the run. /opt is root's alone beside E2B's paths, and no seed snapshot is made, since Anona refuses network settings on a create from one. Network none, open and a list are init's. Linux only: no desktop and no Archil mount.",
+	"anona: every computer is an Anona Compute sandbox (a microVM) started from the base template unless COMPUTER_ANONA_TEMPLATE names another, through the e2b SDK against Anona's domain; the daemon is a child of the sandbox's envd, started as a background command, its upload through envd's file API; the sandbox's timeout is its lifetime, capped at 30 minutes for the run. /opt is root's alone beside E2B's paths, and create's network block states egress (an empty denyOut), since on a create from the seed snapshot Anona keeps the seed's network policy unless the block states egress. Network none, open and a list are init's. Linux only: no desktop and no Archil mount.",
 ];
 
 export interface AnonaModuleOptions extends HostedModuleOptions, Pick<AnonaProviderOptions, "Sandbox" | "daemonPath" | "timeouts" | "onNote"> {}

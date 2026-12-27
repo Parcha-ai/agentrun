@@ -132,6 +132,13 @@ export interface E2BVariant {
 	readonly bake: boolean;
 	/** Whether a spec's image is built through the SDK's Template. */
 	readonly builds: boolean;
+	/**
+	 * Whether create's network block states egress (an empty denyOut, which denies nothing). A cloud that keeps a
+	 * snapshot's own network policy unless the block itself states egress (Anona) otherwise reads a bare top-level
+	 * allowInternetAccess on a create from the seed as the SDK's default, and keeps the seed's setting. The SDK sends
+	 * only allowOut, denyOut, rules, dnsServers and egressProxy of the block's egress, so allowInternetAccess cannot go in it.
+	 */
+	readonly egressInNetwork?: boolean;
 }
 
 export const E2B_VARIANT: E2BVariant = { descriptor: E2B, domain: DEFAULT_DOMAIN, template: boxE2bTemplate, kind: "desktop", rootOnly: [], bake: true, builds: true };
@@ -300,6 +307,8 @@ class E2BHost implements MachineHost {
 	readonly upload?: MachineHost["upload"];
 	/** The template a create starts from when none is named, in the words of check(). */
 	readonly #defaultImage: string;
+	/** E2BVariant.egressInNetwork. */
+	readonly #egressInNetwork: boolean;
 	readonly #Sandbox: SdkSandboxClass;
 	readonly #connection: E2BConnectionOptions;
 	readonly #requestMs: number;
@@ -311,6 +320,7 @@ class E2BHost implements MachineHost {
 	constructor(Sandbox: E2BSandboxClass, connection: E2BConnectionOptions, requestMs: number, connect: "exec" | "dial", fetcher: typeof fetch, TemplateSdk?: E2BTemplateClass, variant: E2BVariant = E2B_VARIANT) {
 		this.descriptor = variant.descriptor;
 		this.#defaultImage = variant.template();
+		this.#egressInNetwork = variant.egressInNetwork === true;
 		this.#Sandbox = Sandbox as SdkSandboxClass;
 		const templates = TemplateSdk as Partial<Pick<SdkTemplate, "build" | "exists">> | undefined;
 		// A caller's image from a spec, where the SDK's Template builds one: exec alone, as a dial machine's start is the box
@@ -502,7 +512,7 @@ class E2BHost implements MachineHost {
 			metadata: { ...req.labels, [TIMEOUT_LABEL]: String(timeoutMs) },
 			envs: {},
 			allowInternetAccess: req.egress,
-			network: { allowPublicTraffic: false },
+			network: this.#egressInNetwork ? { allowPublicTraffic: false, denyOut: [] } : { allowPublicTraffic: false },
 			lifecycle: { onTimeout: "kill" },
 		};
 		const sandbox = await this.#Sandbox.create(req.image, options);

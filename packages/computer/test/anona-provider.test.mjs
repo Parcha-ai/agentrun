@@ -81,12 +81,20 @@ test("/opt is root's alone beside E2B's paths: Anona's templates let the sandbox
 	assert.deepEqual(new E2BProvider({ apiKey: KEY, Sandbox: recorder().Sandbox, daemonPath: DAEMON_PATH }).host.facts.rootOnly, ["/usr/local", "/usr/bin/envd", "/etc/inittab"]);
 });
 
-test("no seed snapshot: Anona refuses network settings on a create from one, so the host has no bake hook even where the SDK has snapshots", () => {
+test("a seed snapshot is made, and create's network block states egress (an empty denyOut), so Anona applies the computer's internet setting on a create from the seed", async () => {
 	const snapshots = { createSnapshot: async () => ({ snapshotId: "x" }), deleteSnapshot: async () => true, listSnapshots: () => ({ hasNext: false, nextItems: async () => [] }) };
-	assert.equal(setup({}, snapshots).provider.host.bake, undefined);
-	// A caller cannot turn it back on, and E2B's own host still has it with the same SDK.
-	assert.equal(setup({ bake: {} }, snapshots).provider.host.bake, undefined);
-	assert.equal(typeof new E2BProvider({ apiKey: KEY, Sandbox: recorder(snapshots).Sandbox, daemonPath: DAEMON_PATH }).host.bake?.snapshot, "function");
+	assert.equal(typeof setup({}, snapshots).provider.host.bake?.snapshot, "function");
+	for (const egress of [true, false]) {
+		const { rec, provider } = setup();
+		await assert.rejects(provider.host.create({ image: "base", lifetimeMs: 60_000, labels: {}, egress }, { timeoutMs: 1000 }));
+		const [, , options] = rec.calls.find(([name]) => name === "Sandbox.create");
+		assert.equal(options.allowInternetAccess, egress);
+		assert.deepEqual(options.network, { allowPublicTraffic: false, denyOut: [] });
+	}
+	// E2B's own host sends the block as before.
+	const e2b = recorder();
+	await assert.rejects(new E2BProvider({ apiKey: KEY, Sandbox: e2b.Sandbox, daemonPath: DAEMON_PATH }).host.create({ image: "base", lifetimeMs: 60_000, labels: {}, egress: true }, { timeoutMs: 1000 }));
+	assert.deepEqual(e2b.calls.find(([name]) => name === "Sandbox.create")[2].network, { allowPublicTraffic: false });
 });
 
 test("no image is built from a spec: the SDK's Template is not used, even when the SDK has one", () => {

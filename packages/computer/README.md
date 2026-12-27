@@ -2702,8 +2702,8 @@ Its API is compatible with E2B's: the `e2b` package works against its domain, `c
   the `base` template, which `prepareImage()` answers (or the template `options.template` names);
 - the domain, `compute.anonalabs.com` unless `domain` or `apiUrl` names another;
 - `/opt` root's alone, beside E2B's paths (`HostFacts.rootOnly`), since Anona's templates let the sandbox user own it;
-- no seed snapshot (`bake: false`), since Anona refuses network settings on a create from one; and no image built from a
-  spec.
+- a network block that states egress, an empty `denyOut` (`egressInNetwork`), since on a create from the seed snapshot
+  Anona keeps the seed's network policy unless the block itself states egress; and no image built from a spec.
 
 The daemon is a child of envd, started through the host's `exec` (connect `exec` alone: Anona has no dial path). Everything
 else, the lifetime, the listing, the release, the port and the checks, is E2B's host's, described under [E2B](#e2b).
