@@ -116,7 +116,7 @@ import { createReleaseWindow, type ReleaseRoom, type SettleHook } from "./loop/r
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
-import { CHILD_ASKS_NOBODY, deniedText as setToDenyText, CUT_BY_STOP, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
+import { CHILD_ASKS_NOBODY, CALLS_CUT_BY_STOP, deniedText as setToDenyText, CUT_BY_STOP, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { providerStatus } from "../key-refusal.js";
 import { endedOnModelLogin, modelLoginStop } from "../model-access.js";
@@ -2916,9 +2916,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // words would stand as the tool's own answer, for the journal takes commits until the run's computer is let go.
             // A tool that acts is left open, as a killed runner leaves it: pi says in the next claim that it was interrupted
             // and may have run in part, and never runs it again. Left open, a tool that only reads would be run again, its
-            // provider asked twice: it is answered that it has no result. A script, tools_call and the calls in them are not of these.
-            const cutByStop = () => !record && leftForNextClaim() && !tool.nests && !toolContext.callId.includes("/");
-            const answerOfCut = async () => (tool.replay === "safe" ? { text: CUT_BY_STOP, isError: true } : heldUntilAborted(toolContext.signal));
+            // provider asked twice: it is answered that it has no result. So is a script, tools_call or a learned workflow, and that
+            // a call in it may have taken effect. The calls in them are not of these.
+            const cutByStop = () => !record && leftForNextClaim() && !toolContext.callId.includes("/");
+            const answerOfCut = async () => (tool.nests ? { text: CALLS_CUT_BY_STOP, isError: true } : tool.replay === "safe" ? { text: CUT_BY_STOP, isError: true } : heldUntilAborted(toolContext.signal));
             try {
               const answer = await sideEffect({
                 replaySafe: tool.replay === "safe",
