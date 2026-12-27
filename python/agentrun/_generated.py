@@ -14182,9 +14182,12 @@ class CreateTriggerResponseTarget2Input(TypedDict):
     content: str
 
 
-class CreateTriggerResponseTarget2Wake(TypedDict):
+class _CreateTriggerResponseTarget2WakeRequired(TypedDict):
     by: Literal["run"]
     reason: str
+
+
+class CreateTriggerResponseTarget2Wake(_CreateTriggerResponseTarget2WakeRequired, total=False):
     until: str
 
 
@@ -14585,9 +14588,12 @@ class GetTriggerResponseTarget2Input(TypedDict):
     content: str
 
 
-class GetTriggerResponseTarget2Wake(TypedDict):
+class _GetTriggerResponseTarget2WakeRequired(TypedDict):
     by: Literal["run"]
     reason: str
+
+
+class GetTriggerResponseTarget2Wake(_GetTriggerResponseTarget2WakeRequired, total=False):
     until: str
 
 
@@ -14928,9 +14934,12 @@ class ListTriggersResponseTriggersItemTarget2Input(TypedDict):
     content: str
 
 
-class ListTriggersResponseTriggersItemTarget2Wake(TypedDict):
+class _ListTriggersResponseTriggersItemTarget2WakeRequired(TypedDict):
     by: Literal["run"]
     reason: str
+
+
+class ListTriggersResponseTriggersItemTarget2Wake(_ListTriggersResponseTriggersItemTarget2WakeRequired, total=False):
     until: str
 
 
@@ -15566,9 +15575,12 @@ class UpdateTriggerResponseTarget2Input(TypedDict):
     content: str
 
 
-class UpdateTriggerResponseTarget2Wake(TypedDict):
+class _UpdateTriggerResponseTarget2WakeRequired(TypedDict):
     by: Literal["run"]
     reason: str
+
+
+class UpdateTriggerResponseTarget2Wake(_UpdateTriggerResponseTarget2WakeRequired, total=False):
     until: str
 
 

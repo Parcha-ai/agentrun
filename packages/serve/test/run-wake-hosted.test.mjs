@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Triggers } from "../dist/triggers.js";
+import { BACKOFF_MS, Triggers } from "../dist/triggers.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { RUN_STOPPED, WAKE_REMOVED, WAKE_TURNED_OFF } from "../dist/run-wakes.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
@@ -27,8 +27,11 @@ const answers = (status, body) => (res) => res.writeHead(status, { "content-type
 const TAKEN = answers(202, {});
 const keep = (retry_after_s) => answers(503, { code: "wake_not_yet", wake: "keep", retry_after_s });
 
+/** The name on a hold no server lets go of. */
+const STOPPED = "stopped";
+
 /** A server with wakes on and a launch hook, one run asleep on it, and `say`, what the host answers each hand with. */
-async function hosted(t, { wakes = true, ...more } = {}) {
+async function hosted(t, { wakes = true, cap = 1, ...more } = {}) {
   withEnv(t, wakes ? { AGENTRUN_RUN_WAKES: "1" } : {}, ["AGENTRUN_RUN_WAKES"]);
   await serverStoreOnTarget();
   const host = { say: TAKEN };
@@ -37,8 +40,21 @@ async function hosted(t, { wakes = true, ...more } = {}) {
   const clock = fakeClock(START);
   const options = { data, triggerClock: clock, launchHook: { url: hook.url, secret: mintSecret() }, ...more };
   let server = await serve(t, options);
+  const set = [];
+  /** Each wake's last hand over and let go of in the store: the engine passes over a firing still held, and a server
+   *  stopped before that leaves the hold behind until its time runs out. */
+  const free = async () => {
+    for (const id of set) {
+      const mine = { key: "none", holder: "test", kind: "drive" };
+      await until(async () => {
+        const others = await server.store.triggers.hold(id, mine, { now: clock.now(), until: clock.now() });
+        await server.store.triggers.letGo(id, mine);
+        return others.every((hold) => hold.holder === STOPPED);
+      }, 10_000, `${id} is let go of`);
+    }
+  };
   await made(server.api, "chat");
-  const began = await server.api("POST", "/agents/chat/runs", { input: { content: "Say hello." }, max_cost_usd: 1 });
+  const began = await server.api("POST", "/agents/chat/runs", { input: { content: "Say hello." }, ...(cap === null ? {} : { max_cost_usd: cap }) });
   assert.ok(began.status < 300, JSON.stringify(began.body));
   const run = began.body.run_id;
   await follow(server.api, run, ["completed"]);
@@ -49,23 +65,39 @@ async function hosted(t, { wakes = true, ...more } = {}) {
     /** A wake the run set, due at `due`; with `every_s`, again and again. */
     wake: async (id, { due = T + MINUTE, until: last = T + 30 * DAY, reason = NOTE, every_s } = {}) => {
       const source = every_s ? { kind: "schedule", every_s, start_at: iso(due) } : { kind: "schedule", at: iso(due) };
-      await server.store.triggers.create({ id, agentId: "chat", name: `wake ${id}`, enabled: true, source, nextAt: due, catchupWindowS: 3_600, target: { kind: "message_run", run_id: run, input: { content: "Wake." }, wake: { by: "run", reason, until: iso(last) } } });
+      await server.store.triggers.create({ id, agentId: "chat", name: `wake ${id}`, enabled: true, source, nextAt: due, catchupWindowS: 3_600, target: { kind: "message_run", run_id: run, input: { content: "Wake." }, wake: { by: "run", reason, ...(last === null ? {} : { until: iso(last) }) } } });
+      set.push(id);
     },
     row: (id) => server.store.triggers.get(id),
     store: () => server.store,
     /** The trigger's firings, oldest first. */
     fired: async (id) => (await server.store.triggers.firings(id)).sort((a, b) => a.nominalAt - b.nominalAt || a.at - b.at),
-    /** The clock moved to `ms` once the timer is armed, and what falls due by then driven: until the host has had `n` hands,
-     *  or, with none named, for 300 ms. The timer is armed anew after each write, so one armed since is fired too. */
+    /** The clock moved to `ms` once the last hand is over and the timer is armed, and what falls due by then driven: until
+     *  the host has had `n` hands, or, with none named, for 300 ms. The timer is armed anew after each write, so one armed
+     *  since is fired too. A look that passes over a firing the engine still has in hand comes again BACKOFF_MS[0] on: here
+     *  without that wait. */
     on: async (ms, n) => {
+      await free();
       await until(() => clock.timer !== null, 10_000, "the timer is armed");
       const end = Date.now() + 300;
-      await until(() => (clock.to(iso(ms)), n === undefined ? Date.now() >= end : hook.got.length >= n), 10_000, `hand ${n}, at ${iso(ms)}`);
+      const look = () => {
+        clock.to(iso(ms));
+        const held = clock.timer;
+        if (!held || held.at > ms + BACKOFF_MS[0]) return;
+        clock.timer = null;
+        held.fire();
+      };
+      await until(() => (look(), n === undefined ? Date.now() >= end : hook.got.length >= n), 10_000, `hand ${n}, at ${iso(ms)}`);
     },
     deliver: (sent) => server.api("POST", `/runs/${sent.run_id}/messages`, { content: sent.input.content, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } }),
     messages: async (n) => (await follow(server.api, run, ["completed"], { done: (all) => all.filter(isMessageRow).length >= n })).rows.filter(isMessageRow).map((row) => row.text ?? row.summary),
-    again: async () => {
+    /** The server stopped, no wake in its hand, and one started on its store, the clock moved to `ms` meanwhile when it is
+     *  named, and `left` done as the last thing before the stop. */
+    again: async (ms, left) => {
+      await free();
+      await left?.();
       await server.close();
+      if (ms !== undefined) clock.to(iso(ms));
       server = await serve(t, options);
     },
   };
@@ -124,8 +156,20 @@ test("the seconds a host names are bounded: none, zero, a negative one, a word a
   assert.equal(at.hook.got.length, 9);
 });
 
+test("a run with no cap and a wake with no last time: its host brings it to the run each time, months on too", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t, { cap: null });
+  await at.wake("w", { every_s: 45 * 86_400, until: null });
+  for (const n of [1, 2, 3]) {
+    await at.on(T + MINUTE + (n - 1) * 45 * DAY, n);
+    await atHost(at);
+    assert.equal((await at.deliver(at.hands()[n - 1])).status, 202);
+    assert.equal((await at.messages(n + 1)).length, n + 1);
+  }
+  assert.deepEqual([(await at.row("w")).enabled, (await at.row("w")).disabled], [true, null]);
+});
+
 for (const [what, { last, end }] of Object.entries({
-  "seven days after it came due": { last: T + 30 * DAY, end: T + MINUTE + 7 * DAY },
+  "seven days after it came due": { last: null, end: T + MINUTE + 7 * DAY },
   "a day past its own last time": { last: T + 2 * MINUTE, end: T + 2 * MINUTE + DAY },
 })) {
   test(`time wins over a host that says keep for ever: the wake is dropped ${what}, told once`, { timeout: 120_000 }, async (t) => {
@@ -179,14 +223,14 @@ test("a host that says rest of two wakes in one message ends both, the one never
   await at.wake("new", { due: next - MINUTE, reason: "Never tried." });
   at.host.say = answers(409, { code: "run_not_reached", wake: "rest" });
   // Both fall due with the server away, so the next message is made of the two.
-  at.clock.to(iso(next + MINUTE));
-  await at.again();
+  await at.again(next + MINUTE);
   await until(() => at.hook.got.length >= 2, 10_000, "told");
   const content = at.hands()[1].input.content;
   assert.ok(content.includes(NOTE) && content.includes("Never tried."), content);
   for (const id of ["old", "new"]) {
     await until(async () => (await at.row(id)).disabled !== null, 10_000, `${id} rests`);
-    const fired = await at.fired(id);
+    // The wakes are put to rest before their firings are settled.
+    const fired = await settled(at, id, 1);
     assert.deepEqual([fired.at(-1).status, fired.at(-1).reason], ["skipped", "run_not_reached"], id);
   }
   const { triggers } = (await at.api("GET", `/triggers?run_id=${at.run}`)).body;
@@ -195,6 +239,44 @@ test("a host that says rest of two wakes in one message ends both, the one never
   await at.on(next + 60 * MINUTE);
   assert.equal(at.hook.got.length, 2, "neither is told again");
 });
+
+for (const [what, off] of Object.entries({ "both wakes of a message": ["one", "two"], "the first of a message's two wakes": ["one"] })) {
+  test(`a server that stops once ${what} rest, before their firings are settled: the next one settles them and tells none of them again, and a later wake comes`, { timeout: 120_000 }, async (t) => {
+    const at = await hosted(t);
+    await at.wake("one");
+    await at.wake("two", { reason: "Second." });
+    await at.wake("later", { due: T + 60 * MINUTE, reason: "Later." });
+    at.host.say = keep(900);
+    await at.on(T + MINUTE, 1);
+    for (const id of ["one", "two"]) await waits(at, id, T + 16 * MINUTE);
+    for (const id of off) await at.store().triggers.update(id, { enabled: false, nextAt: null, disabled: { at: iso(T + MINUTE), reason: "wake_rests", detail: "not_ready" } });
+    const { wake } = (await at.api("GET", `/runs/${at.run}`)).body;
+    assert.equal(wake.trigger_id, off.length === 2 ? "later" : "two", "one at rest is not the run's next wake");
+    at.host.say = TAKEN;
+    // The stopped server had them in hand: the next one leaves them until that hold's time is over.
+    const over = T + 19 * MINUTE;
+    await at.again(T + 17 * MINUTE, async () => {
+      for (const id of off) await at.store().triggers.hold(id, { key: (await at.fired(id))[0].key, holder: STOPPED, kind: "drive" }, { now: at.clock.now(), until: over });
+    });
+    let n = 1;
+    // The other one is still a wake of the run: told on its own, once.
+    if (off.length === 1) {
+      await at.on(T + 17 * MINUTE, ++n);
+      await atHost(at, "two");
+      assert.ok(!at.hands()[1].input.content.includes(NOTE), at.hands()[1].input.content);
+      assert.equal((await at.deliver(at.hands()[1])).status, 202);
+      await at.messages(2);
+    }
+    await at.on(over + 1);
+    for (const id of off) assert.deepEqual((await settled(at, id, 1)).map((f) => [f.status, f.reason]), [["skipped", "not_ready"]], id);
+    await at.on(T + 60 * MINUTE, ++n);
+    await atHost(at, "later");
+    const last = at.hands()[n - 1];
+    assert.deepEqual([last.trigger_id, last.input.content.includes("Later."), last.input.content.includes(NOTE)], ["later", true, false]);
+    await at.on(T + 61 * MINUTE);
+    assert.equal(at.hook.got.length, n, "none is told again");
+  });
+}
 
 test("a host's word on a wake counts in a 2xx too: kept, fired again under a new key, then at rest", { timeout: 120_000 }, async (t) => {
   const at = await hosted(t);

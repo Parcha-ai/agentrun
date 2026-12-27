@@ -2102,7 +2102,7 @@ const TRIGGER_TARGET_READ = {
     const { properties } = one as { properties: Json };
     if ((properties.kind as { const?: unknown }).const !== "message_run") return one;
     return { ...(one as object), properties: { ...properties, wake: {
-      ...closed({ by: { const: "run" }, reason: { type: "string", description: "The run's own note, read back to it in a block marked untrusted." }, until: { ...DATE_TIME, description: "The last time it may wake the run." } }),
+      ...closedWith({ by: { const: "run" }, reason: { type: "string", description: "The run's own note, read back to it in a block marked untrusted." } }, { until: { ...DATE_TIME, description: "The last time it may wake the run; absent when the run named none." } }),
       description: "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",
       "x-agentrun-serve": "runwake/1",
     } } };

@@ -1815,7 +1815,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       if (!runWakes(deps.env)) throw new ClaimRefused("This server wakes no run.");
       // One at a time for the claim: the most a run may have set is counted and written with no other call in between.
       const call = wakeLine.then(() => accountCall(WAKE_TOOL, input, callId, async (args) =>
-        (await import("./wake-rows.js")).wakeCall(store, { runId: claim.runId, agentId: run.agentId, capped: launch.maxCostUsd !== undefined }, args, typeof callId === "string" ? callId : undefined, Date.now())));
+        (await import("./wake-rows.js")).wakeCall(store, { runId: claim.runId, agentId: run.agentId }, args, typeof callId === "string" ? callId : undefined, Date.now())));
       wakeLine = call.then(() => undefined, () => undefined);
       return call;
     },

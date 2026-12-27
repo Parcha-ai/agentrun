@@ -10,7 +10,7 @@
 // less one that a person removed or whose own time is over since.
 // Only a wake's answer is read so: another trigger's receiver never holds its firing open, nor turns it off.
 import type { FiringRow } from "./store/store.js";
-import { WAKE_KEPT_PAST_MS, type Wake } from "./run-wakes.js";
+import { lastOf, WAKE_KEPT_PAST_MS, type Wake } from "./run-wakes.js";
 import { isObject } from "./validate.js";
 
 /** What the host said of a wake (HookFailed `wake`, Handed `wake`). */
@@ -56,7 +56,7 @@ export function hostWakeOf(body: unknown): HostWake | undefined {
 }
 
 /** When a wake due since `nominalAt` is dropped, its host still not ready. */
-export const hostKeptUntil = (wake: Wake, nominalAt: number): number => Math.min(Date.parse(wake.until) + WAKE_KEPT_PAST_MS, nominalAt + WAKE_HOST_KEPT_MS);
+export const hostKeptUntil = (wake: Wake, nominalAt: number): number => Math.min(lastOf(wake) + WAKE_KEPT_PAST_MS, nominalAt + WAKE_HOST_KEPT_MS);
 
 /** The newest firings of the wakes a message tells of (`histories`, each newest first) that their host took and did not
  *  deliver, since the last it did, oldest first. */

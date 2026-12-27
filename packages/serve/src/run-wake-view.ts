@@ -4,7 +4,7 @@
 import type { Json } from "./validate.js";
 import type { RunCut } from "./run-cut.js";
 import { redacted } from "./key-refusal.js";
-import { OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, wakeOf, WAKES_MAX, wakeToldWith } from "./run-wakes.js";
+import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, wakeOf, WAKES_SPENT_KEPT, wakeToldWith } from "./run-wakes.js";
 import { hostKeptUntil, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import type { Store } from "./store/index.js";
 import type { FiringRow, TriggerRow } from "./store/store.js";
@@ -47,7 +47,7 @@ async function nextWakes(rows: readonly TriggerRow[], waiting: readonly FiringRo
   for (const firing of waiting) due.set(firing.triggerId, Math.min(due.get(firing.triggerId) ?? Infinity, firing.nominalAt));
   const soonest = new Map<string, { id: string; why: string; at: number }>();
   for (const row of rows) {
-    const at = due.get(row.id) ?? (row.enabled && Date.parse(wakeOf(row.target)!.until) > now ? (row.nextAt ?? Infinity) : undefined);
+    const at = due.get(row.id) ?? (row.enabled && lastOf(wakeOf(row.target)!) > now ? (row.nextAt ?? Infinity) : undefined);
     if (at === undefined) continue;
     const runId = (row.target as { run_id: string }).run_id;
     if (!soonest.has(runId) || at < soonest.get(runId)!.at) soonest.set(runId, { id: row.id, why: wakeOf(row.target)!.reason, at });
@@ -70,9 +70,9 @@ const endedByPerson = (row: TriggerRow): boolean => {
 const elsewhere = ({ status, reason }: FiringRow): boolean =>
   status === "missed" || status === "ignored" || (status === "skipped" && (BY_PERSON.has(reason) || reason === WAKE_UNDELIVERED || reason === WAKE_MOVED || (reason?.startsWith(TOLD_WITH) ?? false)));
 
-/** The ended wakes of a run whose firings are read for the one it missed, the newest to end: enough, since no more than
- *  WAKES_MAX were set at once when that one came due, and each set later came due later. */
-const ENDED_READ = WAKES_MAX;
+/** The ended wakes of a run whose firings are read for the one it missed, the newest to end: as many as
+ *  a run keeps once it sets another. */
+const ENDED_READ = WAKES_SPENT_KEPT;
 /** Of the wakes `rows`, each one still to come (`waiting`: one that came due and is not told yet) and each run's newest
  *  ended ones: a run keeps every wake ever put to rest. */
 function worthReading(rows: readonly TriggerRow[], waiting: readonly FiringRow[]): TriggerRow[] {
