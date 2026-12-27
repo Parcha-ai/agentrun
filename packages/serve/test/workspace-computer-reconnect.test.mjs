@@ -20,12 +20,13 @@ import { Channel } from "../dist/runner/run-channel.js";
 import { computerHere } from "../dist/runner/run-child-deps.js";
 import { journalSessions } from "../dist/runner/sessions.js";
 import { archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
-import { heldCutMs, heldCutTime, heldFilesWorkspace } from "../dist/workspace/held-files.js";
+import { heldFilesWorkspace } from "../dist/workspace/held-files.js";
 import { heldRedactorOf } from "../dist/runner/redact.js";
 import { lineOf } from "../dist/workspace/computer-reconnect.js";
 import { FINAL_SYNC_MS } from "../dist/workspace/synced-folder.js";
 import { finalSyncRelease } from "../dist/runner/final-sync.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { holdChecks } from "./fixtures/checks-held.mjs";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
@@ -1325,8 +1326,7 @@ test("a release's own last copy that is slow and still moves past the time it ma
 
 for (const [what, stands] of [["fails", false], ["stands still", true]]) test(`a release's own last copy whose try of a file not saved ${what}: the computer goes once, within one stand-still, and its time is booked to there`, async (t) => {
   const { told, deps } = copyLimits({ stillMs: 300, maxMs: 20_000, last: () => true });
-  heldCutTime.ms = (size) => (size > 128 * 1024 ? 1 : heldCutMs(size));
-  t.after(() => void (heldCutTime.ms = heldCutMs));
+  holdChecks(t, (size) => size > 128 * 1024);
   const saved = new FakeArchilDisk();
   const { seen, answer, machine, pass, booked, store } = await desktop(t, { deps: { ...deps, workspace: heldFilesWorkspace(archilWorkspace(saved, SYNCED), heldRedactorOf(["not-a-secret-canary-release-1"], [])) } });
   writeFileSync(join(machine.root, "big.log"), "a line of a log\n".repeat(20_000));
