@@ -1620,6 +1620,8 @@ class SqliteStore implements Store, LeaseStore {
       },
     };
 
+    // The triggers a run set for itself, by the server's own mark: an agent called "wake" is none. Parsed only where the text names it.
+    const ownWakes = `SELECT id FROM triggers WHERE CASE WHEN target LIKE '%"wake"%' THEN ${d.jsonText(readableJson(d, "target"), ["wake", "by"])} = 'run' ELSE FALSE END`;
     this.triggers = {
       get: async (id) => {
         const row = await db.get<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE id = ?`, id);
@@ -1804,12 +1806,12 @@ class SqliteStore implements Store, LeaseStore {
       wakesAtHost: async (runId) =>
         (await db.all<FiringRecord>(
           `SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE status = 'sent' AND retry_at IS NOT NULL AND run_id ${runId === undefined ? "IS NOT NULL" : "= ?"}
-             AND trigger_id IN (SELECT id FROM triggers WHERE target LIKE ?) ORDER BY retry_at, ${d.firingOrder}`,
-          ...(runId === undefined ? [] : [runId]), '%"wake"%',
+             AND trigger_id IN (${ownWakes}) ORDER BY retry_at, ${d.firingOrder}`,
+          ...(runId === undefined ? [] : [runId]),
         )).map(firingOf),
       wakesBack: (clockNow) =>
         db.write([{ sql: `UPDATE trigger_firings SET status = 'due', run_id = NULL, retry_at = NULL WHERE status = 'sent' AND retry_at < ? AND run_id IS NOT NULL
-             AND trigger_id IN (SELECT id FROM triggers WHERE target LIKE ?)`, params: [clockNow, '%"wake"%'] }]).then(() => undefined),
+             AND trigger_id IN (${ownWakes})`, params: [clockNow] }]).then(() => undefined),
       fireAgain: async (triggerId, key, reason, next) =>
         db.transaction(async (tx) => {
           await d.lockRow(tx, "triggers", "id", triggerId);
