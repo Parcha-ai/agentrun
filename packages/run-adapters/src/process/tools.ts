@@ -140,9 +140,12 @@ function parkedUntilAborted(signal: AbortSignal, tool: string): Promise<never> {
  * The host's gate, asked about a call before anything of it is written: the first step of every harness's tool bridge
  * (this one's, and the faux harness's, run-adapters/testing). Undefined when it allows the call; the refusal for a deny,
  * whose words are the call's answer; a park holds the call until `signal` is aborted (the run parked and this process
- * lets go of it), then rejects, so the harness is never handed a result for it.
+ * lets go of it), then rejects, so the harness is never handed a result for it. With `signal` aborted already it rejects
+ * and the gate is not asked.
  */
 export async function askGate(gate: (call: GateCall) => Promise<GateAnswer>, call: GateCall, signal: AbortSignal): Promise<{ deny: string } | undefined> {
+  // Its turn was stopped while it waited for another call: nobody is asked about a call that will not run.
+  if (signal.aborted) throw new Error(`${call.tool} was not asked about: its turn was stopped`);
   const answer = await gate(call);
   if (answer === 'allow') return undefined;
   if ('deny' in answer) return answer;

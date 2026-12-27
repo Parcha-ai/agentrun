@@ -21,8 +21,8 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
-import { SessionHalt, type DriveContext, type HostTool, type SessionState } from "@parcha/agentrun-kernel/kernel";
-import { journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
+import { SessionHalt, type Drive, type DriveContext, type HostTool, type SessionState } from "@parcha/agentrun-kernel/kernel";
+import { journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, stoppedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 import { peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { openCodeConfig } from "./config.js";
 import { askedForSummary, ownMessage, stopAtSummary, unfinishedSummaries, danglingCalls, settleCall } from "./transcript.js";
@@ -239,6 +239,18 @@ function replayEvents(events: readonly SyncEvent[], dir: string): { id: string; 
     if (isPlain(info.path)) next.path = { ...info.path, ...("cwd" in info.path ? { cwd: moved(info.path.cwd) } : {}), ...("root" in info.path ? { root: moved(info.path.root) } : {}) };
     return { id: e.id, aggregateID: e.aggregate_id, seq: e.seq, type: e.type, data: { ...e.data, info: next } };
   });
+}
+
+/** Each call the session's record left with no end, ended as stopped: no later drive runs it (AdapterSession.stopCalls). */
+export async function answerStoppedCalls(drive: Drive): Promise<void> {
+  const journal = new NativeJournal(drive);
+  let mirrored: readonly SyncEvent[] = (await journal.read<unknown>(SYNC_STREAM)).map((r) => r.data).filter(isSyncEvent);
+  for (const { call, outcome } of stoppedCalls(drive, danglingCalls(mirrored))) {
+    const settled = settleCall(mirrored, call.callId, outcome);
+    for (const event of settled.slice(mirrored.length)) journal.append(SYNC_STREAM, event, { id: event.id });
+    mirrored = settled;
+  }
+  await journal.flush();
 }
 
 const isSyncEvent = (value: unknown): value is SyncEvent =>
