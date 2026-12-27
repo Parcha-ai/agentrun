@@ -606,10 +606,10 @@ test('no call of an interrupted sub-agent runs after a crash', { skip, timeout: 
   await a.send('go');
   await until(() => w.children().get('child_a')?.state === 'idle');
   assert.ok(looks.held > 0, 'the look is held back');
-  // The crash comes once the log holds the end of both calls. One before that finds a sub-agent still at work, and its calls go on.
+  // The crash comes once the log holds the end of both calls, or of their turn. One before that finds a sub-agent still at work, and its calls go on.
   await until(async () => {
     const [items, calls] = [await kept(w), await lookups()];
-    return calls.every((id) => items.some((item) => item?.type === 'function_call_output' && item.call_id === id));
+    return items.some((item) => item?.type === 'turn_aborted') || calls.every((id) => items.some((item) => item?.type === 'function_call_output' && item.call_id === id));
   });
   w.crashed = true;
   stop.abort();
@@ -699,9 +699,10 @@ for (const [model, replay] of [[CLASSIC, 'never'], [CLASSIC, 'safe'], [CODE, 'ne
   }
 }
 
-// Codex ends an interrupted call itself, "cancelled", and the look has that in the log within a fraction of a second.
-for (const replay of ['never', 'safe']) {
-  test(`${replay}: a restart runs no call of an interrupted sub-agent that Codex has ended itself, and keeps Codex's one answer to it`, { skip, timeout: 60_000 }, async (t) => {
+// Codex ends an interrupted call itself, "cancelled", and the look has that in the log within a fraction of a second. On a
+// slow machine it ends the turn first, and then writes no end for a call that had none yet: `cut` leaves that many of the two.
+for (const replay of ['never', 'safe']) for (const cut of [2, 1, 0]) {
+  test(`${replay}: a restart runs no call of an interrupted sub-agent that Codex has ended itself, and keeps Codex's one answer to it${cut < 2 ? `, ${cut} of the two in the log` : ''}`, { skip, timeout: 60_000 }, async (t) => {
     const w = world(t, CLASSIC, async (who, k) => {
       if (who !== ROOT) return [lookupBy(CLASSIC, 'old-x'), lookupBy(CLASSIC, 'old-y')];
       if (k === 0) return [spawn('child_a')];
@@ -716,15 +717,19 @@ for (const replay of ['never', 'safe']) {
     const a = await w.open_(stop.signal);
     await a.send('go');
     await until(async () => (await kept(w)).some((item) => item?.type === 'turn_aborted'));
-    const { records, lines } = await cutWhere(w, (all) => {
+    let { records, lines } = await cutWhere(w, (all) => {
       const each = answers(all.map((line) => JSON.parse(line).payload));
-      return each.length === 2 && each.every((one) => one.length === 1);
+      return each.length === 2 && (each.every((one) => one.length === 1) || all.some((line) => line.includes('"turn_aborted"')));
     });
     stop.abort();
     await a.turnEnd().catch(() => undefined);
     await a.close();
-    const before = answers(lines.map((line) => JSON.parse(line).payload));
-    assert.ok(before.every(([one]) => one.includes('cancelled')), `Codex's own words: ${JSON.stringify(before)}`);
+    const ended = () => answers(lines.map((line) => JSON.parse(line).payload));
+    t.diagnostic(`Codex ended ${ended().flat().length} of 2 calls`);
+    if (ended().flat().length > cut) lines = logOf((records = withoutEnds(records, lines, cut ? 'old-y' : 'old-'))).lines;
+    const before = ended();
+    assert.ok(before.flat().length <= cut);
+    assert.ok(before.flat().every((one) => one.includes('cancelled')), `Codex's own words: ${JSON.stringify(before)}`);
 
     const b = world(t, CLASSIC, async () => [words('done')], { replay });
     await (await b.store.open('s1')).append(records);
@@ -733,7 +738,9 @@ for (const replay of ['never', 'safe']) {
     assert.equal((await again.turnEnd()).status, 'completed');
     await again.close();
     assert.deepEqual(b.ran, [], 'neither call runs');
-    assert.deepEqual(answers(await kept(b)), before, 'one answer each, the one it had');
+    const after = answers(await kept(b));
+    assert.deepEqual(after.map((one) => one.length), [1, 1], 'one answer each');
+    assert.deepEqual(after.map((one, i) => (before[i].length ? one : [])), before, 'the one it had');
   });
 }
 
@@ -901,7 +908,7 @@ const withoutEnds = (records, lines, q, also = () => false) => {
   const isEnd = (p) => (/_call_output$/.test(p?.type) && calls.has(p.call_id)) || (p?.type === 'item_completed' && p.item?.type === 'DynamicToolCall' && String(p.item.arguments?.q).startsWith(q)) || also(p);
   const strip = (v) => (Array.isArray(v) ? v.filter((one) => !isEnd(payload(one?.data))).map(strip) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, one]) => [k, strip(one)])) : v);
   const left = strip(records);
-  assert.equal(calls.size, 2);
+  assert.equal(calls.size, q === 'old-' ? 2 : 1);
   assert.ok(!journalRecords(foldSession('s1', left)).some(({ data }) => isEnd(payload(data))), 'no end of theirs is left');
   return left;
 };
