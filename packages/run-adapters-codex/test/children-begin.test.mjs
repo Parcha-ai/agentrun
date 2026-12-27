@@ -66,7 +66,8 @@ const withMark = (records, name, id) => {
   if (mark) mark.data.given = given;
   else (streams['codex.child-turn'] ??= { from: 0, entries: [] }).entries.push({ data: { threadId: id, turn, given } });
 };
-const mainRests = () => until(() => late.order.at(-1) === 'main completed');
+/** The main thread's turn is over, whatever a sub-agent's turn says before or after it. */
+const mainRests = () => until(() => late.order.findLast((one) => one.startsWith('main ')) === 'main completed').catch((error) => assert.fail(`${error.message}; heard: ${late.order.join(', ')}`));
 
 for (const model of [CODE, CLASSIC]) for (const what of ['new', 'resting', 'new and written to']) test(`${model}: a turn waits for the work it gave a ${what} sub-agent, heard of only after the main thread rests`, { skip, timeout: 60_000 }, async (t) => {
   const w = world(t, model, async (who, k) => {
@@ -470,7 +471,8 @@ for (const model of [CODE, CLASSIC]) for (const swapped of [false, true]) test(`
   const first = new AbortController();
   const a = await w.open_(first.signal);
   await a.send('go');
-  await until(() => late.on && late.order.at(-1) === 'main completed');
+  await until(() => late.on);
+  await mainRests();
   await until(() => children(w).length === 2);
   assert.equal(late.first, undefined);
   const { id } = w.children().get('child_a');
