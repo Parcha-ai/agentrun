@@ -648,6 +648,9 @@ export interface AdapterSession {
    *  stopped the turn and the session goes on, so what comes next runs none of them. A call whose end is recorded keeps it.
    *  Only when `state` is `open_turn`. Absent: the harness's next turn never runs a call an earlier turn left. */
   stopCalls?(): Promise<void>;
+  /** Whether the turn last sent was told to stop here (interrupt), so a host that parks on one of its calls can tell that
+   *  the call goes with the turn. Absent: the harness's calls never park beside others that still run. */
+  readonly stopped?: boolean;
   /** Resolves when the turn in flight ends. */
   turnEnd(): Promise<{ status: TurnStatus; error?: string }>;
   /** Asked once a turn ended: the end of a turn the session's records still hold open, or whose input they hold with no
