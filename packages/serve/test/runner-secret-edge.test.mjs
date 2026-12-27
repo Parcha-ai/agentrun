@@ -104,19 +104,24 @@ async function storeWith(t, body, launch, sealed = null) {
   return { dir, server, store };
 }
 
-/** run-1 run to its end by a runner whose dispatch resolves `harness` with `inner`; its row and its journal's text. */
-async function runThrough(t, { server, store }, harness, inner) {
+/** run-1 run to its end by a runner whose dispatch resolves `harness` with `inner`; its row and its journal's text. The
+ *  runner is closed before this returns: past the run's end it still puts the run's scratch away in the store's folder,
+ *  which storeWith's hook removes. */
+async function runThrough({ server, store }, harness, inner) {
   const runner = startRunner({
     store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === harness ? inner(given) : undefined) }),
   });
-  t.after(() => runner.close().catch(() => {}));
-  const row = await until(async () => {
-    const now = await server.runs.get(RUN);
-    return ["ended", "failed", "stopped"].includes(now.state) && now.runner === null && now;
-  }, "the run's end");
-  const { entries } = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
-  return { row, journal: JSON.stringify(entries) };
+  try {
+    const row = await until(async () => {
+      const now = await server.runs.get(RUN);
+      return ["ended", "failed", "stopped"].includes(now.state) && now.runner === null && now;
+    }, "the run's end");
+    const { entries } = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
+    return { row, journal: JSON.stringify(entries) };
+  } finally {
+    await runner.close().catch(() => {});
+  }
 }
 
 /** A gateway on loopback that answers OpenAI's Responses API with `text`, recording every request body and header. */
@@ -147,7 +152,7 @@ test("a CLI run through the runner: no planted secret reaches the CLI's child en
   const childEnv = join(opened.dir, "child-env.json");
   const env = { ...PLANT, AGENT_MODEL_BASE_URL: gateway.origin, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [ENV_DUMP, childEnv, STAND_IN] }) };
   const deps = { env, data: opened.dir, journal: (claim) => opened.store.journal(claim), store: opened.store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: noComputer };
-  const { row, journal } = await runThrough(t, opened, "opencode", (launch) => createAdapterLoop((claim, run) => cliSpec.cliRunSpecFromLaunch(launch, run, deps, claim)));
+  const { row, journal } = await runThrough(opened, "opencode", (launch) => createAdapterLoop((claim, run) => cliSpec.cliRunSpecFromLaunch(launch, run, deps, claim)));
   assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
   assert.ok(existsSync(childEnv), "the CLI's child ran, and its environment was written down");
   const child = readFileSync(childEnv, "utf8");
@@ -167,7 +172,7 @@ test("a pi run through the runner whose agent runs `env` in its sandbox's bash: 
   const opened = await storeWith(t, { tools: ["bash"] }, launch);
   const sandbox = sandboxForClaim();
   const deps = { env: { ...PLANT }, data: opened.dir, journal: (claim) => opened.store.journal(claim), store: opened.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: sandbox.forClaim };
-  const { row, journal } = await runThrough(t, opened, "pi", (given) => createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)));
+  const { row, journal } = await runThrough(opened, "pi", (given) => createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)));
   assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
   assert.ok(sandbox.made.length === 1 && sandbox.made[0].methods().includes("process.start"), "the bash ran in the sandbox");
   assert.match(journal, /PATH=/, "the bash ran `env`, and its output is in the journal");
@@ -183,7 +188,7 @@ test("a pi run carrying its own tool key, whose model says it back: the spec's c
   const launch = { input: { content: "Say the key." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
   const opened = await storeWith(t, { tools: ["web_search"] }, launch, sealRunLaunch(SEAL_KEY, RUN, { keys: { PARALLEL_API_KEY: carried } }));
   const deps = { env: {}, data: opened.dir, journal: (claim) => opened.store.journal(claim), store: opened.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: noComputer };
-  const { row, journal } = await runThrough(t, opened, "pi", (given) => createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)));
+  const { row, journal } = await runThrough(opened, "pi", (given) => createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)));
   assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
   assert.match(journal, /The key is \[redacted\]\./, "the model's words are in the journal, the key cut from them");
   assert.ok(!journal.includes(carried), "the journal holds no run key");
