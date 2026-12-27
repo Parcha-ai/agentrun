@@ -70,7 +70,7 @@ import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, setti
 import { capacityEndMessage, createRefusal, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
 import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, RESTARTED_WORDS, waitingWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
-import { inToolCall, stopRun } from "../paid-calls.js";
+import { callExecution, inToolCall, paidCallId, stopRun } from "../paid-calls.js";
 import { archilBoxRegion, archilRegionsEnabled } from "../archil-settings.js";
 import { withArchilKey } from "./archil-key.js";
 import { cleanupProviderOptions, type JanitorDeps, keptMountRevoke } from "./computer-janitor.js";
@@ -1584,6 +1584,26 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   };
   /** The last loss no call of the run's was answered yet: the next one is, before anything runs on a new computer. */
   let untold: Cut | undefined;
+  /** How many calls each of the run's tool calls, by id, sent to each computer: counted before the send, so one whose
+   *  answer never came is among them. A tool call that sent any never hears that it did not run. */
+  const sentBy = new WeakMap<ProviderComputer, Map<string, number>>();
+  /** The run's tool calls, by execution, answered that this computer was cut off or lost while they ran. What such a call still
+   *  sends is its own cleaning up, whose answer nobody reads: for that computer alone, and no new one is started for it. */
+  const cutOn = new Map<string, ProviderComputer>();
+  const over = (held: ProviderComputer): void => {
+    const execution = callExecution();
+    if (execution !== undefined) cutOn.set(execution, held);
+  };
+  /** The answer of a tool call's step that is not sent, because `held` was lost (`why`, serve's words). It tells the run
+   *  of the loss `of`, but for a call answered already while it ran: the next tool call is told then. */
+  const unsentAnswer = (held: ProviderComputer, why: string, of?: Cut): ComputerError => {
+    const id = paidCallId();
+    if (of && !cutOn.has(callExecution() ?? "")) of.told = "lost";
+    // With no id, whether it sent something is not known.
+    const none = id !== undefined && !sentBy.get(held)?.get(id);
+    if (!none) over(held);
+    return { code: "gone", message: missing(none ? lostBeforeCallWords(why, renewal.replaces) : lostInCallWords(renewal.replaces)) };
+  };
   const cutOf = (held: ProviderComputer): Cut | undefined => (cut?.held === held ? cut : undefined);
   /** The wait for `held`, whose call answered `why`: the one going on, or a new one. */
   const recover = (held: ProviderComputer, why: ComputerError): Cut => {
@@ -1772,43 +1792,53 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
           if (state.spent) return { ok: false, error: state.spent };
           if (!back) {
             if (!lost.has(held)) return { ok: false, error: { code: "gone", message: waitingWords(held.ref.name) } };
-            waiting.told = "lost";
-            return { ok: false, error: { code: "gone", message: lostBeforeCallWords(missing(state.loss?.error.message ?? lossWords.get(held) ?? "")) } };
+            return { ok: false, error: unsentAnswer(held, state.loss?.error.message ?? lossWords.get(held) ?? "", waiting) };
           }
           if (!renewal.replaces && FOR_THE_SCREEN.test(method)) return { ok: false, error: { code: "gone", goneReason: "not_connected", message: backLookAgainWords(held.ref.name) } };
           continue;
         }
+        const cutHere = renewal.may() ? cutOn.get(callExecution() ?? "") : undefined;
+        if (cutHere && (state.loss || cutHere !== state.current)) return { ok: false, error: unsentAnswer(cutHere, state.loss?.error.message ?? lossWords.get(cutHere) ?? "") };
         if (state.loss) {
           if (!renewal.may()) return { ok: false, error: state.loss.error };
           const [why, gone] = [state.loss.error, state.current!];
           // A loss no call was answered (found between two, or after the cut call had answered) is this one's to say.
-          if (untold?.held === gone && untold.told !== "lost") {
-            untold.told = "lost";
-            return { ok: false, error: { code: "gone", message: lostBeforeCallWords(missing(why.message)) } };
-          }
-          if (!renewal.replaces) return { ok: false, error: { code: "gone", message: lostBeforeCallWords(missing(why.message)) } };
+          if (untold?.held === gone && untold.told !== "lost") return { ok: false, error: unsentAnswer(gone, why.message, untold) };
+          if (!renewal.replaces) return { ok: false, error: unsentAnswer(gone, why.message) };
           const failed = await (state.pending ?? share(renew(why, gone).finally(() => record({ type: "settled" }))));
           if (failed) return { ok: false, error: failed };
+          continue;
         }
         const held = state.current!;
         const turn = held.line.turn();
+        const id = paidCallId();
+        const sent = sentBy.get(held) ?? new Map<string, number>();
+        sentBy.set(held, sent);
+        const count = (by: 1 | -1): void => void (id !== undefined && sent.set(id, (sent.get(id) ?? 0) + by));
+        count(1);
         const answered = await held.client.call(method, params, options);
         if (answered.ok || state.spent) return answered;
         // Another call found `held` lost, or replaced it, while this one was in flight on it (a command's stdout and stderr
         // read side by side): an answer that says gone is this call's cut by the same loss, never sent again either. Any
         // other answer stands, and starts nothing.
-        if (superseded(state, held)) return answered.error.code === "gone" ? { ok: false, error: cutBy(held, answered.error) } : answered;
+        if (superseded(state, held)) {
+          if (answered.error.code !== "gone") return answered;
+          over(held);
+          return { ok: false, error: cutBy(held, answered.error) };
+        }
         if (answered.error.code !== "gone") return answered;
         if (kept) return { ok: false, error: { code: "gone", message: keptWords(held.ref.name) } };
         const going = held.line.turn() === turn ? recover(held, answered.error) : undefined;
         // Never sent: it waits with the rest, and is sent once the connection is back.
         const unsent = answered.error.goneReason === "not_connected";
+        if (unsent) count(-1);
         if (unsent && renewal.may() && refused < MAX_REFUSED) {
           refused += 1;
           continue;
         }
         // Back already on a connection made since: this call was cut with the one before.
         const said = going ? await cutAnswer(held, going, answered.error, options?.signal) : cutError();
+        if (!state.spent) over(held);
         // One never sent did not run, whatever became of the connection: it never says that it may have.
         return { ok: false, error: unsent && !state.spent && !lost.has(held) ? { code: "gone", goneReason: "not_connected", message: waitingWords(held.ref.name) } : said };
       }
