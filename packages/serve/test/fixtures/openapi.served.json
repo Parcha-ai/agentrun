@@ -39297,7 +39297,7 @@
           "agents"
         ],
         "summary": "Forget one of the agent's saved sign-ins",
-        "description": "Deletes the browser vendor's object the sign-in points to (a Browserbase context, a Kernel profile), then the sealed pointer this server kept; GET /agents/{agent_id} lists it no more, and the agent's next run with the browser starts signed out, on a new one. Best effort at the vendor: a delete it does not answer, or refuses, is said in `removed[].message` (`at_vendor: not_deleted`), and the pointer is forgotten all the same. 404 for a key the agent has no sign-in under; 409 `sign_in_held` while a run holds its save lease (`details.held_by`), and while a run it was handed is still going, its lease let go or not (`details.handed_to`: one waiting for its person, say), until that run ends: what that run says could repeat the pointer, and once it is forgotten a restarted server could not cut it from what the run shows. The message names the run, never the pointer.",
+        "description": "Deletes the browser vendor's object the sign-in points to (a Browserbase context, a Kernel profile), then the sealed pointer this server kept; GET /agents/{agent_id} lists it no more, and the agent's next run with the browser starts signed out, on a new one. Best effort at the vendor: a delete it does not answer, or refuses, is said in `removed[].message` (`at_vendor: not_deleted`), and the pointer is forgotten all the same. 404 for a key the agent has no sign-in under; 409 `sign_in_held` while a run that was handed it is running, and for the browser vendor's settle window after such a run ends or parks (10 seconds on Browserbase, none on Kernel), since the vendor may still be saving it (`details.handed_to` in both). A run parked longer than that does not hold it. The message names the run, never the pointer.",
         "parameters": [
           {
             "$ref": "#/components/parameters/AgentId"
@@ -63249,7 +63249,7 @@
                   },
                   "handed_to": {
                     "type": "string",
-                    "description": "A run still going that was handed the sign-in (signins/1)."
+                    "description": "A run that was handed the sign-in (signins/1): one still running, or one that ended or parked within the browser vendor's settle window."
                   }
                 }
               },

@@ -10,6 +10,7 @@ import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { forgetSignIn, saveSignIn } from "../dist/sign-ins-store.js";
 import { WITHHELD_SIGN_IN } from "../dist/run-view.js";
+import { openStore } from "../dist/store/index.js";
 import { answerFlow, flowAgent, follow } from "./support.mjs";
 import { forgotten, holdsNone, marked, overStore, pointerOf, reads, reserved, runSaying, saved, server, sha, written } from "./custody-support.mjs";
 
@@ -26,7 +27,8 @@ function withheld({ view, lists, timeline }, ...needles) {
 // server adopts after a crash never shows its browser sign-in's pointer", "across a restart, a run still going that was
 // handed its sign-in keeps the pointer cut from its timeline and its answer".
 test("a running run handed the sign-in is served cut while it runs and when it ends, and forget waits for its end; the agent's home never serves the sign-ins", { timeout: 120_000 }, async (t) => {
-  const s = await server(t);
+  let ahead = 0;
+  const s = await server(t, { openStore: (options) => openStore({ ...options, now: () => Date.now() + ahead }) });
   const pointer = pointerOf();
   await saved(s, pointer);
   const { runId, release } = await runSaying(s, pointer, { hold: true });
@@ -55,6 +57,7 @@ test("a running run handed the sign-in is served cut while it runs and when it e
   const ended = await reads(s, runId);
   assert.match(ended.view.result.final_answer, /^On \[redacted\] Hold/);
   holdsNone(ended, pointer);
+  ahead = 10_001; // past Browserbase's settle window
   const forgot = await s.api("DELETE", "/agents/alpha/sign-ins/default");
   assert.equal(forgot.status, 200, JSON.stringify(forgot.body));
   assert.deepEqual((await s.api("GET", "/agents/alpha")).body.sign_ins, []);

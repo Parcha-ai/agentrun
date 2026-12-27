@@ -3876,6 +3876,10 @@ class SqliteStore implements Store, LeaseStore {
           await d.lockKey(tx, SIGN_IN_HANDED_LOCK);
           const holder = held.hash !== undefined ? await handedHolderIn(tx, held.hash) : held.heldUnreadable ? await handedAnyIn(tx) : undefined;
           if (holder) throw new SignInHandedTo(holder.id);
+          // None is running: one that left running within the vendor's settle window still refuses it, the write-back of
+          // what it saved in flight.
+          const left = held.hash !== undefined && held.settleMs ? await handedHolderIn(tx, held.hash, { settleMs: held.settleMs, now: clock() }) : undefined;
+          if (left) throw new SignInHandedTo(left.id, true);
           const live = await tx.get<SignInRecord>(`SELECT ${SIGN_IN_COLUMNS} FROM sign_ins WHERE agent_id = ? AND provider = ?`, agentId, provider);
           if (!live) throw new SignInMissing(agentId, provider);
           const at = now();
