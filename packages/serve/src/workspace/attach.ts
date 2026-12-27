@@ -78,7 +78,7 @@ import {
 } from "./workspace.js";
 
 /** Where every computer mounts a run's folder: D's WORKSPACE, checked against its type, so a change there fails here. */
-const MOUNT_AT: typeof WORKSPACE = "/workspace";
+export const MOUNT_AT: typeof WORKSPACE = "/workspace";
 
 /** What attach runs of D, passed in (the cutover passes D's own): the read-back a mount made as `spec` asks gives, and
  *  the claim's epoch it is read back under (D reads an Archil mount back with the computer's claim epoch; a bind takes
