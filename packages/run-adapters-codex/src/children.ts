@@ -152,6 +152,14 @@ const lastBegan = (lines: readonly string[]) => lines.reduce((at, raw) => {
   return line?.type === 'event_msg' && line.payload?.type === 'task_started' ? (line.timestamp ?? at) : at;
 }, '');
 
+/** Whether `lines`, the thread's that gave the sub-agent `agentPath` work, hold a call of its to interrupt it at `since` or later. */
+const interruptCalled = (lines: readonly string[], { threadId, agentPath }: ChildRecord, since: string) => lines.some((raw) => {
+  const line = raw.includes('"interrupt_agent"') ? parseLine(raw) : undefined;
+  if (line?.type !== 'response_item' || line.payload?.type !== 'function_call' || line.payload.name !== 'interrupt_agent' || (line.timestamp ?? '') < since) return false;
+  const target = /"target"\s*:\s*"([^"]+)"/.exec(String(line.payload.arguments))?.[1];
+  return target !== undefined && (target === threadId || `/${agentPath}`.endsWith(`/${target}`));
+});
+
 /** The ids of a sub-agent's turns that were stopped, and of their calls: each turn another came after that did not complete,
  *  and its last one when `last` or when it ended as aborted (its parent's word on that may not have reached the log). A turn whose
  *  call waits for an approval has no such end: the drive that parks it ends Codex before it can write one. The log may lack
@@ -613,8 +621,8 @@ export class Children {
     }
   }
 
-  /** The sub-agents' last turns that ended with the session and not by themselves, and those whose answer the main thread
-   *  has not read: what it is told once. */
+  /** The sub-agents' last turns that ended with the session and not by themselves, those interrupted with nothing of that in
+   *  the log of the thread that gave them work, and those whose answer the main thread has not read: what it is told once. */
   private async owed(rootLines: readonly string[]): Promise<{ cut: Child[]; unread: Child[]; idle: string[]; lost: string[]; turns: Map<string, string> }> {
     const marks = (await this.deps.journal.read<TurnMark>(TURN_STREAM)).map((r) => r.data);
     const marked = (kind: 'stopped' | 'told', threadId: string, turn: string) => marks.some((m) => m[kind] && m.threadId === threadId && m.turn === turn);
@@ -643,11 +651,17 @@ export class Children {
       (child ? out.idle : out.lost).push(given!.path);
       out.turns.set(threadId, turn);
     }
+    const interrupted = interruptions([rootLines, ...[...this.known.values()].map((child) => child.lines)]);
+    // Codex's word of the interrupt, or the call for it (a restart answers that one itself), tells the thread that gave the work.
+    const unheard = ({ record, lines }: Child) => {
+      const began = lastBegan(lines);
+      return (interrupted.get(record.threadId) ?? '') < began && !interruptCalled(record.parent === undefined ? rootLines : (this.known.get(record.parent)?.lines ?? []), record, began);
+    };
     for (const child of this.known.values()) {
       const { threadId, parent, agentPath } = child.record;
       const turn = lastTurn(child.lines, inherited(child));
       if (!turn || out.turns.has(threadId) || marked('told', threadId, turn.id)) continue;
-      if (!turn.ended || marked('stopped', threadId, turn.id)) out.cut.push(child);
+      if (!turn.ended || marked('stopped', threadId, turn.id) || (turn.ended === 'aborted' && unheard(child))) out.cut.push(child);
       else if (turn.ended === 'completed' && parent === undefined && (heard.get(agentPath) ?? '') < turn.at) out.unread.push(child);
       else continue;
       out.turns.set(threadId, turn.id);
