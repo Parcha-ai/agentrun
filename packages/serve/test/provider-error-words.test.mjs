@@ -223,7 +223,7 @@ for (const [n, row] of ROWS.entries()) {
     assert.equal(cut.ok, false);
     assert.equal(cut.error.code, "gone", "a loss is never not_found");
     // The call had begun, so nothing in its answer says to try it again, and why it was lost is on the log alone.
-    assert.equal(cut.error.message, "The computer was lost while this call ran. The call may have run in part, and it was not run again. The next call gets a new computer. Check what was done before you run it again.");
+    assert.equal(cut.error.message, "The computer was lost while this call ran. The call may have run in part, and it was not run again. The next call gets a new computer. Check what was done before you run it again. Check your files. What lay outside your folder or ran in the background is gone.");
     loggedOnce(record.lines, why, "run-1", "lost", "machine", "the loss");
     const lead = `restart-row${n}`;
     record.createFails = row.error(lead);

@@ -58,3 +58,14 @@ test("paidRequest holds a fee with no price here at $0 and sends it, never refus
   assert.deepEqual(await run({ billed: true, cost: { usd: 0, basis: "absorbed", pastHold: true } }), { charge: { kind: "billed", usd: 0, basis: "absorbed" }, settled: [0], held: [0] });
   assert.deepEqual(await run({ billed: true, cost: { usd: 0.007, basis: "said" } }), { charge: { kind: "billed", usd: 0, basis: "said" }, settled: [0], held: [0] }, "no pastHold: never above its hold");
 });
+
+test("two calls that the model gave one id, each with a paid request: two bookings under that id, each settled on its own", async () => {
+  const [held, settled] = [[], []];
+  const paid = { admit: async (request) => void held.push([request.call, request.id]), settle: async (id, usd) => void settled.push([id, usd]) };
+  const call = (usd) => bookedIn({ call: "call_0", paid }, () => paidRequest(FEE, async () => ({ billed: true, cost: { usd, basis: "said" } })));
+  await call(0.0004);
+  await call(0.0002);
+  assert.deepEqual(held.map(([id]) => id), ["call_0", "call_0"]);
+  assert.notEqual(held[0][1], held[1][1]);
+  assert.deepEqual(settled, [[held[0][1], 0.0004], [held[1][1], 0.0002]]);
+});
