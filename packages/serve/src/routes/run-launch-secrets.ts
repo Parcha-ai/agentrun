@@ -104,9 +104,11 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
       const keys = given === undefined ? undefined : runKeysOf(given, issues);
       const onepassword = onepassword_token === undefined ? undefined : runTokenOf(onepassword_token, issues);
       if (issues.length) throw invalid(issues);
-      // A runner that does not know the token would claim the run without it: refused while one is there.
-      if (onepassword !== undefined) await refuseRunOnePassword?.();
-      // Empty keys are kept: on a message they replace the run's keys with none (on a start, none is what it has).
+      // A runner that does not know the token would claim the run without it: refused while one is there. An empty
+      // one hands no token.
+      if (onepassword) await refuseRunOnePassword?.();
+      // An empty set (keys, mcp or the token) is kept: on a message it replaces the run's with none (on a start, none is
+      // what it has).
       return { ...(mcp_auth !== undefined ? { mcp: auth } : {}), ...(model !== undefined ? { model } : {}), ...(keys !== undefined ? { keys } : {}), ...(onepassword !== undefined ? { onepassword } : {}) };
     };
     return { body: rest, handed };
@@ -120,10 +122,11 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
 
   /** A start's launch seal of `handed` (handedLaunchSecrets), made once the start prepared the run's launch: a model key
    *  where the run's model never takes it is refused (modelKeyMisfit), and a start that hands other secrets but no key
-   *  is refused where the server holds no key for the run's route (serverKeyMissing). Undefined when nothing is handed:
+   *  is refused where the server holds no key for the run's route (serverKeyMissing). Undefined when nothing is handed,
+   *  an empty mcp_auth and an empty onepassword_token among it:
    *  the start's own check (runs-over-store keyedOrRefused) refuses that one where it has no key to spend. */
   function startSeal(handed: Handed): StartOptions["sealed"] {
-    if (handed.mcp === undefined && handed.model === undefined && handed.keys === undefined && handed.onepassword === undefined) return undefined;
+    if (!Object.keys(handed.mcp ?? {}).length && handed.model === undefined && handed.keys === undefined && !handed.onepassword) return undefined;
     return (runId, _launch, target) => {
       if (handed.model !== undefined) {
         const why = modelKeyMisfit(getEnv(), target);
@@ -179,7 +182,8 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
       const mcp = handed.mcp ?? held.mcp;
       const model = handed.model !== undefined && origin ? { key: handed.model, origin } : held.model;
       const keys = handed.keys ?? held.keys;
-      // A message that hands no token keeps the run's; one that hands one replaces it from the run's next claim on.
+      // A message that hands no token keeps the run's; one that hands one replaces it from the run's next claim on, an
+      // empty one with none.
       const onepassword = handed.onepassword ?? held.onepassword;
       if (!model && ownKeyOnly) throw waits ? new ApiError("model_key_required", NEEDS_KEY, { fields: [{ field: "model_key", reason: "missing", message: NEEDS_KEY }] }) : new ApiError("learning_needs_cap", RUN_LEARNING_FOLLOW_UP_NEEDS_KEY);
       if (!model && needsKey) throw modelKeyRequired(true, getEnv());

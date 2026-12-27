@@ -87,7 +87,7 @@ const HISTORY = { history: [{ type: "user", uuid: "u-1", message: { role: "user"
  *  names one, `endsWith` the status the run reads once it did, or its read, whose attach route then answers 404;
  *  `staleReads` the reads after it still answered as before (an end written just after the close). */
 async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, first = "queued", refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyCutMs, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, cloud, history: conversation = HISTORY } = {}) {
-  const seen = { requests: [], creates: [], upgrades: [], cancels: 0, stalled: [], puts: [] };
+  const seen = { requests: [], reads: [], creates: [], upgrades: [], cancels: 0, stalled: [], puts: [] };
   let status = first;
   let stale = [];
   const sockets = new Set();
@@ -113,7 +113,11 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
     if (agent && req.method === "GET" && !agent[2]) return json(200, { agent_id: agent[1], definition: agents[agent[1]], home_etag: '"rev-1"' });
     if (agent && req.method === "POST") return seen.creates.push({ agent: agent[1], body: JSON.parse(body) }), json(201, { run_id: "run-7", status: "queued" });
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && stall) return seen.stalled.push(res);
-    if (req.method === "GET" && req.url === "/v2/runs/run-7" && runAnswers.length) return json(runAnswers.shift(), { error: { code: "internal", message: "stand-in" } });
+    if (req.method === "GET" && req.url === "/v2/runs/run-7") seen.reads.push(Date.now());
+    if (req.method === "GET" && req.url === "/v2/runs/run-7" && runAnswers.length) {
+      const { status: code, headers = {} } = typeof runAnswers[0] === "number" ? { status: runAnswers.shift() } : runAnswers.shift();
+      return res.writeHead(code, { "content-type": "application/json", ...headers }).end(JSON.stringify({ error: { code: code === 429 ? "rate_limited" : "internal", message: "stand-in" } }));
+    }
     const read = req.method === "GET" && req.url === "/v2/runs/run-7" && (stale.shift() ?? status);
     if (read) return json(200, { run_id: "run-7", ...(typeof read === "string" ? { status: read } : read) });
     if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) return json(200, { rows: [], has_more: false, next_after: 0 });
@@ -146,7 +150,7 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => (sockets.forEach((socket) => socket.destroy()), seen.stalled.forEach((res) => res.destroy()), server.closeAllConnections(), server.close()));
-  return { seen, base: `http://127.0.0.1:${server.address().port}/v2` };
+  return { seen, base: `http://127.0.0.1:${server.address().port}/v2`, send: (message) => sockets.forEach((socket) => socket.writable && socket.write(frame(1, JSON.stringify({ message })))) };
 }
 
 /** A scratch HOME with a temp folder of its own (TMPDIR), the stand-in claude, and what it saw once it ran. */
@@ -390,20 +394,20 @@ test("a paused run woken straight to its cap: the TUI stays and is told the cap 
   await closed;
 });
 
-test("a message typed here that a stop withdrew: said in the TUI, once, while the run goes on; after the TUI when the run ended with it; another's is never named", { timeout: 60_000 }, async (t) => {
+test("a message typed here that a stop withdrew: said in the TUI, once, while the run goes on; after the TUI when the run ended with it; another's is never named", { timeout: 90_000 }, async (t) => {
   const reason = "the run was stopped before this message was taken, so it did not run: send it again";
   const refused_messages = ["typed-1", "typed-elsewhere"].map((message_id) => ({ message_id, reason, refused_at: "2026-01-01T00:00:00.000Z" }));
   const goesOn = async () => {
     const { dir, claude, env } = setUp("claude-withdrawn");
     const { base, seen } = await standIn(t, { first: { status: "running", refused_messages } });
     const reads = join(dir, "reads.txt");
-    const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_READS: reads, FAKE_SENDS: join(dir, "sent"), FAKE_STAY_MS: "40000" }, stdio: "ignore" });
+    const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_READS: reads, FAKE_SENDS: join(dir, "sent"), FAKE_STAY_MS: "60000" }, stdio: "ignore" });
     const closed = once(job, "close");
     t.after(() => job.kill("SIGKILL"));
     const said = () => (existsSync(reads) ? readFileSync(reads, "utf8") : "").split("agentrun: your message").length - 1;
     await until(() => said() > 0);
     const before = seen.requests.length;
-    await until(() => seen.requests.length > before + 1);
+    await until(() => seen.requests.length > before + 1, 45_000);
     await sleep(1_000);
     assert.equal(said(), 1);
     assert.ok(readFileSync(reads, "utf8").includes(JSON.stringify(`agentrun: your message "fix the tests": ${reason}`)));
@@ -421,6 +425,57 @@ test("a message typed here that a stop withdrew: said in the TUI, once, while th
     assert.ok(out.err.includes(`agentrun claude: your message "fix the tests": ${reason}\nagentrun claude: run run-7 ended (stopped)`), out.err);
   };
   await Promise.all([goesOn(), endsWithIt(0), endsWithIt(3)]);
+});
+
+test("a 429 on a watching read closes nothing: the run is read again no sooner than its Retry-After says, and its end is still said", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-limited");
+  const run = { status: "running" };
+  const { base, seen } = await standIn(t, { first: run, runAnswers: [{ status: 429, headers: { "retry-after": "8" } }] });
+  const ended = until(() => seen.reads.length > 0).then(() => Object.assign(run, { status: "completed" }));
+  const out = await cli({ ...env, FAKE_STAY_MS: "40000" }, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
+  await ended;
+  assert.equal(out.code, 0, out.err);
+  assert.match(out.err, /agentrun claude: run run-7 ended \(completed\)/);
+  assert.doesNotMatch(out.err, /rate_limited/);
+  assert.ok(seen.reads[1] - seen.reads[0] >= 8_000, `read again ${seen.reads[1] - seen.reads[0]} ms after the 429`);
+});
+
+test("a 429 on the read that tells a paused run from one gone closes nothing: the TUI stays, and the run is read again after the wait it asks for", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-paused-limited");
+  // The connection lost, and the run paused meanwhile: the dial after it finds no session, and the run's read says why.
+  const { base, seen } = await standIn(t, { closeWith: { code: 1012, reason: "restarting", afterMs: 300, once: env.SAW }, endsWith: { status: "input_required", state: "idle", idle_paused: true }, runAnswers: [{ status: 429, headers: { "retry-after": "2" } }] });
+  const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_STAY_MS: "40000" }, stdio: "ignore" });
+  const closed = once(job, "close");
+  t.after(() => job.kill("SIGKILL"));
+  await until(() => job.exitCode !== null || seen.reads.length > 1);
+  await sleep(1_000);
+  assert.equal(job.exitCode, null, "the TUI stays");
+  assert.ok(seen.reads[1] - seen.reads[0] >= 2_000, `read again ${seen.reads[1] - seen.reads[0]} ms after the 429`);
+  job.kill("SIGTERM");
+  await closed;
+});
+
+test("a turn stopped with a call open is drawn as interrupted within about 5 seconds, though an open terminal reads its run every 15", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-cut-soon");
+  const run = { status: "working", state: "working" };
+  const { base, seen, send } = await standIn(t, { first: run });
+  const reads = join(dir, "reads.txt");
+  const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_READS: reads, FAKE_STAY_MS: "50000" }, stdio: "ignore" });
+  const closed = once(job, "close");
+  t.after(() => job.kill("SIGKILL"));
+  // Past the first watching read, so that only the stop makes the next one come before its time.
+  await until(() => seen.reads.length > 0 && existsSync(reads));
+  send({ type: "assistant", uuid: "a-1", message: { id: "m-1", role: "assistant", content: [{ type: "tool_use", id: "t-1", name: "mcp__hands__bash", input: { command: "sleep 45" } }] } });
+  send({ type: "result", uuid: "r-1", subtype: "error_during_execution", is_error: true, duration_ms: 1, num_turns: 1, result: "" });
+  Object.assign(run, { state: "idle" });
+  const stopped = Date.now();
+  await until(() => readFileSync(reads, "utf8").includes('"non_execution_kind":"cancelled"'));
+  assert.ok(Date.now() - stopped < 7_000, `drawn ${Date.now() - stopped} ms after the stop`);
+  // And 15 seconds between reads again after it.
+  await sleep(6_000);
+  assert.equal(seen.reads.length, 2);
+  job.kill("SIGTERM");
+  await closed;
 });
 
 test("a call a stop cut is drawn as interrupted once the run reads idle, and not while the run works, waits for an approval or has ended", { timeout: 60_000 }, async (t) => {

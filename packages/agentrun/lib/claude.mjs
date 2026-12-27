@@ -18,7 +18,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
 import { childSignals, endChild, endedFirst, keptTerminal, QUIET, signalled, startingSignals, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, cancelUnattached, CLOSE_MS, endOf, goOn, ID, paneUp, probe, REFUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, WATCH_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, cancelUnattached, CLOSE_MS, endOf, goOn, ID, paneUp, probe, recordPace, REFUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, WATCH_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
 
 /** The Agent SDK release the claude-agent harness pins (its versions.ts CLAUDE_AGENT_SDK_VERSION), whose platform packages
@@ -193,8 +193,9 @@ export const CLAUDE = {
     // The wait for the run's session stops at a refusal of the attach route as the shim's own does (a 4xx but 408 and
     // 429), but for its 404: a session not up yet.
     const waitRefusal = (status) => status !== 404 && refusal(status);
+    const pace = recordPace();
     try {
-      await paneUp({ cli, target, io, runId, path, name: "claude", label: "Claude Code session", flags: targetFlags(values), refusal: waitRefusal, ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
+      await paneUp({ cli, target, io, runId, path, pace, name: "claude", label: "Claude Code session", flags: targetFlags(values), refusal: waitRefusal, ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
     } catch (error) {
       await ownRun?.("its terminal never attached");
       throw error;
@@ -203,9 +204,21 @@ export const CLAUDE = {
     const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
     let shim;
     const attaching = new AbortController();
+    // The TUI is open: from here a 429 on a read the shim asks for is waited out, as it says nothing of the run.
+    let open = false;
     try {
       // Claude Code's own id for it: a dotted version ("claude-opus-5.5") it would read as the model before (Opus 5).
-      const readNow = async () => (await readRun(AbortSignal.any([attaching.signal, AbortSignal.timeout(WATCH_MS)])))?.answer;
+      const readOnce = () => readRun(AbortSignal.any([attaching.signal, AbortSignal.timeout(WATCH_MS)]));
+      const readNow = async () => {
+        while (open && !attaching.signal.aborted) {
+          if (pace.held()) await sleep(Math.min(pace.held(), 60_000), undefined, { signal: attaching.signal }).catch(() => undefined);
+          else {
+            const read = await pace.read(readOnce);
+            if (read?.refused?.status !== 429) return read?.answer;
+          }
+        }
+        return (await readOnce())?.answer;
+      };
       shim = await startClaudeShim({ runId, silentMs: silentMsOf(env), attach: attachOf(target, path, { signal: attaching.signal }), idlePaused: async () => (await readNow())?.idle_paused === true, capped: async () => atCap(await readNow(), runId, targetFlags(values), "send your message here"), started: model?.split("/").at(-1).replace(/^(claude-[a-z]+-\d+)\.(\d+)$/, "$1-$2") });
     } catch (error) {
       // The dials the shim was still making (a first history that never came in time): none goes on after.
@@ -221,6 +234,7 @@ export const CLAUDE = {
     const launch = claudeLaunch(shim, { env });
     // The terminal as the TUI found it, put back when a signal ends the TUI.
     const terminal = keptTerminal(io.stdout);
+    open = true;
     const tui = spawn(program, launch.args, { stdio: "inherit", cwd: launch.cwd, env: launch.env });
     // Ctrl-C is the TUI's; a SIGTERM or SIGHUP is passed on to it, and its folder is removed once it has exited.
     const signals = childSignals(tui);
@@ -236,8 +250,14 @@ export const CLAUDE = {
     // Each watching read has WATCH_MS, and any still out when the TUI exits is dropped: a server gone quiet never holds
     // the shell.
     const reads = new AbortController();
+    // Calls a stopped turn cut are drawn as interrupted once the run reads idle: the two ticks after it read anyway.
+    let cut = false;
+    let soon = 0;
     const watch = setInterval(async () => {
-      const answer = (await readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)])))?.answer;
+      if (shim.cut !== cut) soon = (cut = !cut) ? 2 : 0;
+      if (!pace.due(soon > 0)) return;
+      if (soon) soon--;
+      const answer = (await pace.read(() => readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)]))))?.answer;
       const status = endOf(answer);
       // A paused run a message woke: the shim dials it again, and the TUI shows it.
       if (!status && shim.paused && wokenOf(answer)) shim.woken();

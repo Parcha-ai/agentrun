@@ -19,6 +19,7 @@ import { readBackOf } from "@parcha/agentrun-computer";
 import { agent, client, FAUX, follow, launchOf, linkHarnesses, serve, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
+import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
@@ -73,11 +74,16 @@ test("the start takes onepassword_token off the body: sealed with the launch, in
   const server = await serve(t, { runner: false });
   assert.equal((await server.api("GET", "/capabilities")).body.features.run_onepassword, true);
   assert.equal((await server.api("POST", "/agents", agent("builder", { harness: "pi" }))).status, 201);
-  for (const wrong of ["x7Kq2v", "has a space in it, so no header", 42, { token: "x" }]) {
+  for (const wrong of ["x7Kq2v", "~", " ", "has a space in it, so no header", 42, null, { token: "x" }]) {
     const refused = await server.api("POST", "/agents/builder/runs", { input: { content: "hi" }, onepassword_token: wrong });
     assert.equal(refused.status, 422, JSON.stringify(refused.body));
     assert.deepEqual(refused.body.error.fields.map((field) => field.field), ["onepassword_token"]);
-    if (typeof wrong === "string") assert.ok(!JSON.stringify(refused.body).includes(wrong), "the refusal never shows the value");
+    if (typeof wrong === "string" && wrong.length > 1) assert.ok(!JSON.stringify(refused.body).includes(wrong), "the refusal never shows the value");
+  }
+  // Another handed key has no empty value: model_key and each value of keys.
+  for (const [field, body] of [["model_key", { model_key: "" }], ["keys.PARALLEL_API_KEY", { keys: { PARALLEL_API_KEY: "" } }]]) {
+    const refused = await server.api("POST", "/agents/builder/runs", { input: { content: "hi" }, ...body });
+    assert.deepEqual([refused.status, refused.body.error?.fields?.map((one) => one.field)], [422, [field]], JSON.stringify(refused.body));
   }
   const first = token();
   const key = { "idempotency-key": "run-op-1" };
@@ -757,6 +763,49 @@ test("a message's token replaces the run's from its next claim, the one it repla
   assert.equal(openRunLaunch(sealKey, runId, await sealed())?.onepassword, second, "a message with none keeps the run's");
 });
 
+test("onepassword_token: \"\" on a message leaves the run with no token, the one it held kept sealed only to be cut; its other handed sets stay, and a message without the field keeps them all", { timeout: 60_000 }, async (t) => {
+  const sealKey = randomBytes(32);
+  withEnv(t, { AGENTRUN_SEAL_KEY: sealKey.toString("base64") }, ["OP_SERVICE_ACCOUNT_TOKEN"]);
+  const fake = await startFakeMcp({});
+  t.after(() => fake.close());
+  const server = await serve(t, { runner: false });
+  const saved = await server.api("PUT", "/settings/mcp-servers/gw", { url: fake.url, auth: { type: "per_run" } }, { authorization: `Bearer ${server.token}` });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.equal((await server.api("POST", "/agents", agent("builder", { harness: "pi", tools: ["mcp:gw/add"] }))).status, 201);
+  const first = token();
+  const credential = token();
+  const started = await server.api("POST", "/agents/builder/runs", { input: { content: "hi" }, onepassword_token: first, mcp_auth: { gw: { headers: { authorization: `Bearer ${credential}` } } } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  const opened = async () => openRunLaunch(sealKey, runId, (await server.store.runs.launch(runId)).sealed);
+  const before = await opened();
+  assert.deepEqual([before.onepassword, before.mcp.gw.headers.authorization], [first, `Bearer ${credential}`]);
+  assert.equal((await server.api("POST", `/runs/${runId}/messages`, { content: "again" })).status, 202);
+  assert.deepEqual(await opened(), before, "a message without the field keeps every set");
+  const emptied = await server.api("POST", `/runs/${runId}/messages`, { content: "again", onepassword_token: "" });
+  assert.equal(emptied.status, 202, JSON.stringify(emptied.body));
+  const after = await opened();
+  assert.equal("onepassword" in after, false, "no token is the run's now");
+  assert.deepEqual(after.retired, [first], "the one it held is kept to be cut");
+  assert.deepEqual(after.mcp, before.mcp, "the run's other set stays");
+  assert.equal(await openRunOnePassword({ runs: server.store.runs, sealKey }, runId), undefined, "its next claim reads none");
+});
+
+test("a start with onepassword_token: \"\" is a start without it: the same answer and nothing sealed", { timeout: 60_000 }, async (t) => {
+  const server = await serve(t, { runner: false });
+  assert.equal((await server.api("POST", "/agents", agent("builder", { harness: "pi" }))).status, 201);
+  const bare = await server.api("POST", "/agents/builder/runs", { input: { content: "hi" } });
+  const empty = await server.api("POST", "/agents/builder/runs", { input: { content: "hi" }, onepassword_token: "" });
+  assert.deepEqual([bare.status, empty.status], [202, 202], JSON.stringify(empty.body));
+  assert.deepEqual(Object.keys(empty.body).sort(), Object.keys(bare.body).sort());
+  for (const one of [bare, empty]) assert.equal((await server.store.runs.launch(one.body.run_id)).sealed, null, "nothing sealed");
+});
+
+test("capabilities: empty_run_secrets says a message takes an empty mcp_auth and an empty onepassword_token", { timeout: 60_000 }, async (t) => {
+  const server = await serve(t, { runner: false });
+  assert.equal((await server.api("GET", "/capabilities")).body.features.empty_run_secrets, true);
+});
+
 test("a runner's build knows a run's own token from RUN_ONEPASSWORD_FLOOR, by tool_settings' rule", async () => {
   const { RUN_ONEPASSWORD_FLOOR: FLOOR, knowsRunOnePassword, runOnePasswordKnown, refuseRunOnePasswordWhileEarlierRunner } = presence;
   const before = FLOOR.replace(/\d+$/, (n) => String(Number(n) - 1));
@@ -798,6 +847,14 @@ test("through the API: while a runner of an earlier build is there, a start or a
   assert.equal(await openRunOnePassword({ runs: store.runs, sealKey }, runId), first, "the run's token is the one it had");
   // A start or a message without one is no token: taken as ever.
   assert.equal((await server.api("POST", "/agents/builder/runs", { input: { content: "hi" } })).status, 202);
+  // Nor is an empty one: a start and a message with it are taken, and the message leaves the run none.
+  assert.equal((await server.api("GET", "/capabilities")).body.features.empty_run_secrets, true, "whatever runner is there");
+  const emptyStart = await server.api("POST", "/agents/builder/runs", { input: { content: "hi" }, onepassword_token: "" });
+  assert.equal(emptyStart.status, 202, JSON.stringify(emptyStart.body));
+  const emptied = await server.api("POST", `/runs/${runId}/messages`, { content: "again", onepassword_token: "" });
+  assert.equal(emptied.status, 202, JSON.stringify(emptied.body));
+  assert.equal(await openRunOnePassword({ runs: store.runs, sealKey }, runId), undefined, "the run has no token");
+  assert.equal((await server.api("POST", `/runs/${runId}/messages`, { content: "again", onepassword_token: second })).status, 503, "a real one is still refused");
   // The runner rolled to the floor.
   await store.runners.put({ ...runner, version: presence.RUN_ONEPASSWORD_FLOOR });
   assert.equal((await server.api("GET", "/capabilities")).body.features.run_onepassword, true, "every runner knows it");
