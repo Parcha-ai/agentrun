@@ -1419,13 +1419,7 @@ export type RunFile = {
 };
 
 export type MessageCreate = {
-  content?: string;
-  answers?: Array<{
-    question: number;
-    picked?: Array<string>;
-    text?: string;
-    note?: string;
-  }>;
+  content: string;
   max_cost_usd?: number;
   after_message_id?: string | null;
   question_asked_at?: string;
@@ -1433,6 +1427,40 @@ export type MessageCreate = {
   resolve_only?: true;
   expect_mode?: "steer" | "answer" | "follow_up";
   said?: string;
+  learn?: boolean;
+  model_key?: string;
+  model_access?: {
+    kind: "model_key";
+  } | {
+    kind: "host_login";
+    provider: "claude";
+    connection_id: string;
+    generation: number;
+  };
+  mcp_auth?: Record<string, {
+    headers: Record<string, string>;
+  } | ComposioRunBinding>;
+  trigger_firing?: {
+    trigger_id: string;
+    firing_id: string;
+  };
+  onepassword_token?: string;
+  keys?: Record<string, string>;
+};
+
+export type QuestionAnswerCreate = {
+  answers: Array<{
+    question: number;
+    picked?: Array<string>;
+    text?: string;
+    note?: string;
+  }>;
+  max_cost_usd?: number;
+  after_message_id?: string | null;
+  question_asked_at: string;
+  follow_up_after?: string;
+  resolve_only?: true;
+  expect_mode?: "answer";
   learn?: boolean;
   model_key?: string;
   model_access?: {
@@ -7286,7 +7314,7 @@ export interface ListAllRunsParams {
 export type ListAllRunsResponse = RunList;
 
 /** Send the run a message (POST /runs/{run_id}/messages). */
-export type SendMessageBody = MessageCreate;
+export type SendMessageBody = MessageCreate | QuestionAnswerCreate;
 export interface SendMessageParams {
   "Idempotency-Key"?: string;
 }

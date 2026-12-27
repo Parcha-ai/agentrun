@@ -1103,7 +1103,6 @@ __all__ = [
     "McpOAuthClientResponse",
     "McpServersResource",
     "MessageCreate",
-    "MessageCreateAnswersItem",
     "MessageCreateMcpAuthValue",
     "MessageCreateModelAccess1",
     "MessageCreateModelAccess2",
@@ -1190,6 +1189,12 @@ __all__ = [
     "PutWorkspaceArchilBodyKeys",
     "PutWorkspaceArchilResponse",
     "PutWorkspaceArchilResponseSecret",
+    "QuestionAnswerCreate",
+    "QuestionAnswerCreateAnswersItem",
+    "QuestionAnswerCreateMcpAuthValue",
+    "QuestionAnswerCreateModelAccess1",
+    "QuestionAnswerCreateModelAccess2",
+    "QuestionAnswerCreateTriggerFiring",
     "RaiseRunCapBody",
     "RaiseRunCapBodyLimits",
     "RaiseRunCapBodyLimitsAllowancesItem",
@@ -10966,12 +10971,14 @@ class GetRunLearningDiffResponseFilesItem(_GetRunLearningDiffResponseFilesItemRe
 ListAllRunsResponse: TypeAlias = "RunList"
 
 
-SendMessageBody: TypeAlias = "MessageCreate"
+SendMessageBody: TypeAlias = "MessageCreate | QuestionAnswerCreate"
 
 
-class MessageCreate(TypedDict, total=False):
+class _MessageCreateRequired(TypedDict):
     content: str
-    answers: list[MessageCreateAnswersItem]
+
+
+class MessageCreate(_MessageCreateRequired, total=False):
     max_cost_usd: float
     after_message_id: str | None
     question_asked_at: str
@@ -10986,16 +10993,6 @@ class MessageCreate(TypedDict, total=False):
     trigger_firing: MessageCreateTriggerFiring
     onepassword_token: str
     keys: dict[str, str]
-
-
-class _MessageCreateAnswersItemRequired(TypedDict):
-    question: int
-
-
-class MessageCreateAnswersItem(_MessageCreateAnswersItemRequired, total=False):
-    picked: list[str]
-    text: str
-    note: str
 
 
 class MessageCreateModelAccess1(TypedDict):
@@ -11014,6 +11011,56 @@ class MessageCreateMcpAuthValue(TypedDict):
 
 
 class MessageCreateTriggerFiring(TypedDict):
+    trigger_id: str
+    firing_id: str
+
+
+class _QuestionAnswerCreateRequired(TypedDict):
+    answers: list[QuestionAnswerCreateAnswersItem]
+    question_asked_at: str
+
+
+class QuestionAnswerCreate(_QuestionAnswerCreateRequired, total=False):
+    max_cost_usd: float
+    after_message_id: str | None
+    follow_up_after: str
+    resolve_only: Literal[True]
+    expect_mode: Literal["answer"]
+    learn: bool
+    model_key: str
+    model_access: QuestionAnswerCreateModelAccess1 | QuestionAnswerCreateModelAccess2
+    mcp_auth: dict[str, QuestionAnswerCreateMcpAuthValue | ComposioRunBinding]
+    trigger_firing: QuestionAnswerCreateTriggerFiring
+    onepassword_token: str
+    keys: dict[str, str]
+
+
+class _QuestionAnswerCreateAnswersItemRequired(TypedDict):
+    question: int
+
+
+class QuestionAnswerCreateAnswersItem(_QuestionAnswerCreateAnswersItemRequired, total=False):
+    picked: list[str]
+    text: str
+    note: str
+
+
+class QuestionAnswerCreateModelAccess1(TypedDict):
+    kind: Literal["model_key"]
+
+
+class QuestionAnswerCreateModelAccess2(TypedDict):
+    kind: Literal["host_login"]
+    provider: Literal["claude"]
+    connection_id: str
+    generation: int
+
+
+class QuestionAnswerCreateMcpAuthValue(TypedDict):
+    headers: dict[str, str]
+
+
+class QuestionAnswerCreateTriggerFiring(TypedDict):
     trigger_id: str
     firing_id: str
 

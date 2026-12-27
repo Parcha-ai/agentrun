@@ -5507,7 +5507,7 @@ const ANSWERS = {
 
 const QUESTIONS = {
   type: "array", minItems: 1, "x-agentrun-serve": "choices/1",
-  description: "In pending, this means the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
+  description: "When pending.questions is present, the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
   items: closedWith({ question: { type: "string", maxLength: 2000 }, multiSelect: { type: "boolean" } }, {
     header: { type: "string", maxLength: 60 },
     options: { type: "array", minItems: 2, maxItems: 4, items: closedWith({ label: { type: "string", maxLength: 120 } }, {

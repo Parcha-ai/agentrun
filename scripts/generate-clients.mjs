@@ -166,6 +166,16 @@ function typeOf(doc, schema) {
   if (shaping) throw new Error(`generate-clients: the client's types cannot express ${shaping}${name ? ` (in ${name})` : ''}; teach typeOf and scripts/clients/typescript.mjs to`);
   const types = (Array.isArray(s.type) ? s.type : s.type === undefined ? [] : [s.type]).filter((type) => !SCHEMA_TYPES.includes(type));
   if (types.length) throw new Error(`generate-clients: the client's types know no type ${types.join(', ')}${name ? ` (in ${name})` : ''}`);
+  // Project the message condition into the two client types. The CLI reads the original scalar fields.
+  if (name === 'MessageCreate' && s.if?.required?.includes('answers')) {
+    const { answers, ...plain } = s.properties;
+    const { content, said, ...answer } = s.properties;
+    const branch = (name, properties, required) => ({ name, ...typeOf(doc, { type: 'object', additionalProperties: false, properties, required }) });
+    return { oneOf: [
+      branch(name, plain, s.else.required),
+      branch('QuestionAnswerCreate', { ...answer, ...s.then.properties }, [...s.if.required, ...s.then.required]),
+    ] };
+  }
   const out = name ? { name } : {};
   for (const key of ['type', 'enum', 'const', 'required', 'x-agentrun-python-preserve-object']) if (s[key] !== undefined) out[key] = s[key];
   if (s.properties) out.properties = Object.fromEntries(Object.entries(s.properties).map(([key, value]) => [key, typeOf(doc, value)]));

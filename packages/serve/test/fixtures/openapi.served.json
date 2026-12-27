@@ -72210,7 +72210,7 @@
                     "type": "array",
                     "minItems": 1,
                     "x-agentrun-serve": "choices/1",
-                    "description": "In pending, this means the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
+                    "description": "When pending.questions is present, the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
                     "items": {
                       "type": "object",
                       "additionalProperties": false,
@@ -74892,7 +74892,7 @@
                     "type": "array",
                     "minItems": 1,
                     "x-agentrun-serve": "choices/1",
-                    "description": "In pending, this means the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
+                    "description": "When pending.questions is present, the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
                     "items": {
                       "type": "object",
                       "additionalProperties": false,
@@ -75710,7 +75710,7 @@
             "type": "array",
             "minItems": 1,
             "x-agentrun-serve": "choices/1",
-            "description": "In pending, this means the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
+            "description": "When pending.questions is present, the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
             "items": {
               "type": "object",
               "additionalProperties": false,

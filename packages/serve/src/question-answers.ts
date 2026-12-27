@@ -8,7 +8,7 @@ function refuse(field: string, reason: string): never {
   throw invalid([{ field, reason, message: "Send a valid answer to the pending questions." }]);
 }
 
-const picks = (a: Answer) => a.picked?.filter(label => label.trim()) ?? [];
+const picks = (a: Answer) => a.picked ?? [];
 const words = (a: Answer) => [a.text, a.note].filter((s): s is string => !!s?.trim());
 export const answerWords = (answers: Answer[]) =>
   [...answers].sort((a, b) => a.question - b.question).flatMap(words).join("\n");
@@ -21,26 +21,39 @@ export function readAnswers(body: Record<string, unknown>, max: number): Answer[
   if (body.said !== undefined) refuse("said", "not_allowed");
   if (body.expect_mode !== undefined && body.expect_mode !== "answer") refuse("expect_mode", "not_allowed");
   if (!Array.isArray(body.answers)) refuse("answers", "wrong_type");
-  let size = 0;
+  const fields: string[] = [];
   for (const [i, item] of body.answers.entries()) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) refuse("answers", "wrong_type");
     const path = `answers[${i}]`;
+    if (!item || typeof item !== "object" || Array.isArray(item)) refuse(path, "wrong_type");
     for (const key of Object.keys(item)) {
       if (!["question", "picked", "text", "note"].includes(key))
-        refuse(/^[a-zA-Z0-9_]+$/.test(key) ? `${path}.${key}` : path, "not_allowed");
+        refuse(/^[a-zA-Z0-9_]{1,64}$/.test(key) ? `${path}.${key}` : path, "not_allowed");
     }
+    if (item.question === undefined) refuse(path + ".question", "missing");
     if (!Number.isInteger(item.question)) refuse(path + ".question", "wrong_type");
-    if (item.picked !== undefined && (!Array.isArray(item.picked) || item.picked.some((s: unknown) => typeof s !== "string")))
-      refuse(path + ".picked", "wrong_type");
     for (const key of ["text", "note"]) {
       if (item[key] === undefined) continue;
       if (typeof item[key] !== "string") refuse(path + "." + key, "wrong_type");
-      size += item[key].length;
+      fields.push(item[key]);
     }
+    if (item.picked !== undefined && (!Array.isArray(item.picked) || item.picked.some((s: unknown) => typeof s !== "string")))
+      refuse(path + ".picked", "wrong_type");
   }
-  if (size > max) refuse("answers", "too_long");
-  if (!body.answers.some(a => picks(a).length || words(a).length)) refuse("answers", "missing");
-  return body.answers;
+  const answers: Answer[] = body.answers;
+  for (const [i, a] of answers.entries()) {
+    if (new Set(picks(a)).size !== picks(a).length) refuse(`answers[${i}].picked`, "not_allowed");
+  }
+  for (const [i, a] of answers.entries()) {
+    if (!picks(a).length && a.note?.trim()) refuse(`answers[${i}].note`, "not_allowed");
+  }
+  const seen = new Set<number>();
+  for (const [i, a] of answers.entries()) {
+    if (seen.has(a.question)) refuse(`answers[${i}].question`, "not_allowed");
+    seen.add(a.question);
+  }
+  if (!answers.some(a => picks(a).length || words(a).length)) refuse("answers", "missing");
+  if (fields.join("\n").length > max) refuse("answers", "too_long");
+  return answers;
 }
 
 /** Check against this read's places and labels, including after the host has answered. */
@@ -49,18 +62,14 @@ export function validateAnswers(run: RunMoment, asked: unknown, answers: Answer[
     throw new ApiError("precondition_failed", "The question is no longer pending.", { details: { reason: "question_not_pending", question_asked_at: run.questionAskedAt ?? null } });
   }
   if (!run.questions) refuse("answers", "not_allowed");
-  const seen = new Set<number>();
   for (const [i, a] of answers.entries()) {
     const q = run.questions[a.question];
     const path = `answers[${i}].`;
     if (!q) refuse(path + "question", "not_an_option");
-    if (seen.has(a.question)) refuse(path + "question", "not_allowed");
-    seen.add(a.question);
     const labels = picks(a);
     if (labels.some(label => !q.options?.some(o => o.label === label))) refuse(path + "picked", "not_an_option");
-    if ((!q.multiSelect && labels.length > 1) || new Set(labels).size !== labels.length) refuse(path + "picked", "not_allowed");
+    if (!q.multiSelect && labels.length > 1) refuse(path + "picked", "not_allowed");
     if (labels.length && !q.multiSelect && a.text?.trim()) refuse(path + "text", "not_allowed");
-    if (!labels.length && a.note?.trim()) refuse(path + "note", "not_allowed");
   }
   return run.questions;
 }

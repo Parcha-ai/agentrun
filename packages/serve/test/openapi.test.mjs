@@ -512,6 +512,9 @@ test("the contract's operations are as vendored; this server's own are added and
   const { if: condition, then: structured, else: plain, ...message } = components.schemas.MessageCreate;
   assert.equal(message.required, undefined);
   assert.equal(doc.components.schemas.MessageCreate.properties.answers["x-agentrun-serve"], "choices/1");
+  const pending = doc.components.schemas.Run.properties.pending;
+  const question = pending.oneOf.find(branch => branch.properties?.kind?.const === "question");
+  assert.match(question.properties.questions.description, /When pending.questions is present, the server accepts answers with question_asked_at\./);
   assert.deepEqual(condition, { required: ["answers"] });
   assert.deepEqual(structured, {
     required: ["question_asked_at"], not: { anyOf: [{ required: ["content"] }, { required: ["said"] }] },
