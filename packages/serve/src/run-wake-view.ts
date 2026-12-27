@@ -31,7 +31,9 @@ export async function runWakesOf(store: Pick<Store, "triggers" | "commands">, ru
   const rows = (agents.length === 1 ? await store.triggers.list(agents[0]!) : await store.triggers.all())
     .filter((row) => wakeOf(row.target) && asleep.has((row.target as { run_id: string }).run_id));
   if (rows.length === 0) return new Map();
-  const due = (await store.triggers.pending()).filter((firing) => firing.status === "due");
+  // Still to come too: one a launch hook's host took and has not brought to the run yet.
+  const [pending, atHost] = await Promise.all([store.triggers.pending(), store.triggers.wakesAtHost()]);
+  const due = [...pending.filter((firing) => firing.status === "due"), ...atHost];
   const [next, missed] = await Promise.all([nextWakes(rows.filter((row) => row.disabled === null), due, cut), missedWakes(store, rows, due, cut)]);
   return new Map([...new Set([...next.keys(), ...missed.keys()])].map((id) => [id, { ...(next.has(id) ? { wake: next.get(id)! } : {}), ...(missed.has(id) ? { wake_missed: missed.get(id)! } : {}) }]));
 }

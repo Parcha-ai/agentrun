@@ -149,8 +149,9 @@ export async function handToHost(hook: LaunchHook, firing: HookFiring | HookMess
   const said = ofWake || refused ? await saidOf(res) : undefined;
   const code = codeOf(said);
   const failure = await answerOf(res);
-  if (failure === undefined) return { taken: true, ...(ofWake ? takenWakeOf(said) : {}) };
-  throw new HookFailed(res.status, failure, refused ? code : undefined, ofWake ? hostWakeOf(said) : undefined, ofWake ? code : undefined);
+  const wake = ofWake ? hostWakeOf(said) : undefined;
+  if (failure === undefined && wake === undefined) return { taken: true, ...(ofWake ? takenWakeOf(said) : {}) };
+  throw new HookFailed(res.status, failure ?? `answered "${wake!.kind}" of the wake`, refused ? code : undefined, wake, ofWake ? code : undefined);
 }
 
 /** The most of an answer's body read for its code. */

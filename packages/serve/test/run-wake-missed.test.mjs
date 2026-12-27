@@ -21,6 +21,7 @@ async function missed(wakes, messages = [], given = run(), values = [], read = [
     triggers: {
       list: async () => wakes.map((one) => one.row),
       pending: async () => wakes.flatMap((one) => one.firings).filter((one) => one.status === "due"),
+      wakesAtHost: async () => [],
       firings: async (id) => (read.push(id), wakes.find((one) => one.row.id === id).firings),
     },
     commands: async () => messages.map((one, id) => ({ id, body: { message_id: `m-${id}` }, refused: null, createdAt: one, ...(typeof one === "object" ? one : {}) })),

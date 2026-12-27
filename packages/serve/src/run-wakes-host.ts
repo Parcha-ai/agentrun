@@ -6,7 +6,8 @@
 //   rest  no more tries: the trigger is off, `code` its words;
 //   end   the same, for a run that is over;
 //   unrun it took this firing and its turn is over, never run: the wake is fired again under a new key.
-// A firing is one message for good: the same key always tells of the same wakes, however often its host is asked about it.
+// A firing is one message for good: the same key always tells of the same wakes, however often its host is asked about it,
+// less one that a person removed or whose own time is over since.
 // Only a wake's answer is read so: another trigger's receiver never holds its firing open, nor turns it off.
 import type { FiringRow } from "./store/store.js";
 import { WAKE_KEPT_PAST_MS, type Wake } from "./run-wakes.js";

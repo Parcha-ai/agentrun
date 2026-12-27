@@ -6778,7 +6778,8 @@ starts no run: RunCreate given it is 422 `not_due`.
 A run's own wake (`AGENTRUN_RUN_WAKES=1`) is handed the same way, with `made_by_run: true`, which the server writes from
 its own row and no request can set. All of a run's wakes that are due are one message, under the first one's firing. A
 `firing_id` stands for one message for good: until it is delivered, the host is asked about it again with the same body,
-and a wake that comes due since goes with the next one. The host may answer about the wake itself, read before the status:
+less a wake a person removed or whose own time is over, and a wake that comes due since goes with the next one. A host
+that delivers what it was first handed tells of such a wake too. The host may answer about the wake itself, read before the status:
 
 - 2xx: taken. Not delivered 10 minutes later, the same `firing_id` is handed again. With `"open": true`, the host's turn
   for it is still open, and it is asked again after `retry_after_s`.
@@ -6787,7 +6788,8 @@ and a wake that comes due since goes with the next one. The host may answer abou
   no try and no failure counted.
 - `"wake": "unrun"`: the turn the host made for it is over and never ran. That `firing_id` is refused from then on (422
   `not_due`), and the wake is fired again under a new one, `retry_after_s` later, 10 seconds when none is named.
-- `"wake": "rest"` or `"wake": "end"`: no more tries. The trigger is off and shows the `code`; no failure is counted.
+- `"wake": "rest"` or `"wake": "end"`: no more tries. The triggers this message tells of are off and show the `code`; no
+  failure is counted. A wake that came due since is handed next.
 
 `retry_after_s` counts as 10 seconds at least and an hour at most, 5 minutes when `keep` or `open` names none. A wake can
 be delivered all this time, also while the host is asked again. Whatever the host says, it is dropped seven days after it

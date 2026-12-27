@@ -196,6 +196,43 @@ test("a host that says rest of two wakes in one message ends both, the one never
   assert.equal(at.hook.got.length, 2, "neither is told again");
 });
 
+test("a host's word on a wake counts in a 2xx too: kept, fired again under a new key, then at rest", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("w");
+  at.host.say = answers(200, { code: "wake_not_yet", wake: "keep", retry_after_s: 900 });
+  await at.on(T + MINUTE, 1);
+  const kept = await waits(at, "w", T + 16 * MINUTE);
+  assert.deepEqual([kept.attempts, kept.reason], [0, "wake_not_yet"]);
+  at.host.say = answers(200, { code: "wake_unrun", wake: "unrun", retry_after_s: 60 });
+  await at.on(T + 16 * MINUTE, 2);
+  await waits(at, "w", T + 17 * MINUTE);
+  at.host.say = answers(200, { code: "not_ready", wake: "rest" });
+  await at.on(T + 17 * MINUTE, 3);
+  await until(async () => (await at.row("w")).disabled !== null, 10_000, "rests");
+  const [one, two, three] = at.hands().map((hand) => hand.firing_id);
+  assert.deepEqual([one === two, two === three], [true, false]);
+  assert.deepEqual([(await at.row("w")).disabled.detail, (await at.row("w")).failuresInARow], ["not_ready", 0]);
+});
+
+test("a host's rest ends the wakes its message told of alone: one that came due since is handed next, on its own", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("told");
+  await at.wake("since", { due: T + 5 * MINUTE, reason: "Second." });
+  at.host.say = keep(900);
+  await at.on(T + MINUTE, 1);
+  await waits(at, "told", T + 16 * MINUTE);
+  await at.on(T + 5 * MINUTE);
+  at.host.say = (res, sent) => (sent.trigger_id === "told" ? answers(409, { code: "not_ready", wake: "rest" }) : TAKEN)(res);
+  await at.on(T + 16 * MINUTE, 2);
+  await until(async () => (await at.row("told")).disabled !== null, 10_000, "rests");
+  assert.ok(!at.hands()[1].input.content.includes("Second."), at.hands()[1].input.content);
+  await at.on(T + 18 * MINUTE, 3);
+  await atHost(at, "since");
+  assert.deepEqual([at.hands()[2].trigger_id, (await at.row("since")).disabled], ["since", null]);
+  assert.equal((await at.deliver(at.hands()[2])).status, 202);
+  assert.equal((await at.messages(2)).filter((text) => text.includes("Second.")).length, 1);
+});
+
 test("a wake its host took and has not delivered is asked about again by the same key and words, and stays deliverable all the time: one turn, however long the host's queue", { timeout: 120_000 }, async (t) => {
   const at = await hosted(t);
   await at.wake("w");
@@ -676,6 +713,17 @@ for (const [what, end] of [
     assert.deepEqual(await said(at), {});
   });
 }
+
+test("a run still sleeps for a wake its host took, until the host brings it", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("w");
+  await at.on(T + MINUTE, 1);
+  await atHost(at);
+  assert.deepEqual(await said(at), { wake: "w" }, "at the host");
+  assert.equal((await at.deliver(at.hands()[0])).status, 202);
+  await at.messages(2);
+  assert.deepEqual(await said(at), {}, "told");
+});
 
 test("two wakes told in one message are both told: neither is said as missed", { timeout: 120_000 }, async (t) => {
   const at = await hosted(t);

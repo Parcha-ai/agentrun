@@ -1759,12 +1759,12 @@ export class Triggers {
     await skip(on.filter((f) => now > untilOf(f)), WAKE_KEPT_TOO_LONG);
     const due = on.filter((f) => now <= untilOf(f));
     if (due.length === 0) return;
-    const rest = async (detail: string) => {
-      for (const id of new Set(due.map((f) => f.triggerId))) {
+    const rest = async (detail: string, firings: readonly FiringRow[] = due) => {
+      for (const id of new Set(firings.map((f) => f.triggerId))) {
         await this.store.triggers.update(id, { enabled: false, nextAt: null, disabled: { at: iso(now), reason: WAKE_RESTS, detail } });
         this.deps.say({ condition: "trigger_wake_rests", trigger: id, run: runId });
       }
-      await skip(due, detail);
+      await skip(firings, detail);
     };
     const later = async (firings: readonly FiringRow[], retryAt: number, reason: string) => {
       for (const f of firings) await this.store.triggers.settle(f.triggerId, f.key, { retryAt, reason, waitsOn: null });
@@ -1825,7 +1825,7 @@ export class Triggers {
         const { wake: said, wakeCode } = handed;
         const message = [lead, ...others];
         if (said === undefined) return handed.retryable ? failedTry(handed) : skip(message, handed.hostCode ?? handed.message);
-        if (said.kind !== "keep" && said.kind !== "unrun") return rest(wakeCode ?? handed.message);
+        if (said.kind !== "keep" && said.kind !== "unrun") return rest(wakeCode ?? handed.message, message);
         const at = this.clock.now();
         if (said.kind === "unrun") return void (await this.fireAgain(lead.triggerId, lead.key, runId, at + said.retryMs));
         // Each by its own end: one whose time is over is dropped, the others go on.
