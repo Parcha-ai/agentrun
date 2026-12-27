@@ -1,10 +1,11 @@
 import { type Question, questionsOf } from "../questions.js";
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
-import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
+import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
 import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
 import { BESIDE_SUFFIX, isPersonShellRow, NOTE_SUFFIX, originMatcher, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
+import { type FailureCause, isFailureCause } from "../runner/failure-cause.js";
 import { webHeld, webShownOf, webWithin } from "./web-calls.js";
 import { moveRequestUsage, usageRead, type Clamp, type RequestCostEvent, type RequestPrice, type RequestUsageState, type Tokens, type UsageRead } from "./request-usage.js";
 
@@ -20,7 +21,10 @@ export type TimelineKind =
   | "tool_approval_requested";
 
 /** What a `phase` row says it is (`TimelineEvent.phase`). */
-export const PHASES = ["runner_claimed", "model_note"] as const;
+export const PHASES = ["runner_claimed", "model_note", "computer_starting", "computer_ready"] as const;
+/** The ones a host's own step says itself, kept beside its words (HOST_PHASE's `tells`). */
+export type HostStep = Extract<(typeof PHASES)[number], `computer_${string}`>;
+const HOST_STEPS: ReadonlySet<unknown> = new Set<HostStep>(["computer_starting", "computer_ready"]);
 
 /** The public `TimelineEvent` (its 13 base fields) plus the open additions, all optional. */
 export type TimelineEvent = {
@@ -63,11 +67,14 @@ export type TimelineEvent = {
    *  server and its id ending NOTE_SUFFIX: the request was not sent and the run paused for a raise; a pause, never a
    *  failure, whether the run waits on its cap now or was raised since. */
   paused?: true;
+  /** On the `error` row of the turn a CLI harness's run failed in, the class of its failure, as the run's own error says it. */
+  reason?: FailureCause;
   /** `true` on a `phase` row that is a turn's error: what a harness reported as one, on a run or sub-agent that went on. */
   turn_error?: true;
   /** On a `phase` row, what it tells, for the ones a client needs to know without reading the summary: `runner_claimed`,
    *  a runner took the run up, never which runner; `model_note`, the server told the run's model where its computer
-   *  reaches or where the run's files are, which asks nothing of a person. */
+   *  reaches or where the run's files are, which asks nothing of a person; `computer_starting`, the run's computer is
+   *  being made or connected to; `computer_ready`, it is there, and nothing was lost with one before it. */
   phase?: (typeof PHASES)[number];
   /** `true` on the `tool_result` row of a call refused before it ran (its host's mark, CALL_REFUSED: a gate's deny, a
    *  person's, a call held for an approval the run ended or stopped without): it never ran, so it never failed, though
@@ -289,8 +296,8 @@ export const TOOL_STARTED = "agentrun.tool_started";
  *  first call's end). It shows as that answer's, and is no request: no count, no cost, no tokens. */
 export const REQUEST_CONTINUED = "agentrun.request_continued";
 /** A host's own step, in its words (`summary`), such as a box waiting for its image: one `phase` row with that summary,
- *  cut at CAPS.summary, at `at` (ms) when the host gave the time it happened, else at the time of the log before it. No
- *  request, no cost; one without a summary shows nothing. */
+ *  cut at CAPS.summary, at `at` (ms) when the host gave the time it happened, else at the time of the log before it. Its
+ *  `tells` (HostStep), when it has one, is the row's `phase`. No request, no cost; one without a summary shows nothing. */
 export const HOST_PHASE = "agentrun.phase";
 /** The tool a stretch of the run's computer time is booked under (cap.ts COMPUTE_TOOL), one charge for each priced
  *  resource: in the run's cost, and no tool call of the run's. */
@@ -1112,16 +1119,16 @@ function createProjector(options: TimelineOptions) {
     script.use.tool_input_preview = cut(called.map((tool) => `tools.${tool}`).join(", "), caps.preview);
     return script.use;
   };
-  /** The `tool_use` row of a call: its summary and preview from `args`, as its rows show them (argsOf), and a `calls`
+  /** The `tool_use` row of a call, its result not in yet: its summary (as a call at work reads) and preview from `args`, as its rows show them (argsOf), and a `calls`
    *  read's `tool_input` from `raw`, the arguments as the call came; `fields` is what differs between a stored call and
    *  a nested one. */
   const useRow = (conv: number, rowId: string, callId: string, name: string, args: Obj, raw: Obj, fields: Partial<TimelineEvent>) => {
     if (name === "ask_person" && raw.questions !== undefined && !withheldArgs.has(args)) {
       const questions = questionsOf(raw, text => scrubUrls((options.questionRedact ?? redactText)(text)));
-      return make("tool_use", conv, rowId, { summary: label(name, { question: questions.map(q => q.question).join(" ") }),
+      return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), { question: questions.map(q => q.question).join(" ") }, options.labels),
         tool_name: name, tool_use_id: callId, questions, ...(options.calls ? { tool_input: { questions } } : {}), ...fields });
     }
-    return make("tool_use", conv, rowId, { summary: label(name, args), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...inputOf(args, raw), ...fields });
+    return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), shown(args), options.labels), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...inputOf(args, raw), ...fields });
   };
   /** A call's input preview from `args`, as its rows show them (argsOf): "[redacted]" for arguments argsOf withholds whole;
    *  else the value of the first key a preview reads (inputPreview); else, for a catalog tool's call (an MCP server's,
@@ -1316,7 +1323,8 @@ function createProjector(options: TimelineOptions) {
         const priced = Number.isFinite(obj(obj(message.usage)?.cost)?.total);
         // The note is ours, so it stays whole: only the provider's words give way when the summary's cap (make) would cut it.
         const [head, note] = ["Model request failed: ", priced ? "" : UNPRICED_FAILURE];
-        add(make("error", conv, base, { summary: `${head}${cut(firstLine(why), Math.max(0, caps.summary - head.length - note.length))}${note}`, text: why }));
+        add(make("error", conv, base, { summary: `${head}${cut(firstLine(why), Math.max(0, caps.summary - head.length - note.length))}${note}`, text: why,
+          ...(isFailureCause(message.agentrunFailureCause) ? { reason: message.agentrunFailureCause } : {}) }));
       } else if (message.stopReason !== "aborted") {
         const blocks = blocksOf(message);
         const settled = provisional.get(conv);
@@ -1456,7 +1464,8 @@ function createProjector(options: TimelineOptions) {
       const sandbox = sandboxEvent(obj(entry.data)?.sandbox);
       // Only the row naming a claim's runner keeps a `runner` beside its words (runner/adapter-loop.ts claimedByEntry).
       const claimed = typeof obj(entry.data)?.runner === "string";
-      if (summary) add(make("phase", conv, base, { summary: firstLine(redactText(summary)), ...(obj(entry.data)?.turnError === true ? { turn_error: true as const } : {}), ...(claimed ? { phase: "runner_claimed" as const } : {}), ...(sandbox ? { sandbox } : {}) }));
+      const tells = obj(entry.data)?.tells;
+      if (summary) add(make("phase", conv, base, { summary: firstLine(redactText(summary)), ...(obj(entry.data)?.turnError === true ? { turn_error: true as const } : {}), ...(claimed ? { phase: "runner_claimed" as const } : HOST_STEPS.has(tells) ? { phase: tells as HostStep } : {}), ...(sandbox ? { sandbox } : {}) }));
     } else if (entry.kind === USER_SHELL) {
       // A person's command and its output, as the model's record has them: redacted by the host once more before any cut,
       // as a person's message is. Its rows are a call's pair, the person's, so a client shows it as a command that ran.
@@ -1588,15 +1597,18 @@ function createProjector(options: TimelineOptions) {
   /** A call with no result that will never get one. Its row takes the call's place, right after it, whenever the
    *  interruption is found: at this turn's end, or at a later process's (a call a stop or a crash cut off, which the next
    *  process resumes past) or a settled read. What came after the call, such as that process's answer, stays after it. */
-  function interrupt(call: OpenCall, id: string): TimelineEvent {
+  function interrupt(call: OpenCall, id: string): TimelineEvent[] {
     call.done = true;
+    // Nothing is at work any more: the call's row says what it was, as one with a result does.
+    const named = label(call.name, call.args);
+    call.use.summary = clean(named, caps.summary);
     const row = make("tool_result", call.conv, `${call.conv}:interrupted:${id}`, {
-      summary: `${label(call.name, call.args)} interrupted`, tool_name: call.name, tool_use_id: id, tool_status: "failed", interrupted: true, round: call.round,
+      summary: `${named} interrupted`, tool_name: call.name, tool_use_id: id, tool_status: "failed", interrupted: true, round: call.round,
       parent_tool_use_id: call.use.parent_tool_use_id, seq: call.use.seq,
     });
     const at = rows.indexOf(call.use);
     rows.splice(at < 0 ? rows.length : at + 1, 0, row);
-    return row;
+    return [call.use, row];
   }
 
   function open(conv?: number): Array<[string, OpenCall]> {
@@ -1956,7 +1968,7 @@ export function timelineReducer(options: TimelineOptions = {}) {
           else if (obj(event.result)) for (const row of projector.nestedEnd(conv(), id, str(event.parentToolCallId), obj(event.result)!)) put(row);
           else {
             const call = projector.call(conv(), id);
-            if (call && !call.done) put(projector.interrupt(call, id));
+            if (call && !call.done) for (const row of projector.interrupt(call, id)) put(row);
           }
           break;
         }
@@ -1964,7 +1976,7 @@ export function timelineReducer(options: TimelineOptions = {}) {
           live("phase", `${conv()}:run:start`, "Run started");
           break;
         case "run_end":
-          for (const [id, call] of projector.open(conv())) put(projector.interrupt(call, id));
+          for (const [id, call] of projector.open(conv())) for (const row of projector.interrupt(call, id)) put(row);
           wait("poll", undefined);
           wait("retry", undefined);
           live("phase", `${conv()}:run:end`, "Run finished");

@@ -23,6 +23,7 @@ import { type Conversation, type ConversationId, type ConversationRetryPolicy, t
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { heldForClients } from "../store-view.js";
+import type { FailureCause } from "./failure-cause.js";
 import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, loweringOf, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { openRound, piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
@@ -30,9 +31,10 @@ import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
 import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
 import { armBackground, backgroundAlive, type Hands, lookBackground, onBackgroundChange } from "@parcha/agentrun-kernel/kernel";
 import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundAhead, backgroundIn, backgroundKeys, backgroundRequest, backgroundWords, commandLine, TOLD_AT_END } from "./loop/background-ended.js";
-import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
+import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, type HostStep, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
-import { computerStartRefused } from "../run-failure.js";
+import { saysCause } from "../end-evidence.js";
+import { computerStartRefused, errorOfRow } from "../run-failure.js";
 import { raisedAllowancesOf, runLimitsOf, type RunLimits } from "../run-limits.js";
 import { claimAbsorbed } from "../absorbed.js";
 import { absorbedOffKey, capAbsorbs } from "../prices.js";
@@ -52,7 +54,7 @@ import { claimMcpLifetime } from "./loop/claim-mcp.js";
 import { observeTrace } from "./loop/observe.js";
 import { messageEntries, unansweredMessages } from "./loop/unanswered.js";
 import { createTurnMessages, deferUntilRunEnd, deliveryRace, openAsk, steerFailure, writesCliMessage, type TurnEnd } from "./loop/turn-messages.js";
-import { foldCapRaiseState } from "./cap-raise-state.js";
+import { answeredPauseOf, foldCapRaiseState } from "./cap-raise-state.js";
 
 /** How long a claim that ends a stopped run waits for pi to cut the turn left open, before it hands the claim back. */
 const STOPPED_TURN_CUT_MS = 10_000;
@@ -69,6 +71,11 @@ const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_P
 export const lastRootStep = <T extends { readonly kind: string; readonly data?: unknown }>(entries: readonly T[]): T | undefined =>
   // A lower cap's raise entry is bookkeeping too: the claim that reopened the run writes it before the turn's message.
   entries.findLast((entry) => !CLAIM_BOOKKEEPING.has(entry.kind) && !(entry.kind === KINDS.raise && (entry.data as RaiseData | undefined)?.lowers !== undefined));
+
+/** A completed run's own word on why it has no answer: its model ended its turn with none, and its cap left no room to ask
+ *  it again. Words alone, a plain step of the host's (HOST_PHASE): no reader of a run's end counts it. */
+const NO_ANSWER_AT_CAP = "The model gave no answer, and the run's spend cap left no room to ask it again.";
+const noAnswerAtCapEntry = (at: number) => ({ kind: HOST_PHASE, data: { summary: NO_ANSWER_AT_CAP, at } });
 
 /** The summary of a run paused because its usage could not be read afresh, on its row and its root (HOST_PHASE). */
 const STALE_USAGE = "Usage is stale. Send a message after usage refreshes to continue.";
@@ -569,8 +576,9 @@ export type AdapterRun = PiRun & {
   readonly rowSummaryOn?: (kind: string, test: (data: Record<string, unknown>) => boolean, summary: string | null) => void;
   /** Says a step of the host's own on the run's timeline: one `phase` row (HOST_PHASE) with `summary`, at the time it is
    *  said. Said while the spec is built (before the loop makes the run's root), it is written in the root's creating
-   *  commit; said after, at once. Absent where no loop gave one (a spec built alone). */
-  readonly phase?: (summary: string, sandbox?: SandboxEvent) => void;
+   *  commit; said after, at once. `tells`: what the step is, on its row (HostStep). Absent where no loop gave one (a spec
+   *  built alone). */
+  readonly phase?: (summary: string, sandbox?: SandboxEvent, tells?: HostStep) => void;
   readonly sandbox?: SandboxReport;
   /** Records that the claim made the run's own computer, of `kind` (computer-for-claim.ts ComputerForClaimDeps.onMade):
    *  its kind in the run's journal (KINDS.computerMade), once per claim, so a later claim knows the run had one
@@ -752,11 +760,12 @@ const piRefused = (entries: readonly unknown[]): boolean => {
   return answer?.stopReason === "error" && answer.rawStopReason === "refusal";
 };
 
-/** A CLI turn's error as pi's own error answer, the one main's harness writes for it (harness-app.ts assistantMessage):
- *  the harness for provider and model, the error's words, $0, so the timeline shows its error row in those words. */
-const cliErrorAnswer = (harness: string, error: string, at: number) => ({
+/** A CLI turn's error as pi's own error answer: the harness for provider and model, the error's words, $0, so the timeline
+ *  shows its error row in those words, with the class of the run's end it is (`cause`), where the run ends on it. */
+const cliErrorAnswer = (harness: string, error: string, at: number, cause?: FailureCause) => ({
   role: "assistant",
   agentrunRequestOutcome: { kind: "answer" },
+  ...(cause === undefined ? {} : { agentrunFailureCause: cause }),
   content: [],
   api: ADAPTER_API,
   provider: harness,
@@ -1073,7 +1082,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The `reopen` of a CLI run parked on its question (its turn cut there: no steer reaches its idle session), while it is
    *  set: the person's answer is the claim's turn, and a trigger's message is no answer. */
   let askReopen: Placement | undefined;
-  const { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
+  const { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
     get gate() { return gate; },
     get context() { return context; },
     get cliRecord() { return cliRecord; },
@@ -1148,8 +1157,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     modelPasses.get(theGate)!.parkClosed ??= new AdmissionClosed("the run parked before the request could be sent");
   };
   /** The raises this claim has: the state the ones before left (the kernel cap's takeRaises, in arrival order), the rows
-   *  to take in the raise entry's commit, whether any resumes a paused run, and the budget it answered. */
-  const raising: { state?: RaiseState; takes: number[]; resumes: boolean; capUsd?: number; allowances?: RaiseData["allowances"]; ceiling?: { usd: number | undefined }; keyUsd?: number; budget?: BudgetData; resuming: boolean } = { takes: [], resumes: false, resuming: false };
+   *  to take in the raise entry's commit, whether any resumes a paused run, and the budget it answered. `landing`: the raise
+   *  on its way to its entry; a request refused meanwhile is judged again once it is in. `owed`: the pause an earlier
+   *  claim's raise answered whose follow-up was never sent. */
+  const raising: { landing?: Promise<unknown>; owed?: string; state?: RaiseState; takes: number[]; resumes: boolean; capUsd?: number; allowances?: RaiseData["allowances"]; ceiling?: { usd: number | undefined }; keyUsd?: number; budget?: BudgetData; resuming: boolean } = { takes: [], resumes: false, resuming: false };
   /** The cap the run is held to after a raise: the newest raise entry's (read from the run's root when a claim opens, then
    *  each one this claim's raise commit lands), else none and the spec's figure (its launch's) holds. The spec gives the
    *  launch's cap and nothing more (a raise is a command row, all the server writes), so this is the one place a raise
@@ -1236,6 +1247,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (pausing) return { later: "the run is parking at its cap: the raise resumes it on its next claim" };
     const check = specNow?.cap?.checkRaise;
     if (!check) return { refused: "This run has no cap to raise: a cap is named when a run starts." };
+    // Marked with nothing awaited since `pausing` was read: a pause is decided before this raise (left above, for the next
+    // claim) or after it is in (beforeRequest), so no raise is taken by a claim that is parking.
+    const landing = landRaise(command, check);
+    raising.landing = landing;
+    try {
+      return await landing;
+    } finally {
+      if (raising.landing === landing) raising.landing = undefined;
+    }
+  };
+  const landRaise = async (command: Command, check: NonNullable<NonNullable<AdapterRunSpec["cap"]>["checkRaise"]>): Promise<CommandOutcome> => {
     raising.state ??= await raiseStateOf();
     const usd = (command.body as { capUsd?: unknown } | null)?.capUsd;
     const answer = check(raising.state, typeof usd === "number" ? usd : Number.NaN);
@@ -1254,7 +1276,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       const limits = runLimitsOf((command.body as { limits?: unknown } | null)?.limits);
       const keyOf = specNow?.runCap?.keyOf;
       if (named !== undefined && limits && keyOf) raising.keyUsd = keyOf(limits);
-      raising.state = { ...raising.state, capUsd: usd as number, lastRaise: { to: usd as number, pause: raising.state.pause } };
+      raising.state = { ...raising.state, capUsd: usd as number, lastRaise: { to: usd as number, pause: raising.state.pause ?? raising.owed } };
     }
     if (!raising.resuming) await takeRaises();
     return { taken: true };
@@ -1554,6 +1576,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (!gate || !session || gate.sealed) return { later: "the run is parking: the steer waits for its resume" };
     // Read before the checks below, not after them: the run's end may begin meanwhile.
     const requestId = !cliRecord && harness && root ? await placeableId(harness, root, commandRequest(command.id)) : commandRequest(command.id);
+    // A turn an earlier claim left open had the message, and ended before its row came here: pi places nothing twice under
+    // one id, so a send of it would start no turn and its row would never be taken. The run's end waits for the row, and is
+    // that turn's end.
+    const hadAs = clientIdOf(command) ?? requestId;
+    if (!cliRecord && harness && root && (await turnHad(harness, root, hadAs))) {
+      await placed((deps.take?.(command.id) ?? Promise.resolve()).then(() => void steeredIn.push(hadAs)));
+      return { taken: true };
+    }
     if (!gate || !session || gate.sealed) return { later: "the run is parking: the steer waits for its resume" };
     // The run's job has answered and it is looking back before its end: a person's message is not the end-of-run turn's
     // to answer. Left untaken, the run's end opens a completed run again with it as a new turn (store run-patch.ts
@@ -2295,16 +2325,39 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // A run whose booked spend passed its cap sends nothing more: it ends in the cap's words (overCap), never paused,
           // whatever else would pause it (a paid call's refusal, pendingPause). One a paid call stopped for good
           // (paid-calls.ts stopRun) ends in that call's words, which say why, past its cap too.
-          const over = pendingPause?.forGood ? undefined : await overCap();
-          if (!over && pendingPause) {
-            pendingPause = await landing(pendingPause);
-            // Fits now: dropped for good, on the root too, so a later claim never revives the old refusal.
-            if (pendingPause === undefined) await keepPending(null);
+          const judged = async () => {
+            const over = pendingPause?.forGood ? undefined : await overCap();
+            if (!over && pendingPause) {
+              pendingPause = await landing(pendingPause);
+              // Fits now: dropped for good, on the root too, so a later claim never revives the old refusal.
+              if (pendingPause === undefined) await keepPending(null);
+            }
+            let answer = over ? { refuse: over, forGood: true } : (pendingPause ?? (await checkUsage(request)));
+            // A request that waited for room while the run parked (the cap let it leave the line): refused in the pause's
+            // words, as any request after the pause is.
+            if (!over && answer && "refuse" in answer && pendingPause !== undefined) answer = pendingPause;
+            return { over, answer };
+          };
+          let cap = capNow();
+          let { over, answer } = await judged();
+          // Refused for room: a raise the run was already sent is taken first, and the request judged again under it.
+          let asked = false;
+          while (answer && "refuse" in answer && !pausing && !claimPhase.reflecting && (over || !answer.forGood)) {
+            if (!asked && deps.deliverNow) {
+              asked = true;
+              const { race, clear } = deliveryRace(deps.deliverNow());
+              await race;
+              clear();
+            }
+            while (raising.landing) await raising.landing.catch(() => undefined);
+            if (capNow() === cap) {
+              // Nothing awaited since the raises were in: from here a raise waits for the next claim, which it wakes (raise).
+              if (!over && spec.cap?.park(refusalOf(answer), raisedCapUsd ?? spec.cap.capUsd).outcome === "parked") pausing = true;
+              break;
+            }
+            cap = capNow();
+            ({ over, answer } = await judged());
           }
-          let answer = over ? { refuse: over, forGood: true } : (pendingPause ?? (await checkUsage(request)));
-          // A request that waited for room while the run parked (the cap let it leave the line): refused in the pause's
-          // words, as any request after the pause is.
-          if (!over && answer && "refuse" in answer && pendingPause !== undefined) answer = pendingPause;
           if (answer && "refuse" in answer && claimPhase.reflecting) learningRefused ??= answer;
           else if (answer && "refuse" in answer) {
             refused = answer;
@@ -3444,6 +3497,19 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // result and the model's next request): its pending pause, restored, so that request is refused in its words and
         // the run parks for the raise the call needs.
         if (spec.cap && pendingPause === undefined) pendingPause = pendingPauseOf(await entriesOf(gate.journal, root.id, context)) ?? pendingPause;
+        // A raise that answered its pause and whose follow-up was never sent: a newer raise names that pause too, so this
+        // claim still sends it, and never reads the turn the pause cut as its own.
+        if (restarts === 0 && spec.cap?.followUpOf) {
+          const entries = await entriesOf(gate.journal, root.id, context);
+          const answered = answeredPauseOf(entries);
+          if (answered !== undefined && !pausedSinceRaise(entries)) {
+            const [journalOf, rootOf, requestId] = [harness, root, raiseFollowUpId(answered)];
+            const sent = cliRecord
+              ? entries.some((entry) => entry.kind === KINDS.input && (entry.data as { requestId?: unknown }).requestId === requestId)
+              : (await journalOf.commit((tx) => tx.submissionByRequest(rootOf.id, requestId), context)) !== undefined;
+            if (!sent) raising.owed = answered;
+          }
+        }
         // A run brought back from a park: the raises its claim has are taken together, once its delivery is done. So is a
         // run whose journal still holds an unanswered budget pause, whatever its row said at the claim: a resumed claim lost
         // before its raise entry landed leaves the run running, its pause unanswered and its raises untaken.
@@ -3600,6 +3666,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await markServerFollowUp(harness, root, followUp, followUpId);
             await session!.send(followUp, { id: followUpId });
             followedUp = true;
+            raising.owed = undefined;
           }
         }
         if (!followedUp && spec.cap?.followUpOf) {
@@ -3615,6 +3682,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await markServerFollowUp(harness, root, followUp, followUpId);
             await session!.send(followUp, { id: followUpId });
             followedUp = true;
+            raising.owed = undefined;
           }
         }
         if (reopen) {
@@ -3955,6 +4023,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         /** When the job's end was, once it is kept (keepJobEnd; a grade's round's, by its steer's taking): the look-back
          *  after it never moves it, and its end is written at that time. */
         let keptAt: number | undefined;
+        /** Whether the job's end is one with no answer and no room under the cap to ask again: said on the timeline in the
+         *  commit that first writes that end, kept or final, so it is there once, whichever claim ends the run. */
+        let noAnswerAtCap = false;
         if (alone && (lookingBack || feedbackNow)) {
           ({ end: data, failedWith, endedAt: keptAt } = await jobEndKept(gate.journal, root.id, context));
           // A kept pi end with no words of its own (a claim that kept it and stopped before the run's end): the model error
@@ -4045,6 +4116,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const [markOn, markRootId] = [harness, root.id];
           const markHeld = () => markOn.commit((tx) => tx.appendEntry(markRootId, { kind: HOST_PHASE, data: { summary: HELD_FOR_CLIENTS, at: now() } }), context);
           const heldMarked = outcome.status === "interrupted" && !outcome.error?.trim() && specNow?.attached?.held() === true;
+          // A client's stop leaves the turn open in its session, for a message already waiting to go on in: the calls it had not
+          // begun are answered as stopped first, as at a person's stop of the run, so nothing that comes next runs them.
+          if (record && specNow?.attached && outcome.status === "interrupted" && !outcome.error?.trim() && !loopStop.snapshot.reason && !deps.signal.aborted && session!.state === "open_turn") await session!.stopCalls?.();
           if (heldMarked) {
             // Between turns from here on: what comes before the hold begins is the next turn's too, never a steer.
             holding = true;
@@ -4294,7 +4368,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 continue;
               }
             }
-            const silent = empty && !stopped && stopNow === undefined && !deps.signal.aborted && !someoneWrote(settledEntries) && !(await atCap());
+            const unanswered = empty && !stopped && stopNow === undefined && !deps.signal.aborted && !someoneWrote(settledEntries);
+            // Told to wrap up (or a call refused), the run says so already (windDownOf); only at its cap untold does its
+            // end say why it has no answer (NO_ANSWER_AT_CAP).
+            const told = unanswered && windDownOf(settledEntries, capNow()).woundDown;
+            const noRoom = unanswered && !told && (await atCap());
+            const silent = unanswered && !told && !noRoom;
             // A continue on the record whose turn no claim saw end (a runner lost between a CLI's record and its send, or
             // during its turn) is sent by this claim, under the same request id, so it is written once; one whose turn an
             // earlier claim saw end is had (continueRan, read as this claim found the record), answered or not.
@@ -4364,6 +4443,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               }
             }
             data = cut ? { state: "failed", summary: cut, cause: "limit", stop: CAP_CUT, ...(answerCut?.outputTokens !== undefined ? { outputTokens: answerCut.outputTokens } : {}) } : blankCut ? { state: "failed", summary: cutWords(blankCut), cause: "limit", stop: blankCut.by === "cap" ? CAP_CUT : OUTPUT_LIMIT, ...(blankCut.outputTokens !== undefined ? { outputTokens: blankCut.outputTokens } : {}) } : limitCut ? { state: "ended", stop: OUTPUT_LIMIT, ...(limitCut.outputTokens !== undefined ? { outputTokens: limitCut.outputTokens } : {}) } : silent ? { state: "failed", summary: NO_ANSWER_WORDS, cause: "no_answer" } : { state: "ended" };
+            noAnswerAtCap = noRoom && !blankCut;
           }
           break;
         }
@@ -4458,7 +4538,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
           if (cut || deps.signal.aborted) return await interrupted(cut?.kind ?? "its claim's signal aborted");
         }
-        if (!lookingBack && !feedbackNow) keptAt = await keepJobEnd(harness, root.id, context, { step: spec.endOfRun, data, failedWith, now, deps });
+        if (!lookingBack && !feedbackNow && spec.endOfRun && noAnswerAtCap && data.state === "ended") {
+          // As keepJobEnd keeps it, its line right above it in the same commit.
+          const endedAt = now();
+          const kept = jobEndEntry(data, failedWith, endedAt, deps);
+          const { id } = root;
+          await harness.commit(async (tx) => {
+            await tx.appendEntry(id, noAnswerAtCapEntry(endedAt));
+            return tx.appendEntry(id, kept);
+          }, context);
+          keptAt = endedAt;
+        } else if (!lookingBack && !feedbackNow) keptAt = await keepJobEnd(harness, root.id, context, { step: spec.endOfRun, data, failedWith, now, deps });
         // A cut answer (OUTPUT_LIMIT) ends the run on an answer it did not finish: its learning reads it failed, as every
         // route does, so it compiles nothing and counts toward no compile (learn/compile.ts completedRun).
         const step = await endOfRunStep(claim, spec, data.state === "failed" || data.stop === OUTPUT_LIMIT ? "failed" : "completed", overCap, keptAt);
@@ -4467,7 +4557,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A step that runs always has its job's end kept (`keptAt`), so a stop there never ends the run stopped.
         if (step.kind === "stopped") return withModelError(await writeEnd(harness, root, gate, data, [step.commandId], await cutRows(claim, spec, "stopped-looking"), failedWith, keptAt), modelError);
         if (step.kind === "interrupted") return await interrupted(loopStop.snapshot.reason?.kind ?? "its claim's signal aborted");
-        return withModelError(await writeEnd(harness, root, gate, data, [], step.also, failedWith, keptAt), modelError);
+        return withModelError(await writeEnd(harness, root, gate, data, [], step.also, failedWith, keptAt, noAnswerAtCap), modelError);
       }
     } catch (error) {
       if (gate?.sealed || deps.signal.aborted) return await interrupted("its claim's signal aborted");
@@ -5124,8 +5214,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  commit, right before the end, as pi's own error answer (cliErrorAnswer), main's error row for a CLI's turn.
    *  `keptAt`: the end is the job's, kept before its look-back (keepJobEnd), and every reader served it while the run
    *  looked back: it is written at that time, and a stop or cancel taken here cut the look-back alone, never the end
-   *  (the store refuses one still waiting: RunPatch.keepsEnd). */
-  async function writeEnd(on: Harness, conversation: Conversation, theGate: Gate, base: EndData, take: readonly number[], also: readonly AlsoRow[] = [], failedWith?: string, keptAt?: number): Promise<LoopEnd> {
+   *  (the store refuses one still waiting: RunPatch.keepsEnd).
+   *  `noAnswerAtCap`: the end has no answer and the cap left no room to ask again: said right above it, unless a stop
+   *  made the end its own, or the kept end's commit said it already. */
+  async function writeEnd(on: Harness, conversation: Conversation, theGate: Gate, base: EndData, take: readonly number[], also: readonly AlsoRow[] = [], failedWith?: string, keptAt?: number, noAnswerAtCap = false): Promise<LoopEnd> {
     admissionClosed ??= new AdmissionClosed("the run ended before the request could be sent");
     const modelPass = bookingPass ?? modelPasses.get(theGate)!;
     // A person's stop of a run that holds its computer ends its agent, not the hold (computer-held.ts): the end, and the
@@ -5288,7 +5380,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A turn the run's end cut before it could end in its error says it here, once.
         const cutError = cliRecord?.cutError();
         const why = failedWith ?? (cutError === undefined ? undefined : cutWhole(deps.redact(cutError), TURN_ERROR_MAX));
-        if (why !== undefined) await tx.appendEntry(conversation.id, { kind: PI_ASSISTANT, model: [cliErrorAnswer(specNow?.adapter.id ?? "cli", why, now())] as never });
+        // Its class only where the run's own error says it: a moderated run's, say, has a code of its own.
+        const cause = data.state === "failed" && saysCause(errorOfRow(data.summary ?? null, data.stop, data.cause)) ? data.cause : undefined;
+        if (why !== undefined) await tx.appendEntry(conversation.id, { kind: PI_ASSISTANT, model: [cliErrorAnswer(specNow?.adapter.id ?? "cli", why, now(), cause)] as never });
+        if (noAnswerAtCap && keptAt === undefined && data.state === "ended") await tx.appendEntry(conversation.id, noAnswerAtCapEntry(now()));
         return tx.appendEntry(conversation.id, { kind: KINDS.end, data: data as unknown as JsonValue });
       }, context);
     } catch (error) {

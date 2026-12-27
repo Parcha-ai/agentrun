@@ -77,6 +77,8 @@ interface RunCreateDeps<Handed> {
   refuseTakenRunId(body: Json): Promise<void>;
   startDepsFor(body: Json): StartDeps;
   fetchGroupStart(req: IncomingMessage): Pick<StartOptions, "fetchGroup" | "browserSends">;
+  /** Whether the credential that opened the request opens the server still: false once its key was revoked. */
+  stillOpens(req: IncomingMessage): boolean;
   scopeOf(): { workspace?: string };
   linkOrigin(req: IncomingMessage): string;
   viewDepsFor(origin: string): ViewDeps;
@@ -87,7 +89,7 @@ interface RunCreateDeps<Handed> {
 export function runCreateRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   byServerToken,
   store, runnerApart, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
-  runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
+  runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, stillOpens, scopeOf,
   linkOrigin, viewDepsFor, settings, toolGateFor, env,
   learning, turnSwitch, needRunnableAgent, triggers, targets, startRunOf,
 }: RunCreateDeps<Handed>) {
@@ -118,6 +120,15 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     if (!revision || opensFiles(revision.kind, body?.tools, toolGateFor(body), denied)) return view;
     return { ...view, warnings: [unreadFilesWarning()] };
   }
+
+  /** Why a create's request may start no run any more (StartOptions.still), `origin` its Idempotency-Key's: its key was
+   *  revoked, or its caller hung up with no key to find the run by. A keyed start goes on past a hang-up: a retry under
+   *  the key answers its run. */
+  const stillOf = (req: IncomingMessage, origin: RunOrigin | undefined) => (): ApiError | undefined => {
+    if (!stillOpens(req)) return new ApiError("unauthenticated", "The key that sent this start was revoked while the run's files were being copied, so it was not started.");
+    if (!origin && req.socket?.destroyed) return new ApiError("agent_not_runnable", "The caller hung up while the run's files were being copied, and sent no Idempotency-Key to find the run by, so it was not started.");
+    return undefined;
+  };
 
   function checkFingerprint(first: RecoveredRun, origin: RunOrigin) {
     if (first.existing?.fingerprint !== origin.fingerprint) throw mismatch();
@@ -232,7 +243,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands; the
       // idempotency fingerprint stays the body's as sent.
-      const run = await startRunOf(entry, cutStart(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...(guardLater ? { learningNeedsCap: true as const } : {}), ...(byServerToken(req) ? { serverToken: true as const } : {}) });
+      const run = await startRunOf(entry, cutStart(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), still: stillOf(req, origin), ...(guardLater ? { learningNeedsCap: true as const } : {}), ...(byServerToken(req) ? { serverToken: true as const } : {}) });
       // EXPERIMENTAL: a pane start that found its agent's live pane (an agent has one) answers it, as it is: 200, its view
       // and `existing`. Nothing was started, so nothing of this request's input is in it.
       if (run.existing) return { status: 200, body: { ...(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req)))), existing: true }, headers: { location: `/v2/runs/${run.id}` } };
@@ -309,7 +320,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       const secrets = await handed(mapped ? ((await store.agents.workspace(mapped.id)) ?? null) : undefined);
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
-      const started = await startInline(store, startDepsFor(run), inline, cutStart(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...scope, ...(agentless ? { agentless } : {}) });
+      const started = await startInline(store, startDepsFor(run), inline, cutStart(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), still: stillOf(req, origin), ...scope, ...(agentless ? { agentless } : {}) });
       if (started.state === "queued") {
         const mark = stepMarks(started.id, log);
         mark("run.create", at);

@@ -124,7 +124,7 @@ test("readRunFile starts no further cut, census or worker reads after disconnect
   for (const stage of ["values", "before census", "census", "worker"]) {
     const res = { destroyed: false };
     const calls = [];
-    const store = { runs: { launch: async () => {
+    const store = { runs: { launchWithCensus: async () => {
       calls.push("census");
       res.destroyed = true;
       return { census: null };

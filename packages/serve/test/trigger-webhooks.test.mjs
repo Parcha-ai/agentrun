@@ -14,7 +14,7 @@ import { ownSecrets } from "../dist/import.js";
 import { schemaProblems } from "./schema-support.mjs";
 import { raw } from "./store-target.mjs";
 import { follow, launchOf, scratch, serve, startServe, withEnv } from "./support.mjs";
-import { MESSAGE_RUN, RUN_EXEC, firings, keyOf, made } from "./trigger-support.mjs";
+import { RUN_EXEC, firings, keyOf, made } from "./trigger-support.mjs";
 
 // The spec's own library, in the lockfile through the Anthropic SDK: what a sender would install.
 const { Webhook } = createRequire(import.meta.url)("standardwebhooks");
@@ -154,8 +154,8 @@ test("a rotated secret signs from then on, and the old one is refused; handed no
   assert.equal((await bare.api("GET", "/triggers")).body.triggers.length, 1);
 });
 
-test("a message_run trigger sends each firing to its run, which takes it once: a completed run opens again and answers", { timeout: 120_000, skip: MESSAGE_RUN }, async (t) => {
-  withEnv(t, SEAL);
+test("a message_run trigger sends each firing to its run, which takes it once: a completed run opens again and answers", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { ...SEAL, AGENTRUN_RUN_WAKES: "1" });
   const { api, baseUrl } = await serve(t);
   await made(api, "chat");
   const run = await api("POST", "/agents/chat/runs", { input: { content: "Say hello." }, max_cost_usd: 1 });

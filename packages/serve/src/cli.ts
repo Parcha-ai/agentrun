@@ -21,7 +21,7 @@ import { crashExit, flushFaults, SENTRY_FLUSH_MS, sentryCheck, sentryOn } from "
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_WORDS_ENV, pageGuardFrom, resultGuardFrom, RUN_KEYS_ENV, SHARE_HOST_ENV, SHARED_STORE_ENV, switchFrom, WEB_JEV_OFF_ENV, webResultGuardFrom, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_WORDS_ENV, pageGuardFrom, resultGuardFrom, RUN_KEYS_ENV, RUN_WAKES_ENV, SHARE_HOST_ENV, SHARED_STORE_ENV, switchFrom, WEB_JEV_OFF_ENV, webResultGuardFrom, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
@@ -724,6 +724,7 @@ if (process.argv[2] === "eval-template") {
   // AGENTRUN_NO_COST_WORDS=1: a served Timeline row's words say no cost; its usage alone carries it (timeline.ts costWords).
   // AGENTRUN_WEB_JEV_OFF=1: Jev ranks and picks nothing (web-run.ts jevWebOf); read where each run's Web is made, and
   // only checked here.
+  // AGENTRUN_RUN_WAKES=1: a trigger opens a completed run again, and a run may set its own wakes; only checked here.
   // AGENTRUN_API_ONLY_MCP_ORIGINS: the MCP origins its token may save a per_run server at (api-only.ts), read with it alone.
   // AGENTRUN_HANDOFF=1: a new server stands by and takes the Postgres store over as the old one hands it over (handoff.ts);
   // a value or a bound that cannot be read stops here.
@@ -748,6 +749,7 @@ if (process.argv[2] === "eval-template") {
     noCostWords = switchFrom(NO_COST_WORDS_ENV);
     shareHost = values["share-host"] === true || switchFrom(SHARE_HOST_ENV);
     switchFrom(WEB_JEV_OFF_ENV);
+    switchFrom(RUN_WAKES_ENV);
     pageGuardFrom(process.env);
     resultGuardFrom(process.env);
     webResultGuardFrom(process.env);

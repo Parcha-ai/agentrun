@@ -16,12 +16,15 @@ import type { ModelKeyTarget } from "../run-model-key.js";
 import { SAID_MAX } from "../learning.js";
 import type { BesideRunner } from "../runner/presence.js";
 import type { RunMoment, State, Status } from "../run-view.js";
-import { approve, archiveRun, cancel, type EndRequest, heldEgressOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
+import { approve, archiveRun, cancel, cancelStart, type EndRequest, heldEgressOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
 import { CommandRaced, type LaunchSealed, type Store } from "../store/index.js";
 import { staleTurn } from "../turn-budget.js";
 import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
-import { ID, type Json, unknownFields } from "../validate.js";
+import { RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
+import { runWakes } from "../env-switch.js";
+import { ID, isObject, type Json, unknownFields } from "../validate.js";
+import { workspaceNow } from "../workspace-scope.js";
 
 export const MAX_MESSAGE = 20_000;
 /** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
@@ -32,12 +35,12 @@ const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's ho
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
 
 interface RunCommandDeps<Handed> extends MessageGuards {
-  readonly store: RunsStore & Pick<Store, "agents" | "runners" | "mutationReceipt" | "fenceMessage" | "toolAdmissions">;
+  readonly store: RunsStore & Pick<Store, "agents" | "runners" | "mutationReceipt" | "fenceMessage" | "toolAdmissions" | "settings" | "triggers">;
   readonly beside: BesideRunner;
   serverSecrets(): readonly string[];
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
   apiOnly(): boolean | undefined;
-  readonly triggers: Pick<Triggers, "handedMessage">;
+  readonly triggers: Pick<Triggers, "handedMessage" | "restWakes">;
   readonly targets: Pick<TriggerTargets, "message">;
   bodyOf(req: IncomingMessage): Promise<Json>;
   byHost(req: IncomingMessage): boolean;
@@ -76,7 +79,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
 }: RunCommandDeps<Handed>) {
   /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
    *  retry after a restart, or on another server on the store, finds it there and never ends a turn started since. */
-  async function endOnce(req: IncomingMessage, res: ServerResponse, url: URL, run: RunMoment, kind: "stop" | "cancel", end: (request: EndRequest) => Promise<Answer & { replayed?: true }>) {
+  async function endOnce(req: IncomingMessage, res: ServerResponse, url: URL, run: RunMoment, kind: "stop" | "cancel", end: (request: EndRequest) => Promise<Answer & { replayed?: { readonly sentAt: number } }>) {
     const lastMessageId = url.searchParams.get("last_message_id") ?? undefined;
     if (lastMessageId === "") throw invalid([{ field: "last_message_id", reason: "empty", message: "last_message_id is a message's id, or none for a run that has taken no message since its start" }]);
     const target = lastMessageId === undefined ? {} : { last_message_id: lastMessageId };
@@ -87,10 +90,36 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     return send(res, answer.status, answer.body, answer.headers);
   }
 
+  /** Ends the turn a wake of `run`'s own opened just before its wakes were ended, `run` read as asleep: the stop or cancel
+   *  that found nothing to end is for that turn too. Sent only while that wake's message is the newest the run holds, so
+   *  what a person sent it since goes on. A request that names the last message it knew is held to that one (412). */
+  async function endWoken<Ended>(run: RunMoment, request: EndRequest, end: (moment: RunMoment, request: EndRequest) => Promise<Ended>): Promise<Ended | undefined> {
+    if (!runWakes(env) || !run.terminal || run.importedSource !== undefined) return undefined;
+    const now = await needRun(run.id);
+    if (now.terminal) return undefined;
+    const newest = (await store.commands(run.id, 0)).findLast((command) => command.refused === null && isObject(command.body) && typeof command.body.message_id === "string");
+    const { message_id: messageId, text, origin } = (newest?.body ?? {}) as { message_id?: string; text?: unknown; origin?: { kind: string; trigger_id?: string } };
+    if (messageId === undefined || origin?.kind !== "trigger" || origin.trigger_id === undefined) return undefined;
+    // The turn it opened may have taken the wake away since (runner/wake-rows.ts): then a trigger's message in the server's own words is one.
+    const trigger = await store.triggers.get(origin.trigger_id);
+    if (!(trigger ? wakeOf(trigger.target) : typeof text === "string" && text.startsWith(WAKE_WORDS))) return undefined;
+    if (request.lastMessageId !== undefined) return end(now, request);
+    try {
+      return await end(now, { ...request, lastMessageId: messageId });
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "precondition_failed") return undefined; // A person's message came since.
+      throw error;
+    }
+  }
+
   async function stop(req: IncomingMessage, res: ServerResponse, url: URL, id: string) {
     const run = await needRun(id);
     return endOnce(req, res, url, run, "stop", async (request) => {
-      const { stopped, replayed } = await stopRunOverStore(store, run, request);
+      let { stopped, replayed } = await stopRunOverStore(store, run, request);
+      // The run may be asleep, completed until a wake of its own: a person's stop ends those too. Sent again, it ends the
+      // ones a try that broke off left, and none set since.
+      await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
+      if (!stopped) ({ stopped, replayed } = (await endWoken(run, request, (now, asked) => stopRunOverStore(store, now, asked))) ?? { stopped, replayed });
       const { status, state } = await runStatusState(run.id);
       return { status: 200, body: { run_id: run.id, stopped, status, state }, replayed };
     });
@@ -118,6 +147,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   async function archive(req: IncomingMessage, res: ServerResponse, id: string, operation: "archiveRun" | "unarchiveRun") {
     const run = await needRun(id);
     await archiveRun(store, run.id, operation === "archiveRun");
+    if (operation === "archiveRun") await triggers.restWakes(run.agentId, run.id, WAKE_ARCHIVED);
     return send(res, 200, await readView(req, run.id));
   }
 
@@ -139,9 +169,16 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   }
 
   async function cancelRun(req: IncomingMessage, res: ServerResponse, url: URL, id: string) {
-    const run = await needRun(id);
+    const run = await needRun(id).catch(async (error: unknown) => {
+      // No run yet: a start under this id that is still copying its files stops, and makes none. Read again after, for a
+      // start that made its run meanwhile.
+      if (!(error instanceof ApiError) || error.code !== "not_found" || !ID.test(id) || !(await cancelStart(store, id, workspaceNow()))) throw error;
+      return needRun(id);
+    });
     return endOnce(req, res, url, run, "cancel", async (request) => {
-      const { requested, replayed } = await cancel(store, run, request);
+      let { requested, replayed } = await cancel(store, run, request);
+      await triggers.restWakes(run.agentId, run.id, WAKE_CANCELLED, replayed?.sentAt);
+      if (!requested) ({ requested, replayed } = (await endWoken(run, request, (now, asked) => cancel(store, now, asked))) ?? { requested, replayed });
       return { status: 202, body: { run_id: run.id, cancel_requested: requested, already_terminal: !requested, status: (await runStatusState(run.id)).status }, replayed };
     });
   }

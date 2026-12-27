@@ -46,6 +46,7 @@ import { archilWhereHeld, archilMount, MOUNT_TTL_MS } from "../workspace/archil-
 import { scratchFolder } from "../workspace/paths.js";
 import { instructionLayersRead, paneDiskOf, paneDiskRefusal, panePlacementRefusal, paneTakeOver } from "../workspace/pane-folder.js";
 import { deskWriter } from "../workspace/desk-write.js";
+import { refuseLinkedFolders } from "../workspace/folder-links.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { archilWorkspace } from "../workspace/archil.js";
 import { keepMirrors, mirrorKey } from "./repo-mirror.js";
@@ -509,8 +510,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               if (!paneSlot) return { state: "interrupted", unstarted: true } as const;
               home = paneSlot.root;
             } else {
-              scratchHome = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
-              home = scratchHome;
+              home = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
+              // Asked before the first removal; the home is noted for the end's removal only once it passed.
+              await refuseLinkedFolders(host.data, home);
+              scratchHome = home;
               await rm(home, { recursive: true, force: true });
             }
             const sessionHome = join(home, driver.home);

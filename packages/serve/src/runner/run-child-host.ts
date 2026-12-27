@@ -34,6 +34,7 @@ import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
 import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, viewerPublications, VIEWER_FD_ENV, type ViewerListener } from "../browser-live.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
+import { WAKE_TOOL } from "../wake-names.js";
 import { EMAIL_FILE, EMAIL_SEND, EMAIL_TOOLS } from "../email/names.js";
 import { forModel } from "../result.js";
 import { heldCodexStateSeed } from "../codex-seed-held.js";
@@ -50,7 +51,7 @@ import { grantedOf } from "../tools.js";
 import type { Revision } from "../agent-rows.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
 import { agentJevOff, DECISION_PROVIDER_KEYS, isUnavailable } from "../tool-plane.js";
-import { pageGuardFrom, resultGuardFrom, webJevOff } from "../env-switch.js";
+import { pageGuardFrom, resultGuardFrom, runWakes, webJevOff } from "../env-switch.js";
 import { learningEndOfRun, processRoomReads, type RoomReads } from "./learning-end.js";
 import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, oneLine, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
 import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut, warmRunCuts } from "./run-cut-pool.js";
@@ -73,6 +74,7 @@ import { runZone } from "../environment.js";
 import { shadowRunId } from "../learn/audit.js";
 import { agreeOnOf } from "../learning-setting.js";
 import { childLearningOf } from "./child-learning.js";
+import { linkBelow, refuseLinkedFolders } from "../workspace/folder-links.js";
 import { mountRefused, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
 import { type ArchilClaim, archilClaim, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
@@ -436,12 +438,14 @@ const runParents = (data: string, agentId: string, runId: string): string[] => {
  *  slot (the helper's `own <slot>`: the slot's uid, the runner's group, folders 2770). What an earlier claim's slot left,
  *  and what the server's user placed at this claim, is the slot's with the rest. */
 async function layRunFolders(isolation: Extract<RunIsolation, { kind: "uid" }>, data: string, agentId: string, runId: string, slot: number): Promise<void> {
+  const tops = runTops(data, agentId, runId);
+  const folders = [...tops, runFolder(data, agentId, runId), recordingsFolder(data, agentId, runId), join(scratchFolder(data, agentId, runId), "tmp")];
+  await refuseLinkedFolders(data, ...folders);
   for (const parent of runParents(data, agentId, runId)) {
     await mkdir(parent, { recursive: true });
     await chmod(parent, 0o711);
   }
-  const tops = runTops(data, agentId, runId);
-  for (const folder of [...tops, runFolder(data, agentId, runId), recordingsFolder(data, agentId, runId), join(scratchFolder(data, agentId, runId), "tmp")]) await mkdir(folder, { recursive: true });
+  for (const folder of folders) await mkdir(folder, { recursive: true });
   const given = await execText(isolation.helper, ["own", String(slot), ...tops], 120_000);
   if (given.code !== 0) throw new Error(`the run's folders could not be given to its slot: ${given.stderr.trim() || `${isolation.helper} own exited ${given.code}`}`);
 }
@@ -566,6 +570,7 @@ export async function takePaneSlot(isolation: Extract<RunIsolation, { kind: "uid
 async function layRunScratch(data: string, store: Pick<Store, "runs">, agentId: string, claim: Claim): Promise<string> {
   const harnesses = join(scratchFolder(data, agentId, claim.runId), "harness");
   const { sweepAtStart } = await import("./cli-run-spec.js");
+  await refuseLinkedFolders(data, scratchFolder(data, agentId, claim.runId));
   return sweepAtStart(harnesses, claim.epoch, () => store.runs.get(claim.runId), scratchHold(data, claim.runId));
 }
 
@@ -1413,6 +1418,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const mailSignals = reads.signal ? [reads.signal, mailStop.signal] : [mailStop.signal];
   const mailbox = async (name: string) => EMAIL_TOOLS.includes(name) && mayUse(name) && (await emailMode()) === "account";
   let accountGate: HeldCallCheck | undefined;
+  let wakeLine: Promise<void> = Promise.resolve();
   const accountCall = async (name: string, input: unknown, callId: unknown, execute: (args: Record<string, unknown>) => Promise<ToolExecutionResult>, signals?: readonly AbortSignal[]) => {
     const args = dataOnly(input);
     if (!isObject(args)) throw new ClaimRefused("Expected tool arguments.");
@@ -1794,6 +1800,15 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         const cancel = reads.signal && abort ? AbortSignal.any([reads.signal, abort]) : reads.signal ?? abort;
         return calendarEvents({ store, sealKey, now: fakes?.now, calendarLoopback: reach.loopback, serverOwn: reach.own, redact: cut }, args, cancel);
       });
+    },
+    wakeCall: async (input, callId) => {
+      if (!mayUse(WAKE_TOOL)) throw new ClaimRefused("This run may set no wake.");
+      if (!runWakes(deps.env)) throw new ClaimRefused("This server wakes no run.");
+      // One at a time for the claim: the most a run may have set is counted and written with no other call in between.
+      const call = wakeLine.then(() => accountCall(WAKE_TOOL, input, callId, async (args) =>
+        (await import("./wake-rows.js")).wakeCall(store, { runId: claim.runId, agentId: run.agentId, capped: launch.maxCostUsd !== undefined }, args, typeof callId === "string" ? callId : undefined, Date.now())));
+      wakeLine = call.then(() => undefined, () => undefined);
+      return call;
     },
     install: async (name, signal) => {
       const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
@@ -2687,6 +2702,13 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           ready();
           throw new ClaimRefused("project_mode_fidelity: This runner rewrites local project file permissions for per-user isolation. A moved project needs a destination that preserves its original permissions.");
         }
+        // Asked before a slot is taken too: its folders' take back and the scratch's layout both work under these.
+        // Under uid isolation the run's two top folders, else the scratch's (openRunWorkspace asks for the run's own).
+        const linkable = isolation.kind === "uid" ? runTops(deps.data, runRow.agentId, claim.runId) : [scratchFolder(deps.data, runRow.agentId, claim.runId)];
+        await refuseLinkedFolders(deps.data, ...linkable).catch((error: unknown) => {
+          ready();
+          throw error;
+        });
         // A claim lost during its reads (a slow store) opens no keys and takes no slot: nothing is written for it.
         if (startLetGo(loopDeps.signal, claim.runId, "its keys were opened", log)) {
           ready();
@@ -2955,6 +2977,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return loopDeps.deliverNow?.();
               case "refuse":
                 return loopDeps.refuse?.(Number(args[0]), String(args[1]));
+              case "take":
+                return loopDeps.take?.(Number(args[0]));
               case "stillHolds":
                 return (await loopDeps.stillHolds?.()) === true;
               case "ledgerSettled":
@@ -3138,7 +3162,11 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           } else await posts?.end(traceFailed);
           try {
             await heldSide.projectEnd?.();
-            const cleanup = await end(slot, tops).catch((error: unknown) => {
+            // A top folder is taken back and swept only where the look for a link above it succeeds and finds none; else it
+            // is left as it is and the slot is not given back.
+            let looked = true;
+            const clear = await Promise.all(tops.map((top) => linkBelow(deps.data, top).then((link) => link === undefined, () => (looked = false))));
+            const cleanup = await end(slot, tops.filter((_, i) => clear[i])).catch((error: unknown) => {
               log(`run ${claim.runId}: its process's end failed: ${(error as Error)?.message ?? error}`);
               return { reusable: false, sweepScratch: false } as SlotCleanup;
             });
@@ -3147,10 +3175,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             // The run's scratch folder, which its process never sweeps (the scratch's hold is the runner's): swept here
             // once the process is gone, on a slot once the reap made what is in it the server's, as a run in the runner's
             // own process sweeps it.
-            if (cleanup.sweepScratch) await sweepRunScratch(deps.data, deps.store, runRow.agentId, claim, cleanup.unseen === true, log);
+            if (cleanup.sweepScratch && clear[1] && looked) await sweepRunScratch(deps.data, deps.store, runRow.agentId, claim, cleanup.unseen === true, log);
             // No kill of this run reaps the slot once it is given back: those still reaping end first.
             await hold?.settle();
-            await letGo(slot, cleanup.reusable, claim.runId);
+            await letGo(slot, cleanup.reusable && clear.every(Boolean), claim.runId);
           } finally {
             if (posts && leftToRunner && !decided) {
               fallback = setTimeout(() => void posts.end("run-error"), options.traceDecisionMs ?? TRACE_DECISION_MS);

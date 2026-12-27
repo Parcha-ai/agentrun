@@ -161,9 +161,9 @@ test("names and both error lists lose live, forgotten, host and run values", asy
   await end("alpha", { workflow: current, errors: [forgotten, current, token, privateValue, "ordinary"] });
   await end("beta", { workflow: forgotten, errors: ["keep this"] });
   // Supply the sealed part of exactly one launch at the read boundary. A normal end erases it.
-  const launch = store.runs.launch.bind(store.runs);
+  const launch = store.runs.launchWithCensusDigest.bind(store.runs);
   const sealed = sealRunLaunch(seal, "alpha", { model: { key: privateValue } });
-  store.runs.launch = async (id) => {
+  store.runs.launchWithCensusDigest = async (id) => {
     const row = await launch(id);
     return id === "alpha" ? { ...row, sealed } : row;
   };

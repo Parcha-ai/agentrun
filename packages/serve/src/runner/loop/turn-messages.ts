@@ -114,7 +114,8 @@ export function createTurnMessages(live: {
     if (commandId !== undefined) theGate.expect(writesCliMessage(origin, requestId), { take: [commandId] }).catch(() => undefined);
     // Waited on before it is placed: the model may take it before steer() resolves.
     const took = modelTook(steerId);
-    const placing = theSession.steer!(text, steerId, "steer", origin ? { origin } : undefined);
+    // Called at once, inside an async function: what steer() throws at once is a failed placing, as what its promise rejects is.
+    const placing = (async () => theSession.steer!(text, steerId, "steer", origin ? { origin } : undefined))();
     try {
       // A resumed turn's CLI starts once its asked call is answered (`askOpen`), and the answer is delivered after this
       // row: waited on here, the two would wait for each other. A placing that fails is tried again as the turn ends
@@ -201,6 +202,12 @@ export function createTurnMessages(live: {
   /** Whether pi has placed the message of `requestId` in the conversation. */
   const isPlaced = async (on: Harness, conversation: Conversation, requestId: string): Promise<boolean> =>
     (await on.commit((tx) => tx.submissionByRequest(conversation.id, requestId), live.context) as { entry?: unknown } | undefined)?.entry !== undefined;
+
+  /** Whether a turn of the conversation has had the message of `requestId` and is over, however it ended. */
+  const turnHad = async (on: Harness, conversation: Conversation, requestId: string): Promise<boolean> => {
+    const record = await on.commit((tx) => tx.submissionByRequest(conversation.id, requestId), live.context);
+    return record?.status === "done" || (record?.status === "unanswered" && record.entry !== undefined);
+  };
 
   /** After a client's stop of a pi turn: pi withdraws what was queued behind the turn, settled with no entry, so no turn
    *  ever reads it. Each such message becomes a turn of its own (afterTurn), ahead of what came after it, under a new
@@ -324,5 +331,5 @@ export function createTurnMessages(live: {
     return live.session!.turnEnd();
   };
 
-  return { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
+  return { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
 }

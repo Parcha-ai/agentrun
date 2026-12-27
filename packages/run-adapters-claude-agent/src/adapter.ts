@@ -744,6 +744,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       // A drive that was halted (an interrupt) holds the session no more: the next turn opens a fresh one, on the same
       // writer (the adapter never opens the session itself).
       let opening: Promise<void> | undefined;
+      /** The stopped turn's calls with no answer, its sub-agents' too, answered as stopped in the CLI's transcript. */
+      const answerStopped = async (transcript: JournalSessionStore) => {
+        for (const child of [undefined, ...childIds(new NativeJournal(drive))]) await answerStoppedCalls(drive, transcript, child);
+      };
       const ready = async () => {
         if (session.phase === "closed") throw new Error("agentrun-harness-claude: the session is closed");
         // A turn a steer started meanwhile is waited for too.
@@ -861,9 +865,14 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
           const unsent = lostPrompts(folded, recoveryNote(folded)?.turn.placed ?? [], transcript);
           // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
-          if (options.stopped) for (const child of [undefined, ...childIds(new NativeJournal(drive))]) await answerStoppedCalls(drive, transcript, child);
+          if (options.stopped) await answerStopped(transcript);
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
           session.settled();
+        },
+        async stopCalls() {
+          if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no open turn");
+          await ready();
+          await answerStopped(new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() }));
         },
         async turnEnd() {
           if (session.running) return session.running;
