@@ -38,6 +38,12 @@ export function endedReason(state: FinalRunState): string {
   return `the run ${how} before this command was taken`;
 }
 
+/** Whether a person's stop is a run's newest word, of its commands oldest first: a stop refused by the stop, with no
+ *  message after it that still stands. The one test of it, the read's (store-view.ts) and the store's. */
+export function stopHolds(commands: readonly { readonly kind: string; readonly refused?: string | null }[]): boolean {
+  return commands.findLast((command) => command.kind === "stop" || (command.kind === "steer" && !command.refused))?.refused === endedReason("stopped");
+}
+
 /** Why a person's message is withdrawn by a stop given before its turn began (run-patch.ts refuseLeftovers): it did not run,
  *  and the person may send it again. */
 export const WITHDRAWN_BY_STOP = "the run was stopped before this message was taken, so it did not run: send it again";
@@ -1740,6 +1746,13 @@ export interface Runs {
    *  cancelled from then on and takes no message. Its cost and journal stay the stop's. True when this call ended it;
    *  false for any other run, nothing written. */
   cancelStopped(runId: string): Promise<boolean>;
+  /** A person's stop of a run that waits on its spent key. Its row is final, as a stopped run's is, so no stop command
+   *  reaches it: one is written here already refused by the stop, which the read takes as stopped (store-view.ts), so no
+   *  host hands it a key on its own. `body`: the command's. Whether the run waits on its key is judged here, on the run as it stands.
+   *  True when such a stop is on it, this call's or an earlier one's (nothing written again); false where the run is over
+   *  and waits on no key; undefined where it is under way again or has a message newer than `after` (its newest steer as
+   *  the caller read it), nothing written. */
+  stopKeyWait(runId: string, body: unknown, after: number): Promise<boolean | undefined>;
   /** Wakes a parked run: its wake_at set to now on the deadlines' clock, so a runner claims it at its next poll (the
    *  claimable rule's wake branch) and its loop reads what it waits on again. True when the run was parked; a run in any
    *  other state (or none) is left as it is, false. Its claim, if one holds it while it parks, is let go as before: the
@@ -2335,6 +2348,17 @@ export interface MintedTokens {
   /** Keeps `words` as why the dial of the token with this SHA-256 was refused (its row's `refused`); a mint again for
    *  its machine clears it. Nothing when no row has that token. */
   refuse(tokenSha256: string, words: string): Promise<void>;
+  /** Hands `machine`'s token from the runner that let it go (`from`) to the claiming runner (`to`), and the run's kept row
+   *  (`key`) from `was` to `value`, in one transaction under `claim`'s fence: both, or neither. False, and nothing
+   *  written, when the row no longer reads `was`, or the token is not good, not for the claim's run, or no longer
+   *  `from`'s. From then on every listener that asks the token's row takes the machine for `to` alone. */
+  move(move: { readonly key: string; readonly was: unknown; readonly value: unknown; readonly machine: string; readonly from: MintedTokenHolder; readonly to: MintedTokenHolder }, claim: Claim): Promise<boolean>;
+}
+
+/** The runner whose attach listener takes a minted machine, and its process (MintedTokenRow runner, incarnation). */
+export interface MintedTokenHolder {
+  readonly runner: string;
+  readonly incarnation: string;
 }
 
 /** A runner's word that it is there (store schema `runners`, runner/presence.ts): its name, its incarnation (its process
@@ -3028,9 +3052,10 @@ export class RunKeyNeeded extends Error {
 }
 
 /** The run's `after_message_id`: the id of its newest message (its newest row that names one, a steer or the deny a
- *  message declined an approval with, and was not refused), and null while the start alone has opened its turns. */
+ *  message declined an approval with), and null while the start alone has opened its turns. A refused message does not
+ *  count, save one that lowered the run's cap (`cap_fence`): that cap stays, so what was written before it is still old. */
 export function lastMessageId(commands: readonly { readonly kind: string; readonly body: unknown; readonly refused?: string | null }[]): string | null {
-  const row = commands.findLast((command) => (command.kind === "steer" || command.kind === "deny") && !command.refused && typeof (command.body as { message_id?: unknown } | null)?.message_id === "string");
+  const row = commands.findLast((command) => (command.kind === "steer" || command.kind === "deny") && (!command.refused || (command.body as { cap_fence?: unknown } | null)?.cap_fence === true) && typeof (command.body as { message_id?: unknown } | null)?.message_id === "string");
   return (row?.body as { message_id: string } | undefined)?.message_id ?? null;
 }
 

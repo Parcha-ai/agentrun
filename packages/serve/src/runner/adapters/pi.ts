@@ -718,6 +718,9 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     get state() {
       return state;
     },
+    get stopped() {
+      return stopping;
+    },
     ...(hub ? { attach: hub.attach, background: hub.background } : {}),
     async send(text, options) {
       stopping = false;

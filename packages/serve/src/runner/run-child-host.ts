@@ -12,7 +12,7 @@
 // another run's folder nor, being another uid, its memory. A slot is reaped at each run's end (every process of its uid
 // killed, its files in /tmp removed), and its folders are given back to the server's user (`own runner`), so the slot's
 // next run reaches nothing of them.
-import { type ChildProcess, execFile, spawn } from "node:child_process";
+import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
 import { constants, existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, open, readlink, rm } from "node:fs/promises";
 import type { Socket } from "node:net";
@@ -308,13 +308,21 @@ export const isolationLoops = (isolation: RunIsolation, loops: number): number =
 /** The folder of the data directory where each slot's lock is (`<slot>.lock`, the server's user's alone). */
 export const slotLocks = (data: string): string => join(data, "run-slots");
 
+/** What starts a slot's lock holder so that it holds on through a stop signal sent to every process of the machine, which the
+ *  run on the slot does too: coreutils' env, where it can block signals; else nothing. */
+const HOLD_STOPS = ["/usr/bin/env", "--block-signal=TERM,INT,HUP"] as const;
+let holding: readonly string[] | undefined;
+const holdStops = (): readonly string[] =>
+  (holding ??= process.platform === "linux" && spawnSync(HOLD_STOPS[0], [HOLD_STOPS[1], "true"], { env: { PATH: "/usr/bin:/bin" } }).status === 0 ? HOLD_STOPS : []);
+
 /** Slot `slot`'s lock under `dir`, taken for as long as the process it returns lives: an exclusive flock (util-linux's
  *  flock) its holder keeps until its stdin closes, which the runner's end closes too, so a runner that dies holds no
  *  slot. Undefined when another holds it. */
 async function lockSlot(dir: string, slot: number): Promise<ChildProcess | undefined> {
   await mkdir(dir, { recursive: true, mode: 0o700 });
   // Its environment PATH alone: the holder lives as long as the slot is held, and needs none of the runner's.
-  const holder = spawn("flock", ["-n", "-E", "75", join(dir, `${slot}.lock`), "sh", "-c", "echo held; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "pipe"], env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } });
+  const [program, ...args] = [...holdStops(), "flock", "-n", "-E", "75", join(dir, `${slot}.lock`), "sh", "-c", "echo held; exec cat >/dev/null"];
+  const holder = spawn(program!, args, { stdio: ["pipe", "pipe", "pipe"], env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } });
   holder.unref();
   for (const stream of [holder.stdin, holder.stdout, holder.stderr] as unknown as { unref?: () => void }[]) stream?.unref?.();
   let said = "";

@@ -1873,7 +1873,9 @@ other: the disk's, a refusal, or the sandbox's set-up after the push.
 **A lost sandbox.** A run's sandbox can be lost mid-run: its vendor deleted it (from its own console or API), or no
 longer has it. The tool call in flight when the loss is confirmed fails with code `gone`: `The computer was lost while
 this call ran. The call may have run in part, and it was not run again. The next call gets a new computer. Check what was
-done before you run it again.` Why it was lost is in the runner's log or on the Timeline. The call is
+done before you run it again. Check your files. What lay outside your folder or ran in the background is gone.` A call
+that had nothing sent to the lost sandbox says instead that it did not run. Why it was lost is in the runner's log or on
+the Timeline. The cut call is
 never sent again, to the new sandbox or anywhere, so a command that is not safe to repeat runs at most once. Whatever it
 wrote to the run's folder before the loss stays there. The run's next tool call starts a new
 sandbox under the same claim and runs there, also when the lost one was kept through a park. A start that fails is
@@ -5454,6 +5456,25 @@ For whoever runs the server:
   having passed, or of a check of a fork's, so it sets a time too when it waits for one of them.
 - **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
   untrusted, so they never pass for a person's words.
+
+#### A computer that dials in outlives its runner's stop: `AGENTRUN_DIAL_HANDOVER=1`
+
+Off by default, and for runners in processes of their own (`agentrun-serve runner`). Some providers' computers can't be
+reached from outside: they dial this server, which passes their connection to the one runner that made them. When that
+runner stops (a deploy, a restart), such a computer is ended and its run goes on on a new one, with its own folder but
+without the programs and files that were only on the old one.
+
+With the switch on, the runner that stops lets the computer go instead, and the run's next runner takes it over: the same
+computer, with what runs on it. The computer dials the same address with the same token; the server only changes which
+runner that token is for, in one step with the run's own record, so two runners never hold one computer.
+
+- **When it is not taken over.** If no runner takes the run within 2 minutes, any runner ends the computer. If the
+  computer doesn't dial back in time, or was started again meanwhile, the next runner ends it and the run goes on on a new
+  one, and the agent is told so.
+- **What it doesn't cover.** A runner that is killed or crashes hands nothing over, and a command that was running when
+  the runner stopped is cut as before; a program the agent started in the background goes on.
+- **Turning it on and off.** Set it on every runner once all of them and every server run this version. A runner without
+  it, or of an earlier version, never uses a computer that was let go for it: the run gets a new one.
 
 #### Conversations: one run per sender thread
 

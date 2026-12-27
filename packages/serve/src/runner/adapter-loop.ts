@@ -116,7 +116,7 @@ import { createReleaseWindow, type ReleaseRoom, type SettleHook } from "./loop/r
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
-import { CHILD_ASKS_NOBODY, deniedText as setToDenyText, CUT_BY_STOP, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
+import { CHILD_ASKS_NOBODY, CALLS_CUT_BY_STOP, deniedText as setToDenyText, CUT_BY_STOP, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { providerStatus } from "../key-refusal.js";
 import { endedOnModelLogin, modelLoginStop } from "../model-access.js";
@@ -2916,9 +2916,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // words would stand as the tool's own answer, for the journal takes commits until the run's computer is let go.
             // A tool that acts is left open, as a killed runner leaves it: pi says in the next claim that it was interrupted
             // and may have run in part, and never runs it again. Left open, a tool that only reads would be run again, its
-            // provider asked twice: it is answered that it has no result. A script, tools_call and the calls in them are not of these.
-            const cutByStop = () => !record && leftForNextClaim() && !tool.nests && !toolContext.callId.includes("/");
-            const answerOfCut = async () => (tool.replay === "safe" ? { text: CUT_BY_STOP, isError: true } : heldUntilAborted(toolContext.signal));
+            // provider asked twice: it is answered that it has no result. So is a script, tools_call or a learned workflow, and that
+            // a call in it may have taken effect. The calls in them are not of these.
+            const cutByStop = () => !record && leftForNextClaim() && !toolContext.callId.includes("/");
+            const answerOfCut = async () => (tool.nests ? { text: CALLS_CUT_BY_STOP, isError: true } : tool.replay === "safe" ? { text: CUT_BY_STOP, isError: true } : heldUntilAborted(toolContext.signal));
             try {
               const answer = await sideEffect({
                 replaySafe: tool.replay === "safe",
@@ -4053,6 +4054,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (end === "parked") {
             claimPhase.move({ type: "wait-for-siblings" });
             await claimPhase.siblingsSettled(harness, spec);
+            if (!loopStop.snapshot.reason && !deps.signal.aborted && specNow?.attached && session!.stopped) {
+              // A client's stop cut the turn meanwhile, the parked call with it: there is nothing left to approve. The run
+              // ends as such a turn does, the ask withdrawn, and the next message is a turn of its own. pi's turn is over
+              // first, so that no later claim finds it open; one that does not settle parks as it stands.
+              const { race, timer } = settleRace(harness.waitForIdle(context).then(() => true as const, () => true as const), spec.stopSettleMs ?? STOP_SETTLE_MS);
+              const settled = await race;
+              clearTimeout(timer);
+              if (settled && !loopStop.snapshot.reason && !deps.signal.aborted) return await writeEnd(harness, root, gate, { state: "stopped", outcome: "stopped", summary: "the turn was interrupted" }, []);
+            }
             if (loopStop.snapshot.reason?.kind !== "command") return await parkClaim(harness, gate, "approval");
             end = "stop";
           }
@@ -5326,7 +5336,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const lateStop = late?.kind === "command" && !take.includes(late.commandId) ? late : undefined;
     if (lateStop) take = [...take, lateStop.commandId];
     // An end that keeps the job's takes it too, and stays the job's.
-    let data: EndData = { ...base, ...(projectCheckpoint ? { projectCheckpoint } : {}), ...(patch.outcome !== undefined ? { outcome: patch.outcome } : {}), ...(costUsd !== undefined ? { costUsd, ...(costUpperBound ? { costUpperBound: true } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}), ...(lateStop && keptAt === undefined ? stopEnd(lateStop.cancel) : {}) };
+    let data: EndData = { ...base, ...(projectCheckpoint ? { projectCheckpoint } : {}), ...(patch.outcome !== undefined ? { outcome: patch.outcome } : {}), ...(costUsd !== undefined ? { costUsd, ...(costUpperBound ? { costUpperBound: true } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}), ...(lateStop && keptAt === undefined ? { ...stopEnd(lateStop.cancel), modelKeySpent: undefined } : {}) };
     if (data.state === "stopped") {
       const list = held ?? (await notAnswered());
       if (list.length) data = { ...data, unanswered: list };

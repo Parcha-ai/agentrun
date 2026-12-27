@@ -59,8 +59,8 @@ surviveClosedPipes();
  *  process on it, not only the runner. The runner's stop drains: a turn in flight finishes within its drain, and the
  *  runner ends this process itself after (its channel closed, then SIGKILL), or the channel's close ends it if the
  *  runner is gone. Node's default end on these would cut the turn at once, a model request in flight with it, and hand
- *  it back to be paid for again. Only this process holds on: a tool it started, or a harness's CLI, ends as the signal
- *  says. Each is said once. */
+ *  it back to be paid for again. A script's host holds on as this process does (script-host.ts); a tool it started, or a
+ *  harness's CLI, ends as the signal says. Each is said once. */
 const ignoredStops = ["SIGTERM", "SIGINT", "SIGHUP"] as const;
 const saidStops = new Set<string>();
 for (const name of ignoredStops) {

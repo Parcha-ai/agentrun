@@ -32,7 +32,7 @@ after(closeOpenSessions);
 
 const HELLO = { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] };
 /** What the model is told of the call a loss cut, after the file or folder the tool names first. */
-const LOST_IN_CALL = /: The computer was lost while this call ran\. The call may have run in part, and it was not run again\. The next call gets a new computer\. Check what was done before you run it again\.$/m;
+const LOST_IN_CALL = /: The computer was lost while this call ran\. The call may have run in part, and it was not run again\. The next call gets a new computer\. Check what was done before you run it again\. Check your files\. What lay outside your folder or ran in the background is gone\.$/m;
 const GONE = (id) => ({ ok: false, error: { code: "gone", message: `the connection to ${id} ended` } });
 
 const until = async (done, what, ms = 60_000) => {

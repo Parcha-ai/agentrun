@@ -1,12 +1,13 @@
 // A sandbox whose connection died (computer-reconnect.ts, computer-for-claim.ts lostAware): the claim connects to the
 // same one again within a fixed time, and gives it up only then, or once its vendor says so. Its time is metered on a
 // real run ledger; the vendor is a fake whose connection, machine and answers each test sets.
+import { AsyncLocalStorage } from "node:async_hooks";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { duplexPair } from "node:stream";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
@@ -14,22 +15,29 @@ import { PHONE_GROUPS, readBackOf } from "@parcha/agentrun-computer";
 import { create as createPhones, memoryLedger } from "../../computer/dist/phone-harness.js";
 import { fakePhoneHarness, KEY as PHONE_KEY, PHONED_JAR } from "../../computer/test/fake-phone-harness.mjs";
 import { runCap, TOOL_SESSION } from "../../run-adapters/dist/kernel/cap/index.js";
-import { bookedIn } from "../dist/paid-calls.js";
+import { bookedIn, callExecution, carriedLedger, paidCallId, paidRequest, withinCarried } from "../dist/paid-calls.js";
+import { parallelSearchFee } from "@parcha/agentrun-web/server";
 import { loopComputerOf, runChannelCall } from "../dist/runner/computer-channel.js";
 import { Channel } from "../dist/runner/run-channel.js";
 import { computerHere } from "../dist/runner/run-child-deps.js";
 import { journalSessions } from "../dist/runner/sessions.js";
 import { archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
+import { attachedWorkspace } from "../dist/workspace/attach.js";
 import { heldFilesWorkspace } from "../dist/workspace/held-files.js";
 import { heldRedactorOf } from "../dist/runner/redact.js";
 import { lineOf } from "../dist/workspace/computer-reconnect.js";
 import { FINAL_SYNC_MS } from "../dist/workspace/synced-folder.js";
 import { finalSyncRelease } from "../dist/runner/final-sync.js";
+import { subagentTool } from "../dist/runner/subagent.js";
+import { capRun, quiet } from "./adapter-pi-cap-support.mjs";
+import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { holdChecks } from "./fixtures/checks-held.mjs";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
+
+after(closeOpenSessions);
 
 const ok = (value) => ({ ok: true, value });
 const err = (code, more = {}) => ({ ok: false, error: { code, message: "SECRET vendor words", ...more } });
@@ -155,12 +163,21 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
   });
   const answer = await claimAt(held.epoch);
   const client = answer.computer.computer.client;
-  const call = (method, params, options) => bookedIn({ call: "tool", pause: async () => {} }, () => client.call(method, params, options));
+  /** `work` inside the run's one tool call `id`, whose steps are all of one execution; `again`, a call of its own that has
+   *  that id too; `call`, one computer call inside a tool call of its own unless `id` names one. */
+  const within = new Map();
+  const again = (id, work) => bookedIn({ call: id, pause: async () => {} }, work);
+  const as = async (id, work) => {
+    if (!within.has(id)) await again(id, async () => within.set(id, AsyncLocalStorage.snapshot()));
+    return within.get(id)(work);
+  };
+  let calls = 0;
+  const call = (method, params, options, id = `tool-${++calls}`) => as(id, () => client.call(method, params, options));
   const booked = async () => Object.fromEntries((await store.computerIntervals.forRun("run-1")).map((one) => [one.providerId, one.bookedMs]));
   const charges = async () => (await sessions.read(TOOL_SESSION)).filter((row) => row.data.ref).map((row) => [row.data.charged_by, row.data.ref.replace(`compute:${vendor}:`, "").replaceAll(String(T0).slice(0, -6), "")]);
   const asked = () => seen.lines.filter((line) => line.includes("computer_reconnect"));
   const tick = async (n = 0) => { seen.ticks[n](); await pause(80); };
-  return { seen, answer, call, client, pass, machine: machines.get("c1"), machines, booked, charges, asked, paid, tick, store, disk, epoch: held.epoch, claimAt };
+  return { seen, answer, call, as, again, root: dir, client, pass, machine: machines.get("c1"), machines, booked, charges, asked, paid, tick, store, disk, epoch: held.epoch, claimAt };
 }
 
 test("a connection that dies while a command runs: the command says it was cut and is never sent again, the next waits for the same computer, nothing is deleted, and the wait is charged once", async (t) => {
@@ -225,7 +242,7 @@ test("never back: given up at the end of its time, deleted, then a new one; the 
   machine.cut();
   const first = await call(...STAT);
   assert.equal(first.ok, false);
-  assert.match(first.error.message, /lost before this call ran\. It did not run\. Why: its connection was cut and did not come back within/, "a call never sent says so");
+  assert.match(first.error.message, /lost before this call ran\. It did not run\. .* Why: its connection was cut and did not come back within/, "a call never sent says so");
   pass(60_000);
   await until(() => seen.released.length === 1);
   assert.deepEqual([seen.created, seen.released], [["c1"], ["c1"]], "deleted at once, before any new one is made");
@@ -1620,3 +1637,269 @@ test("a sandbox left and taken back by the runner's next claim: a late call of t
   await next.release();
   assert.deepEqual(seen.released, ["c1"]);
 });
+
+// What each tool call is told of a lost computer. A tool call has an id of its own, which its steps and its cleaning up run
+// under; the sentence "It did not run" is for one that had nothing sent, and a loss is told to a call whose answer is read.
+const RAN = /^The computer was lost while this call ran\. The call may have run in part, and it was not run again\. The next call gets a new computer\. Check what was done before you run it again\. Check your files\. What lay outside your folder or ran in the background is gone\.$/;
+const NOT_RUN = /^The computer was lost before this call ran\. It did not run\. Check your files\. What lay outside your folder or ran in the background is gone\. Why: /;
+const WAS_CUT = /^The connection to the computer was cut while this call ran\. The call may have run in part/;
+const START = ["process.start", { argv: ["sh", "-c", "send"], cwd: "/workspace", env: {} }];
+const readOf = (one) => [one.ok, one.ok ? "" : one.error.message];
+const startsOn = (seen, id) => seen.sent.filter(([on, method]) => on === id && method === "process.start").length;
+const tells = async (one, words) => { const [ran, said] = readOf(await one); assert.equal(ran, false); assert.match(said, words); };
+/** A shell command through the workspace, as the run's tools send it: its start, its reads, and its KILL if a read fails. */
+const shell = (one, id, more = {}) => one.as(id, () => attachedWorkspace(localWorkspace(one.root), { id: "c", client: one.client, readBack: async () => ok({}) }).exec(["sh", "-c", "send"], { timeoutMs: 30_000, ...more }));
+
+test("a shell command cut, its computer then lost: its own KILL takes no sentence, the next call is told and does not run, and the same call sent once more runs once, on the new computer", async (t) => {
+  const one = await claim(t);
+  const { seen, answer, call, machine } = one;
+  machine.hold = (method) => (method === "process.read" ? new Promise(() => {}) : undefined);
+  const command = shell(one, "command");
+  await until(() => seen.sent.some(([, method]) => method === "process.read"));
+  machine.cut();
+  await assert.rejects(command, /connection to the computer was cut while this call ran/);
+  await until(() => seen.released.length === 1);
+  await pause(60);
+  assert.deepEqual(seen.created, ["c1"], "its KILL starts no new computer");
+  await tells(call(...START), NOT_RUN);
+  assert.deepEqual([seen.created, startsOn(seen, "c2")], [["c1"], 0], "told first");
+  assert.equal((await call(...START)).ok, true);
+  assert.deepEqual([seen.created, startsOn(seen, "c2")], [["c1", "c2"], 1], "then run once");
+  assert.equal((await call(...STAT)).ok, true, "and not told again");
+  assert.ok(!seen.sent.some(([, method]) => method === "process.signal"), "the KILL was sent to neither");
+  await answer.release();
+});
+
+for (const [what, first, left] of [
+  ["a file written", ["files.write", { path: "/workspace/.tmp-1", data: "" }], ["files.remove", { path: "/workspace/.tmp-1" }]],
+  ["a program's input", ["process.write", { id: "p1", data: "" }], ["process.write", { id: "p1", close: true }]],
+  ["a tar pushed", ["tar.push.write", { id: "push-1", data: "" }], ["tar.push.end", { id: "push-1" }]],
+]) for (const when of ["while it is waited for", "once it is lost"]) test(`${what}, cut, and what its call still sends ${when}: the next call is told all the same`, async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  machine.hold = () => new Promise(() => {});
+  const cut = call(...first, undefined, "one");
+  await until(() => seen.sent.length === 1);
+  machine.cut();
+  await tells(cut, WAS_CUT);
+  if (when === "once it is lost") await until(() => seen.released.length === 1);
+  assert.equal((await call(...left, undefined, "one")).ok, false);
+  await tells(call(...STAT), NOT_RUN);
+  assert.deepEqual(seen.created, ["c1"]);
+  assert.equal((await call(...STAT)).ok, true);
+  assert.equal((await call(...STAT)).ok, true);
+  assert.equal(seen.sent.filter(([, method]) => method === left[0] && left[0] !== first[0]).length, 0);
+  await answer.release();
+});
+
+test("a command begun, its connection dead before its next read, then lost: it may have run in part, never that it did not run, and the next call goes on in a new computer", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  assert.equal((await call(...START, undefined, "command")).ok, true);
+  machine.cut();
+  await tells(call("process.read", { id: "p1", stream: "stdout", offset: 0 }, undefined, "command"), RAN);
+  assert.equal((await call(...STAT)).ok, true, "told already");
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  await answer.release();
+});
+
+for (const lost of ["at once", "later"]) test(`a start sent whose answer never came, its computer lost ${lost}: it may have run in part, and its next step never hears that it did not run`, async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  machine.hold = () => new Promise(() => {});
+  // At once: the answer itself is that its provider deleted it.
+  if (lost === "at once") {
+    machine.hold = undefined;
+    machine.computer.overrides["process.start"] = { get result() { machine.up = false; return err("gone", { goneReason: "provider_deleted" }); } };
+  }
+  const start = call(...START, undefined, "step");
+  await until(() => startsOn(seen, "c1") === 1);
+  if (lost === "later") machine.cut();
+  await tells(start, lost === "at once" ? RAN : WAS_CUT);
+  if (lost === "later") {
+    await tells(call(...START, undefined, "step"), RAN);
+    assert.deepEqual(seen.created, ["c1"], "nothing sent for it");
+    await tells(call(...STAT), NOT_RUN);
+  } else {
+    await tells(call(...START, undefined, "step"), RAN);
+    assert.deepEqual(seen.created, ["c1"], "nothing sent for it");
+  }
+  assert.equal((await call(...STAT)).ok, true);
+  await answer.release();
+});
+
+test("two steps of one call at once, one never sent: the call still counts as one that sent something", async (t) => {
+  const { answer, call, machine } = await claim(t);
+  const [start] = await Promise.all([call(...START, undefined, "command")]);
+  assert.equal(start.ok, true);
+  machine.cut();
+  const both = [call("process.read", { id: "p1", stream: "stdout", offset: 0 }, undefined, "command"), call("process.read", { id: "p1", stream: "stderr", offset: 0 }, undefined, "command")];
+  for (const one of both) await tells(one, RAN);
+  await answer.release();
+});
+
+test("a shell command whose computer is lost under it: nothing more of it is sent to the new computer, where another command runs to its end", async (t) => {
+  const one = await claim(t);
+  const { seen, answer, call, machine } = one;
+  machine.computer.overrides["process.read"] = { get result() { machine.up = false; return err("gone", { goneReason: "provider_deleted" }); } };
+  const command = shell(one, "command");
+  void command.catch(() => {});
+  await until(() => seen.sent.some(([, method]) => method === "process.read"));
+  for (let n = 0; n < 3 && seen.created.length === 1; n++) await call(...STAT);
+  // The other command is still at work when anything more of the lost one would arrive.
+  one.machines.get("c2").hold = (method) => (method === "process.read" ? pause(80) : undefined);
+  const other = await shell(one, "other");
+  assert.deepEqual([other.code, other.stdout.toString()], [0, "out"]);
+  await assert.rejects(command, /The call may have run in part, and it was not run again/);
+  const sent = seen.sent.filter(([on, method]) => on === "c2" && method.startsWith("process."));
+  assert.deepEqual([sent.filter(([, method]) => method === "process.start").length, sent.filter(([, method]) => method === "process.signal")], [1, []]);
+  await answer.release();
+});
+
+for (const lost of ["at once", "later"]) test(`a second call that the model gave the id of one whose computer was lost ${lost}: it is not that call, and is served like any other`, async (t) => {
+  const { seen, answer, again, client, machine } = await claim(t);
+  const send = () => again("call_0", () => client.call(...START));
+  machine.hold = () => new Promise(() => {});
+  if (lost === "at once") {
+    machine.hold = undefined;
+    machine.computer.overrides["process.start"] = { get result() { machine.up = false; return err("gone", { goneReason: "provider_deleted" }); } };
+  }
+  const first = send();
+  await until(() => startsOn(seen, "c1") === 1);
+  if (lost === "later") machine.cut();
+  await tells(first, lost === "at once" ? RAN : WAS_CUT);
+  // Its id sent something, so where it is the one to be told, it does not hear that it did not run.
+  if (lost === "later") await tells(send(), RAN);
+  assert.deepEqual(seen.created, ["c1"]);
+  assert.equal((await send()).ok, true);
+  assert.deepEqual([seen.created, startsOn(seen, "c2")], [["c1", "c2"], 1]);
+  await answer.release();
+});
+
+for (const [what, inFlight] of [["is cut", true], ["finds the connection dead", false]]) test(`two calls under one id, the first answered whole, the second ${what}, its computer lost: none hears that it did not run, and the next one runs once`, async (t) => {
+  const { seen, answer, again, client, machine } = await claim(t);
+  const send = () => again("call_0", () => client.call(...START));
+  assert.equal((await send()).ok, true);
+  if (inFlight) {
+    machine.hold = () => new Promise(() => {});
+    const second = send();
+    await until(() => startsOn(seen, "c1") === 2);
+    machine.cut();
+    await tells(second, WAS_CUT);
+    await until(() => seen.released.length === 1);
+  } else machine.cut();
+  // This one sent nothing itself, but its id did: in doubt, it may have run.
+  await tells(send(), RAN);
+  assert.deepEqual([seen.created, startsOn(seen, "c1")], [["c1"], inFlight ? 2 : 1]);
+  assert.equal((await send()).ok, true);
+  assert.deepEqual([seen.created, startsOn(seen, "c2")], [["c1", "c2"], 1]);
+  await answer.release();
+});
+
+test("two calls that come after a loss, at once: one is told that it did not run, the other runs in the new computer", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  machine.hold = () => new Promise(() => {});
+  const cut = call(...RUN);
+  await until(() => seen.sent.length === 1);
+  machine.cut();
+  await tells(cut, WAS_CUT);
+  await until(() => seen.released.length === 1);
+  const both = await Promise.all([call(...START), call(...START)]);
+  assert.deepEqual(both.map((one) => one.ok).sort(), [false, true]);
+  assert.match(both.find((one) => !one.ok).error.message, NOT_RUN);
+  assert.equal(startsOn(seen, "c2"), 1);
+  await answer.release();
+});
+
+for (const [where, inside] of [["in the run's own process", (work) => work()], ["behind the ledger it carried to its runner", (work) => withinCarried(carriedLedger(), work, { over: (child) => child })]])
+  for (const lost of [true, false]) test(`a paid request of a tool call whose computer is then ${lost ? "lost" : "cut off"}, ${where}: held once and settled once, and nothing the call still sends books it again`, async (t) => {
+    const { seen, answer, call, client, machine } = await claim(t);
+    const [held, settled] = [[], []];
+    const paid = { admit: async (request) => void held.push(request.call), settle: async (_id, usd) => void settled.push(usd) };
+    const fee = parallelSearchFee(10);
+    if (lost) machine.computer.overrides["process.start"] = { get result() { machine.up = false; return err("gone", { goneReason: "provider_deleted" }); } };
+    else machine.hold = () => new Promise(() => {});
+    const command = bookedIn({ call: "command", paid, pause: async () => {} }, () => inside(async () => {
+      await paidRequest(fee, async () => ({ billed: true }));
+      const began = await client.call(...START);
+      await client.call("process.signal", { id: "p1", signal: "KILL" });
+      return began;
+    }));
+    await until(() => startsOn(seen, "c1") === 1);
+    if (!lost) machine.cut();
+    await tells(command, lost ? RAN : WAS_CUT);
+    if (!lost) await tells(call(...STAT), NOT_RUN);
+    assert.equal((await call(...STAT)).ok, true);
+    assert.deepEqual([held, settled, seen.created], [["command"], [fee.usd], ["c1", "c2"]]);
+    await answer.release();
+  });
+
+test("a call outside the run's tool calls takes nothing, a script's next step is told, and the one after it runs", async (t) => {
+  const { seen, answer, call, client, machine } = await claim(t);
+  machine.hold = () => new Promise(() => {});
+  const cut = call(...RUN, undefined, "script/1");
+  await until(() => seen.sent.length === 1);
+  machine.cut();
+  await tells(cut, WAS_CUT);
+  await until(() => seen.released.length === 1);
+  assert.equal((await client.call("process.list", {})).ok, false, "the run's end");
+  assert.deepEqual(seen.created, ["c1"]);
+  await tells(call(...STAT, undefined, "script/2"), NOT_RUN);
+  assert.equal((await call(...STAT, undefined, "script/3")).ok, true);
+  await answer.release();
+});
+
+for (const [who, script, inner] of [
+  ["a script", [{ call: "codemode", args: { script: "for (let n = 0; n < 3; n++) await tools.command({}); return 'done';" } }, { say: "done" }], []],
+  ["a subagent", [{ call: "subagent", args: { prompt: "Run it three times.", tools: ["command"] } }, { say: "done" }], [{ call: "command" }, { call: "command" }, { call: "command" }, { say: "done" }]],
+]) for (const lost of ["at once", "later"]) test(`${who} whose first command loses the computer ${lost} goes on: its commands are calls of their own, the loss is told once and the next command runs in the new computer`, { timeout: 60_000 }, async (t) => {
+  const { seen, answer, client, machine } = await claim(t);
+  if (lost === "at once") machine.computer.overrides["process.start"] = { get result() { machine.up = false; return err("gone", { goneReason: "provider_deleted" }); } };
+  else machine.hold = () => (setImmediate(() => machine.cut()), new Promise(() => {}));
+  const [said, calls, executions] = [[], new Set(), new Set()];
+  const command = { name: "command", replaySafe: false, run: async () => {
+    calls.add(paidCallId());
+    executions.add(callExecution());
+    const one = await client.call(...START);
+    said.push(one.ok ? "ran" : one.error.message);
+    return said.at(-1);
+  } };
+  const [own, child] = [scriptedOrigin(script), scriptedOrigin(inner)];
+  const fetch = (url, init) => (JSON.stringify(JSON.parse(String(init.body)).system ?? "").includes("You are a subagent.") ? child : own)(url, init);
+  const native = [subagentTool({ granted: ["command"], sessionNames: () => ["command"], tier: () => ({ why: "none here" }) })];
+  const { row } = await capRun(t, { script, specOf: () => piAdapterSpec({ script, tools: { command }, hooks: quiet }, { fetch, native }), runCap: { capUsd: () => undefined, modelOf: () => undefined } });
+  assert.equal(row.state, "ended", JSON.stringify(row.summary));
+  assert.equal(said.length, 3, JSON.stringify(said));
+  assert.match(said[0], lost === "at once" ? RAN : WAS_CUT);
+  if (lost === "at once") assert.equal(said[1], "ran");
+  else assert.match(said[1], NOT_RUN);
+  assert.equal(said[2], "ran");
+  assert.deepEqual([calls.size, executions.size, executions.has(undefined), seen.created], [3, 3, false, ["c1", "c2"]]);
+  await answer.release();
+});
+
+test("a shell command cut whose connection comes back: its KILL goes out, once, and the next call hears of no loss", async (t) => {
+  const one = await claim(t);
+  const { seen, answer, call, machine } = one;
+  machine.hold = (method) => (method === "process.read" ? new Promise(() => {}) : undefined);
+  const command = shell(one, "command");
+  await until(() => seen.sent.some(([, method]) => method === "process.read"));
+  machine.cut();
+  await assert.rejects(command, /connection to the computer was cut while this call ran/);
+  machine.hold = undefined;
+  machine.up = true;
+  assert.equal((await call(...STAT)).ok, true);
+  await until(() => seen.sent.some(([, method]) => method === "process.signal"));
+  assert.equal(seen.sent.filter(([, method]) => method === "process.signal").length, 1);
+  assert.deepEqual([seen.created, seen.released], [["c1"], []]);
+  await answer.release();
+});
+
+for (const [what, goneReason, words] of [["there was no connection", "not_connected", NOT_RUN], ["gone, and no more", undefined, WAS_CUT]])
+  test(`a start whose connection answers ${what}: ${goneReason ? "nothing was sent, so it did not run" : "it may have been sent, so it may have run in part"}`, async (t) => {
+    const { seen, answer, call, machine } = await claim(t);
+    // The machine is out of reach from that answer on.
+    machine.computer.overrides["process.start"] = { get result() { machine.up = false; return err("gone", goneReason ? { goneReason } : {}); } };
+    await tells(call(...START, undefined, "command"), words);
+    assert.equal(startsOn(seen, "c1"), 1);
+    if (!goneReason) await tells(call(...STAT, undefined, "command"), RAN);
+    assert.deepEqual(seen.created, ["c1"]);
+    await answer.release();
+  });

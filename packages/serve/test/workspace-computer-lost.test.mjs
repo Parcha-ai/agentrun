@@ -42,7 +42,7 @@ const GONE = (id) => ({ ok: false, error: { code: "gone", message: `the connecti
 const MACHINE = (provider) => `${provider} refused the sandbox, or no longer has it. Try again, and a new one starts.`;
 /** The answer of the call a loss cut: gone, never not_found, saying it was lost and not run again, in serve's words (the
  *  provider's own are the runner log's). */
-const LOST = (provider = "Modal") => ({ ok: false, error: { code: "gone", message: `The computer was lost while this call ran. The call may have run in part, and it was not run again. The next call gets a new computer. Check what was done before you run it again.${provider === "Daytona" ? ` ${MISSING}` : ""}` } });
+const LOST = (provider = "Modal") => ({ ok: false, error: { code: "gone", message: `The computer was lost while this call ran. The call may have run in part, and it was not run again. The next call gets a new computer. Check what was done before you run it again. Check your files. What lay outside your folder or ran in the background is gone.${provider === "Daytona" ? ` ${MISSING}` : ""}` } });
 /** What a loss adds where the run's folder is copied from the computer (here Daytona's, synced). */
 const MISSING = "Files written in it since the run's folder was last saved may be missing.";
 
@@ -230,8 +230,9 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
   const answer = await at(3);
   const client = answer.computer.computer.client;
   const paused = [];
-  /** `body` inside a tool call of the run's (its ledger, whose pause the run stops through). */
-  const inTool = (body) => bookedIn({ call: "toolu_1", pause: async (refusal) => void paused.push(refusal) }, body);
+  /** `body` inside a tool call of the run's, each with an id of its own (its ledger, whose pause the run stops through). */
+  let calls = 0;
+  const inTool = (body) => bookedIn({ call: `toolu_${++calls}`, pause: async (refusal) => void paused.push(refusal) }, body);
   /** One call of the computer's, inside a tool call of the run's. */
   const inCall = (method, params) => inTool(() => client.call(method, params));
   if (!lazy && answer.computer.lazy) await inTool(() => answer.computer.lazy.make());
