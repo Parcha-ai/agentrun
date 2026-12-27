@@ -1077,7 +1077,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The `reopen` of a CLI run parked on its question (its turn cut there: no steer reaches its idle session), while it is
    *  set: the person's answer is the claim's turn, and a trigger's message is no answer. */
   let askReopen: Placement | undefined;
-  const { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
+  const { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
     get gate() { return gate; },
     get context() { return context; },
     get cliRecord() { return cliRecord; },
@@ -1558,6 +1558,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (!gate || !session || gate.sealed) return { later: "the run is parking: the steer waits for its resume" };
     // Read before the checks below, not after them: the run's end may begin meanwhile.
     const requestId = !cliRecord && harness && root ? await placeableId(harness, root, commandRequest(command.id)) : commandRequest(command.id);
+    // A turn an earlier claim left open had the message, and ended before its row came here: pi places nothing twice under
+    // one id, so a send of it would start no turn and its row would never be taken. The run's end waits for the row, and is
+    // that turn's end.
+    const hadAs = clientIdOf(command) ?? requestId;
+    if (!cliRecord && harness && root && (await turnHad(harness, root, hadAs))) {
+      await placed((deps.take?.(command.id) ?? Promise.resolve()).then(() => void steeredIn.push(hadAs)));
+      return { taken: true };
+    }
     if (!gate || !session || gate.sealed) return { later: "the run is parking: the steer waits for its resume" };
     // The run's job has answered and it is looking back before its end: a person's message is not the end-of-run turn's
     // to answer. Left untaken, the run's end opens a completed run again with it as a new turn (store run-patch.ts

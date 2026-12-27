@@ -2966,6 +2966,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return loopDeps.deliverNow?.();
               case "refuse":
                 return loopDeps.refuse?.(Number(args[0]), String(args[1]));
+              case "take":
+                return loopDeps.take?.(Number(args[0]));
               case "stillHolds":
                 return (await loopDeps.stillHolds?.()) === true;
               case "ledgerSettled":
