@@ -47,7 +47,7 @@ import { liveRelays } from "./runner/presence.js";
 import { type MintedTokenRow, type MintedTokens, type PairedComputerRow, type PairedComputers, RUNNER_STALE_MS, type Runners } from "./store/index.js";
 import { type EmbeddedGrant, type EmbeddedGrants, embeddedPairingId, grantedDevice, matchesProfile, reservedPairing } from "./workspace/embedded-grant.js";
 import { pairedOf, PAIRED_ID_PREFIX, RUNNER_APART_WORDS, servesNoKind } from "./workspace/attached-computers.js";
-import { allRoutes, DROPPED_RUN_MS, droppedRunOf, EMPTY_ROUTE, notAttachedWords, PAIRED_BRING_MS, replaceRoute, ROUTE_COMES_BACK, type Route, type RouteSettings, routeKeyOf, routeRestartedWords, seeRoute } from "./workspace/paired-route.js";
+import { allRoutes, clearedRoute, DROPPED_RUN_MS, droppedRunOf, EMPTY_ROUTE, notAttachedWords, PAIRED_BRING_MS, replaceRoute, ROUTE_COMES_BACK, type Route, type RouteSettings, routeKeyOf, routeRestartedWords, seeRoute } from "./workspace/paired-route.js";
 import type { PairedPresence } from "./workspace/paired-presence.js";
 
 // Where they were first defined, for the readers that import them from here.
@@ -945,7 +945,6 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
       if (attachSubprotocolOf(asked) === undefined) return deny("426 Upgrade Required", upgradeRefusal(dialer.computer, asked), { "sec-websocket-protocol": ATTACH_SUBPROTOCOL });
       // A paired computer on the server: its route says where its socket goes (no route, or a run's of the runner beside
       // this server: this hub).
-      const holds = hub.holds(dialer.computer.id);
       const routed = row !== undefined && !options.owner && settings !== undefined ? await seeRoute(settings, row.id) : undefined;
       if (socket.destroyed || closing) return void socket.destroy();
       if (machine !== undefined) machineDials.add(req);
@@ -966,8 +965,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
           ws.once("close", (code) => {
             if (home.get(computer.id) !== ws) return;
             home.delete(computer.id);
-            // Once any run took the box on this socket, the note it dialed with names none.
-            if (code === ATTACH_CLOSE.stopped) personStopped(row!, hub.holds(computer.id) === holds ? routed.route : undefined);
+            if (code === ATTACH_CLOSE.stopped) personStopped(row!);
             left(computer.id);
           });
         }
@@ -990,8 +988,8 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
           await dialer.seen(said.value);
           if (routed !== undefined) void told(computer.id, presence?.attached(computer.id, false, () => home.get(computer.id) === ws));
           // The note a refused or dropped route left (routed.route.refused) goes, now that the box is here; a route of the
-          // runner beside this server stays, its note alone gone.
-          if (routed !== undefined && routed.route.refused !== null) await replaceRoute(settings!, computer.id, routed.seen, { ...routed.route, refused: null }).catch(() => undefined);
+          // runner beside this server stays, and the run a dropped route still names, the note alone gone.
+          if (routed !== undefined && routed.route.refused !== null) await replaceRoute(settings!, computer.id, routed.seen, clearedRoute(routed.route, now())).catch(() => undefined);
           log(`${event}_attached`, { [field]: computer.id, driver: said.value.version });
           // Let virtual boards and thermometer bridges wait for admission. Unlike a WebSocket ping this reaches the driver across a relay.
           if (said.value.kind === "embedded" && hub.hello(computer.id) === said.value &&
@@ -1009,10 +1007,9 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
 
   /** The person at paired computer `row` pressed Stop there: its socket here, in this hub or relayed, closed with
    *  ATTACH_CLOSE.stopped. The run that holds it is stopped in the store, so it ends whichever server or runner has it,
-   *  and the run's route says why, for a claim still waiting for the box. `dropped`: the route as this socket
-   *  dialed, whose note may name the run it was dropped from (droppedRunOf). A computer no run holds, nor held so, stops
-   *  none. */
-  function personStopped(row: PairedComputerRow, dropped: Route = EMPTY_ROUTE): void {
+   *  and the run's route says why, for a claim still waiting for the box. A route dropped as its
+   *  runner went names its run a little longer (droppedRunOf). A computer no run holds, nor held so, stops none. */
+  function personStopped(row: PairedComputerRow): void {
     if (options.onPersonStop === undefined || reservedPairing(row)) return;
     const claimed = hub.claimed(row.id)?.[RUN_LABEL];
     const pressed = now();
@@ -1024,7 +1021,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
           if (run === undefined) {
             const route = settings === undefined ? EMPTY_ROUTE : (await seeRoute(settings, row.id)).route;
             held = route.runner !== null;
-            run = (held ? route.run : (droppedRunOf(route, pressed) ?? droppedRunOf(dropped, pressed))) ?? undefined;
+            run = (held ? route.run : droppedRunOf(route, pressed)) ?? undefined;
           }
           if (run !== undefined) await options.onPersonStop!(run, held);
           break;
@@ -1038,7 +1035,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
       log("computer_stopped_by_person", { computer: row.id, ...(run !== undefined ? { run } : {}) });
       if (run === undefined || settings === undefined) return;
       const { seen, route } = await seeRoute(settings, row.id);
-      if (route.run === run) await replaceRoute(settings, row.id, seen, { ...route, refused: stoppedAtWords(row.name) });
+      if (route.run === run) await replaceRoute(settings, row.id, seen, { ...(route.runner === null ? EMPTY_ROUTE : route), refused: stoppedAtWords(row.name) });
     })().catch((error: unknown) => log("computer_stop_unkept", { computer: row.id, error: error instanceof Error ? error.message : String(error), level: "warn" }));
     stopping.add(work);
     void work.finally(() => stopping.delete(work));
@@ -1111,7 +1108,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     for (const { id, seen, route } of rows) {
       // A box paired on another server since `known` was read is no stranger.
       const name = known.get(id) ?? (presence === undefined ? undefined : await stillPaired(id));
-      if (name === undefined || (route.runner === null && route.refused === null)) {
+      if (name === undefined || (route.refused === null && route.runner === null && droppedRunOf(route, at) === null)) {
         await replaceRoute(settings, id, seen, EMPTY_ROUTE).catch(() => undefined);
         continue;
       }

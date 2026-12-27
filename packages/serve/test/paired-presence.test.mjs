@@ -197,7 +197,7 @@ test("Stop pressed while the run is between two runners: its first runner gone a
   assert.equal(stops.length, 1, "no run to stop");
 });
 
-test("a Stop pressed after the run between two runners is no longer the computer's names no run: another run took it and let it go, or the note's time was over", { timeout: 60_000 }, async (t) => {
+test("a Stop pressed after the run between two runners is no longer the computer's names no run: another run took it and let it go, or the row's time was over; within it, the box dialing twice changes nothing", { timeout: 60_000 }, async (t) => {
   const stops = [];
   const { store, a, next, computer, driver } = await pair(t, undefined, async (run, held) => void stops.push([run, held]));
   next.to = "a";
@@ -223,16 +223,29 @@ test("a Stop pressed after the run between two runners is no longer the computer
   assert.deepEqual(stops, [["run-1", false]], "in the note's time, and no other run had it: run-1 is stopped");
 
   await dropped(Date.now() + 60_000);
+  driver.start();
+  await until("the row's words gone, its run kept", async () => a.hub.online(computer) && (await readRoute(store.settings, computer)).refused === null);
+  assert.equal((await readRoute(store.settings, computer)).run, "run-1");
+  driver.stop();
+  await until("it quit", () => !a.hub.online(computer));
+  await pressed();
+  assert.deepEqual(stops, [["run-1", false], ["run-1", false]], "it dialed twice since: run-1 is stopped");
+
+  await dropped(Date.now() + 60_000);
   await pressed(async () => {
-    const hold = a.hub.claim(computer, { run: "run-2" });
-    assert.ok(hold);
-    assert.equal(await a.hub.unclaim(computer, hold), true);
+    const mine = { runner: "runner-b", incarnation: "inc-b", run: "run-2" };
+    assert.equal((await takeRoute({ settings: store.settings, runners: store.runners }, computer, { ...mine, until: Date.now() + 3_600_000 })).taken, true);
+    assert.equal(await dropRoute(store.settings, computer, mine), true);
+    await until("the computer on a, after any move", () => a.hub.online(computer));
   });
-  assert.equal(stops.length, 1, "run-2 took it and let it go: run-1 goes on");
+  assert.equal(stops.length, 2, "run-2 took it and let it go: run-1 goes on");
 
   await dropped(Date.now() - 1);
   await pressed();
-  assert.equal(stops.length, 1, "the note's time was over: run-1 goes on");
+  assert.equal(stops.length, 2, "the row's time was over: run-1 goes on");
+  await dropped(Date.now() + 200);
+  driver.start();
+  await until("the row goes once its time is over", async () => a.hub.online(computer) && (await store.settings.get(`paired_route:${computer}`)) === undefined);
 });
 
 test("a paired computer removed through one server is closed on the other, and its driver stops", { timeout: 60_000 }, async (t) => {

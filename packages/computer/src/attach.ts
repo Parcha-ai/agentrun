@@ -380,8 +380,6 @@ export class AttachHub {
 	readonly #changing = new Map<string, Promise<unknown>>();
 	/** The sockets still saying hello, by computer: a revoke closes them too, so none comes back after it. */
 	readonly #pending = new Map<string, Set<AttachSocket>>();
-	/** How many holds each computer has had here (holds). */
-	readonly #holds = new Map<string, number>();
 	/** The computers whose person pressed Stop at them (ATTACH_CLOSE.stopped), until each attaches again. */
 	readonly #stopped = new Set<string>();
 	/** Each computer's connections given out, by the function that closes one. */
@@ -565,7 +563,6 @@ export class AttachHub {
 		const hold = randomUUID().replaceAll("-", "").slice(0, 16);
 		const timer = deadline === undefined ? undefined : setTimeout(() => void this.unclaim(id, hold), Math.max(0, deadline.getTime() - Date.now()));
 		timer?.unref?.();
-		this.#holds.set(id, this.holds(id) + 1);
 		this.#claims.set(id, { hold, labels: { ...labels }, ...(deadline === undefined ? {} : { deadline, timer }) });
 		return hold;
 	}
@@ -574,11 +571,6 @@ export class AttachHub {
 	claimed(id: string): Record<string, string> | undefined {
 		this.#expire(id);
 		return this.#claims.get(id)?.labels;
-	}
-
-	/** How many times a run has taken the computer in this hub: a higher number later says one took it meanwhile. */
-	holds(id: string): number {
-		return this.#holds.get(id) ?? 0;
 	}
 
 	/** The token of the hold on the computer now, or undefined. */

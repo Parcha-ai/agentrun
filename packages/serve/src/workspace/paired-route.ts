@@ -44,8 +44,8 @@ const ROUTE_TRIES = 5;
 
 /** A paired computer's route: the runner whose hub holds the box for `run` (and that runner's incarnation), the hold's
  *  end (ms), and the server's note of why a route was refused or dropped. All null: no route, the server's hub. A note
- *  with a run and no runner: the route was dropped as its runner went, and that run has not taken the box again yet;
- *  `until` is then how long the note names it (DROPPED_RUN_MS). */
+ *  with a run and no runner: the route was dropped as its runner went, and no run has taken the box since; `until` is
+ *  then how long the row names that run (DROPPED_RUN_MS), its words gone once the box is here again (clearedRoute). */
 export type Route = {
   readonly runner: string | null;
   readonly incarnation: string | null;
@@ -82,17 +82,20 @@ export function routeOf(value: unknown): Route {
   // A route names its runner, its incarnation and its run together; a note alone may name the run it was dropped from.
   const run = text(row.run);
   const until = typeof row.until === "number" && Number.isFinite(row.until) ? row.until : null;
-  if (runner === null || incarnation === null || run === null) return refused === null || run === null ? { ...EMPTY_ROUTE, refused } : { ...EMPTY_ROUTE, run, until, refused };
+  if (runner === null || incarnation === null || run === null) return run === null || until === null ? { ...EMPTY_ROUTE, refused } : { ...EMPTY_ROUTE, run, until, refused };
   return { runner, incarnation, run, until, refused };
 }
 
-/** The run a dropped route's note names at `at` (ms): null once its time is over, and for a route that stands. */
+/** The run a dropped route still names at `at` (ms): null once its time is over, and for a route that stands. */
 export const droppedRunOf = (route: Route, at: number): string | null => (route.runner === null && route.until !== null && at < route.until ? route.run : null);
+
+/** `route` once the box is here, at `at` (ms): its words gone, the run a dropped route still names kept. */
+export const clearedRoute = (route: Route, at: number): Route => (route.runner === null && droppedRunOf(route, at) === null ? EMPTY_ROUTE : { ...route, refused: null });
 
 /** The row as written: its fields in one order, so a compare-and-set reads the same text. */
 const rowOf = (route: Route): Route => ({ runner: route.runner, incarnation: route.incarnation, run: route.run, until: route.until, refused: route.refused });
 
-const isEmpty = (route: Route): boolean => route.runner === null && route.refused === null;
+const isEmpty = (route: Route): boolean => route.runner === null && route.run === null && route.refused === null;
 
 /** Computer `id`'s route as its row reads now: EMPTY_ROUTE when there is none. */
 export async function readRoute(settings: Pick<RouteSettings, "get">, id: string): Promise<Route> {
