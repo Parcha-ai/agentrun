@@ -379,6 +379,7 @@ test('an attached terminal lists the sub-agents, follows and reads each, and can
   const root = (await ask('thread/resume')).result.thread.id;
   await ask('turn/start', { input: [{ type: 'text', text: 'go' }] });
   await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'waiting'));
+  await until(() => w.children().get('child_a'));
   const { id } = w.children().get('child_a');
   for (const filter of [{ ancestorThreadId: root }, { parentThreadId: root }, { sourceKinds: ['subAgentThreadSpawn'] }]) assert.deepEqual((await ask('thread/list', filter)).result.data.map((one) => one.id), [id]);
   assert.deepEqual((await ask('thread/list', { parentThreadId: id })).result.data, []);
@@ -420,6 +421,7 @@ test('Esc in an attached terminal stops the main thread alone, which takes a mes
   await until(() => w.bodies.filter((b) => b.who === ROOT).length === 2 && w.bodies.some((b) => b.who !== ROOT));
   assert.deepEqual((await ask('turn/interrupt', { threadId, turnId })).result, {});
   await new Promise((r) => setTimeout(r, 500));
+  await until(() => w.children().get('child_a'));
   assert.equal(w.children().get('child_a').state, 'running');
   assert.ok((await say('typed')).result.turn.id, 'the terminal is told its turn started');
   await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'told it'));
