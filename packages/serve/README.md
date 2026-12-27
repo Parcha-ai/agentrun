@@ -5461,7 +5461,8 @@ For whoever runs the server:
   server asks the host whether the pull request is the run's own (kind `pull_request`); no other answer than
   `{"claimed": true}` sets it. The host tells it by the branch: its name holds the `branch_code` that the ask carries and
   the tool's `list` shows. The host then sends what happens to `POST /v2/runs/{run_id}/pull-request-events`, and it alone
-  judges whose review counts. `GET /v2/openapi.json` has both shapes.
+  judges whose review counts. It may send no failed checks, so the tool tells such a run to set a time as well and to
+  look. `GET /v2/openapi.json` has both shapes.
 - **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
   untrusted, so they never pass for a person's words.
 
