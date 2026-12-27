@@ -58,7 +58,7 @@ async function session(script, tools, standInEnv = {}, answer = Promise.resolve(
   const open = async () => codex.open(spec, { store, writer: await store.open('k'), models, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
   const folded = async () => foldSession('k', await store.read('k'));
   const sent = () => (existsSync(methods) ? readFileSync(methods, 'utf8').split('\n') : []);
-  return { codex, spec, open, folded, sent, requests, booked, answered, events, store, dir };
+  return { codex, spec, open, folded, sent, requests, models, booked, answered, events, store, dir };
 }
 
 /** A tool that waits for the test to let it go (`release`), saying when it started (`started`). */
@@ -214,8 +214,15 @@ const takenBy = (events) => events.filter((e) => e.type === 'message_taken').fla
 async function lost(s, store = s.store, writer) {
   const died = new AbortController();
   const events = [];
-  const session = await s.codex.open(s.spec, { store, writer: writer ?? (await store.open('k')), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: died.signal, onEvent: (e) => events.push(e) });
+  const session = await s.codex.open(s.spec, { store, writer: writer ?? (await store.open('k')), models: s.models, signal: died.signal, onEvent: (e) => events.push(e) });
   return { session, died, events };
+}
+
+/** Its process dead, whatever its turn was doing. */
+async function gone(one) {
+  one.died.abort(new Error('the process died'));
+  await one.session.turnEnd().catch(() => {});
+  await one.session.close().catch(() => {});
 }
 
 async function recovered(s) {
@@ -249,6 +256,57 @@ test('a steer Codex recorded, its runner lost before the host\'s record: the rec
   assert.equal(toldCodex(s.dir, 'check the totals').length, 1, 'not sent again');
 });
 
+/** How often the user messages of Codex's thread say `text`, one message that says it twice counted twice. */
+const inThread = (dir, text) => rolloutLines(dir).filter((line) => line.type === 'response_item' && line.payload?.role === 'user')
+  .reduce((n, line) => n + JSON.stringify(line.payload.content).split(text).length - 1, 0);
+
+/** A session's log whose process dies once it holds the line of the message `text` and not the next, which names it. */
+async function cutAt(s, text) {
+  const inner = await s.store.open('k');
+  let dead = false;
+  let last;
+  const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => {
+    if (dead) throw new Error('the process died');
+    const kept = structuredClone(records);
+    for (const one of kept) for (const stream of Object.values(one.data?.input?.streams ?? {})) {
+      const at = stream.entries.findIndex((entry) => typeof entry.data === 'string' && entry.data.includes('"client_id"') && entry.data.includes(text));
+      if (at < 0) continue;
+      assert.ok(at > 0 && stream.entries[at - 1].data.includes(text), 'setup: the message is the line before');
+      stream.entries.length = at;
+      last = one.data.stepId;
+    }
+    const done = await inner.append(kept);
+    // Its write is whole once its end is in.
+    if (last && kept.some((one) => one.kind === 'kernel.end' && one.data.stepId === last)) dead = true;
+    return done;
+  } };
+  return { writer, dead: () => dead };
+}
+
+/** Every request that left was let out once and settled once, whichever process sent it. */
+const eachOnce = (s) => {
+  assert.ok(s.requests.length > 0, 'setup: requests were sent');
+  assert.deepEqual([s.booked.length, s.answered.length], [s.requests.length, s.requests.length], 'each request booked once');
+};
+
+// Codex writes a message and then, on a line of its own, whose it is: a log that ends between the two holds the message.
+for (const [how, texts] of [['a steer', ['check the totals']], ['one of two steers', ['check the totals', 'and the dates']], ['one of two steers with the same words', ['check the totals', 'check the totals']]]) test(`${how} in the log's copy of the thread, its runner lost before the line that names it: the recovery does not send it again`, { timeout: 60_000 }, async () => {
+  const { tool, begun, release } = waiting();
+  const s = await session(['call wait {}', 'say recovered'], [tool]);
+  const { writer, dead } = await cutAt(s, texts[0]);
+  const first = await lost(s, s.store, writer);
+  await first.session.send('go');
+  await begun;
+  for (const [i, text] of texts.entries()) await first.session.steer(text, `steer-${i + 1}`);
+  release();
+  await until(dead, 'the log cut at the line');
+  await gone(first);
+  const next = await recovered(s);
+  for (const text of texts) assert.equal(inThread(s.dir, text), texts.filter((one) => one === text).length, `${text}: in the thread as often as it was sent`);
+  assert.deepEqual([...new Set(takenBy(next.events))].sort(), texts.map((_, i) => `steer-${i + 1}`), 'each said taken');
+  eachOnce(s);
+});
+
 test('steers Codex never recorded, one placed in the turn and one not yet: the recovery\'s turn carries each once and says it taken', { timeout: 60_000 }, async () => {
   const s = await session(['say recovered'], []);
   const drive = await openDrive({ writer: await s.store.open('k'), signal: new AbortController().signal });
@@ -260,6 +318,76 @@ test('steers Codex never recorded, one placed in the turn and one not yet: the r
   assert.deepEqual(takenBy(next.events).sort(), ['steer-1', 'steer-2']);
   assert.equal(toldCodex(s.dir, 'check the totals').length, 1);
   assert.equal(toldCodex(s.dir, 'and the dates').length, 1);
+});
+
+test('a recovery whose own message is in the log\'s copy of the thread, its runner lost before the line that names it: the next recovery does not send its steers again', { timeout: 60_000 }, async () => {
+  const s = await session(['say recovered'], []);
+  const drive = await openDrive({ writer: await s.store.open('k'), signal: new AbortController().signal });
+  await drive.submit({ id: 'p1', kind: 'prompt', text: 'go' });
+  await drive.submit({ id: 'steer-1', kind: 'steer', text: 'check the totals' });
+  await placeSubmissions(drive, drive.pending());
+  await drive.submit({ id: 'steer-2', kind: 'steer', text: 'and the dates' });
+  const { writer, dead } = await cutAt(s, 'check the totals');
+  const first = await lost(s, s.store, writer);
+  first.session.recover().catch(() => {});
+  await until(dead, 'the log cut at the line');
+  first.died.abort(new Error('the process died'));
+  await first.session.turnEnd().catch(() => {});
+  await first.session.close().catch(() => {});
+  const next = await recovered(s);
+  for (const text of ['go', 'check the totals', 'and the dates']) assert.equal(inThread(s.dir, text), 1, `${text}: in the thread once`);
+  assert.deepEqual([...new Set(takenBy(next.events))].sort(), ['steer-1', 'steer-2'], 'each said taken');
+  eachOnce(s);
+});
+
+// The runner of the recovery is lost too, once Codex has the recovery's own message by name: the first message is still there.
+test('a message in the log\'s copy of the thread without the line that names it, and two runners lost after it: no recovery sends it again', { timeout: 60_000 }, async () => {
+  const { tool, begun, release } = waiting();
+  const s = await session(['call wait {}', 'call wait {}', 'say recovered'], [tool]);
+  const { writer, dead } = await cutAt(s, 'check the totals');
+  const first = await lost(s, s.store, writer);
+  await first.session.send('go');
+  await begun;
+  await first.session.steer('check the totals', 'steer-1');
+  release();
+  await until(dead, 'the log cut at the line');
+  await gone(first);
+  // The second's process dies at the append of the turn's end.
+  const inner = await s.store.open('k');
+  let second;
+  second = await lost(s, s.store, { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => {
+    if (second?.died.signal.aborted || JSON.stringify(records).includes('"type":"turn","status"')) {
+      second.died.abort(new Error('the process died'));
+      throw new Error('the process died');
+    }
+    return inner.append(records);
+  } });
+  await second.session.recover();
+  await gone(second);
+  assert.equal(turnsOf(await s.folded()).length, 0, 'setup: the turn is still open');
+  await recovered(s);
+  assert.equal(inThread(s.dir, 'check the totals'), 1, 'in the thread once');
+  eachOnce(s);
+});
+
+test('a message like one of an earlier turn, which the log holds without the line that names it: its runner lost before Codex had it, the recovery sends it', { timeout: 60_000 }, async () => {
+  const s = await session(['say first', 'say recovered'], []);
+  const { writer, dead } = await cutAt(s, 'go on');
+  const first = await lost(s, s.store, writer);
+  await first.session.send('go on');
+  await until(dead, 'the log cut at the line');
+  await gone(first);
+  const stopped = await lost(s);
+  assert.equal(stopped.session.state, 'open_turn');
+  await stopped.session.settleOpenTurn();
+  await stopped.session.close();
+  // The same words again, placed, and the runner lost before Codex wrote them.
+  const drive = await openDrive({ writer: await s.store.open('k'), signal: new AbortController().signal });
+  await drive.submit({ id: 'p2', kind: 'prompt', text: 'go on' });
+  await placeSubmissions(drive, drive.pending());
+  await recovered(s);
+  assert.equal(inThread(s.dir, 'go on'), 2, 'in the thread twice, as it was sent');
+  eachOnce(s);
 });
 
 test('a steer of a turn Codex had finished, the runner lost before the host\'s record of either: the recovery says it taken and sends nothing', { timeout: 60_000 }, async () => {

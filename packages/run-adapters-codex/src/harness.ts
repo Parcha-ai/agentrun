@@ -15,6 +15,7 @@ import {
   gatewayHandler,
   gatewayUrl,
   isBrandedMachine,
+  journalRecords,
   type MachineTail,
   ModelSteps,
   journalTurn,
@@ -22,6 +23,7 @@ import {
   NativeJournal,
   placeSubmissions,
   recoveryNote,
+  recoveryUserTurn,
   restartEvent,
   type ResultBudget,
   type TurnBudget,
@@ -54,6 +56,7 @@ import {
   isRolloutPath,
   isSessionMeta,
   type RolloutCall,
+  type RolloutSummary,
   rolloutPathIn,
   rolloutStream,
   rolloutText,
@@ -2110,7 +2113,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       }
       if (note) {
         const summary = summarizeRollout(lines);
-        const owed = owedSubmissions(ctx.state(), note.turn.placed, summary.clientIds);
+        const owed = owedSubmissions(ctx.state(), note.turn.placed, summary);
         // The host takes a steer's row on `message_taken`, and a crash may have come before it was said: the steers Codex
         // already has are said here, those this recovery's turn carries once they are placed with it. Nothing is re-sent.
         const sayTaken = (ids: readonly string[]) => {
@@ -2344,9 +2347,12 @@ export function recoveryClientId(n: number, carried: readonly Submission[]): str
  * Placed submissions of the open turn that Codex never recorded: no user
  * message in the rollout has their id as its `client_id`, alone or among
  * the ids a recovery note's turn carried. A crash between placing and
- * sending, or a steer it accepted but had not written yet.
+ * sending, or a steer it accepted but had not written yet. One whose line
+ * is in the rollout and not the next, which has its id, is not owed: a
+ * line logged after the submission was placed, and saying what it says. An
+ * earlier line with the same words is an earlier message.
  */
-export function owedSubmissions(state: SessionState, placed: string[], clientIds: Set<string>): Submission[] {
+export function owedSubmissions(state: SessionState, placed: string[], { clientIds, unnamed, threadId }: Pick<RolloutSummary, 'clientIds' | 'unnamed' | 'threadId'>): Submission[] {
   const recorded = new Set<string>();
   for (const id of clientIds) {
     recorded.add(id);
@@ -2354,10 +2360,19 @@ export function owedSubmissions(state: SessionState, placed: string[], clientIds
     const at = id.indexOf(':', RECOVER_PREFIX.length);
     if (at >= 0) for (const carried of id.slice(at + 1).split(',')) recorded.add(carried);
   }
-  return placed
+  let owed = placed
     .filter((id) => !recorded.has(id))
     .map((id) => state.submissions.find((s) => s.id === id))
     .filter((s): s is Submission => !!s && (s.kind === 'prompt' || s.kind === 'steer' || s.kind === 'followUp'));
+  if (!threadId || owed.length === 0 || unnamed.length === 0) return owed;
+  const loggedAt = journalRecords(state, rolloutStream(threadId)).map((r) => r.at);
+  const placedAt = new Map(state.effectOrder.flatMap((e, at) => e.placed.map((id) => [id, at] as const)));
+  for (const { line, text } of unnamed) {
+    // The first of what is left, or the first few in one message, as a recovery's turn carries them.
+    const last = owed.findIndex((s, i) => (loggedAt[line] ?? -1) > placedAt.get(s.id)! && recoveryUserTurn(owed.slice(0, i + 1).map((o) => o.text ?? ''), []) === text);
+    owed = owed.slice(last + 1);
+  }
+  return owed;
 }
 
 /**
