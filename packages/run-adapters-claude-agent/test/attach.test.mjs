@@ -796,3 +796,68 @@ test('the terminal is sent the run\'s background commands after the history at e
   await tick();
   assert.deepEqual(later.frames.at(-2), { message: { type: 'control_response', response: { subtype: 'error', request_id: 'r1', error: 'agentrun: ask the agent to stop it' } } });
 });
+
+const COMPACT_WORDS = 'agentrun: the run shortens its conversation by itself when it gets long, so /compact does nothing here. Nothing was sent';
+const MCP_WORDS = 'agentrun: the run\'s tools are set on its agent, so /mcp does nothing here. Nothing was sent';
+const AGENTS_WORDS = 'agentrun: /agents does nothing here. Nothing was sent';
+const turnOf = (content, ack, uuid) => ({ event: { type: 'user', uuid, message: { role: 'user', content } }, ack });
+const turnId = (n) => `3f0b7c1e-5d2a-4c55-9a39-2f4b54b0b00${n}`;
+
+test('/compact, /mcp and /agents never reach the door: each is answered in words, in the order sent', async () => {
+  const hub = hubOn();
+  const one = client();
+  const open = door();
+  const attached = hub.join(one, open);
+  await tick();
+  const sent = [['/compact', COMPACT_WORDS], ['/compact keep the plan', COMPACT_WORDS], [' /mcp ', MCP_WORDS], ['/agents', AGENTS_WORDS], [[{ type: 'text', text: '/compact\n' }], COMPACT_WORDS]];
+  sent.forEach(([content], n) => attached.receive(turnOf(content, `a${n}`, turnId(n))));
+  await tick();
+  assert.deepEqual(open.calls, [], 'the door is handed none');
+  assert.deepEqual(one.frames.slice(1), sent.map(([, message], n) => ({ ack: `a${n}`, error: { message } })));
+  // No id is taken: an ordinary message under a refused one's id keeps it.
+  attached.receive(turnOf('go on', 'b0', turnId(0)));
+  await tick();
+  assert.deepEqual(open.calls, [['submit', 'go on', turnId(0)]]);
+});
+
+test('a message that only looks like /compact, /mcp or /agents reaches the door unchanged, under the client\'s own id', async () => {
+  const hub = hubOn();
+  const one = client();
+  const open = door();
+  const attached = hub.join(one, open);
+  await tick();
+  const sent = ['/mcp/server.ts is broken', '/agents are listed where?', '/compacted', 'please run /compact', '/compact\nand then run the tests', '/compact keep the plan\nand then run the tests', '/mcp list'];
+  sent.forEach((text, n) => attached.receive(turnOf(text, `a${n}`, turnId(n))));
+  await tick();
+  assert.deepEqual(open.calls, sent.map((text, n) => ['submit', text, turnId(n)]));
+  assert.deepEqual(one.frames.slice(1), sent.map((_, n) => ({ ack: `a${n}` })));
+});
+
+// The picture's row is the way every refused message goes: a command's is held to the same.
+for (const [name, content, message] of [
+  ['a picture', [{ type: 'image', source: {} }], CLAUDE_ATTACH_TEXT_ONLY],
+  ['/compact', '/compact', COMPACT_WORDS],
+  ['/mcp', '/mcp', MCP_WORDS],
+  ['/agents', '/agents', AGENTS_WORDS],
+]) {
+  test(`${name} refused between two messages leaves both in their order, and an Esc right after it is one stop, never a second`, async () => {
+    const hub = hubOn();
+    const one = client();
+    const open = door();
+    const attached = hub.join(one, open);
+    await tick();
+    attached.receive(turnOf('first', 'a0', turnId(0)));
+    attached.receive(turnOf(content, 'a1', turnId(1)));
+    attached.receive(turnOf('second', 'a2', turnId(2)));
+    await tick();
+    assert.deepEqual(open.calls, [['submit', 'first', turnId(0)], ['submit', 'second', turnId(2)]]);
+    assert.deepEqual(one.frames.slice(1), [{ ack: 'a0' }, { ack: 'a1', error: { message } }, { ack: 'a2' }]);
+
+    // Esc goes at once, as ever. The second stop is for a turn of this client's the door took since: a refused one is none.
+    open.calls.length = 0;
+    attached.receive(turnOf(content, 'a3', turnId(3)));
+    attached.receive({ event: { type: 'control_request', request_id: 'r1', request: { subtype: 'interrupt' } } });
+    await tick();
+    assert.deepEqual(open.calls, [['interrupt']]);
+  });
+}
