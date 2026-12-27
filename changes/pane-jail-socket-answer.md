@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: fix
----
-A pane under the jail's socket hold (tier B, on a kernel with Landlock's signal scope) no longer has a `socket()` call answered with a descriptor it already holds. The jail installed each socket it makes for a pane with `SECCOMP_ADDFD_FLAG_SEND`, which marks the call answered before the CLI has the descriptor. When a signal reached the jail's thread inside that step (the jail is a subreaper, so every pane process that ends sends one), the descriptor was taken back while the CLI was already awake, and `socket()` returned 0, the CLI's stdin. Codex's app-server then set its stdin non-blocking as if it were the new socket, read `EAGAIN` from it, took that as the end of its input and exited, so the pane's session ended and every TUI attached later was closed with "app-server has ended". The jail now installs the descriptor first and then answers the call with its number, so an interrupted install is retried whole. Panes without the hold (tier A, or no jail) are unchanged.
