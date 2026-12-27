@@ -356,8 +356,9 @@ function exiting(pid: number): boolean {
   return others.every((tid) => lifeOf(`/proc/${pid}/task/${tid}/stat`)?.exiting ?? true);
 }
 
-/** Whether the first thread of `pid` has ended or is on its way out: from then on the process's own table can't be read, and
- *  what it holds open is in the tables of the threads that live on. */
+/** Whether the first thread of `pid` has ended or is on its way out: from then on the process's own table says nothing (it
+ *  can't be read, or reads empty to a privileged reader), and what it holds open is in the tables of the threads that live
+ *  on. Asked after the table was read. */
 function firstThreadLeaves(pid: number): boolean {
   const life = lifeOf(`/proc/${pid}/stat`);
   return life !== undefined && (life.ended || life.exiting);
@@ -374,7 +375,7 @@ function threadHides(pid: number, tid: string): boolean {
  *  can't be read and none is read holding `link`. */
 function holdsNow(pid: number, link: string): boolean | undefined | null {
   const own = holdsIn(`/proc/${pid}/fd`, link);
-  if (own !== undefined || !firstThreadLeaves(pid)) return own;
+  if (own || own === null || !firstThreadLeaves(pid)) return own;
   let read: boolean | undefined;
   let hides = false;
   for (const tid of otherThreads(pid)) {
@@ -481,13 +482,13 @@ async function holdersOf(
     if (!runsAs(pid, uid)) return;
     const held = await holdsInSliced(`/proc/${pid}/fd`, link, turn, () => holding(pid));
     if (held || held === null) return;
-    if (held === undefined) {
-      // A zombie's files are closed: it can't be read, and it holds nothing. One whose first thread alone has ended is read
-      // by the threads that live on.
-      if (exited(pid)) return;
-      if (!firstThreadLeaves(pid)) return void unreadable.push(pid);
-    } else if (!threads) return;
-    let read = held === false;
+    const leaves = firstThreadLeaves(pid);
+    // A zombie's files are closed: it holds nothing. One whose first thread alone has ended is read by the threads that
+    // live on.
+    if (leaves && exited(pid)) return;
+    if (!leaves && held === undefined) return void (exited(pid) || unreadable.push(pid));
+    if (!leaves && !threads) return;
+    let read = !leaves;
     let hides = false;
     for (const tid of otherThreads(pid)) {
       const its = await holdsInSliced(`/proc/${pid}/task/${tid}/fd`, link, turn, () => holding(pid));

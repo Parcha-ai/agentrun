@@ -31,7 +31,11 @@ function missing(code = 'ENOENT') {
 }
 
 // Each read of the process directory starts a scan.
-async function checked(t, scenario) {
+async function checked(t, name) {
+  // -root: the reader is privileged. Once a process's first thread is on its way out, its own table opens for such a
+  // reader, and is empty, where another reader is refused.
+  const root = name.endsWith('-root');
+  const scenario = name.replace(/-root$/, '');
   let scans = 0;
   // close-after-link: the child closes the socket in a microtask queued by the very read that finds it, before anything
   // that waits on a promise could judge it.
@@ -45,7 +49,7 @@ async function checked(t, scenario) {
   const clearing = () => (scenario === 'clearing' || scenario === 'clearing-kept') && scans === 1;
   const inExec = () => (scenario === 'exec-window' && scans === 2) || clearing();
   const released = () => (closeAfterLink && closed) || ((scenario === 'release' || mixed || scenario === 'clearing') && scans > 1) || (scenario === 'exec-window' && scans > 2) || (ending && scans > 1);
-  const changed = () => closeAfterLink || scenario === 'changed' || inExec() || released() || left;
+  const changed = () => scenario === 'first-gone' || closeAfterLink || scenario === 'changed' || inExec() || released() || left;
   const restarted = () => scenario === 'restarted' || (scenario === 'restart-on-rescan' && scans > 1);
   // hidden: the pin and the child both hide their files (not dumpable). hidden-host: so do they, and the child is this
   // process's parent, the host.
@@ -60,7 +64,10 @@ async function checked(t, scenario) {
   // 'ending-together' it is on its way out too. In 'hiding' it lives on and hides its files. In 'ending-unrelated' it is
   // on its way out and no child of the pin. In 'ending-kept' its copy of the socket was not close-on-exec.
   const ending = ['ending', 'ending-kept', 'ending-thread', 'ending-first', 'ending-together', 'ending-unrelated', 'ending-hides', 'ending-first-two', 'hiding'].includes(scenario);
-  const threaded = hides || ['ending-thread', 'ending-first', 'ending-together'].includes(scenario);
+  // first-gone: the child, which runs another program, has had its first thread end before the first look, and its other
+  // one holds the socket. first-gone-pin: the pin has, and there is no child.
+  const gone = scenario === 'first-gone' ? CHILD : scenario === 'first-gone-pin' ? PIN.pid : undefined;
+  const threaded = hides || scenario === 'first-gone' || ['ending-thread', 'ending-first', 'ending-together'].includes(scenario);
   let walked = false;
   let left = false;
   function owns(pid) {
@@ -87,7 +94,8 @@ async function checked(t, scenario) {
         : Number(pid) !== PIN.pid && !['unrelated', 'ending-unrelated'].includes(scenario) ? PIN.pid : 1;
       fields[19] = child ? 200 : PIN.start;
       fields[9 - 3] = child && (left || scenario === 'hidden-thread') && scenario !== 'hiding' ? String(0x400000 | 0x4) : String(0x400000);
-      fields[20 - 3] = child && threaded ? (hides ? '3' : '2') : '1';
+      if (Number(pid) === gone) fields[9 - 3] = String(0x400000 | 0x4);
+      fields[20 - 3] = Number(pid) === gone ? '2' : child && threaded ? (hides ? '3' : '2') : '1';
       for (const field of [26, 27, 28, 48, 49, 50, 51]) {
         fields[field - 3] = child && scenario === 'unreadable-layout' ? '0' : 10000 + field;
       }
@@ -119,17 +127,22 @@ async function checked(t, scenario) {
   // The walk lists /proc off the event loop (fs/promises); either listing starts a scan.
   function listed() {
     scans++;
-    const pids = mixed ? [PIN.pid, CHILD, LEGACY_CHILD] : [PIN.pid, CHILD];
+    const pids = scenario === 'first-gone-pin' ? [PIN.pid] : mixed ? [PIN.pid, CHILD, LEGACY_CHILD] : [PIN.pid, CHILD];
     return pids.map(String);
   }
   intercept(fsp, 'readdir', async (path) => (path === '/proc' ? listed() : missing()));
   intercept(fs, 'readdirSync', (path) => {
     if (path === '/proc') return listed();
+    if (gone && path === `/proc/${gone}/task`) return [String(gone), String(gone + 100)];
+    if (gone && path === `/proc/${gone}/fd`) return root ? [] : missing('EACCES');
+    if (gone && path === `/proc/${gone}/task/${gone + 100}/fd`) return ['8'];
     if (path === `/proc/${CHILD}/task` && threaded) return [String(CHILD), String(CHILD + 100), ...(hides ? [String(THIRD)] : [])];
     if (path.startsWith(`/proc/${CHILD}/task/`)) return scenario === 'ending-thread' ? ['8'] : scenario === 'ending-first' || (hides && !path.startsWith(`/proc/${CHILD}/task/${THIRD}/`)) ? [] : missing('EACCES');
     if (path.endsWith('/fd')) {
       if (scenario === 'hidden-own-table' && path === `/proc/${CHILD}/fd`) return [];
-      if (hidden || (left && scans === 1 && path === `/proc/${CHILD}/fd`)) return missing('EACCES');
+      if (hidden || (left && scans === 1 && path === `/proc/${CHILD}/fd`)) {
+        return root && left && scenario !== 'hiding' ? [] : missing('EACCES');
+      }
       return owns(Number(path.split('/')[2])) ? ['8'] : [];
     }
     return missing();
@@ -138,6 +151,7 @@ async function checked(t, scenario) {
     const [, , pid, entry, fd] = path.split('/');
     if (entry === 'exe') return executable(Number(pid));
     if (entry === 'ns') return 'user:[fixture]';
+    if (entry === 'task' && Number(pid) === gone) return LINK;
     if (entry === 'task' && Number(pid) === CHILD && scenario === 'ending-thread') return LINK;
     if (entry === 'fd' && fd === '8' && owns(Number(pid))) {
       if (closeAfterLink && Number(pid) === CHILD && !scheduled) {
@@ -224,20 +238,39 @@ test("a child in the middle of its exec whose copy of the socket is not close-on
   }]);
 });
 
+// Who reads the tables: an ordinary reader and a privileged one are answered differently once a first thread has ended.
+const READERS = [['', ''], ['-root', ' (a privileged reader)']];
+
 for (const [scenario, what] of [['ending', ''], ['ending-together', ', every thread of it'], ['ending-first', ', its first thread first'],
   ['ending-first-two', ', its first thread first and another with it']]) {
-  test(`a request can settle while a child that ran its program ends${what}`, async (t) => {
-    const verdict = await checked(t, scenario);
-    assert.deepEqual([verdict.ok, verdict.step, verdict.rescans, verdict.holders], [true, 'pinned', 1, [PIN]]);
-  });
+  for (const [suffix, reader] of READERS) {
+    test(`a request can settle while a child that ran its program ends${what}${reader}`, async (t) => {
+      const verdict = await checked(t, scenario + suffix);
+      assert.deepEqual([verdict.ok, verdict.step, verdict.rescans, verdict.holders], [true, 'pinned', 1, [PIN]]);
+    });
+  }
 }
 
 for (const [scenario, what] of [['hiding', 'lives on and hides its files'], ['ending-thread', 'ends its first thread while another lives on with the socket'],
   ['ending-hides', 'ends its first thread while another lives on and hides its files'], ['ending-kept', 'kept the socket ends']]) {
-  test(`a child that runs another program and ${what} is refused at once`, async (t) => {
-    const verdict = await checked(t, scenario);
-    assert.deepEqual([verdict.ok, verdict.step, verdict.rescans], [false, 'pid-chain', undefined]);
-    assert.deepEqual(verdict.childChecks?.map(({ pid, imageEqual }) => [pid, imageEqual]), [[CHILD, false]]);
+  for (const [suffix, reader] of READERS) {
+    test(`a child that runs another program and ${what} is refused at once${reader}`, async (t) => {
+      const verdict = await checked(t, scenario + suffix);
+      assert.deepEqual([verdict.ok, verdict.step, verdict.rescans], [false, 'pid-chain', undefined]);
+      assert.deepEqual(verdict.childChecks?.map(({ pid, imageEqual }) => [pid, imageEqual]), [[CHILD, false]]);
+    });
+  }
+}
+
+for (const [suffix, reader] of READERS) {
+  test(`a child that runs another program, its first thread ended and its other one holding the socket, is refused at once${reader}`, async (t) => {
+    const verdict = await checked(t, `first-gone${suffix}`);
+    assert.deepEqual([verdict.ok, verdict.step, verdict.rescans, verdict.holders.map(({ pid }) => pid)], [false, 'pid-chain', undefined, [PIN.pid, CHILD]]);
+  });
+
+  test(`a pin whose first thread has ended is read by its other one, which holds the socket${reader}`, async (t) => {
+    const verdict = await checked(t, `first-gone-pin${suffix}`);
+    assert.deepEqual([verdict.ok, verdict.step, verdict.holders], [true, 'pinned', [PIN]]);
   });
 }
 
