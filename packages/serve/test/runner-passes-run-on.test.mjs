@@ -1,5 +1,5 @@
 // A run whose dialing computer can't start, since the server serves it another daemon than its runner's (a create refused
-// daemon_mismatch: a deploy rolled the server while the run was at work). Its runner hands it back once, the turn cut as a
+// daemon_mismatch). Its runner hands it back once, the turn cut as a
 // drain cuts it; a runner of the same daemon leaves it for its wait, and one of another takes it at once and goes on. The
 // call a loss cut is never run again, and a stop ends the run whenever it comes. Through the runner, its store and the
 // spec builder pi really uses (adapter-run-spec.ts); the sandbox is a stand-in for a provider's, and the model a script.
@@ -251,6 +251,20 @@ test("a run no other runner took ends in the words of its computer's refused sta
   assert.equal(error.code, "computer_unavailable");
   assert.match(error.message, /release|version/, error.message);
   assert.equal(ran(run.docker, "echo"), 0);
+});
+
+test("a run that had a computer and no other runner took ends at the first refusal after its wait, not tried again", { timeout: 120_000 }, async (t) => {
+  const run = await opened(t, DOCKER, {}, ["read", "write"]);
+  run.docker.lose = (one, method) => one.ref.id === "c1" && method === "files.read";
+  run.docker.createAnswer = (made) => (made === 1 ? MISMATCH : undefined);
+  await run.start(scriptedOrigin([WRITE, READ, READ, { say: "done" }]));
+  await run.passedOn();
+  const asked = run.docker.requests.length;
+  await run.sql("UPDATE runs SET backoff_until = ? WHERE id = ?", Date.now() - 1, RUN);
+  await run.settled(["failed"]);
+  assert.deepEqual(run.ends, ["interrupted", "failed"]);
+  assert.equal(run.docker.requests.length, asked + 1, "one more create, at the claim after the wait");
+  assert.equal((await run.served()).error.code, "computer_unavailable");
 });
 
 test("a stop during the wait ends the run at once, on any runner, with no computer started", { timeout: 120_000 }, async (t) => {

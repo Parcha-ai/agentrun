@@ -568,6 +568,9 @@ interface Held {
   handingBack?: Promise<void>;
   /** Its hand-back is for a runner of another daemon (LoopDeps.passOn): its release says so. */
   passedOn?: true;
+  /** Its computer was refused for its daemon after a runner of this build passed the run on already: its end is that
+   *  refusal, not tried again (computerRefusedBack). */
+  passedOnBefore?: true;
   /** When its release is cut, for a run a close handed on ahead of its own stop's window (heldForClients): a whole window
    *  from that hand-off, until the close's own begins (ProcessClose.releaseByNow). */
   handedOnBy?: () => number;
@@ -1830,7 +1833,8 @@ export function startRunner(options: RunnerOptions): Runner {
    *  (30 s, 60 s, 120 s), so a provider's short outage or rate limit passes before the run ends. The turn's count is its
    *  hand-backs cut retry with neither a death nor a store fault (Claim.selfCloses), which a self-closed Session counts in
    *  too. The next ends the run failed in the computer's own words, computer_unavailable as a first claim's refused start
-   *  ends it (run-failure.ts errorOfRow). A stop asked of the loop, a lost claim or a killed runner keeps its own end. */
+   *  ends it (run-failure.ts errorOfRow), and so does the first after a wait for a runner of another daemon that none took
+   *  (Held.passedOnBefore). A stop asked of the loop, a lost claim or a killed runner keeps its own end. */
   const computerRefusedBack = (held: Held, end: LoopEnd, threw: boolean): { end: LoopEnd; threw: boolean } => {
     const { claim } = held;
     if (threw || end.state !== "interrupted" || end.computerRefused === undefined) {
@@ -1840,13 +1844,14 @@ export function startRunner(options: RunnerOptions): Runner {
     const words = end.computerRefused;
     if (shutdown.killed || held.fence.state.lost || held.fence.state.stopping) return { end: { state: "interrupted" }, threw };
     const count = turnCount(claim.selfCloses, computerRefusals.died(claim.runId));
-    if (count <= RUN_COMPUTER_REFUSED_RESUMES) {
+    if (count <= RUN_COMPUTER_REFUSED_RESUMES && !held.passedOnBefore) {
       const waitMs = computerBackoffMs * 2 ** (count - 1);
       emit({ type: "error", runId: claim.runId, step: "computer refused", message: `handed back to start its computer again in ${Math.round(waitMs / 1000)} s (try ${count} of ${RUN_COMPUTER_REFUSED_RESUMES} this turn): ${words}` });
       held.computerBackoffMs = waitMs;
       return { end, threw };
     }
-    emit({ type: "error", runId: claim.runId, step: "computer refused", message: `the turn's refused computer start ${count}, past its ${RUN_COMPUTER_REFUSED_RESUMES} tries again, so the run ends: ${words}` });
+    const why = held.passedOnBefore ? "no runner with the server's daemon took the run" : `the turn's refused computer start ${count}, past its ${RUN_COMPUTER_REFUSED_RESUMES} tries again`;
+    emit({ type: "error", runId: claim.runId, step: "computer refused", message: `${why}, so the run ends: ${words}` });
     return { end: { state: "failed", error: { code: COMPUTER_REFUSED, message: words, cause: "setup" } }, threw: true };
   };
 
@@ -2159,7 +2164,11 @@ export function startRunner(options: RunnerOptions): Runner {
       },
       passOn: async () => {
         const now = heldNow;
-        if (!now || !store.settings || (await wasPassedOn(store.settings, now.claim.runId))) return false;
+        if (!now || !store.settings) return false;
+        if (await wasPassedOn(store.settings, now.claim.runId)) {
+          now.passedOnBefore = true;
+          return false;
+        }
         if (!now.passedOn) emit({ type: "error", runId: now.claim.runId, step: "computer daemon", message: "the server serves another daemon than this runner's, so the run is handed back for a runner that has it" });
         now.passedOn = true;
         await handBackNow(now);
