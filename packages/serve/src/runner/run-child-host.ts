@@ -2668,7 +2668,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           ready();
           throw new ClaimRefused("project_mode_fidelity: This runner rewrites local project file permissions for per-user isolation. A moved project needs a destination that preserves its original permissions.");
         }
-        // Before a slot is taken too: its folders' take back and the scratch's layout re-own and make what is under these.
+        // Asked before a slot is taken too: its folders' take back and the scratch's layout both work under these.
         // Under uid isolation the run's two top folders, else the scratch's (openRunWorkspace asks for the run's own).
         const linkable = isolation.kind === "uid" ? runTops(deps.data, runRow.agentId, claim.runId) : [scratchFolder(deps.data, runRow.agentId, claim.runId)];
         await refuseLinkedFolders(deps.data, ...linkable).catch((error: unknown) => {
@@ -3123,8 +3123,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           } else await posts?.end(traceFailed);
           try {
             await heldSide.projectEnd?.();
-            // A top folder a link is now above is neither re-owned nor swept: either would follow it.
-            const clear = await Promise.all(tops.map((top) => linkBelow(deps.data, top).then((link) => link === undefined, () => true)));
+            // A top folder is taken back and swept only where the look for a link above it succeeds and finds none; else it
+            // is left as it is and the slot is not given back.
+            let looked = true;
+            const clear = await Promise.all(tops.map((top) => linkBelow(deps.data, top).then((link) => link === undefined, () => (looked = false))));
             const cleanup = await end(slot, tops.filter((_, i) => clear[i])).catch((error: unknown) => {
               log(`run ${claim.runId}: its process's end failed: ${(error as Error)?.message ?? error}`);
               return { reusable: false, sweepScratch: false } as SlotCleanup;
@@ -3134,10 +3136,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             // The run's scratch folder, which its process never sweeps (the scratch's hold is the runner's): swept here
             // once the process is gone, on a slot once the reap made what is in it the server's, as a run in the runner's
             // own process sweeps it.
-            if (cleanup.sweepScratch && clear[1]) await sweepRunScratch(deps.data, deps.store, runRow.agentId, claim, cleanup.unseen === true, log);
+            if (cleanup.sweepScratch && clear[1] && looked) await sweepRunScratch(deps.data, deps.store, runRow.agentId, claim, cleanup.unseen === true, log);
             // No kill of this run reaps the slot once it is given back: those still reaping end first.
             await hold?.settle();
-            await letGo(slot, cleanup.reusable, claim.runId);
+            await letGo(slot, cleanup.reusable && clear.every(Boolean), claim.runId);
           } finally {
             if (posts && leftToRunner && !decided) {
               fallback = setTimeout(() => void posts.end("run-error"), options.traceDecisionMs ?? TRACE_DECISION_MS);

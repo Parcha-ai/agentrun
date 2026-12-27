@@ -473,7 +473,8 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         // this host could not save, a catalog that failed or a submit this server or its gateway refused is `platform`.
         const cause = problem ? mediaFailureCause(problem)
           : message === "Media cap exceeded." ? "limit"
-          : error instanceof LinkedFolder || message.startsWith("Media submission refused") ? "refused" : "internal";
+          : error instanceof LinkedFolder ? "platform"
+          : message.startsWith("Media submission refused") ? "refused" : "internal";
         end = { state: "failed", summary, cause, ...(problem ? { mediaFailure: problem } : {}) };
         // The run's error says only its class and the host's sentence; what failed is said here, on the runner's log, by
         // run id, so a reader of the run's error (and any ref a host shows with it) can find its cause.

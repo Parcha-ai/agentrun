@@ -83,6 +83,7 @@ test("a media program whose runs folder is a link ends the run at its claim, in 
   const { run, runId, store } = await start(t, "return { frames: 24 * 3 }", { data }, { status: "failed" });
   assert.match(run.error.message, /^disk\/agents\/frames-[0-9a-f]{16}\/runs is a symbolic link, and a run's folder is never made through one$/);
   assert.ok(!JSON.stringify(run).includes(target), "the words name the link, not where it points");
+  assert.deepEqual(run.error.details, { reason: "platform" });
   assert.deepEqual(readdirSync(target), ["kept"], "nothing made where the link points");
   assert.equal(statSync(target).mode & 0o7777, 0o751, "no mode changed where the link points");
   assert.equal(readFileSync(join(target, "kept"), "utf8"), "kept\n");

@@ -22,7 +22,7 @@ function held(dir, at = "") {
   return stat.isDirectory() ? [own, ...readdirSync(path).sort().flatMap((name) => held(dir, join(at, name)))] : [own];
 }
 
-/** A folder a link points to: a mode of its own, and a file a `chmod -R u+rwx` would change. */
+/** A folder a link points to, with a mode and a file of its own. */
 function marked(dir) {
   writeFileSync(join(dir, "kept"), "kept\n", { mode: 0o440 });
   chmodSync(dir, 0o751);
@@ -62,6 +62,17 @@ async function start(api) {
   const run = await api("POST", `/agents/${AGENT}/runs`, { input: { content: "Hello." }, max_cost_usd: 1 });
   assert.equal(run.status, 202, JSON.stringify(run.body));
   return run.body.run_id;
+}
+
+/** Waits for `done` to hold; `what` says what did not, after a minute. */
+async function until(done, what) {
+  for (const end = Date.now() + 60_000; !done(); await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, what());
+}
+
+/** The runs a runner has let go of: its claim's cleanup over. */
+function releases() {
+  const released = new Set();
+  return { released, onEvent: (event) => void (event.type === "released" && released.add(event.runId)) };
 }
 
 /** The run ended for good at the link `below` the data folder: claimed `claims` times in all, nothing held under its cap,
@@ -115,10 +126,13 @@ for (const how of ["in a process of its own", "as a slot's own user"]) {
 
 for (const [how, options] of Object.entries(RUNNERS)) {
   test(`${how}: a resumed run whose parent became a link in between ends at that claim, no mode changed`, { timeout: 120_000 }, async (t) => {
-    const server = await serve(t, await options(t));
+    const { released, onEvent } = releases();
+    const server = await serve(t, { ...(await options(t)), onEvent });
     assert.equal((await server.api("POST", "/agents", agent(AGENT))).status, 201);
     const runId = await start(server.api);
     await follow(server.api, runId, ["completed"], { deadlineMs: 60_000 });
+    // Its first claim's cleanup still works in its folders after the run completes: over before anything is moved.
+    await until(() => released.has(runId), () => "the first claim was never let go");
     const claims = (await server.store.runAttempts.forRun(runId)).length;
     // The run's parent moved aside, a link in its place: the run's own folder is still where the link points.
     const runs = dirname(dirname(runFolder(server.data, AGENT, runId)));
@@ -150,3 +164,91 @@ for (const [how, options] of Object.entries(RUNNERS)) {
     }
   });
 }
+
+/** A run that works, in a slot of its own, until the test says so: one slot, and what its runner logs and lets go. */
+async function working(t) {
+  const dir = await scratch(t);
+  const gate = join(dir, "gate");
+  const faux = join(dir, "faux-work.mjs");
+  writeFileSync(faux, `import { existsSync, writeFileSync } from "node:fs";
+export default async function reply(context, faux) {
+  writeFileSync(${JSON.stringify(`${gate}.asked`)}, "");
+  while (existsSync(${JSON.stringify(dir)}) && !existsSync(${JSON.stringify(gate)})) await new Promise((resolve) => setTimeout(resolve, 20));
+  return faux.message("Done.");
+}
+`);
+  const helper = await slots(t);
+  const lines = [];
+  const { released, onEvent } = releases();
+  const server = await serve(t, { faux, onEvent, childRuns: { ...helper.childRuns, log: (line) => void lines.push(line) } });
+  for (const id of [AGENT, "next"]) assert.equal((await server.api("POST", "/agents", agent(id))).status, 201);
+  const said = (what) => () => `${what}: ${lines.join("\n")}; ${helper.asked().join(" | ")}`;
+  const runId = await start(server.api);
+  await until(() => existsSync(`${gate}.asked`), said("the run never asked its model"));
+  const before = helper.asked().length;
+  return {
+    server,
+    runId,
+    lines,
+    /** Lets the run end; what its runner asked of the helper from then until it let the claim go. */
+    async end() {
+      writeFileSync(gate, "");
+      await until(() => released.has(runId), said("the run was never let go"));
+      return helper.asked().slice(before);
+    },
+    /** The next run is not given the slot: handed back unstarted, the helper asked to run one run in all. */
+    async notGivenToTheNext() {
+      const sent = await server.api("POST", "/agents/next/runs", { input: { content: "Hello." }, max_cost_usd: 1 });
+      assert.equal(sent.status, 202, JSON.stringify(sent.body));
+      const runs = () => helper.asked().filter((call) => call.startsWith("run 0 ")).length;
+      await until(() => runs() > 1 || lines.some((line) => line.startsWith(`run ${sent.body.run_id}: handed back unstarted`)), said("the next run was neither run nor handed back"));
+      assert.equal(runs(), 1, `the slot is not given to the next run: ${helper.asked().join(" | ")}`);
+      assert.ok(lines.includes(`run ${runId}: slot 0 is retired: the runner could not confirm cleanup and will not reuse it until restart`), lines.join("\n"));
+    },
+  };
+}
+
+/** The folders the helper was asked to give back to the server among `calls`. */
+const takenBack = (calls) => calls.filter((call) => call.startsWith("own runner ")).map((call) => call.slice("own runner ".length));
+
+for (const [what, both] of [["the run's folder", false], ["the run's folder and its scratch folder", true]]) {
+  test(`as a slot's own user: a link that comes above ${what} while the run works leaves what it points to, and the slot is not given to the next run`, { timeout: 120_000 }, async (t) => {
+    const { server, runId, end, notGivenToTheNext } = await working(t);
+    const scratchTop = scratchFolder(server.data, AGENT, runId);
+    const parents = [join(agentFolder(server.data, AGENT), "runs"), ...(both ? [dirname(scratchTop)] : [])];
+    const links = [];
+    for (const parent of parents) {
+      renameSync(parent, join(await scratch(t), "moved"));
+      links.push(await linked(t, parent));
+    }
+    const calls = await end();
+    for (const { target, before } of links) assert.deepEqual(held(target), before, "where the link points holds what it held, its modes unchanged");
+    assert.deepEqual(takenBack(calls), both ? [] : [scratchTop], "only a folder with no link above it is taken back");
+    await notGivenToTheNext();
+  });
+}
+
+test("as a slot's own user: a look for a link that fails at the run's end leaves the folder, its scratch not swept and the slot not given to the next run", { timeout: 120_000 }, async (t) => {
+  const { server, runId, end, notGivenToTheNext } = await working(t);
+  const scratchTop = scratchFolder(server.data, AGENT, runId);
+  // A file where the runs folder was: the look at the run's folder under it fails (ENOTDIR), for any user.
+  const runs = join(agentFolder(server.data, AGENT), "runs");
+  renameSync(runs, join(await scratch(t), "moved"));
+  writeFileSync(runs, "not a folder\n", { mode: 0o440 });
+  const before = held(runs);
+  const calls = await end();
+  assert.deepEqual(takenBack(calls), [scratchTop], "the folder the look failed at is not taken back");
+  assert.deepEqual(held(runs), before, "left as it was");
+  assert.ok(existsSync(scratchTop), "the run's scratch is not swept");
+  await notGivenToTheNext();
+});
+
+test("as a slot's own user: a run that ends as usual gives its slot back to the next run", { timeout: 120_000 }, async (t) => {
+  const helper = await slots(t);
+  const lines = [];
+  const server = await serve(t, { childRuns: { ...helper.childRuns, log: (line) => void lines.push(line) } });
+  assert.equal((await server.api("POST", "/agents", agent(AGENT))).status, 201);
+  for (let n = 0; n < 2; n++) await follow(server.api, await start(server.api), ["completed"], { deadlineMs: 60_000 });
+  assert.equal(helper.asked().filter((call) => call.startsWith("run 0 ")).length, 2, helper.asked().join(" | "));
+  assert.deepEqual(lines.filter((line) => line.includes("is retired")), []);
+});
