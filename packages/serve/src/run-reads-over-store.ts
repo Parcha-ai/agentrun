@@ -431,7 +431,7 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
   // that comes while one is under way waits for the next, which begins once that one ends, so the view it takes was read
   // after it asked, and which every request arriving meanwhile shares. `at`: the tick it was read by (rowsOf's `viewed`),
   // set as the first of them asks for its rows, so they all take the build that one begins.
-  type Viewed = { readonly view: Record<string, unknown> | undefined; at?: number };
+  type Viewed = { readonly store: Store; readonly view: Record<string, unknown> | undefined; at?: number };
   const views = new WeakMap<Store, Map<string, { current?: Promise<Viewed>; next?: Promise<Viewed> }>>();
   const viewOf = (store: Store, runId: string): Promise<Viewed> => {
     // A store that names no origin stands for itself.
@@ -443,7 +443,7 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     if (!flight) under.set(runId, (flight = {}));
     const waiting = flight;
     const start = (): Promise<Viewed> => {
-      const current: Promise<Viewed> = deps.runView(store, runId).then((view) => ({ view }));
+      const current: Promise<Viewed> = deps.runView(store, runId).then((view) => ({ store, view }));
       waiting.current = current;
       const over = () => {
         waiting.current = undefined;
@@ -473,6 +473,8 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     const build = await rowsOf(key, store, runId, calls, (viewed.at ??= ++ticks));
     const { rows, apply, bookings } = await build.rows;
     await tookBuild(store, build.store);
+    // Plain and calls=whole pages can share a view but build their rows separately.
+    if (viewed.store !== build.store) await tookBuild(store, viewed.store);
     // A follower closes a stretch at a question. If cancellation committed between the reads, letting the
     // phase run ahead would consume it at that question. Retry both reads before advancing the cursor:
     // the phase is visible only after the run has committed its irreversible cancellation.
