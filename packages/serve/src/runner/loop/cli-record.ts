@@ -72,6 +72,8 @@ export interface CliRecord {
    *  one was sent by a runner lost before its row was taken, so this send is a second turn the model may read twice: a
    *  phase row says so (MESSAGE_SENT_AGAIN), and this gives true. */
   sending(commandId: number): Promise<boolean>;
+  /** The program's main request `turn` was admitted: the calls that start from here are its answer's. */
+  requested(turn: number): void;
   /** A call's start, before it runs (once per call id). A call parked at its gate (park) gets its sent mark here instead,
    *  committed before the send: only a parked call with that mark may have been sent. `nests`: a tool that only nests
    *  calls (tools_call, codemode), whose start a crash leaves open, since it runs again whole. */
@@ -159,6 +161,10 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
   };
   /** The conversation a call's entries go on (CliRecord.conversationOf). */
   const on = (callId: string): ConversationId => (children.get(childOf(callId) ?? "")?.conversation as ConversationId | undefined) ?? root.id;
+  /** The main request the program sent last, by its turn in the run's booking: the one whose answer holds the calls that
+   *  come now. A sub-agent's calls are of its own requests. */
+  let request: number | undefined;
+  const askedBy = (callId: string): { request?: number } => (request === undefined || childOf(callId) !== undefined ? {} : { request });
   const append = async (kind: string, data: CallStartData | CallEndData | MessageData, child?: string): Promise<void> => {
     const at = child === undefined ? root.id : await keepChild({ id: child });
     await harness.commit((tx) => tx.appendEntry(at, { kind, data: { ...data, at: now() } as unknown as JsonValue }), context);
@@ -492,6 +498,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       });
       return again;
     },
+    requested: (turn) => void (request = turn),
     async start(callId, tool, input, replaySafe, nests) {
       startedIn.set(callId, stretch);
       await flushBefore(callId);
@@ -504,7 +511,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
           }
           return;
         }
-        await append(KINDS.callStart, { callId, tool, input, replaySafe, ...(nests ? { nests } : {}), ...parentOf(callId), ...(cwd ? { cwd } : {}) }, childOf(callId));
+        await append(KINDS.callStart, { callId, tool, input, replaySafe, ...(nests ? { nests } : {}), ...askedBy(callId), ...parentOf(callId), ...(cwd ? { cwd } : {}) }, childOf(callId));
         started.set(callId, false);
         if (nests) nesting.add(callId);
       });
@@ -513,7 +520,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       await flushBefore(callId);
       await inTurn(async () => {
         if (started.has(callId)) return;
-        await append(KINDS.callStart, { callId, tool, input, replaySafe, parked: true, ...parentOf(callId), ...(cwd ? { cwd } : {}) }, childOf(callId));
+        await append(KINDS.callStart, { callId, tool, input, replaySafe, parked: true, ...askedBy(callId), ...parentOf(callId), ...(cwd ? { cwd } : {}) }, childOf(callId));
         started.set(callId, false);
         parked.add(callId);
       });
@@ -523,7 +530,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       await inTurn(async () => {
         if (started.get(callId) === true) return;
         const at = now();
-        const start: CallStartData = { callId, tool, input, replaySafe, ...parentOf(callId), at };
+        const start: CallStartData = { callId, tool, input, replaySafe, ...askedBy(callId), ...parentOf(callId), at };
         const end: CallEndData = { callId, status: "refused", output: words, at };
         const child = childOf(callId);
         if (child !== undefined) await keepChild({ id: child });

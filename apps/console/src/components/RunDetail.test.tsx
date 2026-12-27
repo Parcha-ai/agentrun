@@ -24,6 +24,13 @@ describe("RunDetail, a run waiting on a question", () => {
     expect(shown).toContain("Asked you the question above.");
   });
 
+  it("shows every question of one answer in the banner, not the last alone", () => {
+    const both = `Which year?\n\n${question}`;
+    const shown = page({ ...f.run, pending: { kind: "question", question: both, asked_at: "2026-11-04T20:08:05.127Z" } }, f.page.rows);
+    expect(times(shown, "Which year?")).toBe(1);
+    expect(times(shown, question)).toBe(1);
+  });
+
   it("once it's answered, the timeline says the question again: the banner is gone", () => {
     const shown = page({ ...f.run, status: "working", state: "working" }, f.page.rows);
     expect(times(shown, question)).toBe(1);

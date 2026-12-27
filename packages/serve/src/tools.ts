@@ -16,7 +16,7 @@ import type { TSchema } from "typebox";
 import { isUtf8 } from "node:buffer";
 import { appendFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { defineExtension, defineTool, type Extension, type Harness, ROOT_CONVERSATION_ID, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
+import { defineExtension, defineTask, defineTool, type Extension, GenerationTask, type Harness, hook, hookTask, ROOT_CONVERSATION_ID, ToolResultEntry, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import type { Revision } from "./agent-rows.js";
 import { registerTurnEnding, webCut } from "./timeline/index.js";
 import { isWorkspaceError, localWorkspace, workspaceErrorWords, type Workspace } from "./workspace/index.js";
@@ -100,6 +100,28 @@ export const askPerson = defineTool({
 // loop parks on it or waits on it in its claim (adapter-loop endedOnTurnEndingTool), whichever module loads — the loop
 // never imports the view.
 registerTurnEnding(ASK_TOOL);
+
+/** Ends the turn after the round that asked the person: pi ends it by itself only when every call of the round asks to. */
+const EndAfterQuestion = defineTask<Record<string, never>, { phase: "end" }, { terminate: true }>({
+  name: "agentrun.ask-person.end", version: 1, initial: () => ({ phase: "end" }),
+  phases: { end: async (_task, runtime, context) => void (await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: { terminate: true } } }), context)) },
+  abort: async (_task, runtime, context) => void (await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context)),
+});
+/** ask_person on pi: the tool, and the turn's end after a round that holds an answered one, beside whatever other calls. */
+export const askPersonExtension: Extension = defineExtension({
+  name: "ask_person",
+  tools: [askPerson],
+  tasks: [EndAfterQuestion],
+  hooks: [hook(GenerationTask, {
+    afterTools: async (_assistant, results, api, context) => {
+      for (const id of results) {
+        const message = (await api.entry(ToolResultEntry, id, context))?.model?.[0] as { toolName?: string; isError?: boolean } | undefined;
+        if (message?.toolName === ASK_TOOL && message.isError !== true) return { tasks: [hookTask(EndAfterQuestion, {})] };
+      }
+      return undefined;
+    },
+  })],
+});
 
 /** Where a run's tools are bound: the run, by its id, its folder and the folder its tools work in. */
 export type RunWhere = { readonly ref: { readonly id: string }; readonly root: string; readonly work: string };

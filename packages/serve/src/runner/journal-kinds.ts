@@ -307,6 +307,9 @@ export interface ChildData extends Omit<ChildEvent, "type"> {
 
 export interface CallStartData {
   readonly callId: string;
+  /** The program's main request whose answer holds this call, by its turn in the run's booking: the calls of one request
+   *  are one round. Absent where the loop saw no such request, and on a sub-agent's call. */
+  readonly request?: number;
   /** A checked SDK workflow callback's owning learned_workflow invocation. */
   readonly parentCallId?: string;
   readonly tool: string;
