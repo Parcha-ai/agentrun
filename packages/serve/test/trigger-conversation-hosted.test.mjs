@@ -245,9 +245,12 @@ async function neverDelivered(t, wakes) {
   return { hands: hook.got.map(({ sent }) => [sent.kind, sent.firing_id === next.body.key]), firing: { status, reason, error }, its: run_id === runId };
 }
 test("with wakes on, a message its host took and never delivered is not handed again when its agent is called \"wake\": only a run's own wake is asked about again", { timeout: 120_000 }, async (t) => {
-  const off = await neverDelivered(t, false);
+  // Each in a test of its own: its store is let go before the next one opens.
+  const came = {};
+  for (const wakes of [false, true]) await t.test(`wakes ${wakes ? "on" : "off"}`, async (one) => void (came[wakes] = await neverDelivered(one, wakes)));
+  const off = came[false];
   assert.deepEqual([off.hands, off.firing.status, off.its], [[[undefined, false], ["message", true]], "sent", true], JSON.stringify(off));
-  assert.deepEqual(await neverDelivered(t, true), off);
+  assert.deepEqual(came[true], off);
 });
 
 test("purging a conversation's run leaves its pending host delivery unable to start a run", { timeout: 120_000 }, async (t) => {
