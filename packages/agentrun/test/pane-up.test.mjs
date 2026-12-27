@@ -276,6 +276,66 @@ test("a wait for a session says once why the run's read says it waits, and goes 
   assert.equal(said.join("").split("waiting for a free runner").length, 2, said.join(""));
 });
 
+/** A server that keeps when each read of the run came (`reads`) and answers it `answer(n, res)`, `n` from 1; its attach
+ *  route opens once `up(reads)` says so, and counts its probes. */
+async function counted(t, { answer, up }) {
+  const seen = { reads: [], probes: 0 };
+  const server = createServer((_req, res) => answer(seen.reads.push(Date.now()), res));
+  server.on("upgrade", (_req, socket) => {
+    seen.probes += 1;
+    socket.on("error", () => {}).end(up(seen.reads) ? "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" : "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => (server.closeAllConnections(), server.close()));
+  return { seen, base: `http://127.0.0.1:${server.address().port}/v2` };
+}
+const starting = (res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-9", status: "running", phase: "starting" }));
+const limited = (res, headers) => res.writeHead(429, { "content-type": "application/json", ...headers }).end(JSON.stringify({ error: { code: "rate_limited", message: "Too many reads of this run." } }));
+const waited = async (name, base, patient = false) => {
+  const said = [];
+  const io = { stdout: { write: () => true }, stderr: { write: (text) => (said.push(String(text)), true) } };
+  const code = await runLocal(wait(patient), ["wait", "--base-url", base], { ...scratch(name).env, AGENTRUN_API_KEY: TOKEN }, io);
+  return { code, said: said.join("") };
+};
+
+for (const patient of [false, true]) test(`a 429 on the run's read never ends the wait${patient ? " of a terminal attaching again" : ""}: the next read comes no sooner than its Retry-After says, the probe goes on, and nothing is said of it`, { timeout: 30_000 }, async (t) => {
+  let limitedAt;
+  let probesThen;
+  const { seen, base } = await counted(t, {
+    answer: (n, res) => (n === 1 ? ((limitedAt = Date.now()), (probesThen = seen.probes), limited(res, { "retry-after": "2" })) : starting(res)),
+    up: (reads) => reads.length > 1,
+  });
+  const { code, said } = await waited(`pane-up-limited-${patient}`, base, patient);
+  assert.equal(code, 0, said);
+  assert.equal(seen.reads.length, 2);
+  assert.ok(seen.reads[1] - limitedAt >= 2_000, `read again ${seen.reads[1] - limitedAt} ms after the 429`);
+  assert.ok(seen.probes - probesThen >= 4, `probed ${seen.probes - probesThen} times after the 429`);
+  assert.doesNotMatch(said, /rate_limited|unreachable/);
+});
+
+test("a wait whose run answers the same reads it 4 times at most in 30 seconds, a 429 that names no wait among them, and probes all the while", { timeout: 60_000 }, async (t) => {
+  let began;
+  const { seen, base } = await counted(t, {
+    answer: (n, res) => (n === 2 ? limited(res) : starting(res)),
+    up: (reads) => Date.now() - (began ??= reads[0] ?? Date.now()) >= 30_000,
+  });
+  const { code, said } = await waited("pane-up-counted", base);
+  assert.equal(code, 0, said);
+  assert.ok(seen.reads.length >= 3 && seen.reads.length <= 4, `${seen.reads.length} reads in 30 s`);
+  assert.ok(seen.probes >= 60, `${seen.probes} probes in 30 s`);
+});
+
+test("a read of the run that never answers holds up no probe: the wait attaches when the route opens", { timeout: 30_000 }, async (t) => {
+  let began;
+  const { seen, base } = await counted(t, { answer: () => {}, up: (reads) => reads.length > 0 && Date.now() - (began ??= Date.now()) >= 7_000 });
+  // Without the limit the wait would stand on that read for good.
+  const done = await Promise.race([waited("pane-up-hung", base), sleep(15_000).then(() => undefined)]);
+  assert.ok(done, `still waiting after 15 s, ${seen.probes} probes`);
+  assert.equal(done.code, 0, done.said);
+  assert.equal(seen.reads.length, 1, "a read cut at its limit is followed by the usual pause");
+  assert.ok(seen.probes >= 15, `${seen.probes} probes beside the read`);
+});
+
 test("the messages a run did not take: the first read says none, each new one is said once by its id, its controls cut; a server that lists none says nothing", () => {
   const read = refusedMessages();
   const one = (id, reason = "It did not run.") => ({ message_id: id, reason, refused_at: "2026-12-24T05:00:00Z" });

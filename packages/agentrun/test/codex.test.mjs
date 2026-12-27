@@ -56,7 +56,7 @@ c.on("data", (d) => {
 /** A Codex agent's definition as the server answers it: Codex's harness on a sandbox. */
 const CODEX_SANDBOX = { harness: "codex", computer: { kind: "sandbox", provider: "e2b" } };
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0, pauseMissed, pausedAfterMs, refusedOncePaused = false, slowOncePaused = false } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0, pauseMissed, pausedAfterMs, refusedOncePaused = false, slowOncePaused = false, limitedOnce } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [], agentReads: 0, messages: [] };
   // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
   const held = [];
@@ -110,6 +110,11 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     // A server that answers no read of the run once Codex is attached (readsHangAfterAttach): each held, counted.
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && readsHangAfterAttach && seen.attachedAt !== undefined) return void ((seen.hung = (seen.hung ?? 0) + 1), held.push(res));
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && seen.reads <= startingReads) return res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: "unavailable", message: "AgentRun is starting: its store is opening. Send the request again in 2 s.", retryable: true } }));
+    // `limitedOnce`: the first read of the run answered 429 with that Retry-After, the read after it kept (seen.limitedAt, seen.readAgainAt).
+    if (req.method === "GET" && req.url === "/v2/runs/run-7" && limitedOnce !== undefined) {
+      if (seen.limitedAt === undefined) return (seen.limitedAt = Date.now()), res.writeHead(429, { "content-type": "application/json", "retry-after": limitedOnce }).end(JSON.stringify({ error: { code: "rate_limited", message: "Too many reads of this run." } }));
+      seen.readAgainAt ??= Date.now();
+    }
     // A run that answered and ended before its session came up (`finished`, its read).
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && finished) return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(finished));
     if (req.method === "GET" && req.url === "/v2/runs/run-7") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status, ...(pending ? { pending } : {}), ...(idlePaused ? { state: "idle", idle_paused: true } : {}) }));
@@ -858,17 +863,32 @@ test("the run's end while the TUI is attached closes the TUI, which would only t
   assert.deepEqual(seen.other, []);
 });
 
+test("a 429 on a watching read closes nothing: the run is read again no sooner than its Retry-After says, and its end is still said", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-limited");
+  const { seen, base, end } = await standIn(t, { readyAfter: 0, limitedOnce: "8" });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, "#!/usr/bin/env node\nsetInterval(() => {}, 1000);\nprocess.on('SIGTERM', () => process.exit(143));\n");
+  chmodSync(codex, 0o755);
+  setTimeout(end, 1_000);
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { timeout: 40_000 });
+  assert.equal(out.code, 0, out.err);
+  assert.match(out.err, /run run-7 ended \(cancelled\)/);
+  assert.doesNotMatch(out.err, /rate_limited/);
+  assert.ok(seen.readAgainAt - seen.limitedAt >= 8_000, `read again ${seen.readAgainAt - seen.limitedAt} ms after the 429`);
+  assert.deepEqual(seen.other, []);
+});
+
 test("a person's stop of the run (it waits on a message, stopped) ends the attached CLI cleanly: the TUI closed, no reconnect, said as stopped", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-stopped");
   const { seen, base, stop } = await standIn(t, { readyAfter: 0 });
   const codex = join(dir, "codex");
-  writeFileSync(codex, "#!/usr/bin/env node\nsetInterval(() => {}, 1000);\nsetTimeout(() => process.exit(9), 12_000);\nprocess.on('SIGTERM', () => process.exit(143));\n");
+  writeFileSync(codex, "#!/usr/bin/env node\nsetInterval(() => {}, 1000);\nsetTimeout(() => process.exit(9), 25_000);\nprocess.on('SIGTERM', () => process.exit(143));\n");
   chmodSync(codex, 0o755);
   setTimeout(stop, 1_000);
   const started = Date.now();
   const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { timeout: 30_000 });
   assert.equal(out.code, 0, out.err);
-  assert.ok(Date.now() - started < 10_000, "ended at the read that found it stopped, not by the TUI's own exit");
+  assert.ok(Date.now() - started < 20_000, "ended at the read that found it stopped, not by the TUI's own exit");
   assert.match(out.err, /agentrun codex: run run-7 ended \(stopped\): its Codex session with it\n {2}To continue it: agentrun runs message run-7 --content TEXT --base-url \S+, then attach again\n/);
   assert.deepEqual(seen.other, []);
 });
