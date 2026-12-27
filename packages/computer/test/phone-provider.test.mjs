@@ -1220,6 +1220,26 @@ test("a phone that is let go, or never said which one it is, gets no new way in;
 	assert.deepEqual(cut.adbAsked(), []);
 });
 
+test("nothing is kept of the way to a phone once it is let go, though the service ends it later, or once it is found gone; a new way in that comes after that is not kept", async () => {
+	// What renewLine answers says whether anything is kept: aborted for a phone let go that it still knows, refused for none.
+	const { provider, ref } = await refusing({ endLag: 3 });
+	assert.equal((await provider.renewLine(ref)).ok, true);
+	assert.equal((await provider.release(ref, "delete")).ok, true);
+	assert.equal((await provider.renewLine(ref)).error.code, "refused", "released, and the service still ending it");
+	const gone = await refusing();
+	gone.fake.sessions.delete(gone.ref.id);
+	assert.deepEqual(await gone.provider.list({}), { ok: true, value: [] });
+	assert.equal((await gone.provider.renewLine(gone.ref)).error.code, "refused", "the service ended it, and a list saw that");
+	const late = await refusing({ endLag: 3 });
+	late.session.adbOn = async (json) => {
+		delete late.session.adbOn;
+		assert.equal((await late.provider.release(late.ref, "delete")).ok, true);
+		return json(201, { enabled: true, transport: "adb", host: ADB_HOST, port: 22221, code: ADB_CODE });
+	};
+	assert.equal((await late.provider.renewLine(late.ref)).error?.code, "aborted");
+	assert.equal((await late.provider.renewLine(late.ref)).error.code, "refused");
+});
+
 test("adb turned off and not on again leaves no way to the phone, and no later connect asks for one; a DELETE that failed or is unclear is followed by no POST", async () => {
 	for (const [name, on] of Object.entries({
 		"a POST that fails": (json) => json(500, { error: "boom" }),

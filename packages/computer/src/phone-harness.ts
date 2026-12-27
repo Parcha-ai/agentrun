@@ -819,12 +819,18 @@ export class PhoneHarnessProvider implements ComputerProvider {
 				for (let entry: PhoneLedgerEntry | undefined = was; entry; entry = await this.#ledger.get(id)) {
 					if ((await this.#ledger.move({ kind: "mark-released", was: entry, entry: { ...entry, released: entry.released ?? released } })) !== false) break;
 				}
+				this.#dropLine(id);
 				return ok(undefined);
 			}
 		} else if (this.#ledger.atomic) was = await this.#ledger.get(id);
 		if (was || !this.#ledger.atomic) await this.#ledger.move({ kind: "forget", id, ...(was && { was }) });
-		for (const kept of [this.#marks, this.#renewed, this.#ending]) kept.delete(id);
+		this.#dropLine(id);
 		return ok(undefined);
+	}
+
+	/** Lets go of what is kept of the way to a phone, its unlock code too, once the ledger says it is let go or has no row. */
+	#dropLine(id: string): void {
+		for (const kept of [this.#marks, this.#renewed, this.#ending]) kept.delete(id);
 	}
 
 	/** A POST can answer after list expired its key. Claim cleanup only while nobody owns the still-live session. */
@@ -846,6 +852,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	async #forget(entry: PhoneLedgerEntry): Promise<void> {
 		this.#requests.end(entry.name);
 		await this.#ledger.move({ kind: "forget", id: entry.id, was: entry });
+		this.#dropLine(entry.id);
 	}
 
 	#deadlineOf(session: Session, fallback: number): string {
@@ -1259,6 +1266,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			const read = await this.#session(ref.id);
 			if (!read.ok && read.error.code === "gone") {
 				await this.#ledger.move({ kind: "forget", id: ref.id, was: entry });
+				this.#dropLine(ref.id);
 				return ok(undefined);
 			}
 			if (!read.ok) return read;
@@ -1439,9 +1447,12 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	async renewLine(ref: ComputerRef, context: CallContext = {}): Promise<Result<void>> {
 		return ledgerSafe(async () => {
 			const { signal } = context;
-			const over = async () => signal?.aborted === true || this.#ending.has(ref.id) || (await this.#ledger.get(ref.id))?.released !== undefined;
 			const known = this.#marks.get(ref.id);
-			if (known?.mark === undefined) return fail("refused", "the phone never said which one it is, so it gets no new way in");
+			if (known?.mark === undefined) return fail("refused", "nothing kept of the phone says which one it is, so it gets no new way in");
+			// A phone let go meanwhile has nothing kept of it any more (dropLine), and nothing is kept again.
+			const dropped = () => this.#marks.get(ref.id) !== known;
+			const keep = (link: AdbLink | undefined) => void (dropped() || this.#renewed.set(ref.id, link));
+			const over = async () => signal?.aborted === true || this.#ending.has(ref.id) || (await this.#ledger.get(ref.id))?.released !== undefined || dropped();
 			if ((await this.#ledger.get(ref.id)) === undefined || (await over())) return fail("aborted", "the phone is let go");
 			const session = await this.#session(ref.id, signal);
 			if (!session.ok) return session;
@@ -1451,10 +1462,10 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			const off = await this.#api("DELETE", path, signal ? { signal } : {});
 			// Not known to be off: what the session still says of it is all there is, and no POST may follow.
 			if (!off.ok) {
-				if (off.uncertain || off.error.code === "aborted") this.#renewed.set(ref.id, undefined);
+				if (off.uncertain || off.error.code === "aborted") keep(undefined);
 				return failAs(off.error, "the phone harness did not turn the phone's adb off");
 			}
-			this.#renewed.set(ref.id, undefined);
+			keep(undefined);
 			if (await over()) return fail("aborted", "the phone is let go");
 			const on = await this.#api("POST", path, signal ? { signal } : {});
 			const none = (why: string): Result<never> => ({ ok: false, error: { code: "vendor", vendor: "phone-harness", message: `the phone's adb is off, and ${why}`, standing: "failed" } });
@@ -1462,7 +1473,8 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			const given = on.value.json as (Session["adb"] & { enabled?: unknown; transport?: unknown }) | undefined;
 			const link = linkOf(given);
 			if (link === undefined || given?.enabled !== true || given.transport !== "adb" || link.host !== known.host) return none("what the phone harness gave for it is no adb link of this phone");
-			this.#renewed.set(ref.id, link);
+			if (dropped()) return fail("aborted", "the phone is let go");
+			keep(link);
 			return ok(undefined);
 		});
 	}
