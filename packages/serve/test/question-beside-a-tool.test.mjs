@@ -151,6 +151,24 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
   };
   const timeline = () => runTimeline(server, RUN, ctx);
   const now = async () => ({ view: await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [] }), rows: await timeline() });
+  /** `until`, and past its limit the error says where the run stood: each change it saw, once a second, by its second. Kinds
+   *  and ids only. */
+  const untilSeen = (done, what) => {
+    const from = Date.now();
+    const seen = [];
+    let next = from;
+    return until(async () => {
+      if (Date.now() >= next) {
+        const row = await server.runs.get(RUN);
+        const { entries, tasks } = await journalRecords(server.readJournal(RUN), ctx);
+        const calls = tasks.filter((one) => one.kind === "pi.tool" && one.state.status !== "terminal").map((one) => [one.id, one.input?.callId, one.state.status, one.state.checkpoint?.phase].filter(Boolean).join(" "));
+        const one = JSON.stringify({ state: row.state, runner: row.runner, epoch: row.epoch, pending: (await now()).view.pending?.kind ?? null, open: calls, records: entries.length, last: entries.slice(-5).map((entry) => `${entry.id} ${entry.kind}`) });
+        if (seen.at(-1)?.one !== one) seen.push({ at: Math.round((Date.now() - from) / 1_000), one });
+        next = Date.now() + 1_000;
+      }
+      return done();
+    }, () => `${what}; the run, by the second:${seen.map(({ at, one }) => `\n  ${at} s ${one}`).join("")}`);
+  };
   const look = async (what) => {
     const row = await rest(what);
     const { view, rows } = await now();
@@ -170,7 +188,7 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
   await until(() => llm.seen.length >= 1, "the first request");
   llm.go();
   return {
-    llm, look, command, recordOf, hung, now, timeline, usage: () => runUsageOverStore(server, RUN),
+    llm, look, untilSeen, command, recordOf, hung, now, timeline, usage: () => runUsageOverStore(server, RUN),
     loseRunner: () => (runners[0].kill(), startOne(1)),
     answer: () => command("steer", { text: WORDS, message_id: "m-1" }),
     raise: async () => ((shut = false), command("raise", { capUsd: 50 })),
@@ -299,7 +317,7 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a question be
     const ask = late(`ask-${decide}`);
     t.after(ask.end);
     const run = await open(t, harness, [`ask-${decide}`, "write-1"], { approval: true, held: { write: () => until(() => ask.begun(), "the question begun") } });
-    await until(async () => ask.begun() && (await run.now()).view.pending?.kind === "approval", "the approval asked, the question begun");
+    await run.untilSeen(async () => ask.begun() && (await run.now()).view.pending?.kind === "approval", "the approval asked, the question begun");
     await new Promise((resolve) => setTimeout(resolve, 2_000));
     ask.end();
     const parked = await run.look("at the approval");
