@@ -24,6 +24,7 @@ import { tabPanelProps, Tabs } from "@/components/ui/tabs";
 import { APPROVAL_ROW, approvalOf } from "@/lib/approval";
 import { askedAt, askOf, computerRefusal } from "@/lib/computerAsk";
 import { runEnded } from "@/lib/format";
+import { wakeOf } from "@/lib/wake";
 import { stepCall, videoSteps } from "@/lib/runVideo";
 import { callSpanIds } from "@/lib/trace";
 import { BY_THE_MINUTE, providerOf } from "@/lib/computers";
@@ -172,7 +173,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   // The agent's ask at its computer: a message is no answer to it, but one to a working run.
   const ask = askOf(run);
   const askMode = !sdk && !cli && !native && ask ? (harnessSteers && messages.steer ? "steer" as const : messages.follow_up ? "follow_up" as const : null) : null;
-  const state = runState(run.status, run.state, run.kind, messages, harnessSteers, run.error, run.review, run.computer);
+  const state = runState(run.status, run.state, run.kind, messages, harnessSteers, run.error, run.review, run.computer, !!wakeOf(run));
   // A pane takes its messages in its CLI, never here (the server answers 409 not_continuable): no composer for it.
   const pane = paneCli(run.pane);
   const view = sdk || cli || native || budget || run.pane ? { ...state, canMessage: false, messageMode: null } : ask ? { ...state, canMessage: askMode !== null, messageMode: askMode } : state;
@@ -189,6 +190,8 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   const asked = approval || ask ? null : pendingQuestion(run.status, run.state, rows);
   // Every question of the answer that asked, as the run read says them: the newest row holds the last one alone.
   const waiting = asked && run.pending?.kind === "question" ? { ...asked, text: run.pending.question } : asked;
+  // Their timeline rows: the newest, and the others of its round.
+  const askedRows = rows.filter((r) => r.id === asked?.id || (r.kind === "waiting" && asked?.round !== undefined && r.round === asked.round && r.conversation_id === asked.conversation_id)).map((r) => r.id);
   // The approval's timeline row, which follows the call's result: its step points to the card above.
   const approvalRow = approval ? rows.findLast((r) => r.kind === APPROVAL_ROW && r.tool_use_id === approval.call_id) : undefined;
   // A refused answer, in words. The run is read again after it, and when another answer, a stop or a cancel came first
@@ -391,7 +394,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           {tab === "report" && view.final && !rootAnswer(run, rows)?.trim() && !run.result?.output && run.status !== "failed" && run.status !== "cancelled" && !run.review && (
             <p className="font-mono text-body text-muted-foreground">{NO_ANSWER}{view.canMessage ? " Send a follow-up below to ask for one." : ""}</p>
           )}
-          {tab === "timeline" && <Timeline rows={learningSteps(rows, run.learning)} live={view.live} liveNote={paneTimelineLive(run)} ended={runEnded(run.status)} asking={approvalRow?.id ?? (view.needsYou && !budget ? waiting?.id : undefined)} waitingOn={run.status === "input_required" ? run.pending?.kind : undefined} files={files} onOpen={show} fileUrl={fileUrl} />}
+          {tab === "timeline" && <Timeline rows={learningSteps(rows, run.learning)} live={view.live} liveNote={paneTimelineLive(run)} ended={runEnded(run.status)} asking={approvalRow ? [approvalRow.id] : view.needsYou && !budget ? askedRows : undefined} waitingOn={run.status === "input_required" ? run.pending?.kind : undefined} files={files} onOpen={show} fileUrl={fileUrl} />}
           {(tab === "report" || tab === "timeline") && <RunGrade run={run} graded={runGrade} onGrade={grade} onOpenTimeline={tab === "timeline" ? undefined : () => setTab("timeline")} />}
           {(tab === "report" || tab === "timeline") && <RunReceipt run={run} agentName={agentName} readUsage={readUsage} readTrace={readTrace} freeRequests={freeRequests} />}
           {(tab === "report" || tab === "timeline") && <RunUsed used={learning?.used ?? null} agentId={run.agent_id} />}

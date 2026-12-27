@@ -9,11 +9,16 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { pullRepo } from "./fixtures/git-http.mjs";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
+import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { firstToolCall, mode2Run } from "./fixtures/mode2-mounted-run.mjs";
 
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
+const { bookedIn } = await import("../dist/paid-calls.js");
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
+const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 
 const PUSH = /push your branch there to share your work/;
 
@@ -76,4 +81,69 @@ test("strict command grants withhold both tokens from the CLI shell and backgrou
   }
   assert.equal(hook.got.some((ask) => ask.sent.kind === "github_token"), false);
   assert.ok(!spec.session.system.join("\n").includes(RUN_TOKEN_NOTE));
+});
+
+for (const [name, harness, build, keeps] of [["pi's spec", undefined, adapterRunSpecFromLaunch, false], ["the CLI spec (opencode)", "opencode", cliRunSpecFromLaunch, true]]) {
+  test(`${name}: a run whose bash is at the disk hands GitHub's token alone and says 1Password needs a computer; one with a computer stays as it was`, { timeout: 180_000 }, async (t) => {
+    const { DISK_TOKEN_NOTE, RUN_TOKEN_NOTE } = await import("../dist/onepassword/run-token.js");
+    const { hookServer } = await import("./trigger-support.mjs");
+    const { besideLearningJudge, writeLearningJudge } = await import("../dist/learning-judge.js");
+    const { mintSecret } = await import("../dist/standard-webhooks.js");
+    const vault = `not-a-secret-${"onepassword-run"}`;
+    const github = `not-a-secret-${"github-operator"}`;
+    const hook = await hookServer(t, (res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ token: github, expires_at: new Date(Date.now() + 3_600_000).toISOString() })));
+    const cases = [
+      ["at the disk", { computer: false }, [DISK_TOKEN_NOTE], "withheld"],
+      ["at the disk, no bash", { computer: false, body: { tools: ["read"] } }, [], "withheld"],
+      ["at the disk, strict grants", { computer: false, env: { AGENTRUN_COMMAND_GRANTS: "strict" } }, [], "withheld"],
+      ["at the disk, no 1Password token", { computer: false, handed: undefined }, [], "unset"],
+      ["with a computer", {}, keeps ? [RUN_TOKEN_NOTE] : [], "configured"],
+    ];
+    for (const [what, more, told, credentials] of cases) {
+      const run = await mode2Run(t, { harness, disk: new FakeArchilDisk(), processes: true, handed: { onepassword: vault }, body: { tools: ["read", "bash"] }, ...more });
+      const policies = [];
+      const { spec } = await run.claimNext(build, { run: { sandbox: (policy) => policies.push(policy) } });
+      const system = spec.session.system.join("\n");
+      for (const note of [DISK_TOKEN_NOTE, RUN_TOKEN_NOTE]) assert.equal(system.split(note).length - 1, told.includes(note) ? 1 : 0, `${what}: ${note}`);
+      assert.ok(!system.includes(vault), `${what}: the prompt holds no token`);
+      assert.deepEqual(policies.filter((policy) => policy.surface === "runner").map((policy) => policy.command_credentials), [credentials], what);
+    }
+    // A run that holds both: the whole request to the disk carries GitHub's token and no 1Password token.
+    const disk = new FakeArchilDisk();
+    const run = await mode2Run(t, { harness, disk, computer: false, handed: { onepassword: vault }, launch: { github: "operator" }, body: { tools: ["read", "bash"] } });
+    await writeLearningJudge(run.deps.store.settings, { judged: false, relay: true });
+    t.after(besideLearningJudge(run.data, { url: hook.url, secret: mintSecret() }));
+    const { spec } = await run.claimNext(build);
+    if (spec.hands) await spec.hands.exec("echo at-the-disk", { timeoutS: 10, onOutput: () => {} });
+    else await bookedIn({ call: "toolu_disk", pause: async () => {} }, () => spec.session.tools.find((tool) => tool.name === "bash").call({ command: "echo at-the-disk" }, { callId: "toolu_disk", signal: new AbortController().signal }));
+    const sent = disk.calls.filter((call) => call.op === "exec").map((call) => JSON.stringify(call));
+    const ours = sent.filter((call) => call.includes("at-the-disk"));
+    assert.equal(ours.length, 1);
+    assert.ok(ours[0].includes(github), "GitHub's token goes with the command as before");
+    for (const call of sent) for (const form of [vault, Buffer.from(vault).toString("base64"), Buffer.from(vault).toString("hex"), "OP_SERVICE_ACCOUNT_TOKEN"]) assert.ok(!call.includes(form), "no request to the disk holds the 1Password token");
+  });
+}
+
+test("a subagent of a run whose bash is at the disk is told that 1Password needs a computer; one of a run with a computer is not", { timeout: 60_000 }, async (t) => {
+  const { DISK_TOKEN_NOTE } = await import("../dist/onepassword/run-token.js");
+  for (const [computer, times] of [[false, 1], [true, 0]]) {
+    const requests = [];
+    const route = {
+      model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => `not-a-secret-${"r"}` },
+      fetch: scriptedOrigin([{ call: "subagent", args: { prompt: "Say one" } }, { say: "one" }, { say: "done" }], requests), price: () => 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 1_000,
+    };
+    const run = await mode2Run(t, { disk: new FakeArchilDisk(), computer, handed: { onepassword: `not-a-secret-${"onepassword-run"}` }, body: { tools: ["read", "bash", "subagent"] }, deps: { routeOf: async () => route } });
+    const { store } = run.deps;
+    const runner = startRunner({ store, name: "runner-a", leaseMs: 30_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30,
+      createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => createAdapterLoop((claim, own) => adapterRunSpecFromLaunch(given, own, run.deps, claim)) }) });
+    try {
+      for (const end = Date.now() + 20_000; requests.length < 3; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, `the parent, its child, the parent: ${requests.length} requests`);
+    } finally {
+      await runner.close();
+      await closeOpenSessions();
+    }
+    const child = requests.find((request) => JSON.stringify(request.messages).includes("Say one") && !JSON.stringify(request.messages).includes("toolu"));
+    assert.ok(child && child !== requests[0], "the child asked its model");
+    assert.equal(JSON.stringify(child.system).split(DISK_TOKEN_NOTE).length - 1, times, `computer: ${computer}`);
+  }
 });

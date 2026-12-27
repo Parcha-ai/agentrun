@@ -907,6 +907,9 @@ run. One that stops or dies leaves the others serving.
   before it, go down to one server first: of two that each want the store alone, the second exits after its wait.
 - **A server that dies during a request** holds that request's `Idempotency-Key` for up to 30 s: a retry meanwhile is
   answered 409 `idempotency_in_progress`, and after that does the work.
+- **Triggers.** The servers tell each other nothing: each looks at the store at least every 30 s, so a schedule saved on a
+  server that then died is fired by another within 30 s of its time, once. A server drives at most 50 firings at once. The
+  rest stay `due`, no try counted, and go oldest first as others end, on whichever server has room.
 - **Paired computers.** Each is connected to one server, and the store says which, so the others show it online and start
   runs on it. When that server dies, the others show it offline within 15 s, unless it has connected to one of them.
 - **Connections.** Each server opens its own pools: count `AGENTRUN_STORE_POOL_SIZE` and a few more for each against the
@@ -1899,14 +1902,19 @@ the run's folder may lose what was written since the last copy, and the words of
 is charged once, as before, when it comes back, and only up to its last answer when it does not. That time still counts
 against the run's spending limit. At the run's end a dead connection is tried again within the last copy's own time, so the
 files are copied before the sandbox is deleted. Each try is one line on the runner's log (`computer_reconnect`), which for a phone says which end broke
-(`ended`): `connection`, the way to the phone, or `program`, the driver on a phone still there. This holds while
+(`ended`): `connection`, the way to the phone, or `program`, the driver on a phone still there, and what turned the try away
+(`refusal`): the `connection`, an adb server that never listed the phone as a `device`, or its `locked` unlock code. This holds while
 the same runner has the run: a run that another runner takes over starts a new sandbox, as before.
 A desktop that runs commands is waited for the same way. A click or a key press that was on its way when the connection
 was cut is not sent again, and its answer says that it is not known whether it happened; one made during the wait is not
 sent either: the answer says that the desktop is back and to look at the screen first. A desktop that does not come back is deleted
 and no new one starts: each later call of it says so, and the run goes on.
 A phone is waited for as a desktop is: the same phone, its apps as they were, or none. A phone's time ends at its last
-answer when it does not come back. While a phone held for its owner is waited for, its owner's calls answer `timeout`, and
+answer when it does not come back. When its adb address refuses three tries in a row while its provider has it ready, its
+adb access is turned off and on once, inside the same 90 s (`computer_line_renewed` on the log says how that ended: `on`,
+`none` or `failed`), and nothing runs on it before it reads as the same phone, not started again. A phone that owes an
+answer and sends nothing for 15 s is asked once for a sign of life; one that gives none within 15 s is connected to
+again the same way. While a phone held for its owner is waited for, its owner's calls answer `timeout`, and
 `gone` only once it is lost, so nobody lets go of a phone that may come back.
 
 **A one-phone plan.** Set `PHONE_HARNESS_SESSION_LIMIT=1` on the server if the account can run one phone at a time.
@@ -4543,7 +4551,8 @@ command of the run (bash, a background command, a computer's shell, a pane's com
 `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, and the box image's `op` (the 1Password CLI's shim) signs
 in with it: `op read op://Vault/Item/field` and `op run -- cmd` work as they do on a laptop. Nothing writes it to a file,
 the image or the run's folder. A bash policy or [strict command grants](#strict-command-grants) withholds the token
-from commands. The runner uses the run's token for 1Password references such as MCP headers and pane grants.
+from commands. A command that runs at the disk (bash in a run with no computer) gets no 1Password key either, and the
+agent is told that 1Password needs a computer. The runner uses the run's token for 1Password references such as MCP headers and pane grants.
 If a run supplies its own token, it takes precedence over the server's `OP_SERVICE_ACCOUNT_TOKEN`.
 An API-only server (`AGENTRUN_API_ONLY=1`), which hosts many workspaces, never reads with its own token: a run there
 that brings none reads no 1Password, and its commands get no `OP_SERVICE_ACCOUNT_TOKEN`. Its runners learn it from the
@@ -5040,8 +5049,9 @@ service](https://docs.expo.dev/push-notifications/sending-notifications/), and n
 The server needs to reach `exp.host` over HTTPS. A question answered before its message goes out is not sent; a 429 or a
 5xx is tried again after 1 s, 5 s, 30 s, 5 min, 30 min and 2 h; a device the service reports as `DeviceNotRegistered` is removed. Only the
 credential that registered a device changes or removes it. A device gets nothing more once its key is revoked, or its
-server token (`AGENTRUN_TOKEN`, or an entry of `AGENTRUN_TOKENS`) is removed or given another value. A server keeps at most
-100 devices, each token sealed under its seal key.
+server token (`AGENTRUN_TOKEN`, or an entry of `AGENTRUN_TOKENS`) is removed or given another value. A push token belongs to
+its last registration: when another person signs in on the same phone, the earlier registration of that phone is removed, and
+their other devices stay. A server keeps at most 100 devices, each token sealed under its seal key.
 
 Each device hears of every run on the server, whoever started it. It hears only of questions asked after it was
 registered, so a phone signed in today is not told of all that already waits; a new push token of the same device changes
@@ -5402,6 +5412,38 @@ run's store, which takes one message per id; a firing driven again after a resta
 sends the message once. A firing to a run that is working waits for it (tried every
 5 s), and a trigger holds at most 20 firings due: past them a webhook event and a run now answer `429 rate_limited`
 with `Retry-After: 30`, recording nothing, and a schedule's time is `skipped`.
+
+#### Runs that wake themselves: `AGENTRUN_RUN_WAKES=1`
+
+Off by default. A run that has to wait sets a wake and ends its turn. When the wake comes, the same run goes on. Give the
+agent the tool `wake`; the run then calls it itself, on every harness:
+
+```json
+{ "action": "set", "reason": "Look whether the export is done.", "in_s": 3600 }
+```
+
+While it sleeps, the run reads `completed`, with `wake: {trigger_id, why, at}` beside it, and makes no model call. The
+console shows it as Sleeping, with why and until when, and a person can remove the wake there. Each wake is a turn under
+the run's own spend cap; a run with no cap can set none.
+
+**Other wakes.** `at` for a date-time, `every_s` or `cron` for again and again, `pull_request` for a review, a failed
+check, the merge or the close of a pull request. A run has at most 5 wakes, each 60 s to 30 days away.
+
+**What ends a wake.** Stopping, cancelling, archiving or deleting the run. After a person removes one, the run sets none
+like it until a person writes to it again.
+
+For whoever runs the server:
+
+- **Turning it on and off.** Turn it on once every server and runner of the store runs this version, and off before you
+  go back to an older one. Off, the wakes stay in the store, and what came due meanwhile comes once when it is on again.
+- **Triggers.** A wake is a row of `GET /v2/triggers`. While the switch is on, any `message_run` trigger also opens a
+  completed run again, once per firing. It never opens a run a person stopped: that firing is `skipped`.
+- **Pull requests** need a GitHub App connected here and a run in no workspace. A run can name any repository the App is
+  installed on; it hears names and links only. An App connected before the switch was on needs Checks: read and the
+  events "Pull request review" and "Check run" added on GitHub. The run hears nothing of a new conflict, of all checks
+  having passed, or of a check of a fork's, so it sets a time too when it waits for one of them.
+- **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
+  untrusted, so they never pass for a person's words.
 
 #### Conversations: one run per sender thread
 
@@ -6678,6 +6720,18 @@ when it fails, however many tries it took: 5 failed firings in a row turn the tr
 sends `trigger.failed`. A host whose start lands while its firing waits on a retry (it answered too late) has that run
 made the firing's, `started`, while its trigger has room for it. A start that lands just as the server records the
 hook's answer keeps the firing `started` with its run: the answer doesn't set it back to `sent`, fail it or count it.
+
+A host that took a firing and will start no run for it releases it, so the trigger's room is free at once and not at
+`start_by`: `POST /v2/triggers/{trigger_id}/firings/{firing_id}/release` with `error`, its words (1 to 500 characters),
+and optionally `reason`, what ended its job.
+
+- `failed`, or no `reason`: the firing is `failed` with the code `host_released`, counts toward the trigger's failure
+  streak and sends `trigger.failed`, as any failed firing does.
+- `cancelled`, when the job was cancelled and nothing failed: the firing is `skipped` with the code `cancelled`. No
+  `trigger.failed` goes out, and the streak is neither added to nor reset.
+
+Any other `reason` is refused with 422. The first release stands: another one, with either reason, answers the firing as
+it is. A firing whose run started is refused with 422 `not_due`, which names the run.
 
 A firing the server's stop cuts short stays due and is handed again at the next start, under the same `webhook-id`.
 
