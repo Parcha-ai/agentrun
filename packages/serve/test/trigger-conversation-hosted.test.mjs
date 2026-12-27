@@ -13,6 +13,7 @@ import { openStore } from "../dist/store/index.js";
 import { asOwner, client, follow, launchFor, scratch, serve, withEnv } from "./support.mjs";
 import { REQUESTS_ENV, notedRequests } from "./fixtures/faux-requests.mjs";
 import { fakeClock, hookServer, made, until } from "./trigger-support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 
 const { BEHIND_EARLIER } = await import("../dist/triggers.js");
 
@@ -191,6 +192,7 @@ test("a message the host took for a conversation's completed run is delivered to
 
 test("with wakes on, a conversation's next event still opens its completed run behind a launch hook", { timeout: 120_000 }, async (t) => {
   withEnv(t, { ...SEAL, AGENTRUN_RUN_WAKES: "1" });
+  await serverStoreOnTarget();
   let api;
   const hook = await hookServer(t, async (res, sent) => {
     if (sent.kind !== undefined) return answerJson(res, 202, {});
@@ -215,6 +217,7 @@ test("with wakes on, a conversation's next event still opens its completed run b
 /** What a conversation's message becomes once its host took it and let its time to deliver it pass, its agent called "wake". */
 async function neverDelivered(t, wakes) {
   withEnv(t, { ...SEAL, ...(wakes ? { AGENTRUN_RUN_WAKES: "1" } : {}) }, ["AGENTRUN_RUN_WAKES"]);
+  await serverStoreOnTarget();
   const clock = fakeClock("2026-12-01T12:00:00Z");
   let api;
   const hook = await hookServer(t, async (res, sent) => {
