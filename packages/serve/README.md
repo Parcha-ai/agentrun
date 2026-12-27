@@ -907,6 +907,9 @@ run. One that stops or dies leaves the others serving.
   before it, go down to one server first: of two that each want the store alone, the second exits after its wait.
 - **A server that dies during a request** holds that request's `Idempotency-Key` for up to 30 s: a retry meanwhile is
   answered 409 `idempotency_in_progress`, and after that does the work.
+- **Triggers.** The servers tell each other nothing: each looks at the store at least every 30 s, so a schedule saved on a
+  server that then died is fired by another within 30 s of its time, once. A server drives at most 50 firings at once. The
+  rest stay `due`, no try counted, and go oldest first as others end, on whichever server has room.
 - **Paired computers.** Each is connected to one server, and the store says which, so the others show it online and start
   runs on it. When that server dies, the others show it offline within 15 s, unless it has connected to one of them.
 - **Connections.** Each server opens its own pools: count `AGENTRUN_STORE_POOL_SIZE` and a few more for each against the
@@ -5409,6 +5412,38 @@ run's store, which takes one message per id; a firing driven again after a resta
 sends the message once. A firing to a run that is working waits for it (tried every
 5 s), and a trigger holds at most 20 firings due: past them a webhook event and a run now answer `429 rate_limited`
 with `Retry-After: 30`, recording nothing, and a schedule's time is `skipped`.
+
+#### Runs that wake themselves: `AGENTRUN_RUN_WAKES=1`
+
+Off by default. A run that has to wait sets a wake and ends its turn. When the wake comes, the same run goes on. Give the
+agent the tool `wake`; the run then calls it itself, on every harness:
+
+```json
+{ "action": "set", "reason": "Look whether the export is done.", "in_s": 3600 }
+```
+
+While it sleeps, the run reads `completed`, with `wake: {trigger_id, why, at}` beside it, and makes no model call. The
+console shows it as Sleeping, with why and until when, and a person can remove the wake there. Each wake is a turn under
+the run's own spend cap; a run with no cap can set none.
+
+**Other wakes.** `at` for a date-time, `every_s` or `cron` for again and again, `pull_request` for a review, a failed
+check, the merge or the close of a pull request. A run has at most 5 wakes, each 60 s to 30 days away.
+
+**What ends a wake.** Stopping, cancelling, archiving or deleting the run. After a person removes one, the run sets none
+like it until a person writes to it again.
+
+For whoever runs the server:
+
+- **Turning it on and off.** Turn it on once every server and runner of the store runs this version, and off before you
+  go back to an older one. Off, the wakes stay in the store, and what came due meanwhile comes once when it is on again.
+- **Triggers.** A wake is a row of `GET /v2/triggers`. While the switch is on, any `message_run` trigger also opens a
+  completed run again, once per firing. It never opens a run a person stopped: that firing is `skipped`.
+- **Pull requests** need a GitHub App connected here and a run in no workspace. A run can name any repository the App is
+  installed on; it hears names and links only. An App connected before the switch was on needs Checks: read and the
+  events "Pull request review" and "Check run" added on GitHub. The run hears nothing of a new conflict, of all checks
+  having passed, or of a check of a fork's, so it sets a time too when it waits for one of them.
+- **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
+  untrusted, so they never pass for a person's words.
 
 #### Conversations: one run per sender thread
 

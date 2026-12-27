@@ -20,6 +20,7 @@ import { CommandRaced, type LaunchSealed, type Store } from "../store/index.js";
 import { staleTurn } from "../turn-budget.js";
 import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
+import { RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED } from "../run-wakes.js";
 import { ID, type Json, unknownFields } from "../validate.js";
 
 export const MAX_MESSAGE = 20_000;
@@ -35,7 +36,7 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   readonly beside: BesideRunner;
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
   apiOnly(): boolean | undefined;
-  readonly triggers: Pick<Triggers, "handedMessage">;
+  readonly triggers: Pick<Triggers, "handedMessage" | "restWakes">;
   readonly targets: Pick<TriggerTargets, "message">;
   bodyOf(req: IncomingMessage): Promise<Json>;
   byHost(req: IncomingMessage): boolean;
@@ -89,6 +90,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     const run = await needRun(id);
     return endOnce(req, res, url, run, "stop", async (request) => {
       const { stopped, replayed } = await stopRunOverStore(store, run, request);
+      // The run may be asleep, completed until a wake of its own: a person's stop ends those too.
+      if (!replayed) await triggers.restWakes(run.agentId, run.id, RUN_STOPPED);
       const { status, state } = await runStatusState(run.id);
       return { status: 200, body: { run_id: run.id, stopped, status, state }, replayed };
     });
@@ -116,6 +119,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   async function archive(req: IncomingMessage, res: ServerResponse, id: string, operation: "archiveRun" | "unarchiveRun") {
     const run = await needRun(id);
     await archiveRun(store, run.id, operation === "archiveRun");
+    if (operation === "archiveRun") await triggers.restWakes(run.agentId, run.id, WAKE_ARCHIVED);
     return send(res, 200, await readView(req, run.id));
   }
 
@@ -140,6 +144,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     const run = await needRun(id);
     return endOnce(req, res, url, run, "cancel", async (request) => {
       const { requested, replayed } = await cancel(store, run, request);
+      if (!replayed) await triggers.restWakes(run.agentId, run.id, WAKE_CANCELLED);
       return { status: 202, body: { run_id: run.id, cancel_requested: requested, already_terminal: !requested, status: (await runStatusState(run.id)).status }, replayed };
     });
   }

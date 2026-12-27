@@ -1973,6 +1973,16 @@ const TRIGGER_FIRING_REF = {
 const TRIGGER_RUN_KEYS = "on a server started with AGENTRUN_RUN_KEYS=1, a target whose runs must each bring a tool key this server does not hold (`keys`) is 409 `agent_not_runnable` naming each key at `keys.<NAME>`, and nothing is made or changed: a start_run target's, unless the launch hook is set (each firing then goes to the backend, which starts the run with its keys), and a message_run target's, hook or not.";
 /** idlepause/1: on Run and on RunSummary alike (idle-pause.ts). */
 const IDLE_PAUSED: Json = { type: "boolean", enum: [true], description: "`true` while the run is paused with nothing to do: no runner holds it (`claim` null), it reads `working`/`idle`, and a message wakes it (`expect_mode` `steer` is taken). Absent otherwise. A host that ends a run no runner holds must read `idle_paused` first.", "x-agentrun-serve": "idlepause/1" };
+/** runwake/1: on Run and on RunSummary alike (run-wake-view.ts). */
+const RUN_WAKE: Json = {
+  ...closed({
+    trigger_id: { type: "string", description: "The wake: a trigger the run set on itself. DELETE /triggers/{trigger_id} takes it away, and the run can't set it again until a person writes to it." },
+    why: { type: "string", description: "The run's own reason, cut of every secret as its other words are." },
+    at: { type: ["string", "null"], format: "date-time", description: "When it comes; null for one that waits on an event." },
+  }),
+  description: "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
+  "x-agentrun-serve": "runwake/1",
+};
 /** A run's `trigger`, on Run and on RunSummary alike. */
 const RUN_TRIGGER: Json = {
   oneOf: [closed({ id: { type: "string", description: "The trigger (GET /triggers/{trigger_id}); it may have been deleted since." }, firing_key: { type: "string", pattern: "^fir_[0-9a-f]{32}$", description: "The firing that started it." } }), { type: "null" }],
@@ -2075,7 +2085,19 @@ const TRIGGER_TARGET = {
   ],
   description: "What each firing does: start a run of an agent, or send a message to one run.",
 };
-/** A firing's `by`, as `adapters` give it. */
+/** A trigger's target as an answer gives it: with `wake` on one a run set on itself (run-wakes.ts), which no body takes. */
+const TRIGGER_TARGET_READ = {
+  ...TRIGGER_TARGET,
+  oneOf: TRIGGER_TARGET.oneOf.map((one) => {
+    const { properties } = one as { properties: Json };
+    if ((properties.kind as { const?: unknown }).const !== "message_run") return one;
+    return { ...(one as object), properties: { ...properties, wake: {
+      ...closed({ by: { const: "run" }, reason: { type: "string", description: "The run's own note, read back to it in a block marked untrusted." }, until: { ...DATE_TIME, description: "The last time it may wake the run." } }),
+      description: "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",
+      "x-agentrun-serve": "runwake/1",
+    } } };
+  }),
+};
 /** A firing's `by`, as `adapters` give it: the clock's sources, then a run now, then the pushed ones, the order the
  *  document has always served. */
 const firedByOf = (adapters: readonly TriggerAdapter[]) => ({ enum: [...adapters.filter((a) => a.delivery === "clock").map((a) => a.id), "manual", ...adapters.filter((a) => a.delivery === "push").map((a) => a.id)], description: adapters.flatMap((a) => (a.firedBy ? [a.firedBy] : [])).join(" ") });
@@ -2097,11 +2119,11 @@ const TRIGGER_FIELDS = closed({
   name: { type: "string", maxLength: 200 },
   enabled: { type: "boolean" },
   source: TRIGGER_SOURCE_SENT,
-  target: TRIGGER_TARGET,
+  target: TRIGGER_TARGET_READ,
   catchup_window_s: { type: "integer", minimum: 0, maximum: MAX_EVERY_S, description: `How late a missed time may still fire, once: of the times that came while the server was down (or its timer was late), the latest fires if it is this recent, under its own key, and the rest are one \`missed\` firing. 0: a missed time never fires. Default ${CATCHUP_WINDOW_S}.` },
   max_active_runs: { type: ["integer", "null"], minimum: 1, maximum: MAX_ACTIVE_RUNS, description: `For a \`start_run\` trigger of a pushed source (a webhook, with or without \`accept\`): each event starts its own run, never skipped behind the last, and this is the most of its runs active at once. A firing past it waits due and is tried again; past 20 due an event is 429 \`rate_limited\`. Null: a trigger with \`accept\` takes every run this server has room for, and one without keeps the overlap skip. A schedule or a \`message_run\` target is 422 with it set.` },
   failures_in_a_row: { type: "integer", minimum: 0, description: `Failed firings since the last that started a run; at ${FAILURES_TO_PAUSE} the trigger turns itself off (\`disabled\`). Turned on again, it counts from 0.` },
-  disabled: { oneOf: [closed({ at: DATE_TIME, reason: { const: "auto_paused" } }), closed({ at: DATE_TIME, reason: { const: "source_unreadable" }, detail: { type: "string", description: "Why the source no longer reads." } }), closed({ at: DATE_TIME, reason: { const: "agent_archived" }, detail: { type: "string", description: "The agent it runs as, archived." } }), closed({ at: DATE_TIME, reason: { const: "connection_lost" }, detail: { type: "string", description: "Which connection went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub)." } }), closed({ at: DATE_TIME, reason: { const: "sign_in_refused" }, detail: { type: "string", description: "What to fix: the account in Settings → Email." } }), { type: "null" }], description: `Why it is off, when the server turned it off: \`agent_archived\`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); \`auto_paused\`, ${FAILURES_TO_PAUSE} failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with \`{"enabled": true}\`); \`connection_lost\`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); \`sign_in_refused\`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); \`source_unreadable\`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). Null once it is on again, which for \`source_unreadable\` takes a new source.` },
+  disabled: { oneOf: [closed({ at: DATE_TIME, reason: { const: "wake_rests" }, detail: { type: "string", description: "Why its run can't be woken by it." } }), closed({ at: DATE_TIME, reason: { const: "turned_off_by_person" } }), closed({ at: DATE_TIME, reason: { const: "auto_paused" } }), closed({ at: DATE_TIME, reason: { const: "source_unreadable" }, detail: { type: "string", description: "Why the source no longer reads." } }), closed({ at: DATE_TIME, reason: { const: "agent_archived" }, detail: { type: "string", description: "The agent it runs as, archived." } }), closed({ at: DATE_TIME, reason: { const: "connection_lost" }, detail: { type: "string", description: "Which connection went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub)." } }), closed({ at: DATE_TIME, reason: { const: "sign_in_refused" }, detail: { type: "string", description: "What to fix: the account in Settings → Email." } }), { type: "null" }], description: `Why it is off, when the server turned it off: \`agent_archived\`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); \`auto_paused\`, ${FAILURES_TO_PAUSE} failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with \`{"enabled": true}\`); \`connection_lost\`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); \`sign_in_refused\`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); \`source_unreadable\`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). Null once it is on again, which for \`source_unreadable\` takes a new source.` },
   next_at: { type: ["string", "null"], format: "date-time", description: "When it fires next; null while it is off." },
   last_run_id: { type: ["string", "null"], description: "The run its last firing that started one started; while that run is active (working, or waiting on a person), each firing is skipped, unless its firings each start their own run (a webhook with `accept`, or a pushed trigger with `max_active_runs`). Null until one starts." },
   created_at: DATE_TIME,
@@ -5995,6 +6017,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     on_model_key_spent: { enum: ["wait"], description: "On the run read alone, the start's answer included: `wait` when the run waits on a refusal of its own model key (RunCreate `on_model_key_spent`); absent when it ends on one, also where its start asked and the run cannot wait.", "x-agentrun-serve": "keyspent/1" },
     raises: { enum: ["never"], description: "On the run read alone, never a list's: `never` when its start said its host never raises it while it is paused at its cap (RunCreate `raises`), so a paid tool call refused for room was answered to the agent; absent when it did not.", "x-agentrun-serve": "raises/1" },
     idle_paused: IDLE_PAUSED,
+    wake: RUN_WAKE,
     waiting: {
       type: "object",
       required: ["for", "ahead", "message"],
@@ -6113,6 +6136,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   },
   RunSummary: {
     idle_paused: IDLE_PAUSED,
+    wake: RUN_WAKE,
     computer: RUN_COMPUTER,
     sdk: SDK_RUN,
     cli_learning: CLI_LEARNING_RUN,

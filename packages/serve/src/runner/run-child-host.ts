@@ -34,6 +34,7 @@ import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
 import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, viewerPublications, VIEWER_FD_ENV, type ViewerListener } from "../browser-live.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
+import { WAKE_TOOL } from "../wake-names.js";
 import { EMAIL_FILE, EMAIL_SEND, EMAIL_TOOLS } from "../email/names.js";
 import { forModel } from "../result.js";
 import { heldCodexStateSeed } from "../codex-seed-held.js";
@@ -50,7 +51,7 @@ import { grantedOf } from "../tools.js";
 import type { Revision } from "../agent-rows.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
 import { agentJevOff, DECISION_PROVIDER_KEYS, isUnavailable } from "../tool-plane.js";
-import { pageGuardFrom, resultGuardFrom, webJevOff } from "../env-switch.js";
+import { pageGuardFrom, resultGuardFrom, runWakes, webJevOff } from "../env-switch.js";
 import { learningEndOfRun, processRoomReads, type RoomReads } from "./learning-end.js";
 import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, oneLine, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
 import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut, warmRunCuts } from "./run-cut-pool.js";
@@ -1413,6 +1414,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const mailSignals = reads.signal ? [reads.signal, mailStop.signal] : [mailStop.signal];
   const mailbox = async (name: string) => EMAIL_TOOLS.includes(name) && mayUse(name) && (await emailMode()) === "account";
   let accountGate: HeldCallCheck | undefined;
+  let wakeLine: Promise<void> = Promise.resolve();
   const accountCall = async (name: string, input: unknown, callId: unknown, execute: (args: Record<string, unknown>) => Promise<ToolExecutionResult>, signals?: readonly AbortSignal[]) => {
     const args = dataOnly(input);
     if (!isObject(args)) throw new ClaimRefused("Expected tool arguments.");
@@ -1794,6 +1796,15 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         const cancel = reads.signal && abort ? AbortSignal.any([reads.signal, abort]) : reads.signal ?? abort;
         return calendarEvents({ store, sealKey, now: fakes?.now, calendarLoopback: reach.loopback, serverOwn: reach.own, redact: cut }, args, cancel);
       });
+    },
+    wakeCall: async (input, callId) => {
+      if (!mayUse(WAKE_TOOL)) throw new ClaimRefused("This run may set no wake.");
+      if (!runWakes(deps.env)) throw new ClaimRefused("This server wakes no run.");
+      // One at a time for the claim: the most a run may have set is counted and written with no other call in between.
+      const call = wakeLine.then(() => accountCall(WAKE_TOOL, input, callId, async (args) =>
+        (await import("./wake-rows.js")).wakeCall(store, { runId: claim.runId, agentId: run.agentId, capped: launch.maxCostUsd !== undefined }, args, typeof callId === "string" ? callId : undefined, Date.now())));
+      wakeLine = call.then(() => undefined, () => undefined);
+      return call;
     },
     install: async (name, signal) => {
       const harness = launch.harness ?? (revision.body as { harness?: string }).harness;

@@ -1086,6 +1086,12 @@ export interface MessageFiring {
   readonly triggerId: string;
   readonly key: string;
   readonly conversation?: string;
+  /** The message opens only a run that completed (state 'ended'), never one a person stopped: that is RunFinal, nothing
+   *  written (Runs.reopen). */
+  readonly completedOnly?: true;
+  /** The message tells of these firings too (a run's other wakes, run-wakes.ts), of this trigger or another: each still
+   *  due is skipped in the same write, in `reason`'s words, so no second message tells of it (Runs.reopen). */
+  readonly told?: readonly { readonly triggerId: string; readonly key: string; readonly reason: string }[];
   /** The server clock at the host's delivery check. Without prior admission, use the store's clock. */
   readonly admittedAt?: number;
 }
@@ -1321,8 +1327,12 @@ export interface Templates {
 export interface Triggers {
   get(id: string): Promise<TriggerRow | undefined>;
   list(agentId: string): Promise<TriggerRow[]>;
-  /** Every trigger, oldest first. */
-  all(): Promise<TriggerRow[]>;
+  /** Every trigger, oldest first; with `about`, those whose target may hold that text: a run's id, or a word of the
+   *  server's own, never a person's text. An id's `_` is any one letter to LIKE, so it reads a row too many at most,
+   *  never one too few: the caller reads each one's target itself. */
+  all(about?: string): Promise<TriggerRow[]>;
+  /** The enabled triggers whose next time is at or before `until`, soonest first, at most `most`, after `after`. */
+  due(until: number, most: number, after?: Pick<TriggerRow, "id" | "nextAt">): Promise<TriggerRow[]>;
   /** The trigger and, while it is enabled, its scope rows (`scopes`), in one transaction: a scope another enabled trigger
    *  holds is refused (StoreConstraint on trigger_scopes), nothing written; one made on for an archived agent too
    *  (AgentArchived), and one made at all, off too, for an agent being deleted (AgentDeleting). `receipt`: as
@@ -1374,8 +1384,9 @@ export interface Triggers {
    *  undefined when the firing is gone (its trigger deleted), or is no longer the change's `from`. `paused`: this failure
    *  turned the trigger off. */
   settle(triggerId: string, key: string, change: FiringChange, streak?: FiringStreak): Promise<{ firing: FiringRow; paused: boolean } | undefined>;
-  /** Every due firing, and every failed one whose trigger.failed is not marked queued, oldest first. */
-  pending(): Promise<FiringRow[]>;
+  /** Every due firing, and every failed one whose trigger.failed is not marked queued, oldest first; with `triggerId`,
+   *  that trigger's. */
+  pending(triggerId?: string): Promise<FiringRow[]>;
   /** A message_run firing's message queued for run `runId` as a command row (its body's origin names the trigger), with
    *  the firing marked sent and the trigger's streak reset, in one transaction; unless the run already holds `bound.max`
    *  untaken command rows from this trigger, read in that same transaction: then the firing is skipped with
@@ -1386,7 +1397,8 @@ export interface Triggers {
    *  as command() writes a message's. */
   message(firing: MessageFiring, runId: string, command: { kind: string; body: unknown }, bound: { max: number; reason: string }, launchSealed?: LaunchSealed): Promise<{ sent: true; commandId: number } | { skipped: string } | undefined>;
   /** Every due firing that waits (waits_on), oldest first, each with whether it may be driven again at `now` (the
-   *  triggers' clock), `free`: never while an earlier event of its conversation is due (ahead); one waiting behind such an
+   *  triggers' clock), `free`: one that waits for a run's turn to be over (waits_on `turn:<run>`, a wake's) once that run is
+   *  final or gone; any other never while an earlier event of its conversation is due (ahead); one waiting behind such an
    *  event (waits_on names a firing that holds no room) once none is; any other, waiting for its trigger's room, once
    *  fewer of what holds that room (roomTaken) than its max_active_runs, or no max_active_runs (cleared while the firing
    *  waited: the engine's own check decides). One read for all of them. */
