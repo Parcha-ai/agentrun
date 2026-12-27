@@ -573,6 +573,8 @@ export type AdapterRun = PiRun & {
   /** LoopDeps.handBack: a request the run needs refused because the runner is closing hands the run back to resume
    *  (claim-secrets.ts: the plan's renewal). Absent where no loop gave one. */
   readonly handBack?: () => Promise<void>;
+  /** LoopDeps.passOn. Absent where no loop gave one. */
+  readonly passOn?: () => Promise<boolean>;
   /** Stages the run row's `summary` on the next commit of this pass that writes a root entry of `kind` whose data `test`
    *  takes, in that commit (a tool host's wait on the person, its claim held: the server tells run.needs_input by the
    *  summary). Absent where no loop gave one. */
@@ -2081,7 +2083,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await deps.flush();
           },
         });
-        const runOf: AdapterRun = { harness, falDelivery, registry, setModels: (given) => void ([models, modelsSet] = [given, true]), summariseAll: (all) => void (summariseAll = all), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, sandbox, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), ...(deps.claimGone ? { claimGone: deps.claimGone } : {}), shutDown, ...(deps.clientsAttached ? { clientsAttached: deps.clientsAttached } : {}), endCut };
+        const runOf: AdapterRun = { harness, falDelivery, registry, setModels: (given) => void ([models, modelsSet] = [given, true]), summariseAll: (all) => void (summariseAll = all), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, sandbox, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.passOn ? { passOn: deps.passOn } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), ...(deps.claimGone ? { claimGone: deps.claimGone } : {}), shutDown, ...(deps.clientsAttached ? { clientsAttached: deps.clientsAttached } : {}), endCut };
         // The spec, its MCP claim step among it (mcpForClaim, before the session opens). A refusal there ends the run in its
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.
