@@ -123,6 +123,7 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     res.writeHead(404).end();
   });
   server.on("upgrade", (req, socket) => {
+    socket.on("error", () => {}); // a client killed at any moment resets its connection; that must not end this process
     seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, origin: req.headers.origin, ...(req.headers["agentrun-wake"] ? { wake: req.headers["agentrun-wake"] } : {}) });
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
     if (req.url !== "/v2/runs/run-7/attach/codex") return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
@@ -134,7 +135,6 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     // connection kept open after it.
     if (refusedFrames) {
       seen.probes += 1;
-      socket.on("error", () => {});
       refusedFrames.forEach((frame, i) => setTimeout(() => socket.writable && socket.write(frame, "latin1"), i * 30));
       return;
     }
@@ -1110,6 +1110,7 @@ async function projectServer(t, { agents = [], page = 2, taken = [], missing = [
     res.writeHead(404).end();
   });
   server.on("upgrade", (req, socket) => {
+    socket.on("error", () => {}); // a client killed at any moment resets its connection; that must not end this process
     const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
     if (!/^\/v2\/runs\/run-\d+\/attach\/codex$/.test(req.url) || !Object.hasOwn(callers, token ?? "")) return socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
     seen.attaches.push(req.url);
