@@ -52,6 +52,13 @@ describe("RunDetail, a run its spend cap stopped without an answer", () => {
     expect(shown.match(/This run stopped.*?(?= The agent finished)/)?.[0]).toBe(sentence);
   });
 
+  // A follow-up the cap cut short: the server sends no final answer for it, and the timeline still holds the first turn's.
+  it.each([["null", null], ["blank", " "]])("says it of the last message when only an earlier one was answered: a %s answer", (_, final_answer) => {
+    const rows = [...unanswered, { ...f.page.rows.find((r) => r.kind === "final_answer")!, text: "Two invoices match." }, { ...f.page.rows.find((r) => r.kind === "user_message")!, id: "follow-up", text: "And the third?" }];
+    const shown = page(capped({ result: { ...f.run.result!, final_answer, output: undefined } } as Partial<Run>), rows);
+    expect(shown).toContain("This run stopped for its $0.50 spend cap before it answered the last message, having spent about $0.48.");
+  });
+
   it("says nothing of it when the run answered", () => {
     const shown = page(capped({ result: { ...f.run.result!, final_answer: "Two invoices match." } } as Partial<Run>), f.page.rows);
     expect(shown).toContain("Two invoices match.");
