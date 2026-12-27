@@ -3,7 +3,7 @@
 // save: its corrections whole in its instructions under `# Learned`, cut of the server's secrets, on pi, claude-agent and
 // codex alike. Learning is off unless the agent says so, and the server's switch turns it off for all.
 import assert from "node:assert/strict";
-import { mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { agentFolderOf, homeKey } from "../dist/files.js";
@@ -272,19 +272,27 @@ async function linkTarget(t) {
   return target;
 }
 
-// Waits on the switch's start (tl-untangle): a run is queued before any folder is made, so its start refuses nothing for
-// its agent's folder; the runner's claim makes the run's folder.
-const RUN_FOLDER_LINK_TODO = "the switch's start (tl-untangle): a run whose agent's folder is a link is refused at its start";
-test("a symbolic link at disk/agents/<key>, the agent's folder, there before its first run: the run is refused at its start, since its own folder would be made through the link, and nothing is made where the link points", { timeout: 120_000, skip: RUN_FOLDER_LINK_TODO }, async (t) => {
-  const { api, data } = await serve(t, { faux: SYSTEM });
+test("a symbolic link at disk/agents/<key>, the agent's folder, there before its first run: the run ends at its claim, since its own folder would be made through the link, and nothing is made where the link points", { timeout: 120_000 }, async (t) => {
+  const { api, data, store } = await serve(t, { faux: SYSTEM });
   const target = await linkTarget(t);
+  chmodSync(target, 0o751);
   assert.equal((await api("POST", "/agents", agent("linked", { learning: true, instructions: "Answer the question." }))).status, 201);
   const before = readdirSync(target).sort();
   mkdirSync(dirname(agentFolderOf(data, "linked")), { recursive: true });
   symlinkSync(target, agentFolderOf(data, "linked"));
-  const run = await api("POST", "/agents/linked/runs", { input: { content: "hi" } });
-  assert.equal(run.status, 422, JSON.stringify(run.body));
-  assert.match(JSON.stringify(run.body), /disk\/agents\/linked-[0-9a-f]{16} is a symbolic link, and a run's folder is never made through one/);
-  assert.ok(!JSON.stringify(run.body).includes(target), "the refusal names the link, not its target");
+  const started = await api("POST", "/agents/linked/runs", { input: { content: "hi" }, max_cost_usd: 1 });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
+  const { body: run } = await api("GET", `/runs/${runId}`);
+  assert.equal(run.status, "failed", JSON.stringify(run));
+  assert.match(run.error.message, /^disk\/agents\/linked-[0-9a-f]{16} is a symbolic link, and a run's folder is never made through one$/);
+  assert.ok(!JSON.stringify(run).includes(target), "the refusal names the link, not its target");
   assert.deepEqual(readdirSync(target).sort(), before, "nothing made where the link points");
+  assert.equal(statSync(target).mode & 0o7777, 0o751, "no mode changed where the link points");
+  assert.equal(readFileSync(join(target, "kept"), "utf8"), "kept\n");
+  assert.equal((await store.runAttempts.forRun(runId)).length, 1, "claimed once");
+  assert.ok(!(await store.claim(runId, "runner-after")), "final: no claim takes it again");
+  const { body: usage } = await api("GET", `/runs/${runId}/usage`);
+  assert.deepEqual([run.cost.usd ?? 0, usage.total.usd, usage.lines], [0, 0, []], "nothing spent, nothing held under its cap");
 });

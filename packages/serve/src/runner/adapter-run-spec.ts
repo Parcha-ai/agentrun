@@ -63,6 +63,7 @@ import { learningEndOfRun, roomReadsOf, spentBesideOf } from "./learning-end.js"
 import { type LearnedAction, learnedAskShown, LEARNED_WORKFLOW_TOOL, learnedMcpCalls, learnedWorkflowTool } from "../learned-workflow.js";
 import { PORT_PROVIDER, tieredModels, tierProvider } from "../port-models.js";
 import { promptOf, readsSkills } from "../skills.js";
+import { refuseLinkedFolders } from "../workspace/folder-links.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { withFalVoice } from "../workspace/fal-voices.js";
 import { BROWSER_SKILL, withDeviceSkill, withoutKindSkill, withoutSkill } from "../workspace/kind-skills.js";
@@ -1176,6 +1177,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     const { sweepAtStart, sweepScratch } = await import("./cli-run-spec.js");
     const recorded = () => deps.store.runs.get(claim.runId);
     const hold = scratchHold(deps.data, claim.runId, deps.scratchHoldWaitMs);
+    // Before the end sweep is held: a start refused for a link holds none.
+    await refuseLinkedFolders(deps.data, scratch);
     holds.hold({ scratch: { sweep: () => sweepScratch(harnesses, claim.epoch, [harnesses, scratch, dirname(scratch)], recorded, hold) } });
     await sweepAtStart(harnesses, claim.epoch, recorded, hold);
   }
