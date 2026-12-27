@@ -1828,6 +1828,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
         // other answer stands, and starts nothing.
         if (superseded(state, held)) {
           if (answered.error.code !== "gone") return answered;
+          if (untold?.held === held) tell(untold, "lost");
           over(held);
           return { ok: false, error: cutBy(held, answered.error) };
         }

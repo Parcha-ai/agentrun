@@ -163,7 +163,7 @@ const outsideCall = AsyncLocalStorage.snapshot();
  *  folder's sync goes on behind it: the run's end and park wait for that sync (synced-folder.ts earlyAnswers). Any other
  *  append waits for it itself. */
 export const OUTPUT_DIR = ".agentrun/output";
-/** The mark of a step whose answer nobody reads, whatever it says (readUntil). */
+/** The mark of a step whose failure nobody reads (readUntil). */
 const UNREAD = AbortSignal.abort();
 /** How long exec waits for the computer's word on when a process ended. */
 const LIST_MS = 5_000;
@@ -529,6 +529,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       const { stdin } = options;
       const over = new AbortController();
       const step = callUntil(over.signal);
+      const unread = callUntil(UNREAD);
       // The start's own answer waits for the folder's sync. In a copied folder where a command was answered early that may
       // take minutes, with the program running: its id and its age come first then (LandedOptions), and its limit counts
       // from its start. The start's answer is waited for with the output below, so a sync that failed still fails the call.
@@ -550,7 +551,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
           // or abort, that answer stands instead.
           if (timedOut || aborted) return;
           if (wrote.error.code === "invalid") {
-            await step("process.write", { id, close: true }).catch(() => undefined);
+            await unread("process.write", { id, close: true }).catch(() => undefined);
             return;
           }
           throw new WorkspaceError(CODES[wrote.error.code] ?? "UNAVAILABLE", `${JSON.stringify(rel === "" ? "." : rel)}: the program's input could not be written: ${wrote.error.message}`, { path: rel });
@@ -559,7 +560,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       let timedOut = false;
       let aborted = false;
       let truncated = false;
-      const kill = (): void => void step("process.signal", { id, signal: "KILL" }).catch(() => undefined);
+      const kill = (): void => void unread("process.signal", { id, signal: "KILL" }).catch(() => undefined);
       // The calls that end the process and see it ended answer once the folder is synced, which may take minutes. So a
       // process the deadline ended in a copied folder is waited for EXEC_LATE_MS, then the answer goes without it: the
       // KILL and the sync go on behind it (waitBehind). In any other folder, which has no last sync before the run's end,
@@ -578,7 +579,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
         timedOut = true;
         if (copied === undefined) return kill();
         for (const stream of ["stdout", "stderr"] as const) {
-          step("process.read", { id, stream, offset: read[stream], waitMs: 0 }).then((page) => { if (page.ok) atDeadline.push({ stream, page: page.value }); }, () => undefined);
+          unread("process.read", { id, stream, offset: read[stream], waitMs: 0 }).then((page) => { if (page.ok) atDeadline.push({ stream, page: page.value }); }, () => undefined);
         }
         kill();
         lateTimer = setTimeout(() => void listedEnd(id, timeoutMs).then(({ ended, within }) => {

@@ -1829,6 +1829,39 @@ test("a command that finds its computer lost before it is answered says so itsel
   await answer.release();
 });
 
+for (const [what, method] of [["its KILL", "process.signal"], ["the read at its limit", "process.read"]]) test(`a command answered at its limit while its output is still read, its computer found lost by ${what} before that: it answers as timed out, and the next call is told, once`, { timeout: 60_000 }, async (t) => {
+  const one = await claim(t);
+  const { seen, answer, call, client, machine } = one;
+  let reads = 0;
+  // Its two reads of the output never answer, nor does the other step at its limit.
+  machine.hold = (asked) => ((asked === "process.read" && (reads += 1) <= 2) || (["process.read", "process.signal"].includes(asked) && asked !== method) ? new Promise(() => {}) : undefined);
+  goneAt(machine, method);
+  const ran = await copiedShell(one, "command", client, { timeoutMs: 100 });
+  assert.deepEqual([ran.timedOut, machine.up], [true, false]);
+  await tells(call(...START), NOT_RUN);
+  assert.equal((await call(...START)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  await answer.release();
+});
+
+test("a command whose KILL finds its computer lost, its output's read then failing by the same loss: the command says so itself, and the next call is not told again", async (t) => {
+  const one = await claim(t);
+  const { seen, answer, call, client, machine } = one;
+  const late = gate();
+  machine.hold = (method) => (method === "process.read" ? late.shut : undefined);
+  goneAt(machine, "process.signal");
+  goneAt(machine, "process.read");
+  const ran = copiedShell(one, "command", client, { timeoutMs: 100 });
+  ran.catch(() => {});
+  await until(() => !machine.up);
+  await pause(20);
+  late.open();
+  await assert.rejects(ran, /The computer was lost while this call ran\. The call may have run in part/);
+  assert.equal((await call(...START)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  await answer.release();
+});
+
 test("two steps of one call at once, one never sent: the call still counts as one that sent something", async (t) => {
   const { answer, call, machine } = await claim(t);
   const [start] = await Promise.all([call(...START, undefined, "command")]);
