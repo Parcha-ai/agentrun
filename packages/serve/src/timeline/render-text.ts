@@ -10,7 +10,7 @@ const statusOf = (call: Call): string =>
 
 function rowText(row: TimelineEvent): string {
   const summary = row.summary ?? row.kind;
-  return row.kind === "text_block" ? `Agent: ${summary}` : row.kind === "final_answer" ? `Answer: ${summary}` : summary;
+  return row.kind === "text_block" ? `Agent: ${summary}` : row.kind === "final_answer" ? `${row.interrupted === true ? "Answer (stopped)" : "Answer"}: ${summary}` : summary;
 }
 
 /** How the text names a file path a call gave: the host's own name for it (`TimelineOptions.path`). */
