@@ -2870,6 +2870,7 @@ export function startRunner(options: RunnerOptions): Runner {
     async close(loopsStopping?: (by: number) => void) {
       if (!shutdown.begin()) return;
       closeBegan();
+      (options.presence ?? presence)?.drain?.();
       const closedAt = Date.now();
       // What its caller stops when told (a ChatGPT renewal) is served RUNNER_RENEWALS_SERVED_MS at most, or to the drain's
       // end: a renewal sent then is over inside every shipped grace, whatever the drain (the CLI's is 30 s).
