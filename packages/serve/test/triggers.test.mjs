@@ -3,13 +3,12 @@
 // the last run is active, stops while paused and skips the paused range, runs now once per Idempotency-Key, and starts
 // no second run when a restart drives a firing left due. The triggers' clock is a fake one the test moves.
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { raw } from "./store-target.mjs";
 import { schemaProblems } from "./schema-support.mjs";
-import { flowAgent, follow, runDir, scratch, serve } from "./support.mjs";
+import { flowAgent, follow, launchOf, scratch, serve } from "./support.mjs";
 import { RUN_EXEC, fakeClock, firings, keyOf, made, schedule } from "./trigger-support.mjs";
 
 async function documented(t, baseUrl) {
@@ -29,7 +28,7 @@ test("structured device input keeps its fixed fields and receives the untrusted 
   assert.ok(input.content.includes(payload));
 });
 
-test("a cron line in America/Los_Angeles fires at its UTC instants across the fall-back: 1:30 once, at its first pass, then at 1:30 PST; each firing starts one capped run that names its trigger and firing", { timeout: 120_000, skip: RUN_EXEC }, async (t) => {
+test("a cron line in America/Los_Angeles fires at its UTC instants across the fall-back: 1:30 once, at its first pass, then at 1:30 PST; each firing starts one capped run that names its trigger and firing", { timeout: 120_000 }, async (t) => {
   const clock = fakeClock("2026-10-31T12:00:00Z");
   const { api, baseUrl, data } = await serve(t, { triggerClock: clock });
   const meets = await documented(t, baseUrl);
@@ -49,8 +48,8 @@ test("a cron line in America/Los_Angeles fires at its UTC instants across the fa
   const run = await api("GET", `/runs/${first.run_id}`);
   assert.deepEqual(run.body.trigger, { id, firing_key: first.key }, "the run names its trigger and firing");
   assert.equal(run.body.cost.cap_usd, 0.5, "capped at the trigger's max_cost_usd");
-  const meta = JSON.parse(await readFile(join(runDir(data, first.run_id), "serve.json"), "utf8"));
-  assert.equal(meta.input.content, 'Say hello.\n\n(Started by the schedule "nightly" for Nov 1, 2026, 1:30 AM PDT.)', "its input says what started it, in the trigger's zone");
+  const launch = launchOf(data, first.run_id);
+  assert.equal(launch.input.content, 'Say hello.\n\n(Started by the schedule "nightly" for Nov 1, 2026, 1:30 AM PDT.)', "its input says what started it, in the trigger's zone");
   await follow(api, first.run_id, ["completed"]);
 
   const after = await api("GET", `/triggers/${id}`);
