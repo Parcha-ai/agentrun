@@ -56,6 +56,11 @@ export const WORKSPACE_MCP_PUBLIC_HTTPS_ENV = "AGENTRUN_API_ONLY_WORKSPACE_MCP_P
  *  a plain message_run trigger. Off, a wake stays in the store as it is: none is fired, and none is lost. */
 export const RUN_WAKES_ENV = "AGENTRUN_RUN_WAKES";
 
+/** A runner that stops hands a run's computer that dials this server to the run's next runner (dial-handover.ts). On only
+ *  when every runner of the store is of a build that knows it; with an earlier one the run goes on on a new computer, as
+ *  it does with this off. */
+export const DIAL_HANDOVER_ENV = "AGENTRUN_DIAL_HANDOVER";
+
 /** What each setting means on, and off where off needs saying: the words a refused value answers. */
 const SWITCHES = {
   AGENTRUN_TOOL_ADMISSION_V1: ["allow tool admission when ready"],
@@ -68,6 +73,7 @@ const SWITCHES = {
   [WEB_JEV_OFF_ENV]: ["Jev ranks and picks nothing for the web tools", "Jev ranks web_search's results where the server holds a TypeSafe key"],
   [NO_COST_WORDS_ENV]: ["timeline rows say no cost in words, their usage alone carries it", "the usage and charge rows say their cost"],
   [RUN_WAKES_ENV]: ["a run that completed is woken by its triggers and may set its own wakes; only when every server and runner of the store is new", "wakes stay in the store, none fired and none lost; set it before going back to an earlier build"],
+  [DIAL_HANDOVER_ENV]: ["a run's next runner takes over its computer that dials this server when its runner stops", "the run goes on on a new computer"],
   [WORKSPACE_MCP_PUBLIC_HTTPS_ENV]: ["a workspace saves a per_run MCP server at any public https origin", "at the operator's MCP origins alone"],
 } as const satisfies Record<string, readonly [string, string?]>;
 
@@ -119,6 +125,16 @@ export function webJevOff(env: NodeJS.ProcessEnv): boolean {
 export function runWakes(env: NodeJS.ProcessEnv): boolean {
   try {
     return switchFrom(RUN_WAKES_ENV, env);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a stopping runner hands its dialing computers on (AGENTRUN_DIAL_HANDOVER on). The CLI refuses any other value at
+ *  start; one met later reads as off. */
+export function dialHandover(env: NodeJS.ProcessEnv): boolean {
+  try {
+    return switchFrom(DIAL_HANDOVER_ENV, env);
   } catch {
     return false;
   }
