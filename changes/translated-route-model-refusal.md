@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: fix
----
-A Claude model's refusal on a translated route (a Claude model on OpenRouter, say) now reaches Claude Code as a refusal, and it is booked at the tokens of the prompt the model read. Anthropic declines some requests with an HTTP 200 answer whose `stop_reason` is `refusal`. Before, the route turned that answer into an error. Claude Code asked again without streaming, got a stream back, and showed "API returned an empty or malformed response (HTTP 200)". Under a cap, each try counted its whole hold, so a few prompts after one refusal used up a $5 cap. Now the answer goes to the client with its `stop_details`, Claude Code shows its own message (the safeguards category, and how to edit the last message or pick another model), and each refusal counts what it read: about $0.005 with the prompt cached. A Claude pane's proxy also accepts the `fallback-credit-2026-06-01` beta that Claude Code adds when it asks again after a refusal. Before, it refused that retry, and Claude Code read the 403 as "Please run /login". Its fallback to another model (`server-side-fallback-*`) is still refused.
