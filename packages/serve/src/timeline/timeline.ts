@@ -24,7 +24,7 @@ export type TimelineKind =
 const HOST_STEPS = ["computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held"] as const;
 export type HostStep = (typeof HOST_STEPS)[number];
 const isHostStep = (tells: unknown): tells is HostStep => (HOST_STEPS as readonly unknown[]).includes(tells);
-export const PHASES = ["runner_claimed", "model_note", ...HOST_STEPS, "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "folder_sync_failed", ...SERVER_REASONS, "approval_declined"] as const;
+export const PHASES = ["runner_claimed", "model_note", ...HOST_STEPS, "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", ...SERVER_REASONS, "approval_declined"] as const;
 
 /** The public `TimelineEvent` (its 13 base fields) plus the open additions, all optional. */
 export type TimelineEvent = {
@@ -79,7 +79,8 @@ export type TimelineEvent = {
    *  contents are not on it (`computer_replaced_folder_kept`: the run's folder is); `computer_held`, the run pauses and
    *  its computer is kept for it. The server's notes (`origin` `server`): `computer_replaced_note`, the model was told of
    *  the replacement its computer's own row says; `cap_near` and `free_limit_near`, it was told to finish near the run's
-   *  spend cap or its free-request limit; `browsers_released`, browsers a create left running were let go;
+   *  spend cap or its free-request limit; `browsers_released`, browsers a create left running were let go, and
+   *  `browsers_unreleased`, not all of them: one could not be, or its create still runs;
    *  `folder_sync_failed`, the last copy of the run's files did not land. The server's messages: why it wrote one
    *  (origin.ts ServerReason, and `approval_declined`). */
   phase?: (typeof PHASES)[number];
@@ -975,7 +976,10 @@ const waitedFirst = (tool: string, result: ToolResultView | undefined, said: str
  *  computer's note has no mark. */
 function notePhase(kind: string, data: Obj | undefined): (typeof PHASES)[number] | undefined {
   if (kind === FOLDER_SYNC_FAILED) return "folder_sync_failed";
-  if (kind === BROWSERS_UNHELD) return "browsers_released";
+  if (kind === BROWSERS_UNHELD) {
+    const some = (left: unknown) => Array.isArray(left) && left.length > 0;
+    return some(data?.failed) || some(data?.creating) ? "browsers_unreleased" : "browsers_released";
+  }
   if (kind === COMPUTER_NOTE) return data?.reach === true || data?.files === true ? "model_note" : "computer_replaced_note";
   if (data?.nonePriced === true) return "model_note";
   return data?.capUsd !== undefined ? "cap_near" : data?.freeLimit !== undefined ? "free_limit_near" : undefined;

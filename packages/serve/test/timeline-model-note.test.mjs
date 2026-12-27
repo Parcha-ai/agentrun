@@ -23,7 +23,9 @@ const entries = () => [
   custom("agentrun.cap_wrapup", { words: "Nothing has a price yet.", leftUsd: 1, capUsd: 1, nonePriced: true }),
   custom("agentrun.cap_wrapup", { words: "Few free requests are left.", freeLimit: "day" }),
   custom("agentrun.cap_wrapup", { words: "Marked by nothing." }),
-  custom("agentrun.browsers_unheld", { words: "Released 1 browser." }),
+  custom("agentrun.browsers_unheld", { words: "Released 1 browser.", released: ["b1"], failed: [], creating: [] }),
+  custom("agentrun.browsers_unheld", { words: "Released 1 browser. Could not release 1 browser.", released: ["b1"], failed: ["b2: 500"], creating: [] }),
+  custom("agentrun.browsers_unheld", { words: "Left 1 browser to its create.", released: [], failed: [], creating: ["c1"] }),
   custom("agentrun.folder_sync_failed", { words: SYNC, code: "timeout", timed_out: true, files: true }),
 ];
 
@@ -46,6 +48,8 @@ for (const [read, rowsOf] of [
     ["phase", "free_limit_near", "Few free requests are left.", true, true],
     ["phase", undefined, "Marked by nothing.", true, true],
     ["phase", "browsers_released", "Released 1 browser.", true, true],
+    ["phase", "browsers_unreleased", "Released 1 browser. Could not release 1 browser.", true, true],
+    ["phase", "browsers_unreleased", "Left 1 browser to its create.", true, true],
     ["phase", "folder_sync_failed", SYNC, true, true],
   ]);
 });
