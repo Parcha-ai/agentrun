@@ -12,10 +12,16 @@ import { client, postgresOnly } from "./store-target.mjs";
 const CHILD_MS = 60_000;
 
 /** Runs fixtures/<name>.mjs as a test file of its own, on this run's database: its exit code, its TAP. */
-async function child(name) {
+async function child(name, extraEnv) {
   const env = { ...process.env };
   // A nested `node --test` under a test runner (NODE_TEST_CONTEXT set) reports to its parent and runs nothing here.
   delete env.NODE_TEST_CONTEXT;
+  if (extraEnv) {
+    for (const [key, value] of Object.entries(extraEnv)) {
+      if (value === undefined) delete env[key];
+      else env[key] = value;
+    }
+  }
   const file = fileURLToPath(new URL(`./fixtures/${name}.mjs`, import.meta.url));
   const proc = spawn(process.execPath, ["--test", "--test-reporter=tap", "--test-force-exit", file], { env, stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
@@ -88,5 +94,44 @@ test("a test that closes everything it opens passes", postgresOnly("store-target
   const { code, out } = await child("pg-end-closed");
   t.after(() => dropChildSchemas(schemasOf(out)));
   assert.match(block(out, "a test that closes its store"), /^ok /);
+  assert.equal(code, 0, out);
+});
+
+test("serverStoreOnTarget called twice leaves neither setting and drops both schemas", postgresOnly("store-target's test end"), async (t) => {
+  const { code, out } = await child("pg-end-server-store-twice", {
+    AGENTRUN_STORE_URL: undefined,
+    AGENTRUN_STORE_SCHEMA: undefined,
+  });
+  const schemas = schemasOf(out);
+  t.after(() => dropChildSchemas(schemas));
+  assert.equal(schemas.length, 2, out);
+  assert.match(block(out, "a test that asks for its own store twice"), /^ok /);
+  assert.match(block(out, "the next test sees neither setting and neither schema"), /^ok /);
+  assert.equal(code, 0, out);
+});
+
+test("serverStoreOnTarget called twice puts back the settings from before the test and drops both schemas", postgresOnly("store-target's test end"), async (t) => {
+  const { code, out } = await child("pg-end-server-store-twice-preset", {
+    AGENTRUN_STORE_URL: "postgres://before.invalid/db",
+    AGENTRUN_STORE_SCHEMA: "before_schema",
+  });
+  const schemas = schemasOf(out);
+  t.after(() => dropChildSchemas(schemas));
+  assert.equal(schemas.length, 2, out);
+  assert.match(block(out, "a test that asks for its own store twice with values set beforehand"), /^ok /);
+  assert.match(block(out, "the next test sees the values from before the test and neither schema"), /^ok /);
+  assert.equal(code, 0, out);
+});
+
+test("serverStoreOnTarget called once leaves neither setting and drops its schema", postgresOnly("store-target's test end"), async (t) => {
+  const { code, out } = await child("pg-end-server-store-once", {
+    AGENTRUN_STORE_URL: undefined,
+    AGENTRUN_STORE_SCHEMA: undefined,
+  });
+  const schemas = schemasOf(out);
+  t.after(() => dropChildSchemas(schemas));
+  assert.equal(schemas.length, 1, out);
+  assert.match(block(out, "a test that asks for its own store once"), /^ok /);
+  assert.match(block(out, "the next test sees neither setting and no schema"), /^ok /);
   assert.equal(code, 0, out);
 });
