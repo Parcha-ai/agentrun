@@ -1870,9 +1870,9 @@ sandbox is made when the first one's delete fails, the run was stopped or anothe
 other: the disk's, a refusal, or the sandbox's set-up after the push.
 
 **A lost sandbox.** A run's sandbox can be lost mid-run: its vendor deleted it (from its own console or API), or no
-longer has it. The tool call in flight when the loss is confirmed fails with code `gone`: `the computer <name> was lost
-while this call ran, and it was not run again: <Provider> refused the sandbox, or no longer has it. Try again, and a new
-one starts.` It is
+longer has it. The tool call in flight when the loss is confirmed fails with code `gone`: `The computer was lost while
+this call ran. The call may have run in part, and it was not run again. The next call gets a new computer. Check what was
+done before you run it again.` Why it was lost is in the runner's log or on the Timeline. The call is
 never sent again, to the new sandbox or anywhere, so a command that is not safe to repeat runs at most once. Whatever it
 wrote to the run's folder before the loss stays there. The run's next tool call starts a new
 sandbox under the same claim and runs there, also when the lost one was kept through a park. A start that fails is
@@ -3303,7 +3303,7 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 | `monid:<provider>/<endpoint>`, `monid:<provider>/*` | One monid endpoint, or every endpoint monid lists for a provider (at most 50), each pinned at the save and run as a tool of its own, paid per call from the monid wallet: `{body?, queryParams?, pathParams?}` in, the run's `output`, `price` and `cost` out ([monid](#monid)) | `MONID_API_KEY` | no, no |
 | `pdf_pages` | A workflow call only: `{path, maxPages?, dpi?}` in, `{name, pageCount, dpi, pages: [{page, image}], text}` out. Draws a document's first pages (3 by default, at 110 dpi) as PNGs under the run's `work/pages/<stem>/<dpi>/` (`<stem>`: the document's path below its directory made one name, with a short hash, so two documents of one file name never share pages), the dpi lowered so a page's long side is at most 1568 px, with its text (`pdftotext`, cut at 20,000 characters). A PNG or JPEG passes through as one page, scaled down to 1568 px. `path` is under `--documents` or the run's `work/`, never outside | `pdftoppm`, `pdftotext` | no, yes |
 | `llm` | A workflow call only: `{prompt, system?, maxTokens?, tier?}` in, `{text, model, usage, cost_usd}` out. One completion on the run's model of the tier (`default`; a tier the state fills in, such as `"{requestedTier}"`, may be any of the three, and a tier with no model fails the call), no tools and no loop; `cost_usd` is null when the model has no price, never 0 | a model | no, yes |
-| `subagent` | pi only: `{prompt, tools?, model?, effort?}` in, the child's last text out, bounded like a host tool's result. Runs a fresh conversation whose whole task is `prompt`, with `tools` a subset of the agent's own (by catalog or session name, MCP tools and `bash` included; absent, none), on the agent's own model or the tier `model` names (`fast` or `strong`: the definition's `model_tiers`, else `AGENT_MODEL_FAST` / `AGENT_MODEL_STRONG`, else the agent's own model) ([subagents](#subagents)) | a pi run | no, no |
+| `subagent` | pi only (Codex and Claude Code have [sub-agents of their own](#codex-and-claude-code-sub-agents)): `{prompt, tools?, model?, effort?}` in, the child's last text out, bounded like a host tool's result. Runs a fresh conversation whose whole task is `prompt`, with `tools` a subset of the agent's own (by catalog or session name, MCP tools and `bash` included; absent, none), on the agent's own model or the tier `model` names (`fast` or `strong`: the definition's `model_tiers`, else `AGENT_MODEL_FAST` / `AGENT_MODEL_STRONG`, else the agent's own model) ([subagents](#subagents)) | a pi run | no, no |
 
 `bash` and the background tools run only in a box: a runner agent, and a workflow, get no shell on this machine (see [Safety](#safety)). In a
 sandbox place `read`, `write` and `edit` run in the box too.
@@ -3611,8 +3611,8 @@ the ones a script calls (see [Computers](#computers)).
 
 ### Subagents
 
-`subagent` is one primitive: a prompt, a fresh context and a subset of the agent's own tools, on the agent's own model
-unless the call names a tier. A child keeps the run's gate, so the agent's permissions and bash policy (`read-only`)
+On pi, `subagent` is one primitive: a prompt, a fresh context and a subset of the agent's own tools, on the agent's own
+model unless the call names a tier. A child keeps the run's gate, so the agent's permissions and bash policy (`read-only`)
 hold its tool calls too, and every request it makes books on the run's one cap. It goes one level deep (a child is never
 given `subagent` or `ask_person`), and at most 4 children of a run work at once; more wait. The run's timeline nests each
 child under its call, and the run's cost counts every child's requests. How to split work and merge answers is the
@@ -3632,6 +3632,29 @@ A child is a conversation in the run's own journal, owned by its call, so it liv
   the run parks at its cap (`input_required`, a `budget` pending) and sends nothing more. A raise resumes the run, not
   the child: the agent reads the failed call on its next turn and may call `subagent` again, which starts a fresh child.
   On a capped run, a call on a tier whose model has no known price is refused before any child starts.
+
+#### Codex and Claude Code sub-agents
+
+A `codex` or `claude-agent` run is never given `subagent`. When its sub-agents are on, it uses the tool's own: Codex's
+`spawn_agent`, Claude Code's `Agent`. The setting is `subagents`, on an agent's definition or a run's start:
+`{"enabled": true, "max_depth": 1, "max_threads": 4}`. Those are the values of any field left out: the run's start wins
+over the definition, and the definition over the server's default, whose `enabled` is false under
+`AGENTRUN_SUBAGENTS_DEFAULT=off`. How deep Codex's sub-agents nest in a headless run is Codex's to say.
+
+A headless run also needs its harness named in the server's `AGENTRUN_SUBAGENTS_HARNESSES` (such as
+`codex,claude-agent`). Left out, no headless run has sub-agents, whatever `subagents` says. The Codex and Claude Code
+terminals follow `subagents` without it. A run on its host's model login has none.
+
+In a headless run with them on:
+
+- **Tools and model.** A sub-agent has the run's tools, but can't ask the person, and works on the run's model. The tool
+  settings, not the definition's `tools` alone, decide on `web_search`, `web_fetch` and `browser`: they are
+  [on by default](#tools), named or not, until a setting turns one off.
+- **The cap and approval.** Its requests count under the run's cap, and its calls go through the same approval as the
+  main agent's.
+- **A Stop** ends them with the run's turn.
+- **A restart** keeps them in the session: the main agent is told which were cut off and can go on with them. None starts
+  again by itself.
 
 #### Patterns
 

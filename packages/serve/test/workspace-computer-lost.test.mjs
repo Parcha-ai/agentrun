@@ -42,7 +42,7 @@ const GONE = (id) => ({ ok: false, error: { code: "gone", message: `the connecti
 const MACHINE = (provider) => `${provider} refused the sandbox, or no longer has it. Try again, and a new one starts.`;
 /** The answer of the call a loss cut: gone, never not_found, saying it was lost and not run again, in serve's words (the
  *  provider's own are the runner log's). */
-const LOST = (id, provider = "Modal") => ({ ok: false, error: { code: "gone", message: `the computer ${id} was lost while this call ran, and it was not run again: ${MACHINE(provider)}${provider === "Daytona" ? ` ${MISSING}` : ""}` } });
+const LOST = (provider = "Modal") => ({ ok: false, error: { code: "gone", message: `The computer was lost while this call ran. The call may have run in part, and it was not run again. The next call gets a new computer. Check what was done before you run it again.${provider === "Daytona" ? ` ${MISSING}` : ""}` } });
 /** What a loss adds where the run's folder is copied from the computer (here Daytona's, synced). */
 const MISSING = "Files written in it since the run's folder was last saved may be missing.";
 
@@ -245,7 +245,7 @@ test("a lost Mode 2 sandbox: the next tool call's computer call starts a new one
   assert.equal(record.minted, 1, "the claim's first mount");
   record.lose = (id, method) => id === "c1" && method === "files.stat";
   const cut = await inCall(...STAT);
-  assert.deepEqual(cut, LOST("c1"), "the call the loss cut fails, saying it was lost and not run again");
+  assert.deepEqual(cut, LOST(), "the call the loss cut fails, saying it was lost and not run again");
   assert.equal(record.created.length, 1, "nothing made on the cut call itself");
   const next = await inCall(...STAT);
   assert.equal(next.ok, true, "the next call ran on the new sandbox");
@@ -270,7 +270,7 @@ test("an Archil-mounted sandbox lost and replaced, then released: the release re
   const disk = new FakeArchilDisk();
   const { record, answer, inCall } = await claim({ archil: disk });
   record.lose = (id, method) => id === "c1" && method === "files.stat";
-  assert.deepEqual(await inCall(...STAT), LOST("c1"));
+  assert.deepEqual(await inCall(...STAT), LOST());
   assert.equal((await inCall(...STAT)).ok, true, "c2 serves the next call");
   const before = disk.calls.length;
   await answer.release();
@@ -353,7 +353,7 @@ test("a lost synced sandbox: the new one is pushed the disk's folder and the cla
   for (const name of ["a.txt", "b.txt", "c.txt"]) disk.files.set(`${SYNCED}/${name}`, Buffer.from(name));
   const { record, answer, inCall } = await claim({ synced: disk });
   record.lose = (id, method) => id === "c1" && method === "files.stat";
-  assert.deepEqual(await inCall(...STAT), LOST("c1", "Daytona"));
+  assert.deepEqual(await inCall(...STAT), LOST("Daytona"));
   const before = disk.calls.length;
   const ran = await inCall("exec.run", { argv: ["sh", "-c", "echo made by the exec > out.txt"], cwd: "/workspace", timeoutMs: 10_000 });
   assert.equal(ran.ok, true, JSON.stringify(ran));
@@ -372,7 +372,7 @@ test("a sandbox whose stale image pin its start healed, then lost: the new one s
   assert.equal((await inCall(...STAT)).ok, true, `made at the first call: ${record.lines.join("\n")}`);
   assert.deepEqual([record.built.length, record.created.map((one) => one.image)], [1, ["img-1"]], "the gone pin built again once, started from");
   record.lose = (id, method) => id === "c1" && method === "files.stat";
-  assert.deepEqual(await inCall(...STAT), LOST("c1", "Daytona"));
+  assert.deepEqual(await inCall(...STAT), LOST("Daytona"));
   assert.equal((await inCall(...STAT)).ok, true, "a new one serves the next call");
   assert.deepEqual(record.created.map((one) => one.image), ["img-1", "img-1"], "the new one from the rebuilt image");
   assert.equal(record.built.length, 1, "built once");
@@ -386,7 +386,7 @@ test("a lost synced sandbox found by an exec, which syncs after it: that sync st
   record.lose = (id, method) => id === "c1" && method === "exec.run";
   const before = disk.calls.length;
   const exec = ["exec.run", { argv: ["sh", "-c", "echo made by the exec > out.txt"], cwd: "/workspace", timeoutMs: 10_000 }];
-  assert.deepEqual(await inCall(...exec), LOST("c1", "Daytona"));
+  assert.deepEqual(await inCall(...exec), LOST("Daytona"));
   const ran = await inCall(...exec);
   assert.equal(ran.ok, true, JSON.stringify(ran));
   assert.equal(record.created.length, 2, "a new sandbox, c2, ran it");
@@ -427,7 +427,7 @@ test("confirmed deletion cuts both calls and replaces the sandbox once under eit
     };
     const before = record.sent.length;
     const both = await Promise.all([inCall(...STAT), inCall(...STAT)]);
-    assert.deepEqual(both, [LOST("c1"), LOST("c1")], "confirmed loss survives a change of words and a failed recheck");
+    assert.deepEqual(both, [LOST(), LOST()], "confirmed loss survives a change of words and a failed recheck");
     assert.equal(probes, 0, "the hosted adapter already confirmed deletion");
     assert.deepEqual(record.sent.slice(before), [STAT, STAT], "each interrupted call was sent once");
     assert.equal(record.created.length, 1, "nothing made while they ran");
@@ -486,7 +486,7 @@ test("a loss found outside the run's tool calls tells onLost once, in serve's wo
 test("the loss once `recreates` new sandboxes were started stops the run at once, in the call that found it, and every later call answers the same", async () => {
   const { record, inCall, paused, answer } = await claim({ recreates: 1 });
   record.lose = () => true;
-  assert.deepEqual(await inCall(...STAT), LOST("c1"), "the first loss: a new one may still be started");
+  assert.deepEqual(await inCall(...STAT), LOST(), "the first loss: a new one may still be started");
   assert.deepEqual(paused, []);
   const words = `computer_unavailable: the run's sandbox was lost 2 times, and a run starts at most 1 new one in place of a lost one: ${MACHINE("Modal")}`;
   const stopped = await inCall(...STAT);
@@ -508,7 +508,7 @@ test("a start that fails answers its words and counts for nothing: the next call
     const refused = await inCall(...STAT);
     assert.equal(refused.ok, false);
     // "Modal answered 503", by the one text table: down; Modal's own words are the runner log's.
-    assert.equal(refused.error.message, "the computer c1 was lost, and a new one could not be started: Modal couldn't be reached. Try again, or pick another place in Settings.");
+    assert.equal(refused.error.message, "The computer was lost, and a new one could not be started. This call did not run. Why: Modal couldn't be reached. Try again, or pick another place in Settings.");
   }
   const next = await inCall(...STAT);
   assert.equal(next.ok, true, "the third try started one, though the bound is 1");
@@ -557,7 +557,7 @@ test("two calls cut by one loss share one read of the provider: one new sandbox 
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(reads, 1, "two calls share one wait, and one read");
   letRead();
-  assert.deepEqual([await slow, await fast], [LOST("c1"), LOST("c1")], "both are cut by the one loss");
+  assert.deepEqual([await slow, await fast], [LOST(), LOST()], "both are cut by the one loss");
   record.attachOf = undefined;
   assert.equal((await inCall(...STAT)).ok, true, "a new one, c2, serves");
   assert.equal((await inCall(...STAT)).ok, true, "c2 still serves");
@@ -573,7 +573,7 @@ test("a sandbox taken back from the run's park and then lost is started again un
   assert.equal(record.inherited, 1);
   assert.equal(record.minted, 0, "its mount is the one it was made with");
   record.lose = (id) => id === "c0";
-  assert.deepEqual(await inCall(...STAT), LOST("c0"));
+  assert.deepEqual(await inCall(...STAT), LOST());
   assert.equal((await inCall(...STAT)).ok, true, "the next call ran on a new one");
   assert.deepEqual(record.requests, [`${CLAIM}#lost-1`], "this claim's request");
   assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": SERVER, "agentrun.run.start": String(STARTED) }, "this claim's labels, not the park's");
@@ -670,7 +670,7 @@ test("a sandbox made at its first call and then lost is started again as any is:
   const { record, answer, inCall } = await claim({ lazy: true });
   assert.equal((await inCall(...STAT)).ok, true, "made at the first call");
   record.lose = (id, method) => id === "c1" && method === "files.stat";
-  assert.deepEqual(await inCall(...STAT), LOST("c1"));
+  assert.deepEqual(await inCall(...STAT), LOST());
   assert.equal((await inCall(...STAT)).ok, true, "a new one serves the next call");
   assert.deepEqual(record.requests, [CLAIM, `${CLAIM}#lost-1`]);
   assert.deepEqual(record.created[1].labels, record.created[0].labels);

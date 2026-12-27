@@ -167,7 +167,7 @@ test("a connection that dies while a command runs: the command says it was cut a
   machine.cut();
   const said = await cut;
   assert.equal(said.error.code, "gone");
-  assert.match(said.error.message, /^the connection to the computer c1 was cut while this call ran\. The call may have run in part, and it was not run again\./);
+  assert.match(said.error.message, /^The connection to the computer was cut while this call ran\. The call may have run in part, and it was not run again\. The next call goes on once the connection is back\. Check what was done before you run it again\.$/);
   machine.hold = undefined;
   assert.match((await client.call(...STAT)).error.message, /is not back yet$/, "a call outside the run's tool calls answers at once");
   const waiting = [call(...STAT), call("exec.run", { argv: ["date"], timeoutMs: 1_234 })];
@@ -220,7 +220,7 @@ test("never back: given up at the end of its time, deleted, then a new one; the 
   machine.cut();
   const first = await call(...STAT);
   assert.equal(first.ok, false);
-  assert.match(first.error.message, /lost before this call ran, so it did not run: its connection was cut and did not come back within/, "a call never sent says so");
+  assert.match(first.error.message, /lost before this call ran\. It did not run\. Why: its connection was cut and did not come back within/, "a call never sent says so");
   pass(60_000);
   await until(() => seen.released.length === 1);
   assert.deepEqual([seen.created, seen.released], [["c1"], ["c1"]], "deleted at once, before any new one is made");
@@ -659,7 +659,7 @@ test("a desktop that never comes back: said plainly, charged up to its last answ
   assert.equal((await call(...SHOT)).ok, true);
   pass(5_000);
   machine.cut();
-  for (let n = 0; n < 4; n++) assert.match((await call(...SHOT)).error.message, /lost before this call ran, so it did not run: its connection was cut and did not come back within .* Its windows and logins are gone with it, and no new one starts in this run\. Files written in it since the run's folder was last saved may be missing\.$/);
+  for (let n = 0; n < 4; n++) assert.match((await call(...SHOT)).error.message, /lost before this call ran\. It did not run\. Why: its connection was cut and did not come back within .* Its windows and logins are gone with it, and no new one starts in this run\. Files written in it since the run's folder was last saved may be missing\.$/);
   await until(() => seen.released.length === 1);
   pass(60_000);
   await answer.settle();
@@ -761,7 +761,9 @@ test("a phone's connection that dies: a tap on its way is never sent again and m
   const cut = call(...TAP);
   await until(() => taps(seen) === 1);
   machine.cut();
-  assert.match((await cut).error.message, /may have run in part, and it was not run again\..*It is not known whether it happened: look at the screen again first\.$/);
+  const cutTap = (await cut).error.message;
+  assert.match(cutTap, /^The connection to the computer was cut while this call ran\. The call may have run in part, and it was not run again\..*It is not known whether it happened: look at the screen again first\.$/);
+  assert.doesNotMatch(cutTap, /try again/i, "a tap that may have landed is never told to be tried again");
   machine.hold = undefined;
   const waiting = [call(...SHOT), call(...TAP)];
   await pause(60);
