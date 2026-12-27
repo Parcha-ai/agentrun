@@ -30,6 +30,8 @@ import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { checkedOf, landWorkflows, promoteChecked, readmeOf, startAt } from "./learned-workflow-seed-support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { learningAt, mergesOf, overStore } from "./learn-support.mjs";
+import * as repickPages from "../dist/learn/repick.js";
+import { repickSiteOf } from "../dist/learn/check.js";
 
 /** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
 const CALLER = "token:default";
@@ -538,8 +540,6 @@ test("the compact re-pick: the answer reads the fast extract's facts and its dra
 // pass 2, only after a quote miss, its clone reading the page too, told the page is untrusted data, offered no tool but
 // its submit, its state cut to the owner's cap (the quote check after it still reads the whole page), each request held
 // to the run's one cap at its worst case.
-const repickPages = await import("../dist/learn/repick.js");
-const { repickSiteOf } = await import("../dist/learn/check.js");
 const ANSWER_FROM_QUESTION = "Answer the question, quoting the page; a draft that is not null failed the quote check.";
 const questionRepickFlow = { ...citedFlow, root: { node: "chain", steps: [
   { node: "loop", label: "repick", maxIters: 2, until: { predicate: "not", of: QUOTES_MISSING }, body: { node: "decide", label: "answer", instructions: ANSWER_FROM_QUESTION, state: { question: "{question}", draft: "{answer?}" }, out: "Answer", as: "answer" } },

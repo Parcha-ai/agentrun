@@ -25,6 +25,10 @@ import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { landWorkflows, putPromotions, readmeOf, startAt } from "./learned-workflow-seed-support.mjs";
 import { hookServer } from "./trigger-support.mjs";
+import { CORRECTED_HOLD } from "../dist/runner/promotion.js";
+import { runLearningEnd } from "../dist/store-reads/learning.js";
+import { wordsOf, said } from "../dist/learning-words.js";
+import { correctionAppliesOf } from "../dist/runner/learning-end.js";
 
 /** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
 const CALLER = "token:default";
@@ -748,10 +752,6 @@ test("AQ-20: a correction merged while a promoted workflow serves: the next run 
 // the revised digest serves only once its own replay check passes. A correction merged before the promotion was there
 // when the workflow was checked: it holds nothing. The person who corrected is told whether it applies now, after a
 // revise, or waits.
-const { CORRECTED_HOLD } = await import("../dist/runner/promotion.js");
-const { runLearningEnd } = await import("../dist/store-reads/learning.js");
-const { wordsOf, said } = await import("../dist/learning-words.js");
-const { correctionAppliesOf } = await import("../dist/runner/learning-end.js");
 
 const REVISE_ASK = "One more turn: revise your learned workflow `answer`";
 /** The revision the faux model drafts when a revise is asked: its node told to answer exactly, on the agent's model (an

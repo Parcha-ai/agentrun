@@ -14,6 +14,7 @@ import { PgConnection } from "../dist/store/postgres/connection.js";
 import { Connection } from "../dist/store/sqlite/connection.js";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 import { onPostgres, raw } from "./store-target.mjs";
+import * as authorityStore from "../dist/source-sync/store.js";
 
 const agent = "fixture-agent";
 const registry = `source-sync.agent.${agent}`;
@@ -289,7 +290,6 @@ test("checkpoint acknowledgement public transitions check a whole batch before w
   unchanged(later);
 });
 
-const authorityStore = await import("../dist/source-sync/store.js");
 const directSource = { runtime: "codex", machine_id: "fixture-machine", project: "/fixture/project", selector: { kind: "project" } };
 
 test("registry transition table refuses an invalid grant except raw turn-off", async t => {

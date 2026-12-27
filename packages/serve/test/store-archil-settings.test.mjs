@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { storeOn } from "./store-helpers.mjs";
+import { ARCHIL_S3_URLS, ArchilSettingsEnvInvalid, archilPlacement, archilSettingsFromEnv } from "../dist/archil-settings.js";
 
 const { ARCHIL_SETTINGS_KEY, clearArchilSettings, inArchilMode, loadArchilSettings, saveArchilSettings } = await import("../dist/archil-settings.js");
 
@@ -45,7 +46,6 @@ test("a row that is not the expected shape reads as Mode 1 (never a half-configu
 
 // The same settings from the server's environment (ARCHIL_SETTINGS_ENV), for a server whose operator sets them where it is
 // started: the region and S3 URL both or neither, each value by the PUT's own rule, and over a saved row while set.
-const { ArchilSettingsEnvInvalid, archilPlacement, archilSettingsFromEnv } = await import("../dist/archil-settings.js");
 const ENV = { AGENTRUN_ARCHIL_REGION: "aws-us-east-1", AGENTRUN_ARCHIL_S3_URL: "https://s3.env.example" };
 const PINNED = `ghcr.io/agentrun/exec@sha256:${"b".repeat(64)}`;
 
@@ -75,7 +75,6 @@ const KNOWN = {
   "aws-eu-west-1": "https://s3.green.eu-west-1.aws.prod.archil.com",
   "gcp-us-central1": "https://s3.blue.us-central1.gcp.prod.archil.com",
 };
-const { ARCHIL_S3_URLS } = await import("../dist/archil-settings.js");
 
 test("each region serve knows has its S3 URL, from its control plane's host", () => {
   assert.deepEqual(ARCHIL_S3_URLS, KNOWN);
