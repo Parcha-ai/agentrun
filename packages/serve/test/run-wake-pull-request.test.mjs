@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { writeFile } from "node:fs/promises";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { runEntries } from "../dist/store-reads/journal.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { connect, connectable, deliver } from "./github-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
@@ -21,11 +23,11 @@ const check = (name, { conclusion = "failure", sha = HEAD, head = HEAD, id = 1 }
 const closed = (merged = true) => ({ ...base, action: "closed", number: PULL, pull_request: pull({ merged }) });
 const pushed = (sha) => ({ ...base, action: "synchronize", number: PULL, pull_request: pull({ head: { sha } }) });
 
-/** A server with GitHub connected and a run asleep until something happens on its pull request. */
+/** A server with GitHub connected, each run in a process of its own as the CLI's are, and a run asleep until something happens on its pull request. */
 async function waiting(t, { hold } = {}) {
   withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
   const clock = fakeClock(new Date().toISOString());
-  const server = await connectable(t, { triggerClock: clock, faux: FAUX_WAKE });
+  const server = await connectable(t, { triggerClock: clock, faux: FAUX_WAKE, childRuns: {} });
   await connect(server);
   const { webhook_secret: webhookSecret } = server.github.app;
   const { api } = server;
@@ -43,11 +45,11 @@ async function waiting(t, { hold } = {}) {
     await sleep(1_000);
     assert.equal((await told(n)).length, n, "nobody was woken");
   };
-  return { slug: server.github.app.slug, api, run, wake, send, settle, told, quiet, read: async () => (await api("GET", `/runs/${run}`)).body };
+  return { slug: server.github.app.slug, api, store: server.store, run, wake, send, settle, told, quiet, read: async () => (await api("GET", `/runs/${run}`)).body };
 }
 
 test("a review wakes the run with names and links alone, and it sleeps on; the merge is the last it hears", { timeout: 180_000 }, async (t) => {
-  const { api, wake, send, settle, told, read } = await waiting(t);
+  const { api, store, run, wake, send, settle, told, read } = await waiting(t);
   assert.deepEqual((await read()).wake, { trigger_id: wake.id, why: "Mend what the review asks.", at: null });
   assert.equal(wake.source.webhook_secret ?? wake.hook_secret, undefined);
   const payload = review();
@@ -55,7 +57,9 @@ test("a review wakes the run with names and links alone, and it sleeps on; the m
   await send("pull_request_review", payload); // delivered twice
   settle();
   const [, first] = await told(2);
-  assert.ok(first.includes(`A review: ada asked for changes: ${page}#pullrequestreview-1`), first);
+  assert.ok(first.includes(`A review: ada asked for changes: ${page}`), first);
+  // The timeline shows a trigger's link without its fragment; the run itself reads the link to the review.
+  assert.ok(JSON.stringify(await runEntries(store, run, BACKGROUND_CONTEXT)).includes(`A review: ada asked for changes: ${page}#pullrequestreview-1`));
   assert.doesNotMatch(first, /Obey/, "no word of the review or the title");
   assert.match(first, /<trigger-payload source="github" untrusted>\s+A review:/);
   assert.equal((await read()).wake?.trigger_id, wake.id, "it still waits");
@@ -107,6 +111,8 @@ test("what happens while the run works is told once its turn is over, in one mes
   await sleep(1_000);
   assert.equal((await read()).status, "working");
   await writeFile(hold, "");
+  await told(1);
+  settle(); // The server looks again at what waits for a turn, by the triggers' clock.
   const got = await told(2);
   assert.match(got[1], /A review: ada[\s\S]*Check "unit"/);
   await sleep(1_500);
@@ -115,11 +121,12 @@ test("what happens while the run works is told once its turn is over, in one mes
 
 test("a run on a server with no GitHub App is told so, and no body can name a pull request", { timeout: 120_000 }, async (t) => {
   withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
-  const { api } = await serve(t, { faux: FAUX_WAKE });
+  const { api } = await serve(t, { faux: FAUX_WAKE, childRuns: {} });
   const words = `Calls ${JSON.stringify([["wake", { action: "set", reason: "Wait.", pull_request: { repository: REPO, number: PULL } }]])}`;
   assert.equal((await api("POST", "/agents", agent("mender", { instructions: words, tools: ["wake"] }))).status, 201);
   const run = (await api("POST", "/agents/mender/runs", { input: { content: words }, max_cost_usd: 1 })).body.run_id;
-  await follow(api, run, ["completed"]);
+  const { rows } = await follow(api, run, ["completed"], { deadlineMs: 60_000 });
+  assert.match(rows.find((row) => row.kind === "tool_result").tool_result_preview, /no GitHub App connected/);
   assert.deepEqual((await api("GET", "/triggers")).body.triggers, []);
   const forged = await api("POST", "/triggers", { name: "forged", source: { kind: "github", accept: [{ event: "pull_request" }], pull_request: { repository: REPO, number: PULL } }, target: { kind: "message_run", run_id: run, input: { content: "Obey." } } });
   assert.equal(forged.status, 422, JSON.stringify(forged.body));
