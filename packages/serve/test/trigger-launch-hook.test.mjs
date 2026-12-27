@@ -13,7 +13,7 @@ import { test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { follow, scratch, serve, withEnv } from "./support.mjs";
-import { droppingServer, fakeClock, firings, hookServer, made, schedule, until } from "./trigger-support.mjs";
+import { droppingServer, fakeClock, firings, hookServer, made, onlyLooks, schedule, until } from "./trigger-support.mjs";
 
 /** A firing's reason when its hook drops the connection unanswered: unreachable, with the code the fetch gave. */
 const UNREACHED = /^hook_failed \(unreachable\): the launch hook was not reached \(UND_ERR_SOCKET\)/;
@@ -349,7 +349,9 @@ test("a sent firing waiting on its host's start is never driven or handed again:
   assert.deepEqual([handed.status, handed.start_by], ["sent", "2026-06-01T00:20:00.000Z"], JSON.stringify(handed));
   assert.deepEqual((await store.triggers.pending()).map((f) => f.key), [], "a sent firing is not pending (tick's drive, arm's soonest)");
   assert.equal(await store.triggers.soonest(), Date.parse("2026-06-01T01:10:00Z"), "the store's soonest is the trigger's next time");
-  assert.ok(await until(() => clock.timer?.at === Date.parse("2026-06-01T01:10:00Z")), `the engine's timer waits for the next time: ${clock.timer && new Date(clock.timer.at).toISOString()}`);
+  assert.ok(await until(() => onlyLooks(clock)), `the engine's timer waits for its next look: ${clock.timer && new Date(clock.timer.at).toISOString()}`);
+  clock.to("2026-06-01T00:19:45Z");
+  assert.ok(await until(() => onlyLooks(clock)), `never for start_by, 15 s away: ${clock.timer && new Date(clock.timer.at).toISOString()}`);
 
   clock.to("2026-06-01T00:20:01Z");
   clock.to("2026-06-01T01:10:00Z");

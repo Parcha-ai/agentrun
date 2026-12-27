@@ -13,7 +13,7 @@ import { withHeldFiles } from "../dist/runs-over-store.js";
 import { FiringMoved, StoreConstraint, StoreLaunchMissing } from "../dist/store/store.js";
 import { BEHIND_OPENER, conversationState, firingKey, Triggers } from "../dist/triggers.js";
 import { storeOn } from "./store-helpers.mjs";
-import { fakeClock } from "./trigger-support.mjs";
+import { fakeClock, onlyLooks } from "./trigger-support.mjs";
 
 /** A promise and its settle functions, for a dependency the test holds open. */
 function held() {
@@ -333,7 +333,8 @@ test("a trigger whose cron line, zone or every_s no longer reads, or whose sourc
   }
   assert.equal((await second.triggers.get(stepless.id)).disabled.detail, "every_s 0 is not 60 to 31622400 seconds");
   assert.deepEqual(said.filter((s) => s.condition === "trigger_source_unreadable").map((s) => s.trigger).sort(), [zoned.id, later.id, stepless.id].sort());
-  await until(() => second.clock.timer?.at === Date.parse("2026-06-01T00:10:00Z"), "armed for the good one's next time alone");
+  assert.equal(await second.store.triggers.soonest(), Date.parse("2026-06-01T00:10:00Z"), "the good one's next time alone");
+  await until(() => onlyLooks(second.clock), "nothing to do before its next look");
   assert.equal((await second.store.triggers.get(zoned.id)).disabled.reason, "source_unreadable", "written down");
   // On again with no new source is refused by field; with one it goes on.
   await assert.rejects(second.triggers.update(zoned.id, { enabled: true }), (error) => error.code === "input_invalid");
@@ -1054,7 +1055,8 @@ function countedReads(on) {
 }
 
 /** Two servers (engines) on one store, over one launch hook host: `later(ms)` moves the store's clock and the second
- *  server's, never the first's, whose start is the one held. `took` answers the host's POST `n` with no run. */
+ *  server's, never the first's, whose start is the one held, and fires no timer: the second server's own look at the due
+ *  firings is trigger-servers.test.mjs's. `took` answers the host's POST `n` with no run. */
 async function twoServers(t, trigger) {
   const on = await shared(t, "2026-06-01T00:00:00Z");
   const host = await heldHost(t);
@@ -1074,7 +1076,7 @@ async function twoServers(t, trigger) {
   };
   const due = (event) => timedOut(one.triggers, store, host, id, event);
   const start = (server, key, runId, write = hostRun(store, key, runId)) => server.triggers.handedStart({ trigger_id: id, firing_id: key }, "a", write);
-  const later = (ms) => two.clock.to(new Date(two.clock.now() + ms).toISOString());
+  const later = (ms) => void (two.clock.t += ms);
   const refusedWith = (start) => start.then((ran) => assert.fail(`started ${JSON.stringify(ran)}`), (error) => (notDue(/./)(error), error.message));
   return { on, host, store, one, two, id, sent, due, start, later, refusedWith };
 }
@@ -1666,12 +1668,17 @@ test("a firing claimed before its agent's archive starts no run after it: one wa
 test("a PATCH that moves a schedule's time fires it at the new time and not the old: its timer is read armed for the new time first, the clock then passes the old time with nothing fired, and the new time fires it once", async (t) => {
   const { clock, triggers } = await engine(t, {});
   const made = await triggers.create(body({ at: "2026-06-01T00:05:00Z" }));
+  // Within a look of the time, so the timer is armed for it.
+  clock.to("2026-06-01T00:04:45Z");
   await until(() => clock.timer?.at === Date.parse("2026-06-01T00:05:00Z"), "armed for the created time");
   await triggers.update(made.id, { source: { kind: "schedule", at: "2026-06-01T00:09:00Z" } });
   // The timer's own state, never the answer's race: the old time's timer is replaced by the new time's.
-  await until(() => clock.timer?.at === Date.parse("2026-06-01T00:09:00Z"), "armed for the PATCH's time");
+  await until(() => onlyLooks(clock), "no longer armed for the old time");
   clock.to("2026-06-01T00:06:00Z");
+  await until(() => onlyLooks(clock), "looked, past the old time");
   assert.equal((await triggers.firings(made.id)).firings.length, 0, "past the old time, nothing fired");
+  clock.to("2026-06-01T00:08:45Z");
+  await until(() => clock.timer?.at === Date.parse("2026-06-01T00:09:00Z"), "armed for the PATCH's time");
   clock.to("2026-06-01T00:09:00Z");
   // A due row is written before the start is driven: wait for the run to start, not for a row to exist.
   await until(async () => (await triggers.firings(made.id)).firings.some((f) => f.status === "started"), "the PATCH's firing started");

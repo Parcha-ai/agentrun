@@ -6,6 +6,10 @@ import { createServer } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
 import { agent } from "./support.mjs";
 
+/** The longest a server's timer sleeps (triggers.ts LOOK_MS): with nothing nearer to do, it is armed for this. */
+export const LOOK_MS = 30_000;
+export const onlyLooks = (clock) => clock.timer?.at === clock.now() + LOOK_MS;
+
 /** The triggers' clock: `to(time)` moves it, and fires the one timer the engine holds once its time has come. */
 export function fakeClock(start) {
   const clock = {

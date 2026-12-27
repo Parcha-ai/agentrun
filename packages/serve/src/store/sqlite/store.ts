@@ -1626,7 +1626,13 @@ class SqliteStore implements Store, LeaseStore {
         return row && triggerOf(row);
       },
       list: async (agentId) => (await db.all<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE agent_id = ? ORDER BY name`, agentId)).map(triggerOf),
-      all: async () => (await db.all<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers ORDER BY created_at, id`)).map(triggerOf),
+      all: async (about) =>
+        (await db.all<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers${about === undefined ? "" : " WHERE target LIKE ?"} ORDER BY created_at, id`, ...(about === undefined ? [] : [`%${about}%`]))).map(triggerOf),
+      due: async (until, most, after) =>
+        (await db.all<TriggerRecord>(
+          `SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE enabled = 1 AND next_at <= ?${after ? " AND (next_at > ? OR (next_at = ? AND id > ?))" : ""} ORDER BY next_at, id LIMIT ?`,
+          until, ...(after ? [after.nextAt, after.nextAt, after.id] : []), most,
+        )).map(triggerOf),
       create: async (t, scopes = [], receipt) => {
         const at = now();
         const row = await db.transaction(async (tx) => {
@@ -1789,8 +1795,11 @@ class SqliteStore implements Store, LeaseStore {
           const row = await tx.get<FiringRecord>(`SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE trigger_id = ? AND key = ?`, triggerId, key);
           return { firing: firingOf(row!), paused };
         }),
-      pending: async () =>
-        (await db.all<FiringRecord>(`SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE status = 'due' OR (status = 'failed' AND (notified IS NULL OR notified = 0)) ORDER BY at, ${d.firingOrder}`)).map(firingOf),
+      pending: async (triggerId) =>
+        (await db.all<FiringRecord>(
+          `SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE ${triggerId === undefined ? "" : "trigger_id = ? AND "}(status = 'due' OR (status = 'failed' AND (notified IS NULL OR notified = 0))) ORDER BY at, ${d.firingOrder}`,
+          ...(triggerId === undefined ? [] : [triggerId]),
+        )).map(firingOf),
       message: async (firing, runId, command, bound, launchSealed) => {
         const sent = await db.transaction(async (tx) => {
           const { triggerId, key, conversation } = firing;

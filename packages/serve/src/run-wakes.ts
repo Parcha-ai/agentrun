@@ -26,8 +26,6 @@ export const WAKE_KEPT_PAST_MS = 86_400_000;
 /** How long after an event a run is woken with it, so that checks which end together, or a review and what follows it, are
  *  one message. */
 export const WAKE_SETTLE_MS = 30_000;
-/** With wakes on, the engine reads the store at least this often: a run's wake is written by its runner, another process. */
-export const WAKE_LOOK_MS = 30_000;
 
 /** The wake `target` is, or undefined for any other trigger's. */
 export function wakeOf(target: unknown): Wake | undefined {

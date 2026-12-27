@@ -907,6 +907,9 @@ run. One that stops or dies leaves the others serving.
   before it, go down to one server first: of two that each want the store alone, the second exits after its wait.
 - **A server that dies during a request** holds that request's `Idempotency-Key` for up to 30 s: a retry meanwhile is
   answered 409 `idempotency_in_progress`, and after that does the work.
+- **Triggers.** The servers tell each other nothing: each looks at the store at least every 30 s, so a schedule saved on a
+  server that then died is fired by another within 30 s of its time, once. A server drives at most 50 firings at once. The
+  rest stay `due`, no try counted, and go oldest first as others end, on whichever server has room.
 - **Paired computers.** Each is connected to one server, and the store says which, so the others show it online and start
   runs on it. When that server dies, the others show it offline within 15 s, unless it has connected to one of them.
 - **Connections.** Each server opens its own pools: count `AGENTRUN_STORE_POOL_SIZE` and a few more for each against the

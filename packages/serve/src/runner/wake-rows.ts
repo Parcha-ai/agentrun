@@ -1,7 +1,7 @@
 // The rows behind the wake tool: what a run may set on itself, written by its runner. The run and its agent are the
 // claim's own, never an argument, and a row of another run, or one a person made, is neither listed nor touched.
 // A set's row is named by the run and the call that made it, so a call run again after a crash finds its own row. No
-// server is told of the write: the trigger engine reads the store in time for the soonest wake there can be (WAKE_LOOK_MS).
+// server is told of the write: the trigger engine reads the store in time for the soonest wake there can be (triggers.ts LOOK_MS).
 import { createHash, randomBytes } from "node:crypto";
 import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 import { ApiError, type InputIssue } from "../errors.js";

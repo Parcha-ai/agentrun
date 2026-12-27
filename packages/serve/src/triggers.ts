@@ -44,7 +44,7 @@ import { RUN_DELETED } from "./store/trigger-firings.js";
 import { type Handed, handToHost, HookFailed, type HookFiring, type HookMessage, LAUNCH_HOOK_LATE_START_MS, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
 import { API_ONLY_ENV } from "./env-switch.js";
 import { MAX_EVERY_S } from "./trigger-schedule.js";
-import { OFF_BY_PERSON, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_LOOK_MS, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, wakeToldWith } from "./run-wakes.js";
+import { OFF_BY_PERSON, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, wakeToldWith } from "./run-wakes.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { GivenSecret } from "./trigger-signatures.js";
 import { ID, IDEMPOTENCY_TTL_S, isObject, type Json, unknownFields } from "./validate.js";
@@ -95,12 +95,18 @@ export const BACKOFF_MS = [5_000, 15_000, 60_000, 300_000] as const;
 const RETRYABLE = new Set(["rate_limited", "home_busy", "unavailable"]);
 /** How often the store is read for the waiting firings whose trigger has room again: one read for all of them. */
 export const WAIT_POLL_MS = 500;
+/** The longest a server's timer sleeps. Servers on one store tell each other nothing: each reads it at least this often, so
+ *  a time saved by a server that has gone since, or by a run's runner, is found by another. */
+export const LOOK_MS = 30_000;
+/** How many due triggers one read of the store takes: the rest are read next, soonest first. */
+const DUE_READ = 100;
+/** The most firings one server drives at once. The rest stay due in the store, no try of theirs counted, and are driven
+ *  oldest first as others end. */
+export const DRIVEN_AT_ONCE = 50;
 /** A nominal time the timer reaches later than this was missed: the server was down, or its timer late. */
 const LATE_MS = 60_000;
 /** The most missed times one row counts one by one; past it the schedule jumps to now. */
 const MISSED_COUNTED = 10_000;
-/** Node fires a longer timeout at once: a far next time is reached in steps of at most this. */
-const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 /** How long a firing stays in a server's hand (the store's Triggers.hold) when the server goes down with it: well past what
  *  a launch hook's answer, or the write of a run, takes. */
 const HOLD_MS = 2 * 60_000;
@@ -305,7 +311,7 @@ export const HOOKLESS = `This server serves the run API only (${API_ONLY_ENV}=1)
 const REAL_CLOCK: TriggerClock = {
   now: () => Date.now(),
   arm(fire, ms) {
-    const timer = setTimeout(fire, Math.min(ms, MAX_TIMEOUT_MS));
+    const timer = setTimeout(fire, ms);
     timer.unref();
     return { clear: () => clearTimeout(timer) };
   },
@@ -503,6 +509,12 @@ export class Triggers {
   /** Each run's wakes, told one message after another on this server (another server's wait on the run's turn in the
    *  store): the time between two is read, and the message written, with no other wake of the run in between. */
   private readonly waking = new Map<string, Promise<void>>();
+  /** The due firings that wait for a place among those this server drives (DRIVEN_AT_ONCE), oldest first, by key: the
+   *  trigger of each. */
+  private readonly line = new Map<string, string>();
+  /** Whether a tick is at work: it arms the timer once it is through, so nothing else does meanwhile, and no second one
+   *  reads the same rows beside it. */
+  private ticking = false;
   /** Whether a firing waits for its trigger's room (max_active_runs): the timer then reads the store every WAIT_POLL_MS. */
   private waiting = false;
   /** The triggers whose day-kept keys are at their cap, said once until they are under it again. */
@@ -811,7 +823,7 @@ export class Triggers {
         continue;
       }
       if (recorded.firing.status === "ignored") continue;
-      if (recorded.created) void this.inTurn(id, key);
+      if (recorded.created) this.lineUp(id, key);
       keys.push({ key });
     }
     // A board releases the microphone peak to accepted jobs only after a 202.
@@ -849,7 +861,7 @@ export class Triggers {
         throw error;
       }
       if (recorded.created && claim?.opener) await this.keptConversation(id, talk!.key);
-      if (recorded.created && !settled) void this.inTurn(id, key);
+      if (recorded.created && !settled) this.lineUp(id, key);
       if (!recorded.created && recorded.firing.status === "ignored") return { created: false, firing: { ok: "duplicate" } };
       const view = firingView(recorded.firing);
       const reaches = read?.state === "open" ? read.row!.runId : null;
@@ -866,9 +878,9 @@ export class Triggers {
     const { moved, closed } = attrs;
     const recorded = await this.record(trigger, { key, by: trigger.source.kind, nominalAt: Math.floor(now / 1000) * 1000, attrs, ...(moved ? { status: "ignored" as const, shown: false } : { status: "due" as const, payload: cut(payload) }) }, { room: !moved });
     if (moved) {
-      for (const firing of await this.store.triggers.pending()) {
+      for (const firing of await this.store.triggers.pending(id)) {
         const head = (firing.attrs as { head?: unknown } | null)?.head;
-        if (firing.triggerId === id && firing.status === "due" && head !== undefined && head !== moved) await this.store.triggers.settle(id, firing.key, { status: "skipped", reason: WAKE_MOVED });
+        if (firing.status === "due" && head !== undefined && head !== moved) await this.store.triggers.settle(id, firing.key, { status: "skipped", reason: WAKE_MOVED });
       }
       return recorded.created ? { created: true, firing: firingView(recorded.firing), settled: true } : { created: false, firing: { ok: "duplicate" } };
     }
@@ -1060,8 +1072,8 @@ export class Triggers {
 
   /** Trigger `id`'s firings still due, skipped as `reason` says. */
   private async dropDue(id: string, reason: string): Promise<void> {
-    for (const firing of await this.store.triggers.pending()) {
-      if (firing.triggerId === id && firing.status === "due") await this.store.triggers.settle(id, firing.key, { status: "skipped", reason });
+    for (const firing of await this.store.triggers.pending(id)) {
+      if (firing.status === "due") await this.store.triggers.settle(id, firing.key, { status: "skipped", reason });
     }
   }
 
@@ -1077,7 +1089,7 @@ export class Triggers {
 
   /** The wakes of run `runId`, deleted with it: the removed ones too, whose reasons are the run's own words. */
   async forgetWakes(runId: string): Promise<void> {
-    for (const trigger of await this.all()) if (wakeOf(trigger.target) && (trigger.target as { run_id: string }).run_id === runId) await this.store.triggers.remove(trigger.id);
+    for (const trigger of await this.all(runId)) if (wakeOf(trigger.target) && (trigger.target as { run_id: string }).run_id === runId) await this.store.triggers.remove(trigger.id);
   }
 
   /** forgetWakes, at the start, for each run that went while no server saw to its wakes. */
@@ -1157,36 +1169,40 @@ export class Triggers {
 
   // ---- the timer and the firings --------------------------------------------------------------------------------------
 
-  /** Every enabled trigger whose next time has come: its firings recorded and its next time moved on, in one write each;
-   *  then each failure's trigger.failed queued that is not yet, each due firing whose time has come driven, each waiting
-   *  firing whose trigger has room again driven (one read for all of them), and the timer armed again. */
+  /** The enabled triggers whose next time has come, soonest first, DUE_READ of them (the timer comes straight back for
+   *  the rest): each one's firings recorded and its next time moved on, in one write each; then each failure's
+   *  trigger.failed queued that is not yet, each due firing whose time has come driven, each waiting firing whose trigger
+   *  has room again driven (one read for all of them), and the timer armed again. */
   private async tick(): Promise<void> {
     this.timer = undefined;
-    if (this.closed) return;
+    if (this.closed || this.ticking) return;
     const now = this.clock.now();
+    this.ticking = true;
     try {
-      const all = await this.all();
-      const asleep = this.asleep(all);
-      const due = all.filter((t) => t.enabled && t.nextAt !== null && t.nextAt <= now && !asleep.has(t.id));
+      const due = await this.dueBy(now, DUE_READ);
       // One whose source no longer reads is turned off alone, so it neither stalls the others nor reads as a failure.
       const unreadable = due.filter((t) => this.problem(t.source));
       await this.offUnreadable(unreadable, now);
       for (const trigger of due) if (!unreadable.includes(trigger)) await this.advance(trigger, now);
       // One its host's start is writing is that start's until it ends, as in arm (startHold arms again if it wrote no run).
-      for (const firing of await this.store.triggers.pending()) {
+      const pending = await this.store.triggers.pending();
+      const asleep = await this.asleep(pending);
+      for (const firing of pending) {
         if (asleep.has(firing.triggerId)) continue;
         const { state } = firing;
         if (state.kind === "failed") await this.notifyFailed(firing.triggerId, firing.key);
-        else if (state.kind === "due" && state.waitsOn === null && !this.driving.has(firing.key) && !this.starting.has(firing.key) && (state.retryAt === null || state.retryAt <= now)) void this.inTurn(firing.triggerId, firing.key);
+        else if (state.kind === "due" && state.waitsOn === null && (state.retryAt === null || state.retryAt <= now)) this.lineUp(firing.triggerId, firing.key);
       }
       const waiting = (await this.store.triggers.waiting(now)).filter((f) => !asleep.has(f.triggerId));
       this.waiting = waiting.length > 0;
-      for (const firing of waiting) if (firing.free && !this.driving.has(firing.key) && !this.starting.has(firing.key)) void this.inTurn(firing.triggerId, firing.key);
+      for (const firing of waiting) if (firing.free) this.lineUp(firing.triggerId, firing.key);
     } catch (error) {
       // The store did not answer: the timer tries again after the backoff table's first wait.
       this.deps.say({ condition: "triggers_unreadable", error: String((error as Error)?.message ?? error), level: "error" });
       if (!this.closed) this.timer = this.clock.arm(() => void this.tick(), BACKOFF_MS[0]);
       return;
+    } finally {
+      this.ticking = false;
     }
     await this.arm();
   }
@@ -1240,18 +1256,38 @@ export class Triggers {
     };
   }
 
-  /** `key`'s firing driven after every firing of its trigger asked before it. */
+  /** `key`'s firing driven once this server has a place for it (DRIVEN_AT_ONCE), unless it is in hand already. */
+  private lineUp(triggerId: string, key: string): void {
+    if (!this.driving.has(key)) this.line.set(key, triggerId);
+    this.next();
+  }
+
+  /** The firings in line driven, oldest first, while there is a place. One whose trigger is driving another keeps its
+   *  place in the line, for it would only wait its turn. */
+  private next(): void {
+    for (const [key, triggerId] of this.line) {
+      if (this.closed || this.driving.size >= DRIVEN_AT_ONCE) return;
+      if (this.turns.has(triggerId)) continue;
+      this.line.delete(key);
+      if (!this.starting.has(key)) void this.inTurn(triggerId, key);
+    }
+  }
+
+  /** `key`'s firing driven after every firing of its trigger asked before it: at once, whatever is in line (a person's run
+   *  now, which is answered with what came of it). */
   private inTurn(triggerId: string, key: string): Promise<void> {
     const known = this.driving.get(key);
     if (known) return known;
     const turn = (this.turns.get(triggerId) ?? Promise.resolve()).then(() => outsideWorkspace(() => this.drive(triggerId, key)));
+    this.line.delete(key);
     this.turns.set(triggerId, turn);
     this.driving.set(key, turn);
     void turn.finally(() => {
       this.driving.delete(key);
       if (this.turns.get(triggerId) === turn) this.turns.delete(triggerId);
-      // A firing still due after its turn (a retry) is armed for again.
-      void this.arm();
+      this.next();
+      // A firing still due after its turn (a retry) is armed for again, once the line is through: the timer reads them all.
+      if (this.line.size === 0) void this.arm();
     });
     return turn;
   }
@@ -1263,7 +1299,8 @@ export class Triggers {
       await this.store.triggers.update(t.id, { enabled: false, nextAt: null, disabled: { at: iso(now), reason: "source_unreadable", detail } });
       this.deps.say({ condition: "trigger_source_unreadable", trigger: t.id, error: detail, level: "warn" });
     }
-    await this.offThere(triggers);
+    // Beside the tick, which holds the timer (ticking): a slow sender never holds the other triggers.
+    void this.offThere(triggers);
   }
 
   /** Records `trigger`'s firings up to now and moves its next time on from the last nominal one, in one write. Of the
@@ -1308,7 +1345,7 @@ export class Triggers {
     const firings: NewFiring[] = [];
     if (missed > 0) firings.push({ key: firingKey(by, trigger.id, `missed\n${second(first)}`), by, nominalAt: first, status: "missed", count: missed, reason: `The server was down or its timer late: ${missed === 1 && !capped ? "this time was" : `${missed}${capped ? " or more" : ""} times from this one were`} not fired.` });
     // A full trigger skips its time, never queues a 21st.
-    const full = (await this.store.triggers.pending()).filter((f) => f.triggerId === trigger.id && f.status === "due").length >= DUE_KEPT;
+    const full = (await this.store.triggers.pending(trigger.id)).filter((f) => f.status === "due").length >= DUE_KEPT;
     if (fires) firings.push({ key: firingKey(by, trigger.id, second(last)), by, nominalAt: last, ...(full ? { status: "skipped" as const, reason: `${DUE_KEPT} earlier firings are still waiting to reach the run.` } : { status: "due" as const }), ...(late > LATE_MS ? { catchUp: true } : {}) });
     const taken = await this.store.triggers.record(trigger.id, firings, { patch: { nextAt: next, ...(next === null ? { enabled: false } : {}) }, ifNextAt: first });
     if (taken) await this.prune(trigger);
@@ -1433,7 +1470,7 @@ export class Triggers {
           else if (refused) await this.record(current, { key, by, nominalAt: at, status: "ignored", shown: false, ...attrs });
           else {
             const recorded = await this.record(current, { key, by, nominalAt: at, status: "due", payload: keptPayload(this.adapters, current, event.text), ...attrs }, { room: true });
-            if (recorded.created) void this.inTurn(trigger.id, key);
+            if (recorded.created) this.lineUp(trigger.id, key);
           }
         } catch (error) {
           // Full (DUE_KEPT firings still due): this event and those after it wait for the next poll, the cursor before it.
@@ -1491,6 +1528,8 @@ export class Triggers {
       const prior = await this.deps.runOf(key);
       if (this.closed) return;
       if (prior) return void (await this.started(triggerId, key, prior.run_id));
+      // Another server's try of it failed while it stood in line here: its next try is not yet.
+      if (firing.retryAt !== null && firing.retryAt > this.clock.now()) return;
       const trigger = await this.find(triggerId);
       if (!trigger) return;
       // Its agent archived since the firing was recorded (a firing waiting on its cap, or due on a retry): skipped, never a
@@ -1655,8 +1694,8 @@ export class Triggers {
   private async wakeRun(runId: string, key: string): Promise<void> {
     if (this.closed) return;
     const now = this.clock.now();
-    const rows = new Map((await this.all()).filter((t) => wakeOf(t.target) && (t.target as { run_id: string }).run_id === runId).map((t) => [t.id, t]));
-    const all = (await this.store.triggers.pending()).filter((f) => f.status === "due" && rows.has(f.triggerId)).sort((a, b) => a.nominalAt - b.nominalAt || (a.key < b.key ? -1 : 1));
+    const rows = new Map((await this.all(runId)).filter((t) => wakeOf(t.target) && (t.target as { run_id: string }).run_id === runId).map((t) => [t.id, t]));
+    const all = (await Promise.all([...rows.keys()].map((id) => this.store.triggers.pending(id)))).flat().filter((f) => f.status === "due").sort((a, b) => a.nominalAt - b.nominalAt || (a.key < b.key ? -1 : 1));
     // Told with another wake while it waited its turn, or put off with one.
     const own = all.find((f) => f.key === key);
     if (!own || (own.retryAt !== null && own.retryAt > now)) return;
@@ -1824,7 +1863,7 @@ export class Triggers {
       return { waitsOn: on, reason: noRoom(active, trigger.maxActiveRuns) };
     }
     if (this.adapter(trigger.source)?.concurrent?.(trigger.source)) return undefined;
-    const earlier = (await this.store.triggers.pending()).some((f) => f.triggerId === trigger.id && f.status === "due" && f.key !== firing.key && f.at < firing.at);
+    const earlier = (await this.store.triggers.pending(trigger.id)).some((f) => f.status === "due" && f.key !== firing.key && f.at < firing.at);
     if (earlier) return { skipped: "An earlier firing is still waiting to start its run." };
     if (mid.length) return { skipped: `The firing ${mid[0]} is being handed to the launch hook's host, or started by it.` };
     const held = await this.store.triggers.held(trigger.id, now);
@@ -2365,49 +2404,55 @@ export class Triggers {
   }
 
   /** The timer, at the soonest next time of an enabled trigger or next try of a due firing not being driven; a failure
-   *  whose trigger.failed is not queued yet is tried again after the table's first wait. */
+   *  whose trigger.failed is not queued yet is tried again after the table's first wait. Never later than LOOK_MS. */
   private async arm(): Promise<void> {
+    if (this.ticking) return;
     const turn = ++this.arming;
     let soonest = Infinity;
     try {
       soonest = (await this.store.triggers.soonest()) ?? Infinity;
-      let pending = await this.store.triggers.pending();
-      // A server that wakes no run arms for none of the wakes it holds, read only when one may be what is soonest.
-      if (!this.deps.wakes && (soonest <= this.clock.now() || pending.length > 0)) {
-        const all = await this.all();
-        const asleep = this.asleep(all);
-        if (asleep.size > 0) {
-          soonest = Math.min(Infinity, ...all.flatMap((t) => (t.enabled && t.nextAt !== null && !asleep.has(t.id) ? [t.nextAt] : [])));
-          pending = pending.filter((f) => !asleep.has(f.triggerId));
-        }
-      }
+      // On a server that wakes no run, what has come may be a wake it leaves.
+      if (!this.deps.wakes && soonest <= this.clock.now()) soonest = (await this.dueBy(DATE_MAX_MS, 1))[0]?.nextAt ?? Infinity;
+      const pending = await this.store.triggers.pending();
+      const asleep = await this.asleep(pending);
       for (const f of pending) {
+        if (asleep.has(f.triggerId)) continue;
         const { state } = f;
         if (state.kind === "failed") soonest = Math.min(soonest, this.clock.now() + BACKOFF_MS[0]);
         // A due firing not being driven: at its next try; one with none (its last write did not land, so it holds no retry
         // time) after the table's first wait, never left with no time to drive it. A waiting one is the poll's.
         // One its host's start is writing is that start's until it ends (startHold arms again then).
-        else if (state.kind === "due" && !this.driving.has(f.key) && !this.starting.has(f.key) && state.waitsOn === null) soonest = Math.min(soonest, state.retryAt ?? this.clock.now() + BACKOFF_MS[0]);
+        else if (state.kind === "due" && !this.driving.has(f.key) && !this.line.has(f.key) && !this.starting.has(f.key) && state.waitsOn === null) soonest = Math.min(soonest, state.retryAt ?? this.clock.now() + BACKOFF_MS[0]);
       }
     } catch {
       soonest = this.clock.now() + BACKOFF_MS[0];
     }
     if (this.waiting) soonest = Math.min(soonest, this.clock.now() + WAIT_POLL_MS);
-    // A wake is written by its run's runner, which tells no server: read again in time for the soonest one there can be.
-    if (this.deps.wakes) soonest = Math.min(soonest, this.clock.now() + WAKE_LOOK_MS);
-    if (turn !== this.arming || this.closed) return;
+    soonest = Math.min(soonest, this.clock.now() + LOOK_MS);
+    if (turn !== this.arming || this.ticking || this.closed) return;
     this.timer?.clear();
-    this.timer = soonest === Infinity ? undefined : this.clock.arm(() => void this.tick(), Math.max(0, soonest - this.clock.now()));
+    this.timer = this.clock.arm(() => void this.tick(), Math.max(0, soonest - this.clock.now()));
   }
 
-  /** The wakes among `all`, on a server that wakes no run (TriggerDeps.wakes): it leaves them, and their firings, as they
-   *  are. None on one that does. */
-  private asleep(all: readonly Trigger[]): ReadonlySet<string> {
-    return this.deps.wakes ? new Set() : new Set(all.filter((t) => wakeOf(t.target)).map((t) => t.id));
+  /** The enabled triggers whose next time is at or before `until`, soonest first, at most `most`. A server that wakes no
+   *  run (TriggerDeps.wakes) reads past the wakes among them: it leaves them, and their firings, as they are. */
+  private async dueBy(until: number, most: number): Promise<Trigger[]> {
+    const due: Trigger[] = [];
+    for (let after: TriggerRow | undefined; ; ) {
+      const read = await this.store.triggers.due(until, most, after);
+      due.push(...read.filter((row) => this.deps.wakes || !wakeOf(row.target)).map(asTrigger));
+      if (due.length >= most || read.length < most) return due.slice(0, most);
+      after = read.at(-1);
+    }
   }
 
-  private async all(): Promise<Trigger[]> {
-    return (await this.store.triggers.all()).map(asTrigger);
+  /** The wakes `firings` may be of, on a server that wakes no run. None on one that does. */
+  private async asleep(firings: readonly FiringRow[]): Promise<ReadonlySet<string>> {
+    return this.deps.wakes || firings.length === 0 ? new Set() : new Set((await this.all('"wake"')).filter((t) => wakeOf(t.target)).map((t) => t.id));
+  }
+
+  private async all(about?: string): Promise<Trigger[]> {
+    return (await this.store.triggers.all(about)).map(asTrigger);
   }
 
   private async need(id: string, onAgent?: string): Promise<Trigger> {
