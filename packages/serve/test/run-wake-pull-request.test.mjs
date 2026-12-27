@@ -38,10 +38,13 @@ async function waiting(t, { hold } = {}) {
   const wake = await until(async () => (await api("GET", "/triggers")).body.triggers.find((one) => one.target.run_id === run), 30_000, "the wake is set");
   if (!hold) await follow(api, run, ["completed"], { deadlineMs: 60_000 });
   const send = async (event, payload) => (await deliver(server.baseUrl, webhookSecret, event, payload)).body;
-  const settle = () => clock.to(new Date(clock.now() + 31_000).toISOString());
+  const settle = async () => {
+    await until(() => clock.timer !== null, 30_000, "the timer is armed"); // A look under way would miss it.
+    clock.to(new Date(clock.now() + 31_000).toISOString());
+  };
   const told = async (n) => (await follow(api, run, ["completed"], { deadlineMs: 60_000, done: (all) => all.filter(isMessageRow).length >= n })).rows.filter(isMessageRow).map((row) => row.text ?? row.summary);
   const quiet = async (n) => {
-    settle();
+    await settle();
     await sleep(1_000);
     assert.equal((await told(n)).length, n, "nobody was woken");
   };
@@ -55,7 +58,7 @@ test("a review wakes the run with names and links alone, and it sleeps on; the m
   const payload = review();
   assert.equal((await send("pull_request_review", payload)).firings.length, 1);
   await send("pull_request_review", payload); // delivered twice
-  settle();
+  await settle();
   const [, first] = await told(2);
   assert.ok(first.includes(`A review: ada asked for changes: ${page}`), first);
   // The timeline shows a trigger's link without its fragment; the run itself reads the link to the review.
@@ -64,7 +67,7 @@ test("a review wakes the run with names and links alone, and it sleeps on; the m
   assert.match(first, /<trigger-payload source="github" untrusted>\s+A review:/);
   assert.equal((await read()).wake?.trigger_id, wake.id, "it still waits");
   await send("pull_request", closed());
-  settle();
+  await settle();
   const [, , last] = await told(3);
   assert.ok(last.includes(`The pull request was merged: ${page}`), last);
   assert.equal((await read()).wake, undefined);
@@ -75,7 +78,7 @@ test("a review wakes the run with names and links alone, and it sleeps on; the m
 test("checks that fail together are one message, naming each", { timeout: 120_000 }, async (t) => {
   const { send, settle, told, quiet } = await waiting(t);
   for (const [i, name] of ["unit", "lint", "types"].entries()) await send("check_run", check(name, { id: i + 1 }));
-  settle();
+  await settle();
   const got = await told(2);
   for (const name of ["unit", "lint", "types"]) assert.ok(got[1].includes(`Check "${name}" ended failure on commit ${HEAD.slice(0, 12)}`), got[1]);
   await quiet(2);
@@ -107,12 +110,12 @@ test("what happens while the run works is told once its turn is over, in one mes
   const { send, settle, told, read } = await waiting(t, { hold });
   await send("pull_request_review", review());
   await send("check_run", check("unit"));
-  settle();
+  await settle();
   await sleep(1_000);
   assert.equal((await read()).status, "working");
   await writeFile(hold, "");
   await told(1);
-  settle(); // The server looks again at what waits for a turn, by the triggers' clock.
+  await settle(); // The server looks again at what waits for a turn, by the triggers' clock.
   const got = await told(2);
   // Both came within one second: which stands first is not said.
   assert.match(got[1], /^A review: ada asked for changes/m);
