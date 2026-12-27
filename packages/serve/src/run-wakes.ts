@@ -110,5 +110,7 @@ export const REMOVED_BY_PERSON = "removed_by_person";
 export const OFF_BY_PERSON = "turned_off_by_person";
 /** `disabled.reason`, or undefined. */
 export const offReason = (disabled: unknown): unknown => (isObject(disabled) ? disabled.reason : undefined);
+/** When the ended wake `row` ended, in ms: as it was put off, or, for one whose last time came, as that was written. */
+export const wakeEndedAt = (row: { readonly disabled?: unknown; readonly updatedAt: number }): number => (isObject(row.disabled) && typeof row.disabled.at === "string" ? Date.parse(row.disabled.at) : row.updatedAt);
 /** Whether a person removed the wake `row` is: its row is no longer served. */
 export const removedWake = (row: { readonly target: unknown; readonly disabled?: unknown }): boolean => wakeOf(row.target) !== undefined && offReason(row.disabled) === REMOVED_BY_PERSON;

@@ -6,7 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 import { ApiError, type InputIssue } from "../errors.js";
 import { forModel } from "../result.js";
-import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, WAKE_MIN_S, WAKE_REASON_MAX, WAKES_MAX, WAKE_RESTS, WAKES_SPENT_KEPT, wakeOf, wakeTarget } from "../run-wakes.js";
+import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, WAKE_MIN_S, WAKE_REASON_MAX, WAKES_MAX, WAKE_RESTS, WAKES_SPENT_KEPT, wakeEndedAt, wakeOf, wakeTarget } from "../run-wakes.js";
 import { originOf } from "../timeline/index.js";
 import { AgentArchived, AgentDeleting, type Store, StoreConstraint, type TriggerRow } from "../store/index.js";
 import type { Source } from "../trigger-adapter.js";
@@ -123,9 +123,9 @@ export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, u
     const spoke = (await store.commands(run.runId, 0)).some((row) => row.kind === "steer" && row.createdAt > taken && originOf((row.body as { origin?: unknown } | null)?.origin) === undefined);
     if (!spoke) return refuse("a person took a wake of yours away, so you set none like it until they write to you again. End your turn as usual.");
   }
-  // Its ended wakes past the newest few go, but those a person ended: a run that wakes itself each hour leaves no
+  // Its ended wakes past the last few to end go, but those a person ended: a run that wakes itself each hour leaves no
   // thousand rows.
-  const ended = all.filter((row) => !row.enabled && (row.disabled === null || offReason(row.disabled) === WAKE_RESTS) && !waiting.has(row.id)).sort((a, b) => b.createdAt - a.createdAt);
+  const ended = all.filter((row) => !row.enabled && (row.disabled === null || offReason(row.disabled) === WAKE_RESTS) && !waiting.has(row.id)).sort((a, b) => wakeEndedAt(b) - wakeEndedAt(a) || b.createdAt - a.createdAt);
   for (const row of ended.slice(WAKES_SPENT_KEPT)) await store.triggers.remove(row.id, { ifAgent: run.agentId });
   try {
     const row = await store.triggers.create({ id, agentId: run.agentId, name: `wake ${id.slice(4, 16)}`, enabled: true, source, target: wakeTarget(run.runId, { by: "run", reason, ...(until === Infinity ? {} : { until: iso(until) }) }), nextAt: next, catchupWindowS: 3600 });

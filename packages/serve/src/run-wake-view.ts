@@ -4,7 +4,7 @@
 import type { Json } from "./validate.js";
 import type { RunCut } from "./run-cut.js";
 import { redacted } from "./key-refusal.js";
-import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, wakeOf, WAKES_SPENT_KEPT, wakeToldWith } from "./run-wakes.js";
+import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith } from "./run-wakes.js";
 import { hostKeptUntil, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import type { Store } from "./store/index.js";
 import type { FiringRow, TriggerRow } from "./store/store.js";
@@ -78,10 +78,8 @@ const ENDED_READ = WAKES_SPENT_KEPT;
 function worthReading(rows: readonly TriggerRow[], waiting: readonly FiringRow[]): TriggerRow[] {
   const due = new Set(waiting.map((firing) => firing.triggerId));
   const toCome = (row: TriggerRow) => row.disabled === null && (row.enabled || due.has(row.id));
-  // A spent wake's row was last written as its one time came.
-  const endedAt = (row: TriggerRow) => (row.disabled as { at?: string } | null)?.at === undefined ? row.updatedAt : Date.parse((row.disabled as { at: string }).at);
   const read = new Map<string, number>();
-  return [...rows.filter(toCome), ...rows.filter((row) => !toCome(row)).sort((a, b) => endedAt(b) - endedAt(a)).filter((row) => {
+  return [...rows.filter(toCome), ...rows.filter((row) => !toCome(row)).sort((a, b) => wakeEndedAt(b) - wakeEndedAt(a)).filter((row) => {
     const runId = (row.target as { run_id: string }).run_id;
     read.set(runId, (read.get(runId) ?? 0) + 1);
     return read.get(runId)! <= ENDED_READ;
