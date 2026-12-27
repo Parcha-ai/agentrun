@@ -416,6 +416,8 @@ export async function runScript(script: string, tools: readonly HostTool[], nest
   const sandbox = child ? new JailedCodemodeSandbox(child, { memoryLimitBytes: CODEMODE_MEMORY_BYTES }) : new CodemodeSandbox({ memoryLimitBytes: CODEMODE_MEMORY_BYTES });
   const calls: CodemodeHostCall[] = [];
   const told: { name: string; result: NestedResult }[] = [];
+  // Each call as it starts, its result once it has one: what a script whose child is gone is told of (cutWords).
+  const made: { name: string; result?: NestedResult }[] = [];
   // The files it wrote on a computer the run's folder is not mounted in, told once it finishes (ownDiskLine).
   const ownDisk: string[] = [];
   let ended: { text: string; isError: boolean; images?: readonly ToolImage[] } | undefined;
@@ -447,8 +449,11 @@ export async function runScript(script: string, tools: readonly HostTool[], nest
       const tool = toolNamed(call.name, tools, hostName);
       const refused = call.target !== "tool" ? `${call.name} is no tool of this run.` : refusedName(CODEMODE, call.name, tools, hostName);
       const args = call.args && typeof call.args === "object" && !Array.isArray(call.args) ? (call.args as Record<string, unknown>) : {};
+      const entry: { name: string; result?: NestedResult } = { name: tool?.name ?? call.name };
+      made.push(entry);
       const result: NestedResult = refused || !tool ? { text: refused ?? `${call.name} is no tool of this run.`, isError: true, refused: true, fresh: true } : await nested.call(tool.name, args, `s${call.id}`);
-      told.push({ name: tool?.name ?? call.name, result });
+      entry.result = result;
+      told.push({ name: entry.name, result });
       const line = ownDiskLine(computer, tool?.name ?? call.name, args, result);
       if (line !== undefined) ownDisk.push(line);
       if (result.refused || result.interrupted || (rerun && result.fresh)) {
@@ -493,6 +498,7 @@ export async function runScript(script: string, tools: readonly HostTool[], nest
     const shown = shownOf(result.output, result.ok ? result.value : undefined);
     // The files it wrote on a computer's own disk, then what it showed.
     const text = withOwnDisk(shown.text, ownDisk);
+    if (!result.ok && child?.died) return { text: [text, cutWords(made, child.gone ?? result.error.message)].filter(Boolean).join("\n"), isError: true, ...(shown.images.length ? { images: shown.images } : {}) };
     if (!result.ok) {
       if (result.error.kind === "script") onScriptError?.({ ...(result.error.name ? { name: result.error.name } : {}), message: result.error.message });
       const why = result.error.kind === "timeout" ? `the script ran past ${ms} ms: ${result.error.message}` : result.error.message;
@@ -519,6 +525,15 @@ export function scriptValue(result: NestedResult): unknown {
   } catch {
     return result.text;
   }
+}
+
+/** The words of a script whose child ended before the script did, with `why`: every call it had made, by its outcome, so the
+ *  model runs again only what did not run. A call with no result yet may have taken effect. */
+export function cutWords(made: readonly { name: string; result?: NestedResult }[], why: string): string {
+  const head = `The script ended before its own end (${why}). `;
+  if (made.length === 0) return `${head}It had made no call.`;
+  const lines = made.map(({ name, result }, i) => lineOf(i + 1, name, result ?? { text: "", interrupted: true, fresh: true }));
+  return `${head}Nothing after these calls ran. Its calls, in order:\n${lines.join("\n")}`;
 }
 
 /** The answer of a script that ended at `last`: a refusal's words, or (`ranNow`: the first call that ran on the script's

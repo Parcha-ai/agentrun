@@ -5,10 +5,13 @@
 // run's process stops the child and fails the script in words, and makes no call it named. A runner that can't jail
 // scripts runs none.
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { until } from "./runner-support.mjs";
 
 const { codeRunner } = await import("../dist/runner/code-wasm.js");
@@ -54,10 +57,10 @@ function nestedCalls(during = async () => {}) {
 const js = (script, nested, signal = new AbortController().signal) => codemode().call({ script }, { signal, nested });
 const py = (script, nested, signal = new AbortController().signal) => codemode().call({ script, language: "python" }, { signal, nested });
 
-/** This process's children that are a script host of `language`, by pid. */
-function hosts(language) {
-  return readdirSync(`/proc/${process.pid}/task`)
-    .flatMap((task) => readFileSync(`/proc/${process.pid}/task/${task}/children`, "utf8").trim().split(/\s+/).filter(Boolean))
+/** The children of process `of` (this one) that are a script host of `language`, by pid. */
+function hosts(language, of = process.pid) {
+  return readdirSync(`/proc/${of}/task`)
+    .flatMap((task) => readFileSync(`/proc/${of}/task/${task}/children`, "utf8").trim().split(/\s+/).filter(Boolean))
     .filter((pid) => {
       try {
         const argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
@@ -354,7 +357,7 @@ test("a Python child that dies mid-script fails the script in the jail's or the 
   try {
     const answer = await runPython("await tools.read_file({})", [tool("read_file")], nestedCalls().nested, new AbortController().signal);
     assert.equal(answer.isError, true, answer.text);
-    assert.equal(answer.text, "The script failed: killed by its memory");
+    assert.equal(answer.text, "The script ended before its own end (killed by its memory). It had made no call.");
   } finally {
     process.kill = kill;
   }
@@ -365,7 +368,7 @@ test("an idle child of one jail never takes a script under another", { skip: !LI
   for (const which of ["one", "other"]) {
     jailed(fakeJail(`jail-${which}`, `process.stderr.write("the ${which} jail\\n"); process.exit(3);`));
     const answer = await runPython("await tools.read_file({})", [tool("read_file")], nestedCalls().nested, new AbortController().signal);
-    assert.equal(answer.text, `The script failed: the ${which} jail`);
+    assert.equal(answer.text, `The script ended before its own end (the ${which} jail). It had made no call.`);
   }
 });
 
@@ -418,4 +421,153 @@ test("the real workflow jail preserves results, receipts, size limits, interrupt
   setTimeout(() => stop.abort(new Error("cancelled")), 150);
   await assert.rejects(pending, /cancelled/);
   assert.equal(isolated.lines.at(-1).status, "stopped");
+});
+
+const STOPS = ["SIGTERM", "SIGINT", "SIGHUP"];
+const signalAll = (pids, name) => {
+  for (const pid of pids) process.kill(pid, name);
+};
+
+for (const [language, run, script, loop] of [
+  ["javascript", js, 'const a = await tools.read_file({});\nconst b = await tools.send_email({});\nreturn "done";', "await tools.read_file({});\nwhile (true) {}"],
+  ["python", py, 'a = await tools.read_file({})\nb = await tools.send_email({})\nreturn "done"', "await tools.read_file({})\nwhile True:\n    pass"],
+]) {
+  test(`a ${language} script's host outlives a stop signal sent to every process while it waits on a call: each call is made once and the script's answer is whole`, { skip: realOnly, timeout: 120_000 }, async () => {
+    jailed(REAL);
+    for (const name of STOPS) {
+      keepWarmChild(false);
+      let sent = false;
+      const { calls, nested } = nestedCalls(async () => {
+        if (sent) return;
+        sent = true;
+        const pids = hosts(language);
+        assert.equal(pids.length, 1);
+        signalAll(pids, name);
+        await sleep(300);
+        assert.ok(running(pids[0]), `${name} ended the host`);
+      });
+      const answer = await run(script, nested);
+      assert.equal(answer.structured, "done", `${name}: ${answer.text}`);
+      assert.deepEqual(calls, ["read_file", "send_email"], name);
+    }
+  });
+
+  test(`a ${language} script's host sent a stop signal still ends at once with its script's stop, and at its deadline`, { skip: realOnly, timeout: 60_000 }, async () => {
+    jailed(REAL);
+    keepWarmChild(false);
+    for (const ends of ["stop", "deadline"]) {
+      const stop = new AbortController();
+      let pid;
+      const { nested } = nestedCalls(async () => {
+        [pid] = hosts(language);
+        signalAll([pid], "SIGTERM");
+        if (ends === "stop") setTimeout(() => stop.abort(new Error("the session stopped")), 300);
+      });
+      if (ends === "stop") await assert.rejects(run(loop, nested, stop.signal), /the session stopped/);
+      else {
+        const { runScript } = await import("../dist/runner/meta-tools.js");
+        const over = language === "python" ? await runPython(loop, TOOLS, nested, stop.signal, { ms: 3_000 }) : await runScript(loop, TOOLS, nested, stop.signal, { ms: 3_000 });
+        assert.match(over.text, /ran past 3000 ms/);
+      }
+      await until(async () => !running(pid), `the host is gone after its ${ends}`, 5_000);
+    }
+  });
+
+  test(`a ${language} host sent a stop signal is gone soon after the process that started it is, though its script loops`, { skip: realOnly, timeout: 60_000 }, async (t) => {
+    const run = language === "python" ? "runPython" : "runScript";
+    const from = language === "python" ? "codemode-python" : "meta-tools";
+    const parent = spawn(process.execPath, ["--input-type=module", "-e", `
+      const { ${run} } = await import(${JSON.stringify(new URL(`../dist/runner/${from}.js`, import.meta.url).href)});
+      const tool = { name: "read_file", description: "r", inputSchema: { type: "object", properties: {} }, replay: "never", call: async () => ({ text: "ran" }) };
+      const nested = { call: async () => (console.log("called"), { text: "ran", fresh: true }), memo: async (_key, value) => value };
+      await ${run}(${JSON.stringify(loop)}, [tool], nested, new AbortController().signal);`],
+      { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, [SCRIPT_JAIL_ENV]: "required", [SCRIPT_JAIL_PATH_ENV]: REAL } });
+    t.after(() => parent.kill("SIGKILL"));
+    await once(parent.stdout, "data");
+    const [pid] = hosts(language, parent.pid);
+    signalAll([pid], "SIGTERM");
+    await sleep(300);
+    assert.ok(running(pid), "the signal ended the host");
+    parent.kill("SIGKILL");
+    await until(async () => !running(pid), "the host is gone", 5_000);
+  });
+
+  test(`a ${language} script whose host is killed names each call it made by its outcome, and makes none again`, { skip: realOnly, timeout: 60_000 }, async () => {
+    jailed(REAL);
+    keepWarmChild(false);
+    const { calls, nested } = nestedCalls(async () => {
+      if (calls.length === 2) signalAll(hosts(language), "SIGKILL");
+      await sleep(100);
+    });
+    const answer = await run(script, nested);
+    assert.equal(answer.isError, true);
+    assert.equal(answer.text, [
+      "The script ended before its own end (the script's sandbox ended (signal SIGKILL)). Nothing after these calls ran. Its calls, in order:",
+      '1. read_file completed: "read_file ran". Its effect is done; it was not run again.',
+      '2. send_email completed: "send_email ran". Its effect is done; it was not run again.',
+    ].join("\n"));
+    assert.deepEqual(calls, ["read_file", "send_email"]);
+  });
+}
+
+test("a script that answers its calls as they end names a call still under way when its host is killed as one that may have taken effect", { skip: realOnly, timeout: 60_000 }, async () => {
+  jailed(REAL);
+  keepWarmChild(false);
+  const { runScript } = await import("../dist/runner/meta-tools.js");
+  const calls = [];
+  const nested = {
+    call: async (name) => {
+      calls.push(name);
+      if (name === "read_file") return { text: "read", fresh: true };
+      signalAll(hosts("javascript"), "SIGKILL");
+      return new Promise((resolve) => setTimeout(() => resolve({ text: "sent", fresh: true }), 1_000));
+    },
+    memo: async (_key, value) => value,
+  };
+  const answer = await runScript("await tools.read_file({});\nawait tools.send_email({});", TOOLS, nested, new AbortController().signal, { concurrent: true });
+  assert.match(answer.text, /1\. read_file completed: "read"\. Its effect is done; it was not run again\.\n2\. send_email was started and did not report a result, so it may have taken effect: check before calling it again\. It was not run again\.$/);
+  assert.deepEqual(calls, ["read_file", "send_email"]);
+});
+
+test("a host a stop signal ends before it is ready was handed no script: one more is started, once", { skip: !LINUX && "a jail is Linux's", timeout: 60_000 }, async () => {
+  for (const [ended, starts] of [[1, 2], [9, 2]]) {
+    for (const [language, run] of [["javascript", js], ["python", py]]) {
+      const count = join(dir, `starts-${ended}-${language}`);
+      writeFileSync(count, "");
+      const body = 'send(line.t === "js" ? { t: "end" } : { t: "end", ok: true, hasValue: true, value: "done" });';
+      jailed(fakeJail(`stopped-early-${ended}-${language}`, body, { ready: `
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(count)}, "x");
+if (fs.readFileSync(${JSON.stringify(count)}, "utf8").length <= ${ended}) { process.kill(process.pid, "SIGTERM"); setInterval(() => {}, 1_000); }
+else send({ t: "ready" });` }));
+      keepWarmChild(false);
+      const { calls, nested } = nestedCalls();
+      const answer = await run("return 1", nested);
+      assert.equal(readFileSync(count, "utf8").length, starts, `${language}: hosts started`);
+      if (ended === 1) assert.doesNotMatch(answer.text, /can't jail scripts/, language);
+      else assert.match(answer.text, /this runner can't jail scripts \(the script's sandbox ended \(signal SIGTERM\)\), .* Nothing was run\./, language);
+      assert.deepEqual(calls, []);
+    }
+  }
+});
+
+test("a workflow's jailed host outlives a stop signal sent to every process, and its answer is whole", { skip: realOnly, timeout: 60_000 }, async () => {
+  const isolated = executor({ mode: "required", binary: REAL }, { timeoutMs: 20_000 });
+  const workers = () => readdirSync("/proc").filter((pid) => {
+    try {
+      return /^\d+$/.test(pid) && readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].split(" ")[1] === String(process.pid) && readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("code-wasm-worker.js");
+    } catch {
+      return false;
+    }
+  }).map(Number);
+  const code = "() => { let n = 0; for (let i = 0; i < 30_000_000; i++) n += i % 7; return n; }";
+  const pending = isolated.evaluate(code);
+  let pids = [];
+  await until(async () => (pids = workers()).length === 1, "the workflow's host", 10_000);
+  await sleep(300);
+  assert.ok(running(pids[0]), "the workflow ended before the signal");
+  signalAll(pids, "SIGTERM");
+  let expected = 0;
+  for (let i = 0; i < 30_000_000; i++) expected += i % 7;
+  assert.equal(await pending, expected);
 });
