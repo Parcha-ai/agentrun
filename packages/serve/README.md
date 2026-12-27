@@ -6652,6 +6652,18 @@ sends `trigger.failed`. A host whose start lands while its firing waits on a ret
 made the firing's, `started`, while its trigger has room for it. A start that lands just as the server records the
 hook's answer keeps the firing `started` with its run: the answer doesn't set it back to `sent`, fail it or count it.
 
+A host that took a firing and will start no run for it releases it, so the trigger's room is free at once and not at
+`start_by`: `POST /v2/triggers/{trigger_id}/firings/{firing_id}/release` with `error`, its words (1 to 500 characters),
+and optionally `reason`, what ended its job.
+
+- `failed`, or no `reason`: the firing is `failed` with the code `host_released`, counts toward the trigger's failure
+  streak and sends `trigger.failed`, as any failed firing does.
+- `cancelled`, when the job was cancelled and nothing failed: the firing is `skipped` with the code `cancelled`. No
+  `trigger.failed` goes out, and the streak is neither added to nor reset.
+
+Any other `reason` is refused with 422. The first release stands: another one, with either reason, answers the firing as
+it is. A firing whose run started is refused with 422 `not_due`, which names the run.
+
 A firing the server's stop cuts short stays due and is handed again at the next start, under the same `webhook-id`.
 
 A trigger message goes to the host too, and this server delivers none itself: a `message_run` target's firing, and

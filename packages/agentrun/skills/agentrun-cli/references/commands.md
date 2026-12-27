@@ -2128,6 +2128,7 @@ The launch hook's host releases a firing it took and will start no run for.
 Route: `POST /triggers/{trigger_id}/firings/{firing_id}/release`.
 
 - `--error STRING` (string, required): Why the host starts no run for the firing, in plain words: a failure's code or reason, never a person's data or a key.
+- `--reason failed|cancelled` (string, one of these): What ended the host's job: `failed`, the default, or `cancelled`, which is no failure of the trigger's.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json.
 

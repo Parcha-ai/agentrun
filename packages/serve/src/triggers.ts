@@ -26,7 +26,8 @@
 // With the launch hook set (trigger-launch-hook.ts), a firing that would start a run goes the same way up to the start,
 // then is handed to the host instead: sent when the host takes it, a failed try (hook_failed and why) when it does not.
 // A host that took a firing and then starts no run for it (its own job failed at launch) releases it: failed at once,
-// host_released, so its trigger's room is free for the next firing without waiting out start_by.
+// host_released, or skipped, cancelled, when nothing failed (its own job was cancelled), so its trigger's room is free for
+// the next firing without waiting out start_by.
 // A message firing (a message_run's, a conversation's later event) is handed to the host too, as kind "message", and is
 // never delivered here: the host delivers it through the API (handedMessage), and the firing is sent when it takes it.
 import { createHash, randomBytes } from "node:crypto";
@@ -76,6 +77,12 @@ export const HANDED_NO_RUN = "Handed to the host by the launch hook, which start
 const HOST_RELEASED = "host_released";
 /** The reason of such a firing; its error's message is the host's own words. */
 const HOST_RELEASED_REASON = "Released by the launch hook's host, which took it and will start no run for it.";
+/** Why a host releases a firing (the release body's `reason`), the first when it does not say: its job failed, or was
+ *  cancelled, which is no failure of the trigger's. */
+export const RELEASE_REASONS = ["failed", "cancelled"] as const;
+/** The error code and the reason of a skipped firing its host released as cancelled. */
+const HOST_CANCELLED = "cancelled";
+const HOST_CANCELLED_REASON = "Cancelled by the launch hook's host, which took it and will start no run for it.";
 /** The `details.reason` of a release refused because the firing's run started (Triggers.release), beside `details.run_id`:
  *  for a host to match without reading the words. A start refused because its host released the firing carries
  *  HOST_RELEASED there. */
@@ -421,8 +428,8 @@ const reasonOf = (disabled: unknown): unknown => (isObject(disabled) ? disabled.
 const errorOf = (error: unknown) => ({ code: error instanceof ApiError || error instanceof HookFailed ? error.code : "internal", message: String((error as Error)?.message ?? error) });
 /** What a failed firing's reason says of its try: a launch hook's failure and its cause; nothing for the rest. */
 const failedReason = (error: unknown): string | undefined => (error instanceof HookFailed ? error.message : undefined);
-/** Whether firing `firing` is one its launch hook's host released (Triggers.release). */
-const released = (firing: FiringRow): boolean => firing.status === "failed" && firing.error?.code === HOST_RELEASED;
+/** Whether firing `firing` is one its launch hook's host released (Triggers.release), as failed or as cancelled. */
+const released = (firing: FiringRow): boolean => (firing.status === "failed" && firing.error?.code === HOST_RELEASED) || (firing.status === "skipped" && firing.error?.code === HOST_CANCELLED);
 /** A 422 not_due on `field` (a release's `firing_id`, a host start's `trigger_firing.firing_id`) in `message`'s words,
  *  with `details` for a host to match (RUN_STARTED, HOST_RELEASED) when given. */
 const notDue = (field: string, message: string, details?: Record<string, string>) => new ApiError("input_invalid", message, { fields: [{ field, reason: "not_due", message }], ...(details ? { details } : {}) });
@@ -2015,9 +2022,10 @@ export class Triggers {
     return notDue("trigger_firing.firing_id", `Firing ${key} moved while its run was written, and is ${now}: no run started for it.`);
   }
 
-  /** Firing `key` released by the host the launch hook handed it to (`body` `{ error }`, the host's words, which `cut`
-   *  takes the server's secrets out of): a firing sent with no run fails at once, host_released, as any failed firing
-   *  (the openapi route says the rest). It first waits for a host start of the firing writing its run here, and for the
+  /** Firing `key` released by the host the launch hook handed it to (`body` `{ error, reason? }`: the host's words, which
+   *  `cut` takes the server's secrets out of, and one of RELEASE_REASONS): a firing sent with no run fails at once,
+   *  host_released, as any failed firing, or with the reason cancelled is skipped, with no failure counted or told, and
+   *  the streak as it was (the openapi route says the rest). It first waits for a host start of the firing writing its run here, and for the
    *  engine's own turn on it (its hook call open, or its 2xx read but not yet written). Its write and a start's run
    *  write are each conditional on the firing being sent with no run, so the one that lands second finds it moved. */
   async release(triggerId: string, key: string, body: Json, cut: (text: string) => string) {
@@ -2026,6 +2034,8 @@ export class Triggers {
     const issues = unknownFields(body, BODY_FIELDS.releaseTriggerFiring);
     const words = typeof body.error === "string" ? body.error.trim() : "";
     if (!words || words.length > RELEASE_WORDS_MAX) issues.unshift({ field: "error", reason: typeof body.error === "string" ? "invalid" : "wrong_type", message: `error is why the host starts no run for the firing, in plain words: 1 to ${RELEASE_WORDS_MAX} characters.` });
+    const why = body.reason === undefined ? RELEASE_REASONS[0] : RELEASE_REASONS.find((reason) => reason === body.reason);
+    if (!why) issues.push({ field: "reason", reason: typeof body.reason === "string" ? "invalid" : "wrong_type", message: `reason is one of ${RELEASE_REASONS.join(", ")}; left out, it is ${RELEASE_REASONS[0]}.` });
     if (issues.length) throw invalid(issues);
     const message = cut(words);
     for (;;) {
@@ -2051,18 +2061,21 @@ export class Triggers {
       // Written out of the room checks, as drive writes what its check found (a check never waits on a hook, and a failed
       // firing's trigger.failed and auto-pause call out): only while the firing is still sent with no run and its start_by
       // is the one read, so a start that moved it meanwhile leaves it as it is, and it is read again.
-      const failed = await this.failed(triggerId, key, { code: HOST_RELEASED, message }, undefined, HOST_RELEASED_REASON, { kind: "awaiting_host_start", startBy: found.startBy });
-      if (!failed) continue;
+      const receipt = { kind: "awaiting_host_start", startBy: found.startBy } as const;
+      const ended = why === "cancelled"
+        ? (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: HOST_CANCELLED_REASON, error: { code: HOST_CANCELLED, message }, receipt }))?.firing
+        : await this.failed(triggerId, key, { code: HOST_RELEASED, message }, undefined, HOST_RELEASED_REASON, receipt);
+      if (!ended) continue;
       this.deps.say({ condition: "trigger_firing_released", trigger: triggerId, firing: key });
       // Its room is free now: a firing waiting on it is driven on the next tick, not at start_by.
       void this.arm();
-      return firingView(failed);
+      return firingView(ended);
     }
   }
 
   /** What a release of firing `key` finds, read within its trigger's room checks (release): the firing, released already;
    *  the run already under its key (`ran`, linked or not: a stop between its write and handedRan); or the start_by of a
-   *  firing its host took with no run, which the release then fails. Any other is refused in words. */
+   *  firing its host took with no run, which the release then ends. Any other is refused in words. */
   private async releasable(triggerId: string, key: string): Promise<{ firing: FiringRow } | { ran: string } | { startBy: number }> {
     const firing = await this.store.triggers.firing(triggerId, key);
     if (!firing) throw new ApiError("not_found", `Trigger ${triggerId} has no firing ${key}.`);
