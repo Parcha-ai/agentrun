@@ -89,6 +89,8 @@ export function createTurnMessages(live: {
   /** The submissions a CLI's adapter said its model took (message_taken), and who waits on one of them. */
   const takenIds = new Set<string>();
   const takenWaiters = new Map<string, (() => void)[]>();
+  /** Whether the CLI has the message of this id. */
+  const tookIt = (id: string): boolean => takenIds.has(id);
   const modelTook = (id: string): Promise<void> =>
     takenIds.has(id) ? Promise.resolve() : new Promise<void>((resolve) => takenWaiters.set(id, [...(takenWaiters.get(id) ?? []), resolve]));
   const tookNow = (ids: readonly string[]): void => {
@@ -331,5 +333,5 @@ export function createTurnMessages(live: {
     return live.session!.turnEnd();
   };
 
-  return { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
+  return { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, tookIt, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
 }

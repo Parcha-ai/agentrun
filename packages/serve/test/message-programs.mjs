@@ -50,7 +50,7 @@ const responses = (body, n, step) => {
     { type: "response.completed", response: { ...response, status: "completed", output: items, usage: { input_tokens: 10, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 15 } } }];
 };
 
-/** The model: `steps[n]` is what request n gets ("silent", "hold", "read", "ask", "fail", "break", a list of calls, `{ script }` for a program that calls its tools from one, else an answer), the first one once `go` is called.
+/** The model: `steps[n]` is what request n gets ("silent", "hold", "read", "ask", "fail", "busy", "break", a list of calls, `{ script }` for a program that calls its tools from one, else an answer), the first one once `go` is called.
  *  After `answerAll` every request is answered, so a step the Stop came before never holds the next turn. */
 export async function model(t, steps) {
   const seen = [];
@@ -69,6 +69,7 @@ export async function model(t, steps) {
     // No byte of an answer: once one began, Codex cuts it for a message and asks again with it.
     if (step === "silent") return;
     if (step === "fail") return void res.writeHead(400, { "content-type": "application/json" }).end('{"error":{"type":"invalid_request_error","message":"refused by the test"}}');
+    if (step === "busy") return void res.writeHead(503, { "content-type": "application/json" }).end('{"error":{"type":"overloaded_error","message":"busy, says the test"}}');
     res.writeHead(200, { "content-type": "text/event-stream" });
     const events = frames((/responses/.test(req.url) ? responses : anthropic)(body, n, step));
     if (step === "hold") return void res.write(events);

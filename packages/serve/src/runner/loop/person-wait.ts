@@ -134,8 +134,8 @@ export function createPersonWait(live: {
   openEndedBeforePark?(on: Harness, conversation: Conversation, gate: Gate): Promise<LoopEnd | undefined>;
   parkingOnAsk(): undefined;
   /** The messages being placed now, waited for, at most `ms` (as a stop's settle by default); `more`: those still being
-   *  placed then, once they are. */
-  settlePlacing(ms?: number): Promise<{ more?: Promise<unknown> }>;
+   *  placed then, once they are. `rows`: the rows the claim began with too, until the loop has them. */
+  settlePlacing(ms?: number, rows?: boolean): Promise<{ more?: Promise<unknown> }>;
   answerHeld(on: Harness, conversation: Conversation): (() => Promise<TurnEnd>) | undefined;
   unreadSteers(): string[];
   steersTaken(ms: number): Promise<void>;
@@ -199,7 +199,8 @@ export function createPersonWait(live: {
    *  held request carries it to the model and is sent. One the CLI said it took only as the turn was stopped has no
    *  request that carries it: the turn is recovered, which gives the model that message, once. */
   async function cutAtQuestion(theSession: AdapterSession, turn: Promise<unknown>, settleMs: number, besideMs = BESIDE_QUESTION_MS): Promise<TurnEnd | "held" | undefined> {
-    await settlePlacing();
+    // A turn that takes no message has none of the claim's rows to wait for: each is a turn of its own.
+    await settlePlacing(undefined, theSession.steer !== undefined);
     await steersTaken(ON_ITS_WAY_MS);
     // The loop ends a turn that is stopping itself.
     if (live.stopping) return undefined;
