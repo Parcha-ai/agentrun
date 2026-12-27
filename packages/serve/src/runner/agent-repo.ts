@@ -145,7 +145,8 @@ const CLONE_FILES = "agentrun-files";
  *  The private repository is made whole, files checked out, then copied with their owner, modes and times kept (cp -a)
  *  into a folder of the clone's own in the workspace (named by $3: its .git, the files in CLONE_FILES in that). From there
  *  each file takes its name by a hard link (ln, never -f; of a link, the link itself), which the kernel refuses where
- *  anything has the name, and each folder is made or entered. Several names go in one command, so where it fails each is
+ *  anything has the name, and each folder is made or entered. The folder is ln's last operand, with a slash: a Mac's ln
+ *  has neither -t nor -T, and a folder that has a file's name is refused so too, never entered. Several names go in one command, so where it fails each is
  *  looked at by itself: "File exists" alone means that a name is taken. The root's files go
  *  first, so a disk that makes no link is found out there. Folders are made, and those in the clone's own folder removed,
  *  up to 64 in one command: what runs once for each folder is ln alone. So nothing in the workspace is written over, a start cut at any point leaves whole files
@@ -153,7 +154,8 @@ const CLONE_FILES = "agentrun-files";
  *  .git is looked for before every few files, and nothing more is laid once it stands (another start's, whose LAND_SCRIPT
  *  may have removed this clone's folder too). What stays open: a file (or an empty folder) the agent removes between that look and the link is
  *  laid again, never one written over. A lock would close that, and a start that died would keep the lock. LAND_SCRIPT
- *  then renames the clone's folder to .git ("copy": renamed here, in the private folder). Archil's exec runs as root, and a
+ *  then renames the clone's folder to .git. With "copy" the folder is the server's own and empty, nobody else writes in it,
+ *  and all of it is copied there as it is: copyInto keeps from writing over. Archil's exec runs as root, and a
  *  computer's mount gives the tool user every path that is not its own, one chown at a time over FUSE: a clone of
  *  thousands of files outlasted the mount's bound. So, run as root, the script gives the private repository to the tool
  *  user first, on the exec machine's own disk, and the copy writes nothing that walk would have to change. Run as anyone
@@ -199,6 +201,16 @@ user=$(id -u)
 if [ "$user" = 0 ]; then chown -R -h "$owner" "$P" || exit 10; fi
 cd "$here" || exit 10
 if there; then printf 'present\\n'; exit 0; fi
+if [ "$copy" = copy ]; then
+  for f in "$P"/* "$P"/.[!.]* "$P"/..?*; do
+    exists "$f" || continue
+    [ "\${f##*/}" = .git ] && continue
+    cp -a "$f" . || exit 12
+  done
+  cp -a "$P/.git" .git || exit 10
+  printf 'cloned %s %s\\n' "$branch" "$sha"
+  exit 0
+fi
 clash() {
   for f in "$1"/* "$1"/.[!.]* "$1"/..?*; do
     exists "$f" || continue
@@ -224,13 +236,13 @@ came() { printf 'came %s\\n' "\${1#./}"; return 15; }
 folder() { [ -d "$1" ] && [ ! -L "$1" ]; }
 take() {
   if there; then return 1; fi
-  LC_ALL=C ln -P -t "$to" -- "$@" 2>"$said" && return
+  LC_ALL=C ln -P -- "$@" "$to/" 2>"$said" && return
   for f; do
     w="$to/\${f##*/}"
     same "$f" "$w" && continue
     if there; then return 1; fi
     exists "$f" || return 12
-    LC_ALL=C ln -P -T -- "$f" "$w" 2>"$said" && continue
+    LC_ALL=C ln -P -- "$f" "$to/" 2>"$said" && continue
     case $(cat "$said") in *"File exists"*) came "$w"; return ;; esac
     cat "$said" >&2
     return 16
@@ -296,7 +308,6 @@ if [ -n "$mirror" ]; then
   if [ "$user" = 0 ]; then chown -h "$owner" "$t/objects/info/alternates" || { rm -rf "$t"; exit 10; }; fi
 fi
 if there; then rm -rf "$t"; printf 'present\\n'; exit 0; fi
-if [ "$copy" = copy ]; then mv "$t" .git || { rm -rf "$t"; exit 10; }; fi
 printf 'cloned %s %s\\n' "$branch" "$sha"
 `;
 
@@ -348,6 +359,13 @@ function repoNote(repo: string | undefined, said: string): string {
   return `This workspace is the agent's own: every pane of the agent works in it, and what is here stays between them. ${said}${repo ? ` ${PUSH_WORDS}` : ""}`;
 }
 
+/** What is said of a .git that stands, `kind` what it is: a folder with no HEAD is another start's still at work, or one
+ *  cut short. */
+async function standing({ workspace, repo, signal }: AgentRepoOptions, kind: string | undefined): Promise<AgentRepoNote> {
+  if (kind === "dir" && !(await comesSoon(workspace, ".git/HEAD", signal))) return { cloned: false, note: repoNote(repo, "Its .git has no HEAD, so git takes it for no repository: an earlier clone into it was cut short. Remove .git, and the server clones the repository again when the next pane starts.") };
+  return { cloned: false, note: repoNote(repo, "It holds a git repository (.git), so the server cloned nothing into it.") };
+}
+
 /** The agent's repository cloned into its workspace's root, once: nothing when a .git is there. Never throws for a clone
  *  that could not be made (a stop's abort aside): the pane's first thread is told why. */
 export async function cloneAgentRepo(options: AgentRepoOptions & { readonly execIn?: CloneExecIn }): Promise<AgentRepoNote> {
@@ -357,12 +375,12 @@ export async function cloneAgentRepo(options: AgentRepoOptions & { readonly exec
     throw error;
   });
   if (at !== undefined) {
-    if (at.kind === "dir" && !(await comesSoon(workspace, ".git/HEAD", options.signal))) return { cloned: false, note: repoNote(repo, "Its .git has no HEAD, so git takes it for no repository: an earlier clone into it was cut short. Remove .git, and the server clones the repository again when the next pane starts.") };
-    return { cloned: false, note: repoNote(repo, "It holds a git repository (.git), so the server cloned nothing into it.") };
+    return standing(options, at.kind);
   }
   if (repo === undefined || !REPO_NAME.test(repo)) return { cloned: false, note: repoNote(undefined, "The agent names no repository (its definition's repo, or the one its GitHub triggers bind it to), so nothing was cloned into it.") };
   const web = (options.web ?? GITHUB_WEB).replace(/\/+$/, "");
-  const present = (): AgentRepoNote => ({ cloned: false, note: repoNote(repo, "It holds a git repository (.git), so the server cloned nothing into it.") });
+  // Another start's .git, or the agent's own, stands by now.
+  const present = async (): Promise<AgentRepoNote> => standing(options, (await workspace.stat(".git").catch(() => undefined))?.kind);
   const failed = (why: string): AgentRepoNote => ({ cloned: false, note: repoNote(repo, `The repository ${repo} could not be cloned into it (${why}), so it holds no repository yet: the server clones it again when the next pane starts while there is no .git.`) });
   const conflicted = (path: string): AgentRepoNote => {
     const named = path.length > 200 ? `${path.slice(0, 200)}...` : path;
@@ -420,7 +438,7 @@ export async function cloneAgentRepo(options: AgentRepoOptions & { readonly exec
     if (!local && !result.timedOut && result.code === 0 && Buffer.from(result.stdout).toString("utf8").startsWith("cloned ")) {
       const land = await runIn.exec(["sh", "-c", LAND_SCRIPT, "sh", claim], { env: checkoutEnv(), timeoutMs: LAND_MS, ...(options.signal ? { signal: options.signal } : {}) });
       const said = Buffer.from(land.stdout).toString("utf8").trim();
-      if (said === "present") return present();
+      if (said === "present") return await present();
       if (land.timedOut || land.code !== 0 || said !== "landed") return await unless(failed("its .git could not be put in place"));
     }
   } catch (error) {
@@ -442,18 +460,18 @@ export async function cloneAgentRepo(options: AgentRepoOptions & { readonly exec
       return await unless(failed(said ? `${step}: ${said}` : step));
     }
     const [what = "", branch = "", sha = ""] = Buffer.from(result.stdout).toString("utf8").trim().split(/\s+/);
-    if (what === "present") return present();
+    if (what === "present") return await present();
     if (made !== undefined) {
       // A .git that appeared while the clone ran (another pane's, the agent's own) is the workspace's: nothing is copied.
-      if ((await workspace.stat(".git").catch(() => ({ kind: "link" }))) !== undefined) return present();
+      if ((await workspace.stat(".git").catch(() => ({ kind: "link" }))) !== undefined) return await present();
       try {
         const clash = await clashOf(workspace, made, "");
         if (clash !== undefined) return conflicted(clash);
         const laid = await copyInto(workspace, made, options.signal, deadline);
-        if (laid === "present") return present();
+        if (laid === "present") return await present();
         if (laid !== undefined && "half" in laid) {
           options.signal?.throwIfAborted();
-          return (await workspace.stat(".git/HEAD").catch(() => undefined)) === undefined ? half(tail(String((laid.half as Error)?.message ?? laid.half), got.secrets)) : present();
+          return (await workspace.stat(".git/HEAD").catch(() => undefined)) === undefined ? half(tail(String((laid.half as Error)?.message ?? laid.half), got.secrets)) : await present();
         }
         if (laid !== undefined) return await unless(cameSince(laid.came));
       } catch (error) {

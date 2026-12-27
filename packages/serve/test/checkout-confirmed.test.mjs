@@ -373,7 +373,7 @@ test("clone: a .git the agent makes itself while the files are copied ends the c
 test("clone: a start killed at any step of its copy leaves no half file, and the next one clones whole", { timeout: 120_000 }, async (t) => {
   const { dir, clone, head } = await wide(t);
   // Before the step, and, where it gives files their names, after half of them.
-  for (const then of ["kill -9 $PPID; exit 1", 'case $0 in */ln) PATH=/usr/bin:/bin; to=$3; shift 4; half=$((($# + 1) / 2)); for f; do [ $half -gt 0 ] || break; ln -P -t "$to" -- "$f"; half=$((half - 1)); done ;; esac; kill -9 $PPID; exit 1']) {
+  for (const then of ["kill -9 $PPID; exit 1", 'case $0 in */ln) PATH=/usr/bin:/bin; shift 2; for to; do :; done; half=$(($# / 2)); for f; do [ $half -gt 0 ] || break; ln -P -- "$f" "$to"; half=$((half - 1)); done ;; esac; kill -9 $PPID; exit 1']) {
     let steps = 0;
     for (let nth = 1; ; nth++, steps++) {
       const folder = mkdtempSync(join(dir, "killed-"));
@@ -388,6 +388,16 @@ test("clone: a start killed at any step of its copy leaves no half file, and the
     }
     assert.ok(steps >= 6, `${steps} steps`);
   }
+});
+
+test("clone: files take their names by what every ln knows: one with only POSIX's options, as a Mac's, clones whole", { timeout: 60_000 }, async (t) => {
+  const { dir, folder, clone, head } = await wide(t);
+  const posix = at(dir, folder, 0, ":");
+  writeFileSync(join(posix.bin, "ln"), `#!/bin/sh\n: > '${posix.bin}/hit'\nwhile getopts :fLPs o; do [ "$o" != '?' ] || { echo "ln: illegal option -- $OPTARG" >&2; exit 1; }; done\nPATH=/usr/bin:/bin exec ln "$@"\n`);
+  const made = await clone({ workspace: posix.workspace });
+  assert.equal(made.cloned, true, made.note);
+  assert.ok(posix.reached());
+  await whole(folder, head);
 });
 
 test("clone: a disk that makes no link gets nothing and the run is told; the next start tries again", { timeout: 60_000 }, async (t) => {
@@ -448,7 +458,7 @@ test("clone: other contents while another start is at work wait for its .git, a 
   const alone = await clone({ workspace: disk(folder, { list: (real) => async (...args) => { from = Date.now(); return real.list(...args); } }) });
   assert.match(alone.note, /already holds main\.txt/);
   assert.ok(Date.now() - from >= 4_900, "it waited");
-  assert.match((await clone({ workspace: listed(() => renameSync(theirs, join(folder, ".git"))) })).note, PRESENT);
+  assert.match((await clone({ workspace: listed(() => { writeFileSync(join(theirs, "HEAD"), "ref: refs/heads/main\n"); renameSync(theirs, join(folder, ".git")); }) })).note, PRESENT);
   assert.equal(readFileSync(join(folder, "main.txt"), "utf8"), "another commit's\n");
 });
 
@@ -519,5 +529,36 @@ test("clone into a folder of this machine: a .git whose copy fails is told as ha
     assert.equal((await clone({ workspace: localWorkspace(folder) })).cloned, true);
     assert.equal(git(folder, "rev-parse", "HEAD"), head);
     assert.equal(git(folder, "status", "--porcelain"), "");
+  }
+});
+
+test("clone into a folder of this machine: a start that finds another's .git with no HEAD waits for it, and is told where none comes", { timeout: 60_000 }, async (t) => {
+  const { dir, clone, head } = await wide(t);
+  // Another start's .git, seen before the first file, or its .git/config made first; its HEAD comes later, or never.
+  for (const seen of ["main.txt", ".git/config"]) for (const comes of [true, false]) {
+    const folder = mkdtempSync(join(dir, "others-"));
+    const workspace = localWorkspace(folder);
+    let began = false;
+    for (const name of ["mkdir", "writeNew"]) {
+      const real = workspace[name].bind(workspace);
+      workspace[name] = async (path, ...rest) => {
+        if (!began && (path === seen || (seen === "main.txt" && name === "mkdir"))) {
+          began = true;
+          mkdirSync(join(folder, ".git"), { recursive: true });
+          writeFileSync(join(folder, ".git", "config"), "");
+          if (comes) setTimeout(() => writeFileSync(join(folder, ".git", "HEAD"), "ref: refs/heads/main\n"), 500);
+        }
+        return real(path, ...rest);
+      };
+    }
+    const made = await clone({ workspace });
+    assert.ok(began, seen);
+    assert.equal(made.cloned, false);
+    if (comes) assert.match(made.note, PRESENT, seen);
+    else assert.match(made.note, /Its \.git has no HEAD.*Remove \.git/, seen);
+    if (comes) continue;
+    await rm(join(folder, ".git"), { recursive: true });
+    assert.equal((await clone({ workspace: localWorkspace(folder) })).cloned, true);
+    assert.equal(git(folder, "rev-parse", "HEAD"), head);
   }
 });
