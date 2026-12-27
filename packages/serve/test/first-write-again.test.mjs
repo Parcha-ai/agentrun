@@ -74,6 +74,37 @@ test("a claim let go while it waits stops waiting at once", { timeout: 10_000 },
   assert.equal(met.failed, 1);
 });
 
+for (const [what, key] of [["folder", `${WORK}/`], ["message", MESSAGE]]) {
+  test(`a claim let go before its first write of the run's ${what} asks the disk for no write`, async () => {
+    const { disk } = outAt(() => false, 0);
+    // The message's row: the folder is there already, and only the message's write gets the let-go claim's signal.
+    if (what === "message") await start(disk, QUICK);
+    disk.files.delete(MESSAGE);
+    const asked = [];
+    const put = disk.putObject.bind(disk);
+    disk.putObject = async (at, body) => {
+      asked.push(at);
+      return put(at, body);
+    };
+    const letGo = { ...QUICK, signal: AbortSignal.abort(), claim: AbortSignal.abort() };
+    const archil = { disk, region: "aws-us-east-1", image: undefined, secrets: new Set(), release() {} };
+    const open = (firstWrite) => openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: "acme", runId: "r1", archil, log: () => {}, firstWrite });
+    const outcome = await (what === "folder"
+      ? open(letGo)
+      : open(QUICK).then((run) => placeRunInputs("/nonexistent-data", "r1", run.workspace, [], "Say done.", false, letGo))
+    ).then(() => undefined, (error) => error);
+    assert.equal(asked.filter((at) => at === key).length, 0, `the disk was asked for ${JSON.stringify(asked)}`);
+    assert.ok(outcome instanceof Error, "the let-go claim's write is refused");
+    assert.match(outcome.message, /the run's claim was let go before this write, so nothing was written/);
+  });
+}
+
+test("a person's stop before the first write leaves it to the run's process to end: the write is made", async () => {
+  const { disk } = outAt(() => false, 0);
+  await start(disk, { ...QUICK, signal: AbortSignal.abort(), claim: new AbortController().signal });
+  assert.equal(disk.files.has(MESSAGE), true);
+});
+
 test("a local folder's failure is said at once, a full disk's code read as no network's", async () => {
   let tries = 0;
   const full = new WorkspaceError("UNAVAILABLE", "the disk is full", { cause: Object.assign(new Error("no space left"), { code: "ENOSPC" }) });

@@ -172,7 +172,7 @@ import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { acknowledgeProjects } from "./source-sync/checkpoint-gate.js";
 import { LocalSources } from "./source-sync/local.js";
 import { beginSourceIO } from "./source-sync/io.js";
-import { createLister, listerTimesOf } from "./run-listing.js";
+import { createLister, listerTimesOf, listingKeepOf } from "./run-listing.js";
 import { heldWaitRereadMsOf } from "./held-waits.js";
 import { createRunChangeFeed } from "./jobs/run-change-feed.js";
 import { createRunNotices } from "./jobs/run-notices.js";
@@ -1947,6 +1947,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ...(options.listerIdleMs !== undefined ? { idleMs: options.listerIdleMs } : {}),
     minMs: checked.listerTimes.minMs,
     passMs: checked.listerTimes.passMs,
+    keepOf: (run, deps) => listingKeepOf(store, run, deps),
   });
   /** Whether the offers held now were made from `inputs` (offersInputs). */
   const offersMadeFrom = (inputs: readonly (string | undefined)[]): boolean => offersFrom !== undefined && sameInputs(inputs, offersFrom);
@@ -2830,7 +2831,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     };
     sourcesBy.set(from.store, noted);
     return noted;
-  });
+  }, (line) => log?.(line));
   const runReadDepsFor = (origin: string, from?: ReadSources): ViewDeps => ({ ...viewDepsFor(origin, from), recordings: (from ?? readSources).recordings, artifactFile: (from ?? readSources).artifactFile });
   const ownOriginOf = (): string => options.publicUrl ?? url;
   // The run read routes (a run's files, its browser state, its workflow graph) over the one store (run-reads-over-store):

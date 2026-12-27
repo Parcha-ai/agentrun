@@ -68,6 +68,29 @@ describe("Timeline, a tool result", () => {
       expect(h).not.toContain("text-destructive-text");
     }
   });
+  // The four ways a call does not do its work, as the server marks them: only the one that failed by itself is red.
+  it("a call cut off by a stop reads Stopped in a neutral chip, a denied one Refused, and only one that failed the red Error", () => {
+    const chips = (over: Partial<TimelineRow>) => {
+      const h = html(row({ tool_name: "bash", tool_status: "failed", summary: "Ran `make`", ...over }));
+      return { words: ["Error", "Refused", "Stopped"].filter((word) => h.includes(`>${word}<`)), red: /border-destructive|text-destructive/.test(h) };
+    };
+    expect(chips({ interrupted: true })).toEqual({ words: ["Stopped"], red: false });
+    // One the run's end closed has no status.
+    expect(chips({ interrupted: true, tool_status: null })).toEqual({ words: ["Stopped"], red: false });
+    // Denied by a person (its status is null once the answer shows below it), and refused by a rule.
+    expect(chips({ refused: true, tool_status: null })).toEqual({ words: ["Refused"], red: false });
+    expect(chips({ refused: true })).toEqual({ words: ["Refused"], red: false });
+    expect(chips({})).toEqual({ words: ["Error"], red: true });
+    // A call held for an approval has no status either, and was not stopped.
+    expect(chips({ tool_status: null })).toEqual({ words: [], red: false });
+  });
+  it("a stopped call's result folds into its call's step with the mark", () => {
+    const call = row({ id: "call", kind: "tool_use", tool_name: "bash", tool_use_id: "b1", summary: "Ran `make`" });
+    const result = row({ id: "result", seq: 2, tool_name: "bash", tool_use_id: "b1", tool_status: "failed", interrupted: true, summary: "Ran `make` interrupted" });
+    const h = renderToStaticMarkup(<Timeline rows={[call, result]} live={false} />);
+    expect(h).toMatch(/>Stopped</);
+    expect(h).not.toMatch(/>Error</);
+  });
   // QA: a script stopped at a refused call read a red Error while every other refused step read Refused. Its row is
   // refused now. Its chip covers both ways a script is refused (before it starts, as a spend cap does, or at a call inside
   // it) and points at its nested rows for which calls ran: it never says that nothing ran, nor that some did.

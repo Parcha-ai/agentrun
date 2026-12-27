@@ -24,7 +24,7 @@ import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
-import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionIO, type SessionSpec } from "@parcha/agentrun-kernel";
+import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionIO, type SessionSpec, TURN_UNANSWERED, type TurnStatus } from "@parcha/agentrun-kernel";
 import { backgroundWatched, exitCodeOf } from "@parcha/agentrun-kernel/kernel";
 import { modelWire, routed, wireOf } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
@@ -79,7 +79,7 @@ import { type AdapterRun, type AdapterRunSpec, hostLifecycle, type RunCapConfig 
 import { adapterRunGate, type AdapterSpecDeps, answersCut, BROWSER_TOOL, browserHostTools, browserListed, browserSkillLaid, buildToolHost, capModelOf as capModelOfRoute, claimLiveAt, graderRouteOf, heldModelOf, hostToolCtxOf, type LearnedTier, learnedTierRoutes, learnedTiers, learnedWorkflowHostTool, learnsWorkflows, mcpReachOf, modelAskOf, PI_WIRES, seedEvalFiles, webHostTools } from "./adapter-run-spec.js";
 import { childLearningOf } from "./child-learning.js";
 import { GITHUB_OPERATOR, runOperatorGithub } from "./operator-github.js";
-import { withRunToken, withRunTokenNote } from "../onepassword/run-token.js";
+import { withDiskTokenNote, withRunToken, withRunTokenNote } from "../onepassword/run-token.js";
 import { openTierProxies, type TierProxies } from "./adapters/pi.js";
 import type { ModelRoute } from "./model-route.js";
 import { signInReads } from "../sign-ins-store.js";
@@ -125,7 +125,7 @@ import { githubAppAccess } from "./github-app.js";
 import { type Checkout, checkoutWhereNoExec, prCheckoutForClaim } from "./pr-checkout.js";
 import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
-import { runnerPolicy } from "../sandbox-policy.js";
+import { computerRuns, runnerPolicy } from "../sandbox-policy.js";
 import { commandGrantsAllowed } from "./run-env.js";
 import { bashPolicyOf } from "../bash-read-only.js";
 import { bindDirectWeb } from "../web-run.js";
@@ -895,7 +895,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const onepassword = await onepasswordAtClaim;
   const commandEnv = commandGrants ? withRunToken(github?.commandEnv, onepassword) : undefined;
   const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, ...(commandEnv ? { commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), aliases: [scratch], ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
-  run.sandbox?.(runnerPolicy(deps.childIsolation, tools.shell, bashPolicy, !!commandEnv, {
+  // A bash at the disk gets no 1Password token (workspace/run-tools.ts): a run with nothing else to hand hands nothing.
+  const tokenHanded = tools.shell !== "local" || computerRuns(tools.computer);
+  run.sandbox?.(runnerPolicy(deps.childIsolation, tools.shell, bashPolicy, commandEnv !== undefined && (github?.commandEnv !== undefined || tokenHanded), {
     granted: github?.commandEnv !== undefined || onepassword !== undefined, computer: tools.computer, computerImages: tools.computerImages,
   }));
   filedIn = tools.filed;
@@ -1141,15 +1143,16 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         throw error;
       }
       const turnEnd = session.turnEnd.bind(session);
+      const owedTurn = session.owedTurn?.bind(session);
+      // A ChatGPT plan's limit reached is said as it is: it is the plan's, not the harness's. So is a host's login refused
+      // mid-turn, and its CLI's held network, their code first, and a turn nothing answers any more.
+      const named = (end: { status: TurnStatus; error?: string }) =>
+        end.error && end.error !== PLAN_LIMIT_WORDS && end.error !== TURN_UNANSWERED && !(hostLogin && (endedOnModelLogin(end.error) || endedOnLoginEgress(end.error))) ? { ...end, error: `${name}: ${end.error}` } : end;
       const close = session.close.bind(session);
       const port = session.port?.bind(session);
       return Object.assign(session, {
-        turnEnd: async () => {
-          const end = await turnEnd();
-          // A ChatGPT plan's limit reached is said as it is: it is the plan's, not the harness's. So is a host's login refused
-          // mid-turn, and its CLI's held network, their code first.
-          return end.error && end.error !== PLAN_LIMIT_WORDS && !(hostLogin && (endedOnModelLogin(end.error) || endedOnLoginEgress(end.error))) ? { ...end, error: `${name}: ${end.error}` } : end;
-        },
+        turnEnd: async () => named(await turnEnd()),
+        ...(owedTurn ? { owedTurn: () => owedTurn()?.then(named) } : {}),
         close: async () => {
           await closeFront?.();
           await hub?.close().catch(() => undefined);
@@ -1384,7 +1387,11 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // redactor, as pi's do. Listed in the order the agent grants them, as main lists a CLI run's tools.
   const sessionTools = inGrantOrder([...tools.hostTools(withKindTools(granted, tools), { results, writes: gate.writes(), opsRefused: gate.opsRefused() }),...[...webTools, ...browserTools, ...(askTool ? [askTool] : []), ...(learnedTool ? [learnedTool] : [])].map((tool) => answersCut(tool, held))], granted);
   // A bash policy hands its commands no token (workspace/run-tools.ts), so its agent is told nothing of one.
-  const instructions = withRunTokenNote(withFalVoice(baseInstructions, written, sessionTools, keyed && gate.permissions.policy("fal") !== "deny"), commandGrants ? onepassword : undefined);
+  // Nor does a bash at the disk get the 1Password token: its agent is told that 1Password needs a computer.
+  const instructions = withDiskTokenNote(
+    withRunTokenNote(withFalVoice(baseInstructions, written, sessionTools, keyed && gate.permissions.policy("fal") !== "deny"), commandGrants && tokenHanded ? onepassword : undefined),
+    commandGrants && tools.shell === "local" && granted.includes("bash") ? onepassword : undefined,
+  );
   // The browser's section, pi's own text, where the session's tools hold the browser's: no CLI harness renders an
   // extension's section, so the system prompt carries it, once.
   const browserSection = browserText(sessionTools.map((tool) => tool.name));
@@ -1609,7 +1616,10 @@ export function computerShell(hands: Hands, cwd: string, admit: RunShell["admit"
       } catch {
         output = "[redacted]\n";
       }
-      return { exitCode: exitCodeOf(ran) ?? null, output, timedOut: ran.timedOut };
+      // null says that a signal ended the command. One that ended with neither a code nor a signal known has undefined,
+      // which the front reads as "unknown", though RunShell's type does not name it.
+      const exitCode = exitCodeOf(ran) ?? (ran.signal === null ? undefined : null);
+      return { exitCode: exitCode as number | null, output, timedOut: ran.timedOut };
     },
   };
 }

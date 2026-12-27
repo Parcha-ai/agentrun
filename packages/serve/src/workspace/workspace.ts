@@ -182,8 +182,9 @@ export const EXEC_OUTPUT_MAX = 16 * 1024 * 1024;
 
 /** A run's folder: every path is relative to its root. */
 export interface Workspace {
-  /** The bytes of file `path`, or `length` of them from `offset` (a range past the end gives what is there). */
-  read(path: string, range?: { readonly offset?: number; readonly length?: number }): Promise<Uint8Array>;
+  /** The bytes of file `path`, or `length` of them from `offset` (a range past the end gives what is there). `signal`, the
+   *  caller's (a tool call's): a read that waits for others (pieced.ts) is let go when it aborts. */
+  read(path: string, range?: { readonly offset?: number; readonly length?: number; readonly signal?: AbortSignal }): Promise<Uint8Array>;
   /** File `path` replaced by `data` (a string is UTF-8), atomically and durably; its parent directories made. An
    *  existing file keeps its mode. */
   write(path: string, data: Uint8Array | string): Promise<void>;

@@ -23,6 +23,8 @@ export interface CliRecord {
   /** What each sub-agent said and did, written, with what they add while it is, for `withinMs`: a park for one keeps the
    *  others' words, and one that never stops talking holds no park. */
   flushChildren(withinMs?: number): Promise<void>;
+  /** Every write asked of the record before this call has its answer, a failed one's too; it asks for none itself. */
+  written(): Promise<void>;
   /** The call `callId` is the sub-agent `child`'s (its gate's `conversation`): said before anything of it is written, so
    *  its start, its end and the calls it nests go on that child's conversation. */
   inChild(callId: string, child: string): void;
@@ -390,6 +392,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       } while ((last !== chain || childText.size > 0) && performance.now() < until);
       clearTimeout(timer);
     },
+    written: () => chain.catch(() => undefined),
     inChild: (callId, child) => void callChild.set(callId, child),
     within: (callId) => {
       const chain: string[] = [];

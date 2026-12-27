@@ -1899,14 +1899,19 @@ the run's folder may lose what was written since the last copy, and the words of
 is charged once, as before, when it comes back, and only up to its last answer when it does not. That time still counts
 against the run's spending limit. At the run's end a dead connection is tried again within the last copy's own time, so the
 files are copied before the sandbox is deleted. Each try is one line on the runner's log (`computer_reconnect`), which for a phone says which end broke
-(`ended`): `connection`, the way to the phone, or `program`, the driver on a phone still there. This holds while
+(`ended`): `connection`, the way to the phone, or `program`, the driver on a phone still there, and what turned the try away
+(`refusal`): the `connection`, an adb server that never listed the phone as a `device`, or its `locked` unlock code. This holds while
 the same runner has the run: a run that another runner takes over starts a new sandbox, as before.
 A desktop that runs commands is waited for the same way. A click or a key press that was on its way when the connection
 was cut is not sent again, and its answer says that it is not known whether it happened; one made during the wait is not
 sent either: the answer says that the desktop is back and to look at the screen first. A desktop that does not come back is deleted
 and no new one starts: each later call of it says so, and the run goes on.
 A phone is waited for as a desktop is: the same phone, its apps as they were, or none. A phone's time ends at its last
-answer when it does not come back. While a phone held for its owner is waited for, its owner's calls answer `timeout`, and
+answer when it does not come back. When its adb address refuses three tries in a row while its provider has it ready, its
+adb access is turned off and on once, inside the same 90 s (`computer_line_renewed` on the log says how that ended: `on`,
+`none` or `failed`), and nothing runs on it before it reads as the same phone, not started again. A phone that owes an
+answer and sends nothing for 15 s is asked once for a sign of life; one that gives none within 15 s is connected to
+again the same way. While a phone held for its owner is waited for, its owner's calls answer `timeout`, and
 `gone` only once it is lost, so nobody lets go of a phone that may come back.
 
 **A one-phone plan.** Set `PHONE_HARNESS_SESSION_LIMIT=1` on the server if the account can run one phone at a time.
@@ -4543,7 +4548,8 @@ command of the run (bash, a background command, a computer's shell, a pane's com
 `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, and the box image's `op` (the 1Password CLI's shim) signs
 in with it: `op read op://Vault/Item/field` and `op run -- cmd` work as they do on a laptop. Nothing writes it to a file,
 the image or the run's folder. A bash policy or [strict command grants](#strict-command-grants) withholds the token
-from commands. The runner uses the run's token for 1Password references such as MCP headers and pane grants.
+from commands. A command that runs at the disk (bash in a run with no computer) gets no 1Password key either, and the
+agent is told that 1Password needs a computer. The runner uses the run's token for 1Password references such as MCP headers and pane grants.
 If a run supplies its own token, it takes precedence over the server's `OP_SERVICE_ACCOUNT_TOKEN`.
 An API-only server (`AGENTRUN_API_ONLY=1`), which hosts many workspaces, never reads with its own token: a run there
 that brings none reads no 1Password, and its commands get no `OP_SERVICE_ACCOUNT_TOKEN`. Its runners learn it from the
@@ -6678,6 +6684,18 @@ when it fails, however many tries it took: 5 failed firings in a row turn the tr
 sends `trigger.failed`. A host whose start lands while its firing waits on a retry (it answered too late) has that run
 made the firing's, `started`, while its trigger has room for it. A start that lands just as the server records the
 hook's answer keeps the firing `started` with its run: the answer doesn't set it back to `sent`, fail it or count it.
+
+A host that took a firing and will start no run for it releases it, so the trigger's room is free at once and not at
+`start_by`: `POST /v2/triggers/{trigger_id}/firings/{firing_id}/release` with `error`, its words (1 to 500 characters),
+and optionally `reason`, what ended its job.
+
+- `failed`, or no `reason`: the firing is `failed` with the code `host_released`, counts toward the trigger's failure
+  streak and sends `trigger.failed`, as any failed firing does.
+- `cancelled`, when the job was cancelled and nothing failed: the firing is `skipped` with the code `cancelled`. No
+  `trigger.failed` goes out, and the streak is neither added to nor reset.
+
+Any other `reason` is refused with 422. The first release stands: another one, with either reason, answers the firing as
+it is. A firing whose run started is refused with 422 `not_due`, which names the run.
 
 A firing the server's stop cuts short stays due and is handed again at the next start, under the same `webhook-id`.
 

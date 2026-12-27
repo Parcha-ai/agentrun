@@ -103,7 +103,8 @@ export async function runTui(tui, { values, env, io, cli }) {
     const read = await readNow();
     return { paused: read?.idle_paused === true, cap: atCap(read, runId, flags, "send your message here"), over: endOf(read) !== undefined, waits: waitingOn(read?.pending, (tool) => printable(inert(String(tool ?? ""))).slice(0, 100)) };
   };
-  // Every file the TUI writes is in this folder, removed once the TUI has exited; the helper's socket is in it too.
+  // Every file the TUI writes is in this folder, removed once the TUI has exited; the helper's socket is in it too,
+  // unless its path there is too long for one (socketIn in pin.mjs).
   // Not under a temp folder: a TUI reads the settings of a project it finds in any folder above its own, and in a shared
   // one another user of this machine could leave some.
   const cache = cacheOf(env);

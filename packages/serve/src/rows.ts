@@ -185,16 +185,30 @@ export class RowLog {
   /** The changes after `after`, at most `limit` rows. A cursor from before this log (this.base), from another server,
    *  ahead of this run, or 0 answers every row with `reset`. */
   page(after: number, limit: number): Page {
+    return this.pages(after, limit, 1)[0]!;
+  }
+
+  /** page(after, limit) and up to `most` pages in all: each one after it as page() would answer it, asked with the
+   *  next_after of the one before. All are cut at once, so they are of one state of the log, its rows sorted once. */
+  pages(after: number, limit: number, most: number): Page[] {
     const reset = after <= 0 || after < this.base || after > this.last || !this.clock.ours(after);
     const slots = [...this.slots.values()];
     const changed = slots.filter((s) => !s.dropped && (reset || s.change > after)).sort((a, b) => a.change - b.change);
-    const has_more = changed.length > limit;
-    const taken = changed.slice(0, limit);
-    const upto = has_more ? taken.at(-1)!.change : this.last;
-    const drop = reset ? [] : slots.filter((s) => s.dropped && s.change > after && s.change <= upto).map((s) => s.id);
-    const rows = taken.map((s) => s.row).sort((a, b) => a.seq - b.seq);
-    const unchanged = !reset && rows.length === 0 && drop.length === 0 && this.stateChange <= after;
-    return { reset, rows, drop, next_after: upto, unchanged, has_more };
+    const pages: Page[] = [];
+    let from = after;
+    for (let at = 0; pages.length < most; at += limit) {
+      const has_more = changed.length > at + limit;
+      const taken = changed.slice(at, at + limit);
+      const upto = has_more ? taken.at(-1)!.change : this.last;
+      // Every row is in a reset answer, whichever were dropped: only the first page of these can be one.
+      const drop = reset && at === 0 ? [] : slots.filter((s) => s.dropped && s.change > from && s.change <= upto).map((s) => s.id);
+      const rows = taken.map((s) => s.row).sort((a, b) => a.seq - b.seq);
+      const unchanged = !reset && rows.length === 0 && drop.length === 0 && this.stateChange <= from;
+      pages.push({ reset: reset && at === 0, rows, drop, next_after: upto, unchanged, has_more });
+      if (!has_more) break;
+      from = upto;
+    }
+    return pages;
   }
 
   /** Resolves on the next change, or after `ms`. */

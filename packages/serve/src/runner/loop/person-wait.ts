@@ -104,6 +104,9 @@ export function createPersonWait(live: {
   readonly askCut: TurnCut;
   readonly closeParkAdmission: (gate: Gate) => void;
   parkClaim(on: Harness, gate: Gate, cause: "answer"): Promise<LoopEnd>;
+  /** The wait for what a command answered early left open, before the park can be read; an end when the claim ended in it.
+   *  Without it nothing is waited for. */
+  openEndedBeforePark?(on: Harness, conversation: Conversation, gate: Gate): Promise<LoopEnd | undefined>;
   parkingOnAsk(): undefined;
   /** The messages being placed now, waited for, at most `ms` (as a stop's settle by default); `more`: those still being
    *  placed then, once they are. */
@@ -115,7 +118,7 @@ export function createPersonWait(live: {
   endsOnAsk(): Promise<boolean>;
   readonly stopping: boolean;
 }) {
-  const { options, now, said, parkingOnAsk, settlePlacing, answerHeld, unreadSteers, steersTaken, endsOnAsk, parkClaim } = live;
+  const { options, now, said, parkingOnAsk, settlePlacing, answerHeld, unreadSteers, steersTaken, endsOnAsk, parkClaim, openEndedBeforePark } = live;
   /** The tool hosts' holds while the run waits in its claim on the person's answer (HostLifecycle.personWait): dropped
    *  once the wait is over, whichever way it ends. */
   const waitHolds: PersonWait[] = [];
@@ -147,6 +150,8 @@ export function createPersonWait(live: {
   async function parkOnAsk(on: Harness, conversation: Conversation, theGate: Gate, callId: string): Promise<LoopEnd> {
     parkingOnAsk();
     live.closeParkAdmission(theGate);
+    const ended = await openEndedBeforePark?.(on, conversation, theGate);
+    if (ended) return ended;
     const parkedAt = theGate.expect(writesEntry(KINDS.personAsked, (entry) => entry.callId === callId), { run: { state: "parked", summary: ASK_PERSON_WAITING } });
     parkedAt.catch(() => undefined);
     await on.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.personAsked, data: { callId } }), live.context);
