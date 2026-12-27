@@ -38,7 +38,8 @@ afterEach(() => {
 test("a large feed is read whole in a process of its own, which gets no environment and none of the feed, and is gone after it", { skip: linux }, async () => {
   assert.ok(LARGE.length > PARSE_THREAD_CHARS && SMALL.length < PARSE_THREAD_CHARS);
   const reading = parseOffLoop(LARGE);
-  const [worker] = await until(() => { const now = workersOf(); return now.length && envNamesOf(now[0].pid).length < 5 && now; });
+  // Past its launcher: the worker's own command line, not setpriv's or the shell's.
+  const [worker] = await until(() => { const now = workersOf().filter(({ args }) => args.startsWith(process.execPath)); return now.length && now; });
   assert.deepEqual(envNamesOf(worker.pid).filter((name) => !name.startsWith("NODE_CHANNEL_")), []);
   assert.match(worker.args, /^\S+ --max-old-space-size=512 --max-semi-space-size=4 \S+parse-worker\.js$/);
   const feed = await reading;
@@ -127,7 +128,6 @@ test("a large listing its process can't be made for, or that outgrows it, is ref
 test("a server that is killed leaves no such process behind", { skip: linux || (parentWatchHere() === "pdeathsig" ? false : "no parent-death signal here") }, async (t) => {
   const server = fork(new URL("./fixtures/parse-apart-parent.mjs", import.meta.url));
   t.after(() => server.kill("SIGKILL"));
-  // Past its launcher: the worker's own command line, not setpriv's or the shell's.
   const [worker] = await until(() => { const now = workersOf(server.pid).filter(({ args }) => args.startsWith(process.execPath)); return now.length && now; });
   process.kill(worker.pid, "SIGSTOP"); // held mid-job, so its end is the kernel's signal, never its own
   server.kill("SIGKILL");
