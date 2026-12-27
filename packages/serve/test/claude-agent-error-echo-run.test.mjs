@@ -39,7 +39,7 @@ process.env.AGENTRUN_CLAUDE_AGENT_STANDIN = "1";
 
 // Counts, never a value. Skipped, not failed, where the machine holds a key of its own: the rows below pass there too.
 test("the rows of this file run with no secret held", { skip: heldHere > 0 && "this machine's environment holds a launcher key" }, () => {
-  assert.equal(offeredSecrets({ ...process.env, EXAMPLE_API_KEY: "made-up-value-for-this-test" }).length > 0, true);
+  assert.equal(offeredSecrets({ ...process.env, EXAMPLE_API_KEY: "fake-test-key" }).length > 0, true);
   assert.equal(offeredSecrets(process.env).length, 0);
 });
 
