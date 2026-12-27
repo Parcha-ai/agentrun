@@ -5,7 +5,8 @@
 import { reportedTurns } from "@parcha/agentrun-kernel";
 import type { Context } from "@earendil-works/chord/context";
 import { type MessageOrigin, originOf } from "../timeline/index.js";
-import type { ConversationId, ConversationRecord, EntryRecord, SubmissionRecord, TaskRecord } from "@earendil-works/pi-durable";
+import type { ConversationId, ConversationRecord, EntryId, EntryRecord, SubmissionRecord, TaskRecord } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { inReflect, reflectRanges } from "./end-of-run.js";
 import { type CallEndData, type CallStartData, KINDS, type MessageData, type MessageRole, type SessionKeyData } from "./journal-kinds.js";
 // Reads only (JournalReads): a run's live journal (journal(claim)) and the server's read-only view (store.readJournal) both
@@ -120,6 +121,20 @@ export async function newestRootEntryOf(journal: JournalReads, kinds: readonly s
     if (found !== undefined || page.next === undefined) return found;
     cursor = page.next;
   }
+}
+
+/** The id of the newest entry of the run's root, 0 when it has none. */
+export async function newestRootEntryId(journal: JournalReads, context: Context): Promise<number> {
+  if (!(await journal.conversation(ROOT_CONVERSATION_ID, context))) return 0;
+  const { items } = await journal.scanEntries({ conversationId: ROOT_CONVERSATION_ID, order: "descending" }, 1, undefined, context);
+  return items[0] ? entryNumber(items[0]) : 0;
+}
+
+/** The entries of the run's root after entry `id`, oldest first; undefined when they are more than one page. */
+export async function rootEntriesSince(journal: JournalReads, id: number, context: Context): Promise<readonly EntryRecord[] | undefined> {
+  if (!(await journal.conversation(ROOT_CONVERSATION_ID, context))) return [];
+  const page = await journal.scanEntries({ conversationId: ROOT_CONVERSATION_ID, order: "ascending", minEntryId: (id + 1) as unknown as EntryId }, PAGE, undefined, context);
+  return page.next === undefined ? page.items : undefined;
 }
 
 const entryNumber = (entry: EntryRecord): number => Number(entry.id);
