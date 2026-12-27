@@ -69,6 +69,8 @@ const EDIT_PARAMETERS = {
   required: ["path", "edits"],
 };
 const BASH_WORDS = "Execute a bash command in the current working directory. Returns combined stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.";
+/** Said only on a computer, which ends what a command leaves running when the command ends. */
+const BASH_LEFT_RUNNING_SENTENCE = " A program the command leaves running (with &, nohup or setsid) is ended with it: start one that should keep running, such as a server, with bash_background.";
 
 /** bash's timeout, said: the default and this run's ceiling, and, where background processes run, where longer work goes. */
 export function bashTimeoutWords(maxExecS: number, background: boolean): { sentence: string; parameter: string } {
@@ -165,7 +167,7 @@ export function hostToolDefs(options: { maxExecS: number; shell: ShellPlace; gre
     },
     required: ["command"],
   };
-  defs.push(host("bash", "shell", `${BASH_WORDS}${words.sentence}`, bashParameters, false));
+  defs.push(host("bash", "shell", `${BASH_WORDS}${shell === "computer" ? BASH_LEFT_RUNNING_SENTENCE : ""}${words.sentence}`, bashParameters, false));
   if (shell === "local") return defs;
   for (const tool of BACKGROUND_DEFS) defs.push(host(tool.name, "shell", tool.description, tool.parameters, tool.replaySafe, tool.name === "bash_output" || tool.name === "bash_list" || tool.name === "bash_signal"));
   return defs;
