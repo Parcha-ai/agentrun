@@ -82,8 +82,12 @@ export async function writeRecensus(tx: Pick<SqliteExecutor, "get">, runId: stri
   const wrote = await tx.get<{ run_id: string }>("UPDATE run_launch SET census = ? WHERE run_id = ? AND census = ? AND sealed IS NULL RETURNING run_id", census, runId, over.json);
   if (wrote) return "written";
   if (!over.sealed) return "moved";
-  const now = await sealedOf(tx, runId);
-  return now !== null && Buffer.compare(Buffer.from(now), Buffer.from(over.sealed)) === 0 ? "waiting" : "moved";
+  const now = await tx.get<{ sealed: Uint8Array | null; census: string | null }>("SELECT sealed, census FROM run_launch WHERE run_id = ?", runId);
+  if (!now) return "moved";
+  // On Postgres each statement reads the newest commits: the end that writes the marker can land after the UPDATE found
+  // none. The launch then holds exactly what the UPDATE looks for, so the caller's next try writes.
+  if (now.sealed === null) return now.census === over.json ? "waiting" : "moved";
+  return Buffer.compare(Buffer.from(now.sealed), Buffer.from(over.sealed)) === 0 ? "waiting" : "moved";
 }
 
 /** Run `runId`'s launch columns, and `more` beside them. StoreLaunchMissing when the run has none, never a default. */
