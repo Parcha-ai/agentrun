@@ -23,6 +23,10 @@ import type { CodemodeRemoteExchange, CodemodeRemoteReply, CodemodeRemoteRequest
 
 import { argumentsOf, imagesIn, plain } from "./script-values.js";
 
+// A stop signal sent to every process ends neither this host nor the script it holds, as it doesn't end the run's process
+// (run-child.ts). Its parent ends it by SIGKILL, and so does its parent's own end.
+for (const name of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(name, () => {});
+
 type Line = Record<string, unknown>;
 
 /** The last line's write, done once the line has left this process: a write to a pipe can finish after write() returns,
