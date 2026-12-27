@@ -23,6 +23,7 @@ import {
 } from "@earendil-works/pi-durable/env";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { forModelBlocks } from "../result.js";
+import { OUTPUT_DIR } from "./attach.js";
 import { portPath, relativePath } from "./paths.js";
 import type { CommandEnv } from "../runner/operator-github.js";
 import { noteLine, type Stat, type Workspace, WorkspaceError } from "./workspace.js";
@@ -30,7 +31,7 @@ import { noteLine, type Stat, type Workspace, WorkspaceError } from "./workspace
 /** The most names a read of a folder lists (fileAt). */
 export const FOLDER_ENTRIES = 200;
 /** Where a long bash output is spilled whole, in the run's folder. */
-export const OUTPUT_DIR = ".agentrun/output";
+export { OUTPUT_DIR };
 /** How much of a spill is held before it is appended to its file. */
 const SPILL_FLUSH_BYTES = 1024 * 1024;
 /** How much one step of a line scan reads. */

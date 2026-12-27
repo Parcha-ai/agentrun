@@ -31,7 +31,7 @@ import { within } from "./computer-reconnect.js";
 import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
 import { openStep } from "../open-steps.js";
 import { type StepMarks, stepNow } from "../step-marks.js";
-import type { Behind } from "./attach.js";
+import type { Behind, LandedOptions } from "./attach.js";
 import type { Workspace } from "./workspace.js";
 
 /** A file or a directory of the folder as the store holds it, by its path relative to the folder. */
@@ -523,9 +523,14 @@ export function finalGuarded(sync: FolderSyncs): { sync: (asked?: SyncAsked) => 
  *  their final sync, as the command's call would have waited had it not answered early: with no limit while the syncs get
  *  further. A command's end is waited for within its own bound (attach.ts END_WAIT_MS). A lost computer, or a connection
  *  that did not come back, fails the syncs, and that ends the wait too. Syncs that stand still for `stillMs`, as long as
- *  the store is waited for in one write, are given up: the final sync then says what it could not save. */
-export function earlyAnswers(sync: (asked?: SyncAsked) => Promise<Result<void>>, held: HeldFolder, stillMs: number = WRITE_TRIES_MS): { sync: (asked?: SyncAsked) => Promise<Result<void>>; behind: Behind; open: () => Promise<void> } {
+ *  the store is waited for in one write, are given up: the final sync then says what it could not save. `client`: the
+ *  computer's client as the calls of a synced folder take it, `syncing` made over `under`. Once a command was answered
+ *  early, a call that asks for it (attach.ts LandedOptions) is told what the computer itself answered, while its own
+ *  answer waits for the sync. */
+export function earlyAnswers(sync: (asked?: SyncAsked) => Promise<Result<void>>, held: HeldFolder, stillMs: number = WRITE_TRIES_MS): { sync: (asked?: SyncAsked) => Promise<Result<void>>; behind: Behind; open: () => Promise<void>; client: (under: ComputerClient, syncing: (under: ComputerClient) => ComputerClient) => ComputerClient } {
   let early = false;
+  // The calls the computer answered whose own answers still wait, told once a command was answered early.
+  const untold = new Map<NonNullable<LandedOptions["landed"]>, () => void>();
   const waited = new Set<Promise<unknown>>();
   const add = <T>(one: Promise<T>): Promise<T> => {
     waited.add(one);
@@ -555,6 +560,35 @@ export function earlyAnswers(sync: (asked?: SyncAsked) => Promise<Result<void>>,
     behind: (behind) => {
       early = true;
       void add(Promise.resolve().then(behind));
+      for (const tell of untold.values()) tell();
+      untold.clear();
+    },
+    client: (under, syncing) => {
+      const over = syncing({
+        call: async (method, params, options?: LandedOptions) => {
+          const landed = options?.landed;
+          if (landed === undefined) return under.call(method, params, options);
+          const { landed: _landed, ...rest } = options!;
+          const answer = await under.call(method, params, rest);
+          const landedAt = Date.now();
+          // A run's own process is told across its channel: a word that does not get there is nobody's failure.
+          const tell = () => void (async () => landed(answer, Date.now() - landedAt))().catch(() => undefined);
+          if (early) tell();
+          else untold.set(landed, tell);
+          return answer;
+        },
+        close: () => under.close(),
+      });
+      return {
+        call: async (method, params, options?: LandedOptions) => {
+          try {
+            return await over.call(method, params, options);
+          } finally {
+            if (options?.landed) untold.delete(options.landed);
+          }
+        },
+        close: () => over.close(),
+      };
     },
     open: async () => (early ? (open ??= wait().finally(() => void (open = undefined))) : undefined),
   };

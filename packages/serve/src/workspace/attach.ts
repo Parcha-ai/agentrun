@@ -94,6 +94,11 @@ export type MountCheck = { readonly readBackOf: (spec: MountSpec, epoch?: number
  *  they are given up, and never fails. The run's end and park wait for it (synced-folder.ts earlyAnswers). */
 export type Behind = (wait: () => Promise<void>) => unknown;
 
+/** A computer call's options as a synced folder's client takes them (synced-folder.ts earlyAnswers): `landed` is told what
+ *  the computer itself answered, and how many ms before, where the call's own answer still waits for the folder's sync
+ *  once a command of the run was answered early. Never told in a run without such a command. */
+export type LandedOptions = { readonly signal?: AbortSignal; readonly landed?: (answer: Result<unknown>, sinceMs: number) => void };
+
 /** Who asked for a read-back of a computer's mount (the provider's read of the machine), as its step mark says it
  *  (computer.provider_attach's `caller`, step-marks.ts): the run's tools' attach as part of the sandbox's start (`setup`),
  *  or at its first call (`attach_to`); the runner's folder that follows a sandbox made at the run's first call
@@ -152,6 +157,11 @@ const END_WAIT_MS = 120_000;
 /** Runs work outside the tool call that asks for it: a computer call made there is not written on the call's row, and
  *  never has a new computer started in place of a lost one. */
 const outsideCall = AsyncLocalStorage.snapshot();
+/** The folder that keeps the whole output of commands whose answers are cut (pi-env.ts), in the run's folder. In a copied
+ *  folder where a command was answered early, an append to a file of it answers once the computer has the bytes, and the
+ *  folder's sync goes on behind it: the run's end and park wait for that sync (synced-folder.ts earlyAnswers). Any other
+ *  append waits for it itself. */
+export const OUTPUT_DIR = ".agentrun/output";
 /** How long exec waits for the computer's word on when a process ended. */
 const LIST_MS = 5_000;
 /** What exec's answer says when it goes out before the program's end was seen: the computer did not say it ended, or it
@@ -194,7 +204,7 @@ const chunks = (bytes: Uint8Array): Uint8Array[] => {
  * the answer goes out. Without `copied`, exec waits for both.
  */
 export function attachedWorkspace(base: Workspace, computer: AttachableComputer, options: { readonly synced?: (path: string, only?: "file") => Promise<boolean>; readonly copied?: { readonly runId?: string; readonly log: (line: string) => void; readonly behind?: Behind } } = {}): Workspace {
-  const call = <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"]): Promise<Result<DaemonMethods[M]["result"]>> => computer.client.call(method, params);
+  const call = <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: LandedOptions): Promise<Result<DaemonMethods[M]["result"]>> => (options === undefined ? computer.client.call(method, params) : computer.client.call(method, params, options));
   /** What the computer's list says of process `id`: whether it ended, and whether it ran for less than `ms` by the
    *  computer's own clock. No answer within LIST_MS, or a list without it: neither. */
   const listedEnd = async (id: string, ms: number): Promise<{ ended: boolean; within: boolean }> => {
@@ -207,6 +217,27 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
     return { ended: true, within: one.endedAt - one.startedAt < ms };
   };
   const { copied } = options;
+  /** One log line for what failed behind an answer that had gone out. */
+  const say = (event: string, code: string): void => {
+    try {
+      copied?.log(logLine(event, { ...(copied.runId === undefined ? { computer: computer.id } : { run: copied.runId }), code, level: "warn" }));
+    } catch { /* the log's own error: nobody waits for this */ }
+  };
+  /** The files of OUTPUT_DIR the computer has and the folder's sync has not answered for, by path. */
+  const unsynced = new Map<string, Promise<unknown>>();
+  /** Appends `data` to a file of OUTPUT_DIR: answers once the computer has it. */
+  const appendKept = async (rel: string, abs: string, data: string): Promise<void> => {
+    let landed: LandedOptions["landed"];
+    const there = new Promise<{ answer: Result<unknown> }>((resolve) => { landed = (answer) => resolve({ answer }); });
+    const wrote = call("files.write", { path: abs, data, append: true, parents: true }, { landed });
+    const first = await Promise.race([value(wrote, rel).then(() => undefined), there]);
+    if (first === undefined) return;
+    await value(Promise.resolve(first.answer), rel);
+    const over = Promise.all([unsynced.get(rel), wrote.then((result) => (result.ok ? undefined : say("command_output_sync_failed", result.error.code)), () => say("command_output_sync_failed", "failed"))]).then(() => {
+      if (unsynced.get(rel) === over) unsynced.delete(rel);
+    });
+    unsynced.set(rel, over);
+  };
   /** Behind an answer that went out before process `id`'s end was seen: waits for that end, so that the folder is synced
    *  after it, at most END_WAIT_MS; the sync after an end that came has no bound here, as in a call that waits for it.
    *  Never throws and never keeps this process running; what fails is one log line. */
@@ -235,9 +266,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
     const code = await Promise.race([failure(), bound]);
     clearTimeout(timer);
     if (code === undefined) return;
-    try {
-      copied?.log(logLine("command_end_sync_failed", { ...(copied.runId === undefined ? { computer: computer.id } : { run: copied.runId }), code, level: "warn" }));
-    } catch { /* the log's own error: nobody waits for this */ }
+    say("command_end_sync_failed", code);
   };
   const synced = async (rel: string, only?: "file"): Promise<void> => {
     if (options.synced === undefined || (await options.synced(rel, only))) return;
@@ -406,7 +435,10 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       const { rel, abs, segments } = below(path, "a file");
       await noLinkOnTheWay(segments, segments.length - 1, rel);
       noLink(await statOf(abs, rel), rel);
-      for (const part of chunks(bytesOf(data))) await value(call("files.write", { path: abs, data: base64(part), append: true, parents: true }), rel);
+      for (const part of chunks(bytesOf(data))) {
+        if (copied !== undefined && rel.startsWith(`${OUTPUT_DIR}/`)) await appendKept(rel, abs, base64(part));
+        else await value(call("files.write", { path: abs, data: base64(part), append: true, parents: true }), rel);
+      }
       await synced(rel);
     },
 
@@ -448,7 +480,10 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       await synced(rel);
     },
 
-    grep(pattern: string, options?: GrepOptions): Promise<GrepResult> {
+    async grep(pattern: string, options?: GrepOptions): Promise<GrepResult> {
+      // The folder's copy is searched, so a search of a file of OUTPUT_DIR, or of a folder it is in, waits for its sync.
+      const under = options?.path;
+      if (under !== undefined) await Promise.all([...unsynced].filter(([rel]) => rel === under || rel.startsWith(`${under}/`)).map(([, over]) => over));
       return base.grep(pattern, options);
     },
 
@@ -485,7 +520,13 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       if (signal?.aborted) throw abortError(signal);
       const { abs, rel } = at(options.cwd ?? "");
       const { stdin } = options;
-      const { id } = await value(call("process.start", { argv: [...argv], cwd: abs, env: { ...options.env }, ...(stdin !== undefined ? { stdin: true } : {}) }), rel);
+      // The start's own answer waits for the folder's sync. In a copied folder where a command was answered early that may
+      // take minutes, with the program running: its id and its age come first then (LandedOptions), and its limit counts
+      // from its start. The start's answer is waited for with the output below, so a sync that failed still fails the call.
+      let landed: LandedOptions["landed"];
+      const first = new Promise<{ id: string; sinceMs: number }>((resolve) => { landed = (started, sinceMs) => { if (started.ok) resolve({ id: (started.value as ProcessStartResult).id, sinceMs }); }; });
+      const start = value(call("process.start", { argv: [...argv], cwd: abs, env: { ...options.env }, ...(stdin !== undefined ? { stdin: true } : {}) }, ...(copied === undefined ? [] : [{ landed }])), rel);
+      const { id, sinceMs } = await Promise.race([start.then((started) => ({ id: started.id, sinceMs: undefined })), first]);
       const feed = async (bytes: Uint8Array): Promise<void> => {
         const parts = chunks(bytes);
         for (const [i, part] of parts.entries()) {
@@ -536,9 +577,11 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
           endListed = ended;
           giveUp();
         }), EXEC_LATE_MS);
-      }, timeoutMs);
+      }, sinceMs === undefined ? timeoutMs : Math.max(1, timeoutMs - sinceMs));
       const onAbort = (): void => { aborted = true; kill(); };
       signal?.addEventListener("abort", onAbort, { once: true });
+      // Aborted while the start's word was on its way.
+      if (sinceMs !== undefined && signal?.aborted) onAbort();
       const kept = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
       const read = { stdout: 0, stderr: 0 };
       const have = { stdout: 0, stderr: 0 };
@@ -575,7 +618,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       };
       let exit: ProcessExit | undefined;
       try {
-        const ended = await orLate(Promise.all([readAll("stdout"), readAll("stderr"), ...(stdin !== undefined ? [feed(stdin)] : [])]));
+        const ended = await orLate(Promise.all([readAll("stdout"), readAll("stderr"), start, ...(stdin !== undefined ? [feed(stdin)] : [])]));
         if (ended !== undefined) exit = await orLate(value(call("process.wait", { id, timeoutMs: EXEC_EXIT_WAIT_MS }), rel));
         if (exit === undefined) {
           for (const { stream, page } of atDeadline) take(stream, page);
