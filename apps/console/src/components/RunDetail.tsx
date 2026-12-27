@@ -24,6 +24,7 @@ import { tabPanelProps, Tabs } from "@/components/ui/tabs";
 import { APPROVAL_ROW, approvalOf } from "@/lib/approval";
 import { askedAt, askOf, computerRefusal } from "@/lib/computerAsk";
 import { runEnded } from "@/lib/format";
+import { wakeOf } from "@/lib/wake";
 import { stepCall, videoSteps } from "@/lib/runVideo";
 import { callSpanIds } from "@/lib/trace";
 import { BY_THE_MINUTE, providerOf } from "@/lib/computers";
@@ -172,7 +173,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   // The agent's ask at its computer: a message is no answer to it, but one to a working run.
   const ask = askOf(run);
   const askMode = !sdk && !cli && !native && ask ? (harnessSteers && messages.steer ? "steer" as const : messages.follow_up ? "follow_up" as const : null) : null;
-  const state = runState(run.status, run.state, run.kind, messages, harnessSteers, run.error, run.review, run.computer);
+  const state = runState(run.status, run.state, run.kind, messages, harnessSteers, run.error, run.review, run.computer, !!wakeOf(run));
   // A pane takes its messages in its CLI, never here (the server answers 409 not_continuable): no composer for it.
   const pane = paneCli(run.pane);
   const view = sdk || cli || native || budget || run.pane ? { ...state, canMessage: false, messageMode: null } : ask ? { ...state, canMessage: askMode !== null, messageMode: askMode } : state;
