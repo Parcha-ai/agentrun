@@ -891,16 +891,19 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         // the computer still lists through it, since the computer holds the folder.
         const record = async (): Promise<Result<void>> => ((await unmade()) ? { ok: true, value: undefined } : recordMeta(disk, launched.own ?? own));
         // Its last save at the run's end, made before the end is written, so one that failed is said on the run as a
-        // synced folder's is; once more where it failed. A park makes none: the computer it keeps holds the folder, and
-        // one let go is saved by its release (archilRelease). A save answers once and tells nothing of how far it is, so
-        // it counts as moving until then.
+        // synced folder's is; once more where it failed, unless nobody waits for it any more (copyLeft): the release's
+        // own save comes next then. A park makes none: the computer it keeps holds the folder, and one let go is saved
+        // by its release (archilRelease). A save answers once and tells nothing of how far it is, so it counts as moving
+        // until then.
         const saved = async (): Promise<Result<void>> => ((await unmade()) ? { ok: true, value: undefined } : archilSync(launched.own ?? own)());
         let last: Promise<Result<void>> | undefined;
+        let left = false;
         let looks = 0;
         return {
           computer,
           sync: record,
-          final: async (how) => (how?.last ? (last ??= saved().then((first) => (first.ok ? first : saved()))) : last ?? { ok: true, value: undefined }),
+          final: async (how) => (how?.last ? (last ??= saved().then((first) => (first.ok || left ? first : saved()))) : last ?? { ok: true, value: undefined }),
+          copyLeft: () => void (left = true),
           moves: () => (looks += 1),
           async release() {
             if (metaOnDisk) {

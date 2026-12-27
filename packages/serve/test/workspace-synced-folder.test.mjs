@@ -168,9 +168,9 @@ test("a sync the disk fails once is made again before the call answers: the call
   await run.release();
 });
 
-test("a mounted folder's last save: asked at the run's end and once more where it failed, its failure answered; a park asks none", async () => {
+test("a mounted folder's last save: asked at the run's end and once more where it failed, its failure answered; given up, it is not asked again; a park asks none", async () => {
   const mount = { kind: "archil", disk: "dsk-1", region: "aws-us-east-1", folder: ROOT, token: "fake-mount-token" };
-  for (const [exits, ok] of [[[0], true], [[1, 0], true], [[1, 124], false]]) {
+  for (const [exits, ok, givenUp] of [[[0], true], [[1, 0], true], [[1, 124], false], [[1], false, true]]) {
     const computer = fakeComputer(scratch(), { readBack: readBackOf(mount, EPOCH) });
     const left = [...exits];
     let asked = 0;
@@ -181,7 +181,9 @@ test("a mounted folder's last save: asked at the run's end and once more where i
     const run = await (await resolveComputer({ kind: "sandbox", provider: "modal" }, 2, KINDS, side)).start(startOf({ syncStore: () => workspace.syncStore(), mountSpec: async () => mount }));
     assert.equal((await run.final()).ok, true);
     assert.equal(asked, 0, "a park keeps the computer, which holds the folder");
-    assert.equal((await run.final({ last: true })).ok, ok, `exits ${exits}`);
+    const last = run.final({ last: true });
+    if (givenUp) run.copyLeft();
+    assert.equal((await last).ok, ok, `exits ${exits}`);
     assert.equal(asked, exits.length);
     assert.equal((await run.final()).ok, ok, "the same answer to every caller");
     assert.equal(asked, exits.length);
