@@ -47,6 +47,7 @@ import { FOLDER_SYNC_FAILED } from "../timeline/index.js";
 import { closedForGood, COMPUTER_REFUSED_BACKOFF_MS, RUN_COMPUTER_REFUSED_RESUMES, RUN_SELF_CLOSE_RESUMES, RUN_STORE_FAULT_RESUMES, RunDeaths, storeFailedForGood, storeRefused, turnCount } from "./run-death.js";
 import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
+import { wasPassedOn } from "../store/new-runner-wait.js";
 import { RunnerClosing } from "../workspace/archil-claim.js";
 import { keptBy, keptOf, parkedAtCap, readKept } from "../workspace/computer-kept.js";
 import { causeOfEnd, type FailureCause, isFailureCause } from "./failure-cause.js";
@@ -565,6 +566,8 @@ interface Held {
   cursor: number;
   /** A hand-back under way (LoopDeps.handBack): its read of the run's untaken stop rows, then its stop. */
   handingBack?: Promise<void>;
+  /** Its hand-back is for a runner of another daemon (LoopDeps.passOn): its release says so. */
+  passedOn?: true;
   /** When its release is cut, for a run a close handed on ahead of its own stop's window (heldForClients): a whole window
    *  from that hand-off, until the close's own begins (ProcessClose.releaseByNow). */
   handedOnBy?: () => number;
@@ -1208,6 +1211,24 @@ export function startRunner(options: RunnerOptions): Runner {
     const keeping = held.loop.keepsComputer?.(reason) ?? false;
     advance(held.fence, { type: "stop", reason: reason.kind, keeping });
     held.loop.stop(reason).catch((error: unknown) => emit({ type: "error", runId: held.claim.runId, step: "stop", message: message(error) }));
+  };
+
+  /** Stops the loop of `now` for a shutdown and aborts its signal, once: by a person's stop or cancel no delivery had
+   *  handed on yet, when there is one, else handed back cut drain, its turn resumed on the next claim. */
+  const handBackNow = (now: Held): Promise<void> => {
+    if (now.fence.state.ending || now.fence.state.stopping || now.fence.state.lost) return now.handingBack ?? Promise.resolve();
+    now.handingBack ??= (async () => {
+      const end = (await closingEnds([now])).get(now.claim.runId);
+      if (now.fence.state.ending || now.fence.state.stopping || now.fence.state.lost) return;
+      if (end) {
+        now.cursor = Math.max(now.cursor, end.id);
+        stopLoop(now, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
+        if (now.fence.state.stopping) return;
+      }
+      stopLoop(now, { kind: "shutdown" });
+      now.abort.abort(new RunnerClosing());
+    })();
+    return now.handingBack;
   };
 
   /** Held claims renew in batches (store.renewMany). Fenced loses a claim. Busy leaves its lease alone so the
@@ -1964,6 +1985,7 @@ export function startRunner(options: RunnerOptions): Runner {
         ...(end.state === "parked" && end.again ? { state: "parked" as const } : {}),
         ...(end.state === "parked" && end.messagesWait ? { messagesWait: true as const } : {}),
         ...(wakeAt !== undefined ? { wakeAt }
+        : held.passedOn && end.state === "interrupted" ? { passOn: true as const }
         : held.computerBackoffMs !== undefined && end.state === "interrupted" ? { backoffUntil: now() + held.computerBackoffMs }
         : inARow > 0 ? { backoffUntil: now() + interruptBackoffMs * 2 ** Math.min(inARow - 1, 6) }
         : {}),
@@ -2133,19 +2155,15 @@ export function startRunner(options: RunnerOptions): Runner {
       // back (cut "drain") and its turn resumes on the next claim.
       handBack: () => {
         const now = heldNow;
-        if (!shutdown.closed || !now || now.fence.state.ending || now.fence.state.stopping || now.fence.state.lost) return now?.handingBack ?? Promise.resolve();
-        now.handingBack ??= (async () => {
-          const end = (await closingEnds([now])).get(now.claim.runId);
-          if (now.fence.state.ending || now.fence.state.stopping || now.fence.state.lost) return;
-          if (end) {
-            now.cursor = Math.max(now.cursor, end.id);
-            stopLoop(now, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
-            if (now.fence.state.stopping) return;
-          }
-          stopLoop(now, { kind: "shutdown" });
-          now.abort.abort(new RunnerClosing());
-        })();
-        return now.handingBack;
+        return shutdown.closed && now ? handBackNow(now) : (now?.handingBack ?? Promise.resolve());
+      },
+      passOn: async () => {
+        const now = heldNow;
+        if (!now || !store.settings || (await wasPassedOn(store.settings, now.claim.runId))) return false;
+        if (!now.passedOn) emit({ type: "error", runId: now.claim.runId, step: "computer daemon", message: "the server serves another daemon than this runner's, so the run is handed back for a runner that has it" });
+        now.passedOn = true;
+        await handBackNow(now);
+        return true;
       },
       // A loop whose CLI ended with nobody stopping it (a pane's) asks whether this runner's close is why, as a run whose
       // process is gone does (closesUnder): handed back cut drain if so, else it ends failed as before.

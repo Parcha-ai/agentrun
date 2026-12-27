@@ -304,6 +304,10 @@ export interface ComputerForClaimDeps {
    *  loss past `recreates` ends the run, whoever's call found it (the owner's computer channel too). Absent: the ledger
    *  of the tool call that found it (stopRun), and a loss found outside one stops nothing. */
   readonly stopRun?: (words: string) => Promise<void>;
+  /** Hands the run back for a runner of another build (loop-contract.ts LoopDeps.passOn): told when a create is refused
+   *  since the server serves another daemon than this runner's (code daemon_mismatch). True: the run is handed back, or
+   *  ends for a stop sent before, and that create answers as one the claim's signal cut. Absent, or false: it is refused. */
+  readonly passOn?: () => Promise<boolean>;
   /** Whether the run's journal says an earlier claim made the run a computer of its own (`onMade`, recorded by the
    *  adapter loop: computer-journal.ts hadComputer): asked at a later claim that makes a fresh one, before anything
    *  is rented (a sandbox made at the run's first call of it: at the claim), so a claim that finds no older computer of the run to let go (the earlier claim let its own go at its
@@ -1923,6 +1927,33 @@ function recordedDaemon(provider: ComputerProvider, id: string, daemonVersion: s
   });
 }
 
+/** How long a create whose run was passed on waits for the claim's signal: a run's own process is told it a hop later. */
+const PASSED_ON_CUT_MS = 10_000;
+
+/** `provider`, a create of it refused for the server's daemon (daemon_mismatch) told to `passOn` first
+ *  (ComputerForClaimDeps.passOn): once that hands the run back, the create answers aborted, after the claim's `signal` is. */
+function passingOn(provider: ComputerProvider, passOn: ComputerForClaimDeps["passOn"], signal: AbortSignal | undefined): ComputerProvider {
+  if (passOn === undefined) return provider;
+  const create: ComputerProvider["create"] = async (spec, context) => {
+    const made = await provider.create(spec, context);
+    if (made.ok || made.error.code !== "daemon_mismatch" || !(await passOn())) return made;
+    if (signal && !signal.aborted) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, PASSED_ON_CUT_MS);
+        signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+      });
+    }
+    return { ok: false, error: { code: "aborted", message: "the run was handed back for a runner that has the server's daemon" } };
+  };
+  return new Proxy(provider, {
+    get(target, name) {
+      if (name === "create") return create;
+      const value: unknown = Reflect.get(target, name, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 /** A run state in which the run still holds what it claimed. */
 const LIVE_RUN = new Set(["queued", "running", "parked"]);
 
@@ -2254,7 +2285,7 @@ export async function computerForClaim(
     const options = providerOptions(entry.id, keys, deps.settings ?? {}, table);
     // The key table's own words (computer-keys.ts): serve's, naming the setting.
     if (!options.ok) throw ownWords(options.error.message);
-    return make({ ...options.options, ...configuration.options }, { ledger: storeLedger(store.computerLedger, entry.id), ...(launch.boxAllow === undefined ? {} : { boxAllow: launch.boxAllow }) });
+    return passingOn(await make({ ...options.options, ...configuration.options }, { ledger: storeLedger(store.computerLedger, entry.id), ...(launch.boxAllow === undefined ? {} : { boxAllow: launch.boxAllow }) }), deps.passOn, deps.signal);
   };
   /** What a computer of `kind` from `entry` is made with under this claim, but its mount: the deps' spec, within what
    *  `provider` declares it makes, from the image it prepares (readyImage) or the spec's, under the claim's labels. */
