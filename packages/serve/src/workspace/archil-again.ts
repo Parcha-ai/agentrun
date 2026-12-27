@@ -20,8 +20,6 @@
 //   at random when the backoff has a jitter), and a write made again on those pauses until it lands, fails otherwise, or
 //   the next try would start past its deadline.
 // - firstWriteAgain: a claim's first writes to its run's folder, made again while the disk's failure may pass.
-// - gaveUpWords: a write tried again until its deadline and still failing, said naming the file and how many tries it
-//   had, never "Try again in a minute" (it was, for as long as its caller allows).
 import { setTimeout as sleep } from "node:timers/promises";
 import { isWorkspaceError, WorkspaceError } from "./workspace.js";
 import { type ProviderAt, type ProviderSaid, providerErrorWords } from "./provider-error-words.js";
@@ -207,23 +205,11 @@ function storageUnavailable(error: WorkspaceError, tries: number, ms: number): W
 }
 
 /** What a call Archil never answered says: the connection failed before any reply, `code` naming how (undici's or the
- *  socket's: UND_ERR_SOCKET, ECONNRESET, UND_ERR_CONNECT_TIMEOUT...). `again`: whether to say to try again (gaveUpWords
- *  does not: the write was). */
-export const noAnswerWords = (code: string, again = true): string => `Archil didn't answer: the connection failed before any reply (${code}).${again ? " Try again in a minute." : ""}`;
+ *  socket's: UND_ERR_SOCKET, ECONNRESET, UND_ERR_CONNECT_TIMEOUT...). */
+export const noAnswerWords = (code: string): string => `Archil didn't answer: the connection failed before any reply (${code}). Try again in a minute.`;
 
-/** What an answer Archil gave as an error says: its HTTP status, and for a 5xx to try again (unless `again` is false). */
-export const answeredWords = (status: number, again = true): string => `Archil answered with an error (HTTP ${status}).${again && status >= 500 ? " Try again in a minute." : ""} The server log has its answer.`;
-
-/** A write of file `path` that failed with `error` on each of its `tries`, over `ms`, and was not tried again because the
- *  next try would have started past its deadline: the file named, the tries counted, and what Archil did on the last,
- *  with no "Try again in a minute". */
-export function gaveUpWords(path: string, error: unknown, tries: number, ms: number): string {
-  const silent = noAnswerCode(error);
-  const status = answeredStatus(error);
-  const why = silent !== undefined ? noAnswerWords(silent, false) : status !== undefined ? answeredWords(status, false) : String((error as Error)?.message ?? error);
-  const took = ms >= 1_000 ? `${Math.round(ms / 1_000)} s` : `${Math.max(0, Math.round(ms))} ms`;
-  return `the file ${JSON.stringify(path)} couldn't be written after ${tries} ${tries === 1 ? "try" : "tries"} in ${took}: ${why}`;
-}
+/** What an answer Archil gave as an error says: its HTTP status, and for a 5xx to try again. */
+export const answeredWords = (status: number): string => `Archil answered with an error (HTTP ${status}).${status >= 500 ? " Try again in a minute." : ""} The server log has its answer.`;
 
 /** What a read says whose connection broke after Archil's reply began (archil-disk.ts ReadBroke): that it broke part way,
  *  and why it did not go on. */
