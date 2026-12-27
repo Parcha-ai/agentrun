@@ -314,8 +314,8 @@ function LearnedNodes({ nodes }: { nodes: LearnedNode[] }) {
 
 /** The run's live timeline as a step list (lib/timeline's `steps`: each tool once, from either of the server's shapes;
  *  a question once; repeated failures once): newest last, older steps folded behind "1 earlier step" or "N earlier steps". `asking`: the
- *  waiting row of the question the page shows above while the run waits on it; its step points there. */
-export function Timeline({ rows, live, fold = 6, asking, waitingOn, files, onOpen, fileUrl, ended = false, shared = false, liveNote }: { rows: TimelineRow[]; live: boolean; fold?: number; asking?: string;
+ *  waiting rows of what the page shows above while the run waits on it; their steps point there. */
+export function Timeline({ rows, live, fold = 6, asking, waitingOn, files, onOpen, fileUrl, ended = false, shared = false, liveNote }: { rows: TimelineRow[]; live: boolean; fold?: number; asking?: readonly string[];
   /** What a live timeline says in place of its defaults, empty ("The run is starting") or below its last step ("Working"):
    *  a pane run's, between its person's turns or while its CLI's steps are on their way (RunDetail paneTimelineLive). */
   liveNote?: { title: string; note: string; spin: boolean };
@@ -336,7 +336,7 @@ export function Timeline({ rows, live, fold = 6, asking, waitingOn, files, onOpe
   const pauseAt = waitingOn === "budget" ? rows.findLastIndex((r) => r.paused === true) : -1;
   const current = pauseAt >= 0 ? rows.slice(pauseAt + 1).findLast((r) => r.kind === "waiting")?.id : undefined;
   const [all, setAll] = useState(false);
-  const told = steps(rows).map((s) => (asking && s.row.id === asking ? { ...s, above: true } : s));
+  const told = steps(rows).map((s) => (asking?.includes(s.row.id) ? { ...s, above: true } : s));
   const hidden = all ? 0 : Math.max(0, told.length - fold);
   const shown = told.slice(hidden);
   if (!rows.length && live && liveNote) return <Working title={liveNote.title} note={liveNote.note} spin={liveNote.spin} />;
