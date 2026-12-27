@@ -8411,6 +8411,15 @@
                             "description": "How much of the computer's time a claim of the run held and booked on the run's ledger. On a provider that bills, the rest of its life is time no claim held (`unheld_quantity` on its `compute_time` lines); on one that bills nothing (Docker) both are 0. 0 for one whose provider has no price set.",
                             "x-agentrun-serve": "runusage/4"
                           },
+                          "connected_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time",
+                            "description": "When this server's connection to the computer first stood, on this server's clock; a later reconnection never moves it. Null while none has: the computer was made and no call could reach it. Absent on a computer made by a build of the server that did not keep it.",
+                            "x-agentrun-serve": "runusage/14"
+                          },
                           "attempt": {
                             "type": [
                               "integer",

@@ -1311,6 +1311,7 @@ async function providerLaunch(
       if (await again(connected.error, async () => (released ? "nothing" : "kept"))) continue;
       throw failed(connected.error);
     }
+    await writes.connected(entry, ref.id);
     return { ...providerComputer(provider, ref, connected.value, ended, tripwire, attaches), releasedOlder, startedFrom: creating.image };
   }
 }
@@ -2408,6 +2409,7 @@ export async function computerForClaim(
         const ended: EndInterval = (confirm) => writes.ended(entry.id, ref.id, confirm);
         const connected = await byProvider(() => provider.connect(ref));
         if (!connected.ok) throw await connectFailed(provider, ref, ended, connected.error, tripwire);
+        await writes.connected(entry.id, ref.id);
         return { ref, connected: connected.value, ended, tripwire };
       })(), startNote(entry, "sandbox", deps.signal));
       const again = providerComputer(provider, ref, connected, ended, tripwire, attaches);

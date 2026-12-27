@@ -642,6 +642,7 @@ const COMPUTER_INTERVAL = {
     ended_at: { type: ["string", "null"], format: "date-time", description: "When the provider's delete of the computer answered ok, on this server's clock. Null while none did: the computer may still be running (a run that ended with one open left it behind), or its delete failed or its answer is unknown. Never a guessed end." },
     kept: { type: "boolean", description: "The run's park kept the computer past its claim, for the person's answer (it is deleted once its keep's time passes, or at the run's end)." },
     booked_seconds: { type: "number", minimum: 0, description: "How much of the computer's time a claim of the run held and booked on the run's ledger. On a provider that bills, the rest of its life is time no claim held (`unheld_quantity` on its `compute_time` lines); on one that bills nothing (Docker) both are 0. 0 for one whose provider has no price set.", "x-agentrun-serve": "runusage/4" },
+    connected_at: { type: ["string", "null"], format: "date-time", description: "When this server's connection to the computer first stood, on this server's clock; a later reconnection never moves it. Null while none has: the computer was made and no call could reach it. Absent on a computer made by a build of the server that did not keep it.", "x-agentrun-serve": "runusage/14" },
     ...ATTEMPT_FIELDS,
   },
 };
