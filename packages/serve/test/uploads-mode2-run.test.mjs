@@ -155,7 +155,7 @@ test("Mode 2: a start whose files can't be copied into the run's folder is refus
   FakeArchilDisk.prototype.putObject = async function (key, body) {
     if (key.includes("/runs/") && key.includes("/work/inputs/")) {
       const error = new Error("Archil refused the write (a test's)");
-      error.status = 500;
+      error.status = 403; // Not tried again: a 5xx would be, until the start's limit.
       throw error;
     }
     return originalPut.call(this, key, body);
@@ -163,7 +163,7 @@ test("Mode 2: a start whose files can't be copied into the run's folder is refus
   t.after(() => void (FakeArchilDisk.prototype.putObject = originalPut));
   const started = await api("POST", "/agents/mode2-refused/runs", { input: { content: "Go." }, file_ids: [a.file_id] });
   assert.equal(started.status, 424, JSON.stringify(started.body));
-  assert.match(started.body.error.message, /The run's files could not be copied into its folder on Archil, so it was not started/);
+  assert.match(started.body.error.message, /The run's files could not be copied into its folder, so it was not started/);
   assert.equal((await api("GET", "/runs?agent=mode2-refused")).body.runs.length, runsBefore, "no run was made");
   for (const disk of disks.values()) assert.ok(![...disk.files.keys()].some((key) => key.includes("/work/inputs/")), "nothing is left in a run's inputs");
   // With the disk writing again, the same start is made: the refusal was the copy's alone.
@@ -283,7 +283,7 @@ test("Mode 2: an inline agent's first start whose copy fails keeps its agent id 
   FakeArchilDisk.prototype.putObject = async function (key, body) {
     if (refuse && key.includes("/work/inputs/")) {
       const error = new Error("Archil refused the write (a test's)");
-      error.status = 500;
+      error.status = 403; // Not tried again: a 5xx would be, until the start's limit.
       throw error;
     }
     return originalPut.call(this, key, body);
