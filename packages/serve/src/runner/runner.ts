@@ -543,9 +543,9 @@ interface Held {
   /** The rows handed on past a blocked row (PASSES_A_BLOCKED_ROW), by id: the cursor stays before the blocked row, so a
    *  later delivery reads them again and must not hand them on twice. */
   passed: Set<number>;
-  /** When the row the loop has now was handed to it (a clock that only goes forward): one it stands on holds back every
-   *  row behind it, but a stop or a cancel (stopBeside). */
-  handedAt?: number;
+  /** The row the loop has now, and when it was handed on (a clock that only goes forward): one it stands on holds back
+   *  every row behind it, but a stop or a cancel (stopBeside). */
+  handing?: { readonly id: number; readonly at: number };
   readonly claim: Claim;
   loop: Loop;
   fence: Fence;
@@ -1354,11 +1354,12 @@ export function startRunner(options: RunnerOptions): Runner {
    *  long as that row has only just been handed on. After a stop that kept the run's computer, what its owner sends for it
    *  goes on too, as past a row the loop can't take. */
   const stopBeside = (held: Held, rows: readonly Command[]): void => {
-    if (held.handedAt === undefined || performance.now() - held.handedAt < STANDING_ROW_MS) return;
+    const { handing } = held;
+    if (handing === undefined || performance.now() - handing.at < STANDING_ROW_MS) return;
     if (held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost || shutdown.killed) return;
-    const waiting = rows.filter((row) => row.takenAt === null && row.id > held.cursor && !held.passed.has(row.id));
+    const waiting = rows.filter((row) => row.takenAt === null && row.id > held.cursor && row.id !== handing.id && !held.passed.has(row.id));
     const end = endingRow(waiting);
-    // The delivery under way reads each of these too, once its row is answered.
+    // The delivery under way reads each of these too, once its own row is answered: that one the loop has already.
     if (end) {
       held.passed.add(end.id);
       stopLoop(held, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
@@ -1412,26 +1413,26 @@ export function startRunner(options: RunnerOptions): Runner {
           // handed on once (held.passed), the cursor still before the blocked row; the message itself is never handed on.
           if (blocked) {
             if (!PASSES_A_BLOCKED_ROW.has(row.kind) || held.passed.has(row.id)) continue;
-            held.handedAt = performance.now();
+            held.handing = { id: row.id, at: performance.now() };
             try {
               await handPast(held, row);
             } catch (error) {
               if (isFenced(error) || held.fence.state.sealed || shutdown.killed) throw error;
             } finally {
-              held.handedAt = undefined;
+              held.handing = undefined;
             }
             continue;
           }
           let outcome: Awaited<ReturnType<typeof held.loop.command>>;
           try {
-            held.handedAt = performance.now();
+            held.handing = { id: row.id, at: performance.now() };
             outcome = COMMAND_KINDS.has(row.kind) ? await handed(held, row) : { refused: `no command is of kind ${JSON.stringify(row.kind)}` };
           } catch (error) {
             if (isFenced(error) || held.fence.state.sealed || shutdown.killed) throw error;
             blocked = { error };
             continue;
           } finally {
-            held.handedAt = undefined;
+            held.handing = undefined;
           }
           if (held.fence.state.sealed || shutdown.killed) return;
           // `taken`: the loop's commit took it. `later`: left untaken for the run's next claim. Only a refusal is written here.
@@ -1462,7 +1463,7 @@ export function startRunner(options: RunnerOptions): Runner {
   const deliverAll = () => {
     if (!shutdown.delivering) return;
     void (async () => {
-      const due = [...runs.values()].filter((held) => held.opened && !((held.delivering && held.handedAt === undefined) || held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost));
+      const due = [...runs.values()].filter((held) => held.opened && !((held.delivering && held.handing === undefined) || held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost));
       if (due.length === 0) return;
       try {
         const rows = await store.commandsOf(due.map((held) => ({ runId: held.claim.runId, after: held.cursor })));
