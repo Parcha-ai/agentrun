@@ -48,7 +48,7 @@ async function until(check, what, ms = STALLED_MS) {
   for (;;) {
     const value = await check();
     if (value) return value;
-    if (Date.now() > end) throw new Error(`timed out after ${ms / 1000} s waiting for ${what}`);
+    if (Date.now() > end) throw new Error(`timed out after ${ms / 1000} s waiting for ${typeof what === "function" ? what() : what}`);
     await sleep(50);
   }
 }
@@ -258,7 +258,7 @@ test("a runner frozen mid-turn past its lease (SIGSTOP) and then woken (SIGCONT)
   r1.child.kill("SIGCONT");
   const ends = await d.ended(runs);
   oneAnswerEach(ends, runs, () => `${r1.said()}\n${r2.said()}`);
-  await until(() => runs.every((run) => r1.out.concat(r1.err).some((line) => line.includes(`Runner r1 lost its claim on ${run.id}`))), "r1 says it lost each claim");
+  await until(() => runs.every((run) => r1.out.concat(r1.err).some((line) => line.includes(`Runner r1 lost its claim on ${run.id}`))), () => `r1 says it lost each claim: ${r1.said()}`);
   for (const run of runs) {
     assert.deepEqual(await d.row(run.id), { id: run.id, state: "ended", epoch: 3, runner: null }, "the run's end is r2's: claimed by r1 (1), by r2 (2), ended (3)");
     assert.ok(!r1.out.includes(`Runner r1 released ${run.id} (ended)`), `r1 never ended ${run.id}: ${r1.said()}`);

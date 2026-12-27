@@ -156,6 +156,7 @@ COPY packages/client/src/run-status.ts packages/client/src/
 COPY packages/client/src/restart-policy.ts packages/client/src/
 COPY packages/serve/src/timeline packages/serve/src/timeline
 COPY packages/serve/src/tool-names.ts packages/serve/src/
+COPY packages/serve/src/runner/failure-cause.ts packages/serve/src/runner/
 COPY packages/serve/src/redact/shapes.json packages/serve/src/redact/
 COPY packages/web/src/text-urls.ts packages/web/src/
 COPY packages/pi-browser/src/core packages/pi-browser/src/core
@@ -258,8 +259,8 @@ RUN node /tmp/lay/packages/serve/docker/lay-packages.mjs /tmp/packed /src \
       $(node --input-type=module -e 'console.log((await import("/tmp/lay/scripts/pack-packages.mjs")).PACKED_DIRECTORIES.join(" "))') \
  && rm -rf /tmp/packed /tmp/lay
 COPY packages/serve/docker packages/serve/docker
-COPY packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/bundle-runner.mjs packages/serve/scripts/
-# dial-conformance.mjs and bundle-runner.mjs ask scripts/is-main.mjs whether they are the command: the one file of the
+COPY packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/bundle-runner.mjs packages/serve/scripts/compile-runner.mjs packages/serve/scripts/
+# dial-conformance.mjs, bundle-runner.mjs and compile-runner.mjs ask scripts/is-main.mjs whether they are the command: the one file of the
 # repository's scripts/ the image keeps.
 COPY scripts/is-main.mjs scripts/
 # The runner's own bundle (bundle-runner.mjs: the runner and a run's process, their dependencies and the workspace's
@@ -473,6 +474,12 @@ RUN sh /opt/agentrun/packages/serve/docker/image-check.sh /opt/agentrun
 RUN [ "$(node --version)" = v26.13.0 ] && [ "$(command -v node)" = /usr/local/bin/node ] \
  && other="$(find / -xdev -type f -name node ! -path /usr/local/bin/node -print)" \
  && { [ -z "$other" ] || { printf 'another node binary in the image:\n%s\n' "$other" >&2; exit 1; }; }
+# What a run's process compiles at its start, compiled once here (compile-runner.mjs) and kept beside the runner's bundle in
+# dist/runner-bundle/compiled/: root's, readable by every run and written by none (src/runner/run-compiled.ts). Made on this
+# tree and by this node, since Node keeps an entry under its file's path and its own version, and with no later step that
+# changes a file of the bundle; one that did not match its file would be compiled again, never used.
+RUN node /opt/agentrun/packages/serve/scripts/compile-runner.mjs \
+ && [ -z "$(find /opt/agentrun/packages/serve/dist/runner-bundle/compiled \( ! -user root -o -perm /022 \) -print -quit)" ]
 # The package's own command on PATH, so the words the console and the CLI give work in the image's shell as written
 # (`agentrun-serve reset-password --data /data`, on Render's Shell too). The launcher finds dist/cli.js beside itself through
 # its real path, so a link to it runs the same server CLI.

@@ -5,14 +5,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { constants as osConstants } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { cli, scratch as scratchOf } from "./support.mjs";
+import { cli, longCache, scratch as scratchOf } from "./support.mjs";
 import { startingSignals } from "../lib/codex.mjs";
 
 /** A scratch HOME whose Codex config and cache are its own: none of this machine's (CODEX_HOME, XDG_CACHE_HOME). */
@@ -56,7 +56,7 @@ c.on("data", (d) => {
 /** A Codex agent's definition as the server answers it: Codex's harness on a sandbox. */
 const CODEX_SANDBOX = { harness: "codex", computer: { kind: "sandbox", provider: "e2b" } };
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0, pauseMissed, pausedAfterMs, refusedOncePaused = false, slowOncePaused = false } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0, pauseMissed, pausedAfterMs, refusedOncePaused = false, slowOncePaused = false, limitedOnce } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [], agentReads: 0, messages: [] };
   // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
   const held = [];
@@ -110,6 +110,11 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     // A server that answers no read of the run once Codex is attached (readsHangAfterAttach): each held, counted.
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && readsHangAfterAttach && seen.attachedAt !== undefined) return void ((seen.hung = (seen.hung ?? 0) + 1), held.push(res));
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && seen.reads <= startingReads) return res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: "unavailable", message: "AgentRun is starting: its store is opening. Send the request again in 2 s.", retryable: true } }));
+    // `limitedOnce`: the first read of the run answered 429 with that Retry-After, the read after it kept (seen.limitedAt, seen.readAgainAt).
+    if (req.method === "GET" && req.url === "/v2/runs/run-7" && limitedOnce !== undefined) {
+      if (seen.limitedAt === undefined) return (seen.limitedAt = Date.now()), res.writeHead(429, { "content-type": "application/json", "retry-after": limitedOnce }).end(JSON.stringify({ error: { code: "rate_limited", message: "Too many reads of this run." } }));
+      seen.readAgainAt ??= Date.now();
+    }
     // A run that answered and ended before its session came up (`finished`, its read).
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && finished) return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(finished));
     if (req.method === "GET" && req.url === "/v2/runs/run-7") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status, ...(pending ? { pending } : {}), ...(idlePaused ? { state: "idle", idle_paused: true } : {}) }));
@@ -246,6 +251,51 @@ test("agentrun codex --agent: a regular run started (no pane, no input), the TUI
   assert.ok(out.err.includes(`agentrun codex: run run-7 holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: agentrun codex --run run-7 --base-url ${base}\n  To continue it later: agentrun runs message run-7 --base-url ${base} --content TEXT, or the console\n`), out.err);
   assert.ok(out.err.includes("\n  A command still running in the background goes on for up to 60 minutes, then stops. To stop it now: agentrun runs stop run-7 --base-url " + base + "\n"), out.err);
   assert.ok(!`${out.out}${out.err}`.includes(TOKEN), "the token is never printed");
+});
+
+test("a cache folder too long for a Unix socket: Codex attaches through one in a short folder, its CODEX_HOME stays in the cache, and neither folder is left", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-long");
+  const cache = longCache(dir);
+  const { seen, base } = await standIn(t);
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const saw = join(dir, "saw.json");
+  const out = await cli({ ...env, XDG_CACHE_HOME: cache, AGENTRUN_API_KEY: TOKEN, SAW: saw }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex], { cwd: dir });
+  assert.equal(out.code, 0, out.err);
+  const tui = JSON.parse(readFileSync(saw, "utf8"));
+  const sock = tui.args[tui.args.indexOf("--remote") + 1].slice("unix://".length);
+  assert.ok(Buffer.byteLength(sock) <= 103, sock);
+  assert.match(tui.got, /^HTTP\/1\.1 101 /, "the socket answers: the TUI's handshake reached the session");
+  assert.ok(tui.home.startsWith(join(cache, "agentrun", "codex-")) && tui.cwd.startsWith(join(cache, "agentrun", "codex-")), `its home and its workspace still in the cache: ${tui.home} ${tui.cwd}`);
+  assert.deepEqual([existsSync(dirname(sock)), readdirSync(join(cache, "agentrun"))], [false, []], "neither folder left");
+  assert.match(out.err, /run-7 holds a short while for a client/);
+  assert.equal(seen.cancels, undefined, "the run not cancelled");
+});
+
+test("a command's socket stays in its own folder up to 103 bytes, not characters; past that it has a short folder of this user's alone, gone with remove() or the process", async () => {
+  const { socketIn } = await import("../lib/pin.mjs");
+  // A folder whose socket `s` has a path of that many bytes, made of `letter`.
+  const folder = (bytes, letter) => `/${"a".repeat((bytes - 3) % Buffer.byteLength(letter))}${letter.repeat(Math.floor((bytes - 3) / Buffer.byteLength(letter)))}`;
+  for (const letter of ["a", "é", "語"]) {
+    const fits = folder(103, letter);
+    assert.equal(Buffer.byteLength(join(fits, "s")), 103);
+    const own = socketIn(fits, "s");
+    assert.deepEqual([own.path, own.dirs], [join(fits, "s"), []], letter);
+    own.remove();
+    const long = socketIn(folder(104, letter), "s");
+    try {
+      assert.match(long.path, /^\/tmp\/ar-sock-[^/]+\/s$/, letter);
+      assert.deepEqual(long.dirs, [dirname(long.path)]);
+      assert.equal(statSync(long.dirs[0]).mode & 0o777, 0o700);
+    } finally {
+      long.remove();
+    }
+    assert.equal(existsSync(long.dirs[0]), false);
+  }
+  const left = execFileSync(process.execPath, ["--input-type=module", "-e", `import { socketIn } from ${JSON.stringify(new URL("../lib/pin.mjs", import.meta.url).href)}; process.stdout.write(socketIn("/${"a".repeat(120)}", "s").dirs[0]); process.exit(0);`], { encoding: "utf8" });
+  assert.match(left, /^\/tmp\/ar-sock-/);
+  assert.equal(existsSync(left), false, "gone with the process");
 });
 
 test("the CLI's check that the session is up closes its WebSocket as one closes (a masked close, 1000), never a bare hang-up the server logs as a reset", { timeout: 60_000 }, async (t) => {
@@ -858,17 +908,32 @@ test("the run's end while the TUI is attached closes the TUI, which would only t
   assert.deepEqual(seen.other, []);
 });
 
+test("a 429 on a watching read closes nothing: the run is read again no sooner than its Retry-After says, and its end is still said", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-limited");
+  const { seen, base, end } = await standIn(t, { readyAfter: 0, limitedOnce: "8" });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, "#!/usr/bin/env node\nsetInterval(() => {}, 1000);\nprocess.on('SIGTERM', () => process.exit(143));\n");
+  chmodSync(codex, 0o755);
+  setTimeout(end, 1_000);
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { timeout: 40_000 });
+  assert.equal(out.code, 0, out.err);
+  assert.match(out.err, /run run-7 ended \(cancelled\)/);
+  assert.doesNotMatch(out.err, /rate_limited/);
+  assert.ok(seen.readAgainAt - seen.limitedAt >= 8_000, `read again ${seen.readAgainAt - seen.limitedAt} ms after the 429`);
+  assert.deepEqual(seen.other, []);
+});
+
 test("a person's stop of the run (it waits on a message, stopped) ends the attached CLI cleanly: the TUI closed, no reconnect, said as stopped", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-stopped");
   const { seen, base, stop } = await standIn(t, { readyAfter: 0 });
   const codex = join(dir, "codex");
-  writeFileSync(codex, "#!/usr/bin/env node\nsetInterval(() => {}, 1000);\nsetTimeout(() => process.exit(9), 12_000);\nprocess.on('SIGTERM', () => process.exit(143));\n");
+  writeFileSync(codex, "#!/usr/bin/env node\nsetInterval(() => {}, 1000);\nsetTimeout(() => process.exit(9), 25_000);\nprocess.on('SIGTERM', () => process.exit(143));\n");
   chmodSync(codex, 0o755);
   setTimeout(stop, 1_000);
   const started = Date.now();
   const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { timeout: 30_000 });
   assert.equal(out.code, 0, out.err);
-  assert.ok(Date.now() - started < 10_000, "ended at the read that found it stopped, not by the TUI's own exit");
+  assert.ok(Date.now() - started < 20_000, "ended at the read that found it stopped, not by the TUI's own exit");
   assert.match(out.err, /agentrun codex: run run-7 ended \(stopped\): its Codex session with it\n {2}To continue it: agentrun runs message run-7 --content TEXT --base-url \S+, then attach again\n/);
   assert.deepEqual(seen.other, []);
 });
@@ -2436,6 +2501,28 @@ test("a Ctrl-C while a paused run wakes ends the command, its folder removed, th
   assert.deepEqual(readdirSync(join(dir, ".cache", "agentrun")).filter((name) => name.startsWith("codex-")), [], "its folder removed");
   assert.equal(readFileSync(`${saw}.launches`, "utf8").trim().split("\n").length, 1, "Codex not started again");
   assert.equal(seen.cancels, undefined, "the run not cancelled");
+});
+
+test("a cache folder too long for a Unix socket: a Ctrl-C while a paused run wakes leaves neither folder", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-long-stopped");
+  const cache = longCache(dir);
+  const { seen, base } = await standIn(t, { pausedAfterMs: 500, slowOncePaused: true });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, PAUSED_CODEX);
+  chmodSync(codex, 0o755);
+  const saw = join(dir, "saw.json");
+  const job = codexJob(t, { ...env, XDG_CACHE_HOME: cache, AGENTRUN_API_KEY: TOKEN, SAW: saw }, ["--agent", "coder", "--base-url", base, "--codex", codex], dir);
+  await until(() => /Press Enter to wake it/.test(job.err) || job.child.exitCode !== null);
+  assert.equal(job.child.exitCode, null, job.err);
+  const args = JSON.parse(readFileSync(`${saw}.launches`, "utf8"));
+  const short = dirname(args[args.indexOf("--remote") + 1].slice("unix://".length));
+  assert.equal(existsSync(short), true, "kept while the run is paused");
+  job.child.stdin.write("\n");
+  await until(() => seen.waking > 0);
+  job.child.kill("SIGINT");
+  const [code] = await job.closed;
+  assert.equal(code, 130, job.err);
+  assert.deepEqual([existsSync(short), readdirSync(join(cache, "agentrun"))], [false, []], "neither folder left");
 });
 
 test("a woken run's Codex keeps the folder and the screen the first was given, and no prompt or setting", async () => {

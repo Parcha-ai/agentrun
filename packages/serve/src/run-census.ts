@@ -24,7 +24,7 @@ import { heldSpans } from "./redact/secrets.js";
 import type { Span } from "./redact/match.js";
 import { cutsAsText, listFiles, RUN_FILE_CUT_MAX } from "./run-files.js";
 import { typeOf } from "./file-types.js";
-import { FINAL_STATES, type RunPatch, type Store, StoreLaunchMissing } from "./store/store.js";
+import { FINAL_STATES, type RunLaunchCensusRow, type RunPatch, type Store, StoreLaunchMissing } from "./store/store.js";
 import type { Workspace } from "./workspace/index.js";
 import { RECORDINGS } from "./workspace/paths.js";
 import { serverRunWorkspace, type ServerRunWorkspaceOptions } from "./workspace/server-run-workspace.js";
@@ -40,7 +40,7 @@ export const CENSUS_BYTES_MAX = 64 * 1024 * 1024;
  *  value (a log that echoes a header on each line) can't grow the census past what a read parses at once. */
 export const CENSUS_RANGES_MAX = 256;
 /** The most one census's JSON text holds, in UTF-16 code units: 512 KiB. A file whose entry would take it past is left
- *  uncounted (`partial`), so withheld after the end. Every read of the run's launch carries the census. */
+ *  uncounted (`partial`), so withheld after the end. Only a read that asks for the census takes it (Runs.launchWithCensus). */
 export const CENSUS_JSON_MAX = 512 * 1024;
 
 /** One file as the census counted it: its bytes' MAC (fileMac, hex), and what the cut does to it for the handed secrets:
@@ -371,7 +371,7 @@ export type CensusWatch = CensusTally & {
  *  yet has none to count. */
 export function runCensus(store: Pick<Store, "runs" | "settings" | "sealedKeys">, options: ServerRunWorkspaceOptions): (runId: string, watch?: CensusWatch) => Promise<RunPatch["census"] | undefined> {
   return async (runId, watch = newTally()) => {
-    const row = await store.runs.launch(runId);
+    const row = await store.runs.launchWithCensus(runId);
     const sealKey = options.sealKey;
     if (row.sealed === null || !sealKey) return undefined;
     const sealed = row.sealed;
@@ -445,9 +445,9 @@ export async function recensusRun(store: Pick<Store, "runs" | "settings" | "seal
   const run = await store.runs.get(runId);
   if (!run) return refused("not_found");
   if (!FINAL_STATES.includes(run.state)) return refused("not_ended");
-  let row: Awaited<ReturnType<Store["runs"]["launch"]>>;
+  let row: RunLaunchCensusRow;
   try {
-    row = await store.runs.launch(runId);
+    row = await store.runs.launchWithCensus(runId);
   } catch (error) {
     if (error instanceof StoreLaunchMissing) return refused("not_found");
     throw error;

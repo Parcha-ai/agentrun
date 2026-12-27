@@ -6,25 +6,15 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { connect, createServer as createTcpServer } from "node:net";
+import { connect } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
-import { ROOT, tmp } from "./support.mjs";
+import { freePort, ROOT, tmp } from "./support.mjs";
 
 const OSW = join(ROOT, "image", "osw", "osw.py");
 const STUB = join(ROOT, "test", "fixtures", "osworld-stub");
 const INFRA = 75;
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
-
-const freePort = () =>
-	new Promise((resolve, reject) => {
-		const server = createTcpServer();
-		server.on("error", reject);
-		server.listen(0, "127.0.0.1", () => {
-			const { port } = server.address();
-			server.close(() => resolve(port));
-		});
-	});
 
 const listening = (port) =>
 	new Promise((resolve) => {
@@ -47,8 +37,11 @@ async function box(t) {
 	const env = { PATH: process.env.PATH, PYTHONDONTWRITEBYTECODE: "1", OSW_OSWORLD: osworld, OSW_PORT: String(port), OSW_CACHE: join(dir, "cache"), OSW_HOME: home };
 	const requests = () => (existsSync(join(home, "requests.log")) ? readFileSync(join(home, "requests.log"), "utf8").trim().split("\n") : []);
 	t.after(async () => {
-		assert.equal(await listening(port), false, "no osw server is left listening");
-		rmSync(dir, { recursive: true, force: true });
+		try {
+			assert.equal(await listening(port), false, "no osw server is left listening");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 	return { dir, home, port, env, requests, cache: (id) => join(dir, "cache", id) };
 }
@@ -79,6 +72,8 @@ async function files(t, served) {
 		response.writeHead(200, { "Content-Length": body.length }).end(body);
 	});
 	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	// When box's hook fails, the ones after it don't run: an open server must not keep the file from ending.
+	server.unref();
 	t.after(() => new Promise((resolve) => server.close(resolve)));
 	const base = `http://127.0.0.1:${server.address().port}`;
 	return { url: (path) => `${base}${path}`, hits: (path) => hits[path] ?? 0 };

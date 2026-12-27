@@ -12,7 +12,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startGrokLeader } from "./grok-leader.mjs";
-import { cacheOf, PinError, pinnedPackage } from "./pin.mjs";
+import { cacheOf, PinError, pinnedPackage, socketIn } from "./pin.mjs";
 import { NO_NETWORK, runTui, TUI_OPTIONS, tuiEnv } from "./run-tui.mjs";
 
 /** The Grok Build release this command runs: the build the grok harness pins, under its public version. */
@@ -57,7 +57,18 @@ session_recap = false
 `;
 /** Off: its updates, usage reports, remote control and workflows; its folder, the empty one it runs in, is trusted. */
 const OFF = { GROK_DISABLE_AUTOUPDATER: "1", GROK_TELEMETRY_ENABLED: "0", GROK_REMOTE_CONTROL: "0", GROK_WORKFLOWS: "0", GROK_FOLDER_TRUST: "1" };
-const socketOf = (dir) => join(dir, "leader.sock");
+
+/** The leader on its socket (`socket`, socketIn's), which goes with it. */
+async function grokHelper({ dir, ...line }) {
+  const socket = socketIn(dir, "leader.sock");
+  try {
+    const leader = await startGrokLeader({ ...line, path: socket.path });
+    return { ...leader, socket, close: () => (leader.close(), socket.remove()) };
+  } catch (error) {
+    socket.remove();
+    throw error;
+  }
+}
 
 /** How the guard is started for the TUI on `helper`, with the TUI's home written in `dir`. */
 export function grokLaunch({ program, runId, dir, work, helper, env }) {
@@ -71,7 +82,7 @@ export function grokLaunch({ program, runId, dir, work, helper, env }) {
   const at = new Date().toISOString();
   writeFileSync(join(session, "summary.json"), JSON.stringify({ info: { id: runId, cwd: work }, session_summary: `AgentRun run ${runId}`, created_at: at, updated_at: at, num_messages: 1, num_chat_messages: 1, current_model_id: "agentrun", chat_format_version: 1 }), own);
   // A link is on the program's own disk, so it is beside it.
-  const guarded = { program, link: join(dirname(program), `.run-${randomUUID()}`), args: ["--leader", "--leader-socket", socketOf(dir), "--sandbox", "off", "--resume", runId], dirs: [dir] };
+  const guarded = { program, link: join(dirname(program), `.run-${randomUUID()}`), args: ["--leader", "--leader-socket", helper.socket.path, "--sandbox", "off", "--resume", runId], dirs: [dir, ...helper.socket.dirs] };
   return {
     args: [fileURLToPath(new URL("./tui-guard.mjs", import.meta.url)), JSON.stringify(guarded)],
     env: { ...tuiEnv(env), ...OFF, ...NO_NETWORK, HOME: home, TMPDIR: join(dir, "tmp") },
@@ -85,7 +96,7 @@ const TUI = {
   harness: "grok",
   variable: "AGENTRUN_GROK_AGENT",
   program: ({ env, io }) => (requirementsAllow(), pinnedGrok({ env, io })),
-  helper: ({ dir, ...line }) => startGrokLeader({ ...line, path: socketOf(dir) }),
+  helper: grokHelper,
   launch: grokLaunch,
 };
 

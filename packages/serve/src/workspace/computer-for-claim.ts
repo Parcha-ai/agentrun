@@ -61,14 +61,14 @@ import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { isObject } from "../validate.js";
 import { takeChoice } from "../computer-availability.js";
-import type { ArchilTakeOver, BrowserComputerProvider, BrowserSpec, CallerImage, CapacityChoice, ComputerClient, ComputerConnection, ComputerError, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, ImageSpec, MountKind, MountReadBack, PortOpen, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
+import type { ArchilTakeOver, AttachedComputer, BrowserComputerProvider, BrowserSpec, CallerImage, CapacityChoice, ComputerClient, ComputerConnection, ComputerError, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, ImageSpec, MountKind, MountReadBack, PortOpen, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
 import { accountOf, dropPin, keepStartedImage, type PinnedImage, pinImage, pinnedImage } from "../image-builds.js";
 import { PROVIDERS, EPOCH_LABEL, epochOf, gpuStartingImage, isBrowserProvider, ownerFilter, ownerOf, releaseOlder, releaseUnheld, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
 import { capacityEndMessage, createRefusal, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
-import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, LOOK_AGAIN, noNewOneWords, RESTARTED_WORDS, waitingWords } from "../computer-lost.js";
+import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, RESTARTED_WORDS, waitingWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { inToolCall, stopRun } from "../paid-calls.js";
 import { archilBoxRegion, archilRegionsEnabled } from "../archil-settings.js";
@@ -78,7 +78,7 @@ import { getSealedKey } from "../server-keys.js";
 import { type Claim, Fenced, type Store } from "../store/store.js";
 import { type AgentComputerHold, agentComputerOf, type AgentComputerSize, agentComputerSize, holdAgentComputer, liveHolderOf, prepareAgentComputerForget, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
 import { claimCutClient, tripwireHeld, TripwireRefused, type TripwireWatch, tripwireWatch } from "../computer-calls.js";
-import type { AttachableComputer, AttachCaller, MountCheck, ReadBackOptions } from "./attach.js";
+import { type AttachableComputer, type AttachCaller, MOUNT_AT, type MountCheck, type ReadBackOptions } from "./attach.js";
 import { type EmbeddedGrants, grantedDevice, grantsEmbedded } from "./embedded-grant.js";
 import { type AttachedComputers, namesPaired, pairedProvider, scopedPairedWords, withPaired } from "./attached-computers.js";
 import { computerHold, type HeldComputer, heldHands } from "./computer-hold.js";
@@ -101,7 +101,7 @@ import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
 import { logLine } from "../print.js";
-import { comeBack, type Ended, type Line, lineOf, RECONNECT, type ReconnectBounds, type Tried, within } from "./computer-reconnect.js";
+import { comeBack, type Ended, type Line, lineOf, RECONNECT, type ReconnectBounds, type Renewed, type Tried, within } from "./computer-reconnect.js";
 import { claimHolds, type CopyLost, FINAL_SYNC_MS, fencedStore, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, finalSyncFailedLine, type LostCopy, lostWithin, type ReleaseCopyBounds, type SyncHow } from "./synced-folder.js";
 import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, redactedProviderText, reworded } from "./provider-error-words.js";
 import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
@@ -295,8 +295,8 @@ export interface ComputerForClaimDeps {
   /** How long a sandbox whose connection died is waited for before it is given up (computer-reconnect.ts). Default
    *  RECONNECT. */
   readonly reconnect?: ReconnectBounds;
-  /** How long the release waits for a last copy of a synced folder it makes itself. Default releaseCopy's
-   *  (synced-folder.ts). */
+  /** How long the release waits for a last copy of a synced folder it makes itself, and how long the syncs behind a
+   *  command answered early may stand still (`openStillMs`). Default releaseCopy's and earlyAnswers' (synced-folder.ts). */
   readonly releaseCopy?: ReleaseCopyBounds;
   /** Told of such a copy that did not land (synced-folder.ts CopyLost). Absent: the log line alone says it. */
   readonly onCopyLost?: CopyLost;
@@ -397,11 +397,12 @@ export interface ClaimComputer {
    *  The release after it makes none. Absent: the claim's computer holds no synced folder. `copy`: the folder's delta
    *  landed now, the computer still in use and the final sync still to come (made before a job's end is kept for the
    *  run's look-back, from when readers serve the run as ended); undefined as for `sync`. `copyLeft`: its caller stopped waiting for
-   *  `copy`, or for the final sync, so nothing that syncs waits behind it any longer. `moves`: how often either got
+   *  `copy`, or for the final sync, so nothing that syncs waits behind it any longer. `open`: answers once no command
+   *  answered early has its end or its sync open (synced-folder.ts earlyAnswers), at once without one. `moves`: how often either got
    *  further so far, so a copy still working is told from one that stands still. `lostAtKeep`: why the copy
    *  `keepRow` made for the park did not land, when that is why it answered false; undefined when it landed, or when
    *  something else kept nothing (the final sync's own failure among them, said already). */
-  readonly finalSync?: { readonly provider: string; sync(how?: SyncHow): Promise<Result<void> | undefined>; copy(): Promise<Result<void> | undefined>; copyLeft?(): void; moves?(): number | Promise<number>; lostAtKeep(): Promise<LostCopy | undefined> };
+  readonly finalSync?: { readonly provider: string; sync(how?: SyncHow): Promise<Result<void> | undefined>; copy(): Promise<Result<void> | undefined>; copyLeft?(): void; open?(): Promise<void>; moves?(): number | Promise<number>; lostAtKeep(): Promise<LostCopy | undefined> };
   /** Opens `port` of the claim's computer through its provider's own tunnel (ComputerProvider.port): its URL and how the
    *  provider guards it. Only a desktop, a phone or a sandbox this claim made or took back through its provider opens one;
    *  a sandbox not made yet, or one whose provider opens no port, is refused unsupported in words. Absent: the claim's
@@ -924,7 +925,7 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, ser
 /** A run's computer of `provider` the claim holds, connected: its groups from its hello, its read-back the provider's
  *  own, its connection's `close` (a park keeps the machine), and its release, which deletes it. */
 type EndInterval = (confirm?: () => void) => Promise<void>;
-type ProviderComputer = LaunchedComputer & { readonly line: Omit<Line, "client" | "close">; readonly lost?: () => boolean; readonly keep?: () => void; release: EndInterval; readonly client: ComputerClient; readBack(options?: ReadBackOptions): Promise<Result<MountReadBack>>; machine: string; hello: ComputerSaid["hello"]; watch?: WatchOf; ref: { readonly id: string; readonly name: string }; close(): Promise<void> };
+type ProviderComputer = LaunchedComputer & { readonly line: Omit<Line, "client" | "close">; readonly lost?: () => boolean; readonly keep?: () => void; release: EndInterval; readonly client: ComputerClient; readBack(options?: ReadBackOptions): Promise<Result<MountReadBack>>; machine: string; hello: ComputerSaid["hello"]; watch?: WatchOf; ref: { readonly id: string; readonly name: string }; stands?(signal?: AbortSignal): Promise<ComputerError | undefined>; close(): Promise<void> };
 
 /** The computer `ref` just made, whose connect failed, let go (its interval ended once its delete answered ok): whether
  *  that delete answered ok (`released`), and its tripwire's refusal (`refused`). With a tripwire (`tripwire`, watched since
@@ -949,13 +950,26 @@ async function connectFailed(provider: ComputerProvider, ref: ComputerRef, ended
  *  told once its delete answered ok (its interval's end, computer-intervals.ts). `tripwire`: its create's (network
  *  none's), watched since the create answered (computer-calls.ts tripwireWatch), before the connect, so one that fails
  *  under the connect still stops the run in its words; it holds each answer until it settles (tripwireHeld), and its
- *  release waits for it. `attaches`: the claim's marks of each read of its machine (AttachMarks). */
-function providerComputer(provider: ComputerProvider, ref: { readonly id: string; readonly name: string }, connection: ComputerConnection, ended?: EndInterval, tripwire?: TripwireWatch, attaches?: AttachMarks): ProviderComputer {
+ *  release waits for it. `attaches`: the claim's marks of each read of its machine (AttachMarks). `ahead`: the provider's
+ *  read of it its create began (CreatedComputer.attached): `stands` waits for it, before anything is put in the computer,
+ *  and answers why it failed; the set-up's read-back after it is answered from it, once, and every other reads again. */
+function providerComputer(provider: ComputerProvider, ref: { readonly id: string; readonly name: string }, connection: ComputerConnection, ended?: EndInterval, tripwire?: TripwireWatch, attaches?: AttachMarks, ahead?: Promise<Result<AttachedComputer>>): ProviderComputer {
   const { hello } = connection;
   const line = lineOf(provider, ref, connection);
   const client = tripwire ? tripwireHeld(line.client, tripwire) : line.client;
   const watch = watchOf(provider, ref);
   const { close } = line;
+  /** One read of the machine by its provider, marked as `caller`'s (`begun`: its create's, waited for). */
+  const read = async (caller: AttachCaller | undefined, signal: AbortSignal | undefined, begun?: Promise<Result<AttachedComputer>>): Promise<Result<AttachedComputer>> => {
+    const said = attaches?.(caller);
+    let attached = await begun;
+    // Cut with its create's own time while the claim goes on: read again, as if none had begun.
+    if (attached === undefined || (!attached.ok && attached.error.code === "aborted" && signal?.aborted !== true)) attached = await provider.attach({ id: ref.id }, signal ? { signal } : {});
+    said?.(attached.ok ? attached.value.spec : undefined);
+    return attached;
+  };
+  /** What `stands` read, for the set-up's read-back alone. */
+  let stood: Result<AttachedComputer> | undefined;
   return {
     id: ref.id,
     ref,
@@ -966,13 +980,22 @@ function providerComputer(provider: ComputerProvider, ref: { readonly id: string
     line,
     client,
     async readBack(options: ReadBackOptions = {}): Promise<Result<MountReadBack>> {
-      const said = attaches?.(options.caller);
-      const attached = await provider.attach({ id: ref.id }, options.signal ? { signal: options.signal } : {});
-      said?.(attached.ok ? attached.value.spec : undefined);
+      const before = options.caller === "setup" ? stood : undefined;
+      stood = undefined;
+      const attached = before ?? (await read(options.caller, options.signal));
       if (!attached.ok) return attached;
       if (attached.value.spec.mount) line.readAs(attached.value.spec.mount);
       return attached.value.spec.mount ? { ok: true, value: attached.value.spec.mount } : { ok: false, error: { code: "not_found", message: "nothing is mounted in this computer" } };
     },
+    ...(ahead
+      ? {
+          async stands(signal?: AbortSignal): Promise<ComputerError | undefined> {
+            stood = await read("setup", signal, ahead);
+            if (!stood.ok) return stood.error;
+            return stood.value.spec.mount ? undefined : { code: "not_found", message: "nothing is mounted in this computer" };
+          },
+        }
+      : {}),
     // The provider's watch of the screen (provider.watch), which feeds the run's proxied live view.
     ...(watch ? { watch } : {}),
     close,
@@ -1110,7 +1133,7 @@ async function providerLaunch(
   interval: { readonly choice?: CapacityChoice; readonly writes: IntervalWrites; readonly entry: string; readonly kind: string; readonly meter?: ComputeMeter; readonly keptGone?: KeptGone; readonly olderGone?: true; readonly runs?: Pick<Store["runs"], "get"> },
   log: (line: string) => void,
   stop: (words: string) => Promise<void>,
-  { request = claimRequestId(claim), retry = LAUNCH_RETRY, secrets = [], attaches, takeOver, heal, onProgress }: { readonly onProgress?: (words: string) => void; readonly request?: string; readonly retry?: LaunchRetry; readonly secrets?: readonly string[]; readonly attaches?: AttachMarks; readonly takeOver?: ArchilTakeOver; readonly heal?: ImageHeal } = {},
+  { request = claimRequestId(claim), retry = LAUNCH_RETRY, secrets = [], attaches, takeOver, heal, onProgress, attachAhead }: { readonly onProgress?: (words: string) => void; readonly attachAhead?: true; readonly request?: string; readonly retry?: LaunchRetry; readonly secrets?: readonly string[]; readonly attaches?: AttachMarks; readonly takeOver?: ArchilTakeOver; readonly heal?: ImageHeal } = {},
 ): Promise<ProviderComputer & { releasedOlder: boolean; startedFrom: string | undefined }> {
   // The spec a try creates from: the one given, or, once healed, the same with its rebuilt image (`startedFrom`, which a
   // new one in place of a lost one is made from).
@@ -1249,7 +1272,7 @@ async function providerLaunch(
     const budget = times === 0 ? undefined : AbortSignal.timeout(Math.max(1, budgetLeft()));
     const cut = budget ? (signal ? AbortSignal.any([signal, budget]) : budget) : signal;
     at = stepNow();
-    const created = await byProvider(() => provider.create(creating, { ...(onProgress ? { onProgress } : {}), ...(times === 0 && interval.choice ? { choice: interval.choice } : {}), requestId: times === 0 ? request : retryRequestId(claim, times, request), mark: told, ...(cut ? { signal: cut } : {}), ...(takeOver ? { archilTakeOver: takeOver } : {}) }));
+    const created = await byProvider(() => provider.create(creating, { ...(onProgress ? { onProgress } : {}), ...(times === 0 && interval.choice ? { choice: interval.choice } : {}), requestId: times === 0 ? request : retryRequestId(claim, times, request), mark: told, ...(cut ? { signal: cut } : {}), ...(takeOver ? { archilTakeOver: takeOver } : {}), ...(attachAhead ? { attachAhead } : {}) }));
     mark("computer.create", at, vendor);
     if (!created.ok) {
       const back = ahead?.drop();
@@ -1312,7 +1335,7 @@ async function providerLaunch(
       throw failed(connected.error);
     }
     await writes.connected(entry, ref.id);
-    return { ...providerComputer(provider, ref, connected.value, ended, tripwire, attaches), releasedOlder, startedFrom: creating.image };
+    return { ...providerComputer(provider, ref, connected.value, ended, tripwire, attaches, created.value.attached), releasedOlder, startedFrom: creating.image };
   }
 }
 
@@ -1377,6 +1400,8 @@ type Renewal = {
   note(words: string): void;
   /** Told each answer to "is it still there": one runner log line, with no word of the vendor's. */
   asked(held: ProviderComputer, tried: Tried, ms: number): void;
+  /** Told what asking for a new way in to it came to (ComputerProvider.renewLine): one runner log line, the same. */
+  renewed(held: ProviderComputer, how: Renewed, ms: number): void;
   /** Told `held` is the claim's current one, and how to ask how long it has been silent (0 while it answers). */
   timed(held: ProviderComputer, silentFor: () => Promise<number>): void;
   /** `held`'s time ended, at that last answer. */
@@ -1504,11 +1529,11 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
    *  owner's computer channel), its own code in those words, as every later call outside one answers the loss. */
   const cutBy = (held: ProviderComputer, why: ComputerError): ComputerError => {
     const words = lossWords.get(held) ?? ofLoss(renewal.words(why));
-    return renewal.may() ? { code: "gone", message: lostInCallWords(held.ref.name, missing(words)) } : { code: why.code, message: words };
+    return renewal.may() ? { code: "gone", message: missing(lostInCallWords(renewal.replaces)) } : { code: why.code, message: words };
   };
   /** `words`, with what a loss may miss of the run's folder. */
   const missing = (words: string): string => (renewal.copies ? `${words} ${FILES_MAY_MISS}` : words);
-  const cutError = (held: ProviderComputer): ComputerError => ({ code: "gone", message: renewal.replaces ? cutInCallWords(held.ref.name) : `${cutInCallWords(held.ref.name)} ${LOOK_AGAIN}` });
+  const cutError = (): ComputerError => ({ code: "gone", message: cutInCallWords(renewal.replaces) });
   /** A loss in words, saying for one that is not replaced that no new one comes. */
   const ofLoss = (words: string): string => (renewal.replaces ? words : noNewOneWords(words));
   /** `held`, the current one, lost (`end`), its cut call's own answer `why`: its time ended, and past the bound the run's
@@ -1569,7 +1594,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       if (why.goneReason !== "provider_deleted") noted = setTimeout(() => renewal.note(connectionCutWords(bounds.withinMs)), bounds.sayMs);
       const end: Ended = why.goneReason === "provider_deleted"
         ? { is: "lost", error: why }
-        : await comeBack(held.line, { bounds, signal: stop.signal, resume: (signal) => renewal.provider.attach({ id: held.ref.id }, { signal }), asked: (tried, ms) => renewal.asked(held, tried, ms) });
+        : await comeBack(held.line, { bounds, signal: stop.signal, resume: (signal) => renewal.provider.attach({ id: held.ref.id }, { signal }), asked: (tried, ms) => renewal.asked(held, tried, ms), renewed: (how, ms) => renewal.renewed(held, how, ms) });
       clearTimeout(noted);
       if (end.is !== "back") unproven.add(held);
       if (kept) {
@@ -1597,7 +1622,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       return cutBy(held, why);
     }
     if (going.told === "nothing") going.told = "cut";
-    return cutError(held);
+    return cutError();
   };
   /** How long `held` has been silent, in ms: 0 while it answers, asked with a call of its own, so a quiet connection or a
    *  long command never reads as dead; else since its last answer. Its time is booked up to then and no further. */
@@ -1704,7 +1729,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
         return refusal;
       }
       // Serve's own refusal (a folder over a cap, the run's spend cap) stands as it is; a provider's is said in serve's words.
-      return { code: "gone", message: `the computer ${gone.ref.name} was lost, and a new one could not be started: ${isOwnWords(error) ? error.message : renewal.said(error, "lost-start")}` };
+      return { code: "gone", message: noneInPlaceWords(isOwnWords(error) ? error.message : renewal.said(error, "lost-start")) };
     }
     record({ type: "replaced", computer: fresh });
     take(fresh);
@@ -1744,7 +1769,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
           if (!back) {
             if (!lost.has(held)) return { ok: false, error: { code: "gone", message: waitingWords(held.ref.name) } };
             waiting.told = "lost";
-            return { ok: false, error: { code: "gone", message: lostBeforeCallWords(held.ref.name, missing(state.loss?.error.message ?? lossWords.get(held) ?? "")) } };
+            return { ok: false, error: { code: "gone", message: lostBeforeCallWords(missing(state.loss?.error.message ?? lossWords.get(held) ?? "")) } };
           }
           if (!renewal.replaces && FOR_THE_SCREEN.test(method)) return { ok: false, error: { code: "gone", goneReason: "not_connected", message: backLookAgainWords(held.ref.name) } };
           continue;
@@ -1755,9 +1780,9 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
           // A loss no call was answered (found between two, or after the cut call had answered) is this one's to say.
           if (untold?.held === gone && untold.told !== "lost") {
             untold.told = "lost";
-            return { ok: false, error: { code: "gone", message: lostBeforeCallWords(gone.ref.name, missing(why.message)) } };
+            return { ok: false, error: { code: "gone", message: lostBeforeCallWords(missing(why.message)) } };
           }
-          if (!renewal.replaces) return { ok: false, error: { code: "gone", message: lostBeforeCallWords(gone.ref.name, missing(why.message)) } };
+          if (!renewal.replaces) return { ok: false, error: { code: "gone", message: lostBeforeCallWords(missing(why.message)) } };
           const failed = await (state.pending ?? share(renew(why, gone).finally(() => record({ type: "settled" }))));
           if (failed) return { ok: false, error: failed };
         }
@@ -1779,7 +1804,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
           continue;
         }
         // Back already on a connection made since: this call was cut with the one before.
-        const said = going ? await cutAnswer(held, going, answered.error, options?.signal) : cutError(held);
+        const said = going ? await cutAnswer(held, going, answered.error, options?.signal) : cutError();
         // One never sent did not run, whatever became of the connection: it never says that it may have.
         return { ok: false, error: unsent && !state.spent && !lost.has(held) ? { code: "gone", goneReason: "not_connected", message: waitingWords(held.ref.name) } : said };
       }
@@ -2443,7 +2468,8 @@ export async function computerForClaim(
     copies: folder === "sync",
     ...(deps.signal ? { signal: deps.signal } : {}),
     note: (words) => deps.onComputerNote?.(words),
-    asked: (held, tried, ms) => (deps.log ?? stderrLog)(logLine("computer_reconnect", { run: launch.runId, provider: entry.id, computer: held.ref.name, found: tried.is, ...(held.line.endedBy() ? { ended: held.line.endedBy() } : {}), ...(tried.is === "back" ? {} : { code: tried.error.code, ...(tried.error.standing ? { standing: tried.error.standing } : {}), ...(tried.error.goneReason ? { reason: tried.error.goneReason } : {}) }), ms })),
+    asked: (held, tried, ms) => (deps.log ?? stderrLog)(logLine("computer_reconnect", { run: launch.runId, provider: entry.id, computer: held.ref.name, found: tried.is, ...(held.line.endedBy() ? { ended: held.line.endedBy() } : {}), ...(tried.is === "back" ? {} : { code: tried.error.code, ...(tried.error.standing ? { standing: tried.error.standing } : {}), ...(tried.error.goneReason ? { reason: tried.error.goneReason } : {}), ...(tried.error.refusal ? { refusal: tried.error.refusal } : {}) }), ms })),
+    renewed: (held, how, ms) => (deps.log ?? stderrLog)(logLine("computer_line_renewed", { run: launch.runId, provider: entry.id, computer: held.ref.name, line: how, ms })),
     timed: (held, silentFor) => void signs.set(signOf(entry.id, held.ref.id), silentFor),
     untimed: async (held) => {
       if (unsized(entry.id)) lastHeard.set(signOf(entry.id, held.ref.id), now() - Math.max(0, Date.now() - held.line.answeredAt()));
@@ -2512,7 +2538,7 @@ export async function computerForClaim(
           try {
             spec = { ...(await specOf(entry, provider, "sandbox", configuration, signal, { gpu, size, image, keys, volumes })), ...(mount ? { mount } : {}) };
             deps.onStarting?.({ provider: entry.label, kind: "sandbox" });
-            const launched = await noteStart(providerLaunch(provider, launch, { ...spec, labels: labelsOfLaunch() }, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(request ? { request } : {}), ...(deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(deps.onComputerNote ? { onProgress: deps.onComputerNote } : {}), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) }), startNote(entry, "sandbox", signal));
+            const launched = await noteStart(providerLaunch(provider, launch, { ...spec, labels: labelsOfLaunch() }, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(request ? { request } : {}), ...(deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(mount ? { attachAhead: true } : {}), ...(deps.onComputerNote ? { onProgress: deps.onComputerNote } : {}), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) }), startNote(entry, "sandbox", signal));
             fresh = launched;
             // The image it started from, a stale pin's rebuild where the start healed one: a new one in its place too.
             spec = withImage(spec, launched.startedFrom);
@@ -2521,6 +2547,13 @@ export async function computerForClaim(
           }
           const { os, osVersion, arch } = fresh.hello;
           deps.onConnected?.({ provider: entry.label, kind: "sandbox", hello: { os, ...(osVersion ? { osVersion } : {}), arch }, ...(replaced ? { replaced } : {}) });
+          // The provider's read of it, begun by its create, answered before any file of the run's goes in (the set-up's
+          // read-back is then answered from it): a failure is the set-up's own.
+          const refused = await fresh.stands?.(signal);
+          if (refused) {
+            await fresh.release().catch(() => undefined);
+            throw unavailable(startRefusedEnd(entry.label, "sandbox", `the computer ${fresh.id} did not say what it mounts at ${MOUNT_AT}: ${refused.message}`));
+          }
           try {
             await lazy.hold(own(fresh));
           } catch (error) {
@@ -3127,7 +3160,7 @@ export async function computerForClaim(
     // provider's tunnel to its port. A browser, a paired computer and --faux's open none.
     ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, outcome.reach, port, signal, deps.onSandbox) } : {}),
     release,
-    ...(started.final && resolved.provider ? { finalSync: finalSyncOf({ final: started.final, copy: started.copy, copyLeft: started.copyLeft, moves: started.moves, lostAtKeep: () => lostAtKeep }, resolved.provider, closing, (taken) => void (finalTaken = taken)) } : {}),
+    ...(started.final && resolved.provider ? { finalSync: finalSyncOf({ final: started.final, copy: started.copy, copyLeft: started.copyLeft, open: started.open, moves: started.moves, lostAtKeep: () => lostAtKeep }, resolved.provider, closing, (taken) => void (finalTaken = taken)) } : {}),
     async syncProject(signal) {
       const cancellation = signal && deps.signal ? AbortSignal.any([signal, deps.signal]) : signal ?? deps.signal;
       cancellation?.throwIfAborted();
@@ -3252,7 +3285,7 @@ type FinalTaken = { answered: "pending" | "ok" | "failed" };
 
 /** A claim's final sync of its synced folder (ClaimComputer.finalSync): made unless its release began already (its
  *  computer let go, or going: nothing to sync). `taken`: told once it is made, its answer filled in when it comes. */
-function finalSyncOf({ final, copy, copyLeft, moves, lostAtKeep }: { final(how?: SyncHow): Promise<Result<void>>; copy: (() => Promise<Result<void>>) | undefined; copyLeft: (() => void) | undefined; moves: (() => number) | undefined; lostAtKeep(): LostCopy | undefined }, provider: string, closing: ClaimRelease, taken: (made: FinalTaken) => void): NonNullable<ClaimComputer["finalSync"]> {
+function finalSyncOf({ final, copy, copyLeft, open, moves, lostAtKeep }: { final(how?: SyncHow): Promise<Result<void>>; copy: (() => Promise<Result<void>>) | undefined; copyLeft: (() => void) | undefined; open: (() => Promise<void>) | undefined; moves: (() => number) | undefined; lostAtKeep(): LostCopy | undefined }, provider: string, closing: ClaimRelease, taken: (made: FinalTaken) => void): NonNullable<ClaimComputer["finalSync"]> {
   let made: FinalTaken | undefined;
   return {
     provider,
@@ -3267,6 +3300,7 @@ function finalSyncOf({ final, copy, copyLeft, moves, lostAtKeep }: { final(how?:
     },
     copy: async () => closing.available(copy)?.(),
     ...(copyLeft ? { copyLeft } : {}),
+    ...(open ? { open: async () => closing.available(open)?.() } : {}),
     ...(moves ? { moves } : {}),
     lostAtKeep: async () => lostAtKeep(),
   };

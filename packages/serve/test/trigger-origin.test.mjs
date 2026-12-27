@@ -8,13 +8,12 @@ import { randomBytes } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import * as timeline from "../dist/timeline/index.js";
-import { follow, runDir, scratch, serve, withEnv } from "./support.mjs";
-import { MESSAGE_RUN, fakeClock, firings, made, schedule } from "./trigger-support.mjs";
+import { follow, scratch, serve, withEnv } from "./support.mjs";
+import { fakeClock, firings, made, schedule } from "./trigger-support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { offlineBrowserbase } from "./fixtures/offline-browserbase.mjs";
 
@@ -33,28 +32,13 @@ async function post(baseUrl, triggerId, body, secret, id = `msg_${randomBytes(8)
   return { status: res.status, body: await res.json().catch(() => null) };
 }
 
-/** The run's store's entries, in order. */
-function storeEntries(data, runId) {
-  const db = new DatabaseSync(join(runDir(data, runId), "store", "run.sqlite"), { readOnly: true });
-  try {
-    return db.prepare("SELECT record FROM entries ORDER BY rowid").all().map((row) => JSON.parse(String(row.record)));
-  } finally {
-    db.close();
-  }
-}
 const textOf = (entry) => {
   const content = entry.model[0].content;
   return typeof content === "string" ? content : content.filter((b) => b.type === "text").map((b) => b.text).join("\n");
 };
-/** Each user entry the model was given, with the origin messageOrigins reads for it (undefined: the person's). */
-function userEntries(data, runId) {
-  const entries = storeEntries(data, runId);
-  const origins = timeline.messageOrigins(entries);
-  return entries.filter((e) => e.model?.[0]?.role === "user").map((e) => ({ text: textOf(e), origin: origins.get(e) }));
-}
 const { runEntries } = await import("../dist/store-reads/journal.js");
 /** On the store: each user entry the run's journal holds, with the origin messageOrigins reads for it (undefined: the
- *  person's), as userEntries reads a run's own database. */
+ *  person's). */
 async function journalUserEntries(store, runId) {
   const entries = await runEntries(store, runId, BACKGROUND_CONTEXT);
   const origins = timeline.messageOrigins(entries);
@@ -85,9 +69,9 @@ for (const harness of ["pi", "claude-agent"]) {
   });
 }
 
-test("a webhook trigger's message to a run is the trigger's, owner false: the run's first message stays the person's", { timeout: 120_000, skip: MESSAGE_RUN }, async (t) => {
-  withEnv(t, SEAL);
-  const { api, baseUrl, data } = await serve(t);
+test("a webhook trigger's message to a run is the trigger's, owner false: the run's first message stays the person's", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { ...SEAL, AGENTRUN_RUN_WAKES: "1" });
+  const { api, baseUrl, store } = await serve(t);
   await made(api, "chat");
   const run = await api("POST", "/agents/chat/runs", { input: { content: "Say hello." }, max_cost_usd: 1 });
   await follow(api, run.body.run_id, ["completed"]);
@@ -98,7 +82,7 @@ test("a webhook trigger's message to a run is the trigger's, owner false: the ru
   const [sent] = await firings(api, id, 1);
   assert.deepEqual([sent.status, sent.run_id], ["sent", run.body.run_id], JSON.stringify(sent));
   const { rows } = await follow(api, run.body.run_id, ["completed"]);
-  const entries = userEntries(data, run.body.run_id);
+  const entries = await journalUserEntries(store, run.body.run_id);
   assert.equal(entries.length, 2, JSON.stringify(entries));
   assert.deepEqual(entries[0], { text: "Say hello.", origin: undefined }, "the person's own");
   assert.match(entries[1].text, /^A new event came in\./, "the model reads the firing's text");

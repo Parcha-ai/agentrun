@@ -10,9 +10,9 @@ import { spawn } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
 import { createServer } from "node:http";
 import { EventEmitter, once } from "node:events";
-import { appendFileSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { parse as parseToml } from "smol-toml";
 import { fileURLToPath } from "node:url";
@@ -670,6 +670,82 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, layerM
   const entries = async () => (await journalEntries(server.readJournal(started?.runId ?? RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
   return { server, store, sandbox, logged, requests, entries, runner, another, dir };
 }
+
+test("a pane whose agent's workspace folder is a link ends the run at its claim, nothing made or changed where it points", { timeout: 120_000 }, async (t) => {
+  const { agentWorkspaceFolder } = await import("../dist/workspace/paths.js");
+  const target = scratch(t, "pane-link");
+  writeFileSync(join(target, "kept"), "kept\n");
+  chmodSync(target, 0o751);
+  let link;
+  const { server, requests, dir } = await paneRun(t, {
+    setup: (_server, data) => {
+      link = agentWorkspaceFolder(data, "agent-1");
+      mkdirSync(join(link, ".."), { recursive: true });
+      symlinkSync(target, link);
+    },
+  });
+  await until(async () => ["completed", "failed"].includes((await server.runs.get(RUN)).state), "the run ended");
+  const run = await server.runs.get(RUN);
+  assert.equal(run.state, "failed", JSON.stringify(run));
+  assert.ok(JSON.stringify(run).includes(`${link.slice(dir.length + 1)} is a symbolic link, and a run's folder is never made through one`), JSON.stringify(run));
+  assert.ok(!JSON.stringify(run).includes(target), "the words name the link, not where it points");
+  assert.deepEqual(readdirSync(target), ["kept"], "nothing made where the link points");
+  assert.equal(statSync(target).mode & 0o7777, 0o751, "no mode changed where the link points");
+  assert.equal(readFileSync(join(target, "kept"), "utf8"), "kept\n");
+  assert.equal(requests.length, 0);
+  assert.equal((await server.runAttempts.forRun(RUN)).length, 1, "claimed once");
+  assert.ok(!(await server.claim(RUN, "runner-after")), "final: no claim takes it again");
+});
+
+/** Every entry under `dir`, and `dir` itself, with its mode and a file's content. */
+function heldTree(dir) {
+  const stat = statSync(dir);
+  const own = [dir, stat.mode & 0o7777, stat.isFile() ? readFileSync(dir, "utf8") : null];
+  return stat.isDirectory() ? [own, ...readdirSync(dir).sort().flatMap((name) => heldTree(join(dir, name)))] : [own];
+}
+
+for (const [what, at, file] of [
+  ["the agent's scratch folder", (data) => dirname(scratchFolder(data, "agent-1", RUN)), join(RUN, "pane", "1", "kept")],
+  ["the run's scratch folder", (data) => scratchFolder(data, "agent-1", RUN), join("pane", "1", "kept")],
+]) {
+  test(`a pane with no slot and a link at ${what} is refused at its start, what is behind the link unchanged after its end too`, { timeout: 120_000 }, async (t) => {
+    const target = scratch(t, "pane-link");
+    mkdirSync(dirname(join(target, file)), { recursive: true });
+    writeFileSync(join(target, file), "kept\n");
+    chmodSync(target, 0o751);
+    const before = heldTree(target);
+    let link;
+    const { server, requests, runner, dir } = await paneRun(t, {
+      idleMs: 1_500,
+      turnSettleMs: 100,
+      setup: (_server, data) => {
+        link = at(data);
+        mkdirSync(dirname(link), { recursive: true });
+        symlinkSync(target, link);
+      },
+    });
+    await until(async () => ["parked", "completed", "failed"].includes((await server.runs.get(RUN)).state), "the run ended");
+    // Closed: the claim's end is over.
+    await runner.close();
+    const run = await server.runs.get(RUN);
+    assert.equal(run.state, "failed", JSON.stringify(run));
+    assert.ok(JSON.stringify(run).includes(`${link.slice(dir.length + 1)} is a symbolic link, and a run's folder is never made through one`), JSON.stringify(run));
+    assert.ok(!JSON.stringify(run).includes(target), "the words name the link, not where it points");
+    assert.deepEqual(heldTree(target), before, "where the link points holds what it held, its modes unchanged");
+    assert.equal(requests.length, 0);
+    assert.equal((await server.runAttempts.forRun(RUN)).length, 1, "claimed once");
+  });
+}
+
+test("a pane with no slot and no link runs as before: its turn, then parked, its scratch home removed", { timeout: 120_000 }, async (t) => {
+  const { server, requests, runner, dir } = await paneRun(t, { idleMs: 1_500, turnSettleMs: 100 });
+  await until(async () => ["parked", "failed"].includes((await server.runs.get(RUN)).state), "the pane parked");
+  await runner.close();
+  const run = await server.runs.get(RUN);
+  assert.equal(run.state, "parked", JSON.stringify(run));
+  assert.equal(requests.length, 1);
+  assert.equal(existsSync(join(scratchFolder(dir, "agent-1", RUN), "pane", "1")), false, "removed at its claim's end");
+});
 
 test("a guarded pane measures input without an explicit cap", { timeout: 120_000 }, async t => {
   const { requests, entries } = await paneRun(t, {
@@ -2805,7 +2881,8 @@ for (const how of ["stalls", "fails"]) test(`an open-egress pane whose first cla
   await until(async () => (await entries()).some((e) => e.kind === PANE_LAYERS_UNREAD), `a claim handed back: ${said()}`, 60_000);
   assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS).length, 0, "no snapshot while the key is unread");
   assert.deepEqual(await told(), [], "no CLI started");
-  assert.match(said(), /the keys granted to this agent \([^)]+\) were not read in 1Password, so they could not be cut from the instructions this pane keeps for good; it does not start on this claim/, said());
+  // Said just after the journal has the entry.
+  await until(() => /the keys granted to this agent \([^)]+\) were not read in 1Password, so they could not be cut from the instructions this pane keeps for good; it does not start on this claim/.test(said()), `the claim says why: ${said()}`);
   fx.edit((fixture) => {
     delete fixture.stallMs;
     delete fixture.down;

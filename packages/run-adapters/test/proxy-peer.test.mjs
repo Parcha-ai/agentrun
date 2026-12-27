@@ -540,6 +540,41 @@ test("a socket the pinned process's child keeps across exec is refused at the fi
   assert.equal(peerLines()[0][1].rescans, undefined, 'refused with no wait');
 });
 
+/** Whether the first thread of `pid` has ended while another lives on, from /proc/<pid>/stat: its state and its threads. */
+const firstThreadEnded = (pid) => { try { const fields = readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').at(-1).split(' '); return fields[0] === 'Z' && Number(fields[17]) > 1; } catch { return false; } };
+const untilFirstThreadEnded = async (pid) => {
+  for (let i = 0; i < 1000 && !firstThreadEnded(pid); i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(firstThreadEnded(pid), `the first thread of ${pid} has ended and another lives on`);
+};
+
+test("a socket the pinned process's child keeps across exec is refused at the first look also once the child's first thread has ended and another lives on", { skip: skipPy }, async (t) => {
+  const { p, port, sent, peerLines } = await proxyFor(t);
+  const harness = proc(t);
+  p.admitProcess(harness.pid);
+  await harness.run(`connect ${port}`);
+  const child = Number((await harness.run('exec-keep-threaded')).split(' ')[1]);
+  t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
+  await untilFirstThreadEnded(child);
+  assert.equal(await status(harness), '403', 'the pinned process asks while a thread of its child holds the socket');
+  assert.equal(sent.length, 0);
+  assert.deepEqual(peerLines()[0][1].holders.map((h) => h.pid).sort(), [harness.pid, child].sort());
+  assert.equal(peerLines()[0][1].rescans, undefined, 'refused with no wait');
+});
+
+test('a pin whose first thread has ended is read by the threads that live on', { skip: skipPy }, async (t) => {
+  const server = await serverFor(t);
+  const child = spawn('python3', ['-c', `import ctypes, socket, threading, time
+sock = socket.create_connection(("127.0.0.1", ${server.port}))
+threading.Thread(target=time.sleep, args=(120,)).start()
+ctypes.CDLL(None).pthread_exit(None)`], { stdio: 'inherit' });
+  t.after(() => child.kill('SIGKILL'));
+  const { inode, ends } = await server.next(1);
+  await untilFirstThreadEnded(child.pid);
+  const pin = await pinned(child.pid);
+  const verdict = await peerOf({ socket: inode, ...ends }, [pin], uid);
+  assert.deepEqual([verdict.ok, verdict.step, verdict.holders], [true, 'pinned', [pin]]);
+});
+
 /** Whether `pid`'s descriptor `fd` is close-on-exec, from its flags in /proc. */
 const cloexecOf = (pid, fd) => { try { return (Number.parseInt(/^flags:\s+([0-7]+)$/m.exec(readFileSync(`/proc/${pid}/fdinfo/${fd}`, 'utf8'))[1], 8) & 0o2000000) !== 0; } catch { return false; } };
 

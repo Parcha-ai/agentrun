@@ -26,6 +26,9 @@ export type RunnerStore = Partial<Pick<Store, "usageSnapshots" | "snapshot">> & 
   /** What a run's computers are owed of their time, booked at an end written with no loop (book-cut.ts). A store without
    *  it (a test's) owes none. */
   readonly computerIntervals?: Pick<Store["computerIntervals"], "owedForRun" | "paidOwed">;
+  /** The store's clock, which a kept computer's time is read on (runner.ts keptHere). A store without it (a test's) is
+   *  read on this process's. */
+  readonly sealedKeys?: Pick<Store["sealedKeys"], "clock">;
 };
 
 /** The store's fence: a write under an epoch that moved. */

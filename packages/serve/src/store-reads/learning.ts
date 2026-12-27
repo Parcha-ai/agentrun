@@ -5,7 +5,7 @@
 // what its compile turn cost. What the server keeps on a run before its end (its seed, its answer's time and costs) is
 // the run's launch's and journal's, not this.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { compileKept, currentLearning, holdsForOk, type ItemStatus, type Learning, LEARNING_REASONS, type Shown } from "../learning.js";
+import { compileKept, currentLearning, holdsForOk, type ItemStatus, type Learning, LEARNING_LABEL, LEARNING_REASONS, type Shown } from "../learning.js";
 import { runLearningBody } from "../learning-routes.js";
 import { learningStartOf, learningStartOfStored, readLaunchBody, type RunLaunch, seedFailed } from "../run-launch.js";
 import { appliesKept, said, seedStopped } from "../learning-words.js";
@@ -22,8 +22,9 @@ import { CORRECTIONS_ITEM, type Withheld, withheldOf } from "../runner/learning-
 import { type Reflect, reflects } from "../reflect-range.js";
 import { correctionCount } from "../learn/corrections.js";
 import type { RunRow } from "../agent-rows.js";
-import type { EntryLike, TimelineEvent } from "../timeline/index.js";
-import { runEntries, runReflect, runTimeline, withoutFeedbackRounds } from "./journal.js";
+import { type EntryLike, isMessageRow, type TimelineEvent } from "../timeline/index.js";
+import { inLogOrder, runEntries, runReflect, runTimeline, SERVED_JOURNAL, withoutFeedbackRounds } from "./journal.js";
+import { journalRecords } from "../runner/journal-reader.js";
 import { FINAL_STATES, type PurgeKept, StoreLaunchMissing } from "../store/store.js";
 import type { AnalyticsFilter } from "./analytics.js";
 import { KINDS } from "../runner/journal-kinds.js";
@@ -226,7 +227,7 @@ export async function agentLearningOverStore(store: Store, agentId: string): Pro
     } as unknown as RunRow);
     // The workflows its claims laid of those it was offered (every learningLaid entry, laidOf): the run started from those alone.
     const laid = end && started?.workflows?.length ? await journalLaidOf(store, run) : undefined;
-    learnings.set(run.id, end ? impactLearningOf(end, started, laid, await roundsSpendOf(records, run.id), run.costUsd) : null);
+    learnings.set(run.id, end ? impactLearningOf(end, started, laid, await roundsSpendOf(records, run.id), run.costUsd, await laterRoundsOf(store, records, run)) : null);
   }
   return { counts, impact: learningImpact(rows, (row) => learnings.get(row.id) ?? null) };
 }
@@ -698,6 +699,27 @@ async function journalLaidOf(store: Store, run: { readonly id: string; readonly 
   return FINAL_STATES.includes(run.state as never) ? settledLaid(store, run.id, run.epoch, read) : read();
 }
 
+/** What a run's rounds past its first say of its time to the answer; undefined for a run with one round, or none.
+ *  `reopened`: a message opened it again after its first end. A grade's round (runner/feedback-round.ts) does no work of
+ *  the job's, so a run with those alone keeps `answered_at`, its first round's (absent when that round kept none). */
+type LaterRounds = { readonly reopened: boolean; readonly answered_at?: string };
+async function laterRoundsOf(store: Store, records: RunRecords, run: { readonly id: string; readonly state: string; readonly epoch: number }): Promise<LaterRounds | undefined> {
+  if (((await records.learning.proposal(run.id))?.round ?? 1) < 2) return undefined;
+  const read = () => journalReopened(store, run.id);
+  const reopened = await (FINAL_STATES.includes(run.state as never) ? settledReopened(store, run.id, run.epoch, read) : read());
+  const first = answeredOf((await records.learning.proposal(run.id, 1))?.proposal);
+  return { reopened, ...(first ? { answered_at: first.answered_at } : {}) };
+}
+/** Whether a run's job took a message after the run's first end, by its journal: a grade's words are a FEEDBACK entry, and
+ *  no message (withoutFeedbackRounds), nor are the end-of-run turn's asks or a subagent's task. */
+async function journalReopened(store: Store, runId: string): Promise<boolean> {
+  const records = await journalRecords(store.readJournal(runId, SERVED_JOURNAL), BACKGROUND_CONTEXT);
+  const ended = inLogOrder(records.entries).find((entry) => entry.kind === KINDS.end)?.id;
+  if (ended === undefined) return false;
+  const rows = withoutFeedbackRounds(await runTimeline(store, runId, BACKGROUND_CONTEXT, {}, records));
+  return rows.some((row) => row.agent_label !== LEARNING_LABEL && !row.parent_tool_use_id && isMessageRow(row) && Number(row.id.split(":")[1]) > ended);
+}
+
 /** `name` when it is one of the learned workflows the run's launch offered, else null. */
 const offeredName = (name: string | null, offered: readonly string[] | undefined) => (name !== null && offered?.includes(name) ? name : null);
 
@@ -723,6 +745,7 @@ function settledCache<T>(): (store: Store, runId: string, epoch: number, read: (
   };
 }
 const settledLaid = settledCache<Laid>();
+const settledReopened = settledCache<boolean>();
 
 /** What a run's claim laid of its learning seed: the learned workflows it was given, by name. */
 type Laid = { readonly workflows: readonly string[]; readonly withheld: readonly Withheld[] };
@@ -747,16 +770,19 @@ export async function roundsSpendOf(store: Pick<RunRecords, "learning">, runId: 
 }
 
 /** What a run's learning end tells its impact: how it ended and when, the corrections and workflows it started from, when
- *  its job answered and its costs once it looked back (a look-back of 0 for an ended one that did not). */
-export function impactLearningOf(end: RunLearningEnd, started: RunLaunch["learning"], laid: Laid | undefined, rounds?: Answered, rowUsd: number | null = null): ImpactLearning {
+ *  its job answered and its costs once it looked back (a look-back of 0 for an ended one that did not). `later`: what
+ *  its rounds past the first say of that time (laterRoundsOf): none for a run a message opened again (null: learning-run.ts
+ *  secondsOf), the first round's for one with grades' rounds alone. */
+export function impactLearningOf(end: RunLearningEnd, started: RunLaunch["learning"], laid: Laid | undefined, rounds?: Answered, rowUsd: number | null = null, later?: LaterRounds): ImpactLearning {
   const over = end.state === "merged" || end.state === "dropped";
   // A run a follow-up opened again: its job is all its row spent but every round's look-back (a follow-up's turns are the
   // job's), as its cost per run reads it (roundsLooked).
-  const looked = rounds ? roundsLooked(rounds, rowUsd) : end.answered_at !== undefined ? { answered_at: end.answered_at, job_cost_usd: end.job_cost_usd ?? null, look_back_usd: end.look_back_usd ?? null } : over ? { look_back_usd: 0 } : {};
+  const { answered_at: lookedAt, ...costs }: Partial<Answered> = rounds ? roundsLooked(rounds, rowUsd) : end.answered_at !== undefined ? { answered_at: end.answered_at, job_cost_usd: end.job_cost_usd ?? null, look_back_usd: end.look_back_usd ?? null } : over ? { look_back_usd: 0 } : {};
+  const answeredAt = later ? (later.reopened ? null : later.answered_at) : lookedAt;
   const corrections = started ? correctionCount(started.section) : 0;
   return {
     state: end.state, reason: end.reason, at: end.at,
-    ...(corrections ? { seed_corrections: corrections } : {}), ...(laid?.workflows.length ? { seed_workflows: laid.workflows.length } : {}), ...looked,
+    ...(corrections ? { seed_corrections: corrections } : {}), ...(laid?.workflows.length ? { seed_workflows: laid.workflows.length } : {}), ...costs, ...(answeredAt !== undefined ? { answered_at: answeredAt } : {}),
   };
 }
 

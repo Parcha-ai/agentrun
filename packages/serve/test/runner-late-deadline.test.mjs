@@ -532,3 +532,91 @@ test("a refusal on its way when a late deadline fires, refused on the lease that
   await assertRefused(opened, id);
   assert.deepEqual(events.filter((event) => event.type === "refused").map((event) => [event.commandId, event.reason]), [[id, "not now"]]);
 });
+
+/** Runner A holding run-1 at epoch 1 in a loop that ends only as the row says: `end(LoopEnd)` or `fail(error)`. Its late
+ *  deadline's renew waits at `held`; `take()` is runner B's claim of the run, whose lease ran out. */
+async function endingLate(t) {
+  const clock = fakeClock();
+  const opened = await stores({ runners: 2, time: clock.now });
+  const held = gate();
+  const lapses = [];
+  const [raw, other] = opened.runners;
+  const base = runnerStore(raw, recorder(), [], async (options) => {
+    if (options?.revive) await held.pass();
+  });
+  const store = { ...base, runAttempts: { ...raw.runAttempts, lapsed: async (...claim) => (lapses.push(claim), raw.runAttempts.lapsed(...claim)) } };
+  let end;
+  let fail;
+  const ended = new Promise((resolve, reject) => ((end = resolve), (fail = reject)));
+  const stopped = [];
+  await queue(opened.server, "run-1");
+  const { events, runner } = await start(t, clock, store, { createLoop: () => ({ start: () => ended, stop: async (reason) => void stopped.push(reason.kind), command: async () => ({ later: "not now" }) }) });
+  const claim = (await until(() => events.find((event) => event.type === "claimed"), "claimed", WAIT_MS)).claim;
+  const { claimedUntil } = await opened.server.runs.get("run-1");
+  return {
+    events, held, raw, other, runner, claim, lapses, stopped, end, fail, server: opened.server,
+    late: async () => (clock.advance(claimedUntil - MARGIN_MS + LATE_MS - clock.now()), await held.entered),
+    take: async () => assert.equal((await other.claim("run-1", "runner-b", { leaseMs: LEASE_MS }))?.epoch, 2, "runner B holds the run at the next epoch"),
+    over: () => until(() => events.find((event) => event.type === "released" || (event.type === "error" && event.step.startsWith("release"))), "the runner is done with the run", WAIT_MS),
+  };
+}
+
+for (const [how, ends] of [["interrupted", (one) => one.end({ state: "interrupted" })], ["on an error", (one) => one.fail(new Error("its process is gone"))]]) {
+  test(`a run taken over while its loop ends ${how}, before the late deadline's renew is answered: the lost claim is said once, and only said`, async (t) => {
+    const one = await endingLate(t);
+    await one.late();
+    await one.take();
+    ends(one);
+    await one.over();
+    // The renew's refusal comes after the release's: the claim is not said lost again.
+    one.held.open();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(lost(one.events).map(({ runId, epoch, why }) => ({ runId, epoch, why })), [{ runId: "run-1", epoch: 1, why: "fenced" }]);
+    assert.deepEqual(one.events.filter((event) => event.type === "error").map((event) => event.step).filter((step) => step.startsWith("release")), ["release (fenced)"], "its release is refused as before");
+    assert.deepEqual([one.lapses, one.stopped], [[], []], "nothing more is written or stopped for it");
+    const run = await one.server.runs.get("run-1");
+    assert.deepEqual([run.state, run.runner, run.epoch], ["running", "runner-b", 2], "runner B's claim stands");
+  });
+}
+
+test("a run nobody took over yet, its lease run out as its loop ended: the lost claim is said once, and the next claim takes the run", async (t) => {
+  const one = await endingLate(t);
+  await one.late();
+  one.end({ state: "interrupted" });
+  await one.over();
+  assert.deepEqual(lost(one.events).map(({ epoch, why }) => ({ epoch, why })), [{ epoch: 1, why: "fenced" }]);
+  await one.take();
+  one.held.open();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(lost(one.events).length, 1);
+  assert.equal((await one.server.runs.get("run-1")).runner, "runner-b");
+});
+
+test("a run whose own end landed and a message opened again, its release refused after it: no lost claim is said", async (t) => {
+  const one = await endingLate(t);
+  await one.raw.runs.update(one.claim, { state: "ended", summary: "done" });
+  await one.server.runs.reopen("run-1", { kind: "steer", body: { text: "one more thing" } });
+  await one.other.claim("run-1", "runner-b", { leaseMs: LEASE_MS });
+  one.end({ state: "ended" });
+  const { type, step } = await one.over();
+  assert.deepEqual([type, step], ["error", "release (fenced)"], "the release came too late");
+  assert.deepEqual(lost(one.events).filter((event) => event.epoch === 1), []);
+});
+
+for (const [what, taken] of [["hands its run back", false], ["finds its run taken over", true]]) {
+  test(`a runner that closes and ${what}: no lost claim is said`, async (t) => {
+    const one = await endingLate(t);
+    if (taken) {
+      await one.late();
+      await one.take();
+    }
+    const closed = one.runner.close();
+    one.end({ state: "interrupted" });
+    await one.over();
+    one.held.open();
+    await closed;
+    assert.deepEqual(lost(one.events), []);
+    const run = await one.server.runs.get("run-1");
+    assert.deepEqual([run.runner, run.epoch], taken ? ["runner-b", 2] : [null, 2], taken ? "runner B's claim stands" : "given back");
+  });
+}

@@ -108,12 +108,13 @@ const until = async (done, what, ms = 60_000) => {
  *  itself, as a graded recompile merges it. `revision`: a revision ask is answered with this workflow as its draft, one
  *  that passes the checks. `env`: the runner's environment (a secret-named value in it is one the run refuses). `hook`: a
  *  launch hook's host (trigger-support.mjs hookServer) that judges what the agent learned, as an API-only server's does:
- *  its row, and the server's relay to it. */
-async function world(t, { learning, prior = 0, flows = [{ name: "answer", description: "Answers a question as a number", workflow: FIRST }], submit, landsRevision = false, revision, env = {}, draftName, childRuns = false, hook } = {}) {
+ *  its row, and the server's relay to it. `wait`: what a model request waits for before it is answered. */
+async function world(t, { learning, prior = 0, flows = [{ name: "answer", description: "Answers a question as a number", workflow: FIRST }], submit, landsRevision = false, revision, env = {}, draftName, childRuns = false, hook, wait } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "learn-promote-once-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
   const gw = await startFauxGateway({
+    wait,
     call: ({ body }) => (offers(body, "submit") && !hasResult(body) ? { name: "submit", input: { value: submit ? submit(JSON.stringify(body)) : { answer: 42, sure: true } } } : undefined),
     text: ({ body }) => (offers(body, "submit") ? "submitted" : revision && compileAskOf(body).startsWith("One more turn: revise") ? draftOf("answer", revision) : compileAskOf(body) ? brokenDraft(draftName) : AGENT_SAYS),
     refuse: ({ body }) => ((typeof landsRevision === "function" ? landsRevision() : landsRevision) && compileAskOf(body).startsWith("One more turn: revise") ? { message: "the test lands this revision itself" } : undefined),
@@ -838,12 +839,17 @@ const CAP_NO_REVISE = 0.06;
 // A run's cap bounds its job, never its learning (learning-work.ts learningCeilingOf): a revise its cap can't cover is
 // asked all the same, under learning's runaway bound past the cap, and the next run asks none.
 test("AQ-20 (iii): run-3's cap can't cover the revise: its job goes to the agent and its revise is asked all the same, past its cap; the hold stays, and run-4 asks none", { timeout: 300_000 }, async (t) => {
-  const w = await promotedWorld(t, { revision: REVISION });
+  // The revision's replays are held: once they pass it serves, and run-4 would be its own.
+  let release;
+  const released = new Promise((resolve) => { release = resolve; });
+  t.after(() => release());
+  const w = await promotedWorld(t, { revision: REVISION, wait: ({ body }) => (offers(body, "submit") && JSON.stringify(body).includes("exactly") ? released : undefined) });
   await correct(w);
   const third = await w.start("run-3", "What is two times twenty-one", { cap: CAP_NO_REVISE });
   assert.deepEqual([third.state, third.metrics?.path], ["ended", "agent"], JSON.stringify(third));
   assert.equal(revisesIn(w, "run-3").length, 1, `the hold's one revise is asked past the cap: ${JSON.stringify(w.asks.get("run-3").map((ask) => ask.slice(0, 120)))}`);
   assert.equal((await recordAt(w, DIGEST)).decided, "hold", "the hold stays");
+  assert.equal((await recordAt(w, await revisedBy(w, "run-3")))?.decided, "replaying", "the revision is still in its check");
   const fourth = await w.start("run-4", "What is three times fourteen", { cap: 5 });
   assert.equal(fourth.metrics?.path, "agent", JSON.stringify(fourth.metrics));
   assert.equal(revisesIn(w, "run-4").length, 0, "the revise is spent: none asked");
@@ -985,4 +991,22 @@ test("AQ-20 (r4): main's newest revision takes the input but is still in its che
   const fourth = await w.start("run-4", "What is three times fourteen");
   assert.deepEqual([fourth.metrics?.path, fourth.metrics?.workflow_digest], ["workflow", revised], `the newer revision serves once its check passed: ${JSON.stringify(fourth.metrics)}`);
   assert.deepEqual(w.asks.get("run-4"), [], "no revise asked");
+});
+
+test("AQ-20: a correction saved after the promotion in the same millisecond holds the workflow", { timeout: 240_000 }, async (t) => {
+  const w = await promotedWorld(t);
+  const promoted = Date.parse((await recordAt(w, DIGEST)).at);
+  const server = await openSqliteStore({ dataDir: w.dir, role: "runner", now: () => promoted });
+  await correct({ server }).finally(() => server.close());
+  const third = await w.start("run-3", "What is two times twenty-one");
+  assert.equal(third.metrics?.path, "agent", JSON.stringify(third.metrics));
+});
+
+test("AQ-20: a correction saved after the promotion but stamped 300 ms before it holds the workflow", { timeout: 240_000 }, async (t) => {
+  const w = await promotedWorld(t);
+  const promoted = Date.parse((await recordAt(w, DIGEST)).at);
+  const server = await openSqliteStore({ dataDir: w.dir, role: "runner", now: () => promoted - 300 });
+  await correct({ server }).finally(() => server.close());
+  const third = await w.start("run-3", "What is two times twenty-one");
+  assert.equal(third.metrics?.path, "agent", JSON.stringify(third.metrics));
 });

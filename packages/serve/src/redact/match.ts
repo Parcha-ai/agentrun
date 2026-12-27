@@ -953,7 +953,8 @@ type Decoder = { readonly name: DecoderName; readonly trigger: string; readonly 
 /** Each decoder the views read through: percent-encoded UTF-8, "+" as a space, JSON's escapes twice (an escaped quote
  *  as nothing, or as a quote) or once, HTML's character references, and Python's escapes at one level or two. */
 type DecoderName = "percent" | "plus" | "json" | "json-quoted" | "json-once" | "entity" | "python" | "python-twice";
-type Sink = (char: string, from: number, to: number) => void;
+/** `python`: the character is one of Python's own escapes (pythonEscape), decoded. */
+type Sink = (char: string, from: number, to: number, python?: boolean) => void;
 
 /** A run of percent-encoded bytes, decoded as UTF-8 (decoded). */
 const PERCENT: Decoder = {
@@ -1058,7 +1059,7 @@ const pythonEscape = (levels: 1 | 2, json: Decoder): Decoder => ({
   decode(text, at, unit) {
     const found = pythonEscapeAt(text, at, levels);
     if (!found) return json.decode(text, at, unit);
-    unit(found.char, at, found.end);
+    unit(found.char, at, found.end, true);
     return found.end;
   },
 });
@@ -2199,8 +2200,9 @@ type UnitCut = [from: number, to: number, cut: number];
 
 /** Reads `text` through `spec` into `out`, as viewOf reads it (viewOf's `separates` and `cuts`), a character code at a
  *  time: for a whole text, where viewOf's pieces cost many times as much. `units`: where its units are kept; without
- *  it, the reading ends at the first terminal control. */
-function readInto(out: Writer, text: string, spec: ViewSpec, separates: boolean, cuts: readonly Span[] | undefined, ready: Ready | undefined, units?: Units): void {
+ *  it, the reading ends at the first terminal control. `escapes`: where the Python escapes it decoded are kept (tailsHold). */
+function readInto(out: Writer, text: string, spec: ViewSpec, separates: boolean, cuts: readonly Span[] | undefined, ready: Ready | undefined, units?: Units, escapes?: Span[]): void {
+  if (escapes) escapes.length = 0;
   const stops = ready?.stopsOf(spec.decoderAt);
   // The text read once; what the decoders read and what is squeezed are counted as they are read.
   scanned.chars += text.length;
@@ -2248,7 +2250,10 @@ function readInto(out: Writer, text: string, spec: ViewSpec, separates: boolean,
     }
     out.read(code, of);
   };
-  const sink: Sink = (char, from, to) => read(char.charCodeAt(0), from, to);
+  const sink: Sink = (char, from, to, python) => {
+    if (python) escapes?.push([from, to]);
+    read(char.charCodeAt(0), from, to);
+  };
   for (let at = 0; at < text.length; ) {
     let code = text.charCodeAt(at);
     // A run of ASCII characters that stand for themselves, the common ones, is copied, up to where a cut starts or ends.
@@ -2409,12 +2414,12 @@ function readShown(out: Writer, { codes, count: units, breaks, cuts, afters, run
   }
 }
 
-/** Each of readingsOf's readings, in its order. */
-function* textsOf(text: string, spec: ViewSpec, separates: boolean, seen: Seen, cuts?: readonly Span[]): Generator<Reading> {
+/** Each of readingsOf's readings, in its order. `escapes`: where the Python escapes decoded are kept (readInto). */
+function* textsOf(text: string, spec: ViewSpec, separates: boolean, seen: Seen, cuts?: readonly Span[], escapes?: Span[]): Generator<Reading> {
   const { writer, units } = seen;
   const ready = readyOf(seen, text);
   if (!seen.controls) {
-    readInto(writer, text, spec, separates, cuts, ready);
+    readInto(writer, text, spec, separates, cuts, ready, undefined, escapes);
     if (!writer.marked) {
       yield writer.end();
       return;
@@ -2426,7 +2431,7 @@ function* textsOf(text: string, spec: ViewSpec, separates: boolean, seen: Seen, 
     units.codes = new Uint16Array(text.length);
   }
   [units.breaks, units.cuts, units.afters, units.runs] = [[], [], [], []];
-  readInto(writer, text, spec, separates, cuts, ready, units);
+  readInto(writer, text, spec, separates, cuts, ready, units, escapes);
   const { marked } = writer;
   yield writer.end();
   if (!marked) return;
@@ -3132,16 +3137,388 @@ function holdsIn(view: string, covered: readonly Span[] | undefined, needles: re
   return false;
 }
 
+// ---- A held value that starts inside a Python escape.
+
+/** Whether the tails of the Python escapes a view decoded are read too (tailsHold): where no other view reads the same
+ *  text through JSON's escapes alone. One does for the text itself where a held value has a backslash of its own, for
+ *  the `quoted` join always (`both`, once), and for each of them where the text holds none of JSON's escapes: what
+ *  starts inside an escape there is found in that view. */
+const readsTails = (spec: ViewSpec, has: Families): boolean =>
+  spec.decoders.includes(PYTHON_ESCAPE_TWICE) && has.escape && (spec.join !== undefined || !has.ownBackslash);
+
+/** Needles in order, so those that begin alike stand together; and how a view's text is read for them: as it is
+ *  (`plain`), in lowercase (`hex`), or in lowercase with its separators gone (`fold`). */
+type Sorted = { readonly as: "plain" | "hex" | "fold"; readonly needles: readonly string[] };
+/** The needles with a backslash of their own as one tree, so those that begin alike are read for together. A place in it
+ *  is the characters from the root (0) to it: `next` has the place one character on (stepOf), `back` the longest other
+ *  place those characters end with, and `longest` the length of the longest needle they end with, or 0. */
+type Backed = { readonly next: ReadonlyMap<number, number>; readonly back: readonly number[]; readonly longest: readonly number[] };
+/** The needles tailsHold looks for, and by its code whether one of `lists` starts with an ASCII character. Those with a
+ *  backslash of their own are apart (`backed`): only they can go on through the next escape. */
+type TailNeedles = { readonly lists: readonly Sorted[]; readonly starts: Uint8Array; readonly backed: Backed | undefined };
+const TAIL_NEEDLES = new WeakMap<Needles, Map<string, TailNeedles>>();
+function tailNeedlesOf(needles: Needles, fold: boolean, join: boolean): TailNeedles {
+  let made = TAIL_NEEDLES.get(needles);
+  if (!made) TAIL_NEEDLES.set(needles, (made = new Map()));
+  const key = `${fold} ${join}`;
+  let out = made.get(key);
+  if (!out) {
+    const sorted = (as: Sorted["as"], list: readonly string[]): Sorted => ({ as, needles: list.filter((needle) => needle !== "").sort() });
+    const plain = [...needles.plain, ...((join && needles.joined) || [])];
+    const lists = [sorted("plain", plain.filter((needle) => !needle.includes("\\"))), sorted("hex", needles.hexes), sorted("fold", fold ? needles.folds : [])].filter((list) => list.needles.length > 0);
+    const starts = new Uint8Array(128);
+    for (const list of lists) {
+      scanned.chars += list.needles.length;
+      for (const needle of list.needles) {
+        const code = needle.charCodeAt(0);
+        if (code >= 128) continue;
+        starts[code] = 1;
+        if (list.as !== "plain") starts[needle[0]!.toUpperCase().charCodeAt(0)] = 1;
+      }
+    }
+    made.set(key, (out = { lists, starts, backed: backedOf(plain.filter((needle) => needle.includes("\\"))) }));
+  }
+  return out;
+}
+
+const stepOf = (place: number, unit: number): number => place * 0x10000 + unit;
+
+function backedOf(needles: readonly string[]): Backed | undefined {
+  if (needles.length === 0) return undefined;
+  const next = new Map<number, number>();
+  const back = [0];
+  const longest = [0];
+  // Each place's own step and the place it is from, by its depth: a place's `back` is less deep than it is.
+  const levels: { place: number; from: number; unit: number }[][] = [];
+  for (const needle of needles) {
+    scanned.chars += needle.length;
+    let from = 0;
+    for (let at = 0; at < needle.length; at++) {
+      const unit = needle.charCodeAt(at);
+      let place = next.get(stepOf(from, unit));
+      if (place === undefined) {
+        place = back.length;
+        next.set(stepOf(from, unit), place);
+        back.push(0);
+        longest.push(0);
+        (levels[at] ??= []).push({ place, from, unit });
+      }
+      from = place;
+    }
+    longest[from] = needle.length;
+  }
+  for (const level of levels.slice(1)) {
+    for (const { place, from, unit } of level) {
+      const to = stepBacked(next, back, back[from]!, unit);
+      back[place] = to;
+      longest[place] ||= longest[to]!;
+    }
+  }
+  return { next, back, longest };
+}
+
+/** The place in a Backed tree after `place` and one more character. */
+function stepBacked(next: Backed["next"], back: Backed["back"], place: number, unit: number): number {
+  for (;;) {
+    scanned.chars++;
+    const to = next.get(stepOf(place, unit));
+    if (to !== undefined) return to;
+    if (place === 0) return 0;
+    place = back[place]!;
+  }
+}
+
+/** The needles of a Sorted list that begin with the characters read so far (`step`), from the first to before the last. */
+class Narrowing {
+  private from = 0;
+  private to: number;
+  private depth = 0;
+  constructor(private readonly list: Sorted) {
+    this.to = list.needles.length;
+  }
+
+  /** The next character of a view's text, a UTF-16 unit. False once no needle begins with those read. */
+  step(unit: number): boolean {
+    scanned.chars++;
+    const { as, needles } = this.list;
+    if (as === "fold" && isSeparator(unit)) return true;
+    const code = as !== "plain" && unit >= 0x41 && unit <= 0x5a ? unit + 0x20 : unit;
+    // Those that begin alike go on together: only where they part is each side of `code` searched for.
+    if (needles[this.from]!.charCodeAt(this.depth) !== code) this.from = this.first(code);
+    if (this.from < this.to && needles[this.to - 1]!.charCodeAt(this.depth) !== code) this.to = this.first(code + 1);
+    this.depth++;
+    return this.from < this.to;
+  }
+
+  /** Whether one of them has been read whole: the shortest comes first. */
+  whole(): boolean {
+    return this.list.needles[this.from]!.length === this.depth;
+  }
+
+  /** Leaves out those read whole. False once none is left. */
+  pass(): boolean {
+    while (this.from < this.to && this.whole()) this.from++;
+    return this.from < this.to;
+  }
+
+  /** The first of them whose next character is `code` or after it. */
+  private first(code: number): number {
+    let [low, high] = [this.from, this.to];
+    while (low < high) {
+      scanned.chars++;
+      const mid = (low + high) >> 1;
+      if (this.list.needles[mid]!.charCodeAt(this.depth) < code) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  }
+}
+
+/** The text from a Python escape on as JSON's escapes alone read it (JSON_ESCAPE_QUOTED), squeezed as Writer squeezes a
+ *  view, read only as far as it is asked for (`at`). With `screen`, a terminal's sequences are gone whole (sequenceAt). */
+class TailText {
+  /** Whether a terminal control was read. */
+  marked = false;
+  /** Of each place of the text up to the escape's end, how many characters come before the one read from there. */
+  readonly places = new Map<number, number>();
+  private readonly units: { code: number; from: number; to: number }[] = [];
+  private readonly codes: number[] = [];
+  private readonly covers: boolean[] = [];
+  private readonly ends: number[] = [];
+  private unit = 0;
+  private asked = 0;
+  private ended = false;
+  // The last ASCII character and the non-ASCII ones after it, not yet squeezed (Writer), and the cut each is from.
+  private held = -1;
+  private heldCut = -1;
+  private heldTo = 0;
+  private group = "";
+  private firstCut = -1;
+  private lastCut = -1;
+  private lastTo = 0;
+
+  constructor(private readonly text: string, private next: number, private readonly end: number, private readonly separates: boolean, private readonly cuts: readonly Span[], private cut: number, private readonly screen: boolean, private readonly squeezed: (text: string) => string) {}
+
+  /** The character at `index`, whether it comes from inside a cut, and where what it is read from ends; undefined past
+   *  the last. */
+  at(index: number): { code: number; covered: boolean; to: number } | undefined {
+    while (this.codes.length <= index && !this.ended) this.read();
+    return index < this.codes.length ? { code: this.codes[index]!, covered: this.covers[index]!, to: this.ends[index]! } : undefined;
+  }
+
+  /** Where the text is read up to. */
+  get upTo(): number {
+    return this.next;
+  }
+
+  /** Reads the units up to `count` of them, or to the end of the text or of the join's section. */
+  private load(count: number): boolean {
+    const { text, units } = this;
+    while (units.length < count && this.next < text.length) {
+      const at = this.next;
+      const code = text.charCodeAt(at);
+      scanned.chars++;
+      if (this.separates && code === 0xffff) break;
+      const end = code === 0x5c ? JSON_ESCAPE_QUOTED.decode(text, at, (char, from, to) => units.push({ code: char.charCodeAt(0), from, to })) : -1;
+      if (end < 0) units.push({ code, from: at, to: at + 1 });
+      this.next = end < 0 ? at + 1 : end;
+    }
+    return units.length >= count;
+  }
+
+  /** The cut text [from, to) is inside of, or -1. */
+  private cutOf(from: number, to: number): number {
+    const { cuts } = this;
+    while (this.cut < cuts.length && cuts[this.cut]![1] <= from) {
+      this.cut++;
+      scanned.chars++;
+    }
+    return this.cut < cuts.length && cuts[this.cut]![0] <= from && to <= cuts[this.cut]![1] ? this.cut : -1;
+  }
+
+  private read(): void {
+    if (!this.load(this.unit + 1)) {
+      this.flush();
+      this.ended = true;
+      return;
+    }
+    const { code, from, to } = this.units[this.unit++]!;
+    if (code === 0xffff || isControl(code)) {
+      if (!isTerminal(code)) return;
+      this.marked = true;
+      if (!this.screen || (code !== 0x1b && code !== 0x9b && code !== 0x9d)) return;
+      this.asked = this.unit;
+      const { units } = this;
+      const load = () => (this.load(this.asked + 1), units.length);
+      const sequence = sequenceAt(
+        {
+          get end() {
+            return load();
+          },
+          code: (at) => units[at]!.code,
+          next: (at) => (this.asked = at + 1),
+        },
+        code,
+        this.unit,
+      );
+      if (typeof sequence === "object") this.unit = sequence.end;
+      return;
+    }
+    const cut = this.cutOf(from, to);
+    if (code >= 128) {
+      if (this.group === "") this.firstCut = cut;
+      this.group += String.fromCharCode(code);
+      this.lastCut = cut;
+      this.lastTo = to;
+      return;
+    }
+    this.flush();
+    if (from < this.end) this.places.set(from, this.codes.length);
+    this.held = code;
+    this.heldCut = cut;
+    this.heldTo = to;
+  }
+
+  /** Squeezes what waits for its next character, as Writer.flushGroup does. */
+  private flush(): void {
+    const { held, heldCut, heldTo, group, firstCut, lastCut, lastTo } = this;
+    this.held = -1;
+    this.group = "";
+    const lead = held < 0 ? "" : String.fromCharCode(held);
+    if (group === "") {
+      if (held >= 0 && KEEPS[held]) this.put(lead, heldCut >= 0, heldTo);
+      return;
+    }
+    scanned.chars += 2 * group.length + 1;
+    const [whole, first, rest] = [this.squeezed(lead + group), this.squeezed(lead), this.squeezed(group)];
+    const covered = firstCut >= 0 && firstCut === lastCut;
+    if (whole === first + rest) {
+      this.put(first, heldCut >= 0, heldTo);
+      this.put(rest, covered, lastTo);
+    } else this.put(whole, covered && (held < 0 || heldCut === firstCut), lastTo);
+  }
+
+  private put(out: string, covered: boolean, to: number): void {
+    for (let k = 0; k < out.length; k++) {
+      this.codes.push(out.charCodeAt(k));
+      this.covers.push(covered);
+      this.ends.push(to);
+    }
+  }
+}
+
+/** Whether a held value starts inside one of `escapes`, the Python escapes a view decoded in `text` (in order): the view
+ *  reads an escape as one character, so a value whose first characters are the escape's own last ones is not in it. For
+ *  each place in an escape only the needles that can start there are tried, against the escape as it stands and the text
+ *  after it as JSON's escapes alone read them (TailText), up to the first character none of them goes on with. A value
+ *  whose every character comes from inside `cuts` is not held, as in holds. */
+function tailsHold(text: string, escapes: readonly Span[], { lists, starts, backed }: TailNeedles, separates: boolean, cuts: readonly Span[]): boolean {
+  const squeezed = squeezeOnce();
+  let cut = 0;
+  for (const [at, end] of escapes) {
+    let plain: TailText | undefined;
+    let screen: TailText | undefined;
+    for (let start = at; start < end; start++) {
+      scanned.chars++;
+      // Two backslashes are one character (JSON_ESCAPE_QUOTED), read from the first.
+      const twice = text[at + 1] === "\\";
+      if (!starts[text.charCodeAt(start)] || (twice && start === at + 1)) continue;
+      for (const list of lists) {
+        // Most go on no further than the escape: it is read as it stands before anything after it is.
+        const tail = new Narrowing(list);
+        let from = twice && start === at ? at + 1 : start;
+        while (from < end && tail.step(text.charCodeAt(from)) && tail.pass()) from++;
+        if (from < end) continue;
+        while (cut < cuts.length && cuts[cut]![1] <= at) {
+          cut++;
+          scanned.chars++;
+        }
+        plain ??= new TailText(text, at, end, separates, cuts, cut, false, squeezed);
+        if (startsAt(plain, start, list)) return true;
+        // Where a terminal control is in what was read, it is read as a terminal shows it too (readingsOf).
+        if (!plain.marked) continue;
+        screen ??= new TailText(text, at, end, separates, cuts, cut, true, squeezed);
+        if (startsAt(screen, start, list)) return true;
+      }
+    }
+  }
+  if (!backed) return false;
+  const found = backedHolds(text, escapes, backed, separates, cuts, false, squeezed);
+  return found === "marked" ? backedHolds(text, escapes, backed, separates, cuts, true, squeezed) === true : found;
+}
+
+/** tailsHold for the needles with a backslash of their own, which can go on through the escapes after the one they
+ *  start in: they are read for together, from an escape on until none of their beginnings is left, then from the next
+ *  escape past that, so no stretch is read twice however many escapes or needles there are. "marked" where none is
+ *  found and a terminal control was read. */
+function backedHolds(text: string, escapes: readonly Span[], { next: steps, back, longest }: Backed, separates: boolean, cuts: readonly Span[], screen: boolean, squeezed: (text: string) => string): boolean | "marked" {
+  let marked = false;
+  let cut = 0;
+  for (let next = 0; next < escapes.length; ) {
+    const [at, end] = escapes[next]!;
+    scanned.chars++;
+    while (cut < cuts.length && cuts[cut]![1] <= at) {
+      cut++;
+      scanned.chars++;
+    }
+    const read = new TailText(text, at, end, separates, cuts, cut, screen, squeezed);
+    let place = 0;
+    let open = -1;
+    for (let index = 0; ; index++) {
+      const unit = read.at(index);
+      if (!unit) {
+        while (next < escapes.length && escapes[next]![0] < read.upTo) next++;
+        break;
+      }
+      place = stepBacked(steps, back, place, unit.code);
+      if (!unit.covered) open = index;
+      if (longest[place]! > 0 && open > index - longest[place]!) return true;
+      if (place > 0) continue;
+      // Inside an escape another beginning can still follow.
+      while (next < escapes.length && escapes[next]![1] <= unit.to) next++;
+      if (next === escapes.length || escapes[next]![0] >= unit.to) break;
+    }
+    marked ||= read.marked;
+  }
+  return marked && "marked";
+}
+
+/** Whether one of `list` stands in `read` from place `start` of its text on, not all of it from inside cuts. */
+function startsAt(read: TailText, start: number, list: Sorted): boolean {
+  // Read up to the character from `start`, which its place is known with.
+  for (let index = 0; !read.places.has(start) && read.at(index); index++);
+  let index = read.places.get(start);
+  if (index === undefined) return false;
+  const left = new Narrowing(list);
+  let open = false;
+  for (let unit = read.at(index); unit; unit = read.at(++index)) {
+    if (!left.step(unit.code)) return false;
+    if (list.as === "fold" && isSeparator(unit.code)) continue;
+    open ||= !unit.covered;
+    if (open && left.whole()) return true;
+    if (!left.pass()) return false;
+  }
+  return false;
+}
+
 /** Whether `text` holds a held value in a form the cut does not find as it stands: split by whitespace, percent or
  *  form encoded, an NFKC variant, its hex in any case, a hex identifier folded (`fold`), split across two strings of a
  *  JSON text (joinOf; a "+" after its head or a quote of its own in it too), or split there at its own "," or ":"
  *  (`joined`). With `cuts`, a value whose every character the view read comes from inside the cuts is not held: it is
  *  cut in place. `propertyNamesOnly` reads the property-name pass of each join. A U+FFFF in `text` is nothing to the
  *  views (SEPARATOR); with `separated`, each one is the caller's
- *  mark and separates there in every view. */
-export function holds(text: string, needles: Needles, { fold = true, cuts, separated = false, propertyNamesOnly = false }: { fold?: boolean; cuts?: readonly Span[]; separated?: boolean; propertyNamesOnly?: boolean } = {}): boolean {
+ *  mark and separates there in every view. `tailCuts`: the cuts the tails of Python's escapes are read with (tailsHold),
+ *  where they are other than `cuts`; with `tails` false, no tail is read. */
+export function holds(text: string, needles: Needles, reads: HoldsReads = {}): boolean {
+  return heldBy(text, needles, reads) !== undefined;
+}
+
+type HoldsReads = { fold?: boolean; cuts?: readonly Span[]; tailCuts?: readonly Span[]; separated?: boolean; propertyNamesOnly?: boolean; tails?: boolean };
+/** What finds a held value in `text`, as holds reads it: a view, or only the tail of a Python escape (tailsHold). With
+ *  `apart`, a find in a tail doesn't end the read, so "tail" says that no view finds one. */
+function heldBy(text: string, needles: Needles, { fold = true, cuts, tailCuts, separated = false, propertyNamesOnly = false, tails = true }: HoldsReads, apart = false): "view" | "tail" | undefined {
   const folds = fold ? needles.folds : [];
-  if (!needles.plain.length && !needles.hexes.length && !folds.length) return false;
+  if (!needles.plain.length && !needles.hexes.length && !folds.length) return undefined;
   const has = familiesOf(text, needles);
   // What the joins read: the text with each U+FFFF it brought read as a NUL (SEPARATOR), so the only one in a join is
   // the one joinOf puts after each pass; with `separated`, the text as it is. Read once, on the first join.
@@ -3160,8 +3537,10 @@ export function holds(text: string, needles: Needles, { fold = true, cuts, separ
     if (!join) joins.set(key, (join = kind === "both" ? bothOf(joinFor("quoted", main), joinFor("again", main)) : joinOf(joinText(), kind, cuts, main, propertyNamesOnly)));
     return join;
   };
+  const tailCutsIn = (kind: Exclude<JoinKind, "both">, main: boolean): readonly Span[] | undefined => joinOf(joinText(), kind, tailCuts, main, propertyNamesOnly).cuts;
   // Whether a view's text held a terminal control: the views after it mostly do too (textsOf).
   const seen = seenNone();
+  let inTail = false;
   for (const spec of VIEWS) {
     if ((propertyNamesOnly && !spec.join) || !spec.when(has)) continue;
     // A join is read as this reading reads it and, where main's reading pairs its quotes otherwise (PAIRS), as main's
@@ -3172,13 +3551,20 @@ export function holds(text: string, needles: Needles, { fold = true, cuts, separ
     for (const read of reads) {
       const [from, spans, separates] = read ? [read.text, read.cuts, true] : [text, cuts, separated];
       // Most views hold nothing, or what a cut covers.
-      for (const reading of textsOf(from, spec, separates, seen, spans?.length ? spans : undefined)) if (mayHold(reading, spec) && holdsView(viewOfReading(reading), spec, reading.covered !== undefined)) return true;
+      const escapes: Span[] | undefined = tails && !inTail && readsTails(spec, has) ? [] : undefined;
+      for (const reading of textsOf(from, spec, separates, seen, spans?.length ? spans : undefined, escapes)) if (mayHold(reading, spec) && holdsView(viewOfReading(reading), spec, reading.covered !== undefined)) return "view";
+      if (!escapes?.length) continue;
+      // The same join with the other cuts has the same text.
+      const tailSpans = !tailCuts ? spans : !spec.join || spec.join === "both" ? tailCuts : tailCutsIn(spec.join, read !== join);
+      if (!tailsHold(from, escapes, tailNeedlesOf(needles, fold, spec.join !== undefined), separates, tailSpans ?? [])) continue;
+      if (!apart) return "tail";
+      inTail = true;
     }
     // A join no later view reads is let go.
     const later = VIEWS.slice(VIEWS.indexOf(spec) + 1).filter((next) => next.join && next.when(has)).flatMap(({ join }) => (join === "both" ? ["both", "quoted", "again"] : [join!]));
     for (const key of joins.keys()) if (!later.includes(key.split(" ")[0]!)) joins.delete(key);
   }
-  return false;
+  return inTail ? "tail" : undefined;
   /** False only where holdsView is: no needle holds a SEPARATOR, and each hex and folded one in a view's text, whose
    *  characters are ASCII letters and digits, stands in its `flat` too, covered there where it is in the text. */
   function mayHold({ sections, covered, flat, flatCovered }: Reading, spec: ViewSpec): boolean {
@@ -3264,9 +3650,21 @@ export function cutSpans(text: string, needles: Needles, shapes: readonly Shape[
  *  4. what is left is read again, for a value or a shape the cut made (a value whose rest the cut joined, a shape whose
  *     guard the cut removed), and withholds the text if it holds one. */
 export function planCut(text: string, needles: Needles, shapes: readonly Shape[], held: readonly (readonly [number, number])[] = []): { spans: Span[]; out: string } | "whole" {
+  const cut = planCutApart(text, needles, shapes, held, false);
+  return cut === "whole" || cut.tail ? "whole" : { spans: cut.spans, out: cut.out };
+}
+
+/** planCut, and `tail` where the text must be withheld whole only for a value that starts in the tail of a Python escape
+ *  (tailsHold): what the views alone cut it to is kept beside it, for a reader of a text in pieces, whose pass over all
+ *  of them reads each piece with those cuts (key-refusal.ts). Without `apart`, no view is read after such a find, and
+ *  the spans and the text beside it are not all the views cut. */
+export function planCutApart(text: string, needles: Needles, shapes: readonly Shape[], held: readonly (readonly [number, number])[] = [], apart = true): { spans: Span[]; out: string; tail: boolean } | "whole" {
   const spans = cutSpans(text, needles, shapes, held);
-  if (holds(text, needles, { cuts: spans })) return "whole";
+  const first = heldBy(text, needles, { cuts: spans }, apart);
+  if (first === "view") return "whole";
+  if (first === "tail" && !apart) return { spans, out: "", tail: true };
   const out = spans.length ? cutAt(text, spans) : text;
-  if (spans.length && (holds(out, needles) || shapeKinds(out, shapes).length > 0)) return "whole";
-  return { spans, out };
+  const second = spans.length ? heldBy(out, needles, {}, apart) : undefined;
+  if (second === "view" || (spans.length && shapeKinds(out, shapes).length > 0)) return "whole";
+  return { spans, out, tail: first === "tail" || second === "tail" };
 }

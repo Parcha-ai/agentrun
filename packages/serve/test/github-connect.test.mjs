@@ -46,6 +46,13 @@ test("Connect GitHub starts GitHub's app-manifest flow: the manifest names the s
   assert.deepEqual(schemaProblems(doc, doc.paths["/integrations/github/connect"].post.responses["200"].content["application/json"].schema, started.body), []);
 });
 
+test("where runs are woken, the App also hears of reviews and checks", { timeout: 60_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  const { manifest } = (await startConnect(await connectable(t), {})).body;
+  assert.deepEqual(manifest.default_permissions, { pull_requests: "write", contents: "read", metadata: "read", issues: "read", checks: "read" });
+  assert.deepEqual(manifest.default_events, ["pull_request", "issue_comment", "release", "pull_request_review", "check_run"]);
+});
+
 // The cutover's server always has a seal key at its start (it makes one when none is given), so only the public URL can
 // be missing here.
 test("with no public URL, Connect GitHub is refused in words: GitHub could not reach the hook", { timeout: 60_000 }, async (t) => {

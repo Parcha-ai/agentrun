@@ -10,6 +10,7 @@ import { traceApprovals, traceSpans, TRACE_SPANS_MAX } from "../dist/run-trace.j
 import { answersOf, asksOf, withApprovalRows } from "../dist/run-view.js";
 import { piShaped, withPaidCosts } from "../dist/store-reads/journal.js";
 import { timelineOf } from "../dist/timeline/index.js";
+import { CALL_INTERRUPTED } from "../dist/timeline/timeline.js";
 import { agent, answerFlow, flowAgent, follow, serve } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
@@ -95,6 +96,18 @@ test("a call that asked for approval ends as its approval did: it waits, it ran 
   // A run that ended with the call unanswered (no answer in its journal): withdrawn at a time the record does not keep.
   assert.deepEqual(span([{ id: 4, conversationId: 0, kind: "agentrun.end", data: { state: "failed" } }], { settled: true }), ["t:0:held", "interrupted", null, null]);
   assert.deepEqual(span([], { settled: true, final: "stopped" }), ["t:0:held", "interrupted", null, null]);
+});
+
+test("a call cut off with a result written is interrupted and ends when that was written; one that failed by itself stays failed", () => {
+  const entries = [
+    answer(2, 0, 100, [call("cut", "read", { path: "a.txt" }), call("bad", "read", { path: "b.txt" })], usage(10, 1, 0, 0, 0.001)),
+    result(3, 400, "cut", "Stopped.", { isError: true, details: { [CALL_INTERRUPTED]: true } }),
+    result(4, 500, "bad", "No such file.", { isError: true }),
+  ];
+  const spans = traceSpans(rowsOf(entries), entries).spans;
+  const of = (id) => { const s = spans.find((one) => one.tool_use_id === id); return [s.status, s.ended_at, s.result_preview]; };
+  assert.deepEqual(of("cut"), ["interrupted", at(400), "Stopped."]);
+  assert.deepEqual(of("bad"), ["failed", at(500), "No such file."]);
 });
 
 test("a call cut with no result is interrupted, with no end: the row the Timeline closes it with gives it neither a failure nor a time", () => {

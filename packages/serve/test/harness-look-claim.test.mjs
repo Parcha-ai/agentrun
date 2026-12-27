@@ -186,3 +186,31 @@ test("a run's process whose runner found no install baked: the adapter loads the
   assert.equal(outcome.hashed, 0, "no file of it read");
   assert.ok(fx.marks().includes("sdk loaded"), `the adapter loaded the SDK from the data's install: ${JSON.stringify(outcome)}`);
 });
+
+test("the look a runner begins as the run's process starts is that process's first answer alone, asked again it looks again; what changed since is refused by the process's own walk", { skip }, async (t) => {
+  const { heldFor } = await import("../dist/runner/run-child-host.js");
+  const { heldRedactor } = await import("../dist/runner/redact.js");
+  const fx = await fixture(t);
+  // heldFor's look reads the runner's own environment.
+  const own = process.env[BAKED];
+  process.env[BAKED] = fx.env[BAKED];
+  t.after(() => own === undefined ? delete process.env[BAKED] : (process.env[BAKED] = own));
+  const side = heldFor({ store: {}, sealKey: Buffer.alloc(32), env: fx.env, data: fx.data }, { claim: CLAIM, run: { agentId: "agent-1", revisionId: "rev-1", signInHanded: null }, launch: { harness: "claude-agent" }, revision: { kind: "agentic", body: {} }, claimed: {} }, heldRedactor((text) => text), () => {});
+  const unbegun = await side.held.harnessLook();
+  assert.equal(unbegun.baked?.at, fx.at, "with none begun, a look of its own");
+  const walksOf = async (work) => { const before = install.treeProbe.walks; await work(); return install.treeProbe.walks - before; };
+  let begun;
+  assert.ok(await walksOf(async () => {
+    side.lookAhead();
+    begun = await side.held.harnessLook();
+  }) > 0, "begun, it walked the install");
+  assert.equal(begun.baked?.at, fx.at);
+  assert.deepEqual(begun.claim, { runId: CLAIM.runId, epoch: CLAIM.epoch }, "taken for this claim");
+  assert.ok(await walksOf(() => side.held.harnessLook()) > 0, "asked again, it walks again");
+  // The change comes after the look began and before the process walks: the early look never counts in the walk's place.
+  side.lookAhead();
+  const early = await side.held.harnessLook();
+  chmodSync(fx.file, 0o664);
+  refusedIn(fx, claimIn(fx, early), MODE_CHANGED);
+  assert.ok("why" in (await side.held.harnessLook()).baked, "and a look taken now refuses it too");
+});

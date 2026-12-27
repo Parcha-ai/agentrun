@@ -1394,6 +1394,10 @@ jobs:
         run: |
           AGENTRUN_TEST_RESULTS="$RUNNER_TEMP/test-results/workspace-local" node scripts/test-run.mjs --test-timeout=240000 --test-name-pattern="^local, resolving paths" test/workspace-local.test.mjs
           AGENTRUN_TEST_RESULTS="$RUNNER_TEMP/test-results/beneath-flags" node scripts/test-run.mjs test/beneath-flags.test.mjs
+      - name: A repository cloned into a folder of this machine
+        # The clone's script with the Mac's own cp and git (agent-repo.ts).
+        working-directory: packages/serve
+        run: AGENTRUN_TEST_RESULTS="$RUNNER_TEMP/test-results/clone-local" node scripts/test-run.mjs --test-timeout=240000 --test-name-pattern="^clone into a folder of this machine" test/checkout-confirmed.test.mjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -1498,25 +1502,9 @@ jobs:
         working-directory: spec/lean
     steps:
       - uses: actions/checkout@v4
-      - name: Restore the Lean toolchain and build cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.elan
-            spec/lean/.lake
-          key: lean-${{ runner.os }}-${{ hashFiles('spec/lean/lean-toolchain', 'spec/lean/lakefile.toml', 'spec/lean/lake-manifest.json') }}-${{ hashFiles('spec/lean/**/*.lean') }}
-          restore-keys: |
-            lean-${{ runner.os }}-${{ hashFiles('spec/lean/lean-toolchain', 'spec/lean/lakefile.toml', 'spec/lean/lake-manifest.json') }}-
-      - name: Install elan (the toolchain version comes from lean-toolchain)
-        run: |
-          if [ ! -x "$HOME/.elan/bin/elan" ]; then
-            # A 5xx answer, a 429 or a timeout is asked again, for about a minute in all.
-            curl -sSfL --retry 6 https://raw.githubusercontent.com/leanprover/elan/v4.2.4/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
-            # Reviewed installer bytes for elan v4.2.4; a retargeted tag fails here instead of running.
-            echo "a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53  $RUNNER_TEMP/elan-init.sh" | sha256sum --check --strict
-            sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
-          fi
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      # Restores what main-check.yml stored and stores nothing itself. The model's build (.lake) is not cached: every run
+      # checks every proof from the sources.
+      - uses: ./.github/actions/lean-toolchain
       - name: Build the model and check every proof
         run: lake build
       - name: Run the conformance corpus against the model

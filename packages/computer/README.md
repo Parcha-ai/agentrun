@@ -3356,6 +3356,15 @@ the API's control URL) is a later change: `platform: "ios"` is refused in words.
     off by `requestMs` while `readyMs` has time left is asked again; only `readyMs` itself ends a phone that is slow to
     start. The `timeout` option is the timer (default `AbortSignal.timeout`).
   - Once the phone's id is known, a ledger write that fails ends the phone, and create answers in words.
+- **A connection that fails** says how in `refusal`: `connection` (the adb address took none), `device` (the adb server
+  never listed the phone as one) or `locked`. `renewLine` turns a phone's adb access off and on, once, for one that is
+  ready and whose address refuses: DELETE and then POST of `/sessions/<id>/adb`. Only the link that POST gave is used
+  from then on. Each connect reads which phone it reached (its boot id and when its first program started) before it puts
+  anything there, and one that reads otherwise than the first time gets nothing. A phone whose first connect could not
+  read a boot id gets no new way in.
+- **A phone that owes an answer and sends nothing** for 15 s is pinged once, however many calls wait. phoned answers a
+  ping while other calls run, so a long command is not silence. One that sends nothing for 15 s more loses its
+  connection: its calls answer `gone`, and the next connect makes a new transport. The `silence` option sets both times.
   - The service's refusals keep their words (`limit` for `phones_busy` and `session_limit`, `denied` for the key or
     credit) and never hold the key.
 - **The ledger.** The phone harness keeps no labels on a session, so the provider keeps each phone's labels, image and
