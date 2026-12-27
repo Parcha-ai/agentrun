@@ -6,7 +6,7 @@
 //   - the run's id held until what the refused copy wrote is removed: no other start of the id copies beside it, and the
 //     next one's folder holds its own files alone;
 //   - a cancel of the id stops the start soon, its disk's account still being read too, and makes no run, but only from
-//     the start's own workspace;
+//     the workspace its run would be in;
 //   - a request sent again under its key while the first copies, or after its caller hung up, gets the one run.
 // Over the Archil fakes (archilControlFetch and an in-memory disk per id): nothing leaves this process.
 import assert from "node:assert/strict";
@@ -189,6 +189,31 @@ for (const workspace of [undefined, "team-one"]) test(`a cancel of a start's run
   assert.equal(answer.body.error.code, "agent_not_runnable");
   assert.match(answer.body.error.message, /cancelled while its files were being copied/);
   assert.ok(Date.now() - at < 10_000, `soon, not at the limit (${Date.now() - at} ms)`);
+  state.open();
+  await until(async () => (await reserved(runId)).length === 0, "the id and the cancel's mark are gone");
+  assert.equal(await store.runs.get(runId), undefined);
+  assert.deepEqual(inputs(runId), []);
+});
+
+for (const how of ["stored", "inline"]) test(`a workspace's cancel ends the copying start the server's own token made of its agent (${how}), and another workspace's does not`, { timeout: 20_000 }, async (t) => {
+  const { state, as, body, reserved, store, inputs } = await served(t);
+  const first = await body("team-one", uuidv7());
+  assert.equal((await as("team-one")("POST", "/runs", { ...first, file_ids: [] }, { "idempotency-key": "first" })).status, 202);
+  const agentId = (await store.runs.get(first.run_id)).agentId;
+  assert.equal(await store.agents.workspace(agentId), "team-one");
+  const runId = uuidv7();
+  const { external, definition, ...run } = await body(undefined, runId);
+  state.shut(); state.slow = true;
+  const starting = how === "inline"
+    ? as(undefined)("POST", "/runs", { ...run, external: first.external, definition }, { "idempotency-key": "second" })
+    : as(undefined)("POST", `/agents/${agentId}/runs`, run, { "idempotency-key": "second" });
+  await until(() => state.waiting > 0, "the copy is under way");
+  assert.equal((await as("team-two")("POST", `/runs/${runId}/cancel`, {})).status, 404);
+  assert.equal((await reserved(runId)).length, 1, "another workspace's cancel is not kept");
+  assert.equal((await as("team-one")("POST", `/runs/${runId}/cancel`, {})).status, 404, "there is no run");
+  const answer = await starting;
+  assert.equal(answer.status, 409, JSON.stringify(answer.body));
+  assert.equal(answer.body.error.code, "agent_not_runnable");
   state.open();
   await until(async () => (await reserved(runId)).length === 0, "the id and the cancel's mark are gone");
   assert.equal(await store.runs.get(runId), undefined);

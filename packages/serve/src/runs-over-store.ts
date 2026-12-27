@@ -1050,8 +1050,8 @@ interface RunIdReservation {
   /** The origin key and fingerprint of the start that holds it, to tell a retry of that start from another. */
   readonly origin: string | null;
   readonly fingerprint: string | null;
-  /** The workspace the start was made in (null: none), the only one whose scoped cancel stops it. Absent on a server
-   *  older than cancelStart. */
+  /** The workspace the start's run would be in (its request's, else its agent's; null: none), the only one whose scoped
+   *  cancel stops it. Absent on a server older than cancelStart. */
   readonly workspace?: string | null;
 }
 
@@ -1081,9 +1081,9 @@ const isReservation = (value: unknown): value is RunIdReservation =>
  * A reservation older than RUN_ID_RESERVATION_STALE_MS is taken over (compare-and-set), so a start that died holding one
  * does not keep the id. Answers `{ row }` for a replay, else the reservation (ReservedRunId).
  */
-async function reserveRunId(store: Pick<Store, "settings" | "runs" | "runOfOrigin">, runId: string, origin: RunOrigin | undefined): Promise<{ readonly row: RunRow } | ReservedRunId> {
+async function reserveRunId(store: Pick<Store, "settings" | "runs" | "runOfOrigin" | "agents">, runId: string, agentId: string, origin: RunOrigin | undefined): Promise<{ readonly row: RunRow } | ReservedRunId> {
   const key = RUN_ID_RESERVED + runId;
-  const mine: RunIdReservation = { token: randomUUID(), at: Date.now(), origin: origin?.key ?? null, fingerprint: origin?.fingerprint ?? null, workspace: workspaceNow() ?? null };
+  const mine: RunIdReservation = { token: randomUUID(), at: Date.now(), origin: origin?.key ?? null, fingerprint: origin?.fingerprint ?? null, workspace: workspaceNow() ?? (await store.agents.workspace(agentId)) ?? null };
   const saved = await store.settings.putIfAbsent(key, mine);
   const held = isReservation(saved) && saved.token === mine.token;
   if (!held && !(isReservation(saved) && Date.now() - saved.at > RUN_ID_RESERVATION_STALE_MS && (await store.settings.replaceIf(key, saved, mine)))) {
@@ -1155,8 +1155,8 @@ function copyingWith<D extends Pick<StartDeps, "files">>(deps: D, reserved: Rese
   return { ...deps, files: { hold: files.hold, release: files.release, place } };
 }
 
-/** A cancel of run id `runId`, which has no run: when a start in `workspace` (undefined: an unscoped request, any) holds
- *  the id, it is told to stop copying its files, and makes no run. Answers whether one was told. The cancel
+/** A cancel of run id `runId`, which has no run: when a start of a run in `workspace` (undefined: an unscoped request, any)
+ *  holds the id, it is told to stop copying its files, and makes no run. Answers whether one was told. The cancel
  *  itself is answered as before: there is no run. */
 export async function cancelStart(store: Pick<Store, "settings">, runId: string, workspace: string | undefined): Promise<boolean> {
   const saved = await store.settings.get(RUN_ID_RESERVED + runId);
@@ -1303,7 +1303,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
-  const reserved = deps.callerRunId ? await reserveRunId(store, runId, origin) : undefined;
+  const reserved = deps.callerRunId ? await reserveRunId(store, runId, entry.agent.id, origin) : undefined;
   if (reserved && "row" in reserved) return reserved.row;
   // A run that asks to learn is named among its agent's that did, whose newest that is there its agent-level reads take
   // the settings of (agent-run-learning.ts), BEFORE it is made: its own settings key, no other start's read or written,
@@ -1574,7 +1574,7 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
   const target = keyTargetOf(launch, storedRevision ?? revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
-  const reserved = deps.callerRunId ? await reserveRunId(store, runId, origin) : undefined;
+  const reserved = deps.callerRunId ? await reserveRunId(store, runId, entry.agent.id, origin) : undefined;
   if (reserved && "row" in reserved) return reserved.row;
   const labels = labelsOf(body.labels);
   try {
