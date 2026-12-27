@@ -247,3 +247,94 @@ test("files upload sends a --body-type its help allows as given (any but JSON, o
   assert.match((await cli(["home", "write", "--help"])).out, /any type is sent as given/);
   assert.doesNotMatch((await cli(["agents", "create", "--help"])).out, /any other than JSON is sent as given/);
 });
+
+// A start answered 404: the CLI reads the agent once and, when no agent has that id there, says so after the server's
+// own error, in the pane commands' sentence. Any other answer to that read leaves the server's words alone.
+const NO_AGENT = "there is no agent";
+const START_404 = [404, { error: { code: "not_found", message: "Nothing here has that id.", retryable: false } }];
+const missingLine = (agent, base) => `agentrun runs start: there is no agent ${agent} on this server, so no run was started. \`agentrun agents list --base-url ${base}\` shows the ids: give one of them instead.`;
+/** What a start answered `START_404` writes on stderr when nothing is added: the server's body, then the key's line. */
+const serversWords = (key) => `${JSON.stringify(START_404[1])}\n${keyLine(key)} to get the run it may have started rather than a second one.\n`;
+const sent = (server) => server.requests.map((request) => `${request.method} ${request.path}`);
+
+for (const wait of [[], ["--wait"], ["--wait", "--timeout", "60"]]) {
+  const how = `runs start${wait.map((word) => ` ${word}`).join("")}`;
+  const start = (agent, base) => cli(["runs", "start", agent, "--body", BODY, "--idempotency-key", "k-1", ...wait, "--base-url", base]);
+
+  test(`${how}: a 404 whose agent is not there says so after the server's error, with a way out, and asks once`, { timeout: 60_000 }, async (t) => {
+    t.after(fastClock(SPEED));
+    const server = await scripted(t, (request) => (request.method === "POST" ? START_404 : [404, { error: { code: "not_found", message: "no agent gone" } }]));
+    const got = await start("gone", server.base);
+    // No run was started, so the line that says how to get one with the start's key is not there.
+    assert.equal(got.err, `${JSON.stringify(START_404[1])}\n${missingLine("gone", server.base)}\n`);
+    assert.equal(got.code, 1);
+    assert.equal(got.out, "");
+    assert.deepEqual(sent(server), ["POST /agents/gone/runs", "GET /agents/gone"]);
+  });
+
+  test(`${how}: an agent id with control characters is printed without them`, { timeout: 60_000 }, async (t) => {
+    t.after(fastClock(SPEED));
+    const server = await scripted(t, () => START_404);
+    const id = "wrong\u001b[2J\u0007\r\n\u009b31m\u202eid";
+    const got = await start(id, server.base);
+    assert.ok(got.err.split("\n").includes(missingLine("wrong [2J 31m id", server.base)), JSON.stringify(got.err));
+    assert.ok(!/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202e]/.test(got.err), JSON.stringify(got.err));
+    assert.deepEqual(sent(server), [`POST /agents/${encodeURIComponent(id)}/runs`, `GET /agents/${encodeURIComponent(id)}`]);
+  });
+
+  for (const [name, answer] of [
+    ["the agent is there and the 404 is of something else", [200, { agent_id: "a1", definition: {} }]],
+    ["the key may not read agents (403)", [403, { error: { code: "forbidden", message: "This key may not read agents." } }]],
+    ["the key is refused (401)", [401, { error: { code: "unauthorized", message: "no key" } }]],
+    ["the server has no such route", [404, { error: { code: "not_found", message: "no route GET /v2/agents/a1" } }]],
+    ["the 404 is a page, not the server's error", [404, "<html>Not Found</html>"]],
+    ["the read is answered with a gateway's page", [520, CF_PAGE]],
+    ["the server is restarting", [503, { error: { code: "unavailable", message: "restarting", retryable: true, details: { reason: "server_unavailable" } } }]],
+  ]) {
+    test(`${how}: ${name}: the server's words stay as they are, and the read is sent once`, { timeout: 60_000 }, async (t) => {
+      t.after(fastClock(SPEED));
+      const server = await scripted(t, (request) => (request.method === "POST" ? START_404 : answer));
+      const got = await start("a1", server.base);
+      assert.equal(got.err, serversWords("k-1"));
+      assert.equal(got.code, 1);
+      assert.equal(got.out, "");
+      assert.deepEqual(sent(server), ["POST /agents/a1/runs", "GET /agents/a1"]);
+    });
+  }
+
+  test(`${how}: a read never answered, or cut off, leaves the server's words as they are`, { timeout: 60_000 }, async (t) => {
+    t.after(fastClock(SPEED));
+    for (const cut of [false, true]) {
+      const seen = [];
+      const server = createServer((req, res) => {
+        seen.push(req.method);
+        req.resume();
+        if (req.method === "POST") return void res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify(START_404[1]));
+        if (cut) req.socket.destroy();
+      });
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      t.after(() => new Promise((resolve) => (server.closeAllConnections(), server.close(resolve))));
+      const got = await start("a1", `http://127.0.0.1:${server.address().port}/v2`);
+      assert.equal(got.err, serversWords("k-1"));
+      assert.equal(got.code, 1);
+      assert.deepEqual(seen, ["POST", "GET"]);
+    }
+  });
+
+  test(`${how}: a start sent more than once, or refused with another status, never asks about the agent`, { timeout: 60_000 }, async (t) => {
+    t.after(fastClock(SPEED));
+    // The first try may have been taken before the gateway's page or the restart, so the 404 after it proves nothing.
+    for (const first of [[520, CF_PAGE], [503, { error: { code: "unavailable", message: "restarting", retryable: true, details: { reason: "server_unavailable" } } }]]) {
+      const again = await scripted(t, (request, n) => (n === 0 ? first : START_404));
+      const got = await start("gone", again.base);
+      assert.equal(got.code, 1);
+      assert.ok(got.err.includes(keyLine("k-1")), got.err);
+      assert.ok(!got.err.includes(NO_AGENT), got.err);
+      assert.deepEqual(sent(again), ["POST /agents/gone/runs", "POST /agents/gone/runs"]);
+    }
+    const other = await scripted(t, () => [422, { error: { code: "input_invalid", message: "The input is not valid.", retryable: false } }]);
+    const got = await start("gone", other.base);
+    assert.ok(!got.err.includes(NO_AGENT), got.err);
+    assert.deepEqual(sent(other), ["POST /agents/gone/runs"]);
+  });
+}
