@@ -2784,6 +2784,10 @@ on pi, claude-agent, codex, opencode and the ACP harnesses that run on a model k
 program, a backend SDK run and cursor fail as before. Such a run spends only its caller's keys, a completed one too: a
 message that opens a turn without `model_key` is 422 `model_key_required`, nothing written. A run that took the option reads `on_model_key_spent: "wait"`, in
 its start's answer too; absent, it does not wait. `capabilities.features.model_key_spent_wait` says the server takes it.
+While a runner of an earlier build is there, a message that brings a new `model_key` to such a run as it waits, stands
+stopped or has completed is 503 `unavailable`, retryable, as a start that asks to wait is: nothing is written, the key
+is not kept, and the run stays as it is. Stop and cancel check `last_message_id` against the message the run read names as
+`after_message_id`.
 
 **Lowering a cap with a message.** A message to a run that is stopped, or waits on a spent key, may carry
 `max_cost_usd`: a new, lower cap for the whole run, written with the message and in force before the next turn's first

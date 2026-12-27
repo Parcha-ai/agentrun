@@ -417,6 +417,102 @@ test("while a runner that would fail a waiting run is there, a start that asks t
   assert.equal((await start({ on_model_key_spent: "wait" })).status, 202);
 });
 
+const EARLIER = { runner: "runner-old", incarnation: "i-old", refused: null, slots: 4 };
+/** What a refused message must leave as it was: the run's read, its commands, its sealed launch and its requests. */
+const asItStands = async (at, runId) => {
+  const run = (await at.api("GET", `/runs/${runId}`)).body;
+  const { sealed } = await at.store.runs.launch(runId);
+  return [run.status, run.pending?.kind, (await at.store.commands(runId, 0)).length, sealed ? Buffer.from(sealed).toString("base64") : null, at.posts().length];
+};
+
+test("while an earlier runner is there, a message with a new key to a waiting run is 503 and nothing is written; the same message is taken later", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t, "pi");
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  await at.settle(runId);
+  at.state.refusal = undefined;
+  await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1399" });
+  const before = await asItStands(at, runId);
+  assert.equal(before[1], "model_key_spent", JSON.stringify(before));
+  const send = () => at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO }, { "idempotency-key": "go-on" });
+  const refused = await send();
+  assert.deepEqual([refused.status, refused.body.error?.code], [503, "unavailable"], JSON.stringify(refused.body));
+  assert.deepEqual(await asItStands(at, runId), before);
+  await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1400" });
+  const taken = await send();
+  assert.equal(taken.status, 202, JSON.stringify(taken.body));
+  const done = await at.settle(runId, () => at.posts().length === 2);
+  assert.equal(done.status, "completed", JSON.stringify(done));
+});
+
+test("a message with a new key asks the same when the run begins to wait after the message read it", { timeout: 200_000 }, async (t) => {
+  const gate = held(t), seam = {};
+  const at = await behindGateway(t, "pi", { gateway: { wait: () => gate.promise }, server: { beforeSubmit: () => seam.run?.() } });
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  await until(() => at.posts().length === 1, 60_000, "the first request left");
+  let before;
+  seam.run = async () => {
+    seam.run = undefined;
+    gate.release();
+    await at.settle(runId);
+    await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1399" });
+    before = await asItStands(at, runId);
+  };
+  const refused = await at.api("POST", `/runs/${runId}/messages`, { content: "Also this.", model_key: KEY_TWO });
+  assert.deepEqual([refused.status, refused.body.error?.code], [503, "unavailable"], JSON.stringify(refused.body));
+  assert.equal(before[1], "model_key_spent", JSON.stringify(before));
+  assert.deepEqual(await asItStands(at, runId), before);
+});
+
+test("while an earlier runner is there, a new key does not open a completed run that may wait, and nothing is written", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t, "pi");
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  const done = await at.settle(runId);
+  assert.equal(done.status, "completed", JSON.stringify(done));
+  await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1399" });
+  const before = await asItStands(at, runId), read = (await at.api("GET", `/runs/${runId}`)).body;
+  const plain = () => at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO }, { "idempotency-key": "plain" });
+  const guarded = () => at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO, expect_mode: "follow_up", follow_up_after: read.completed_turn }, { "idempotency-key": "guarded" });
+  for (const send of [plain, guarded]) {
+    const refused = await send();
+    assert.deepEqual([refused.status, refused.body.error?.code], [503, "unavailable"], JSON.stringify(refused.body));
+    assert.deepEqual([await asItStands(at, runId), (await at.api("GET", `/runs/${runId}`)).body], [before, read]);
+  }
+  await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1400" });
+  const taken = await guarded();
+  assert.equal(taken.status, 202, JSON.stringify(taken.body));
+  await at.settle(runId, () => at.posts().length === 2);
+});
+
+test("while an earlier runner is there, a completed run that does not wait takes a message with a new key", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t, "pi");
+  const runId = await at.start();
+  await at.settle(runId);
+  await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1399" });
+  const taken = await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO });
+  assert.equal(taken.status, 202, JSON.stringify(taken.body));
+  await at.settle(runId, () => at.posts().length === 2);
+});
+
+test("a message already taken, sent again under its key while the run waits again and an earlier runner is there, answers as first", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t, "pi");
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  await at.settle(runId);
+  const send = (key) => at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO }, { "idempotency-key": key });
+  const first = await send("once");
+  assert.equal(first.status, 202, JSON.stringify(first.body));
+  await at.settle(runId, () => at.posts().length === 2);
+  await at.store.runners.put({ ...EARLIER, version: "0.1.0-beta.1399" });
+  const before = await asItStands(at, runId);
+  assert.equal(before[1], "model_key_spent", JSON.stringify(before));
+  const again = await send("once");
+  assert.deepEqual([again.status, again.body, again.headers.get("idempotent-replayed")], [202, first.body, "true"]);
+  assert.equal((await send("another")).status, 503);
+  assert.deepEqual(await asItStands(at, runId), before);
+});
+
 test("a waiting run opened by a raise, a resume or a new runner sends nothing on the server's own key", { timeout: 200_000 }, async (t) => {
   let release;
   const held = new Promise((resolve) => (release = resolve));
