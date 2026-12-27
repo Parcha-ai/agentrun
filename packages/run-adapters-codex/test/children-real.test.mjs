@@ -486,10 +486,17 @@ test('a call of a sub-agent interrupted while the gate looks at it is not run', 
   await a.close();
 });
 
-test('no call of an interrupted sub-agent runs after a crash', { skip, timeout: 60_000 }, async (t) => {
-  // The rollouts are not read by themselves (every 2 s): what the log holds at the crash is what the interrupt put there.
+/** The rollouts are not read by themselves (harness.ts ROLLOUT_LOOK_MS): the log holds what a call, an interrupt or a turn's
+ *  end put there, in that order on every machine. The returned count shows that a look was held back. */
+const noLooks = (t) => {
   const every = globalThis.setInterval;
-  t.mock.method(globalThis, 'setInterval', (work, ms, ...args) => every(ms === 2000 ? () => {} : work, ms, ...args));
+  const looks = { held: 0 };
+  t.mock.method(globalThis, 'setInterval', (work, ms, ...args) => every(ms === 200 ? (looks.held++, () => {}) : work, ms, ...args));
+  return looks;
+};
+
+test('no call of an interrupted sub-agent runs after a crash', { skip, timeout: 60_000 }, async (t) => {
+  const looks = noLooks(t);
   let calling;
   const called = new Promise((resolve) => (calling = resolve));
   const lookups = async () => (await kept(w)).flatMap((item) => (item?.type === 'function_call' && item.name === 'lookup' ? [item.call_id] : []));
@@ -502,6 +509,7 @@ test('no call of an interrupted sub-agent runs after a crash', { skip, timeout: 
   const a = await w.open_(stop.signal);
   await a.send('go');
   await until(() => w.children().get('child_a')?.state === 'idle');
+  assert.ok(looks.held > 0, 'the look is held back');
   // The crash comes once the log holds the end of both calls. One before that finds a sub-agent still at work, and its calls go on.
   await until(async () => {
     const [items, calls] = [await kept(w), await lookups()];
@@ -531,6 +539,7 @@ const interruptedIn = (lines) => lines.some((line) => line.includes('"kind":"int
 for (const [model, replay] of [[CLASSIC, 'never'], [CLASSIC, 'safe'], [CODE, 'never']]) {
   for (const more of [false, true]) {
     test(`${model}, ${replay}: a restart ${more ? 'goes on with the calls of a sub-agent given new work after' : 'runs no open call of a sub-agent after'} the main thread interrupted it`, { skip, timeout: 60_000 }, async (t) => {
+      const looks = noLooks(t);
       const inLog = (q) => async () => JSON.stringify(await kept(w)).includes(q);
       const script = async (who, k) => {
         if (who !== ROOT) return w.more ? [lookupBy(model, 'new-x'), lookupBy(model, 'new-y')] : [lookupBy(model, 'old-x'), lookupBy(model, 'old-y')];
@@ -544,6 +553,7 @@ for (const [model, replay] of [[CLASSIC, 'never'], [CLASSIC, 'safe'], [CODE, 'ne
       const a = await w.open_(stop.signal);
       await a.send('go');
       await until(more ? inLog('new-y') : async () => (await kept(w)).some((item) => item?.type === 'turn_aborted'));
+      assert.ok(looks.held > 0, 'the look is held back');
       const { records, lines } = await cutWhere(w, more ? (all) => all.some((line) => line.includes('new-y')) : interruptedIn);
       stop.abort();
       await a.turnEnd().catch(() => undefined);
