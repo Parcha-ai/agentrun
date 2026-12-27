@@ -66,9 +66,9 @@ async function server(t, file, { clock = fakeClock(at(T0)), wakes, before = () =
 }
 const starts = (id, extra = {}) => ({ name: id, source: { kind: "schedule", at: at(T0 + 60_000) }, target: { kind: "start_run", agent_id: "agent-1", input: { content: "Say hello." }, max_cost_usd: 0.5 }, ...extra });
 /** `n` triggers due at once, written as rows: a create through the engine reads and arms for each. */
-async function dueRows(store, n, { nextAt = T0 + 60_000, name = "due", target } = {}) {
+async function dueRows(store, n, { nextAt = T0 + 60_000, name = "due", target, catchupWindowS = null } = {}) {
   const ids = Array.from({ length: n }, (_, i) => `trg-${name}-${String(i).padStart(5, "0")}`);
-  const one = (id) => store.triggers.create({ id, agentId: "agent-1", name: id, enabled: true, catchupWindowS: null, source: { kind: "schedule", at: at(nextAt) }, target: target ?? starts(id).target, nextAt });
+  const one = (id) => store.triggers.create({ id, agentId: "agent-1", name: id, enabled: true, catchupWindowS, source: { kind: "schedule", at: at(nextAt) }, target: target ?? starts(id).target, nextAt });
   for (let i = 0; i < n; i += 50) await Promise.all(ids.slice(i, i + 50).map(one));
 }
 /** How many firings stand in each status, and the triggers a failure turned off. */
@@ -213,6 +213,20 @@ test("due triggers are read soonest first, a part at a time, never all of them",
   assert.deepEqual(rest.map((row) => row.id), ["trg-late-00001", "trg-late-00002"]);
   await store.triggers.update("trg-early-00000", { enabled: false });
   assert.equal((await store.triggers.due(T0 + 5_000, 9)).length, 5, "one turned off is not due");
+});
+
+for (const down of [false, true]) test(`250 triggers with no catch-up window, over a minute between one read of a hundred and the next: ${down ? "due while the server was down, each is missed" : "due while it ran, none is missed and each fires once"}`, async (t) => {
+  const one = await server(t);
+  await agentWithRevision(one.store);
+  await dueRows(one.store, 250, { catchupWindowS: 0 });
+  one.clock.t = T0 + 60_000 + (down ? 61_000 : 0);
+  await one.engine.start();
+  for (let n = 0; n < 4; n++) {
+    await until(() => one.clock.timer !== null, 10_000, "armed");
+    one.clock.to(at(one.clock.t + 61_000));
+  }
+  await until(async () => ((by) => (by.started ?? 0) + (by.missed ?? 0))((await counts(one.file)).by) === 250, 20_000, "every one started or missed");
+  assert.deepEqual(await counts(one.file), { by: { [down ? "missed" : "started"]: 250 }, tries: 0, off: 0, runs: down ? 0 : 250 });
 });
 
 test("a server with no place left leaves the rest due, no try counted, and drives them as places come free, oldest first", async (t) => {

@@ -515,6 +515,9 @@ export class Triggers {
   /** Whether a tick is at work: it arms the timer once it is through, so nothing else does meanwhile, and no second one
    *  reads the same rows beside it. */
   private ticking = false;
+  /** While more is due than one read takes: when the first of those reads was. All that was due then is judged by that
+   *  time, so none is missed only for the reads before its own. */
+  private dueAsOf: number | undefined;
   /** Whether a firing waits for its trigger's room (max_active_runs): the timer then reads the store every WAIT_POLL_MS. */
   private waiting = false;
   /** The triggers whose day-kept keys are at their cap, said once until they are under it again. */
@@ -1179,11 +1182,13 @@ export class Triggers {
     const now = this.clock.now();
     this.ticking = true;
     try {
-      const due = await this.dueBy(now, DUE_READ);
+      const asOf = this.dueAsOf ?? now;
+      const due = await this.dueBy(asOf, DUE_READ);
+      this.dueAsOf = due.length === DUE_READ ? asOf : undefined;
       // One whose source no longer reads is turned off alone, so it neither stalls the others nor reads as a failure.
       const unreadable = due.filter((t) => this.problem(t.source));
       await this.offUnreadable(unreadable, now);
-      for (const trigger of due) if (!unreadable.includes(trigger)) await this.advance(trigger, now);
+      for (const trigger of due) if (!unreadable.includes(trigger)) await this.advance(trigger, asOf);
       // One its host's start is writing is that start's until it ends, as in arm (startHold arms again if it wrote no run).
       const pending = await this.store.triggers.pending();
       const asleep = await this.asleep(pending);
