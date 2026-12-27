@@ -426,8 +426,9 @@ type SizedRequest = { model: unknown; conversation: unknown; thread: unknown; ho
  *  those this process writes (`learn`). Numbers and ids, never text. */
 function stopBases(records: readonly SessionRecord[]) {
   const asked = new Map<number, SizedRequest>();
-  /** Each answered turn: the input its provider billed and when it was booked, none where it is no bill to go by. */
-  const answers = new Map<number, { billed: number; at: number } | undefined>();
+  /** Each answered turn: the input and output its provider billed and when it was booked, none where it is no bill to go
+   *  by. */
+  const answers = new Map<number, { billed: number; output: number; at: number } | undefined>();
   const numbered = new Map<SessionRecord, number>();
   metersOf(records, numbered);
   const learn = (added: readonly SessionRecord[]) => {
@@ -437,14 +438,31 @@ function stopBases(records: readonly SessionRecord[]) {
         const turn = numbered.get(record) ?? (data.turn as number);
         if (data.paid !== true) asked.set(turn, { model: data.model, conversation: data.conversation, thread: data.thread, host: data.host, side: data.side === true, unanswered: data.unanswered === true, size: inputSizeOf(data.inputSize), at: Date.parse(String(data.at)) });
       } else if (record.kind === RUNNER_RECORDS.turn && typeof data.turn === "number" && !answers.has(data.turn)) {
-        const usage = data.usage as { input?: number; cacheRead?: number; cacheWrite?: number } | undefined;
+        const usage = data.usage as { input?: number; output?: number; cacheRead?: number; cacheWrite?: number } | undefined;
         const billed = (usage?.input ?? 0) + (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
         const none = data.rule === STOPPED_RULE || data.stopped === true || data.cut === true || data.free === true || data.givenBack === true || data.unsent === true;
-        answers.set(data.turn, !none && Number.isSafeInteger(billed) && billed > 0 ? { billed, at: Date.parse(String(data.at)) } : undefined);
+        answers.set(data.turn, !none && Number.isSafeInteger(billed) && billed > 0 ? { billed, output: usage?.output ?? 0, at: Date.parse(String(data.at)) } : undefined);
       }
     }
   };
   learn(records);
+  /** The requests earlier processes recorded. */
+  const inherited = [...asked.keys()];
+
+  /** The most output the provider billed for an answer of the session's own that an earlier process recorded, on this
+   *  model, conversation and thread: one of a request with a recorded size, on the turn, with a bill to go by. None where
+   *  the records have none. What a process that has no answer of its own yet knows its model to write (ModelPort.
+   *  outputMost). */
+  const outputMost = (request: { model: unknown; conversation: unknown; thread: unknown }): number | undefined => {
+    let most: number | undefined;
+    for (const turn of inherited) {
+      const e = asked.get(turn)!;
+      const answer = answers.get(turn);
+      if (!answer || !e.size || e.side || e.unanswered || e.host !== undefined || e.model !== request.model || e.conversation !== request.conversation || e.thread !== request.thread) continue;
+      if (Number.isSafeInteger(answer.output) && answer.output > (most ?? 0)) most = answer.output;
+    }
+    return most;
+  };
 
   /** The last answered and billed request that `request` grew from: of the same model, conversation, thread, side and
    *  host, with a size of the same kind, before `turn`. None for one that is no answer of the turn and names no
@@ -496,7 +514,7 @@ function stopBases(records: readonly SessionRecord[]) {
     if (counted && cacheRead === 0) return undefined;
     return inputReadOf({ input: tokens - cacheRead, cacheRead });
   };
-  return { learn, usedInput, countedInput };
+  return { learn, usedInput, countedInput, outputMost };
 }
 
 /** The runner's booking of paid model requests, for a host that drives an adapter session itself (a chat run): the same
@@ -1016,6 +1034,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     return { turn, ...(limited === undefined ? {} : { outputTokensMax: limited }), ...(withoutNote ? { noteDropped: true as const } : {}), ...(capCut ? { capCut } : {}) };
   };
   const models: ModelPort = {
+    outputMost: (model: string, of: { conversation?: string; thread?: string }) => bases.outputMost({ model, conversation: of.conversation, thread: of.thread }),
     // The note is taken before its request is admitted, so what its input is counted at is read here too.
     ...(options.note ? { note: (model: string, request?: NoteRequest) => {
       const counted = request?.inputTokensMax === undefined ? undefined : bases.countedInput({ model, conversation: request.conversation, thread: request.thread, host: undefined, side: false, unanswered: false, size: request.inputSize });

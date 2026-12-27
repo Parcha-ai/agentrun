@@ -411,6 +411,10 @@ export interface ModelPort {
    *  session's model proxy adds it to that request's body (ModelProxyHooks.note). `request`: that request as its client
    *  sent it, measured before the note is placed (NoteRequest), so the host prices it as its admission will. */
   note?(model: string, request?: NoteRequest): string | undefined;
+  /** The most output one of the session's own answers was billed, as earlier processes recorded them, on this model,
+   *  conversation and thread; none where they recorded none. The session's model proxy takes the least output a request
+   *  can be limited to from it until it has read an answer itself. */
+  outputMost?(model: string, of: { conversation?: string; thread?: string }): number | undefined;
   /** The note `note` gave back: the request that took it left before its admission (its client gone, a refusal or an
    *  error before `beforeRequest`), so it was never sent, and the host may give it to the next request at once. */
   noteReturned?(note: string): void;

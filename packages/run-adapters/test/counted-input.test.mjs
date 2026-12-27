@@ -18,7 +18,7 @@ async function onceMore(store) {
     note: (_model, request) => { noted = request?.inputTokensCounted; return undefined; },
   });
   const ask = async (size, extra = {}) => {
-    const ticket = await booking.models.beforeRequest({ model: 'm', inputTokensMax: BOUND, ...(size === undefined ? {} : { inputSize: typeof size === 'number' ? { by: 'text', n: size } : size }), ...extra });
+    const ticket = await booking.models.beforeRequest({ model: 'm', inputTokensMax: BOUND, ...(size === undefined || size === null ? {} : { inputSize: typeof size === 'number' ? { by: 'text', n: size } : size }), ...extra });
     return { ticket, counted };
   };
   const answer = (ticket, billed, usage = {}) => booking.models.afterRequest({ input: billed, output: 1, cacheRead: 0, usd: 0.001, ...usage }, ticket, { end: 'answered', usd: 0.001 });
@@ -104,4 +104,37 @@ test('what a size grew by, counted four times, is no less than the bytes added: 
   const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ'.repeat(40);
   const picture = sizeOf([word, { type: 'image', source: { type: 'base64', media_type: 'image/png', data } }]);
   assert.ok(picture.n > before.n, JSON.stringify({ before, picture }));
+});
+
+/** What a later process's records say the model has written at most, after a first process asked one request per row. */
+async function mostAfter(rows, of = {}) {
+  const store = memorySessionStore();
+  const one = await onceMore(store);
+  for (const [output, extra = {}, size = 1_000, end] of rows) {
+    const { ticket } = await one.ask(size, extra);
+    if (end) await end(one, ticket);
+    else await one.answer(ticket, 250, { output });
+  }
+  return (await onceMore(store)).booking.models.outputMost('m', of);
+}
+
+test('the most a recorded answer wrote is the largest of the answers of its own, on this model, conversation and thread', async () => {
+  assert.equal(await mostAfter([]), undefined);
+  assert.equal(await mostAfter([[700], [2_000], [90]]), 2_000);
+  assert.equal(await mostAfter([[700, { conversation: 'child' }]], { conversation: 'child' }), 700);
+  assert.equal(await mostAfter([[700, { thread: 't' }]], { thread: 't' }), 700);
+});
+
+test('an answer that is not its own, or has no bill, or no recorded size, is not counted', async () => {
+  const others = [['beside the turn', { side: true }], ['a host request', { host: 'node' }], ['unanswered', { unanswered: true }], ['another model', { model: 'n' }],
+    ['another conversation', { conversation: 'child' }], ['another thread', { thread: 't' }]];
+  for (const [name, extra] of others) assert.equal(await mostAfter([[700], [9_000, extra]]), 700, name);
+  assert.equal(await mostAfter([[700], [9_000, {}, null]]), 700, 'no size');
+  assert.equal(await mostAfter([[700], [0, {}, 1_000, (one, ticket) => one.booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: null }, ticket, { end: 'stopped', streamedTokens: 10, writtenTokens: 9_000 })]]), 700, 'stopped');
+});
+
+test("a process does not count its own answers there: the model proxy reads those itself", async () => {
+  const one = await onceMore(memorySessionStore());
+  await one.answer((await one.ask(1_000)).ticket, 250, { output: 700 });
+  assert.equal(one.booking.models.outputMost('m', {}), undefined);
 });
