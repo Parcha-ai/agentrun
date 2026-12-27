@@ -198,7 +198,8 @@ test("a host that says rest of two wakes in one message ends both, the one never
   assert.ok(content.includes(NOTE) && content.includes("Never tried."), content);
   for (const id of ["old", "new"]) {
     await until(async () => (await at.row(id)).disabled !== null, 10_000, `${id} rests`);
-    const fired = await at.fired(id);
+    // The wakes are put to rest before their firings are settled.
+    const fired = await settled(at, id, 1);
     assert.deepEqual([fired.at(-1).status, fired.at(-1).reason], ["skipped", "run_not_reached"], id);
   }
   const { triggers } = (await at.api("GET", `/triggers?run_id=${at.run}`)).body;
