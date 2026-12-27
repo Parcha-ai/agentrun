@@ -8,6 +8,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { runEntries } from "../dist/store-reads/journal.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { connect, connectable, deliver } from "./github-support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { fakeClock, until } from "./trigger-support.mjs";
 
@@ -26,6 +27,7 @@ const pushed = (sha) => ({ ...base, action: "synchronize", number: PULL, pull_re
 /** A server with GitHub connected, each run in a process of its own as the CLI's are, and a run asleep until something happens on its pull request. */
 async function waiting(t, { hold } = {}) {
   withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  await serverStoreOnTarget();
   const clock = fakeClock(new Date().toISOString());
   const server = await connectable(t, { triggerClock: clock, faux: FAUX_WAKE, childRuns: {} });
   await connect(server);
@@ -126,6 +128,7 @@ test("what happens while the run works is told once its turn is over, in one mes
 
 test("a run on a server with no GitHub App is told so, and no body can name a pull request", { timeout: 120_000 }, async (t) => {
   withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  await serverStoreOnTarget();
   const { api } = await serve(t, { faux: FAUX_WAKE, childRuns: {} });
   const words = `Calls ${JSON.stringify([["wake", { action: "set", reason: "Wait.", pull_request: { repository: REPO, number: PULL } }]])}`;
   assert.equal((await api("POST", "/agents", agent("mender", { instructions: words, tools: ["wake"] }))).status, 201);

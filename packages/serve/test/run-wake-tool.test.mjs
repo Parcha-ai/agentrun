@@ -12,6 +12,7 @@ import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { fakeClock, firings, until } from "./trigger-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { killed, processOn } from "./webhook-support.mjs";
 
 const FAUX_WAKE = new URL("./fixtures/faux-wake.mjs", import.meta.url).pathname;
@@ -25,6 +26,7 @@ const setIn = (in_s = 60, reason = NOTE) => ["wake", { action: "set", reason, in
 /** A server with wakes on, each run in a process of its own as the CLI's are (its runner sets the wake), its triggers' clock at now, its model making the calls a run's message lists. */
 async function server(t, options = {}) {
   withEnv(t, ON);
+  await serverStoreOnTarget();
   const clock = fakeClock(new Date().toISOString());
   const { api } = await serve(t, { triggerClock: clock, faux: FAUX_WAKE, harnessTable: fauxTable(FAUX_WAKE), childRuns: {}, ...options });
   // A run's wake is set by its runner, on the machine's clock: time goes on from there, however long the run took to start,
@@ -172,6 +174,7 @@ test("a deleted run's wakes go with it, the one a person removed too", { timeout
 test("with the setting off a wake stays as it is, nothing fired; on again, the run is woken", { timeout: 180_000 }, async (t) => {
   const data = join(await scratch(t), "agents");
   withEnv(t, ON);
+  await serverStoreOnTarget();
   const clock = fakeClock(new Date().toISOString());
   const options = { data, faux: FAUX_WAKE, childRuns: {} };
   const first = await serve(t, { ...options, triggerClock: clock });
@@ -191,6 +194,7 @@ test("with the setting off a wake stays as it is, nothing fired; on again, the r
 
 test("a server killed while the run sleeps wakes it once when it is back", { timeout: 240_000 }, async (t) => {
   withEnv(t, ON);
+  await serverStoreOnTarget();
   const data = join(await scratch(t), "agents");
   const first = await processOn(t, data, [CLI, "--data", data, "--port", "0", "--faux", FAUX_WAKE]);
   const run = await asleep(first.api, "sleeper", [setIn()]);

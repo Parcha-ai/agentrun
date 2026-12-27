@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { isMessageRow } from "../dist/timeline/index.js";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { follow, scratch, serve, withEnv } from "./support.mjs";
 import { fakeClock, firings, made, until } from "./trigger-support.mjs";
 import { killed, processOn } from "./webhook-support.mjs";
@@ -37,6 +38,7 @@ async function messages(api, id, n) {
 
 test("a trigger's time gives the run that completed its second turn, in the same run, once", { timeout: 120_000 }, async (t) => {
   withEnv(t, ON);
+  await serverStoreOnTarget();
   const clock = fakeClock(START);
   const { api } = await serve(t, { triggerClock: clock });
   const run = await asleep(api);
@@ -56,6 +58,7 @@ test("a trigger's time gives the run that completed its second turn, in the same
 
 test("a server killed before the time and again once it has fired still wakes the run once", { timeout: 180_000 }, async (t) => {
   withEnv(t, ON);
+  await serverStoreOnTarget();
   const data = join(await scratch(t), "agents");
   const first = await processOn(t, data);
   const run = await asleep(first.api);
@@ -79,6 +82,7 @@ test("a server killed before the time and again once it has fired still wakes th
 
 test("a run a person stopped is not woken: skipped, in words, and no failure of the trigger", { timeout: 120_000 }, async (t) => {
   withEnv(t, ON);
+  await serverStoreOnTarget();
   const clock = fakeClock(START);
   const { api } = await serve(t, { triggerClock: clock });
   await made(api, "chat");
@@ -99,6 +103,7 @@ test("a run a person stopped is not woken: skipped, in words, and no failure of 
 
 test("a run is stopped from the moment a person asks, before its runner has ended it: a trigger's message is not queued to it", { timeout: 60_000 }, async (t) => {
   withEnv(t, ON);
+  await serverStoreOnTarget();
   const clock = fakeClock(START);
   const { api } = await serve(t, { triggerClock: clock, runner: false });
   await made(api, "chat");
@@ -112,6 +117,7 @@ test("a run is stopped from the moment a person asks, before its runner has ende
 
 test("with the setting off, a trigger's message to a run that completed fails as it always did", { timeout: 120_000 }, async (t) => {
   withEnv(t, {}, ["AGENTRUN_RUN_WAKES"]);
+  await serverStoreOnTarget();
   const clock = fakeClock(START);
   const { api } = await serve(t, { triggerClock: clock });
   const run = await asleep(api);
