@@ -1125,7 +1125,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       const session = await built.open(spec, cliSessionIO(io, own, scratch));
       let tiers: TierProxies;
       try {
-        tiers = await openTierProxies(tierRoutes, io.models, cut);
+        tiers = await openTierProxies(tierRoutes, io.models, cut, [], undefined, claim.runId);
       } catch (error) {
         await session.close().catch(() => undefined);
         throw error;

@@ -534,7 +534,8 @@ test("a refusal on its way when a late deadline fires, refused on the lease that
 });
 
 /** Runner A holding run-1 at epoch 1 in a loop that ends only as the row says: `end(LoopEnd)` or `fail(error)`. Its late
- *  deadline's renew waits at `held`; `take()` is runner B's claim of the run, whose lease ran out. */
+ *  deadline's renew waits at `held`; `take()` is runner B's claim of the run, whose lease ran out. Runner A's polls claim
+ *  that once and nothing after: a runner done with a run may claim it again itself, before `take()` does. */
 async function endingLate(t) {
   const clock = fakeClock();
   const opened = await stores({ runners: 2, time: clock.now });
@@ -544,7 +545,9 @@ async function endingLate(t) {
   const base = runnerStore(raw, recorder(), [], async (options) => {
     if (options?.revive) await held.pass();
   });
-  const store = { ...base, runAttempts: { ...raw.runAttempts, lapsed: async (...claim) => (lapses.push(claim), raw.runAttempts.lapsed(...claim)) } };
+  let claims = [];
+  const claimMany = async (...asked) => (claims.length > 0 ? [] : (claims = await base.runs.claimMany(...asked)));
+  const store = { ...base, runs: { ...base.runs, claimMany }, runAttempts: { ...raw.runAttempts, lapsed: async (...claim) => (lapses.push(claim), raw.runAttempts.lapsed(...claim)) } };
   let end;
   let fail;
   const ended = new Promise((resolve, reject) => ((end = resolve), (fail = reject)));
