@@ -3743,6 +3743,27 @@ class SqliteStore implements Store, LeaseStore {
       refuse: async (tokenSha256, words) => {
         await db.write([{ sql: "UPDATE minted_tokens SET refused = ? WHERE token_sha256 = ?", params: [words, tokenSha256] }]);
       },
+      move: async ({ key, was, value, machine, from, to }, claim) => {
+        const stays = new Error("The computer's hand-over changed.");
+        try {
+          await db.transaction(async (tx) => {
+            const at = await underClaim(tx, claim, now);
+            const encoded = json(value);
+            const row = await tx.runCounted("UPDATE settings SET value = ?, connector_id = ?, updated_at = ? WHERE key = ? AND value = ?", encoded, nativeCommandOwner(key, encoded), at, key, json(was));
+            if (row !== 1) throw stays;
+            // An earlier relay's refusal was of the runner that let it go: it says nothing of this one.
+            const token = await tx.runCounted(
+              "UPDATE minted_tokens SET runner = ?, incarnation = ?, refused = NULL WHERE machine = ? AND run = ? AND runner = ? AND incarnation = ? AND revoked_at IS NULL AND expires_at > ?",
+              to.runner, to.incarnation, machine, claim.runId, from.runner, from.incarnation, now(),
+            );
+            if (token !== 1) throw stays;
+          });
+          return true;
+        } catch (error) {
+          if (error === stays) return false;
+          throw error;
+        }
+      },
     };
 
     // Stamped and judged on the deadlines' clock (fence.ts storeNow: the database's on Postgres), the one a claim's lease

@@ -2335,6 +2335,17 @@ export interface MintedTokens {
   /** Keeps `words` as why the dial of the token with this SHA-256 was refused (its row's `refused`); a mint again for
    *  its machine clears it. Nothing when no row has that token. */
   refuse(tokenSha256: string, words: string): Promise<void>;
+  /** Hands `machine`'s token from the runner that let it go (`from`) to the claiming runner (`to`), and the run's kept row
+   *  (`key`) from `was` to `value`, in one transaction under `claim`'s fence: both, or neither. False, and nothing
+   *  written, when the row no longer reads `was`, or the token is not good, not for the claim's run, or no longer
+   *  `from`'s. From then on every listener that asks the token's row takes the machine for `to` alone. */
+  move(move: { readonly key: string; readonly was: unknown; readonly value: unknown; readonly machine: string; readonly from: MintedTokenHolder; readonly to: MintedTokenHolder }, claim: Claim): Promise<boolean>;
+}
+
+/** The runner whose attach listener takes a minted machine, and its process (MintedTokenRow runner, incarnation). */
+export interface MintedTokenHolder {
+  readonly runner: string;
+  readonly incarnation: string;
 }
 
 /** A runner's word that it is there (store schema `runners`, runner/presence.ts): its name, its incarnation (its process

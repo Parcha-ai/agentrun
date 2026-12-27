@@ -5455,6 +5455,25 @@ For whoever runs the server:
 - **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
   untrusted, so they never pass for a person's words.
 
+#### A computer that dials in outlives its runner's stop: `AGENTRUN_DIAL_HANDOVER=1`
+
+Off by default, and for runners in processes of their own (`agentrun-serve runner`). Some providers' computers can't be
+reached from outside: they dial this server, which passes their connection to the one runner that made them. When that
+runner stops (a deploy, a restart), such a computer is ended and its run goes on on a new one, with its own folder but
+without the programs and files that were only on the old one.
+
+With the switch on, the runner that stops lets the computer go instead, and the run's next runner takes it over: the same
+computer, with what runs on it. The computer dials the same address with the same token; the server only changes which
+runner that token is for, in one step with the run's own record, so two runners never hold one computer.
+
+- **When it is not taken over.** If no runner takes the run within 2 minutes, any runner ends the computer. If the
+  computer doesn't dial back in time, or was started again meanwhile, the next runner ends it and the run goes on on a new
+  one, and the agent is told so.
+- **What it doesn't cover.** A runner that is killed or crashes hands nothing over, and a command that was running when
+  the runner stopped is cut as before; a program the agent started in the background goes on.
+- **Turning it on and off.** Set it on every runner once all of them and every server run this version. A runner without
+  it, or of an earlier version, never uses a computer that was let go for it: the run gets a new one.
+
 #### Conversations: one run per sender thread
 
 `conversation: true` makes each request an event in a sender's thread (a chat thread, a ticket, an email chain), and
