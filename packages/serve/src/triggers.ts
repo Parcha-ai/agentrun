@@ -2401,12 +2401,13 @@ export class Triggers {
     if (told === "queued" || told === "off") await this.store.triggers.settle(triggerId, key, { notified: true });
   }
 
-  /** `firing` recorded for `trigger` (pruned first, so a key past its day is no longer known): `created` false and the
-   *  key's firing as it stands when it is known. `room`: refused (429, retryable, nothing written) while the trigger holds
+  /** Record `firing` for `trigger`. Prune a known key first so a key past its day is forgotten. Return `created` false
+   *  and the current firing for a known key. `room`: refused (429, retryable, nothing written) while the trigger holds
    *  DUE_KEPT firings due. `conversation`: the claim written with it (store.triggers.record), ConversationMoved when its
    *  row moved since it was read. */
   private async record(trigger: Trigger, firing: NewFiring, { room = false, conversation, device }: { room?: boolean; conversation?: ConversationClaim; device?: DeviceAdmission } = {}): Promise<{ created: boolean; firing: FiringRow }> {
-    await this.prune(trigger);
+    // Only an existing key can need expiry before the insert. For a new key, prune once with its row in place.
+    if (firing.shown === false || await this.store.triggers.firing(trigger.id, firing.key)) await this.prune(trigger);
     let recorded: { created: boolean[] } | undefined;
     try {
       recorded = await this.store.triggers.record(trigger.id, [firing], { ...(room ? { room: DUE_KEPT } : {}), ...(conversation ? { conversation } : {}), ...(device ? { device } : {}) });
@@ -2419,6 +2420,14 @@ export class Triggers {
       throw new ApiError("rate_limited", `${DUE_KEPT} firings are still due for this trigger, waiting on its run; send it again later.`, { retry_after_ms: FULL_RETRY_S * 1000, details: { due: DUE_KEPT } }, { "retry-after": String(FULL_RETRY_S) });
     }
     if (!recorded) throw new ApiError("not_found", `no trigger ${trigger.id}`);
+    if (recorded.created[0] && firing.shown !== false) {
+      try {
+        await this.prune(trigger);
+      } catch (error) {
+        // The firing is already recorded. Let it run and leave the history to the next prune.
+        this.deps.say({ condition: "triggers_unwritable", trigger: trigger.id, error: String((error as Error)?.message ?? error), level: "warn" });
+      }
+    }
     const row = await this.store.triggers.firing(trigger.id, firing.key);
     return { created: recorded.created[0] === true, firing: row! };
   }

@@ -27,6 +27,7 @@
 //   nativeLog: a file each native call that runs appends its title to;
 //   countFile: a file each event (new, load, prompt, cancel, mcp, permission) is appended to, one JSON line;
 //   systemPrompt: advertise sessionCapabilities.systemPrompt;
+//   dieInit: killed a moment after its answer to initialize, before any session;
 //   ignoreCancel: log session/cancel and go on as if it never came (an agent that keeps spending);
 //   keepMcpOnCancel: on session/cancel, answer the prompt `cancelled` at once and leave an MCP call in flight open;
 //   announce: with style "cursor", "late" (the default): an MCP call as Cursor 2026.11.13 announces it, a tool_call
@@ -564,6 +565,7 @@ const app = agent({ name: "fake-acp" })
   .onRequest("initialize", async () => {
     while (config.holdInit && existsSync(config.holdInit)) await new Promise((resolve) => setTimeout(resolve, 20));
     plantAt("initialize");
+    if (config.dieInit) setTimeout(() => process.kill(process.pid, "SIGKILL"), 5);
     return {
       protocolVersion: 1,
       agentCapabilities: {

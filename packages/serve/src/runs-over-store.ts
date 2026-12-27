@@ -74,6 +74,8 @@ import { declaredKeys, undeclaredKeys, withCarried } from "./run-keys.js";
 import type { RunTrigger } from "./triggers.js";
 import type { ShareShort } from "./cap-short.js";
 import { callerNow, triggerCaller } from "./run-caller.js";
+import type { PlaceOptions } from "./uploads-archil.js";
+import { workspaceNow } from "./workspace-scope.js";
 import type { WorkspaceDisk } from "./workspace/workspace-disk.js";
 import { paneDiskRefusal } from "./workspace/pane-folder.js";
 import { paneLimitRefusal, paneMaxOf } from "./pane-names.js";
@@ -850,7 +852,7 @@ export interface StartDeps {
     /** In Mode 2, the run's files copied into its folder before its row is written (uploads-archil.ts placeRunFiles):
      *  its launch, saying so and naming its disk, and how to undo it when the row is not written. Undefined in Mode 1:
      *  the files are held (hold) for the claim to copy. */
-    place?(runId: string, agentId: string, launch: RunLaunch): Promise<{ readonly launch: RunLaunch; undo(): Promise<void> } | undefined>;
+    place?(runId: string, agentId: string, launch: RunLaunch, options?: PlaceOptions): Promise<{ readonly launch: RunLaunch; undo(): Promise<void> } | undefined>;
   };
   /** Complete a moved project's placement before admission. Upload placement has already pinned its destination disk.
    *  `undo` may remove only this exclusively prepared run and must await outstanding writes. The caller invokes it only
@@ -948,6 +950,9 @@ export interface StartOptions {
    *  has open egress (RunCreate `egress`), as only it can open one. Absent: any other caller, and every start of the
    *  server's own. */
   readonly serverToken?: true;
+  /** Why the start's request may start no run any more, or undefined: read while the run's files are copied and before
+   *  its run is written, since the copy can take a minute (copyingWith). */
+  readonly still?: () => ApiError | undefined;
 }
 
 /** A no-op redactor, when the server gives none: no secret is cut (the switch wires the real shown for a learning run). */
@@ -1032,9 +1037,14 @@ async function refusedStart(store: Pick<Store, "runs" | "runOfOrigin">, runId: s
 /** The settings key that reserves a caller's run id (reserveRunId) while one start prepares its run. */
 const RUN_ID_RESERVED = "run.id_reserved.";
 /** A reservation older than this was left by a start that never finished (its process went down mid-start): another start
- *  takes it over. Longer than any start's preparation: a Mode 2 copy of the run's files is cut at 45 s (uploads-archil.ts
- *  PLACE_TIMEOUT_MS). */
+ *  takes it over. Longer than any start's preparation: a Mode 2 copy of the run's files is cut at 65 s (uploads-archil.ts
+ *  PLACE_TIMEOUT_MS), and a refused one's removal tried for 20 s more. */
 export const RUN_ID_RESERVATION_STALE_MS = 10 * 60_000;
+
+/** The settings key a cancel of a reserved run id writes (cancelStart): the start that holds the id stops its copy. */
+const START_CANCELLED = "run.start_cancelled.";
+/** How often a start copying its run's files reads whether its id was cancelled. */
+const CANCEL_READ_MS = 1_000;
 
 interface RunIdReservation {
   readonly token: string;
@@ -1042,6 +1052,19 @@ interface RunIdReservation {
   /** The origin key and fingerprint of the start that holds it, to tell a retry of that start from another. */
   readonly origin: string | null;
   readonly fingerprint: string | null;
+  /** The workspace the start's run would be in (its request's, else its agent's; null: none), the only one whose scoped
+   *  cancel stops it. Absent on a server older than cancelStart. */
+  readonly workspace?: string | null;
+}
+
+/** A run id held by the start that prepares its run. */
+interface ReservedRunId {
+  /** Lets the id go: the start calls it once it ends. */
+  release(): Promise<void>;
+  /** Whether the id was cancelled while held (cancelStart). */
+  cancelled(): Promise<boolean>;
+  /** Holds the id until `removal`, of what a refused copy wrote, settles, though the start has answered by then. */
+  settling(removal: Promise<void>): void;
 }
 
 const isReservation = (value: unknown): value is RunIdReservation =>
@@ -1058,11 +1081,11 @@ const isReservation = (value: unknown): value is RunIdReservation =>
  *   - the holder then reads the run under the id: one made before (its reservation since let go) answers as refusedStart
  *     does (the first create's replay, idempotency_mismatch or run_exists), the reservation let go.
  * A reservation older than RUN_ID_RESERVATION_STALE_MS is taken over (compare-and-set), so a start that died holding one
- * does not keep the id. Answers `{ row }` for a replay, else `release`, which the start calls once it ends.
+ * does not keep the id. Answers `{ row }` for a replay, else the reservation (ReservedRunId).
  */
-async function reserveRunId(store: Pick<Store, "settings" | "runs" | "runOfOrigin">, runId: string, origin: RunOrigin | undefined): Promise<{ readonly row: RunRow } | { release(): Promise<void> }> {
+async function reserveRunId(store: Pick<Store, "settings" | "runs" | "runOfOrigin" | "agents">, runId: string, agentId: string, origin: RunOrigin | undefined): Promise<{ readonly row: RunRow } | ReservedRunId> {
   const key = RUN_ID_RESERVED + runId;
-  const mine: RunIdReservation = { token: randomUUID(), at: Date.now(), origin: origin?.key ?? null, fingerprint: origin?.fingerprint ?? null };
+  const mine: RunIdReservation = { token: randomUUID(), at: Date.now(), origin: origin?.key ?? null, fingerprint: origin?.fingerprint ?? null, workspace: workspaceNow() ?? (await store.agents.workspace(agentId)) ?? null };
   const saved = await store.settings.putIfAbsent(key, mine);
   const held = isReservation(saved) && saved.token === mine.token;
   if (!held && !(isReservation(saved) && Date.now() - saved.at > RUN_ID_RESERVATION_STALE_MS && (await store.settings.replaceIf(key, saved, mine)))) {
@@ -1074,7 +1097,16 @@ async function reserveRunId(store: Pick<Store, "settings" | "runs" | "runOfOrigi
     }
     throw runExists(runId);
   }
-  const letGo = async (): Promise<void> => void (await store.settings.removeIf(key, mine).catch(() => false));
+  const cancelKey = START_CANCELLED + runId;
+  const cancelled = async (): Promise<boolean> => {
+    const mark = await store.settings.get(cancelKey).catch(() => undefined);
+    return isObject(mark) && mark.token === mine.token;
+  };
+  const letGo = async (): Promise<void> => {
+    await store.settings.removeIf(key, mine).catch(() => false);
+    await store.settings.removeIf(cancelKey, { token: mine.token }).catch(() => false);
+  };
+  const removals: Promise<void>[] = [];
   try {
     const row = await refusedStart(store, runId, origin);
     if (row) { await letGo(); return { row }; }
@@ -1086,9 +1118,57 @@ async function reserveRunId(store: Pick<Store, "settings" | "runs" | "runOfOrigi
     // Let go once the start ends with its run made, or with none made; kept (until it is stale) while that is unknown, so
     // no other start prepares under an id whose run may yet be there.
     release: async () => {
-      if (await store.runs.get(runId).then(() => true, () => false)) await letGo();
+      const settle = async (): Promise<void> => {
+        if (await store.runs.get(runId).then(() => true, () => false)) await letGo();
+      };
+      if (removals.length) void Promise.allSettled(removals).then(settle).catch(() => undefined);
+      else await settle();
     },
+    cancelled,
+    settling: (removal) => void removals.push(removal),
   };
+}
+
+/** `deps` with a start's copy of its files (uploads-archil.ts place) stopped, and no run made, once its id is cancelled
+ *  (`reserved`, reserveRunId) or its request may start none any more (`still`, StartOptions). Both are read every
+ *  CANCEL_READ_MS while the copy runs and once more after it, before the run is written. */
+function copyingWith<D extends Pick<StartDeps, "files">>(deps: D, reserved: ReservedRunId | undefined, still: StartOptions["still"]): D {
+  const { files } = deps;
+  if (!files?.place || (!reserved && !still)) return deps;
+  const place = async (runId: string, agentId: string, launch: RunLaunch) => {
+    const stop = new AbortController();
+    const read = async (): Promise<void> => {
+      const refusal = still?.() ?? ((await reserved?.cancelled()) ? new ApiError("agent_not_runnable", "This run was cancelled while its files were being copied, so it was not started.") : undefined);
+      if (refusal && !stop.signal.aborted) stop.abort(refusal);
+    };
+    const timer = setInterval(() => void read(), CANCEL_READ_MS);
+    try {
+      const placed = await files.place!(runId, agentId, launch, { signal: stop.signal, ...(reserved ? { settling: reserved.settling } : {}) });
+      await read();
+      if (placed && stop.signal.aborted) {
+        await placed.undo().catch(() => undefined);
+        throw stop.signal.reason;
+      }
+      return placed;
+    } finally {
+      clearInterval(timer);
+    }
+  };
+  return { ...deps, files: { hold: files.hold, release: files.release, place } };
+}
+
+/** A cancel of run id `runId`, which has no run: when a start of a run in `workspace` (undefined: an unscoped request, any)
+ *  holds the id, it is told to stop copying its files, and makes no run. Answers whether one was told. The cancel
+ *  itself is answered as before: there is no run. */
+export async function cancelStart(store: Pick<Store, "settings">, runId: string, workspace: string | undefined): Promise<boolean> {
+  const saved = await store.settings.get(RUN_ID_RESERVED + runId);
+  if (!isReservation(saved) || (workspace !== undefined && saved.workspace !== workspace)) return false;
+  const mark = { token: saved.token };
+  await store.settings.put(START_CANCELLED + runId, mark);
+  // The start ended meanwhile: nothing reads the mark, or removes it.
+  const now = await store.settings.get(RUN_ID_RESERVED + runId);
+  if (!isReservation(now) || now.token !== saved.token) await store.settings.removeIf(START_CANCELLED + runId, mark);
+  return true;
 }
 
 /** Starts a run of `entry`'s agent from a create body, as POST /agents/{id}/runs starts it: every check the old start made
@@ -1182,7 +1262,7 @@ async function liveOfCli(store: Store, runId: string, cli: string): Promise<Star
   return { ...live, existing: true };
 }
 
-export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, learningNeedsCap, fetchGroup, browserSends, serverToken }: StartOptions = {}): Promise<StartedRun> {
+export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, learningNeedsCap, fetchGroup, browserSends, serverToken, still }: StartOptions = {}): Promise<StartedRun> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
     if (origin) {
@@ -1225,7 +1305,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
-  const reserved = deps.callerRunId ? await reserveRunId(store, runId, origin) : undefined;
+  const reserved = deps.callerRunId ? await reserveRunId(store, runId, entry.agent.id, origin) : undefined;
   if (reserved && "row" in reserved) return reserved.row;
   // A run that asks to learn is named among its agent's that did, whose newest that is there its agent-level reads take
   // the settings of (agent-run-learning.ts), BEFORE it is made: its own settings key, no other start's read or written,
@@ -1245,7 +1325,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   const paneMax = paneMaxOf(deps.planeEnv());
   try {
     const labels = labelsOf(body.labels);
-    return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}), ...(launch.pane ? { pane: { ...(launch.paneName ? { name: launch.paneName } : {}), max: paneMax } } : {}), ...(fetchGroup !== undefined ? { fetchGroup } : {}) }, { body: launchBody(launch), ...(sealed ? { sealed: sealed(runId, launch, target) } : {}) }));
+    return await withHeldFiles(store, copyingWith(deps, reserved, still), runId, entry.agent.id, revision, launch, (launch) => store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}), ...(launch.pane ? { pane: { ...(launch.paneName ? { name: launch.paneName } : {}), max: paneMax } } : {}), ...(fetchGroup !== undefined ? { fetchGroup } : {}) }, { body: launchBody(launch), ...(sealed ? { sealed: sealed(runId, launch, target) } : {}) }));
   } catch (error) {
     // A used origin key never makes a second run: the store refuses it (StoreConstraint) and writes nothing, so an
     // origin retry lands here too. Its name is taken back only when no run of this id was made (an answer lost after its
@@ -1428,7 +1508,7 @@ const bodyConflict = ({ source, kind, id, version }: InlineAgent["external"]): A
  *  agent already mapped to the reference is the run's (its id, its learning), so a run of a later version learns from the
  *  earlier ones. A different definition under a version already run is 409 external_body_conflict, nothing written; under
  *  `origin`, a key that already started a run gets that run, as startRun's. */
-export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, options: Pick<StartOptions, "origin" | "sealed" | "keys" | "fetchGroup" | "browserSends" | "agentless" | "workspace"> = {}): Promise<RunRow> {
+export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, options: Pick<StartOptions, "origin" | "sealed" | "keys" | "fetchGroup" | "browserSends" | "agentless" | "workspace" | "still"> = {}): Promise<RunRow> {
   const ref = externalKey(inline.external);
   // A reference's first starts that overlap, on any server of the store, share one agent id: each prepares its launch, and
   // in Mode 2 places its files (uploads-archil.ts place), under the id the agent is written with, whichever start's
@@ -1463,7 +1543,7 @@ export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "a
 /** The setting that holds the agent id the first starts of reference `ref` in `workspace` share (startInline). */
 export const firstAgentKey = (ref: string, workspace: string | null | undefined): string => `inline.agent.${createHash("sha256").update(JSON.stringify([ref, workspace ?? null])).digest("hex")}`;
 
-async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, { origin, sealed, keys, ownModelKey, fetchGroup, browserSends, agentless, workspace }: Pick<StartOptions, "origin" | "sealed" | "keys" | "ownModelKey" | "fetchGroup" | "browserSends" | "agentless" | "workspace">, firstId: () => Promise<string | undefined>): Promise<RunRow> {
+async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, { origin, sealed, keys, ownModelKey, fetchGroup, browserSends, agentless, workspace, still }: Pick<StartOptions, "origin" | "sealed" | "keys" | "ownModelKey" | "fetchGroup" | "browserSends" | "agentless" | "workspace" | "still">, firstId: () => Promise<string | undefined>): Promise<RunRow> {
   const { external, revision, stored: storedRevision } = inline;
   const ref = externalKey(external);
   // A version's body never changes here: a different one is refused before anything else is read or written.
@@ -1496,11 +1576,11 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
   const target = keyTargetOf(launch, storedRevision ?? revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
-  const reserved = deps.callerRunId ? await reserveRunId(store, runId, origin) : undefined;
+  const reserved = deps.callerRunId ? await reserveRunId(store, runId, entry.agent.id, origin) : undefined;
   if (reserved && "row" in reserved) return reserved.row;
   const labels = labelsOf(body.labels);
   try {
-    return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => store.runs.createInline({
+    return await withHeldFiles(store, copyingWith(deps, reserved, still), runId, entry.agent.id, revision, launch, (launch) => store.runs.createInline({
       agent: { id: entry.agent.id, name: inline.name, description: inline.description, ref, ...(agentWorkspace !== undefined ? { workspace: agentWorkspace } : {}) },
       revision: { id: revision.id, version: external.version, kind: revision.kind, body: revision.body, skills: revision.skills, ...(revision.note !== undefined ? { note: revision.note } : {}), ...(revision.mcpPin !== undefined ? { mcpPin: revision.mcpPin } : {}), ...(revision.monidPin !== undefined ? { monidPin: revision.monidPin } : {}) },
       run: { id: runId, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(fetchGroup !== undefined ? { fetchGroup } : {}), ...(workspace !== undefined ? { workspace } : {}) },

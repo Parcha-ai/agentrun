@@ -951,7 +951,8 @@ longest its event loop was held that minute), a log record too where logs are se
 Each run's way from its create to its first model answer is said step by step, one line per awaited step as it ends:
 `event=step run=<run id> step=<dotted name> ms=<its length>`, so the step began `ms` before `at` (a point is `ms=0`). The
 server says `run.create` and `run.queued` (and, before them, for a Mode 2 start with files, `run.files.disk`,
-`run.files.ready` and `run.files.copy`, its `count` of files and the longest one `waited` for a copy slot, in ms); the
+`run.files.ready` and `run.files.copy`, its `count` of files, their `bytes` and the longest one `waited` for a copy slot,
+in ms; a refused one ends on `run.files.refused`, with `why`, the step it was `in` and how many files were `copied`); the
 runner `runner.*`, `claim.*` and `child.spawn`; the run's process `child.*` (its imports, `child.import`, and its spec's reads); its computer `computer.*`, the vendor's own create steps as
 `computer.vendor.<step>`; and its loop `loop.*`, through `loop.model.first_token` and `loop.model.response`. A line
 carries only run ids, step names, vendor labels, counts and ms, and is said with `AGENTRUN_TELEMETRY=0` too.
@@ -7315,11 +7316,13 @@ in the background, that names every file the index doesn't (those of an older se
 first; until it ends, a list reads its own files' records and those of the files the pass found unnamed, so after a
 restart on a disk whose files are all named it reads only its own. Later lists use the index. When a run is started with `file_ids`, the server copies each file into the run's folder on its disk, at
 `work/inputs/<path>` (the launch's `archil_disk`, else its agent's, made first when the agent has none), before the run
-is queued, for at most 45 s. The server copies 2 files at a time across all the runs it is starting, because Archil
+is queued, for at most 65 s. The server copies 2 files at a time across all the runs it is starting, because Archil
 resets a connection carrying more large writes at once; 20 files of 10 MiB took 11 to 14 s. A copy that fails or takes
-longer refuses the start with
-`424 upstream_failed` ("The run's files could not be copied into its folder on Archil, so it was not started: ..."). No
-run is made and what was copied is removed. The run's claim then finds its files in place and reads no upload. Files
+longer refuses the start with `424 upstream_failed`; one that took too long says how many files and how much it was. No
+run is made and what was copied is removed. While the copy runs, a cancel of the run's id (one the create named in
+`run_id`) stops it: the create is refused with `409 agent_not_runnable`, and the cancel is `404`, since there is no run.
+It stops too when the API key that sent the create is revoked (`401`), and when a caller that sent no `Idempotency-Key`
+hangs up; one that sent a key finds its run by sending the create again under it. The run's claim then finds its files in place and reads no upload. Files
 uploaded while Archil was off stay in `DIR/files/` and are not seen while it is on, and the other way round.
 
 In Mode 2, an uploaded file that no run names is deleted once it is older than `AGENTRUN_UPLOAD_RETENTION` (default

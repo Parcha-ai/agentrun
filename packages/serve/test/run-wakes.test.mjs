@@ -30,9 +30,9 @@ async function set(api, body) {
   assert.equal(made.status, 201, JSON.stringify(made.body));
   return made.body.id;
 }
-/** The messages run `id` was given, once it has completed holding `n` of them. */
-async function messages(api, id, n) {
-  const { rows } = await follow(api, id, ["completed"], { done: (all) => all.filter(isMessageRow).length >= n });
+/** The messages run `id` was given, once it has completed holding `n` of them, within `deadlineMs` (follow's own when none is given). */
+async function messages(api, id, n, deadlineMs) {
+  const { rows } = await follow(api, id, ["completed"], { ...(deadlineMs ? { deadlineMs } : {}), done: (all) => all.filter(isMessageRow).length >= n });
   return rows.filter(isMessageRow).map((row) => row.text ?? row.summary);
 }
 
@@ -72,7 +72,8 @@ test("a server killed before the time and again once it has fired still wakes th
   assert.deepEqual([sent.status, sent.run_id], ["sent", run], JSON.stringify(sent));
   await killed(second.child);
   const third = await processOn(t, data);
-  const got = await messages(third.api, run, 2);
+  // Killed with the woken turn claimed, the second server holds that claim until it runs out (30 s): only then is it taken again.
+  const got = await messages(third.api, run, 2, 120_000);
   assert.equal(got.length, 2, JSON.stringify(got));
   await sleep(1_500);
   assert.equal((await firings(third.api, id, 1)).length, 1);

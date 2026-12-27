@@ -125,7 +125,7 @@ describe("a conversation that outgrows its window", { concurrency: 3 }, () => {
         const end = await s.ask(QUESTION);
         assert.equal(end.status, "failed", JSON.stringify(end));
         assert.match(end.error, words);
-        assert.match(end.error, /, so the run ends here\.$/, "a failed run takes no next message, so none is promised");
+        assert.match(end.error, /, so the turn ends here\.$/, "the turn is what ends: a queued message still runs");
         assert.ok(w.seen.at(-1).summary, "nothing is asked over it");
         assert.equal(summaries(w).length, 1);
         assert.equal(w.said.join(""), "");
@@ -138,6 +138,37 @@ describe("a conversation that outgrows its window", { concurrency: 3 }, () => {
       }
     });
   }
+
+  test("a message sent while the summary is written runs after the turn that ends on it", { skip, timeout: 60_000 }, async () => {
+    let asked, release;
+    const atSummary = new Promise((resolve) => { asked = resolve; });
+    const queued = new Promise((resolve) => { release = resolve; });
+    const w = world({ reads: 9, onSummary: (n, _init, say) => {
+      if (n > 1) return undefined;
+      asked();
+      return queued.then(() => say({ text: "" }));
+    } });
+    const s = await w.open();
+    try {
+      await s.send(QUESTION);
+      await atSummary;
+      const first = s.end();
+      // The session holds it until the turn in flight ends.
+      const sent = s.send(FOLLOW_UP);
+      w.answerNow = true;
+      release();
+      const end = await first;
+      assert.equal(end.status, "failed", JSON.stringify(end));
+      assert.match(end.error, /back empty, so the turn ends here\.$/);
+      await sent;
+      const next = await s.end();
+      assert.equal(next.status, "completed", JSON.stringify(next));
+      assert.equal(w.said.join(""), "SECOND-ANSWER");
+      assert.ok(w.seen.at(-1).followUp, "the model reads the waiting message");
+    } finally {
+      await s.close();
+    }
+  });
 
   test("a person's stop while the summary is written, in a session that stays open: the next message reads the whole conversation again, with one answer", { skip, timeout: 60_000 }, async () => {
     let asked;
