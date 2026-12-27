@@ -517,6 +517,8 @@ export interface PhoneProviderOptions {
 	sleep?: (ms: number) => Promise<void>;
 	/** A signal that fires after ms, which bounds a request; default AbortSignal.timeout. Tests give one they fire. */
 	timeout?: (ms: number) => AbortSignal;
+	/** When a phone that owes an answer and sends nothing counts as silent (watched); default PHONE_SILENCE. */
+	silence?: Silence;
 	/** The version phoned's hello must report; default the provider's own. Only the conformance drift case sets another. */
 	daemonVersion?: string;
 	/** phoned, the phone's driver, as its jar (npm run build:phoned); default this package's dist/phoned.jar. */
@@ -532,6 +534,11 @@ export interface PhoneProviderOptions {
 	 *  reads (ADB_ENV_NAMES), the only environment an adb this provider runs starts with. */
 	env?: Readonly<Record<string, string | undefined>>;
 }
+
+/** How long a phone may owe an answer and send nothing before it is pinged once, and how long that ping may take. */
+export type Silence = { readonly afterMs: number; readonly pingMs: number };
+/** phoned answers a ping while other calls run, so a long command is never silence. The ping's time is a slow phone's. */
+const PHONE_SILENCE: Silence = { afterMs: 15_000, pingMs: 15_000 };
 
 /** An APK the provider installs: its file's absolute path, and the sha256 of its bytes (64 lowercase hex digits). */
 export type PinnedApk = { readonly path: string; readonly sha256: string };
@@ -560,6 +567,32 @@ export const conformance = () => import("./conformance/phone-harness.js");
 
 const show = (value: unknown) => JSON.stringify(value) ?? String(value);
 const decoder = new TextDecoder();
+
+/** The way to a phone over adb: its endpoint and the code that unlocks it. */
+interface AdbLink {
+	readonly host: string;
+	readonly port: number;
+	readonly code: string;
+}
+
+/**
+ * `adb` as a link, in the vendor's shapes alone (OpenAPI SessionAdb): a DNS name, a port, and a code ph_ and base32
+ * letters. undefined for anything outside these characters, which never reaches adb.
+ */
+function linkOf(adb: { host?: unknown; port?: unknown; code?: unknown } | null | undefined): AdbLink | undefined {
+	const { host, port, code } = adb ?? {};
+	if (typeof host !== "string" || !/^[A-Za-z0-9.:-]+$/.test(host) || typeof port !== "number" || !Number.isSafeInteger(port) || typeof code !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(code)) return undefined;
+	return { host, port, code };
+}
+
+/** A connect the way to a phone turned away, and how. */
+const refusedBy = (refusal: "connection" | "device" | "locked", message: string): Result<never> => ({ ok: false, error: { code: "vendor", vendor: "phone-harness", message, refusal } });
+
+/**
+ * What tells one phone from another, and from itself started again: the boot id of the kernel it runs on, where it may
+ * read it, and when its first program started, in ticks since that boot.
+ */
+const PHONE_MARK = `shell:echo "mark $(cat /proc/sys/kernel/random/boot_id 2>/dev/null):$(cut -d ' ' -f 22 /proc/1/stat)"`;
 
 interface Session {
 	id: string;
@@ -592,6 +625,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	readonly #pollMs: number;
 	readonly #now: () => number;
 	readonly #sleep: (ms: number) => Promise<void>;
+	readonly #silence: Silence;
 	readonly #requestMs: number;
 	readonly #timeout: (ms: number) => AbortSignal;
 	readonly #daemonVersion: string;
@@ -614,6 +648,17 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	readonly #lastPhoned = new Map<string, PhonedProcess>();
 	readonly #phonedPath: string;
 	readonly #apks: readonly PinnedApk[];
+	/**
+	 * What each phone read of itself at its first connect (PHONE_MARK), and the host it was reached at, by session id: a
+	 * later connect that reads another is of another phone, or of one that started again, and nothing is sent to it.
+	 */
+	readonly #marks = new Map<string, { readonly mark: string; readonly host: string }>();
+	/** The adb link renewLine was given, by session id: a connect after it takes that one alone. undefined: it got none. */
+	readonly #renewed = new Map<string, AdbLink | undefined>();
+	/** The endpoints whose connection went silent (watched): the adb server may still list its transport as a device. */
+	readonly #silent = new Set<string>();
+	/** The phones whose DELETE has begun: none of them gets a new way in. */
+	readonly #ending = new Set<string>();
 	/** Each file the provider puts on its phones (phoned's jar, the APKs), read once: its bytes' sha256 names it there. */
 	readonly #files = new Map<string, Promise<Result<PhoneFile>>>();
 
@@ -644,6 +689,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		this.#requestMs = options.requestMs ?? DEFAULT_REQUEST_MS;
 		if (!(Number.isSafeInteger(this.#requestMs) && this.#requestMs > 0)) throw new Error(`requestMs ${show(options.requestMs)} is not a whole number of milliseconds above 0`);
 		this.#timeout = options.timeout ?? ((ms) => AbortSignal.timeout(ms));
+		this.#silence = options.silence ?? PHONE_SILENCE;
 		this.#daemonVersion = options.daemonVersion ?? VERSION;
 		this.#rest = this.#client();
 	}
@@ -758,6 +804,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	 * a 404. Until then its entry stays, marked released, and a second release of it answers ok.
 	 */
 	async #end(id: string): Promise<Result<void>> {
+		this.#ending.add(id);
 		const ended = await this.#api("DELETE", `/sessions/${encodeURIComponent(id)}`);
 		if (!ended.ok && ended.error.code !== "not_found") return ended;
 		let was: PhoneLedgerEntry | undefined;
@@ -773,6 +820,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			}
 		} else if (this.#ledger.atomic) was = await this.#ledger.get(id);
 		if (was || !this.#ledger.atomic) await this.#ledger.move({ kind: "forget", id, ...(was && { was }) });
+		for (const kept of [this.#marks, this.#renewed, this.#ending]) kept.delete(id);
 		return ok(undefined);
 	}
 
@@ -1250,18 +1298,16 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		const session = await this.#session(ref.id);
 		if (!session.ok) return session;
 		if (session.value.state !== "ready") return notReady(ref.id, session.value.state);
-		let link = session.value.adb;
-		if (!(link?.host && link.port && link.code)) {
+		let given = this.#renewed.get(ref.id) ?? session.value.adb;
+		// A phone whose adb renewLine closed is never opened again from here: once is all it does.
+		if (!(given?.host && given.port && given.code) && !this.#renewed.has(ref.id)) {
 			const asked = await this.#api("POST", `/sessions/${encodeURIComponent(ref.id)}/adb`);
 			if (!asked.ok) return asked;
-			link = asked.value.json as Session["adb"];
+			given = asked.value.json as Session["adb"];
 		}
-		const { host, port, code } = link ?? {};
-		// The vendor's shapes (OpenAPI SessionAdb): a DNS name, a port, and a code ph_ and base32 letters. Anything outside
-		// these characters is refused rather than passed to adb.
-		if (typeof host !== "string" || !/^[A-Za-z0-9.:-]+$/.test(host) || !Number.isSafeInteger(port) || typeof code !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(code)) {
-			return vendorFail("phone-harness",`the phone harness gave ${ref.id} no adb link this provider can use (a host, a port and an unlock code)`);
-		}
+		const link = linkOf(given);
+		if (link === undefined) return vendorFail("phone-harness",`the phone harness gave ${ref.id} no adb link this provider can use (a host, a port and an unlock code)`);
+		const { host, port, code } = link;
 		// The endpoint and the code never reach an argv: the endpoint goes to the adb server over its socket, the unlock as
 		// a shell service on a socket the server bound to the phone, and every spawned adb names the phone by its transport id.
 		const endpoint = `${host}:${port}`;
@@ -1312,21 +1358,22 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		let said = connected.value.trim();
 		// adb's answer names the endpoint, so none of it is passed on: the error is the provider's own words.
 		const reached = (words: string) => words.includes("connected") && !/cannot|failed|unable/i.test(words);
-		if (!reached(said)) {
-			return letGo(vendorFail("phone-harness",`adb could not reach the phone of ${ref.id}: the adb server could not connect to its adb endpoint`));
-		}
+		const unreached = () => letGo(refusedBy("connection", `adb could not reach the phone of ${ref.id}: the adb server could not connect to its adb endpoint`));
+		if (!reached(said)) return unreached();
 		let transport = await this.#transportOf(endpoint);
-		if (transport.ok && !("id" in transport.value) && said.startsWith("already")) {
+		const silent = this.#silent.delete(endpoint);
+		if (transport.ok && (silent || !("id" in transport.value)) && said.startsWith("already")) {
 			// The adb server kept a transport whose connection died: it answers "already connected" and never lists it as a
 			// device again. No holder can use it, so it is dropped and made anew, once.
 			await server(`host:disconnect:${endpoint}`);
 			connected = await server(`host:connect:${endpoint}`);
 			if (!connected.ok) return letGo(connected);
 			said = connected.value.trim();
-			if (reached(said)) transport = await this.#transportOf(endpoint);
+			if (!reached(said)) return unreached();
+			transport = await this.#transportOf(endpoint);
 		}
 		if (!transport.ok) return letGo(transport);
-		if (!("id" in transport.value)) return letGo(vendorFail("phone-harness", `adb connected to the phone, and the adb server still lists it as ${transport.value.listed}, not a device`));
+		if (!("id" in transport.value)) return letGo(refusedBy("device", `adb connected to the phone, and the adb server still lists it as ${transport.value.listed}, not a device`));
 		const { id } = transport.value;
 		const adb: AdbRun = (args, { timeoutMs = ADB_TIMEOUT_MS, signal } = {}) => this.#adb.run(["-t", id, ...args], { timeoutMs, ...(signal ? { signal } : {}) });
 		// Ask first: the vendor's lock is per TCP connection, so a transport another connection unlocked answers at once,
@@ -1346,9 +1393,17 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			if (!probe.value.stdout.toString("utf8").includes("ph-ok")) {
 				// The vendor's answer ("wrong code") may echo the code, more than once, or an endpoint: all are taken out.
 				const words = redactWords(unlocked.value.trim().split("\n")[0].replaceAll(code, "[code]"));
-				return letGo(vendorFail("phone-harness",/\bunlocked\b/.test(unlocked.value) ? `the phone of ${ref.id} stayed locked after its unlock code` : `the phone of ${ref.id} refused its unlock code: ${words}`));
+				return letGo(refusedBy("locked",/\bunlocked\b/.test(unlocked.value) ? `the phone of ${ref.id} stayed locked after its unlock code` : `the phone of ${ref.id} refused its unlock code: ${words}`));
 			}
 		}
+		// Before anything is put or started there: a port is another phone's once its session ends.
+		const read = await onPhone(PHONE_MARK, id);
+		const mark = read.ok ? /^mark (\S*:\d+)\s*$/.exec(read.value)?.[1] : undefined;
+		const first = this.#marks.get(ref.id);
+		if (first === undefined) {
+			if (mark !== undefined) this.#marks.set(ref.id, { mark, host });
+		} else if (mark === undefined) return letGo(vendorFail("phone-harness", "the phone does not say whether it is the one this connection was to"));
+		else if (mark !== first.mark) return letGo({ ok: false, error: { code: "vendor", vendor: "phone-harness", message: "the phone is not the one this connection was to, or it started again", standing: "failed" } });
 		let started = this.#daemons.get(endpoint);
 		if (started === undefined) {
 			const starting: Promise<Result<Phoned>> = this.#startPhoned(endpoint, id, adb, onPhone, () => {
@@ -1372,6 +1427,42 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		if (problem) return letGo(fail("refused", `hello: phoned ${problem}`));
 		const client = new PhoneClient(daemon.value.client, release);
 		return ok({ client, hello, close: () => client.closed(), endedBy: daemon.value.endedBy });
+	}
+
+	/**
+	 * DELETE and then POST of the phone's adb access, the vendor's own way to turn it off and on again (docs,
+	 * guides/connect-adb): the session goes on, and every connection to it ends. Its errors are in fixed words, since the
+	 * API's name the session.
+	 */
+	async renewLine(ref: ComputerRef, context: CallContext = {}): Promise<Result<void>> {
+		return ledgerSafe(async () => {
+			const { signal } = context;
+			const over = async () => signal?.aborted === true || this.#ending.has(ref.id) || (await this.#ledger.get(ref.id))?.released !== undefined;
+			const known = this.#marks.get(ref.id);
+			if (known === undefined) return fail("refused", "the phone never said which one it is, so it gets no new way in");
+			if ((await this.#ledger.get(ref.id)) === undefined || (await over())) return fail("aborted", "the phone is let go");
+			const session = await this.#session(ref.id, signal);
+			if (!session.ok) return session;
+			if (session.value.state !== "ready") return notReady(ref.id, session.value.state);
+			if (await over()) return fail("aborted", "the phone is let go");
+			const path = `/sessions/${encodeURIComponent(ref.id)}/adb`;
+			const off = await this.#api("DELETE", path, signal ? { signal } : {});
+			// Not known to be off: what the session still says of it is all there is, and no POST may follow.
+			if (!off.ok) {
+				if (off.uncertain || off.error.code === "aborted") this.#renewed.set(ref.id, undefined);
+				return failAs(off.error, "the phone harness did not turn the phone's adb off");
+			}
+			this.#renewed.set(ref.id, undefined);
+			if (await over()) return fail("aborted", "the phone is let go");
+			const on = await this.#api("POST", path, signal ? { signal } : {});
+			const none = (why: string): Result<never> => ({ ok: false, error: { code: "vendor", vendor: "phone-harness", message: `the phone's adb is off, and ${why}`, standing: "failed" } });
+			if (!on.ok) return none("the phone harness did not turn it on again");
+			const given = on.value.json as (Session["adb"] & { enabled?: unknown; transport?: unknown }) | undefined;
+			const link = linkOf(given);
+			if (link === undefined || given?.enabled !== true || given.transport !== "adb" || link.host !== known.host) return none("what the phone harness gave for it is no adb link of this phone");
+			this.#renewed.set(ref.id, link);
+			return ok(undefined);
+		});
 	}
 
 	/** A file the provider puts on its phones, and its sha256, read once; not_found in the words missing gives. */
@@ -1476,10 +1567,12 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		const socket = stream.value;
 		let closing = false;
 		let broke: "connection" | "program" | undefined;
+		let hush = () => {};
 		socket.once("close", () => {
+			hush();
 			ended();
 			// Read at once, before a next connect may replace the transport: a phone still listed as a device ended phoned.
-			if (closing) return;
+			if (closing || broke !== undefined) return;
 			void this.#adb.server("host:devices-l", { timeoutMs: ADB_TIMEOUT_MS }).then((listed) => {
 				if (!listed.ok) return;
 				const rows = listed.value.split("\n").map((line) => line.trim().split(/\s+/));
@@ -1510,6 +1603,12 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			const why = read.ok ? `it read ${show(redactWords(said.split("\n")[0] ?? ""))}` : redactWords(read.error.message);
 			return vendorFail("phone-harness", `phoned said hello, and its process id could not be read back from the phone (${why}): without it the next phoned could start before this one lets go of the phone's accessibility`);
 		}
+		hush = watched(client, this.#silence, () => {
+			broke = "connection";
+			this.#silent.add(endpoint);
+			ended();
+			client.close();
+		});
 		return ok({ client, hello: hello.value, end, endedBy: () => broke });
 	}
 
@@ -1542,6 +1641,37 @@ interface PhoneFile {
 
 /** A shell service on the phone by its transport id, as the adb server's socket runs it: its output, whole. */
 type OnPhone = (service: string, id: string) => Promise<Result<string>>;
+
+/**
+ * Looks after one phoned's connection for as long as calls wait on it: a line that dies without a word leaves them
+ * waiting for ever. A stretch in which nothing came is answered with one ping, whatever the number of calls, and one
+ * that brings nothing either is told as `silent`, once. The ping is no use of the phone: it goes to phoned alone, past
+ * the client that says when the phone last answered. Returns what ends the watch.
+ */
+function watched(client: DaemonClient, { afterMs, pingMs }: Silence, silent: () => void): () => void {
+	let heard = client.heard;
+	let since: number | undefined;
+	let asking = false;
+	const looks = setInterval(() => {
+		if (asking) return;
+		if (client.waiting === 0 || client.heard !== heard) {
+			heard = client.heard;
+			since = undefined;
+		}
+		if (client.waiting === 0) return;
+		since ??= performance.now();
+		if (performance.now() - since < afterMs) return;
+		asking = true;
+		void client.call("ping", {}, { signal: AbortSignal.timeout(pingMs) }).then(() => {
+			asking = false;
+			if (client.heard !== heard) return;
+			clearInterval(looks);
+			silent();
+		});
+	}, Math.ceil(afterMs / 3));
+	looks.unref();
+	return () => clearInterval(looks);
+}
 
 /** phoned on one phone: its connection, its hello, and how to end it (closing its stdin, which ends it). */
 interface Phoned {

@@ -812,25 +812,26 @@ test("connect unlocks the phone, pushes phoned to it, starts it over exec: and a
 	// socket the server bound to the phone (the fake's record keeps the code out); every spawned adb names the phone by
 	// its transport id.
 	const endpoint = `${ADB_HOST}:${22220 + 1}`;
-	// connect asks first (shell:echo ph-ok), unlocks only a transport that answers locked, then probes; then phoned: the
-	// phone lacks its jar, so it is pushed beside its name, checked, moved there, and started; its pid and start time,
+	// connect asks first (shell:echo ph-ok), unlocks only a transport that answers locked, then probes, and reads which
+	// phone it is; then phoned: the phone lacks its jar, so it is pushed beside its name, checked, moved there, and started; its pid and start time,
 	// which sh wrote to a file of this start's own before app_process took its place, are read back after hello, for the
 	// next start's wait.
 	const calls = fake.serverCalls();
-	assert.deepEqual(calls.slice(0, 7), [
+	assert.deepEqual(calls.slice(0, 8), [
 		`host:connect:${endpoint}`,
 		"host:devices-l",
 		"host:transport-id:1 shell:echo ph-ok",
 		"host:transport-id:1 shell:unlock [code]",
+		`host:transport-id:1 shell:echo "mark $(cat /proc/sys/kernel/random/boot_id 2>/dev/null):$(cut -d ' ' -f 22 /proc/1/stat)"`,
 		`host:transport-id:1 shell:sha256sum ${REMOTE} 2>/dev/null`,
 		`host:transport-id:1 shell:sha256sum ${REMOTE}.part`,
 		`host:transport-id:1 shell:mv ${REMOTE}.part ${REMOTE} && echo moved`,
 	]);
 	const base = REMOTE.replace(/\.jar$/, "");
-	const started = new RegExp(`^host:transport-id:1 exec:s=\\$\\(cat /proc/\\$\\$/stat\\); s=\\$\\{s##\\*"\\) "\\}; set -- \\$s; echo \\$\\$ \\$\\{20\\} >(${base}-[0-9a-f]{8}\\.pid); CLASSPATH=${REMOTE} exec app_process / ai\\.agentrun\\.phoned\\.android\\.Main 2>${base}\\.log$`).exec(calls[7]);
-	assert.ok(started, calls[7]);
-	assert.match(calls[7].slice("host:transport-id:1 ".length), PHONED_SERVICE);
-	assert.equal(calls[8], `host:transport-id:1 shell:cat ${started[1]} && rm -f ${started[1]}`);
+	const started = new RegExp(`^host:transport-id:1 exec:s=\\$\\(cat /proc/\\$\\$/stat\\); s=\\$\\{s##\\*"\\) "\\}; set -- \\$s; echo \\$\\$ \\$\\{20\\} >(${base}-[0-9a-f]{8}\\.pid); CLASSPATH=${REMOTE} exec app_process / ai\\.agentrun\\.phoned\\.android\\.Main 2>${base}\\.log$`).exec(calls[8]);
+	assert.ok(started, calls[8]);
+	assert.match(calls[8].slice("host:transport-id:1 ".length), PHONED_SERVICE);
+	assert.equal(calls[9], `host:transport-id:1 shell:cat ${started[1]} && rm -f ${started[1]}`);
 	assert.equal(fake.phone.text.size, 0, "and the pid file is gone from the phone");
 	assert.deepEqual(fake.adbCalls(), [
 		["-t", "1", "shell", "echo ph-ok"],
@@ -1118,6 +1119,162 @@ test("a connection to the phone that dies under the adb server is made anew by t
 	await second.value.close();
 	assert.equal(fake.phone.connected.size, 0);
 	assert.deepEqual(fake.running(), []);
+});
+
+/** A phone connected to once, whose line then died and whose endpoint takes no connection any more. */
+async function refusing(options) {
+	const { provider, fake } = await setup(options);
+	const { value: ref } = await provider.create(SPEC, req());
+	const first = (await provider.connect(ref)).value;
+	const [endpoint] = fake.phone.connected;
+	fake.dropConnection(endpoint);
+	fake.phone.refusing = true;
+	await new Promise((resolve) => setImmediate(resolve));
+	// A ready session carries its adb access (OpenAPI Session), as the POST gives it.
+	fake.sessions.get(ref.id).adb = { host: ADB_HOST, port: Number(endpoint.split(":")[1]), code: ADB_CODE };
+	const from = fake.requests().length;
+	const adbAsked = () => fake.requests().slice(from).filter((one) => one.path.endsWith("/adb")).map((one) => one.method);
+	return { provider, fake, ref, first, adbAsked, session: fake.sessions.get(ref.id) };
+}
+
+test("a phone whose endpoint refuses gets a new way in: its adb is turned off and on once, the next connect takes the new code, and it is the same phone and session", async () => {
+	const { provider, fake, ref, first, adbAsked } = await refusing();
+	const refused = await provider.connect(ref);
+	assert.deepEqual([refused.error.code, refused.error.refusal, refused.error.standing], ["vendor", "connection", undefined]);
+	assert.deepEqual(adbAsked(), [], "a refused connect turns nothing off");
+	assert.deepEqual(await provider.renewLine(ref), { ok: true, value: undefined });
+	assert.deepEqual(adbAsked(), ["DELETE", "POST"]);
+	const again = await provider.connect(ref);
+	assert.equal(again.ok, true, JSON.stringify(again));
+	assert.deepEqual(await again.value.client.call("ping", {}), { ok: true, value: {} });
+	assert.deepEqual([fake.sessions.size, fake.requests().filter((one) => one.method === "POST" && one.path === "/sessions").length], [1, 1], "no second phone");
+	await first.close();
+	await again.value.close();
+});
+
+test("after a new way in, a phone that reads as another or started again is lost and gets nothing sent; one that does not say is asked again", async () => {
+	const { provider, fake, ref } = await refusing();
+	assert.equal((await provider.renewLine(ref)).ok, true);
+	const mark = fake.phone.mark;
+	const started = fake.phone.phoned.length;
+	fake.phone.mark = "mark 5b1c:9911";
+	const other = await provider.connect(ref);
+	assert.deepEqual([other.error.code, other.error.standing], ["vendor", "failed"]);
+	fake.phone.mark = "mark :";
+	const silent = await provider.connect(ref);
+	assert.deepEqual([silent.error.code, silent.error.standing], ["vendor", undefined]);
+	assert.equal(fake.phone.phoned.length, started, "phoned started on neither");
+	fake.phone.mark = mark;
+	assert.equal((await provider.connect(ref)).ok, true);
+});
+
+test("a phone that is let go, or never said which one it is, gets no new way in; a release between off and on wins", async () => {
+	const unread = await setup();
+	unread.fake.phone.mark = "mark :";
+	const { value: one } = await unread.provider.create(SPEC, req());
+	assert.equal((await unread.provider.connect(one)).ok, true);
+	assert.equal((await unread.provider.renewLine(one)).error.code, "refused");
+	assert.deepEqual(unread.fake.requests().filter((asked) => asked.method === "DELETE"), [], "nothing is turned off");
+	const { provider, ref, adbAsked, session } = await refusing();
+	let revoked;
+	session.revoking = new Promise((resolve) => (revoked = resolve));
+	const renewing = provider.renewLine(ref);
+	while (adbAsked().length === 0) await new Promise((resolve) => setImmediate(resolve));
+	const released = provider.release(ref, "delete");
+	revoked();
+	assert.equal((await renewing).error.code, "aborted");
+	assert.equal((await released).ok, true);
+	assert.deepEqual(adbAsked(), ["DELETE"], "nothing is turned on after it");
+	assert.equal((await provider.renewLine(ref)).ok, false);
+	assert.deepEqual(adbAsked(), ["DELETE"]);
+	const cut = await refusing();
+	assert.equal((await cut.provider.renewLine(cut.ref, { signal: AbortSignal.abort() })).ok, false);
+	assert.deepEqual(cut.adbAsked(), []);
+});
+
+test("adb turned off and not on again leaves no way to the phone, and no later connect asks for one; a DELETE that failed or is unclear is followed by no POST", async () => {
+	for (const [name, on] of Object.entries({
+		"a POST that fails": (json) => json(500, { error: "boom" }),
+		"another endpoint's": (json) => json(201, { enabled: true, transport: "adb", host: "elsewhere.example", port: 22221, code: ADB_CODE }),
+		"not enabled": (json) => json(201, { enabled: false, transport: "adb", host: ADB_HOST, port: 22221, code: ADB_CODE }),
+		"no code": (json) => json(201, { enabled: true, transport: "adb", host: ADB_HOST, port: 22221 }),
+	})) {
+		const { provider, fake, ref, adbAsked, session } = await refusing();
+		session.adbOn = on;
+		const none = await provider.renewLine(ref);
+		assert.deepEqual([none.error.code, none.error.standing], ["vendor", "failed"], name);
+		assert.ok(![ref.id, ADB_CODE, ADB_HOST, "elsewhere"].some((secret) => none.error.message.includes(secret)), name);
+		assert.equal((await provider.connect(ref)).ok, false);
+		assert.deepEqual(adbAsked(), ["DELETE", "POST"], name);
+		assert.ok(!fake.serverCalls().some((call) => call.includes("elsewhere")), name);
+	}
+	for (const status of [400, 500]) {
+		const { provider, ref, adbAsked, session } = await refusing();
+		session.adbOffFails = (json) => json(status, { error: "no" });
+		const failed = await provider.renewLine(ref);
+		assert.deepEqual([failed.ok, failed.error.standing], [false, undefined]);
+		assert.ok(!failed.error.message.includes(ref.id));
+		await provider.connect(ref);
+		assert.deepEqual(adbAsked(), ["DELETE"], String(status));
+	}
+});
+
+const SILENCE = { afterMs: 60, pingMs: 120 };
+const saidWithin = async (work, ms) => Promise.race([work, new Promise((resolve) => setTimeout(() => resolve("waiting"), ms))]);
+const pings = (fake) => fake.phone.calls.filter((call) => call.method === "ping").length;
+
+test("a phone that owes answers and sends nothing is pinged once, however many calls wait, then its connection ends: each call is told gone, and the next connect takes a new transport to the same phone", async () => {
+	const { provider, fake } = await setup({}, { silence: SILENCE });
+	const { value: ref } = await provider.create(SPEC, req());
+	const first = (await provider.connect(ref)).value;
+	const marks = () => fake.serverCalls().filter((call) => call.startsWith("host:disconnect:")).length;
+	fake.phone.silent.add(0);
+	const both = [first.client.call("apps.list", {}), first.client.call("exec.run", { argv: ["true"], timeoutMs: 60_000 })];
+	assert.deepEqual((await Promise.all(both)).map((one) => one.error.code), ["gone", "gone"]);
+	assert.equal(pings(fake), 1);
+	assert.equal(first.endedBy(), "connection", "the phone is still listed as a device, and it is the way to it that failed");
+	assert.equal((await first.client.call("apps.list", {})).error.goneReason, "not_connected", "a later call is never sent");
+	assert.deepEqual([marks(), fake.sessions.size], [0, 1]);
+	const again = await provider.connect(ref);
+	assert.equal(again.ok, true, JSON.stringify(again));
+	assert.equal(marks(), 1, "the silent transport is not used again");
+	assert.equal((await again.value.client.call("apps.list", {})).ok, true);
+	assert.deepEqual(fake.requests().filter((one) => one.method === "DELETE"), []);
+	await first.close();
+	assert.equal((await again.value.client.call("apps.list", {})).ok, true, "the dead one's close leaves the new transport up");
+	await again.value.close();
+	assert.equal(fake.phone.connected.size, 0);
+});
+
+test("a call that still works is not cut: a long command, a phone slow to answer the ping, two calls at once", async () => {
+	const { provider, fake } = await setup({}, { silence: SILENCE });
+	const { value: ref } = await provider.create(SPEC, req());
+	const { client, close } = (await provider.connect(ref)).value;
+	fake.phone.late = { ping: 90, "apps.list": 500 };
+	const long = client.call("exec.run", { argv: ["sleep"], timeoutMs: 60_000 });
+	const slow = client.call("apps.list", {});
+	assert.equal((await slow).ok, true);
+	assert.ok(pings(fake) >= 1 && pings(fake) <= 4, `${pings(fake)} pings: one for each stretch without a word`);
+	assert.equal(await saidWithin(long, 300), "waiting");
+	assert.equal((await client.call("apps.list", {})).ok, true, "the same connection still");
+	assert.equal(fake.phone.phoned.length, 1);
+	await close();
+	assert.equal((await long).ok, false);
+});
+
+test("a phone no call waits on is never pinged, and neither is one let go", async () => {
+	const { provider, fake } = await setup({}, { silence: SILENCE });
+	const { value: ref } = await provider.create(SPEC, req());
+	const { client, close } = (await provider.connect(ref)).value;
+	assert.equal((await client.call("apps.list", {})).ok, true);
+	fake.phone.silent.add(0);
+	await new Promise((resolve) => setTimeout(resolve, 300));
+	assert.equal(pings(fake), 0);
+	const cut = client.call("apps.list", {});
+	await close();
+	assert.equal((await cut).ok, false);
+	await new Promise((resolve) => setTimeout(resolve, 300));
+	assert.equal(pings(fake), 0);
 });
 
 test("a phone that is not ready is not connected to, and the error says what its vendor said of it: ended is gone for good, failed or closing does not come back, starting does", async () => {
