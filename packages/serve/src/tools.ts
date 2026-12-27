@@ -964,6 +964,8 @@ const browserTool: ToolEntry = {
         // holds go. The asks are the journal's, and stay there with their answers.
         await view.close();
         hands.close();
+        // Those holds' steps are written before the release returns, as its charges' are.
+        await spend.ledgerIdle();
         await viewers.released();
         // The download sockets this run's sessions hold go with it, released or left to the next claim (whose attach
         // opens its own): one left open would keep the process from exiting.
