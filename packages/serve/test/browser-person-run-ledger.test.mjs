@@ -19,9 +19,9 @@ const claimOn = async (store, capUsd = 1) => cap.runCap({ sessions: store, capUs
 const near = (actual, expected, what) => assert.ok(typeof actual === "number" && Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
 
 /** A run's browser on its ledger over `store` (under `capUsd`), with its commits published to its watch as the claim's
- *  Harness publishes them: `commit(data)` lands one browser charge. Its booking (`paid`) is the claim's. */
-async function browserOn(store, capUsd = 1) {
-  const paid = await claimOn(store, capUsd);
+ *  Harness publishes them: `commit(data)` lands one browser charge. Its booking (`paid`) is the claim's, or `over` it. */
+async function browserOn(store, capUsd = 1, over = (paid) => paid) {
+  const paid = over(await claimOn(store, capUsd));
   const spend = browserSpend("browserbase", PRICE, 180, async () => {}, () => {}, { paid });
   let listener;
   spend.watch({ observeCommits: (given) => void (listener = given), closed: new Promise(() => {}) });
@@ -74,6 +74,37 @@ test("a person's time carried after it ended is held until a charge books it; a 
   const carried = paid.heldUsd();
   assert.ok(carried > 0 && carried <= microUsd(usdOf(120)) + 1e-9, `held on this claim, at most its two minutes: ${carried}`);
   near((await claimOn(store)).spentUsd(), 0, "a hold: the next claim gives it back");
+});
+
+test("a session's last charge books its time, a person's included: their time that ends after it holds nothing more", async () => {
+  const store = memorySessionStore();
+  const { spend, paid, commit } = await browserOn(store);
+  commit({ usd: 0.004, seconds: 120, final: true });
+  spend.carry("s1", 120);
+  await spend.ledgerIdle();
+  near(paid.spentUsd(), 0.004, "the last charge, once");
+  near(paid.heldUsd(), 0, "nothing beside it");
+});
+
+test("a session's last charge the ledger could not book: the person's time is held on this claim, and the next claim books the charge once, with nothing left held", async () => {
+  const store = memorySessionStore();
+  const { spend, paid, commit } = await browserOn(store, 1, (claim) => ({
+    ...claim,
+    admit: (request) => (request.name === "this browser session's time" ? Promise.reject(new Error("the ledger's store is away")) : claim.admit(request)),
+  }));
+  const charge = { usd: 0.004, seconds: 120, final: true, at: new Date().toISOString() };
+  commit(charge);
+  spend.carry("s1", 120);
+  await spend.ledgerIdle();
+  near(paid.spentUsd(), 0, "the charge is not booked");
+  assert.ok(paid.heldUsd() > 0.0039 && paid.heldUsd() <= 0.004 + 1e-9, `the two minutes are held: ${paid.heldUsd()}`);
+  // The next claim's reopen books what the run's root says was charged.
+  const next = await browserOn(store);
+  const root = { entries: async () => ({ items: [{ kind: BROWSER_CHARGED, data: { tool: "browser", charged_by: "browserbase", call: null, tag: "s1", conversation: 1, ...charge } }] }) };
+  await next.spend.reopened({ snapshot: async () => ({ rows: {} }), conversation: async () => root }, { Inventory: "inventory", Sessions: "sessions" }, {});
+  await next.spend.ledgerIdle();
+  near(next.paid.spentUsd(), 0.004, "the next claim books it, once");
+  near(next.paid.heldUsd(), 0, "nothing is left held");
 });
 
 // Money its provider is already owed, run outside any call, is held on the ledger however the run's spend stands (owed:
