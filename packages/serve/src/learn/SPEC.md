@@ -559,9 +559,9 @@ plus one, in the purge's transaction and under the agent's learning lock, as eve
   that gives no file (an owner's correction alone: its line is the owner's new words, appended to the newest
   corrections.md, and copies nothing from the seed). The run's end asks the same question of the store before its
   compile turn's first request: a purge already there ends the learning then, in the same words, with no model request
-  and a compile cost of 0 (an owner's correction of that round goes with it). A purge that lands during the turn is
-  refused at the merge, and so is one before a turn an earlier claim began; a store that can't answer the early question
-  leaves the turn to run;
+  and a compile cost of 0. A round with an owner's correction still asks its turn, and so does one whose turn an earlier
+  claim began: the merge decides, as for a purge that lands during the turn. A store that can't answer the early
+  question leaves the turn to run;
 - every promotion and audit record write checks, in its own transaction (under the agent's records lock, which the purge
   takes before it changes a version), that a version of its workflow still holds its digest, and every record write
   that its run is not purged; if not, it writes nothing (`LearningRecordRefused`; a promotion's write is not won). A

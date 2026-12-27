@@ -6,7 +6,8 @@
 //     oldest lines dropped when the cap needs it (corrections.ts withCorrection: the newest correction wins);
 //   - corrections.md replaced whole by a person (putCorrections), under the ETag they read.
 // A purged run's text needs no write here: its purge deletes its rows (Store.learning.purgeRun). A run's merge read at a
-// save a purge came after (its seed, a revised workflow's base) is refused whole: `purged`; purgedSinceRead asks that before the run's compile turn.
+// save a purge came after (its seed, a revised workflow's base) is refused whole: `purged`;
+// purgedSinceRead asks that before the run's compile turn.
 import type { Problem } from "./check.js";
 import { CORRECTIONS_CAP, CORRECTIONS_FILE, correctionLine, correctionsProblems, withCorrection } from "./corrections.js";
 import { type AgentLearning, blobOid, type LearningRead, type LearningWrite, LearningBusy, LearningMerged, LearningRefused, readView, type RunDiff, runMergeOf, writeLearning } from "./rows.js";

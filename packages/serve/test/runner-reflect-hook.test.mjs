@@ -290,7 +290,7 @@ test("a merge that could not be written drops the learning: unavailable as faile
 
 test("a purge since the run's seed ends its learning before its compile turn: nothing is asked or written, in the merge's own words, and the turn that did not run cost 0", async () => {
   for (const [compile, base] of [[NEW, undefined], [REVISE, "base-1"]]) {
-    const { hook, input, calls } = hookWith({ compile, words: ["Keep it short."], purged: () => true });
+    const { hook, input, calls } = hookWith({ compile, purged: () => true });
     const end = kept(await hook(input()));
     assert.deepEqual([calls.asked.length, calls.checked.length, calls.committed.length, calls.failed.length], [0, 0, 0, 0], `${compile.mode}: nothing asked, checked or written`);
     assert.deepEqual([end.state, end.reason, end.detail], ["dropped", "purged_since_seed", said.purgedSinceSeed]);
@@ -316,6 +316,21 @@ test("with no purge since the run's seed, or when the store can't say, the compi
     assert.equal(calls.purgeAsked.length, 1, "asked before the turn");
     assert.deepEqual([calls.asked.length, calls.committed.length, end.state, end.compile.outcome], [1, 1, "merged", "kept"]);
   }
+});
+
+test("a round with its owner's correction is asked its compile turn whatever a purge did, and the merge decides, a correction the checks refuse too", async () => {
+  const purge = { ok: false, reason: "purged", problems: [] };
+  const commit = ({ draft }) => (draft ? purge : { ok: true, commit: "c1" });
+  const alone = hookWith({ compile: NEW, words: ["Keep it short."], purged: () => true, commit, answers: [{ timedOut: true }] });
+  const merged = kept(await alone.hook(alone.input()));
+  assert.deepEqual([alone.calls.purgeAsked, alone.calls.asked.length, merged.state, merged.corrections], [[], 1, "merged", 1]);
+  const drafted = hookWith({ compile: NEW, words: ["Keep it short."], purged: () => true, commit });
+  const refusedWhole = kept(await drafted.hook(drafted.input()));
+  assert.deepEqual([drafted.calls.purgeAsked, drafted.calls.asked.length, refusedWhole.reason, refusedWhole.compiled?.workflow], [[], 1, "purged_since_seed", "answer"]);
+  const full = [{ rule: "too_large", path: "corrections.md", detail: "corrections.md would be past its 2 KB cap." }];
+  const refused = hookWith({ compile: NEW, words: ["Keep it short."], refused: full, purged: () => true, answers: [{ timedOut: true }] });
+  const end = kept(await refused.hook(refused.input()));
+  assert.deepEqual([refused.calls.purgeAsked, refused.calls.asked.length, end.reason, end.detail], [[], 1, "checker", said.correctionsFull(full[0].detail)], "the owner still reads why the words were not kept");
 });
 
 test("a purge is asked about only before a compile turn's first request: not when none is due, whose correction merges alone, nor on a turn an earlier claim began", async () => {

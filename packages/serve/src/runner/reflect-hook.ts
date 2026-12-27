@@ -92,8 +92,8 @@ export interface ReflectDeps {
   readonly compileStarts?: (input: { runId: string; until: number }) => Promise<void>;
   /** Whether the round's merge would refuse any draft now for a run's purge since the run's seed, or since `base`, the
    *  save a revised workflow was read at (learn/commit.ts purgedSinceRead): asked once, before the compile turn's first
-   *  request, so a learning already refused costs no turn. Absent, or a read that throws: the turn is asked, and the
-   *  merge says. */
+   *  request of a round with no owner's correction, so a learning already refused costs no turn. Absent, or a read that
+   *  throws: the turn is asked, and the merge says. */
   readonly purgedSinceRead?: (input: { runId: string; agentId: string; round: number; base?: string }) => Promise<boolean>;
   /** One compile draft through the checks (learning-end.ts checkDraftOf): its errors, else what is committed and its
    *  digest. `revised`: a revision's workflow and the commit of main it was read at, its conflict base. */
@@ -240,9 +240,10 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
       // once its request booked (facts' `apart`), else keeps it `job_pending` for the run's ledger to settle.
       if (!begun && job === null && (facts.open ?? 0) > 0) job = (await settledRead(facts)).costUsd;
       // A run's purge since this run's seed refuses its merge whole (below), so its compile turn would be paid for nothing:
-      // the learning ends here as the merge would end it, no request asked. A turn an earlier claim began goes on, and the
-      // merge refuses it.
-      if (!begun && deps.purgedSinceRead && (await deps.purgedSinceRead({ runId: input.runId, agentId: input.agentId, round, ...(compile.mode === "revise" && compile.base ? { base: compile.base } : {}) }).catch(() => false))) {
+      // the learning ends here as the merge would end it, no request asked. A round with its owner's correction goes on,
+      // as the correction still merges when the turn keeps no draft; so does a turn an earlier claim began. There the
+      // merge decides.
+      if (!begun && correction === undefined && deps.purgedSinceRead && (await deps.purgedSinceRead({ runId: input.runId, agentId: input.agentId, round, ...(compile.mode === "revise" && compile.base ? { base: compile.base } : {}) }).catch(() => false))) {
         errored("its compile turn was not asked: another run's learning was purged after this run started");
         return close(dropped("purged_since_seed", said.purgedSinceSeed));
       }

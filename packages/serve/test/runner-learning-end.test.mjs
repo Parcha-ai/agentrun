@@ -453,8 +453,9 @@ const shapedBlock = (out) => `\`\`\`\`workflow answer\n---\ndescription: Picks a
 })}\n\`\`\`\``;
 
 /** run-1 seeded at a save of run `gone`'s, asked its compile turn at its end: `purge` deletes `gone` (Runs.purge) at
- *  `when` ("before" run-1 runs, "during" its compile turn, or never), and `deps` changes what its end reads. */
-async function acrossPurge(t, when, depsOf = (deps) => deps) {
+ *  `when` ("before" run-1 runs, "during" its compile turn, or never), and `depsOf` changes what its end reads.
+ *  `feedback`: its owner's correction; `drafts`: what its compile turn answers, attempt by attempt. */
+async function acrossPurge(t, when, { depsOf = (deps) => deps, feedback, drafts = [compiledBlock()] } = {}) {
   const purged = async (server) => server.runs.purge("gone", { meters: null, spend: { usd: 0, basis: "list" }, learning: null });
   const w = await world(t, { instructions: "Answer.", tools: ["read"], learning: { compile_after: 1 } }, learnsFrom, async (server) => {
     await server.runs.create({ id: "gone", agentId: "agent-1", revisionId: "rev-1" }, { body: runner()("") });
@@ -471,7 +472,7 @@ async function acrossPurge(t, when, depsOf = (deps) => deps) {
       await purged(w.server);
       return answer;
     } });
-  }, { script: [{ say: "The job's answer." }, { say: compiledBlock() }], requests, price: () => 0.01 });
+  }, { script: [{ say: "The job's answer." }, ...(feedback ? [{ say: "Noted." }] : []), ...drafts.map((say) => ({ say }))], requests, price: () => 0.01, ...(feedback ? { feedback } : {}) });
   const row = await w.ended();
   const { users } = await w.turnOf(row);
   const { rows, spend } = await w.server.learning.ledger("agent-1", ["run-1"]);
@@ -510,10 +511,30 @@ test("a purge that lands during a run's compile turn is refused at its merge, an
   assert.deepEqual(await mergesOf(w.server, "agent-1", "run-1"), [], "nothing merged");
 });
 
+test("a run with its owner's correction that another run's purge overtook is still asked its compile turn: with no draft kept, the correction merges alone", async (t) => {
+  const bad = compiledBlock({ tools: ["read"] });
+  const { asked, requests, learning, w } = await acrossPurge(t, "before", { feedback: FEEDBACK, drafts: [bad, bad, bad, bad] });
+  assert.deepEqual([asked, requests.length], [true, 6], "the job's two requests and the turn's four attempts");
+  assert.deepEqual([learning.state, learning.reason, learning.corrections, learning.workflows], ["merged", null, 1, undefined], JSON.stringify(learning));
+  assert.equal(learning.compiled.attempts.length, 4);
+  const texts = await w.textsOn(learning.merged, ["corrections.md"]);
+  assert.ok(texts["corrections.md"].includes(FEEDBACK), texts["corrections.md"]);
+});
+
+test("a run with its owner's correction that another run's purge overtook is still asked its compile turn: with a draft kept, the merge refuses both and the turn is booked", async (t) => {
+  const { asked, requests, learning, ledger, spend, w } = await acrossPurge(t, "before", { feedback: FEEDBACK });
+  assert.deepEqual([asked, requests.length], [true, 3]);
+  assert.deepEqual([learning.state, learning.reason, learning.detail, learning.compiled?.workflow], ["dropped", "purged_since_seed", said.purgedSinceSeed, "answer"]);
+  assert.ok(learning.look_back_usd > 0 && near(ledger.lookBackUsd, learning.look_back_usd), JSON.stringify([learning, ledger]));
+  assert.deepEqual(spend.map(({ kind, workflow }) => [kind, workflow]), [["compile", "answer"]]);
+  assert.ok(near(spend[0].usd, learning.look_back_usd));
+  assert.deepEqual(await mergesOf(w.server, "agent-1", "run-1"), [], "nothing merged");
+});
+
 test("a store that can't say whether a purge came leaves the run its compile turn, and its draft merges", async (t) => {
   let asks = 0;
   const failing = (deps) => ({ ...deps, store: over(deps.store, { learning: over(deps.store.learning, { purgedSince: async () => { asks += 1; throw new Error("the store is away"); } }) }) });
-  const { asked, learning } = await acrossPurge(t, "never", failing);
+  const { asked, learning } = await acrossPurge(t, "never", { depsOf: failing });
   assert.equal(asks, 1, "asked once, before the turn");
   assert.deepEqual([asked, learning.state, learning.compile.outcome], [true, "merged", "kept"], JSON.stringify(learning));
 });
