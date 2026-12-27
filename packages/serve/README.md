@@ -5431,10 +5431,10 @@ For whoever runs the server:
   go back to an older one. Off, the wakes stay in the store, and what came due meanwhile comes once when it is on again.
 - **Triggers.** A wake is a row of `GET /v2/triggers`. While the switch is on, any `message_run` trigger also opens a
   completed run again, once per firing. It never opens a run a person stopped: that firing is `skipped`.
-- **Pull requests** need a GitHub App connected here and a run in no workspace. An App connected before the switch was on
-  needs Checks: read and the events "Pull request review" and "Check run" added on GitHub. The run hears
-  nothing of a new conflict, of all checks having passed, or of a check of a fork's, so it sets a time too when it
-  waits for one of them.
+- **Pull requests** need a GitHub App connected here and a run in no workspace. A run can name any repository the App is
+  installed on; it hears names and links only. An App connected before the switch was on needs Checks: read and the
+  events "Pull request review" and "Check run" added on GitHub. The run hears nothing of a new conflict, of all checks
+  having passed, or of a check of a fork's, so it sets a time too when it waits for one of them.
 - **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
   untrusted, so they never pass for a person's words.
 

@@ -8,12 +8,14 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { fakeClock, firings, until } from "./trigger-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { killed, processOn } from "./webhook-support.mjs";
 
 const FAUX_WAKE = new URL("./fixtures/faux-wake.mjs", import.meta.url).pathname;
+const PRICED = new URL("./fixtures/faux-wake-priced.mjs", import.meta.url).pathname;
 const CLI = new URL("../dist/cli.js", import.meta.url).pathname;
 const ON = { AGENTRUN_RUN_WAKES: "1" };
 const SENTENCE = "You are awake again because of a wake you set yourself. The server wrote this message; no person did.";
@@ -100,6 +102,29 @@ test("two wakes that come due while the run works are one message, after its tur
   assert.match(got[1], /First\.[\s\S]*Second\./);
   await sleep(1_500);
   assert.equal((await messages(api, run, 2)).length, 2);
+});
+
+test("a run whose cap is spent, with a wake that repeats: the first time pauses it at its cap with nothing sent, and no later time opens a turn", { timeout: 180_000 }, async (t) => {
+  const file = join(await scratch(t), "requests");
+  withEnv(t, { [REQUESTS_ENV]: file });
+  const { api, on } = await server(t, { faux: PRICED });
+  // Its first turn costs $1.64 (faux-wake-priced.mjs): what is left of the cap is less than the least a request can cost.
+  const run = await asleep(api, "spender", [["wake", { action: "set", reason: NOTE, every_s: 60 }]], { cap: 1.7 });
+  const [wake] = await wakesOf(api, run);
+  const statuses = async () => (await api("GET", `/triggers/${wake.id}/firings`)).body.firings.map((one) => one.status);
+  assert.equal(notedRequests(file).length, 2, "the call and the answer");
+  await on(75);
+  await follow(api, run, ["input_required"], { deadlineMs: 60_000 });
+  const paused = await read(api, run);
+  assert.deepEqual([paused.pending.kind, paused.pending.cap_usd], ["budget", 1.7], JSON.stringify(paused.pending));
+  for (const waiting of [["due", "sent"], ["due", "due", "sent"]]) {
+    await on(65);
+    await until(async () => (await statuses()).join() === waiting.join(), 10_000, "the next time waits");
+    await sleep(1_500);
+    assert.deepEqual(await statuses(), waiting, "it opens no turn");
+    assert.deepEqual((await read(api, run)).pending, paused.pending, "the run still waits for its cap to be raised");
+  }
+  assert.equal(notedRequests(file).length, 2, "no request past the cap");
 });
 
 test("a person's removal, stop, cancel or archive ends a sleeping run's wake, and the wake a person removed is not set again", { timeout: 180_000 }, async (t) => {
