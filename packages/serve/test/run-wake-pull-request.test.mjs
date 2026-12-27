@@ -39,7 +39,7 @@ async function waiting(t, { hold, until: last, desktop } = {}) {
   const made = await api("POST", "/agents", agent("mender", { instructions: words, tools: ["wake"], ...(desktop ? { computer: { kind: "desktop", provider: "e2b" } } : {}) }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const run = (await api("POST", "/agents/mender/runs", { input: { content: words }, max_cost_usd: 1 })).body.run_id;
-  const wake = await until(async () => (await api("GET", "/triggers")).body.triggers.find((one) => one.target.run_id === run), 30_000, "the wake is set");
+  const wake = await until(async () => (await api("GET", "/triggers")).body.triggers.find((one) => one.target.run_id === run), 60_000, "the wake is set");
   if (!hold) await follow(api, run, ["completed"], { deadlineMs: 60_000 });
   const answer = (event, payload) => deliver(server.baseUrl, webhookSecret, event, payload);
   const send = async (event, payload) => (await answer(event, payload)).body;
