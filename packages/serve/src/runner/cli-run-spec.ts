@@ -24,7 +24,7 @@ import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
-import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionIO, type SessionSpec } from "@parcha/agentrun-kernel";
+import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionIO, type SessionSpec, TURN_UNANSWERED, type TurnStatus } from "@parcha/agentrun-kernel";
 import { backgroundWatched, exitCodeOf } from "@parcha/agentrun-kernel/kernel";
 import { modelWire, routed, wireOf } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
@@ -1141,15 +1141,16 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         throw error;
       }
       const turnEnd = session.turnEnd.bind(session);
+      const owedTurn = session.owedTurn?.bind(session);
+      // A ChatGPT plan's limit reached is said as it is: it is the plan's, not the harness's. So is a host's login refused
+      // mid-turn, and its CLI's held network, their code first, and a turn nothing answers any more.
+      const named = (end: { status: TurnStatus; error?: string }) =>
+        end.error && end.error !== PLAN_LIMIT_WORDS && end.error !== TURN_UNANSWERED && !(hostLogin && (endedOnModelLogin(end.error) || endedOnLoginEgress(end.error))) ? { ...end, error: `${name}: ${end.error}` } : end;
       const close = session.close.bind(session);
       const port = session.port?.bind(session);
       return Object.assign(session, {
-        turnEnd: async () => {
-          const end = await turnEnd();
-          // A ChatGPT plan's limit reached is said as it is: it is the plan's, not the harness's. So is a host's login refused
-          // mid-turn, and its CLI's held network, their code first.
-          return end.error && end.error !== PLAN_LIMIT_WORDS && !(hostLogin && (endedOnModelLogin(end.error) || endedOnLoginEgress(end.error))) ? { ...end, error: `${name}: ${end.error}` } : end;
-        },
+        turnEnd: async () => named(await turnEnd()),
+        ...(owedTurn ? { owedTurn: () => owedTurn()?.then(named) } : {}),
         close: async () => {
           await closeFront?.();
           await hub?.close().catch(() => undefined);
