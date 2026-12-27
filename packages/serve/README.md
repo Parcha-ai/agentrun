@@ -7861,7 +7861,9 @@ stays in every total.
   person's edit, a run's merge) is computed again on what the purge left, so none writes the purged text back. A run of
   the agent that read its learning before the purge (its seed) has its learning dropped at its end, nothing written
   (`learning.reason` `purged_since_seed`): the purge changed what it started from, so a file it gives back unchanged
-  can't be told apart from the purged run's. A promotion, audit row or grade written after the purge for what it took
+  can't be told apart from the purged run's. When the purge is there as the run ends, its compile turn is not asked and
+  costs nothing; a round with an owner's correction still asks its turn, and the merge decides, as it does for a purge
+  that lands during the turn. A promotion, audit row or grade written after the purge for what it took
   (a check of the run's workflow version still replaying, a grade of the purged run) writes nothing. So the log and a
   workflow's revisions leave it out, and `GET /runs/{id}/learning/diff` is `404`. A workflow it revised goes back to the
   version before it, so another run's champion keeps serving; one it wrote new is gone, its file reads `404`. A read at
