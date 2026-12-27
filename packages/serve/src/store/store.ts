@@ -42,6 +42,10 @@ export function endedReason(state: FinalRunState): string {
  *  and the person may send it again. */
 export const WITHDRAWN_BY_STOP = "the run was stopped before this message was taken, so it did not run: send it again";
 
+/** How the server's message for a run's own wake opens: the first sentence of run-wakes.ts WAKE_WORDS, which a run's process
+ *  can't import here. */
+export const WAKE_OPENS = "You are awake again because of a wake you set yourself. ";
+
 /** Why a person's message is refused by a stop that came as the message was being sent (its intent mark is on the root, its
  *  row still untaken): the tool may already have it, so it is never run a second time. */
 export const STOPPED_WHILE_SENDING = "the run was stopped as this message was being sent: it may have started, send it again if you still want it";
