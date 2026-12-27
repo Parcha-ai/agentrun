@@ -67,8 +67,8 @@ export type Impact = { before: ImpactSide; after: ImpactSide } | null;
 
 /** What a run's learning tells its impact, from its learning end and its launch: how it ended and when, how many learned
  *  items it started from (its corrections' lines and the learned workflows its claims laid) and when its answer was
- *  final. */
-export type ImpactLearning = { state: string; reason: string | null; at: string; seed_corrections?: number; seed_workflows?: number; answered_at?: string };
+ *  final (null for a run a message opened again after it answered, which has no one time to its answer). */
+export type ImpactLearning = { state: string; reason: string | null; at: string; seed_corrections?: number; seed_workflows?: number; answered_at?: string | null };
 /** How many learned items a run started from. */
 const seededItems = (learning: ImpactLearning | null | undefined): number => (learning?.seed_corrections ?? 0) + (learning?.seed_workflows ?? 0);
 /** The middle of `values` (the mean of the two middle ones when there is an even count). */
@@ -79,17 +79,20 @@ const median = (values: readonly number[]): number => {
 };
 const sideOf = (seconds: readonly number[]): ImpactSide => ({ runs: seconds.length, median_duration_s: Math.round(median(seconds) * 10) / 10 });
 /** Completed run `row`'s seconds to its answer, `learning` what its learning says: one whose end-of-run step asked a
- *  model turn answered when its job ended; any other when its row ended. */
-function secondsOf(row: RunRow, learning: ImpactLearning | null | undefined): number {
+ *  model turn answered when its job ended; any other when its row ended. None for a run a message opened again after it
+ *  answered: the time between is waiting, not work. */
+function secondsOf(row: RunRow, learning: ImpactLearning | null | undefined): number[] {
+  if (learning?.answered_at === null) return [];
   const answered = learning?.answered_at !== undefined ? Date.parse(learning.answered_at) : Date.parse(row.endedAt!);
-  return (answered - Date.parse(row.startedAt)) / 1000;
+  return [(answered - Date.parse(row.startedAt)) / 1000];
 }
 /** What learning changed for an agent, from its run rows (`rows`) and what its runs' learning says (`learningOf`),
  *  never a run's files. `after`: its completed agentic runs that started from at least one learned item (seededItems).
  *  `before`: its completed agentic runs that started before its first item, the earlier of its first merge's end and the
  *  start of its first run that started from one; none of them could have. Each side (sideOf, secondsOf): its median
  *  time to the answer in seconds to a tenth. An imported or archived run is on neither side, nor is a later one with
- *  learning off or seeded with nothing. Null unless both sides hold 2 runs or more. */
+ *  learning off or seeded with nothing, nor one a message opened again after it answered. Null unless both
+ *  sides hold 2 runs or more. */
 export function learningImpact(rows: readonly RunRow[], learningOf: (row: RunRow) => ImpactLearning | null | undefined): Impact {
   const done = rows.filter((row) => row.kind === "agentic" && !row.importedFrom && !row.archivedAt && row.state === "completed" && row.endedAt);
   const after = done.filter((row) => seededItems(learningOf(row)) > 0);
@@ -98,7 +101,7 @@ export function learningImpact(rows: readonly RunRow[], learningOf: (row: RunRow
     return learning?.state === "merged" ? [Date.parse(learning.at)] : [];
   });
   const first = Math.min(...merges, ...after.map((row) => Date.parse(row.startedAt)));
-  const counted = (side: readonly RunRow[]) => side.map((row) => secondsOf(row, learningOf(row)));
+  const counted = (side: readonly RunRow[]) => side.flatMap((row) => secondsOf(row, learningOf(row)));
   const [before, later] = [counted(done.filter((row) => Date.parse(row.startedAt) < first)), counted(after)];
   return before.length >= 2 && later.length >= 2 ? { before: sideOf(before), after: sideOf(later) } : null;
 }
