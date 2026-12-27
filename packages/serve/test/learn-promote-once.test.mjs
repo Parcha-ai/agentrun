@@ -986,3 +986,21 @@ test("AQ-20 (r4): main's newest revision takes the input but is still in its che
   assert.deepEqual([fourth.metrics?.path, fourth.metrics?.workflow_digest], ["workflow", revised], `the newer revision serves once its check passed: ${JSON.stringify(fourth.metrics)}`);
   assert.deepEqual(w.asks.get("run-4"), [], "no revise asked");
 });
+
+test("AQ-20: a correction saved after the promotion in the same millisecond holds the workflow", { timeout: 240_000 }, async (t) => {
+  const w = await promotedWorld(t);
+  const promoted = Date.parse((await recordAt(w, DIGEST)).at);
+  const server = await openSqliteStore({ dataDir: w.dir, role: "runner", now: () => promoted });
+  await correct({ server }).finally(() => server.close());
+  const third = await w.start("run-3", "What is two times twenty-one");
+  assert.equal(third.metrics?.path, "agent", JSON.stringify(third.metrics));
+});
+
+test("AQ-20: a correction saved after the promotion but stamped 300 ms before it holds the workflow", { timeout: 240_000 }, async (t) => {
+  const w = await promotedWorld(t);
+  const promoted = Date.parse((await recordAt(w, DIGEST)).at);
+  const server = await openSqliteStore({ dataDir: w.dir, role: "runner", now: () => promoted - 300 });
+  await correct({ server }).finally(() => server.close());
+  const third = await w.start("run-3", "What is two times twenty-one");
+  assert.equal(third.metrics?.path, "agent", JSON.stringify(third.metrics));
+});

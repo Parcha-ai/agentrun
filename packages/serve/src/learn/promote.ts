@@ -109,6 +109,11 @@ export interface PromotionRecord {
    *  its digest (recordPromotion). Held, `from` serves again (championOf); its hold asks no recompile (learn/compile.ts
    *  heldNamesOf). Absent: a compiled revision's. */
   readonly step_down?: { readonly from: string };
+  /** A promote record's: the id of the agent's newest learning save when its decision began to read (null: none yet), so
+   *  a correction saved after it came after the promotion, whatever either's clock said (runner/promotion.ts
+   *  holdCorrected). Absent on a record written before the field was: judged by `at`. Never in the promotions read
+   *  (promotionsShown). */
+  readonly decided_save?: string | null;
 }
 
 /** One audit row a hold was decided on that disagreed: the served run (`served`) and its input, the run whose answer is
@@ -486,9 +491,10 @@ export function servingStateOf(records: readonly PromotionRecord[], workflow: st
  *  text in them cut by `shown` (learning.ts secretsShown, as the other learning reads cut theirs), at any depth and under
  *  any field, so a field added later is cut too: a workflow's name whole (`shown.name`), any other text of its part
  *  (`shown.text`: a reason, a digest, a run id). Numbers and the rest as they are. A replaying record's `launch` (a run
- *  launch: its notes, model and plane) never leaves: aggregates only. */
+ *  launch: its notes, model and plane) never leaves: aggregates only; nor does a promote's `decided_save`, which the hold
+ *  rule alone reads. */
 export function promotionsShown(records: readonly PromotionRecord[], shown: { readonly text: (text: string) => string; readonly name: (name: string) => string }): { promotions: PromotionRecord[]; serving: ReturnType<typeof servingOf> } {
-  return { promotions: records.map(({ launch: _, ...one }) => shownDeep(one, shown) as PromotionRecord), serving: servingOf(records).map((one) => shownDeep(one, shown) as ReturnType<typeof servingOf>[number]) };
+  return { promotions: records.map(({ launch: _, decided_save: _save, ...one }) => shownDeep(one, shown) as PromotionRecord), serving: servingOf(records).map((one) => shownDeep(one, shown) as ReturnType<typeof servingOf>[number]) };
 }
 
 /** `value` cut as the promotions read cuts its records (promotionsShown), at any depth and under any field: a workflow's
