@@ -9,6 +9,7 @@ import { ACCEPT_SCHEMA, acceptOf, acceptRefusal, type Rule } from "./trigger-acc
 import { closedSchema, type Source, type TriggerAdapter, unknownSourceFields } from "./trigger-adapter.js";
 import { type Scheme, SIGNATURE_SCHEMES } from "./trigger-signatures.js";
 import { isObject } from "./validate.js";
+import { pullNews, watchedPull } from "./wake-pull-request.js";
 
 /** The longest of a sender's words a payload's attrs keep. */
 const ATTR_CHARS = 200;
@@ -45,10 +46,22 @@ export const github: TriggerAdapter = {
     issues.push(...unknownSourceFields(value, ["kind", "accept"]));
     return fieldsOf(value, bad);
   },
-  wellFormed: (source) => fieldsOf(source, () => {}) !== undefined,
+  // `pull_request` is a wake's (wake-pull-request.ts): the server's own code writes it, and parse refuses it in a body.
+  wellFormed: (source) => fieldsOf(source, () => {}) !== undefined && (source.pull_request === undefined || watchedPull(source.pull_request) !== undefined),
   // Each event it takes is its own work (a review per pull request); max_active_runs bounds it.
   concurrent: () => true,
-  takes: (source, event) => acceptRefusal(source.accept as Rule[], event.event, event.body),
+  takes: (source, event, setting) => {
+    const pull = watchedPull(source.pull_request);
+    if (pull) return pullNews(pull, event.event, event.body, setting?.(FIELDS.slug)) ? undefined : "no_news_of_the_pull_request";
+    return acceptRefusal(source.accept as Rule[], event.event, event.body);
+  },
+  told(source, event, setting) {
+    const pull = watchedPull(source.pull_request);
+    const news = pull && pullNews(pull, event.event, event.body, setting(FIELDS.slug));
+    if (!news) return undefined;
+    if ("moved" in news) return { text: "", attrs: { ...event.attrs, moved: news.moved } };
+    return { text: news.line, attrs: { ...event.attrs, ...(news.head ? { head: news.head } : {}), ...(news.closed ? { closed: "true" } : {}) } };
+  },
   push: {
     maxBodyBytes: 256 << 10,
     key: FIELDS.webhookSecret,

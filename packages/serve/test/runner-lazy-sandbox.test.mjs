@@ -222,8 +222,10 @@ const UNANSWERED = { ok: false, error: { code: "gone", message: "the daemon's st
 
 /** A Mode 2 pi run on a synced sandbox (the run's folder pushed into each new one from a fake Archil disk), to its rest.
  *  The folder push of the first `failing` sandboxes gets no answer. `fetchOf`: wraps the scripted model's fetch. `events`:
- *  each create, release and command, in order, by sandbox. `onCreate`: called with the fake disk at each create. */
-async function syncedRun(t, { failing, fetchOf = (origin) => origin, onCreate = () => {} }) {
+ *  each create, release and command, in order, by sandbox. `onCreate`: called with the fake disk at each create. `ahead`:
+ *  the provider begins attach's read at its create where it is asked to, answered by this function (each push, and each
+ *  attach asked for later, is then in `events` too). */
+async function syncedRun(t, { failing, fetchOf = (origin) => origin, onCreate = () => {}, ahead }) {
   const run = await opened(t, { tools: ["bash"], computer: { kind: "sandbox", provider: "daytona" } }, PI);
   await putSealedKey(run.server, SEAL_KEY, "DAYTONA_API_KEY", "fake-test-key");
   await saveArchilSettings(run.server, ARCHIL);
@@ -234,6 +236,7 @@ async function syncedRun(t, { failing, fetchOf = (origin) => origin, onCreate = 
   disk.files.set(`${runKey("agent-1", RUN)}/held.txt`, Buffer.from("held"));
   const control = archilControlFetch();
   const [events, requestIds, held] = [[], [], new Map()];
+  const attach = async (ref) => ({ ok: true, value: { ...ref, spec: { image: "i", user: "1000:1000", network: "none", mount: (await held.get(ref.id).readBack()).value } } });
   const provider = {
     ...run.docker.provider,
     async create(spec, context) {
@@ -242,19 +245,21 @@ async function syncedRun(t, { failing, fetchOf = (origin) => origin, onCreate = 
       onCreate(disk);
       const root = mkdtempSync(join(run.dir, "box-"));
       held.set(id, fakeComputer(root, { readBack: { kind: "sync", epoch: Number(spec.labels["agentrun.epoch"]) } }));
-      return { ok: true, value: { id, name: id } };
+      const begun = ahead && context.attachAhead ? { attached: ahead(() => attach({ id, name: id }), events) } : {};
+      return { ok: true, value: { id, name: id, ...begun } };
     },
     async connect({ id }) {
       const call = async (method, params, options) => {
         if (method === "tar.push.write" && Number(id.slice(1)) <= failing) return UNANSWERED;
+        if (ahead && /^(tar\.push|files|exec|process)\./.test(method) && !events.includes(`first ${id}`)) events.push(`first ${id}`);
         if (method === "process.start") events.push(`command ${id}`);
         return held.get(id).client.call(method, params, options);
       };
       return { ok: true, value: { client: { call, close() {} }, hello: HELLO, close: async () => {} } };
     },
     async attach(ref) {
-      const read = await held.get(ref.id).readBack();
-      return { ok: true, value: { ...ref, spec: { image: "i", user: "1000:1000", network: "none", mount: read.value } } };
+      if (ahead) events.push(`attach ${ref.id}`);
+      return attach(ref);
     },
     async release({ id }) {
       events.push(`release ${id}`);
@@ -287,6 +292,48 @@ test("a folder push that gets no answer on the new sandbox either ends the run i
   assert.match(run.row.summary, /^Daytona could not start a sandbox computer: /);
   assert.equal(run.view.error?.message, run.row.summary);
   assert.equal(run.view.error?.code, "run_failed", "a computer that could not start is a failure, never the cap's stop");
+});
+
+// The provider's read of a new sandbox, begun by its create (CreateContext.attachAhead): nothing of the run's goes in
+// before it answers yes, and the set-up asks for no second one.
+test("a sandbox whose create began its read is put to use only once that read says yes, however late: no file and no command before it, and no second read at its set-up", { timeout: 120_000 }, async (t) => {
+  const run = await syncedRun(t, { failing: 0, ahead: async (attach, events) => {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    events.push("read said yes");
+    return attach();
+  } });
+  assert.equal(run.row.state, "ended", `${run.row.summary} ${said(run.rows)}`);
+  assert.deepEqual(run.events, ["create c1", "read said yes", "first c1", "command c1", "release c1"]);
+});
+
+test("a sandbox whose create's read says no LAST is let go with nothing put in it: no file, no command, no second sandbox, and the run ends as a start that failed", { timeout: 120_000 }, async (t) => {
+  const run = await syncedRun(t, { failing: 0, ahead: async (_attach, events) => {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    events.push("read said no");
+    return { ok: false, error: { code: "refused", message: "it is not the computer create made" } };
+  } });
+  assert.equal(run.row.state, "failed", said(run.rows));
+  assert.deepEqual(run.events, ["create c1", "read said no", "release c1"]);
+  assert.match(run.row.summary, /could not start a sandbox computer: the computer c1 did not say what it mounts at \/workspace: it is not the computer create made/);
+  const intervals = await run.server.computerIntervals.forRun(RUN);
+  assert.deepEqual(intervals.map((one) => [one.providerId, one.endedAt !== null]), [["c1", true]], "its time ended");
+});
+
+test("a sandbox whose create's read says yes to a computer that mounts nothing is let go before any file goes in", { timeout: 120_000 }, async (t) => {
+  const run = await syncedRun(t, { failing: 0, ahead: async (attach) => {
+    const read = await attach();
+    const { mount: _mount, ...spec } = read.value.spec;
+    return { ok: true, value: { ...read.value, spec } };
+  } });
+  assert.equal(run.row.state, "failed", said(run.rows));
+  assert.deepEqual(run.events, ["create c1", "release c1"]);
+  assert.match(run.row.summary, /nothing is mounted in this computer/);
+});
+
+test("a read its create began that was cut while the run goes on is asked again before any file goes in", { timeout: 120_000 }, async (t) => {
+  const run = await syncedRun(t, { failing: 0, ahead: async () => ({ ok: false, error: { code: "aborted", message: "attach was aborted" } }) });
+  assert.equal(run.row.state, "ended", `${run.row.summary} ${said(run.rows)}`);
+  assert.deepEqual(run.events, ["create c1", "attach c1", "first c1", "command c1", "release c1"]);
 });
 
 test("a run its provider's refusal ended serves the provider's words", { timeout: 120_000 }, async (t) => {

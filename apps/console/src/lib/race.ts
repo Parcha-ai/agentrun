@@ -8,7 +8,7 @@ import { tokensWords } from "./format";
 import { uuid } from "./idempotency";
 import { newAgentPlace, type Places } from "./place";
 import { isTerminalStatus } from "./run-status";
-import { steps } from "./timeline";
+import { rowFailed, steps } from "./timeline";
 import type { ComputerKindView, Run, TimelineRow } from "./v2";
 
 /** The label key that names a race, the one that numbers its lanes, and the one that marks a run that works on the race
@@ -103,7 +103,7 @@ export function laneStats(run: Run, rows: readonly TimelineRow[], pageCost: Run[
     cost,
     tokens: tokensWords(cost),
     toolCalls: tools.length,
-    failed: tools.filter((s) => s.row.tool_status === "failed" && s.row.refused !== true).length,
+    failed: tools.filter((s) => rowFailed(s.row)).length,
     seconds: Math.max(0, Math.round((until - Date.parse(run.created_at)) / 1000)),
   };
 }

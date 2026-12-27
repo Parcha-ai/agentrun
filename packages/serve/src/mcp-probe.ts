@@ -421,11 +421,12 @@ export type HandedMcp = { readonly headers: HeaderMap } | { readonly composio: C
  *  per_run server is called with for this run, `{"<server>": {"headers": {...}}}`, or the Composio user (and connected
  *  account) a per-run Composio server's calls run as, `{"<server>": {"composio_user_id": "...", "connected_account_id":
  *  "ca_..."}}`. Checked for shape here; that each name is a saved server that takes that shape is the caller's check.
- *  Undefined when absent or wrong (with its issues). */
+ *  An object with no entry is taken as an empty set: on a message it leaves the run with none, on a start it is as
+ *  absent. Undefined when absent or wrong (with its issues). */
 export function mcpAuthOf(value: unknown, issues: InputIssue[]): Record<string, HandedMcp> | undefined {
   if (value === undefined) return undefined;
   const shape = 'mcp_auth is {"<server>": {"headers": {"<name>": "<value>"}}} for a per_run MCP server, or {"<server>": {"composio_user_id": "<user>", "connected_account_id": "ca_..."}} for a per-run Composio server (the account optional), one entry for each such server the run calls.';
-  if (!isObject(value) || !Object.keys(value).length || Object.keys(value).length > MAX_MCP_AUTH_SERVERS) return void issues.push({ field: "mcp_auth", reason: isObject(value) ? "invalid" : "wrong_type", message: `${shape} It names 1 to ${MAX_MCP_AUTH_SERVERS} servers.` });
+  if (!isObject(value) || Object.keys(value).length > MAX_MCP_AUTH_SERVERS) return void issues.push({ field: "mcp_auth", reason: isObject(value) ? "invalid" : "wrong_type", message: `${shape} It names up to ${MAX_MCP_AUTH_SERVERS} servers.` });
   const before = issues.length;
   const out: Record<string, HandedMcp> = Object.create(null);
   for (const [server, entry] of Object.entries(value)) {

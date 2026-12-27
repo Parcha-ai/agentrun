@@ -249,6 +249,16 @@ test('adding an ordinary file cannot put two heavy Postgres tests on one CI shar
   }
 });
 
+test("the Postgres job's files are those that import a store helper, in double or in single quotes", async () => {
+  const { pgTestFiles } = await import('../packages/serve/scripts/test-pg-files.mjs');
+  const dir = join(scratch, 'pg-files');
+  write(join(dir, 'test/double.test.mjs'), 'import { openStore } from "./store-helpers.mjs";\n');
+  write(join(dir, 'test/single.test.mjs'), "import { openStore } from './store-helpers.mjs';\n");
+  write(join(dir, 'test/other.test.mjs'), "import { other } from './other-helpers.mjs';\n");
+  write(join(dir, 'test/store-helpers.mjs'), "export { openStore } from './store-support.mjs';\n");
+  assert.deepEqual(pgTestFiles(dir), ['test/double.test.mjs', 'test/single.test.mjs']);
+});
+
 test("the Postgres job's shares hold every test file that opens the store once, none empty, and ci.yml runs each of them", async () => {
   const { parseShard, pgTestFiles, shareOf } = await import('../packages/serve/scripts/test-pg-files.mjs');
   assert.deepEqual(shareOf(['a', 'b', 'c', 'd', 'e'], { k: 2, n: 3 }), ['b', 'e'], 'every third file from the second');

@@ -112,7 +112,7 @@ function dial() {
   });
 }
 dial();
-setTimeout(() => process.exit(4), 30_000);
+setTimeout(() => process.exit(4), Number(process.env.STAY_MS ?? 30_000));
 `;
 
 const serverFrame = (op, payload) => Buffer.concat([payload.length < 126 ? Buffer.from([0x80 | op, payload.length]) : Buffer.from([0x80 | op, 126, payload.length >> 8, payload.length & 0xff]), payload]);
@@ -293,10 +293,10 @@ test("Codex quit while the session is away: the command ends, and dials no more"
 });
 
 /** The last lines of a run stopped at its cap: the raise, and the attach. */
-test("a message the run did not take is said in Codex once, by its id, and one read as the run ends is said after; nothing is sent again", { timeout: 60_000 }, async (t) => {
+test("a message the run did not take is said in Codex once, by its id, and one read as the run ends is said after; nothing is sent again", { timeout: 90_000 }, async (t) => {
   const one = (id) => ({ message_id: id, reason: `The run was stopped, so ${id} did not run.`, refused_at: "2026-12-24T05:00:00Z" });
   const refused = (n, over) => [one("before"), ...(n > 1 ? [one("m-1")] : []), ...(over ? [one("m-2")] : [])];
-  const { out, seen, notices } = await attach(t, "gap-refused", { drop: ENDED, awayMs: 60_000, dropAfterMs: 11_500, refused });
+  const { out, seen, notices } = await attach(t, "gap-refused", { drop: ENDED, awayMs: 60_000, dropAfterMs: 31_500, refused }, { STAY_MS: "50000" });
   assert.equal(out.code, 0, out.err);
   assert.ok(seen.reads > 3, "read more than once after it was listed");
   assert.deepEqual(notices, ["agentrun: message m-1 to this run: The run was stopped, so m-1 did not run."]);
@@ -331,7 +331,8 @@ test("a run over, gone, at its cap or refused while its session is away: the TUI
     assert.equal(out.code, code, `${name}: ${out.err}`);
     assert.match(out.err, said, name);
     assert.deepEqual(notices, [SAY_AWAY], name);
-    assert.ok(ms < 12_000, `${name}: ${ms} ms`);
+    // An end only the record says is found by a watching read, one every 15 s.
+    assert.ok(ms < (name === "ended" ? 20_000 : 12_000), `${name}: ${ms} ms`);
     assert.ok(!events.some((event) => event.gaveUp), name);
   }
 });

@@ -2805,7 +2805,8 @@ for (const how of ["stalls", "fails"]) test(`an open-egress pane whose first cla
   await until(async () => (await entries()).some((e) => e.kind === PANE_LAYERS_UNREAD), `a claim handed back: ${said()}`, 60_000);
   assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS).length, 0, "no snapshot while the key is unread");
   assert.deepEqual(await told(), [], "no CLI started");
-  assert.match(said(), /the keys granted to this agent \([^)]+\) were not read in 1Password, so they could not be cut from the instructions this pane keeps for good; it does not start on this claim/, said());
+  // Said just after the journal has the entry.
+  await until(() => /the keys granted to this agent \([^)]+\) were not read in 1Password, so they could not be cut from the instructions this pane keeps for good; it does not start on this claim/.test(said()), `the claim says why: ${said()}`);
   fx.edit((fixture) => {
     delete fixture.stallMs;
     delete fixture.down;

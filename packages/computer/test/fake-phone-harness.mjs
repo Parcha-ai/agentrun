@@ -52,9 +52,10 @@ const json = (status, body, headers = {}) => new Response(JSON.stringify(body), 
 /**
  * A stand-in phoned on one end of a stream pair, answering JSON-RPC lines as phoned does: hello (its facts), ping,
  * apps.list, and exec.run, which answers only when $/cancelRequest names it (cancelled, -32800). Any other method is
- * -32601. Closing the stream's input ends it, as closing phoned's stdin does. `record` gets each request it reads.
+ * -32601. Closing the stream's input ends it, as closing phoned's stdin does. `record` gets each request it reads;
+ * `quiet` says which it never answers (true), or answers only after so many ms.
  */
-export function stubPhoned({ version = PHONED_VERSION, abi = "x86_64", release = "15", record = () => {}, onEnd = () => {} } = {}) {
+export function stubPhoned({ version = PHONED_VERSION, abi = "x86_64", release = "15", record = () => {}, quiet = () => false, onEnd = () => {} } = {}) {
 	const [provider, phone] = duplexPair();
 	const held = new Map();
 	const send = (message) => {
@@ -91,7 +92,9 @@ export function stubPhoned({ version = PHONED_VERSION, abi = "x86_64", release =
 			buffer = buffer.slice(at + 1);
 			const request = JSON.parse(line);
 			record(request);
-			answer(request);
+			const late = quiet(request);
+			if (late === false) answer(request);
+			else if (typeof late === "number") setTimeout(() => answer(request), late);
 		}
 	});
 	// stdin closed: phoned cancels what still runs and exits, which closes adb's exec: stream.
@@ -207,7 +210,24 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 			const s = sessions.get(adb[1]);
 			if (!s) return json(404, { error: "no such session" });
 			// The vendor's AdbConnection, unwrapped: 201, enabled, transport, host, port, code, expires_at.
-			return json(201, { enabled: true, transport: "adb", host: ADB_HOST, port: 22220 + Number(s.id.slice(5)), code: ADB_CODE, expires_at: s.expires_at });
+			if (s.adbOn) return s.adbOn(json);
+			if (s.adbOff) {
+				// Turned on again after a DELETE: a new code, and the endpoint takes connections.
+				s.adbOff = false;
+				s.code = expected = `ph_${"b".repeat(26)}`;
+				if (!phone.staysRefusing) phone.refusing = false;
+			}
+			return json(201, { enabled: true, transport: "adb", host: ADB_HOST, port: 22220 + Number(s.id.slice(5)), code: s.code ?? ADB_CODE, expires_at: s.expires_at });
+		}
+		if (method === "DELETE" && adb) {
+			const s = sessions.get(adb[1]);
+			if (!s) return json(404, { error: "no such session" });
+			await s.revoking;
+			if (s.adbOffFails) return s.adbOffFails(json);
+			s.adbOff = true;
+			delete s.adb;
+			for (const endpoint of [...phone.connected]) dropConnection(endpoint);
+			return json(200, { revoked: true });
 		}
 		const one = /^\/sessions\/([^/]+)$/.exec(path);
 		if (one) {
@@ -249,10 +269,11 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 	 * files by path, as their sha256; text: the small files the phone's sh wrote (phoned's pid), by path; phoned: each
 	 * phoned the phone started ({ jar, log, pid, start, ended, gone, stream: the provider's end of its stdio, which a test
 	 * destroys as a phone that kills phoned does }), in order, where ended is its stdio's end and gone its process's;
+	 * silent: those, by their place in phoned, that read on and answer nothing; late: ms a method's answer takes;
 	 * killed: the pids the provider's wait killed; calls: every request the stand-in phoneds read.
 	 */
-	const phone = { connected: new Set(), unlocked: new Set(), dead: new Set(), files: new Map(), text: new Map(), phoned: [], killed: [], calls: [], installed: [] };
-	const expected = code ?? ADB_CODE;
+	const phone = { connected: new Set(), unlocked: new Set(), dead: new Set(), files: new Map(), text: new Map(), phoned: [], killed: [], calls: [], installed: [], mark: "mark 7c0e4a52-91d3-4f6b-8a17-2f5be0c4d961:1207", refusing: false, staysRefusing: false, silent: new Set(), late: {} };
+	let expected = code ?? ADB_CODE;
 	const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 	/** One shell command on the phone, by its command string: a chain of `a && b` runs while each exits 0. */
@@ -268,6 +289,8 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 			return result(out);
 		}
 		const w = command.split(/\s+/);
+		// What the phone reads of itself (phone-harness.ts PHONE_MARK).
+		if (command.startsWith('echo "mark ')) return result(`${phone.mark}\n`);
 		if (w[0] === "echo") return result(`${w.slice(1).join(" ")}\n`);
 		if (w[0] === "unlock") {
 			// unlockEcho: a vendor that echoes the code it was given, twice, on the reply's first line.
@@ -339,6 +362,7 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 	 */
 	function connectTo(endpoint) {
 		if (phone.connected.has(endpoint)) return `already connected to ${endpoint}`;
+		if (phone.refusing) return `failed to connect to '${endpoint}': Connection refused`;
 		phone.connected.add(endpoint);
 		if (!transports.has(endpoint)) transports.set(endpoint, String(++nextTransport));
 		return `connected to ${endpoint}`;
@@ -479,7 +503,7 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 		const onEnd = () => (started.ended = true);
 		const given = startPhoned
 			? await startPhoned({ jar, log, transport: options.transport })
-			: stubPhoned({ version: phonedVersion, abi, release, record: (request) => phone.calls.push(request), onEnd });
+			: stubPhoned({ quiet: (request) => (phone.silent.has(index) ? true : (phone.late[request.method] ?? false)), version: phonedVersion, abi, release, record: (request) => phone.calls.push(request), onEnd });
 		const stream = given.stream ?? given;
 		if (given.stream !== undefined) {
 			// A real process: its own pid, exit and kill.

@@ -12,7 +12,7 @@
 import { existsSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, withdrawnSince, type HostSkill } from "@parcha/agentrun-kernel";
+import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, TURN_UNANSWERED, withdrawnSince, type HostSkill } from "@parcha/agentrun-kernel";
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
@@ -458,7 +458,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       /** Whether a turn may begin: none runs, none is stopping, and none a stop cut waits for the host. */
       const between = () => (session.phase === "idle" || session.phase === "new") && !drive.signal.aborted;
 
-      const run = () => {
+      const run = (drives = driveTurn) => {
         const before = turnsIn(drive).length;
         return session.start(async (finish) => {
           let next: "idle" | "open_turn" = "idle";
@@ -469,7 +469,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           for (let attempt = 0; !outcome; attempt += 1) {
             const current = drive;
             try {
-              await driveTurn(current, before);
+              await drives(current, before);
               const ended = turnsIn(current).slice(before).at(-1)?.data as { status?: TurnStatus; error?: string; stopReason?: string; outputTokens?: unknown; capCut?: unknown } | undefined;
               if (ended?.stopReason === "length") stop = { stopReason: "length", ...(typeof ended.outputTokens === "number" ? { outputTokens: ended.outputTokens } : {}), ...(capCutOf(ended.capCut) ?? {}) };
               outcome = ended?.status ? { status: ended.status, ...(ended.error ? { error: ended.error } : {}) } : { status: "failed", error: "the turn ended with no outcome in the session's records" };
@@ -559,6 +559,20 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           });
         return entry;
       };
+      /** The end of a turn begun after `before` turns, or of the drive (its failure thrown), whichever comes first. */
+      const turnOrDrive = async (current: Drive, before: number, done: Promise<void>): Promise<void> => {
+        let off = () => {};
+        const ended = new Promise<void>((resolve) => {
+          const look = () => void (turnsIn(current).length > before && resolve());
+          turnEnded.add(look);
+          off = () => void turnEnded.delete(look);
+        });
+        try {
+          await Promise.race([done, ended]);
+        } finally {
+          off();
+        }
+      };
       /** The drive of a turn begun after `before` turns: its end in the log, or the drive's end (its failure thrown). Without
        *  clients, the drive itself. With them, a drive already running (one holding for them) is the turn's, and a drive that
        *  ended before it took the turn's submission is followed by a new one. */
@@ -567,17 +581,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         if (driving && driving.of !== current) await driving.done.catch(() => {});
         for (;;) {
           const entry = driving?.of === current ? driving : startDrive(current);
-          let off = () => {};
-          const ended = new Promise<void>((resolve) => {
-            const look = () => void (turnsIn(current).length > before && resolve());
-            turnEnded.add(look);
-            off = () => void turnEnded.delete(look);
-          });
-          try {
-            await Promise.race([entry.done, ended]);
-          } finally {
-            off();
-          }
+          await turnOrDrive(current, before, entry.done);
           if (turnsIn(current).length > before) {
             wakeFailures = 0;
             return;
@@ -585,6 +589,14 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           await entry.done;
           if (current.signal.aborted || pendingSubmissions(current.state()).length === 0) return;
         }
+      };
+      /** A turn the drive already running has in hand, or none: it starts no drive, so it sends nothing. A drive that is not
+       *  there, or that ended with the turn still open, answers nothing more. */
+      const watchTurn = async (current: Drive, before: number): Promise<void> => {
+        const held = driving?.of === current ? driving : undefined;
+        if (held) await turnOrDrive(current, before, held.done);
+        if (turnsIn(current).length > before || current.signal.aborted) return;
+        throw new Error(TURN_UNANSWERED);
       };
       /** A client with no drive live: a drive with no turn (attach without a turn), which resumes the thread and holds. */
       const wake = () =>
@@ -720,7 +732,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           // next turn's model never saw, so carrying it never sends it twice.
           const folded = drive.state();
           const rollout = await resumedRollout(new NativeJournal(drive), spec.withdrawable);
-          const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout).clientIds).map((s) => s.id);
+          const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout)).map((s) => s.id);
           // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
           if (options.stopped) await answerStoppedCalls(drive, rollout);
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
@@ -730,6 +742,13 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           hub?.drop((id) => !drive.state().submissions.some((s) => s.id === id));
         },
         turnEnd: session.turnEnd,
+        owedTurn() {
+          if (session.phase === "closed" || !holdsTurn(drive.state())) return undefined;
+          if (session.phase === "turning" || session.phase === "draining") return session.turnEnd();
+          // Stopped with the turn open: it is the host's to settle or recover, and no drive has it.
+          if (drive.signal.aborted) return Promise.resolve(abortedOutcome(drive.signal, io.signal));
+          return run(watchTurn);
+        },
         // As close: a held drive's cleanup is in before the interrupt returns (the drive it halted, not one a client wakes after).
         async interrupt() {
           const held = driving;

@@ -9,7 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { raw } from "./store-target.mjs";
 import { schemaProblems } from "./schema-support.mjs";
 import { flowAgent, follow, launchOf, scratch, serve } from "./support.mjs";
-import { RUN_EXEC, fakeClock, firings, keyOf, made, schedule } from "./trigger-support.mjs";
+import { RUN_EXEC, fakeClock, firings, keyOf, made, onlyLooks, schedule, until } from "./trigger-support.mjs";
 
 async function documented(t, baseUrl) {
   const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
@@ -109,7 +109,7 @@ test("a one-time schedule fires once and turns itself off", { timeout: 120_000 }
   await follow(api, fired.run_id, ["completed"]);
   const after = (await api("GET", `/triggers/${body.id}`)).body;
   assert.deepEqual([after.enabled, after.next_at], [false, null]);
-  assert.equal(clock.timer, null, "no timer is left for it");
+  assert.ok(await until(() => onlyLooks(clock)), "no timer is left for it, only the next look");
   clock.to("2026-06-02T16:00:00Z");
   assert.equal((await firings(api, body.id, 1)).length, 1);
 });
@@ -141,8 +141,9 @@ test("paused, a trigger fires nothing; enabled again it goes on from now, the pa
   const off = await api("PATCH", `/triggers/${body.id}`, { enabled: false });
   assert.equal(off.status, 200, JSON.stringify(off.body));
   assert.deepEqual([off.body.enabled, off.body.next_at], [false, null]);
-  assert.equal(clock.timer, null, "nothing armed while it is off");
+  assert.ok(await until(() => onlyLooks(clock)), "nothing armed while it is off but the next look");
   clock.to("2026-06-01T00:50:00Z");
+  assert.ok(await until(() => onlyLooks(clock)), "looked, with nothing to do");
   const on = await api("PATCH", `/triggers/${body.id}`, { enabled: true });
   assert.deepEqual([on.body.enabled, on.body.next_at], [true, "2026-06-01T01:00:00.000Z"]);
   assert.equal((await firings(api, body.id, 1)).length, 1, "the paused range is no firing, missed or not");

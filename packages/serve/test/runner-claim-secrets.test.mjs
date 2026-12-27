@@ -7,6 +7,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
+import { launchBody } from "../dist/run-launch.js";
+import { heldRedactor, keepText } from "../dist/runner/redact.js";
+import { workflowSpecOf } from "../dist/runner/workflow-spec.js";
+import { sealRunLaunch } from "../dist/store/index.js";
+import { planeFor } from "../dist/tool-plane.js";
 // Dummy key values, built so the source scan reads no literal credential.
 const MONID_DUMMY = `not-a-secret-${"monid-secret"}`;
 const PARALLEL_DUMMY = `not-a-secret-${"parallel-secret"}`;
@@ -15,7 +21,7 @@ const PARALLEL_STORE_DUMMY = `not-a-secret-${"parallel-store"}`;
 const ENV_DUMMY = `not-a-secret-${"from-env"}`;
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
-const { claimSecrets } = await import("../dist/runner/claim-secrets.js");
+const { claimModelKey, claimSecrets, serverKeyless } = await import("../dist/runner/claim-secrets.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
 const { heldFor } = await import("../dist/runner/run-child-host.js");
 const { MODEL_KEY_NAMES } = await import("../dist/runner/claim-secrets.js");
@@ -208,7 +214,6 @@ test("a run that sends no model key (held, on a --faux runner, faux-pinned) is s
   assert.deepEqual(got, Object.fromEntries(SENDS_NO_MODEL_KEY.map(([where]) => [where, want])), "a run that sends no model key is laid its decision keys alone: its judge's and Parallel's, as plain values, and no model key");
 });
 
-const { planeFor } = await import("../dist/tool-plane.js");
 const OPENROUTER_DUMMY = `not-a-secret-${"openrouter-saved"}`;
 
 test("a run that sends no model key (held, on a --faux runner, faux-pinned) granted web_search, on a server holding only OpenRouter's key or only an OpenRouter gateway's, resolves it to keyless Firecrawl (auto) or to no native search (native) and is laid neither of those keys nor Parallel's; with Parallel's key added, auto resolves to Parallel and is laid Parallel's alone", async (t) => {
@@ -245,8 +250,6 @@ test("a run that sends no model key (held, on a --faux runner, faux-pinned) gran
   }
   assert.deepEqual(got, want, "no web route of a run that sends no model key spends OpenRouter's key or the gateway's: auto is keyless Firecrawl, or Parallel on Parallel's key alone; native is unavailable");
 });
-
-const { claimModelKey, serverKeyless } = await import("../dist/runner/claim-secrets.js");
 
 /** `store` as a claim reads it, each saved key's row it asks for (store.sealedKeys.get, or getMany's names: the reads a
  *  saved key is opened from) put on `reads` by name. */
@@ -308,12 +311,6 @@ test("a run that sends no model key (held, on a --faux runner, faux-pinned) with
   }
   assert.deepEqual(got, want, "a run that sends no model key opens the gateway's saved key only where its judge runs on it (decisions.ts openRouterKeyEnv)");
 });
-
-const { anthropicPolicy } = await import("@parcha/agentrun-harness-claude");
-const { workflowSpecOf } = await import("../dist/runner/workflow-spec.js");
-const { launchBody } = await import("../dist/run-launch.js");
-const { sealRunLaunch } = await import("../dist/store/index.js");
-const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
 
 /** A run's own model key (model_key), a test's: never a real one. */
 const RUN_KEY = `not-a-secret-${"run-model-key"}`;

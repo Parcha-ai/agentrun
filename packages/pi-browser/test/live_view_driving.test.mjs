@@ -2,6 +2,8 @@
 // passes nothing and person and model still never interleave. The default is never a no-op.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { drivingGuard } from "../dist/core/driving-guard.js";
+import { createDrivingGates } from "../dist/core/driving.js";
 import { createLiveView, drivingGates } from "../dist/live-view/index.js";
 import { connect } from "./fixtures/ws-client.mjs";
 
@@ -48,8 +50,6 @@ test("no gates option: while a model call is in flight the viewer's input is hel
   assert.deepEqual(r.st.made[0].inputs, [{ type: "text", text: "tomsmith" }]);
 });
 
-const { drivingGuard } = await import("../dist/core/driving-guard.js");
-const { createDrivingGates } = await import("../dist/core/driving.js");
 const port = (tag, relaunchTag = "ar-run-drv-9-2") => ({ session: async () => ({ tag }), relaunch: async () => ({ tag: relaunchTag }), release: async () => ({ released: true, sessionId: null }), marker: "kept" });
 const gate = () => { let open; const promise = new Promise((resolve) => { open = resolve; }); return { promise, open }; };
 

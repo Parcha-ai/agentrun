@@ -565,6 +565,9 @@ export interface components {
       calendar_events?: {
         permission?: "allow" | "ask" | "deny";
       };
+      wake?: {
+        permission?: "allow" | "ask" | "deny";
+      };
       browser?: {
         provider?: "auto" | "browserbase" | "kernel" | "chrome";
         permission?: "allow" | "deny";
@@ -764,6 +767,7 @@ export interface components {
     tool_quota_check?: boolean;
     message_check?: boolean;
     run_onepassword?: boolean;
+    empty_run_secrets?: boolean;
     github_operator?: boolean;
     model_login?: boolean;
     model_login_move?: boolean;
@@ -1250,6 +1254,11 @@ export interface components {
     on_model_key_spent?: "wait";
     raises?: "never";
     idle_paused?: true;
+    wake?: {
+      trigger_id: string;
+      why: string;
+      at: string | null;
+    };
     waiting?: {
       for: "runner";
       ahead: number;
@@ -1852,6 +1861,11 @@ export interface components {
     ended_at: components["Timestamp"] | null;
     cost: components["Cost"];
     idle_paused?: true;
+    wake?: {
+      trigger_id: string;
+      why: string;
+      at: string | null;
+    };
     computer?: {
       kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
       provider: string;
@@ -2197,8 +2211,9 @@ export interface components {
     paused?: true;
     refused?: true;
     interrupted?: true;
+    reason?: "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "model_not_answering" | "workflow_failed" | "internal";
     turn_error?: true;
-    phase?: "runner_claimed" | "model_note";
+    phase?: "runner_claimed" | "model_note" | "computer_starting" | "computer_ready";
     origin?: "server" | "trigger";
     source?: "user_shell";
     trigger?: {
@@ -3109,11 +3124,23 @@ export interface operations {
         input: {
           content: string;
         };
+        wake?: {
+          by: "run";
+          reason: string;
+          until: string;
+        };
       };
       catchup_window_s: number;
       max_active_runs: number | null;
       failures_in_a_row: number;
       disabled: {
+        at: string;
+        reason: "wake_rests";
+        detail: string;
+      } | {
+        at: string;
+        reason: "turned_off_by_person";
+      } | {
         at: string;
         reason: "auto_paused";
       } | {
@@ -5548,11 +5575,23 @@ export interface operations {
         input: {
           content: string;
         };
+        wake?: {
+          by: "run";
+          reason: string;
+          until: string;
+        };
       };
       catchup_window_s: number;
       max_active_runs: number | null;
       failures_in_a_row: number;
       disabled: {
+        at: string;
+        reason: "wake_rests";
+        detail: string;
+      } | {
+        at: string;
+        reason: "turned_off_by_person";
+      } | {
         at: string;
         reason: "auto_paused";
       } | {
@@ -7707,11 +7746,23 @@ export interface operations {
           input: {
             content: string;
           };
+          wake?: {
+            by: "run";
+            reason: string;
+            until: string;
+          };
         };
         catchup_window_s: number;
         max_active_runs: number | null;
         failures_in_a_row: number;
         disabled: {
+          at: string;
+          reason: "wake_rests";
+          detail: string;
+        } | {
+          at: string;
+          reason: "turned_off_by_person";
+        } | {
           at: string;
           reason: "auto_paused";
         } | {
@@ -8140,6 +8191,9 @@ export interface operations {
         permission?: "allow" | "ask" | "deny";
       };
       calendar_events?: {
+        permission?: "allow" | "ask" | "deny";
+      };
+      wake?: {
         permission?: "allow" | "ask" | "deny";
       };
       browser?: {
@@ -8652,6 +8706,7 @@ export interface operations {
   releaseTriggerFiring: {
     body: {
       error: string;
+      reason?: "failed" | "cancelled";
     };
     answer: {
       key: string;
@@ -10361,11 +10416,23 @@ export interface operations {
         input: {
           content: string;
         };
+        wake?: {
+          by: "run";
+          reason: string;
+          until: string;
+        };
       };
       catchup_window_s: number;
       max_active_runs: number | null;
       failures_in_a_row: number;
       disabled: {
+        at: string;
+        reason: "wake_rests";
+        detail: string;
+      } | {
+        at: string;
+        reason: "turned_off_by_person";
+      } | {
         at: string;
         reason: "auto_paused";
       } | {

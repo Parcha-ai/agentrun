@@ -803,7 +803,8 @@ jobs:
   # A pypi job no runner picks up stays queued and holds the release open. The watchdog starts once publish has passed, so
   # the npm-release approval is behind both, reads this run's jobs every 30 seconds, and is done as soon as pypi has
   # started. pypi's time in the queue comes from the jobs API: since the latest of its created_at, its started_at and the
-  # npm jobs' started_at, so the wait for the approval never counts. It cancels the run only when all of these hold:
+  # npm jobs' started_at; once this watchdog has seen pypi waiting for its approval, since its first read that finds pypi
+  # queued, so the wait for the approval never counts. It cancels the run only when all of these hold:
   # pypi has been queued for 15 minutes; every job that writes to npm (NPM_JOBS) has completed with success, since a
   # cancel while npm publishes would leave half a release; and every other job (OTHER_JOBS: all but pypi, this one and
   # the jobs that wait for pypi) has finished, since GitHub cancels a whole run, never one job, and pypi must be all a
@@ -838,11 +839,14 @@ jobs:
           WATCH_SECONDS: 1380
         run: |
           start=$(date +%s)
-          box_since=
+          box_since=; pypi_waited=; pypi_since=
           while [ $(( $(date +%s) - start )) -lt "$WATCH_SECONDS" ]; do
             jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100") || jobs='{}'
             status=$(jq -r '[.jobs[]? | select(.name == "pypi") | .status][0] // ""' <<<"$jobs") || status=
-            queued_for=$(jq -r --arg names "$NPM_JOBS" '($names | split(" ")) as $n | [(.jobs[]? | select(.name == "pypi") | .created_at, .started_at), (.jobs[]? | select(.name | IN($n[])) | .started_at)] | map(select(. != null) | fromdateiso8601) | if length == 0 then "" else now - max | floor end' <<<"$jobs") || queued_for=
+            # pypi asks for an approval of its own, and in a later attempt the passed publish job keeps its first started_at as well: the
+            # API's times can all be older than that approval. Once pypi was seen waiting, its queue time starts at the first read that finds it queued.
+            case "$status" in waiting) pypi_waited=true; pypi_since= ;; queued) if [ -n "$pypi_waited" ]; then pypi_since=${pypi_since:-$(date +%s)}; fi ;; esac
+            queued_for=$(jq -r --arg names "$NPM_JOBS" --argjson since "${pypi_since:-null}" '($names | split(" ")) as $n | [(.jobs[]? | select(.name == "pypi") | .created_at, .started_at), (.jobs[]? | select(.name | IN($n[])) | .started_at)] | map(select(. != null) | fromdateiso8601) + [$since // empty] | if length == 0 then "" else now - max | floor end' <<<"$jobs") || queued_for=
             box=$(jq -r '[.jobs[]? | select(.name == "box") | .status][0] // ""' <<<"$jobs") || box=
             if [ "$box" = queued ]; then box_since=${box_since:-$(date +%s)}; box_for=$(( $(date +%s) - box_since )); else box_since=; box_for=; fi
             npm=$(jq -r --arg names "$NPM_JOBS" '($names | split(" ")) as $n | [.jobs[]? | select(.name | IN($n[]))] | "\(length == ($n | length) and all(.status == "completed" and .conclusion == "success")) \(map("\(.name)=\(.status)/\(.conclusion // "none")") | join(","))"' <<<"$jobs") || npm='false unreadable'

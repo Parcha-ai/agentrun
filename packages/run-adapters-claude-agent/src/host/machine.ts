@@ -233,6 +233,8 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       // Every other hook stays the host's own, read from it at each use: a copy would lose what its class or getters hold.
       hooks: Object.create(po.hooks, { beforeRequest: { value: async (request: ProxyRequest) => {
         if (request.conversation !== undefined) await route.childRecorded?.(request.conversation);
+        // The drive has ended and its CLI is killed: a request already on its way here is not admitted, sent or booked.
+        ctx.signal.throwIfAborted();
         return po.hooks.beforeRequest(request);
       } } }) as ModelProxyHooks,
       ...(po.turn ? { turn: po.turn } : {}),

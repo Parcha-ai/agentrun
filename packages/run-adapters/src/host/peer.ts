@@ -311,14 +311,80 @@ async function holdsInSliced(dir: string, link: string, turn: () => Promise<void
   return false;
 }
 
-/** Whether `pid` has exited and holds nothing open (a zombie, or dead), from its state in /proc/<pid>/stat. */
-function exited(pid: number): boolean {
+/** The state, the kernel's flags and the number of threads of a process or a thread, from its `stat` file (fields 3, 9 and
+ *  20), or undefined once it is gone. */
+function lifeOf(stat: string): { ended: boolean; exiting: boolean; threads: number } | undefined {
+  let fields: string[];
   try {
-    const text = readFileSync(`/proc/${pid}/stat`, "utf8");
-    return /^[ZX]/.test(text.slice(text.lastIndexOf(")") + 2));
+    const text = readFileSync(stat, "utf8");
+    fields = text.slice(text.lastIndexOf(")") + 2).split(" ");
   } catch {
-    return true;
+    return undefined;
   }
+  return { ended: /^[ZX]/.test(fields[0]!), exiting: (Number(fields[9 - 3]) & PF_EXITING) !== 0, threads: Number(fields[20 - 3]) };
+}
+
+/** PF_EXITING, in the flags /proc/<pid>/stat shows. */
+const PF_EXITING = 0x4;
+
+/** Whether `pid` has exited and holds nothing open: gone, or a zombie with no thread left. A process whose first thread has
+ *  ended reads as a zombie too while others of it live on, with its open files. */
+function exited(pid: number): boolean {
+  const life = lifeOf(`/proc/${pid}/stat`);
+  return life === undefined || (life.ended && !(life.threads > 1));
+}
+
+/** The threads of `pid` but its first one, as /proc lists them. */
+function otherThreads(pid: number): string[] {
+  try {
+    return readdirSync(`/proc/${pid}/task`).filter((tid) => tid !== String(pid));
+  } catch {
+    return [];
+  }
+}
+
+/** Whether `pid` is gone or on its way out with every thread it has: the kernel marks each so before it takes the process's
+ *  memory, from when its files can't be read, and closes them only then. No code of its program runs from that mark on, and
+ *  nothing clears it. A live process that hides its files doesn't carry it. */
+function exiting(pid: number): boolean {
+  const life = lifeOf(`/proc/${pid}/stat`);
+  if (life === undefined) return true;
+  if (!life.exiting) return false;
+  const others = otherThreads(pid);
+  // More threads than are listed: one of them can't be spoken for.
+  if (others.length < life.threads - 1) return false;
+  return others.every((tid) => lifeOf(`/proc/${pid}/task/${tid}/stat`)?.exiting ?? true);
+}
+
+/** Whether the first thread of `pid` has ended or is on its way out: from then on the process's own table says nothing (it
+ *  can't be read, or reads empty to a privileged reader), and what it holds open is in the tables of the threads that live
+ *  on. Asked after the table was read. */
+function firstThreadLeaves(pid: number): boolean {
+  const life = lifeOf(`/proc/${pid}/stat`);
+  return life !== undefined && (life.ended || life.exiting);
+}
+
+/** Whether thread `tid` of `pid`, whose table can't be read, lives on: neither ended nor on its way out, as it is now. Asked
+ *  after its table was read, so one that ended in between is not taken for one that hides its files. */
+function threadHides(pid: number, tid: string): boolean {
+  const life = lifeOf(`/proc/${pid}/task/${tid}/stat`);
+  return life !== undefined && !life.ended && !life.exiting;
+}
+
+/** holdsIn for the process `pid`, by the threads that live on once its first one doesn't: undefined also when one of those
+ *  can't be read and none is read holding `link`. */
+function holdsNow(pid: number, link: string): boolean | undefined | null {
+  const own = holdsIn(`/proc/${pid}/fd`, link);
+  if (own || own === null || !firstThreadLeaves(pid)) return own;
+  let read: boolean | undefined;
+  let hides = false;
+  for (const tid of otherThreads(pid)) {
+    const held = holdsIn(`/proc/${pid}/task/${tid}/fd`, link);
+    if (held) return true;
+    if (held === false) read = false;
+    else if (held === undefined && threadHides(pid, tid)) hides = true;
+  }
+  return hides ? undefined : read;
 }
 
 /** The most a walk of /proc reads before it lets the event loop run, in milliseconds. Each read is a short system call,
@@ -415,17 +481,23 @@ async function holdersOf(
   const one = async (pid: number) => {
     if (!runsAs(pid, uid)) return;
     const held = await holdsInSliced(`/proc/${pid}/fd`, link, turn, () => holding(pid));
-    // A zombie's files are closed: it can't be read, and it holds nothing.
-    if (held === undefined && !exited(pid)) return void unreadable.push(pid);
-    if (held) return;
-    if (!threads || held === null) return;
-    let tids: string[] = [];
-    try {
-      tids = readdirSync(`/proc/${pid}/task`);
-    } catch {}
-    for (const tid of tids) {
-      if (tid !== String(pid) && await holdsInSliced(`/proc/${pid}/task/${tid}/fd`, link, turn, () => holding(pid))) return;
+    if (held || held === null) return;
+    const leaves = firstThreadLeaves(pid);
+    // A zombie's files are closed: it holds nothing. One whose first thread alone has ended is read by the threads that
+    // live on.
+    if (leaves && exited(pid)) return;
+    if (!leaves && held === undefined) return void (exited(pid) || unreadable.push(pid));
+    if (!leaves && !threads) return;
+    let read = !leaves;
+    let hides = false;
+    for (const tid of otherThreads(pid)) {
+      const its = await holdsInSliced(`/proc/${pid}/task/${tid}/fd`, link, turn, () => holding(pid));
+      if (its) return;
+      if (its === false) read = true;
+      else if (its === undefined && threadHides(pid, tid)) hides = true;
     }
+    // A living thread that can't be read may hold the socket, whatever the others hold.
+    if (hides || (!read && !exited(pid))) unreadable.push(pid);
   };
   for (const pid of pids) {
     const due = turn();
@@ -719,6 +791,9 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
     shortSettle.set(child.pid, child.start);
     return true;
   };
+  /** The children read holding the socket while they still ran the pin's program, or in the middle of their exec, every
+   *  copy they held close-on-exec: whatever such a child runs next doesn't have the socket. By pid, with the start time. */
+  const closing = new Map<number, string>();
   const readExec = (pid: number, parent: number): boolean => {
     const probe = execProbe(pid, parent, `socket:[${inode}]`);
     const check = childChecks.get(pid)!;
@@ -730,9 +805,9 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
   };
   /** Whether every holder in `found` that is no pin is a live pin's own child that still runs the pin's own program (not
    *  exec'd yet: only the pin's code has run in it), is in the middle of its exec (midExec), or has let go of the socket
-   *  since, or is gone. A child that runs another program and still holds the socket kept it across exec: it is refused
-   *  at once, even if it lets go later. One that runs another program and holds it no more exec'd after the scan read
-   *  it, and its exec closed it. */
+   *  since, or is gone, or was to close it at its exec (closing) and is on its way out (exiting). A child that runs
+   *  another program and still holds the socket kept it across exec: it is refused at once, even if it lets go later. One
+   *  that runs another program and holds it no more exec'd after the scan read it, and its exec closed it. */
   const settleLimit = async (found: number[]): Promise<number> => {
     let limit = SETTLE_MS.length;
     for (const pid of found) {
@@ -746,7 +821,7 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
         if (shortSettle.get(pid) === stat.start) limit = SAME_PROGRAM_RESCANS;
         continue;
       }
-      let holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
+      let holds = holdsNow(pid, `socket:[${inode}]`);
       if (holds === true) {
         if (readExec(pid, parent.pid)) {
           if (shortSettle.get(pid) === stat.start) limit = SAME_PROGRAM_RESCANS;
@@ -754,9 +829,9 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
         }
         // Not in the middle of its exec when the probe read it: its exec may have ended since it was read holding the
         // socket, and closed it. It is read again, as it is now.
-        holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
+        holds = holdsNow(pid, `socket:[${inode}]`);
       }
-      if (holds === null || (holds === undefined && exited(pid))) continue;
+      if (holds === null || (holds === undefined && (exited(pid) || (closing.get(pid) === stat.start && exiting(pid))))) continue;
       if (holds !== false) return 0;
     }
     return limit;
@@ -770,10 +845,20 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
     if (!stat || live.some((own) => samePin(own, { pid, start: stat.start }))) return false;
     const parent = live.find((own) => own.pid === stat.ppid);
     if (!parent) return false;
-    if (canSettle({ pid, start: stat.start }, parent, imageNow(pid), imageNow(stat.ppid))) return false;
-    if (readExec(pid, parent.pid)) return false;
+    closing.delete(pid);
+    const runsPins = () => canSettle({ pid, start: stat.start }, parent, imageNow(pid), imageNow(stat.ppid));
+    if (runsPins()) {
+      // Its program is read again after the marks are: they are the marks of a process that hadn't exec'd.
+      const { cloexec } = execProbe(pid, parent.pid, `socket:[${inode}]`);
+      if (cloexec.length > 0 && cloexec.every(Boolean) && runsPins()) closing.set(pid, stat.start);
+      return false;
+    }
+    if (readExec(pid, parent.pid)) {
+      closing.set(pid, stat.start);
+      return false;
+    }
     // Its exec may have closed the socket since it was read: only one that holds it still kept it.
-    const kept = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`) === true;
+    const kept = holdsNow(pid, `socket:[${inode}]`) === true;
     childChecks.get(pid)!.kept = kept;
     return kept;
   };

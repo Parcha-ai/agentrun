@@ -50,6 +50,12 @@ export const NO_COST_WORDS_ENV = "AGENTRUN_NO_COST_WORDS";
  *  origins (api-only.ts apiOnlyMcpSave; the serve README's API-only section). */
 export const WORKSPACE_MCP_PUBLIC_HTTPS_ENV = "AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS";
 
+/** A run that completed sleeps and is woken: a message_run trigger opens it again, and its agent may set such a trigger on
+ *  its own run (the serve README's section on wakes). On only when every server and every runner of the store is of a
+ *  build that knows it, and off again before any of them goes back to an earlier one: an earlier server takes a wake for
+ *  a plain message_run trigger. Off, a wake stays in the store as it is: none is fired, and none is lost. */
+export const RUN_WAKES_ENV = "AGENTRUN_RUN_WAKES";
+
 /** What each setting means on, and off where off needs saying: the words a refused value answers. */
 const SWITCHES = {
   AGENTRUN_TOOL_ADMISSION_V1: ["allow tool admission when ready"],
@@ -61,6 +67,7 @@ const SWITCHES = {
   [SHARE_HOST_ENV]: ["serve shares under /r/ alone", "the whole server"],
   [WEB_JEV_OFF_ENV]: ["Jev ranks and picks nothing for the web tools", "Jev ranks web_search's results where the server holds a TypeSafe key"],
   [NO_COST_WORDS_ENV]: ["timeline rows say no cost in words, their usage alone carries it", "the usage and charge rows say their cost"],
+  [RUN_WAKES_ENV]: ["a run that completed is woken by its triggers and may set its own wakes; only when every server and runner of the store is new", "wakes stay in the store, none fired and none lost; set it before going back to an earlier build"],
   [WORKSPACE_MCP_PUBLIC_HTTPS_ENV]: ["a workspace saves a per_run MCP server at any public https origin", "at the operator's MCP origins alone"],
 } as const satisfies Record<string, readonly [string, string?]>;
 
@@ -105,6 +112,15 @@ export function webJevOff(env: NodeJS.ProcessEnv): boolean {
     return switchFrom(WEB_JEV_OFF_ENV, env);
   } catch {
     return true;
+  }
+}
+
+/** Whether runs are woken here (AGENTRUN_RUN_WAKES on). The CLI refuses any other value at start; one met later reads as off. */
+export function runWakes(env: NodeJS.ProcessEnv): boolean {
+  try {
+    return switchFrom(RUN_WAKES_ENV, env);
+  } catch {
+    return false;
   }
 }
 
