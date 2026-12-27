@@ -1655,7 +1655,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         };
         // The calls of one answer take the slot in the order the model made them, not in the order they or their looks came.
         // A script's call has no line to wait for, and its script may be what the calls in line wait behind.
-        const entered = await (nested ? enter() : lane.entry.enter(callId, looked, enter));
+        const entered = await (nested ? enter() : lane.entry.enter(callId, () => looked.then(() => lane.read()), enter));
         if (!entered) return { contentItems: [{ type: 'inputText', text: LAGGING_RESULT }], success: false };
         // Tracked for the invocation: a re-attach waits for it, so the next drive reads its real outcome.
         const { run } = entered;
