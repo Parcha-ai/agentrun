@@ -37,6 +37,9 @@ export interface Dialect {
    *  that cuts it before it is a string (journal/light-record.ts): where the database can say a value's length without
    *  reading it. Elsewhere the column as it is. */
   textOrBytesOver(column: string, bytes: number): string;
+  /** The SHA-256 of TEXT column `column`'s UTF-8 bytes, as lowercase hex, SQL NULL when the column is: made where the row
+   *  is read, so a reader that only compares a long text never takes the text. */
+  sha256Hex(column: string): string;
   /** trigger_firings' insertion order: the tie-break of rows written in the same ms. */
   readonly firingOrder: string;
   /** No row limit, before an OFFSET. */
@@ -102,6 +105,8 @@ export const SQLITE: Dialect = {
   jsonArrayLength: (column) => `json_array_length(${column})`,
   jsonWithout: (column, key) => `json_remove(${column}, ${jsonPath([key])})`,
   // octet_length reads a TEXT value's size from its record header, not the value; a BLOB cast reaches the reader as bytes.
+  // SQLite has no digest of its own: its connection's worker gives it this function (sqlite/worker.ts).
+  sha256Hex: (column) => `agentrun_sha256_hex(${column})`,
   textOrBytesOver: (column, bytes) => `CASE WHEN octet_length(${column}) > ${Math.trunc(bytes)} THEN CAST(${column} AS BLOB) ELSE ${column} END`,
   firingOrder: "rowid",
   limitAll: "LIMIT -1",

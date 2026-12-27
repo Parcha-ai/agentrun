@@ -515,14 +515,25 @@ export interface RunLaunchInput {
 export const CENSUS_UNSCANNED = JSON.stringify("unscanned");
 
 /** A run's launch as the store holds it: the body the runner reads at its claim, and its sealed bytes, which the store never
- *  opens. `census`: null until an end erased its sealed bytes (none handed, none erased yet, or a run ended before the census
- *  was kept); then the JSON text the last end that erased them wrote (RunPatch.census, run-census.ts), or CENSUS_UNSCANNED when that end had none made under them. */
+ *  opens. It names no census: the reads that take one say so (RunLaunchCensusRow, RunLaunchCensusDigestRow). */
 export interface RunLaunchRow {
   readonly runId: string;
   readonly body: unknown;
   readonly sealed: Uint8Array | null;
-  readonly census: string | null;
   readonly createdAt: number;
+}
+
+/** A launch row with its census's text (Runs.launchWithCensus), up to 512 KiB. `census`: null until an end erased its sealed bytes (none handed, none erased yet, or a run ended before the census
+ *  was kept); then the JSON text the last end that erased them wrote (RunPatch.census, run-census.ts), or CENSUS_UNSCANNED when that end had none made under them. */
+export interface RunLaunchCensusRow extends RunLaunchRow {
+  readonly census: string | null;
+}
+
+/** A launch row with its census's digest in place of the text (Runs.launchWithCensusDigest). `censusDigest`: null when the
+ *  launch has no census (RunLaunchCensusRow.census null), else the hex SHA-256 of its text (run-census.ts censusDigest),
+ *  CENSUS_UNSCANNED's among them. */
+export interface RunLaunchCensusDigestRow extends RunLaunchRow {
+  readonly censusDigest: string | null;
 }
 
 /** A message's new launch secrets (runs.command, runs.reopen): `launchSealed` replaces the run's launch `sealed` in the
@@ -1491,8 +1502,15 @@ export interface Runs {
    *  runner reads it at each claim. */
   fetchScope(id: string): Promise<RunFetchScope | null | undefined>;
   /** The run's launch row (the runner reads it at its claim; the server for views). StoreLaunchMissing when the run has
-   *  none (it was not started with one), never a default. */
+   *  none (it was not started with one), never a default. Its census is not read: a reader that needs its text, or whether
+   *  there is one, asks launchWithCensus or launchWithCensusDigest. */
   launch(runId: string): Promise<RunLaunchRow>;
+  /** Runs.launch with the text of the launch's census, up to 512 KiB, in the same read: for a reader that cuts or counts by
+   *  it (run-census.ts, the cut read of a file), never one that only reads the launch. */
+  launchWithCensus(runId: string): Promise<RunLaunchCensusRow>;
+  /** Runs.launch with whether the launch has a census and which, by its digest, in the same read: the database makes the
+   *  digest, so the text never leaves it. */
+  launchWithCensusDigest(runId: string): Promise<RunLaunchCensusDigestRow>;
   /** EXPERIMENTAL: the id of agent `agentId`'s newest pane that has not ended and has no stop or cancel asked of it
    *  (create's `pane`: the one a start that names no pane joins), else undefined. Read under no lock: the pane may end, or
    *  be asked to, before its reader acts on it, and create's own check (PaneLive, PaneStopping, PaneLimit) decides a start
