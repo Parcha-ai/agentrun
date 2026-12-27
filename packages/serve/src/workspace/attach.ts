@@ -73,6 +73,7 @@ import type {
 } from "@parcha/agentrun-computer";
 import { listProcesses } from "@parcha/agentrun-computer";
 import { logLine } from "../print.js";
+import { readUntil } from "../paid-calls.js";
 import { relativeSegments } from "./paths.js";
 import {
   abortError, type Entry, EXEC_OUTPUT_MAX, type ExecOptions, type ExecResult, type GrepOptions, type GrepResult, READ_MAX, type Stat,
@@ -162,6 +163,8 @@ const outsideCall = AsyncLocalStorage.snapshot();
  *  folder's sync goes on behind it: the run's end and park wait for that sync (synced-folder.ts earlyAnswers). Any other
  *  append waits for it itself. */
 export const OUTPUT_DIR = ".agentrun/output";
+/** The mark of a step whose answer nobody reads, whatever it says (readUntil). */
+const UNREAD = AbortSignal.abort();
 /** How long exec waits for the computer's word on when a process ended. */
 const LIST_MS = 5_000;
 /** What exec's answer says when it goes out before the program's end was seen: the computer did not say it ended, or it
@@ -206,17 +209,19 @@ const chunks = (bytes: Uint8Array): Uint8Array[] => {
 export function attachedWorkspace(base: Workspace, computer: AttachableComputer, options: { readonly synced?: (path: string, only?: "file") => Promise<boolean>; readonly copied?: { readonly runId?: string; readonly log: (line: string) => void; readonly behind?: Behind } } = {}): Workspace {
   const call = <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: LandedOptions): Promise<Result<DaemonMethods[M]["result"]>> => (options === undefined ? computer.client.call(method, params) : computer.client.call(method, params, options));
   /** What the computer's list says of process `id`: whether it ended, and whether it ran for less than `ms` by the
-   *  computer's own clock. No answer within LIST_MS, or a list without it: neither. */
+   *  computer's own clock. No answer within LIST_MS, or a list without it: neither, and why is not read. */
   const listedEnd = async (id: string, ms: number): Promise<{ ended: boolean; within: boolean }> => {
     const signal = AbortSignal.timeout(LIST_MS);
     // The wait ends here too: a client may not heed the signal.
     const cut = new Promise<undefined>((resolve) => signal.addEventListener("abort", () => resolve(undefined), { once: true }));
-    const listed = await Promise.race([listProcesses(computer.client, { signal }).catch(() => undefined), cut]);
+    const listed = await Promise.race([readUntil(UNREAD, () => listProcesses(computer.client, { signal })).catch(() => undefined), cut]);
     const one = listed?.ok ? listed.value.find((process) => process.id === id) : undefined;
     if (one === undefined || one.endedAt === null) return { ended: false, within: false };
     return { ended: true, within: one.endedAt - one.startedAt < ms };
   };
   const { copied } = options;
+  /** `call`, for a step that may still wait once what it is part of was answered (`unread`, aborted then). */
+  const callUntil = (unread: AbortSignal): typeof call => (method, params, asked) => readUntil(unread, () => call(method, params, asked));
   /** One log line for what failed behind an answer that had gone out. */
   const say = (event: string, code: string): void => {
     try {
@@ -229,10 +234,12 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
   const appendKept = async (rel: string, abs: string, data: string): Promise<void> => {
     let landed: LandedOptions["landed"];
     const there = new Promise<{ answer: Result<unknown> }>((resolve) => { landed = (answer) => resolve({ answer }); });
-    const wrote = call("files.write", { path: abs, data, append: true, parents: true }, { landed });
+    const answered = new AbortController();
+    const wrote = callUntil(answered.signal)("files.write", { path: abs, data, append: true, parents: true }, { landed });
     const first = await Promise.race([value(wrote, rel).then(() => undefined), there]);
     if (first === undefined) return;
     await value(Promise.resolve(first.answer), rel);
+    answered.abort();
     const over = Promise.all([unsynced.get(rel), wrote.then((result) => (result.ok ? undefined : say("command_output_sync_failed", result.error.code)), () => say("command_output_sync_failed", "failed"))]).then(() => {
       if (unsynced.get(rel) === over) unsynced.delete(rel);
     });
@@ -520,17 +527,19 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       if (signal?.aborted) throw abortError(signal);
       const { abs, rel } = at(options.cwd ?? "");
       const { stdin } = options;
+      const over = new AbortController();
+      const step = callUntil(over.signal);
       // The start's own answer waits for the folder's sync. In a copied folder where a command was answered early that may
       // take minutes, with the program running: its id and its age come first then (LandedOptions), and its limit counts
       // from its start. The start's answer is waited for with the output below, so a sync that failed still fails the call.
       let landed: LandedOptions["landed"];
       const first = new Promise<{ id: string; sinceMs: number }>((resolve) => { landed = (started, sinceMs) => { if (started.ok) resolve({ id: (started.value as ProcessStartResult).id, sinceMs }); }; });
-      const start = value(call("process.start", { argv: [...argv], cwd: abs, env: { ...options.env }, ...(stdin !== undefined ? { stdin: true } : {}) }, ...(copied === undefined ? [] : [{ landed }])), rel);
+      const start = value(step("process.start", { argv: [...argv], cwd: abs, env: { ...options.env }, ...(stdin !== undefined ? { stdin: true } : {}) }, ...(copied === undefined ? [] : [{ landed }])), rel);
       const { id, sinceMs } = await Promise.race([start.then((started) => ({ id: started.id, sinceMs: undefined })), first]);
       const feed = async (bytes: Uint8Array): Promise<void> => {
         const parts = chunks(bytes);
         for (const [i, part] of parts.entries()) {
-          const wrote = await call("process.write", { id, data: base64(part), ...(i === parts.length - 1 ? { close: true } : {}) });
+          const wrote = await step("process.write", { id, data: base64(part), ...(i === parts.length - 1 ? { close: true } : {}) });
           if (wrote.ok) continue;
           // computerd answers invalid once the program closed its stdin or ended (EPIPE, EIO, a closed file, "has ended",
           // "stdin is closed"): the program answers as it ended. Its catch-all for any other error of the write is
@@ -541,7 +550,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
           // or abort, that answer stands instead.
           if (timedOut || aborted) return;
           if (wrote.error.code === "invalid") {
-            await call("process.write", { id, close: true }).catch(() => undefined);
+            await step("process.write", { id, close: true }).catch(() => undefined);
             return;
           }
           throw new WorkspaceError(CODES[wrote.error.code] ?? "UNAVAILABLE", `${JSON.stringify(rel === "" ? "." : rel)}: the program's input could not be written: ${wrote.error.message}`, { path: rel });
@@ -550,7 +559,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       let timedOut = false;
       let aborted = false;
       let truncated = false;
-      const kill = (): void => void call("process.signal", { id, signal: "KILL" }).catch(() => undefined);
+      const kill = (): void => void step("process.signal", { id, signal: "KILL" }).catch(() => undefined);
       // The calls that end the process and see it ended answer once the folder is synced, which may take minutes. So a
       // process the deadline ended in a copied folder is waited for EXEC_LATE_MS, then the answer goes without it: the
       // KILL and the sync go on behind it (waitBehind). In any other folder, which has no last sync before the run's end,
@@ -569,7 +578,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
         timedOut = true;
         if (copied === undefined) return kill();
         for (const stream of ["stdout", "stderr"] as const) {
-          call("process.read", { id, stream, offset: read[stream], waitMs: 0 }).then((page) => { if (page.ok) atDeadline.push({ stream, page: page.value }); }, () => undefined);
+          step("process.read", { id, stream, offset: read[stream], waitMs: 0 }).then((page) => { if (page.ok) atDeadline.push({ stream, page: page.value }); }, () => undefined);
         }
         kill();
         lateTimer = setTimeout(() => void listedEnd(id, timeoutMs).then(({ ended, within }) => {
@@ -607,7 +616,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       };
       const readAll = async (stream: "stdout" | "stderr"): Promise<void> => {
         for (;;) {
-          const page = await value(call("process.read", { id, stream, offset: read[stream], waitMs: EXEC_READ_WAIT_MS }), rel);
+          const page = await value(step("process.read", { id, stream, offset: read[stream], waitMs: EXEC_READ_WAIT_MS }), rel);
           if (answered) return;
           take(stream, page);
           if (page.exited) {
@@ -619,7 +628,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       let exit: ProcessExit | undefined;
       try {
         const ended = await orLate(Promise.all([readAll("stdout"), readAll("stderr"), start, ...(stdin !== undefined ? [feed(stdin)] : [])]));
-        if (ended !== undefined) exit = await orLate(value(call("process.wait", { id, timeoutMs: EXEC_EXIT_WAIT_MS }), rel));
+        if (ended !== undefined) exit = await orLate(value(step("process.wait", { id, timeoutMs: EXEC_EXIT_WAIT_MS }), rel));
         if (exit === undefined) {
           for (const { stream, page } of atDeadline) take(stream, page);
           // Output is missing where a stream not read to its end has no page from the deadline, or had more than was read.
@@ -633,6 +642,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
         throw error;
       } finally {
         answered = true;
+        over.abort();
         clearTimeout(timer);
         clearTimeout(lateTimer);
         signal?.removeEventListener("abort", onAbort);
