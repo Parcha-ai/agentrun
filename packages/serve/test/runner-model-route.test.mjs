@@ -64,7 +64,7 @@ test("an Anthropic model's route goes to Anthropic itself, its key read by name,
   assert.equal(await route.provider.credential(), KEY, "its key, read by name when a request goes");
   assert.ok(route.price("claude-sonnet-5-5", usage(1_000, 100)) > 0, "priced from the catalog");
   assert.ok(route.contextWindow > 0 && route.outputCeiling > 0, `its window and ceiling: ${route.contextWindow}, ${route.outputCeiling}`);
-  assert.equal(route.like?.reasoning, undefined, "the headless session's model is as before");
+  assert.deepEqual([route.like?.reasoning, route.like?.adaptiveThinking, route.like?.thinkingLevelMap?.high], [true, true, "high"], "its session is told the model reasons and takes its effort by name");
 });
 
 test("under --faux the route answers a Messages request through its fetch from the faux model, and never the network", async () => {
