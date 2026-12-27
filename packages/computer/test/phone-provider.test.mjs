@@ -1246,6 +1246,24 @@ test("a phone that owes answers and sends nothing is pinged once, however many c
 	assert.equal(fake.phone.connected.size, 0);
 });
 
+test("phoned that ends while its ping is on the way ended by itself: not a silent line, and the next connect keeps the transport", async () => {
+	const { provider, fake } = await setup({}, { silence: { afterMs: 30, pingMs: 60_000 } });
+	const { value: ref } = await provider.create(SPEC, req());
+	const first = (await provider.connect(ref)).value;
+	const other = (await provider.connect(ref)).value;
+	fake.phone.silent.add(0);
+	const waits = first.client.call("apps.list", {});
+	while (pings(fake) === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+	fake.phone.phoned[0].stream.destroy();
+	assert.equal((await waits).error.code, "gone");
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(first.endedBy(), "program");
+	const again = (await provider.connect(ref)).value;
+	assert.equal((await again.client.call("apps.list", {})).ok, true);
+	assert.deepEqual(fake.serverCalls().filter((call) => call.startsWith("host:disconnect:")), []);
+	await Promise.all([first.close(), other.close(), again.close()]);
+});
+
 test("a call that still works is not cut: a long command, a phone slow to answer the ping, two calls at once", async () => {
 	const { provider, fake } = await setup({}, { silence: SILENCE });
 	const { value: ref } = await provider.create(SPEC, req());

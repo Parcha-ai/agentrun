@@ -1662,9 +1662,10 @@ function watched(client: DaemonClient, { afterMs, pingMs }: Silence, silent: () 
 		since ??= performance.now();
 		if (performance.now() - since < afterMs) return;
 		asking = true;
-		void client.call("ping", {}, { signal: AbortSignal.timeout(pingMs) }).then(() => {
+		void client.call("ping", {}, { signal: AbortSignal.timeout(pingMs) }).then((answer) => {
 			asking = false;
-			if (client.heard !== heard) return;
+			// gone: the connection ended meanwhile, by a cause of its own that the ping failed with.
+			if (client.heard !== heard || (!answer.ok && answer.error.code === "gone")) return;
 			clearInterval(looks);
 			silent();
 		});
