@@ -62,6 +62,7 @@ import { type Card, createSurface } from "@parcha/agentrun-computer/surface";
 import type { AttachableComputer, AttachCaller, Behind, MountCheck, Processes, ReadBackOptions } from "./attach.js";
 import { claimCutClient } from "../computer-calls.js";
 import { portOf, type ShellPolicy } from "./computer-ports.js";
+import { withoutRunToken } from "../onepassword/run-token.js";
 import type { CommandEnv } from "../runner/operator-github.js";
 import { answerText, type PiAnswer, piExecutor, type PiExecutor } from "./executors.js";
 import { ARCHIL_MAX_EXEC_S, type Hands, handsOf, MAX_EXEC_S, shellEnv } from "./hands.js";
@@ -502,11 +503,14 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   // none under a bash policy, whose git has no transport at all (protocol.allow never), so a stricter policy stays strict.
   const commandEnv = options.bashPolicy === undefined ? options.commandEnv : undefined;
   const perCommand = commandEnv ? { commandEnv } : {};
+  // A command that runs at the disk (Archil's exec) gets no 1Password token: that goes to a computer's commands alone.
+  const folderEnv = mounted === undefined && options.mode === 2 ? withoutRunToken(commandEnv) : commandEnv;
+  const perFolderCommand = folderEnv ? { commandEnv: folderEnv } : {};
   // And on Archil's serverless exec, no network for the shell's commands.
   const network = options.bashPolicy !== undefined && mounted === undefined && options.mode === 2 ? { network: "deny" as const } : {};
   // What the run's tools write through: never under .agents/, and read there from the claim's skills (agentsShut).
   const tooled = agentsShut(attached, options.skills);
-  const fileEnv = piEnv(tooled, { cwd, aliases: names.slice(1), env, defaultTimeoutS: maxExecS, ...(prelude ? { prelude } : {}), ...network, ...perCommand });
+  const fileEnv = piEnv(tooled, { cwd, aliases: names.slice(1), env, defaultTimeoutS: maxExecS, ...(prelude ? { prelude } : {}), ...network, ...perFolderCommand });
   const tools = Object.fromEntries([...fileTools(), bashTool()].map((tool) => [tool.name, tool]));
   const read = mounted === undefined ? tools.read! : readAnywhereInComputer(tools.read!, attached, names, env);
   const executor = (tool: typeof read) => piExecutor(tool, fileEnv, options.context);
@@ -522,7 +526,7 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
     filed,
     // The computer's processes, for the five background tools: the attached Workspace's own; none when the folder is not
     // attached, or the run has no shell. The kind's ports beside them.
-    hands: { ...handsOf(tooled, { maxExecS, env, ...(prelude ? { prelude } : {}), ...network, ...perCommand, ...(mounted === undefined || shell === "none" ? {} : { processes: attached.process }) }), ...ports },
+    hands: { ...handsOf(tooled, { maxExecS, env, ...(prelude ? { prelude } : {}), ...network, ...perFolderCommand, ...(mounted === undefined || shell === "none" ? {} : { processes: attached.process }) }), ...ports },
     shell,
     computerImages: mounted !== undefined,
     kinds,
