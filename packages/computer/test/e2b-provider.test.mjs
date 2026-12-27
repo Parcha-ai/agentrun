@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { AttachHub, checkLifetime, kindRefusals, MACHINE_TOKEN_SOURCE, MemoryMachineTokens } from "../dist/index.js";
+import { E2B as E2B_DESCRIPTOR } from "../dist/descriptors/e2b.js";
 import * as registry from "../dist/providers.js";
 import { fakeObjects } from "./fake-archil.mjs";
 import { bootDial, desktopOverDial, dialServer } from "./fake-dial-host.mjs";
@@ -672,7 +673,6 @@ test("prepareImage answers the public box template with no SDK call and no wait 
 
 // --- the operator's settings: the clouds that speak E2B's API, and a template of their own ---
 
-const { E2B: E2B_DESCRIPTOR } = await import("../dist/descriptors/e2b.js");
 const PROXY = "http://proxy.example:3128/";
 
 /** E2B's create() options from a server's keys, by its descriptor's names, as serve maps them (computer-keys.ts

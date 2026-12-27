@@ -7,7 +7,8 @@ import { falModelIdIssue } from "../fal-gateway-models.js";
 import { FAL_LENGTH_RULES } from "../fal-length-rule.js";
 import { falHidden } from "../fal-price.js";
 import type { PaidBooking } from "../paid-calls.js";
-import { mediaAssets, type MediaPin, type MediaResolver } from "./media-assets.js";
+import { SAVE_MAX_BYTES } from "../web-save.js";
+import { mediaAssets, type MediaPin, type MediaResolver, OutputUnread } from "./media-assets.js";
 import { driveMediaJob, MEDIA_UNPRICED_MARKS, type MediaJobState, type MediaReceipt } from "./media-job.js";
 import { MediaProblem } from "./media-failure.js";
 import { runMediaProgram, type MediaCall, type MediaProgram, type MediaRecord, type MediaStep } from "./media-program.js";
@@ -51,7 +52,8 @@ const BASE_SCRIPT_MS = 90_000;
 // A media service failure that says whether the same call may go through in a moment (a 5xx, a timeout or rate limit
 // answer, a page with no body) or fails the same way again (no key or no gateway route, a 401/403 or other refusal, an
 // answer larger than the call takes). The message is the same either way: no service text crosses into it. A non-OK
-// answer keeps its status, so a catalog read can tell a query it rejected (400/422) from a refusal of the run.
+// answer keeps its status, so a catalog read can tell a query it rejected (400/422) from a refusal of the run, and a file
+// read a file that can't be had from a service that failed; an answer larger than the call takes is a 413.
 class BrokerFault extends Error {
   constructor(message: string, readonly transient: boolean, readonly status?: number) {
     super(message);
@@ -73,13 +75,13 @@ async function broker(host: MediaHost, path: string, limit: number, body?: unkno
     void response.body?.cancel().catch(() => {});
     const transient = response.ok ? !response.body : TRANSIENT_STATUS(response.status);
     throw new BrokerFault("The media service could not read this model or file.", transient,
-      response.ok ? undefined : response.status);
+      response.ok ? (response.body ? 413 : undefined) : response.status);
   }
   const chunks: Uint8Array[] = [];
   let size = 0;
   for await (const chunk of response.body) {
     size += chunk.length;
-    if (size > limit) throw new BrokerFault("Media input too large.", false);
+    if (size > limit) throw new BrokerFault("Media input too large.", false, 413);
     chunks.push(chunk);
   }
   const mime = response.headers.get("content-type")?.split(";")[0]?.trim() || "application/octet-stream";
@@ -184,6 +186,10 @@ export function unsavedReasons(unsaved: readonly { refused?: string; error?: str
   });
 }
 
+const SAVE_MAX_MIB = SAVE_MAX_BYTES / (1024 * 1024);
+/** The words an output past the most a file may be is refused in (pi-browser public-fetch.ts publicDownload). */
+const OVER_MAX = `refused: the file is over ${SAVE_MAX_MIB} MiB`;
+
 export type MediaOutcome = { state: "parked"; wakeAt: number } | { state: "ended"; output: JsonValue };
 
 export async function mediaEffects(program: MediaProgram, host: MediaHost, history: readonly MediaEntry[]): Promise<MediaOutcome> {
@@ -255,7 +261,16 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
   }
   const resolve: MediaResolver = async (source, maxBytes) => {
     if ("disk_path" in source) throw new MediaProblem({ kind: "disk_path" });
-    return broker(host, "/grep/fal/upload", Math.min(INPUT_BYTES, maxBytes), { source });
+    try {
+      return await broker(host, "/grep/fal/upload", Math.min(INPUT_BYTES, maxBytes), { source });
+    } catch (error) {
+      // The service's answer about the file itself: too large, not there or not a reference. Its 403 can also refuse the
+      // run itself (its key, its access), so that one is never told as the file's fault.
+      const status = error instanceof BrokerFault ? error.status : undefined;
+      if (status === 413) throw new MediaProblem({ kind: "input_file", why: "too_large" });
+      if (status === 404 || status === 422) throw new MediaProblem({ kind: "input_file", why: "unreadable" });
+      throw error;
+    }
   };
   const assets = mediaAssets({
     ...host.gateway, runId: host.runId, signal: host.signal, pins, resolve,
@@ -337,28 +352,38 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
         // the program advance to another paid effect after a rejected receipt.
         if (host.tools?.rejectedCall) throw new Error("Media receipt rejected.");
         receipt = job.receipt;
-        const unsaved = job.answer.unsaved;
-        if (unsaved?.length) {
-          // Each collection's reasons journaled with the job and said on the runner's log, so its run's history says why no
-          // file landed. An output refused (bytes of no type the run's files take, a type fal names that none holds) is
-          // refused the same on every collection: the run ends here. One whose download or write failed is collected
-          // again, at most three times, counted apart from its failed result reads (media-job.ts failures). Either end is
-          // the program's typed failure, never an unexpected error.
-          const reasons = unsavedReasons(unsaved);
-          if (prior && "request_id" in prior) {
-            const saveFailures = (prior.saveFailures ?? 0) + 1;
-            if (!unsaved.some((one) => one.refused !== undefined) && saveFailures <= 3) {
-              const wakeAt = now() + 10_000;
-              await host.persist({ type: "job", job: { ...prior, wakeAt, saveFailures, unsaved: reasons } });
-              host.gateway.log?.(`media run ${host.runId} job ${index} collected again later (${saveFailures} of 3): unsaved=${JSON.stringify(reasons)}`);
-              return { state: "parked", wakeAt };
-            }
-            await host.persist({ type: "job", job: { ...prior, saveFailures, unsaved: reasons } });
+        let unsaved = job.answer.unsaved;
+        let unread = false;
+        if (!unsaved?.length) {
+          try {
+            result = await assets.collect(job.answer);
+            break;
+          } catch (error) {
+            // The output is in the run's files and only its read-back failed: collected again as a failed save is, from
+            // the same job and the file kept there (fal-gateway.ts), so nothing is made or paid for twice.
+            if (!(error instanceof OutputUnread)) throw error;
+            unread = true;
+            unsaved = [{ url: "", error: `not read back: ${error.message}` }];
           }
-          throw new MediaProblem({ kind: "output_unsaved" }, reasons);
         }
-        result = await assets.collect(job.answer);
-        break;
+        // Each collection's reasons journaled with the job and said on the runner's log, so its run's history says why no
+        // file landed. An output refused (bytes of no type the run's files take, a type fal names that none holds) is
+        // refused the same on every collection: the run ends here. One whose download or write failed is collected
+        // again, at most three times, counted apart from its failed result reads (media-job.ts failures). Either end is
+        // the program's typed failure, never an unexpected error.
+        const reasons = unsavedReasons(unsaved);
+        if (prior && "request_id" in prior) {
+          const saveFailures = (prior.saveFailures ?? 0) + 1;
+          if (!unsaved.some((one) => one.refused !== undefined) && saveFailures <= 3) {
+            const wakeAt = now() + 10_000;
+            await host.persist({ type: "job", job: { ...prior, wakeAt, saveFailures, unsaved: reasons } });
+            host.gateway.log?.(`media run ${host.runId} job ${index} collected again later (${saveFailures} of 3): unsaved=${JSON.stringify(reasons)}`);
+            return { state: "parked", wakeAt };
+          }
+          await host.persist({ type: "job", job: { ...prior, saveFailures, unsaved: reasons } });
+        }
+        throw new MediaProblem({ kind: "output_unsaved", ...(unread ? { unread } : {}),
+          ...(unsaved.some((one) => one.refused === OVER_MAX) ? { overMib: SAVE_MAX_MIB } : {}) }, reasons);
       }
     }
     const record = { index, kind, digest, result };

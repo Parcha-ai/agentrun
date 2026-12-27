@@ -18,6 +18,10 @@
 // (nor writes the meta): the file may be on the sink only under a path the listing no longer has, until a sync lists it
 // where it went and puts it there.
 //
+// A file whose check ran out of its own time at the sink (ComputerError.untilChanged) is not sent again until its size
+// or mtime changes: each sync skips it, lands the rest, and fails naming it. While one stands no delete lands, since what
+// was deleted may be on the sink only there and in that file; a path whose type changed is still removed first.
+//
 // What a sync holds is bounded by bytes, never by files: each file's bytes are held under a grant of the process's
 // ByteBudget (syncBudget unless given one), a file up to SYNC_WINDOW_BYTES whole, a larger one in pieces handed to the
 // sink as they come (SyncSink.putStream) under a grant of SYNC_WINDOW_BYTES. A sink that takes no pieces is handed each
@@ -26,7 +30,7 @@ import { createHash } from "node:crypto";
 import { pullTarStream, pushTar } from "./files.js";
 import { WORKSPACE } from "./mount.js";
 import { type ComputerClient, type FileEntry, MAX_CHUNK_BYTES, MAX_LIST_DEPTH, MAX_LIST_ENTRIES } from "./protocol.js";
-import { type ComputerErrorCode, fail, failAs, ok, type Result } from "./result.js";
+import { type ComputerError, type ComputerErrorCode, fail, failAs, ok, type Result } from "./result.js";
 import { type ByteBudget, type Release, SYNC_WINDOW_BYTES, syncBudget } from "./sync-budget.js";
 import { type TarEntry, tarStream, untarPieces } from "./tar.js";
 
@@ -155,8 +159,18 @@ class Slots {
 	}
 }
 
+/** What a sync is asked with (FolderSync.sync). */
+type SyncOptions = { signal?: AbortSignal; listed?: (entries: number) => void; taken?: (bytes: number) => void; moved?: () => void };
+
+/** Files not saved, in one sentence: each by its name, quoted where it holds what would break the line. */
+function unsavedWords(paths: readonly string[]): string {
+	const names = paths.slice(0, 3).map((path) => (/[\p{Cc}\u2028\u2029"]/u.test(path) || path.length > 200 ? JSON.stringify(path.slice(0, 200)) : path));
+	const one = paths.length === 1;
+	return `${names.join(", ")}${paths.length > names.length ? ` and ${paths.length - names.length} more` : ""} ${one ? "is" : "are"} not saved; files deleted since are kept in the saved copy until ${one ? "it is" : "they are"}`;
+}
+
 /** The folder's modes and links, from a listing; built by fromEntries, so a path such as `__proto__` is a key like any. */
-function metaOf(listing: ReadonlyMap<string, FileEntry>): FolderMeta {
+function metaOf(listing: ReadonlyMap<string, Pick<FileEntry, "type" | "mode" | "target">>): FolderMeta {
 	const modes: [string, number][] = [];
 	const links: [string, string][] = [];
 	for (const [path, entry] of [...listing].sort(([a], [b]) => (a < b ? -1 : 1))) {
@@ -216,6 +230,8 @@ export class FolderSync {
 	#racy = new Map<string, number>();
 	/** The meta last written, as JSON; undefined before any. */
 	#meta: string | undefined;
+	/** Files refused until they change (ComputerError.untilChanged), as they were listed then. */
+	#unsaved = new Map<string, { readonly size: number; readonly mtimeMs: number }>();
 	/** Told each time the sync under way got further (sync's `moved`); one sync at a time, so one is held. */
 	#moved: (() => void) | undefined;
 
@@ -253,6 +269,7 @@ export class FolderSync {
 		if (!listed.ok) return listed;
 		this.#manifest = new Map([...listed.value].map(([path, entry]) => [path, knownOf(entry, true)]));
 		this.#racy.clear();
+		this.#unsaved.clear();
 		this.#meta = JSON.stringify(metaOf(listed.value));
 		return ok(undefined);
 	}
@@ -266,6 +283,7 @@ export class FolderSync {
 	adopt(held: Iterable<readonly [string, "file" | "dir"]>): void {
 		this.#manifest = new Map([...held].map(([path, type]) => [path, { type, size: -1, mtimeMs: -1, mode: -1, settled: true }]));
 		this.#racy.clear();
+		this.#unsaved.clear();
 		this.#meta = undefined;
 	}
 
@@ -294,9 +312,26 @@ export class FolderSync {
 	 * budget (each body's size, at its header, before the body comes; given back for a retry), at each change.
 	 * `moved`: told each time the sync got further: a page of the listing came, bytes of a file came, or a write to the
 	 * sink landed. A sync that waits, or whose call failed, tells nothing, so a caller can tell one still working from one
-	 * that stands still.
+	 * that stands still. A file refused until it changes is skipped while it is as it was, and holds back every delete.
+	 * `last`: the folder's last sync. Once everything else landed, each file it skipped is tried once more, alone, in a
+	 * sync of its own, the smallest first: a try cut short takes nothing with it but the larger files' tries.
+	 * `quiet`: those tries tell `moved` nothing, so a caller that waits while the sync moves waits for them all as for one
+	 * stand-still.
 	 */
-	async sync(options: { signal?: AbortSignal; listed?: (entries: number) => void; taken?: (bytes: number) => void; moved?: () => void } = {}): Promise<Result<SyncCounts>> {
+	async sync(options: SyncOptions & { last?: boolean; quiet?: boolean } = {}): Promise<Result<SyncCounts>> {
+		const stood = options.last ? [...this.#unsaved].sort(([, a], [, b]) => a.size - b.size) : [];
+		let synced = await this.#sync(options);
+		for (const [path, was] of stood) {
+			// Changed, saved or gone since, or refused by the sync above: tried already.
+			if (this.#unsaved.get(path) !== was) continue;
+			if ((!synced.ok && synced.error.code === "gone") || options.signal?.aborted) break;
+			this.#unsaved.delete(path);
+			synced = await this.#sync(options.quiet ? { ...options, moved: undefined } : options);
+		}
+		return synced;
+	}
+
+	async #sync(options: SyncOptions): Promise<Result<SyncCounts>> {
 		const { signal } = options;
 		this.#moved = options.moved;
 		const at = this.#now();
@@ -308,6 +343,20 @@ export class FolderSync {
 		const counts: SyncCounts = { put: 0, mkdir: 0, removed: 0, meta: false };
 		const failures: { code: ComputerErrorCode; words: string }[] = [];
 		const failed = (code: ComputerErrorCode, words: string) => failures.push({ code, words });
+
+		// One changed or gone since it was refused is no longer skipped.
+		const unsaved = this.#unsaved;
+		for (const [path, was] of unsaved) {
+			const entry = listing.get(path);
+			if (entry?.type !== "file" || entry.size !== was.size || entry.mtimeMs !== was.mtimeMs) unsaved.delete(path);
+		}
+		let found = false;
+		/** `path`, not put: skipped from now where its check had its whole time, else a failure sent again. */
+		const missed = (path: string, entry: FileEntry, error: ComputerError): void => {
+			if (error.untilChanged !== true) return void failed(error.code, `${path}: ${error.message}`);
+			found = true;
+			unsaved.set(path, { size: entry.size, mtimeMs: entry.mtimeMs });
+		};
 
 		// A directory listed with nothing under it where the manifest holds something may be one its user can't read:
 		// files.list keeps such a directory but not what it holds. Then nothing is written: what is under it is unknown.
@@ -343,7 +392,7 @@ export class FolderSync {
 		const newDirs = new Set([...listing].filter(([path, entry]) => entry.type === "dir" && manifest.get(path)?.type !== "dir" && open(path)).map(([path]) => path));
 		const due = (path: string) => manifest.get(path)?.settled === false && at - (this.#racy.get(path) ?? Number.POSITIVE_INFINITY) >= RACY_MS;
 		const files = [...listing].filter(([path, entry]) => {
-			if (entry.type !== "file" || !open(path)) return false;
+			if (entry.type !== "file" || !open(path) || unsaved.has(path)) return false;
 			const known = manifest.get(path);
 			return known?.type !== "file" || known.size !== entry.size || known.mtimeMs !== entry.mtimeMs || due(path);
 		});
@@ -393,12 +442,13 @@ export class FolderSync {
 			const same = known?.type === "file" && known.size === entry.size && known.mtimeMs === entry.mtimeMs;
 			manifest.set(path, { ...knownOf(entry, same && due(path)), sha256 });
 			this.#racy.delete(path);
+			unsaved.delete(path);
 		};
 		const put = async (path: string, body: Uint8Array, entry: FileEntry) => {
 			const sha256 = createHash("sha256").update(body).digest("hex");
 			if (manifest.get(path)?.sha256 === sha256) return landed(path, entry, sha256);
 			const wrote = await this.#sink.put(path, body).catch((error: unknown) => fail("refused", error instanceof Error ? error.message : String(error)));
-			if (!wrote.ok) return void failed(wrote.error.code, `${path}: ${wrote.error.message}`);
+			if (!wrote.ok) return missed(path, entry, wrote.error);
 			counts.put++;
 			this.#moved?.();
 			landed(path, entry, sha256);
@@ -424,7 +474,7 @@ export class FolderSync {
 			})();
 			const wrote = await (sink.putStream as NonNullable<SyncSink["putStream"]>).call(sink, path, size, hashed).catch((error: unknown) => fail("refused", error instanceof Error ? error.message : String(error)));
 			if (broke !== undefined) throw broke.error;
-			if (!wrote.ok) return void failed(wrote.error.code, `${path}: ${wrote.error.message}`);
+			if (!wrote.ok) return missed(path, entry, wrote.error);
 			if (sent !== size) return void failed("refused", `${path}: the sink took ${sent} of its ${size} bytes`);
 			counts.put++;
 			this.#moved?.();
@@ -475,7 +525,7 @@ export class FolderSync {
 		for (const [path, entry] of dirs) {
 			const isNew = newDirs.has(path);
 			let made = false;
-			if (!holdsNow.has(path) && (isNew || heldBefore.has(path))) {
+			if (!holdsNow.has(path) && (isNew || (heldBefore.has(path) && unsaved.size === 0))) {
 				const wrote = await this.#sink.mkdir(path).catch((error: unknown) => fail("refused", error instanceof Error ? error.message : String(error)));
 				if (!wrote.ok) {
 					failed(wrote.error.code, `${path}/: ${wrote.error.message}`);
@@ -491,22 +541,31 @@ export class FolderSync {
 			}
 		}
 
-		// Deletes, once every put landed and no listed file went before its read: a moved file is never missing from both
-		// places.
+		// Deletes, once every put landed, no listed file went before its read and none is skipped: a moved file is never
+		// missing from both places.
 		const settledListing = failures.length === 0 && went.length === 0;
 		if (settledListing) {
 			for (const path of removed) {
 				const known = manifest.get(path) as Known;
 				if (known.type === "symlink") manifest.delete(path);
-				else await this.#remove(path, known.type, counts, failed);
+				else if (unsaved.size === 0) await this.#remove(path, known.type, counts, failed);
 			}
 		}
 
 		// The modes and links last, once everything else landed (the deletes too, read again here), where they differ from
-		// the last written.
-		const meta = metaOf(listing);
+		// the last written. What the sink still holds of a file skipped, or of one whose delete waits, keeps its mode.
+		const kept = new Map<string, Pick<FileEntry, "type" | "mode" | "target">>(listing);
+		if (unsaved.size > 0) {
+			for (const path of [...unsaved.keys(), ...removed]) {
+				const known = manifest.get(path);
+				if (known === undefined) kept.delete(path);
+				else kept.set(path, known);
+			}
+		}
+		const meta = metaOf(kept);
 		const json = JSON.stringify(meta);
-		if (settledListing && failures.length === 0 && json !== this.#meta) {
+		// With no meta read or written yet (adopt), the modes of what waits are not known: it is written once nothing waits.
+		if (settledListing && failures.length === 0 && json !== this.#meta && (unsaved.size === 0 || this.#meta !== undefined)) {
 			const wrote = await this.#sink.meta(meta).catch((error: unknown) => fail("refused", error instanceof Error ? error.message : String(error)));
 			if (wrote.ok) {
 				this.#meta = json;
@@ -522,10 +581,15 @@ export class FolderSync {
 		}
 		for (const path of this.#racy.keys()) if (!listing.has(path)) this.#racy.delete(path);
 
-		if (failures.length === 0) return ok(counts);
+		const paths = [...unsaved.keys()];
+		if (failures.length === 0) {
+			if (paths.length === 0) return ok(counts);
+			const links = [...listing.values()].some((entry) => entry.type === "symlink");
+			return { ok: false, error: { code: "refused", message: unsavedWords(paths), unsaved: { paths, ...(found ? { found: true as const } : {}), ...(links ? { links: true as const } : {}) } } };
+		}
 		const [first] = failures as [{ code: ComputerErrorCode; words: string }];
 		const shown = failures.slice(0, 3).map(({ words }) => words);
-		return fail(first.code, `${failures.length} of the folder's changes did not land, and are sent again at the next sync: ${shown.join("; ")}${failures.length > shown.length ? "; ..." : ""}`);
+		return fail(first.code, `${failures.length} of the folder's changes did not land, and are sent again at the next sync: ${shown.join("; ")}${failures.length > shown.length ? "; ..." : ""}${paths.length > 0 ? `; ${unsavedWords(paths)}` : ""}`);
 	}
 
 	async #remove(path: string, type: "file" | "dir", counts: SyncCounts, failed: (code: ComputerErrorCode, words: string) => void): Promise<void> {

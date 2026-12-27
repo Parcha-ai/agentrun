@@ -4,6 +4,7 @@
 import type { AdapterFacts } from "@parcha/agentrun-kernel";
 import { MCP_SERVER, START_SERVER } from "./calls.js";
 import { ACP_CODES } from "./facts.js";
+import { saysNotAnswering } from "./host/failing-step.js";
 import { geminiPolicy } from "./host/gemini-proxy.js";
 import { AGY_PIN } from "./pinned-binary.js";
 
@@ -39,6 +40,7 @@ export const agyFacts: AdapterFacts = Object.freeze<AdapterFacts>({
   // One run's memory, beside the run's: agy is one process (no child of its own was seen under strace), set at Cursor's
   // measured figure until a served run measures agy's.
   runMib: 512,
+  modelNotAnswering: saysNotAnswering,
   // agy runs each model at one level (AGY_LEVEL): no other is passed to it.
   thinking: Object.freeze(["high"] as const),
   // Its model is one of AGY_MODELS, never the host's default for the other harnesses.

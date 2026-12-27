@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
+import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -64,7 +65,10 @@ async function paidRun(t, status) {
 }
 
 /** Each paid runner.request in run-1's records (its model "paid:<name>"), every session read. */
-async function paidRequestsOf(store) {
+const paidRequestsOf = async (store) => (await recordsOf(store)).filter((record) => record.kind === "runner.request" && String(record.data?.model ?? "").startsWith("paid:")).map((record) => record.data);
+
+/** Every record of run-1's sessions. */
+async function recordsOf(store) {
   const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
   const { createModels } = await import("@earendil-works/pi-ai/models");
   const { createRegistry, Harness } = await import("@earendil-works/pi-durable");
@@ -75,7 +79,7 @@ async function paidRequestsOf(store) {
     const sessions = journalSessions(harness, ctx, store);
     const out = [];
     for (const key of await sessions.keys()) {
-      for (const record of await sessions.read(key)) if (record.kind === "runner.request" && String(record.data?.model ?? "").startsWith("paid:")) out.push(record.data);
+      out.push(...(await sessions.read(key)));
     }
     return out;
   } finally {
@@ -123,3 +127,47 @@ test("a paid call answered 400 (Parallel refused it, unbilled) is settled at $0,
   assert.deepEqual(answers, [400], "the request was sent and answered 400");
   assert.ok(asked.length >= 2 && typeof asked.at(-1) === "number" && Math.abs(asked.at(-1)) < 1e-12, `the request after it is asked with $0 (a known spend), its hold let go by its settle: ${JSON.stringify(asked)}`);
 });
+
+for (const [what, script, reads] of [
+  ["search the model called", { call: "tool" }, true],
+  ["search a script called", { call: "codemode", args: { script: "return await tools.tool({});" } }, true],
+  ["tool that acts", { call: "tool" }, false],
+]) {
+  test(`pi: a paid ${what}, cut by its runner's stop: sent once over both runners, and booked once`, { timeout: 60_000 }, async (t) => {
+    const opened = await stores({ runners: 2 });
+    await queue(opened.server, "run-1");
+    const requests = [];
+    let sent = 0;
+    let started = () => {};
+    const running = new Promise((resolve) => (started = resolve));
+    const tools = { tool: { name: "tool", replaySafe: reads, ask: false, run: async () => "" } };
+    const spec = piAdapterSpec({ script: [script, { say: "done" }], tools, hooks: quiet }, { requests });
+    const createLoop = createAdapterLoop(async (claim, run) => {
+      const made = await spec(claim, run);
+      const [tool] = made.session.tools;
+      const call = async (_args, { signal }) => {
+        await paidRequest(parallelSearchFee(10), async () => {
+          if (++sent > 1) return { billed: true };
+          started();
+          await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+        });
+        return { text: "found" };
+      };
+      const beforeRelease = [async () => void (await new Promise((resolve) => setTimeout(resolve, 400)))];
+      return { ...made, session: { ...made.session, tools: [{ ...tool, call }] }, lifecycle: { beforeRelease } };
+    });
+    const timing = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
+    const first = startRunner({ store: opened.runners[0], createLoop, name: "runner-a", ...timing });
+    t.after(() => first.close().catch(() => {}));
+    await running;
+    await first.close();
+    const second = startRunner({ store: opened.runners[1], createLoop, name: "runner-b", ...timing });
+    t.after(() => second.close().catch(() => {}));
+    await until(async () => (await opened.server.runs.get("run-1")).state === "ended", "the run ends well", 15_000);
+    await second.close();
+    assert.equal(sent, 1);
+    assert.equal((await paidRequestsOf(opened.runners[1])).length, 1);
+    const booked = (await recordsOf(opened.runners[1])).filter((record) => record.kind === "runner.turn").map(({ data }) => data.usd ?? data.bookedUsd);
+    assert.deepEqual(booked.filter((usd) => usd > 0), [0.001], "its price, once: the model's own requests are free here");
+  });
+}

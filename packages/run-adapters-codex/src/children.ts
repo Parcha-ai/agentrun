@@ -121,6 +121,18 @@ function lastTurn(lines: readonly string[], not?: ReadonlySet<string>): { id: st
   return undefined;
 }
 
+/** How each line that tells the main thread of its sub-agents (tell) begins. */
+const NOTICE = 'These sub-agents ';
+/** Whether the main thread was told of its sub-agents (tell) and no turn has begun since: a session lost right after it. */
+function noticeUnread(lines: readonly string[]): boolean {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const { type, payload } = parseLine(lines[i]!) ?? {};
+    if (type === 'event_msg' && payload?.type === 'task_started') return false;
+    if (type === 'response_item' && payload?.type === 'message' && payload.role === 'developer' && String((payload.content as { text?: string }[] | undefined)?.[0]?.text ?? '').startsWith(NOTICE)) return true;
+  }
+  return false;
+}
+
 /** The turns `lines` hold. A sub-agent started with its parent's history has the parent's in its own file, first. */
 const turnsIn = (lines: readonly string[]) => new Set(lines.flatMap((raw) => {
   const line = raw.includes('"task_started"') ? parseLine(raw) : undefined;
@@ -618,7 +630,7 @@ export class Children {
 
   /** Whether the main thread is to be told of a sub-agent's turn (tell). */
   async owes(rootLines: readonly string[]): Promise<boolean> {
-    return (await this.owed(rootLines)).turns.size > 0;
+    return noticeUnread(rootLines) || (await this.owed(rootLines)).turns.size > 0;
   }
 
   /** Tell the main thread, once, which sub-agents were cut off and which finished unread. Codex starts none of them again
@@ -630,11 +642,11 @@ export class Children {
     if (turns.size === 0) return;
     const names = (children: Child[]) => children.map((child) => child.record.agentPath).join(', ');
     const text = [
-      ...(cut.length ? [`These sub-agents were interrupted before they finished, and are not running now: ${names(cut)}. Each keeps its conversation, with the outcome of every call it had made.`] : []),
-      ...(unread.length ? [`These sub-agents finished, and their last answer did not reach you: ${names(unread)}.`] : []),
-      ...(idle.length ? [`These sub-agents are not running now, and nothing is kept of the work you last gave them: ${idle.join(', ')}. It may have run in part.`] : []),
+      ...(cut.length ? [`${NOTICE}were interrupted before they finished, and are not running now: ${names(cut)}. Each keeps its conversation, with the outcome of every call it had made.`] : []),
+      ...(unread.length ? [`${NOTICE}finished, and their last answer did not reach you: ${names(unread)}.`] : []),
+      ...(idle.length ? [`${NOTICE}are not running now, and nothing is kept of the work you last gave them: ${idle.join(', ')}. It may have run in part.`] : []),
       ...(cut.length + unread.length + idle.length ? ['To go on with one, or to ask for its answer, send it a followup_task by that name; do not spawn it again.'] : []),
-      ...(lost.length ? [`These sub-agents are not running now, and there is nothing of them to go on with: ${lost.join(', ')}. Their work may have run in part. Spawn one again if it is still needed.`] : []),
+      ...(lost.length ? [`${NOTICE}are not running now, and there is nothing of them to go on with: ${lost.join(', ')}. Their work may have run in part. Spawn one again if it is still needed.`] : []),
     ].join('\n');
     await deps.guard(deps.rpc().request('thread/inject_items', { threadId: this.root, items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] }] }));
     // In the log before it is recorded as told, so a crash between the two tells it again and never leaves it out.

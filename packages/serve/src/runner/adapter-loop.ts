@@ -109,7 +109,7 @@ import { createReleaseWindow, type ReleaseRoom, type SettleHook } from "./loop/r
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
-import { CHILD_ASKS_NOBODY, deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
+import { CHILD_ASKS_NOBODY, deniedText as setToDenyText, CUT_BY_STOP, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { providerStatus } from "../key-refusal.js";
 import { endedOnModelLogin, modelLoginStop } from "../model-access.js";
@@ -2832,6 +2832,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const ofMain = record !== undefined && record.within(toolContext.callId).length === 0;
             if (ofMain) askCut.disarm();
             if (record) await record.start(toolContext.callId, tool.name, args ?? {}, tool.replay === "safe", tool.nests);
+            // A call the model made on pi that the runner's own stop cut (leftForNextClaim). Written as it comes, the stop's
+            // words would stand as the tool's own answer, for the journal takes commits until the run's computer is let go.
+            // A tool that acts is left open, as a killed runner leaves it: pi says in the next claim that it was interrupted
+            // and may have run in part, and never runs it again. Left open, a tool that only reads would be run again, its
+            // provider asked twice: it is answered that it has no result. A script, tools_call and the calls in them are not of these.
+            const cutByStop = () => !record && leftForNextClaim() && !tool.nests && !toolContext.callId.includes("/");
+            const answerOfCut = async () => (tool.replay === "safe" ? { text: CUT_BY_STOP, isError: true } : heldUntilAborted(toolContext.signal));
             try {
               const answer = await sideEffect({
                 replaySafe: tool.replay === "safe",
@@ -2864,6 +2871,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                   }
                 },
               });
+              // One that ended well beside the runner's stop, or was refused, keeps its answer.
+              if (cutByStop() && answer.isError && !answer.refused) return await answerOfCut();
               // A call a stop cut answers whatever its tool said of the abort: it ends interrupted, never as its outcome.
               // A nesting tool that ended at a refused nested call (a script stopped there) ends refused, as that call did.
               if (record) await record.end(toolContext.callId, stopAbort.signal.aborted ? "interrupted" : answer.refused && answer.isError ? "refused" : answer.isError ? "failed" : "done", answer.text, answer.endsRead && !spec.adapter.answersScript?.(toolContext.callId) ? { ends: answer.endsRead, signal: toolContext.signal } : undefined);
@@ -2874,6 +2883,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (marking) observation.toolReturned();
               return answer;
             } catch (error) {
+              if (cutByStop() && !(error instanceof KernelFault)) return await answerOfCut();
               // A call its stop or its signal cut off ends interrupted; a fault leaves its end to the next open (the
               // journal is sealed now), which ends it interrupted.
               if (record && !(error instanceof KernelFault) && !gate!.sealed) await record.end(toolContext.callId, "interrupted").catch(() => undefined);
@@ -4572,8 +4582,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     return toolCalls(await agentEntriesOf(gate!.journal, context), tool);
   }
 
-  /** A call parked from inside its run (a rerun asked again): held unrun until its signal aborts (the pass ends on the
-   *  park), then thrown, so nothing of it is answered in this pass. */
+  /** A call left without an answer in this pass: one parked from inside its run (a rerun asked again), or one the runner's
+   *  stop cut. Held until its signal aborts (the pass ends), then thrown, so nothing of it is answered here. */
   function heldUntilAborted(signal: AbortSignal): Promise<never> {
     return new Promise<never>((_, reject) => {
       if (signal.aborted) return reject(new Error("parked"));

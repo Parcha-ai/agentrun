@@ -613,10 +613,12 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             let made = 0;
             const claimBox = async (lost?: (words: string) => void) => {
               const again = made++;
+              // Its release tries the files not saved once more, but for a claim that is cut: a runner that closes, or that
+              // lost the claim, has no time to give them.
               const computer = await host.computerForClaim(
                 { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
                 host.store,
-                { ...host.computerDeps, mode, noExec, settings: withArchilRegion(host.computerDeps?.settings, archil, claimArchilEnv(host.env)), workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, compute: { ledger: boxPaid.ledger, env: host.env }, ...(archil ? archilMount(archil) : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}), releaseCopy: { ...host.computerDeps?.releaseCopy, held: (ms: number) => deps.releaseHeld?.(ms) }, onCopyLost: sayCopyLost } as never,
+                { ...host.computerDeps, mode, noExec, settings: withArchilRegion(host.computerDeps?.settings, archil, claimArchilEnv(host.env)), workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, compute: { ledger: boxPaid.ledger, env: host.env }, ...(archil ? archilMount(archil) : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}), releaseCopy: { ...host.computerDeps?.releaseCopy, held: (ms: number) => deps.releaseHeld?.(ms), last: () => !interrupted() }, onCopyLost: sayCopyLost } as never,
               );
               boxClaims.push(computer);
               const box = computer.computer;

@@ -368,7 +368,7 @@ describe("the outbound webhook: signature, idempotency and custody", { concurren
     assert.throws(() => new Webhook(set.signing_secret).verify(sent.body, sent.headers), /verif|signature/i, "the old secret signs nothing for the new receiver");
   });
 
-  test("a run stopped, then asked a question on its next turn, gives two needs_input notices: different webhook-ids, `stopped` then `question`", { skip: "stop->message resume (switch line, not ask_person): POST /runs/{id}/messages to a stopped agentic run 409s not_continuable because over the store the stopped run reads terminal in statusOf (stopped()/outcome), not input_required/idle; E2v/E2c to carry the stop marker into the store view" }, async (t) => {
+  test("a run stopped, then asked a question on its next turn, gives two needs_input notices: different webhook-ids, `stopped` then `question`", async (t) => {
     const hook = await receiver(t);
     const { api } = await serve(t, PRIVATE_OK);
     assert.equal((await api("PUT", "/settings/webhook", { url: hook.url })).status, 201);

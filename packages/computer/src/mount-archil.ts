@@ -10,13 +10,14 @@
 // a read-back or an error. Whatever a computer prints is scrubbed of it before it reaches an error's words.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { posix } from "node:path";
 import { unanswered } from "./client.js";
 import { WORK } from "./drift.js";
 import { EPOCH_LABEL, epochOf, RUN_LABEL, runProblem } from "./labels.js";
 import { type MountReadBack, type MountSpec, readBackOf, WORKSPACE } from "./mount.js";
 import type { ComputerClient, DaemonMethod, DaemonMethods } from "./protocol.js";
 import type { ComputerRef, ComputerSpec, Refusal } from "./provider.js";
-import { type ComputerErrorCode, fail, failAs, ok, type Result } from "./result.js";
+import { type ComputerError, type ComputerErrorCode, fail, failAs, noteOf, ok, type Result } from "./result.js";
 
 /** EXPERIMENTAL. Where an Archil mount with `view` (an agent's workspace on its workspace's disk) also has the disk's
  *  shared folders, desk/ and repos/, read-only: read live, never written, and no other folder of the disk. */
@@ -524,6 +525,19 @@ export function archilSync(client: ComputerClient): () => Promise<Result<void>> 
  *  its answer is shared by (`calls`: more than one where calls during the sync before it were coalesced into it). */
 export type SyncAsked = { readonly why: DaemonMethod; readonly calls: number };
 
+/** Whether `method` failed to save what it wrote, where the sync after it left the files `unsaved`: a write or a move onto
+ *  one of them. Where the path can't be told from theirs (outside the folder, a folder with links, a pushed archive), it is
+ *  one the same sync refused. Any other call's own work landed. */
+function wroteUnsaved(method: DaemonMethod, params: unknown, unsaved: NonNullable<ComputerError["unsaved"]>): boolean {
+	if (method === "tar.push.end") return unsaved.found === true;
+	if (method !== "files.write" && method !== "files.move") return false;
+	const { path, to } = params as { path?: string; to?: string };
+	const at = posix.normalize((method === "files.move" ? to : path) ?? "").replace(/\/+$/, "");
+	const rel = at.startsWith(`${WORKSPACE}/`) ? at.slice(WORKSPACE.length + 1) : undefined;
+	if (rel !== undefined && unsaved.paths.some((one) => one === rel || one.startsWith(`${rel}/`))) return true;
+	return unsaved.found === true && (rel === undefined || unsaved.links === true);
+}
+
 /** The computerd calls that may change the folder: each syncs before it answers. */
 const MUTATING = new Set<DaemonMethod>(["files.write", "files.move", "files.remove", "files.mkdir", "tar.push.begin", "tar.push.end", "exec.run", "process.start", "process.write", "process.signal", "process.wait"]);
 
@@ -544,7 +558,8 @@ const ENDING = new Set<DaemonMethod>(["process.signal", "process.wait", "process
  * told what asked it (SyncAsked), for its step mark alone. `stopping` fires once the run is stopping: from then a call
  * that ends a program or sees it ended (ENDING), one already waiting included, answers its own answer without waiting for
  * the sync, which still goes on. Its caller makes a last copy of the folder after its programs have ended, and says when
- * that one did not land.
+ * that one did not land. A sync that left only files refused until they change (ComputerError.unsaved) fails no call but
+ * the one that wrote such a file (wroteUnsaved): any other answers its own value, with the sync's words as its `note`.
  */
 export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) => Promise<Result<void>>, stopping?: AbortSignal): ComputerClient {
 	// At most one sync in flight, and at most one follower shared by every call that comes during it. The hand-over from a
@@ -619,6 +634,11 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
 			if (synced === "ending") return result;
 			if (synced === "stopped") return result.ok ? stopped() : result;
 			if (!result.ok || synced.ok) return result;
+			const { unsaved } = synced.error;
+			if (unsaved !== undefined && !wroteUnsaved(method, params, unsaved)) {
+				const own = noteOf(result.value);
+				return { ok: true, value: { ...result.value, note: own === undefined ? synced.error.message : `${own}; ${synced.error.message}` } };
+			}
 			await endBegun();
 			return fail(synced.error.code, `${method} ran, but the run's folder could not be made durable: ${synced.error.message}${beganPush === undefined ? "" : "; the push it began is ended"}`);
 		},

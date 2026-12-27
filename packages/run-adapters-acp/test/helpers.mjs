@@ -74,10 +74,12 @@ export function fakeRecipe(dir, fake, recipe = {}) {
   };
 }
 
-/** What the fake said it did, in order (its countFile). */
+/** What the fake said it did, in order (its countFile). Only lines ended by a newline are read: a last line still being
+ *  written is left for the next read. */
 export function fakeEvents(recipe) {
   if (!existsSync(recipe.countFile)) return [];
-  return readFileSync(recipe.countFile, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  const text = readFileSync(recipe.countFile, 'utf8');
+  return text.slice(0, text.lastIndexOf('\n') + 1).split('\n').filter(Boolean).map((line) => JSON.parse(line));
 }
 
 /** A host tool for the tests: `run` is what it does. */

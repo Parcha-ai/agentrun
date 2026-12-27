@@ -4,6 +4,7 @@
 // answers as any computerd does. Each operation is one program in the sandbox, run as the sandbox runs every program (its tool user, its minimal
 // environment), in /workspace unless told: nothing of the runner's environment goes in, and no file is read or written
 // anywhere but in the sandbox.
+import { noteLine } from "../workspace/workspace.js";
 import { MAX_CHUNK_BYTES, MAX_READ_WAIT_MS, type ComputerClient, type Result } from "@parcha/agentrun-computer";
 import { until } from "../until.js";
 
@@ -18,7 +19,8 @@ export const PROBE_BYTES = 4100;
 
 /** A program's end in the sandbox: its exit code (null for a program a signal ended, or Archil's killed one), and the
  *  tail of its stderr. */
-export type BoxEnd = { readonly exitCode: number | null; readonly stderr: string };
+/** `note`: what the sandbox's folder has to say after the program (a file not saved). */
+export type BoxEnd = { readonly exitCode: number | null; readonly stderr: string; readonly note?: string };
 
 export type BoxRunOptions = {
   readonly cwd?: string;
@@ -100,9 +102,9 @@ export async function boxRun(client: ComputerClient, argv: readonly string[], op
       ...(options.stdin !== undefined ? [feed(options.stdin)] : []),
     ]);
     for (;;) {
-      const exit = value(await call<{ running: boolean; exitCode: number | null }>("process.wait", { id, timeoutMs: EXIT_WAIT_MS }), "process.wait");
+      const exit = value(await call<{ running: boolean; exitCode: number | null; note?: string }>("process.wait", { id, timeoutMs: EXIT_WAIT_MS }), "process.wait");
       if (signal?.aborted) throw abortError(signal);
-      if (!exit.running) return { exitCode: exit.exitCode, stderr };
+      if (!exit.running) return { exitCode: exit.exitCode, stderr, ...(exit.note === undefined ? {} : { note: exit.note }) };
     }
   } catch (error) {
     void started.then((reply) => {
@@ -162,5 +164,7 @@ export async function boxWrite(client: ComputerClient, path: string, content: Ui
  *  code. Output the sandbox dropped is said where it was cut, in a line of its own. */
 export async function boxExec(client: ComputerClient, command: string, cwd: string, onData: (data: Buffer) => void, signal?: AbortSignal, env?: Readonly<Record<string, string>>): Promise<number | null> {
   const onDropped = (stream: "stdout" | "stderr", bytes: number) => onData(Buffer.from(`\n[${bytes} bytes of output were dropped here: the sandbox keeps only the last part of a command's ${stream}]\n`));
-  return (await boxRun(client, ["bash", "-c", command], { cwd, onStdout: onData, onStderr: onData, onDropped, ...(signal ? { signal } : {}), ...(env ? { env } : {}) })).exitCode;
+  const end = await boxRun(client, ["bash", "-c", command], { cwd, onStdout: onData, onStderr: onData, onDropped, ...(signal ? { signal } : {}), ...(env ? { env } : {}) });
+  if (end.note !== undefined) onData(Buffer.from(noteLine(end.note)));
+  return end.exitCode;
 }

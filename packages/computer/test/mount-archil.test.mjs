@@ -877,3 +877,30 @@ test("boxGone asks for every state: one being deleted is waited for, one that en
 	assert.equal(unread.gone, false);
 	assert.match(unread.result.error.message, /could not be read: read failed$/);
 });
+
+test("syncingClient: with a file of the folder not saved, a program's answer stays its own with one note; a write fails only at that file, or, where a link hides which file it wrote, in the sync that refused one", async () => {
+	const words = "big is not saved; files deleted since are kept in the saved copy until it is";
+	const saying = (more = {}) => async () => ({ ok: false, error: { code: "refused", message: words, unsaved: { paths: ["big", "d/x"], ...more } } });
+	const client = () => fakeClient({ answer: (method) => ok(method === "process.read" ? { data: "", exited: true } : method === "process.signal" ? { note: "own" } : method === "exec.run" ? { exitCode: 3, stdout: "b3V0", stderr: "" } : {}) });
+	for (const more of [{}, { found: true }]) {
+		const syncing = syncingClient(client(), saying(more));
+		assert.deepEqual(await syncing.call("exec.run", { argv: ["x"], timeoutMs: 1 }), ok({ exitCode: 3, stdout: "b3V0", stderr: "", note: words }));
+		assert.deepEqual(await syncing.call("process.signal", { id: "p", signal: "TERM" }), ok({ note: `own; ${words}` }));
+		for (const [method, params] of [["process.start", { argv: ["x"] }], ["process.write", { id: "p" }], ["process.wait", { id: "p" }], ["process.read", { id: "p" }]]) assert.equal((await syncing.call(method, params)).value.note, words, method);
+		for (const path of ["/workspace/big", "/workspace/d/../big", "/workspace//big"]) {
+			const wrote = await syncing.call("files.write", { path, data: "" });
+			assert.equal(wrote.ok, false, path);
+			assert.equal(wrote.error.message, `files.write ran, but the run's folder could not be made durable: ${words}`);
+		}
+		assert.equal((await syncing.call("files.move", { from: "/workspace/t", to: "/workspace/d" })).ok, false, "a folder moved that holds it");
+		assert.equal((await syncing.call("files.write", { path: "/workspace/bigger", data: "" })).ok, true, "another path landed");
+		assert.equal((await syncing.call("files.move", { from: "/workspace/big", to: "/workspace/other" })).ok, true);
+	}
+	// Which file a path outside the folder, one in a folder with links, or a pushed archive wrote can't be told.
+	for (const [more, path] of [[{ links: true }, "/workspace/other"], [{}, "/tmp/other"]]) {
+		assert.equal((await syncingClient(client(), saying({ ...more, found: true })).call("files.write", { path, data: "" })).ok, false, path);
+		assert.equal((await syncingClient(client(), saying(more)).call("files.write", { path, data: "" })).ok, true, path);
+	}
+	assert.equal((await syncingClient(client(), saying({ found: true })).call("tar.push.end", { id: "t" })).ok, false);
+	assert.equal((await syncingClient(client(), saying()).call("tar.push.end", { id: "t" })).ok, true);
+});

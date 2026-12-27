@@ -13,9 +13,9 @@
 // background tools run on. With no computer there are none, and the registry refuses those tools in words.
 import { StringDecoder } from "node:string_decoder";
 import type { Hands, ProcessInfo, Processes as KernelProcesses } from "@parcha/agentrun-kernel/kernel";
-import type { Result } from "@parcha/agentrun-computer";
+import { noteOf, type Result } from "@parcha/agentrun-computer";
 import type { Processes } from "./attach.js";
-import { type Stat, type Workspace, WorkspaceError } from "./workspace.js";
+import { noteLine, type Stat, type Workspace, WorkspaceError } from "./workspace.js";
 import type { CommandEnv } from "../runner/operator-github.js";
 
 export type { Hands } from "@parcha/agentrun-kernel/kernel";
@@ -52,6 +52,12 @@ async function valueOf<T>(call: Promise<Result<T>>): Promise<T> {
   throw Object.assign(new Error(result.error.message), { code: result.error.code });
 }
 
+/** An answer's note alone. */
+const noted = (value: unknown): { note?: string } => {
+  const note = noteOf(value);
+  return note === undefined ? {} : { note };
+};
+
 /** The attached Workspace's processes as the kernel's port: only the fields the five background tools use. Each start's
  *  output goes to its log (the "log" stream is what a read reads); a listing is read to its last page. */
 export function processesOf(processes: Processes, commandEnv?: CommandEnv): KernelProcesses {
@@ -64,18 +70,18 @@ export function processesOf(processes: Processes, commandEnv?: CommandEnv): Kern
         argv: [...spec.argv], cwd: spec.cwd, log: spec.log, waitGroup: spec.waitGroup, orphans: spec.orphans, ...(Object.keys(env).length ? { env: { ...env } } : {}),
         ...(spec.stdin ? { stdin: true } : {}), ...(spec.pty ? { pty: { cols: spec.pty.cols, rows: spec.pty.rows } } : {}),
       }));
-      return { handle: started.id, pid: started.pid };
+      return { handle: started.id, pid: started.pid, ...noted(started) };
     },
     async read(handle, range) {
       const page = await valueOf(processes.read({ id: handle, stream: "log", offset: range.offset, maxBytes: range.maxBytes }));
-      return { data: Buffer.from(page.data, "base64"), size: page.size, capped: page.capped === true };
+      return { data: Buffer.from(page.data, "base64"), size: page.size, capped: page.capped === true, ...noted(page) };
     },
     async write(handle, input) {
-      await valueOf(processes.write({ id: handle, ...(input.data ? { data: Buffer.from(input.data).toString("base64") } : {}), ...(input.close ? { close: true } : {}) }));
+      return noted(await valueOf(processes.write({ id: handle, ...(input.data ? { data: Buffer.from(input.data).toString("base64") } : {}), ...(input.close ? { close: true } : {}) })));
     },
     async signal(handle, name) {
       const sent = await valueOf(processes.signal({ id: handle, signal: name }));
-      return sent.note === undefined ? {} : { note: sent.note };
+      return noted(sent);
     },
     async list() {
       const out: ProcessInfo[] = [];
@@ -137,6 +143,7 @@ export function handsOf(workspace: Workspace, options: { readonly maxExecS: numb
       }
       emit("stdout", decoders.stdout.end());
       emit("stderr", decoders.stderr.end());
+      if (ran.note !== undefined) emit("stderr", noteLine(ran.note));
       return { exitCode: ran.code, signal: ran.signal, timedOut: ran.timedOut };
     },
   };

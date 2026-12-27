@@ -3,7 +3,7 @@
 // of every token sum; each tool's calls pair with their results by conversation and call id, as the timeline's do.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { METRIC_NAMES, REQUEST_CONTINUED, REQUEST_COST, REQUEST_COST_LATE, REQUEST_COST_PENDING, REQUEST_ENDED, REQUEST_REFUSED, REQUEST_STARTED, runMetricsOf, runMetricsWithDecisions, timelineOf } from "../dist/timeline/index.js";
+import { CALL_ENDED_WITH_RUN, CALL_REFUSED, METRIC_NAMES, REQUEST_CONTINUED, REQUEST_COST, REQUEST_COST_LATE, REQUEST_COST_PENDING, REQUEST_ENDED, REQUEST_REFUSED, REQUEST_STARTED, runMetricsOf, runMetricsWithDecisions, timelineOf } from "../dist/timeline/index.js";
 import { assistant, call, custom, inConv, result, user } from "./timeline-lib-support.mjs";
 
 const usage = (input, output, cacheRead = 0, cacheWrite = 0, total = 0.01) => ({ input, output, cacheRead, cacheWrite, totalTokens: input + output, cost: { total } });
@@ -296,4 +296,22 @@ test("a result stored before its call counts under its call's name and with its 
     assistant([{ type: "text", text: "It was refused." }], 3),
   ];
   assert.deepEqual(runMetricsOf(entries).tools, { web_fetch: { calls: 1, errors: 1 } });
+});
+
+test("a refused or a closed result stored before its call counts once with that call, and is no error; nor is one whose call never came", () => {
+  for (const mark of [CALL_REFUSED, CALL_ENDED_WITH_RUN]) {
+    const marked = result("c1", "write", "not run", 0, { isError: true, details: { [mark]: true } });
+    assert.deepEqual(runMetricsOf([marked, answer([call("c1", "write")], usage(1, 1))]).tools, { write: { calls: 1, errors: 0 } }, `${mark}, its call after it`);
+    assert.deepEqual(runMetricsOf([marked]).tools, { write: { calls: 1, errors: 0 } }, `${mark}, no call`);
+  }
+  const plain = result("c1", "write", "disk full", 0, { isError: true });
+  assert.deepEqual(runMetricsOf([plain, answer([call("c1", "write")], usage(1, 1))]).tools, { write: { calls: 1, errors: 1 } }, "an unmarked error stays one");
+});
+
+test("a run that died in a call keeps that call's error, beside a refused call that is none", () => {
+  const entries = [
+    answer([call("c1", "bash"), call("c2", "bash")], usage(1, 1)),
+    result("c1", "bash", "denied", 0, { isError: true, details: { [CALL_REFUSED]: true } }),
+  ];
+  assert.deepEqual(runMetricsOf(entries).tools, { bash: { calls: 2, errors: 1 } });
 });

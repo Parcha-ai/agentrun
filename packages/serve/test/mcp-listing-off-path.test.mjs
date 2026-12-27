@@ -309,7 +309,7 @@ test("the listing worker answers a check that throws by the error's name alone, 
   assert.deepEqual(reply, { id: 7, failed: "TypeError" });
 });
 
-test("a check past the worker's heap is refused by the failure's code, and the next check, in a worker made anew with the heap as it was, is answered", async (t) => {
+test("a check past the worker's heap is refused, and the next check, in a worker made anew with the heap as it was, is answered", async (t) => {
   const heapMb = listingCheck.heapMb;
   const clean = proseListing(64 * 2 ** 10, 8);
   // The worker there is let go (a check past a 1 ms deadline), so the next is made with the small heap.
@@ -321,7 +321,7 @@ test("a check past the worker's heap is refused by the failure's code, and the n
   const listed = escapedListing(3.8 * 2 ** 20, 8);
   assert.ok(listed.tools.every((tool) => bytesOf(tool) <= MAX_CHECKED_TOOL_BYTES));
   const { error } = await onTheLoop(() => unechoedOff(listed, SENT));
-  assert.equal(error?.message, "The MCP server's listing could not be checked: its worker failed (ERR_WORKER_OUT_OF_MEMORY). Try again.");
+  assert.equal(error?.message, "The MCP server's listing could not be checked: its worker stopped. Try again.");
   listingCheck.heapMb = heapMb;
   assert.ok((await unechoedOff(clean, SENT)) === clean, "answered as listed");
 });

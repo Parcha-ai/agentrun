@@ -76,6 +76,9 @@ function stateWords(state: State): string {
   return `exited with code ${state.exit_code}`;
 }
 
+/** The computer's `note` as a line of its own, after a tool's words. */
+const after = (note: string | undefined): string => (note === undefined ? "" : `\n\n[${note}]`);
+
 const noSuch = (id: string) => new Error(`there is no background process ${id} in this run: bash_list shows them`);
 /** A refusal of the computer's that no word of a call's explains. */
 const unanswered = (error: unknown) => new Error(`the run's box did not answer: ${wordsOf(error)}`);
@@ -172,7 +175,7 @@ async function takenIn(hands: Hands): Promise<Set<string>> {
 }
 
 /** The shell `argv` starts, bash first, sh where the computer has no bash. */
-async function startShell(processes: Processes, args: readonly string[], spec: Omit<Parameters<Processes["start"]>[0], "argv">): Promise<{ handle: string; pid: number }> {
+async function startShell(processes: Processes, args: readonly string[], spec: Omit<Parameters<Processes["start"]>[0], "argv">): Promise<{ handle: string; pid: number; note?: string }> {
   try {
     return await processes.start({ ...spec, argv: ["bash", "-c", SCRIPT, MARKER, ...args] });
   } catch (error) {
@@ -186,7 +189,7 @@ const bashBackground = async (processes: Processes, args: unknown, hands: Hands,
   const command = typeof given.command === "string" ? given.command : "";
   const tty = given.tty === true;
   if (!command.trim()) throw new Error("command is the shell command to start");
-  const { id, pid } = await inTurn(processes, async () => {
+  const { id, pid, note } = await inTurn(processes, async () => {
     // A call cancelled while it waited its turn starts nothing.
     signal?.throwIfAborted();
     const listed = await backgrounds(processes);
@@ -199,7 +202,7 @@ const bashBackground = async (processes: Processes, args: unknown, hands: Hands,
     while (taken.has(String(next))) next++;
     try {
       const shell = await startShell(processes, [String(next), command], { cwd: ".", log: logOf(String(next)), waitGroup: true, orphans: "keep", ...(tty ? { pty: { ...TTY_SIZE } } : { stdin: true as const }) });
-      return { id: String(next), pid: shell.pid };
+      return { id: String(next), pid: shell.pid, note: shell.note };
     } catch (error) {
       if (codeOf(error) === "denied" && / is a link/.test(wordsOf(error))) throw linkDir();
       throw new Error(`the run's box did not start the process: ${wordsOf(error)}`);
@@ -212,7 +215,7 @@ const bashBackground = async (processes: Processes, args: unknown, hands: Hands,
   watch.quiet = undefined; // one runs now, whatever an older end still waits for
   changed(processes);
   const told = [...watch.listeners.values()].map((tells) => tells()).find((words) => words) ?? "";
-  return { text: `Started background process ${id} (process group ${pid})${tty ? " on a terminal" : ""}.${told} Its output goes to ${log} in work/: read it with bash_output {"id": "${id}"}, write its stdin with bash_input, end it with bash_signal.`, details: { id, log, pid, ...(tty ? { tty } : {}) } };
+  return { text: `Started background process ${id} (process group ${pid})${tty ? " on a terminal" : ""}.${told} Its output goes to ${log} in work/: read it with bash_output {"id": "${id}"}, write its stdin with bash_input, end it with bash_signal.${after(note)}`, details: { id, log, pid, ...(tty ? { tty } : {}) } };
 };
 
 const bashOutput = async (processes: Processes, args: unknown): Promise<ToolAnswer> => {
@@ -225,9 +228,10 @@ const bashOutput = async (processes: Processes, args: unknown): Promise<ToolAnsw
   let size: number;
   let capped: boolean;
   let page: Uint8Array = new Uint8Array();
+  let note: string | undefined;
   try {
     const read = await processes.read(info.handle, { offset: at, maxBytes: max });
-    ({ size, capped } = read);
+    ({ size, capped, note } = read);
     page = read.data;
   } catch (error) {
     // The computer refuses a read past the log's end: its size says how far the log goes.
@@ -248,7 +252,7 @@ const bashOutput = async (processes: Processes, args: unknown): Promise<ToolAnsw
   const cap = capped ? ` ${LOG_CAPPED}` : "";
   const text = new TextDecoder().decode(bytes);
   const endsRead = state.state === "running" ? [] : noteRead(processes, [info]);
-  return { endsRead, text: `Background process ${id} ${stateWords(state)}. ${where}${cap}${text ? `\n\n${text}` : ""}`, details: { id, ...state, offset: at, next_offset: next, size, ...(capped ? { capped } : {}) } };
+  return { endsRead, text: `Background process ${id} ${stateWords(state)}. ${where}${cap}${text ? `\n\n${text}` : ""}${after(note)}`, details: { id, ...state, offset: at, next_offset: next, size, ...(capped ? { capped } : {}) } };
 };
 
 /** Each terminal process's state of its line: whether input written so far ends in a partial line. */
@@ -275,14 +279,16 @@ const bashInput = async (processes: Processes, args: unknown): Promise<ToolAnswe
   const partial = text !== "" ? !text.endsWith("\n") : lines.get(info.handle) === true;
   const eof = close && info.pty ? (partial ? "\x04\x04" : "\x04") : "";
   const data = new Uint8Array(Buffer.from(text + eof));
+  let note: string | undefined;
   try {
-    await processes.write(info.handle, { ...(data.length > 0 ? { data } : {}), ...(close && !info.pty ? { close: true as const } : {}) });
+    const wrote = await processes.write(info.handle, { ...(data.length > 0 ? { data } : {}), ...(close && !info.pty ? { close: true as const } : {}) });
+    note = wrote?.note;
   } catch (error) {
     if (/stdin is closed/.test(wordsOf(error))) throw new Error(`background process ${id}'s stdin is closed: an earlier bash_input closed it`);
     throw new Error(`process ${id} did not take its input: ${wordsOf(error)} (a process that does not read its stdin fills its pipe at 64 KiB)`);
   }
   if (info.pty) lines.set(info.handle, !close && partial);
-  return { text: `Wrote ${n(bytes)} bytes to background process ${id}'s stdin${close ? ", then closed it" : ""}. Read what it answers with bash_output.`, details: { id, bytes, ...(close ? { closed: true } : {}) } };
+  return { text: `Wrote ${n(bytes)} bytes to background process ${id}'s stdin${close ? ", then closed it" : ""}. Read what it answers with bash_output.${after(note)}`, details: { id, bytes, ...(close ? { closed: true } : {}) } };
 };
 
 const bashSignal = async (processes: Processes, args: unknown): Promise<ToolAnswer> => {

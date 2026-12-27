@@ -70,6 +70,7 @@ import type {
   ProcessReadParams, ProcessReadResult, ProcessSignalParams, ProcessSignalResult, ProcessStartParams, ProcessStartResult, ProcessWaitParams,
   ProcessWriteParams, Result, WORKSPACE,
 } from "@parcha/agentrun-computer";
+import { listProcesses } from "@parcha/agentrun-computer";
 import { relativeSegments } from "./paths.js";
 import {
   abortError, type Entry, EXEC_OUTPUT_MAX, type ExecOptions, type ExecResult, type GrepOptions, type GrepResult, READ_MAX, type Stat,
@@ -136,6 +137,8 @@ const SYNC_TIMEOUT_MS = 60_000;
 const EXEC_READ_WAIT_MS = 10_000;
 /** How long exec waits for the process's exit once both its streams have ended. */
 const EXEC_EXIT_WAIT_MS = 10_000;
+/** How long exec waits for the computer's word on when a process ended. */
+const LIST_MS = 5_000;
 
 const CODES: Record<string, WorkspaceErrorCode> = {
   not_found: "NOT_FOUND", exists: "EXISTS", limit: "TOO_LARGE", timeout: "TIMEOUT",
@@ -169,6 +172,12 @@ const chunks = (bytes: Uint8Array): Uint8Array[] => {
  */
 export function attachedWorkspace(base: Workspace, computer: AttachableComputer, options: { readonly synced?: (path: string, only?: "file") => Promise<boolean> } = {}): Workspace {
   const call = <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"]): Promise<Result<DaemonMethods[M]["result"]>> => computer.client.call(method, params);
+  /** Whether process `id`, which has ended, ran for less than `ms` by the computer's own clock. No answer: false. */
+  const endedWithin = async (id: string, ms: number): Promise<boolean> => {
+    const listed = await listProcesses(computer.client, { signal: AbortSignal.timeout(LIST_MS) }).catch(() => undefined);
+    const one = listed?.ok ? listed.value.find((process) => process.id === id) : undefined;
+    return one !== undefined && one.endedAt !== null && one.endedAt - one.startedAt < ms;
+  };
   const synced = async (rel: string, only?: "file"): Promise<void> => {
     if (options.synced === undefined || (await options.synced(rel, only))) return;
     const ran = await call("exec.run", { argv: ["sync", `${MOUNT_AT}/${rel}`], timeoutMs: SYNC_TIMEOUT_MS });
@@ -478,10 +487,19 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
         signal?.removeEventListener("abort", onAbort);
       }
       if (aborted) throw abortError(signal);
+      // A program that ended by itself answers only once the folder is synced after it, so the deadline may pass in that
+      // wait: it did not time out. 137 may be a shell's word for a program the KILL ended, so the computer is asked when
+      // it ended; no answer leaves it timed out.
+      if (timedOut && exit.exitCode !== null) {
+        timedOut = exit.exitCode === 137 && !(await endedWithin(id, timeoutMs));
+      }
+      // What the runner's sync after the program's end says (D's syncingClient), beside the daemon's own answer.
+      const { note } = exit as ProcessExit & { readonly note?: string };
       return {
         stdout: Buffer.concat(kept.stdout), stderr: Buffer.concat(kept.stderr).toString("utf8"),
         // computerd names a signal without SIG ("TERM"); the port says it as Node does ("SIGTERM").
         code: timedOut ? null : exit.exitCode, signal: exit.signal === null ? (timedOut ? "SIGKILL" : null) : `SIG${exit.signal.replace(/^SIG/, "")}`, timedOut, truncated,
+        ...(note === undefined ? {} : { note }),
       };
     },
 

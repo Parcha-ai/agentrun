@@ -36,7 +36,7 @@ import { ownedElsewhere } from "./agents-store.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { EFFORTS } from "./model.js";
 import { isTerminalStatus } from "./run-status.js";
-import { AgentArchived, ConversationMoved, type ConversationClaim, type ConversationRow, type DeviceAdmission, type FiringChange, type FiringHold, type FiringHooked, FiringMoved, type FiringRow, type NewFiring, type Store, StoreConstraint, TriggerFull, type TriggerPatch, type TriggerRow } from "./store/index.js";
+import { AgentArchived, ConversationMoved, type ConversationClaim, type ConversationRow, type DeviceAdmission, type FiringChange, type FiringHold, type FiringHooked, FiringMoved, type FiringRow, type NewFiring, type StartRefusal, type Store, StoreConstraint, TriggerFull, type TriggerPatch, type TriggerRow } from "./store/index.js";
 import { carriesPrevious, type Clock, EVENT_INPUT, type EventConversation, PAYLOAD_KEPT_BYTES, type PollResult, second, type Source, type TriggerAdapter, validZone } from "./trigger-adapter.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import type { MutationKey } from "./store/mutation-receipt.js";
@@ -444,6 +444,12 @@ const releasedRefusal = (firing: FiringRow) => notDue("trigger_firing.firing_id"
 /** How long a host start of such a firing holds its trigger's room from its check, at least: a startBy sooner than this
  *  is pushed out to it before the run is written (handedStart), so the window never closes while the run is written. */
 const START_WINDOW_MS = 60_000;
+
+/** Why a host's start is refused, in the same words from its early check (startRoom) and from its run's write. */
+const LATE_START_MINUTES = LAUNCH_HOOK_LATE_START_MS / 60_000;
+const startedLate = (key: string, startBy: number): string => `Firing ${key}'s host answered without starting its run, and the ${LATE_START_MINUTES} minutes after its host answered in which it may still start it have passed (start_by ${iso(startBy)}).`;
+const notNow = (key: string, why: string): string => `Firing ${key} does not start now. ${why}`;
+const noRoom = (active: number, max: number): string => `${active} of this trigger's runs have not ended (max_active_runs ${max}).`;
 
 /** The room a host start found for its firing (startRoom), held until `release`: `ran` once its run is
  *  written, and the startBy it pushed out (`pushed`, from and to), put back if it writes none. */
@@ -1438,6 +1444,14 @@ export class Triggers {
       // written is left as it is (its retry kept, no wait written): that start starts it, or, writing no run, arms the
       // timer again for its retry (startHold).
       const claimed = await this.checked(triggerId, async () => {
+        // Under max_active_runs, one that waits on what this server has in hand takes no hold in the store: a start this
+        // server is writing would count it as it lands (the store's startFiring), and lose its place to a firing that waits.
+        if (trigger.maxActiveRuns !== null && [...(this.handing.get(triggerId)?.keys() ?? [])].some((other) => other !== key)) {
+          const now = await this.store.triggers.firing(triggerId, key);
+          if (!now || now.status !== "due" || this.starting.has(key)) return { gone: true as const };
+          const busy = await this.busy(trigger, now, []);
+          if (busy) return busy;
+        }
         const room = await this.take(triggerId, key, "room");
         let found = false;
         try {
@@ -1632,7 +1646,7 @@ export class Triggers {
       if (active < trigger.maxActiveRuns) return undefined;
       // Never room at the cap: a firing started after the trigger's read is waited on by its key.
       const on = trigger.lastRunId ?? (await this.store.triggers.held(trigger.id, now)) ?? mid[0] ?? taken[0]!.id;
-      return { waitsOn: on, reason: `${active} of this trigger's runs have not ended (max_active_runs ${trigger.maxActiveRuns}).` };
+      return { waitsOn: on, reason: noRoom(active, trigger.maxActiveRuns) };
     }
     if (this.adapter(trigger.source)?.concurrent?.(trigger.source)) return undefined;
     const earlier = (await this.store.triggers.pending()).some((f) => f.triggerId === trigger.id && f.status === "due" && f.key !== firing.key && f.at < firing.at);
@@ -1771,7 +1785,7 @@ export class Triggers {
         } catch (error) {
           // The run's write found the firing moved since its room was checked (its host released it): nothing was
           // written, and the start is refused in words that say what it is now.
-          if (error instanceof FiringMoved) throw await this.movedRefusal(triggerId, key);
+          if (error instanceof FiringMoved) throw await this.movedRefusal(triggerId, key, error.refusal, room.pushed?.from);
           throw error;
         }
         room.ran(run);
@@ -1926,7 +1940,8 @@ export class Triggers {
    *  its retry) with room by drive's own check (busy: max_active_runs, the overlap, firings mid-hand), then held mid-hand
    *  until its run starts; or is one its host took with no run, up to its startBy (the host may answer first and start
    *  the run after), then held mid-hand the same way, however long its run takes to write. Its startBy is pushed out to
-   *  at least START_WINDOW_MS from now if it is sooner, so its window never closes while its run is written.
+   *  at least START_WINDOW_MS from now if it is sooner. Under max_active_runs the run's own write looks again (the store's
+   *  startFiring): a start whose window or hold ran out meanwhile is refused if another server gave its place away.
    *  Undefined when the push was not written: the firing moved meanwhile. A start that would be refused once its run is
    *  under its key (`replay`) answers that run: another start of the firing (the host's repeat) wrote it since handedStart
    *  read none. One while another start of the firing on this server is writing its run (starting) follows that start. */
@@ -1947,26 +1962,25 @@ export class Triggers {
     if (!firing) throw invalid([{ field: "trigger_firing.firing_id", reason: "not_found", message: `Trigger ${trigger.id} has no firing ${key}.` }]);
     if (released(firing)) throw releasedRefusal(firing);
     const now = this.clock.now();
-    const minutes = LAUNCH_HOOK_LATE_START_MS / 60_000;
     // A conversation's event that is not its opener is a message to the conversation's run, handed as kind "message"
     // (handMessage) and delivered with MessageCreate: it starts no run while due (being handed, on its retry, waiting).
     // Once sent it names its run, and is refused below as any settled firing.
     if (firing.status === "due" && (await this.messageEvent(trigger, firing))) return ranOr(`Firing ${key} is an event of a conversation it does not open: a message to the conversation's run, handed to the host as kind "message" and delivered with POST /runs/{run_id}/messages and trigger_firing. It starts no run.`);
     const { state } = firing;
     if (state.kind === "awaiting_host_start") {
-      if (now > state.startBy) return ranOr(`Firing ${key}'s host answered without starting its run, and the ${minutes} minutes after its host answered in which it may still start it have passed (start_by ${iso(state.startBy)}).`);
+      if (now > state.startBy) return ranOr(startedLate(key, state.startBy));
       if (state.startBy >= now + START_WINDOW_MS) return { firing, admittedAt: now, ...this.startHold(trigger.id, key) };
       const to = now + START_WINDOW_MS;
       const pushed = await this.store.triggers.settle(trigger.id, key, { status: "sent", reason: firing.reason, startBy: to, startByWas: state.startBy, holdsAt: now });
       return pushed && { firing: pushed.firing, admittedAt: now, pushed: { from: state.startBy, to }, ...this.startHold(trigger.id, key) };
     }
-    if (firing.status !== "due") return ranOr(`Firing ${key} is ${firing.status}${firing.reason ? ` (${firing.reason})` : ""}: a run starts only for a firing the launch hook is handing over, or one its host took within ${minutes} minutes of its answer.`);
+    if (firing.status !== "due") return ranOr(`Firing ${key} is ${firing.status}${firing.reason ? ` (${firing.reason})` : ""}: a run starts only for a firing the launch hook is handing over, or one its host took within ${LATE_START_MINUTES} minutes of its answer.`);
     // Another firing's run, or another hand or start on this server, may have taken its trigger's room since it was handed.
     const room = await this.take(trigger.id, key, "start");
     let found = false;
     try {
       const busy = await this.busy(trigger, firing, room.others);
-      if (busy) return await ranOr(`Firing ${key} does not start now. ${"skipped" in busy ? busy.skipped : busy.reason}`);
+      if (busy) return await ranOr(notNow(key, "skipped" in busy ? busy.skipped : busy.reason));
       found = true;
       const { ran, release } = this.startHold(trigger.id, key);
       return { firing, admittedAt: now, ran, release: () => void (release(), room.release()) };
@@ -1990,8 +2004,11 @@ export class Triggers {
   }
 
   /** The refusal of a host start of firing `key` whose run's write found the firing moved (FiringMoved): released by
-   *  its host, or another not_due naming what it is now. */
-  private async movedRefusal(triggerId: string, key: string): Promise<ApiError> {
+   *  its host, or another not_due naming what it is now. One the write itself refused (`refusal`: its place in the
+   *  trigger's room was gone as it landed) is refused in startRoom's words, naming the start_by its host was given
+   *  (`pushedFrom`, when this start had pushed it out). */
+  private async movedRefusal(triggerId: string, key: string, refusal?: StartRefusal, pushedFrom?: number): Promise<ApiError> {
+    if (refusal) return notDue("trigger_firing.firing_id", refusal.kind === "late" ? startedLate(key, pushedFrom ?? refusal.startBy) : notNow(key, noRoom(refusal.active, refusal.max)));
     const firing = await this.store.triggers.firing(triggerId, key);
     if (firing && released(firing)) return releasedRefusal(firing);
     const now = firing ? `${firing.status}${firing.reason ? ` (${firing.reason})` : ""}` : "gone";

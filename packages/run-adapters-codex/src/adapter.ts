@@ -455,6 +455,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         ? "open_turn"
         : initial.submissions.length === 0 && turnsIn(drive).length === 0 ? "new" : "idle";
 
+      /** Whether a turn may begin: none runs, none is stopping, and none a stop cut waits for the host. */
+      const between = () => (session.phase === "idle" || session.phase === "new") && !drive.signal.aborted;
+
       const run = () => {
         const before = turnsIn(drive).length;
         return session.start(async (finish) => {
@@ -506,6 +509,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           }
           finish(next);
           io.onEvent({ type: "turn_end", status: outcome.status, ...stop });
+          // Messages this turn did not take: the drive goes on with the next of them by itself (it may have placed it by
+          // now), so a turn stands for each, one after another, and the host that waits for the last has its end.
+          if (between() && turnsIn(drive).length > before && holdsTurn(drive.state())) void run();
           return outcome;
         });
       };
@@ -513,7 +519,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       // writer (the adapter never opens the session itself).
       const ready = async () => {
         if (session.phase === "closed") throw new Error("agentrun-harness-codex: the session is closed");
-        if (session.running) await session.running;
+        // The turn's end may begin the next one (`run`): each is waited for.
+        do await session.running; while (session.phase === "turning");
         if (drive.signal.aborted && !io.signal.aborted) await reopen();
       };
       /** A halted drive's successor, opened once however many ask (a send and a client's wake together): its held drive's
@@ -669,7 +676,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // flight, a turn of its own. Refused while the turn is stopping: a stop drops a steer it finds unplaced (settleTurn),
         // never carries it. The same id again (a runner lost after the steer was written hands the row on again) writes
         // nothing. Returns once the steer is in the log, the turn in flight's to take; one that turn ended without taking is
-        // a turn of its own once it is over (`own`), never left pending with no drive to take it.
+        // a turn of its own once it is over (`run`'s end, `own`), never left pending with no turn the host can wait for.
         async steer(text, id, mode = "steer", how) {
           if (session.phase === "closed") throw new Error("agentrun-harness-codex: the session is closed");
           if (session.phase === "draining") throw new Error("agentrun-harness-codex: the turn is stopping; no new message");
@@ -679,11 +686,13 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             while (drive.state().withdrawn.has(submissionId)) submissionId += AGAIN;
             waiting.add(submissionId);
           }
-          // A turn of its own, only between turns (a turn running takes the steer from the session's log; a stopped one's
-          // settle drops it) and only while it is still unplaced.
+          // A turn of its own, only between turns (a turn running takes the steer from the session's log, or its end begins
+          // the steer's turn; a stopped one's settle drops it) and only while it is unanswered: still unplaced, or placed by
+          // a drive that runs on (`hub`).
           const own = () => {
-            if (session.phase !== "idle" && session.phase !== "new") return;
-            if (pendingSubmissions(drive.state()).some((s) => s.id === submissionId)) void run();
+            if (!between()) return;
+            const folded = drive.state();
+            if (pendingSubmissions(folded).some((s) => s.id === submissionId) || recoveryNote(folded)?.turn.placed.includes(submissionId)) void run();
           };
           if (drive.state().submissions.some((s) => s.id === submissionId)) return own();
           const turn = session.phase === "turning" ? session.running : undefined;

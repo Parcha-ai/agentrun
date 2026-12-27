@@ -105,6 +105,13 @@ test("bash on the Workspace: runs in the run's folder, with only the environment
   assert.deepEqual(killed, { text: "Command exited with code 143", isError: true });
 });
 
+test("bash on the Workspace: what the folder says after a command (a file not saved) follows its output, and the command has not failed", async () => {
+  const local = localWorkspace(scratch());
+  const env = piEnv({ ...local, exec: async (...args) => ({ ...(await local.exec(...args)), note: "f is not saved" }) }, { cwd: "/workspace", env: { PATH: "/usr/bin:/bin" }, defaultTimeoutS: 120 });
+  const tool = hostToolsOf({ env: async () => env }, ["bash"], ctx, new Map(), [bashTool()])[0];
+  assert.deepEqual(await call([tool], "bash", { command: "echo out" }), { text: "out\n\n[f is not saved]\n", isError: false });
+});
+
 test("bash on the Workspace: a long output keeps its tail, and is spilled whole to .agentrun/output/ in the run's folder, which read opens", async () => {
   const root = scratch();
   const { env, tool } = bashOn(root);

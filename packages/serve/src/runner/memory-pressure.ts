@@ -643,8 +643,9 @@ export function moveMemoryEnd(state: MemoryEndState, event: MemoryEndEvent): Mem
  *  and none once an end freed less than that, until the memory is below MEMORY_END_PCT again; a
  *  `runner_memory_end_held` line says why it holds, once per reason. It reads no process while no run has processes of
  *  its own, while an end that freed nothing holds it, and at most once each `paceMs` while no run's processes can be read
- *  or none covers the memory over MEMORY_END_PCT. A read that throws ends nothing. `last` is the memory it read last. */
-export function memoryEnder({ read, runs, procs = () => procRows(), mem = (row) => memOf(row), write, runner, now = Date.now, paceMs = MEMORY_END_PACE_MS }: { read: () => ContainerMemory | undefined; runs: () => readonly EndableRun[]; procs?: () => readonly ProcRow[]; mem?: (row: ProcRow) => number; write: (line: string) => void; runner: string; now?: () => number; paceMs?: number }): { check(): Promise<void>; ends(): number; last(): ContainerMemory | undefined } {
+ *  or none covers the memory over MEMORY_END_PCT. A read that throws ends nothing. `before`: ends what the runner holds
+ *  that is no run's (checks-apart.ts endCheckApart); while it answers true, no run is ended. `last` is the memory it read last. */
+export function memoryEnder({ read, before = () => false, runs, procs = () => procRows(), mem = (row) => memOf(row), write, runner, now = Date.now, paceMs = MEMORY_END_PACE_MS }: { read: () => ContainerMemory | undefined; before?: () => boolean; runs: () => readonly EndableRun[]; procs?: () => readonly ProcRow[]; mem?: (row: ProcRow) => number; write: (line: string) => void; runner: string; now?: () => number; paceMs?: number }): { check(): Promise<void>; ends(): number; last(): ContainerMemory | undefined } {
   let lastRead: ContainerMemory | undefined;
   const fresh = (): ContainerMemory | undefined => (lastRead = read());
   let state: MemoryEndState = { kind: "selecting" };
@@ -688,6 +689,7 @@ export function memoryEnder({ read, runs, procs = () => procRows(), mem = (row) 
       said = undefined;
       return undefined;
     }
+    if (before()) return undefined;
     if (next?.kind === "blocked") return held("not_freed", memory);
     if (next?.kind === "cooling" && next.hold) return held(next.hold.why, memory, next.hold.most);
     if (next?.kind !== "selecting") return undefined;

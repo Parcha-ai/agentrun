@@ -196,6 +196,11 @@ export const CALL_INTERRUPTED = "agentrun.interrupted";
 /** pi-durable's diagnostic codes of a call cut off before it ended: an abort (a stop, a cancel), or its process gone. */
 const CUT_CODES = new Set<unknown>(["aborted", "interrupted", "abandoned", "restart_limit"]);
 const cutBy = (diagnostics: unknown) => Array.isArray(diagnostics) && diagnostics.some((diagnostic) => CUT_CODES.has(obj(diagnostic)?.code));
+/** Whether a result is a call's refusal before it ran: an error its host marked so in its details (CALL_REFUSED),
+ *  read by that field, never by its words. */
+const refused = (view: { isError: boolean; details?: unknown }) => view.isError && obj(view.details)?.[CALL_REFUSED] === true;
+/** Whether a result is the run's end closing a call nothing ended (CALL_ENDED_WITH_RUN): no outcome, read by that field. */
+const endedWithRun = (view: { isError: boolean; details?: unknown }) => view.isError && obj(view.details)?.[CALL_ENDED_WITH_RUN] === true;
 
 /** The code of the model proxy's answer once a ChatGPT plan's limit is reached (the kernel's PLAN_LIMIT_CODE): its words
  *  are the run's error as they are. */
@@ -1080,11 +1085,6 @@ function createProjector(options: TimelineOptions) {
    *  through `holds` (TimelineOptions.holds, web-calls.ts webHeld). */
   const withheld = (tool: string, text: string): boolean => (options.holds && text ? webHeld(tool, text, options.holds) : false);
   const failure = (text: string) => scrubUrls(firstLine(str(json(text)?.message) ?? diagnosticOf(text) ?? text)) || "no detail";
-  /** Whether a result is a call's refusal before it ran: an error its host marked so in its details (CALL_REFUSED),
-   *  read by that field, never by its words. */
-  const refused = (view: { isError: boolean; details?: unknown }) => view.isError && obj(view.details)?.[CALL_REFUSED] === true;
-  /** Whether a result is the run's end closing a call nothing ended (CALL_ENDED_WITH_RUN): no outcome, read by that field. */
-  const endedWithRun = (view: { isError: boolean; details?: unknown }) => view.isError && obj(view.details)?.[CALL_ENDED_WITH_RUN] === true;
   /** A call's name on its rows: a refused one's in plain words (refusedLabel), else its label. */
   const nameFor = (tool: string, args: Obj, view: ToolResultView, result: ToolResultView) => (refused(view) ? refusedLabel(labelled(tool), shown(args)) : label(tool, args, result));
   /** The tools each codemode call's script has called so far, each once in first-call order. */
@@ -1698,7 +1698,7 @@ export function runMetricsWithDecisions(records: readonly EntryLike[], decisions
   // pairs them.
   const calls = new Map<string, { name: string; called: string; done: boolean }>();
   // Results stored before their call, by `conversation:id`: each counts once its call comes, under its name and rule.
-  const early = new Map<string, { named: string | undefined; result: { text: string; isError: boolean }; place: number }>();
+  const early = new Map<string, { named: string | undefined; result: { text: string; isError: boolean; details?: unknown }; place: number }>();
   const tools = new Map<string, ToolMetrics>();
   // Each tool's place by its first call, or its first result with no call: a tie for the last kept place goes by it.
   const order = new Map<string, [number, number]>();
@@ -1712,6 +1712,9 @@ export function runMetricsWithDecisions(records: readonly EntryLike[], decisions
     if (failed) tool.errors += 1;
     tools.set(name, tool);
   };
+  // Failed as the call's row reads it: an error, or a result its tool reads as failed (callFailed: a refused fetch), but
+  // never a call refused before it ran or one the run's end closed.
+  const failedCall = (tool: string, result: { text: string; isError: boolean; details?: unknown }) => !refused(result) && !endedWithRun(result) && callFailed(tool, result);
   for (const entry of records) {
     at += 1;
     const conv = entry.conversationId ?? 0;
@@ -1731,23 +1734,22 @@ export function runMetricsWithDecisions(records: readonly EntryLike[], decisions
         early.delete(`${conv}:${id}`);
         calls.set(`${conv}:${id}`, { name: key, called: name, done: before !== undefined });
         see(key);
-        if (before) tally(key, callFailed(name, before.result));
+        if (before) tally(key, failedCall(name, before.result));
       }
     } else if (entry.kind === "pi.tool-result" && message) {
       const id = str(message.toolCallId);
       const call = calls.get(`${conv}:${id ?? ""}`);
       const named = str(message.toolName);
       // The text is read only by a tool that tells its outcome (most tell none; a fetch's is its whole page).
-      const result = { get text() { return textOf(message); }, isError: message.isError === true };
+      const result = { get text() { return textOf(message); }, isError: message.isError === true, details: message.details };
       // A result before its call waits for it, to count under its name and by its rule.
       if (!call && id) {
         early.set(`${conv}:${id}`, { named, result, place: at });
         continue;
       }
       if (call) call.done = true;
-      // Failed as the call's row reads it (callFailed): an error, or a result its tool reads as failed (a refused fetch).
       const called = call?.called ?? named ?? "";
-      tally(call?.name ?? (named ? metricName(named) : METRIC_NAMES.unnamedTool), callFailed(called, result));
+      tally(call?.name ?? (named ? metricName(named) : METRIC_NAMES.unnamedTool), failedCall(called, result));
     }
   }
   for (const call of calls.values()) if (!call.done) tally(call.name, true);
@@ -1755,7 +1757,7 @@ export function runMetricsWithDecisions(records: readonly EntryLike[], decisions
   for (const { named, result, place } of early.values()) {
     const name = named ? metricName(named) : METRIC_NAMES.unnamedTool;
     see(name, place);
-    tally(name, callFailed(named ?? "", result));
+    tally(name, failedCall(named ?? "", result));
   }
   for (const row of decisions) meter.decide(row);
   const ordered = new Map([...tools].sort(([a], [b]) => order.get(a)![0] - order.get(b)![0] || order.get(a)![1] - order.get(b)![1]));

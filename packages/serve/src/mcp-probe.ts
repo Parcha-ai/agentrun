@@ -632,7 +632,7 @@ export async function unechoedOff(whole: Listed, values: readonly string[], keep
   if (!chosen.sent.length) return chosen.listed;
   const estimate = checkEstimateMs(chosen.bytes, chosen.sent.length, chosen.valueBytes);
   if (estimate <= INLINE_CHECK_MS) return settled(chosen.listed, heldIn(chosen.listed, chosen.sent), keep);
-  return settled(chosen.listed, await heldOffPath(chosen.listed, chosen.sent, timeMs, estimate < LIGHT_CHECK_MS ? "light" : "heavy"), keep);
+  return settled(chosen.listed, await heldOffPath(chosen.listed, chosen.sent, timeMs, estimate < LIGHT_CHECK_MS ? "light" : "heavy", chosen.bytes), keep);
 }
 
 /** The tools a listing answers (`keep`), within MAX_CHECKED_TOOL_BYTES, the values it is checked for, its size as JSON

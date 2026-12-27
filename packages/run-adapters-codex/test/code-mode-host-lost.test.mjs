@@ -3,7 +3,9 @@
 // exited (SessionMachine.hostGone), and the log says so before the model can read it. No Codex binary: the harness's view of
 // code mode, its log, and the model proxy's request.
 import assert from 'node:assert/strict';
+import { request } from 'node:http';
 import { describe, test } from 'node:test';
+import { startModelProxy } from '@parcha/agentrun-kernel/host';
 import { codeMode, LOST_STREAM } from '../dist/code-mode.js';
 import { codexPolicy } from '../dist/host/policy.js';
 import { LOST_IN_A_ROW, LOST_SCRIPT } from '../dist/scripts.js';
@@ -113,6 +115,28 @@ describe("the model's request", () => {
   for (const [what, lost] of [['a host not known to be gone', async () => false], ['a look that fails', async () => { throw new Error('no'); }], ['no one to ask', undefined]]) {
     test(`${what}: Codex's own words stay`, async () => assert.equal(await told(lost), WORDS[0]));
   }
+  for (const how of ['Codex is stopped', 'its session closes']) test(`${how} while the host is looked at: the request is never sent, and nothing is booked`, async (t) => {
+    const [forwarded, booked] = [[], []];
+    const [asked, look] = [Promise.withResolvers(), Promise.withResolvers()];
+    const announce = { response() {}, exec() {}, failed() {}, end() {}, lost: () => (asked.resolve(), look.promise) };
+    const hooks = { beforeRequest: async () => ({ turn: 1 }), afterRequest: async (usage) => void booked.push(usage) };
+    const fetch = async (url) => { forwarded.push(url); return new Response('{}', { status: 200 }); };
+    const proxy = await startModelProxy({ policy: codexPolicy({ model: 'gpt-6-sol', tools: [], announce }), model: 'gpt-6-sol', origin: 'https://provider.invalid', credential: () => 'made-up', hooks, price: () => 0.001, log: () => {}, fetch }, 'made-up-key');
+    t.after(() => proxy.close());
+    const { hostname, port } = new URL(proxy.url);
+    const req = request({ host: hostname, port, method: 'POST', path: '/v1/responses', headers: { 'content-type': 'application/json', authorization: 'Bearer made-up-key' } });
+    const ended = new Promise((resolve) => req.on('response', (res) => (res.resume(), res.on('end', resolve))).on('error', resolve).on('close', resolve));
+    req.end(JSON.stringify({ model: 'gpt-6-sol', input, stream: true }));
+    await asked.promise;
+    let closed;
+    if (how === 'Codex is stopped') req.destroy();
+    else closed = proxy.close();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    look.resolve(true);
+    await Promise.all([ended, closed]);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual([forwarded, booked], [[], []]);
+  });
   test('what a script notified in the same words is not an answer: it stays, and nothing is asked of its host', async () => {
     const asked = [];
     assert.equal(await told(async (id) => { asked.push(id); return true; }, [input[0], { ...input[1], name: 'exec' }]), WORDS[0]);

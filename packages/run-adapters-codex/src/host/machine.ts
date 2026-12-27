@@ -21,7 +21,7 @@ import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSy
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { FileTail } from "@parcha/agentrun-kernel/process";
-import { childless } from "./childless.js";
+import { childOf } from "./childless.js";
 import type { AcquireMachine, AcquireMachineRequest, CacheDir, CacheFile, KillSignal, MachineSpawn, MachineTail, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
 import { parentWatched, peerModeOf, watchedEnv, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
@@ -593,7 +593,9 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       onModelInflight: (listener) => void inflightListeners.push(listener),
       hostGone: async () => {
         const pid = await codexPid;
-        return pid !== undefined && childless(pid);
+        const child = pid === undefined ? "unknown" : await childOf(pid);
+        if (child !== "none") options.proxy.log?.(child === "running" ? "codex: a process is still under Codex, so its code-mode host is not known to be gone" : "codex: it could not be told whether Codex's code-mode host is gone");
+        return child === "none";
       },
       openTurn: () => proxy.openTurn(),
       message: () => proxy.message(),

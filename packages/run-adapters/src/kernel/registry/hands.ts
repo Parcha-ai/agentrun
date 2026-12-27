@@ -31,15 +31,16 @@ export type ProcessInfo = {
 };
 
 /** The computer's processes, as the five background tools use them, and nothing more. A refusal throws an error with a
- *  `code` ("not_found", "invalid", "denied", ...) and the computer's words. Paths are the run's folder's. */
+ *  `code` ("not_found", "invalid", "denied", ...) and the computer's words. Paths are the run's folder's. An answer's
+ *  `note`: what the computer adds to say, shown after the tool's own words. */
 export type Processes = {
   /** Starts `argv` in `cwd`; its stdout and stderr go to `log` (the first 16 MiB, made never through a link); the
    *  process runs until it and its group (on a terminal, its session) have ended, and what leaves the group is kept. */
-  start(spec: { readonly argv: readonly string[]; readonly cwd: string; readonly log: string; readonly waitGroup: true; readonly orphans: "keep"; readonly stdin?: true; readonly pty?: { readonly cols: number; readonly rows: number } }): Promise<{ handle: string; pid: number }>;
+  start(spec: { readonly argv: readonly string[]; readonly cwd: string; readonly log: string; readonly waitGroup: true; readonly orphans: "keep"; readonly stdin?: true; readonly pty?: { readonly cols: number; readonly rows: number } }): Promise<{ handle: string; pid: number; note?: string }>;
   /** At most `maxBytes` of its log from `offset`, the log's size, and whether output past the cap was dropped. A read
    *  past the end is refused ("invalid"). */
-  read(handle: string, range: { readonly offset: number; readonly maxBytes: number }): Promise<{ data: Uint8Array; size: number; capped: boolean }>;
-  write(handle: string, input: { readonly data?: Uint8Array; readonly close?: true }): Promise<void>;
+  read(handle: string, range: { readonly offset: number; readonly maxBytes: number }): Promise<{ data: Uint8Array; size: number; capped: boolean; note?: string }>;
+  write(handle: string, input: { readonly data?: Uint8Array; readonly close?: true }): Promise<{ note?: string } | void>;
   /** The signal to its group; on a terminal, INT to its foreground job. `note`: what the computer adds to say. */
   signal(handle: string, name: "TERM" | "INT" | "KILL"): Promise<{ note?: string }>;
   list(): Promise<readonly ProcessInfo[]>;

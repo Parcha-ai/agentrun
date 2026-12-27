@@ -25,7 +25,7 @@ import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { forModelBlocks } from "../result.js";
 import { portPath, relativePath } from "./paths.js";
 import type { CommandEnv } from "../runner/operator-github.js";
-import { type Stat, type Workspace, WorkspaceError } from "./workspace.js";
+import { noteLine, type Stat, type Workspace, WorkspaceError } from "./workspace.js";
 
 /** The most names a read of a folder lists (fileAt). */
 export const FOLDER_ENTRIES = 200;
@@ -298,6 +298,7 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
     }
     emit(decoders.stdout.decode(), "stdout");
     emit(decoders.stderr.decode(), "stderr");
+    if (ran!.note !== undefined) emit(noteLine(ran!.note), "stderr");
     flush();
     await flushing;
     if (callbackError) return err(callbackError);

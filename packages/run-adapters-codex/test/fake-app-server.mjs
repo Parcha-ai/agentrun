@@ -35,6 +35,8 @@
  * and, once the file `FAKE_CODEX_RELEASE` names is there, ends the turn with its item never completed;
  * `busy lines` writes a rollout line every 50 ms and says nothing, `busy item` has a command open (a `commandExecution`
  * item started, no output), each until the file `FAKE_CODEX_RELEASE` names is there, then ends the turn;
+ * with `FAKE_CODEX_SAYS_QUIET=1` those three (`idle`, `left open`, `busy ...`) write a line that is no JSON on stdout once
+ * they have said all they say before they wait: a reader of stdout that has that line has everything sent before it;
  * a `[Recovery]` message is acknowledged; `noise <text>` writes the text on stdout as a line that is no JSON (as a
  * Codex that prints a note there), then is echoed; anything else
  * is echoed. A message that starts with an `[Environment]` note is read
@@ -137,6 +139,8 @@ const send = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
 // After `thread/unsubscribe` the connection hears nothing of the thread, as app-server's subscriber does.
 let unsubscribed = false;
 const notify = (method, params) => void (unsubscribed || send({ method, params }));
+/** All said before a wait (`FAKE_CODEX_SAYS_QUIET`): stdout is read in order, so who reads this has read what came before. */
+const saidAll = () => void (process.env.FAKE_CODEX_SAYS_QUIET && process.stdout.write('stand-in: all said\n'));
 const methodLog = process.env.FAKE_CODEX_LOG;
 const frameLog = process.env.FAKE_CODEX_FRAMES;
 // `FAKE_CODEX_PID`: a file this process writes its pid to, the latest app-server's.
@@ -603,6 +607,7 @@ async function runTurn(turnId, clientId, text) {
       }
     }
     const deaf = /\sdeaf$/.test(trimmed);
+    saidAll();
     while (deaf || !active?.interrupted) await sleep(20);
     write('event_msg', { type: 'turn_aborted', turn_id: turnId, reason: 'interrupted' });
     active = undefined;
@@ -615,6 +620,7 @@ async function runTurn(turnId, clientId, text) {
     const id = `cmd_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
     const item = { type: 'commandExecution', id, command: 'sleep 600', cwd: thread.cwd, status: 'inProgress' };
     if (trimmed === 'busy item') notify('item/started', { threadId: thread.id, turnId, item });
+    saidAll();
     while (!existsSync(process.env.FAKE_CODEX_RELEASE ?? '')) {
       if (trimmed === 'busy lines') write('event_msg', { type: 'background_event', message: 'still working' });
       await sleep(50);
@@ -626,6 +632,7 @@ async function runTurn(turnId, clientId, text) {
     // A turn that ends with a command's item started and never completed: its end never reached the harness.
     const item = { type: 'commandExecution', id: `cmd_${randomUUID().replaceAll('-', '').slice(0, 20)}`, command: 'sleep 600', cwd: thread.cwd, status: 'inProgress' };
     notify('item/started', { threadId: thread.id, turnId, item });
+    saidAll();
     while (!existsSync(process.env.FAKE_CODEX_RELEASE ?? '')) await sleep(50);
     last = 'Done.';
     await say(turnId, last);
