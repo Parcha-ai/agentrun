@@ -6,7 +6,7 @@
 // vendors are the tests' fakes.
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -16,10 +16,9 @@ import { savedOnRelease } from "../dist/tools.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { calls as bbCalls, contexts, KEY as BB_KEY } from "./fixtures/faux-browserbase-check.mjs";
 import { KEY as KERNEL_KEY } from "./fixtures/faux-kernel-check.mjs";
-import { agent, follow, scratch, serve, storeRun, withEnv } from "./support.mjs";
+import { agent, follow, runDir, scratch, serve, storeRun, withEnv } from "./support.mjs";
 import { saveSignIn, signInsOverStore, vendorOf } from "../dist/sign-ins-store.js";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
-import { raw } from "./store-target.mjs";
 
 const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname;
 const FAUX_BROWSERBASE = new URL("./fixtures/faux-browserbase-check.mjs", import.meta.url).pathname;
@@ -405,52 +404,63 @@ test("a run whose process went with its server, and whose browser sign-in the ne
   assert.ok(!page.includes(ref) && !JSON.stringify(restored).includes(ref));
 });
 
-test("a run whose runner is killed mid-turn, and whose browser sign-in the next runner cannot read, is not opened again: it ends failed, saying why, and nothing it said is served, in its view, either run list or its timeline", { timeout: 180_000 }, async (t) => {
+test("a run whose runner is killed while its browser sign-in can't be read is not opened again by the next runner: it ends failed, saying why, and nothing the sign-in held is served, its files among it", { timeout: 180_000 }, async (t) => {
   const dir = await scratch(t);
   const log = join(dir, "browser.jsonl");
-  withEnv(t, { BROWSERBASE_API_KEY: BB_KEY, BROWSERBASE_PROJECT_ID: "proj-1", AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), FAUX_BROWSER_LOG: log }, KEYS);
-  // The killed runner releases nothing: the next one claims the run once this short lease runs out.
-  const runnerTiming = { leaseMs: 1_500, renewEveryMs: 300, stopMarginMs: 300, pollMs: 20, commandPollMs: 30 };
-  const { api, data, crashRunner } = await serve(t, { fauxBrowser: FAUX_BROWSER, fauxBrowserbase: FAUX_BROWSERBASE, runnerTiming });
+  const sealKey = randomBytes(32);
+  withEnv(t, { BROWSERBASE_API_KEY: BB_KEY, BROWSERBASE_PROJECT_ID: "proj-1", AGENTRUN_SEAL_KEY: sealKey.toString("base64"), FAUX_BROWSER_LOG: log }, KEYS);
+  // A lease short enough that the next runner claims the killed one's run within the case.
+  const { api, data, store, crashRunner } = await serve(t, { fauxBrowser: FAUX_BROWSER, fauxBrowserbase: FAUX_BROWSERBASE, runnerTiming: { leaseMs: 1_500, renewEveryMs: 300, stopMarginMs: 300, pollMs: 20, commandPollMs: 30 } });
   assert.equal((await api("POST", "/agents", agent("alpha", { instructions: "Browse.", tools: ["browser"] }))).status, 201);
+  const pointer = `made-up-context-${randomBytes(8).toString("hex")}`;
+  await saveSignIn(store, sealKey, { agentId: "alpha", provider: "browserbase", pointer });
+  const ops = async (name) => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((op) => op.op === name);
+  // Turn 1 answers with the pointer, and a file of the run holds it; turn 2 is working, its browser open, at the kill.
   const gate = join(dir, "gate");
-  const runId = (await api("POST", "/agents/alpha/runs", { input: { content: `Browse the example page once ${gate} exists.` } })).body.run_id;
-  const ops = async () => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
-  const { ref } = (await until(ops, (all) => all.some((op) => op.op === "profile"))).find((op) => op.op === "sign-in");
-  // Turn 1 answers with the pointer and finishes; turn 2 is held at the gate, its own browser open, when the runner dies.
-  await writeFile(`${gate}.echo`, `I kept ${ref} for you.`);
+  await writeFile(`${gate}.echo`, `I kept ${pointer} for you.`);
   await writeFile(gate, "");
+  const runId = (await api("POST", "/agents/alpha/runs", { input: { content: `Browse the example page once ${gate} exists.` } })).body.run_id;
   await follow(api, runId, ["completed"], { deadlineMs: 60_000 });
+  assert.deepEqual((await ops("sign-in")).map((op) => op.ref), [pointer], "the run was handed the saved sign-in");
+  const work = join(runDir(data, runId), "work");
+  await mkdir(work, { recursive: true });
+  await writeFile(join(work, "kept.txt"), `I kept ${pointer} in a file.\n`);
   await rm(gate);
-  // While the sign-in opens, what the run said is served, cut of the pointer: the reads below have something to withhold.
-  assert.ok((await servedCut(api, runId, ref)).includes("I kept [redacted] for you."), "served before the sign-in is damaged");
   assert.equal((await api("POST", `/runs/${runId}/messages`, { content: "Go on." })).status, 202);
-  await follow(api, runId, ["working"], { deadlineMs: 60_000 });
-  const vendors = async () => (await ops()).filter((op) => op.op === "vendor").length;
-  const vendorsBefore = await until(vendors, (count) => count === 2);
-  const db = await raw(join(data, "store.sqlite"));
-  try {
-    assert.equal(Number((await db.run("UPDATE sign_ins SET pointer_sealed = ? WHERE agent_id = 'alpha'", randomBytes(64))).changes), 1, "the agent has a sign-in");
-  } finally {
-    await db.close();
-  }
+  await until(() => ops("vendor"), (opened) => opened.length === 2);
+  // While the sign-in can be read, the run's file is served: what is refused below is refused for the sign-in alone.
+  const listed = await api("GET", `/runs/${runId}/files`);
+  assert.equal(listed.status, 200, JSON.stringify(listed.body));
+  const kept = listed.body.files.find((file) => file.path.endsWith("kept.txt"))?.path;
+  assert.ok(kept, JSON.stringify(listed.body));
+  assert.equal((await api("GET", `/runs/${runId}/files/${kept}`)).status, 200);
+  // The same pointer sealed under another key: this server can't read it. Then the runner dies, its claim not let go.
+  await saveSignIn(store, randomBytes(32), { agentId: "alpha", provider: "browserbase", pointer });
+  const { epoch } = await store.runs.get(runId);
   await crashRunner();
+  // The gate is open now: a runner that took the run up would answer with the pointer.
   await writeFile(gate, "");
   const { last } = await follow(api, runId, ["failed", "completed"], { deadlineMs: 60_000 });
+  assert.equal(last.status, "failed", JSON.stringify(last));
   assert.equal(storeRun(data, runId).summary, UNREADABLE_SIGN_IN);
-  assert.equal(await vendors(), vendorsBefore, "never opened again");
-  const read = async (path) => (await api("GET", path)).body;
-  const view = await read(`/runs/${runId}`);
-  const lists = [await read("/runs"), await read("/agents/alpha/runs")];
-  const timeline = await read(`/runs/${runId}/timeline`);
-  // A failed run's view and list rows carry no answer: what they could still say of it is its title, its input and its error.
-  for (const [where, row] of [["view", view], ...lists.map((list, at) => [["all runs", "the agent's runs"][at], list.runs.find((one) => one.run_id === runId)])]) {
-    assert.deepEqual([where, row?.status, row?.title, row?.input ?? null, row?.error?.message], [where, "failed", WITHHELD_TITLE, null, WITHHELD_SIGN_IN]);
-  }
-  assert.deepEqual([timeline.status, timeline.rows], ["failed", []], "no row of its timeline is served");
-  for (const shown of [last, view, ...lists, timeline].map((body) => JSON.stringify(body))) {
-    assert.ok(!shown.includes(ref), shown);
-    assert.ok(!shown.includes("I kept"), shown);
+  assert.equal((await ops("vendor")).length, 2, "never opened again");
+  assert.ok((await store.runs.get(runId)).epoch > epoch, "a later claim than the killed runner's ended it");
+  const view = await api("GET", `/runs/${runId}`);
+  assert.equal(view.body.error.message, WITHHELD_SIGN_IN);
+  // Both run lists serve its row as its read does: withheld title, no input, and the reason alone.
+  const lists = await Promise.all(["/runs", "/agents/alpha/runs"].map(async (path) => [path, (await api("GET", path)).body.runs.find((run) => run.run_id === runId)]));
+  assert.deepEqual(
+    [["its read", view.body], ...lists].map(([where, run]) => [where, run?.status, run?.title, run?.input ?? null, run?.error?.message]),
+    ["its read", "/runs", "/agents/alpha/runs"].map((where) => [where, "failed", WITHHELD_TITLE, null, WITHHELD_SIGN_IN]),
+  );
+  assert.deepEqual((await api("GET", `/runs/${runId}/timeline`)).body.rows, [], "no row of its timeline is served");
+  const timeline = await servedCut(api, runId, pointer);
+  for (const shown of [timeline, JSON.stringify(last), JSON.stringify(view.body), JSON.stringify(lists)]) assert.ok(!shown.includes("I kept") && !shown.includes(pointer), shown);
+  for (const path of ["files", "files?cut=run", `files/${kept}`, `files/${kept}?cut=run`]) {
+    const read = await api("GET", `/runs/${runId}/${path}`);
+    const shown = JSON.stringify(read.body);
+    assert.equal(read.status, 403, `${path}: ${shown}`);
+    assert.ok(shown.includes(WITHHELD_SIGN_IN) && !shown.includes(pointer) && !shown.includes("I kept"), `${path}: ${shown}`);
   }
 });
 
