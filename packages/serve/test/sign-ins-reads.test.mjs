@@ -112,10 +112,12 @@ test("a failed run's error that holds the pointer it was handed is served cut, i
 // under another key here: it reads as one that does not open (sign-ins-store.ts open: "another key, or damaged").
 test("a forgotten sign-in still cuts what its runs said; the server refuses another seal key, and while the forgotten row does not open their views are withheld (words, title, Timeline, error) and the rows both lists kept never hold the pointer, a run handed none is shown, and the row back shows them cut", { timeout: 180_000 }, async (t) => {
   const seal = randomBytes(32);
-  const first = await server(t, { seal });
-  // Run before the agent has a sign-in: a launch hands a saved one to every run of the agent (sign-ins-store.ts).
+  // Run before the agent has a sign-in, while its vendor makes none (else its launch would make the agent's first one and
+  // hand it over: sign-ins-store.ts firstSignIn): it is handed none. Every later run is handed the saved one.
+  const first = await server(t, { seal, env: { AGENTRUN_TEST_FAUX_BROWSERBASE_CONTEXTS_DOWN: "1" } });
   const plain = (await runSaying(first, "Browse.")).runId;
   await written(first, "UPDATE runs SET state = 'failed', summary = ? WHERE id = ?", "The browser died.", plain);
+  assert.equal((await overStore(first, (store) => store.runs.get(plain))).signInHanded, null);
   const pointer = pointerOf();
   await saved(first, pointer);
   const said = (await runSaying(first, pointer)).runId;
