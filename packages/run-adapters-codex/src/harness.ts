@@ -42,6 +42,7 @@ import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type 
 import type { AttachLink, AttachPoint } from './attach.js';
 import { threadInstructions } from './catalog.js';
 import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
+import { CallLine } from './call-line.js';
 import { codeMode, REAL_CLOCK, type SilenceClock } from './code-mode.js';
 import { BEGIN_MS, childContext, Children } from './children.js';
 import { NESTED_CALL } from './scripts.js';
@@ -914,6 +915,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const id = callIdOf(line);
         if (id) logged.add(id);
       }
+      const callLine = new CallLine((name) => Boolean(bridge.get(name)), AbortSignal.any([ctx.signal, machine.signal]));
       const children = options.subagents ? new Children({
         ctx,
         machine,
@@ -1043,6 +1045,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           journal.append(stream, line);
           const id = callIdOf(line);
           if (id) logged.add(id);
+          callLine.wrote(line);
           children?.readLine(line);
           if (endsTurn(line)) turnEnds++;
         }
@@ -1606,8 +1609,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         fan: typeof bridge;
         code: ReturnType<typeof codeMode>;
         slot: Mutex;
-        /** Where a thread's calls stand, in the order Codex asked for them, until each has its line and takes the slot. */
-        entry: Mutex;
+        /** Where a thread's calls stand, in the order its model made them, until each has its line and takes the slot. */
+        entry: CallLine;
         barrier(callId: string): Promise<boolean>;
         read(): void;
         /** Whether the turn that made the call was interrupted: a call still waiting for its slot is not run. */
@@ -1650,9 +1653,9 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
             : lane.slot.run(() => call(lane.bridge));
           return { run };
         };
-        // The calls of one answer take the slot in the order Codex asked for them, not in the order their looks came back.
+        // The calls of one answer take the slot in the order the model made them, not in the order they or their looks came.
         // A script's call has no line to wait for, and its script may be what the calls in line wait behind.
-        const entered = await (nested ? enter() : lane.entry.run(enter));
+        const entered = await (nested ? enter() : lane.entry.enter(callId, looked, enter));
         if (!entered) return { contentItems: [{ type: 'inputText', text: LAGGING_RESULT }], success: false };
         // Tracked for the invocation: a re-attach waits for it, so the next drive reads its real outcome.
         const { run } = entered;
@@ -1669,7 +1672,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         fan: fanBridge,
         code,
         slot: invocation.fg,
-        entry: new Mutex(),
+        entry: callLine,
         barrier,
         read: () => mirror(),
         before: (callId, name) => {

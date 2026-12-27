@@ -1,6 +1,7 @@
-// One answer's calls take their tool slot in the order Codex asked for them (harness.ts Lane.entry): each waits in line for
-// its own line in the log. What the line may not do: hold the calls behind one whose line never comes for longer than one
-// bound, run a call after a stop, run one twice after its runner is lost, or make one thread's calls wait for another's.
+// One answer's calls take their tool slot in the order the model made them (call-line.ts), whatever order Codex asks for
+// them in: each waits in line for its own line in the log. What the line may not do: hold the calls behind one whose line
+// never comes for longer than one bound, run a call after a stop, run one twice after its runner is lost, or make one
+// thread's calls wait for another's.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,6 +10,8 @@ import { after, test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { BARRIER_WAIT_MS } from '../dist/barrier.js';
+import { AppServer } from '../dist/app-server.js';
+import { ARRIVAL_WAIT_MS } from '../dist/call-line.js';
 import { Children } from '../dist/children.js';
 import { CLASSIC, CODE, lookupBy, ROOT as MAIN, skip, spawn, until, words, world } from './children-world.mjs';
 import { STAND_IN } from './stand-in.mjs';
@@ -22,7 +25,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function line(t, calls, lagMs, { during = async () => {}, next = [] } = {}) {
   const dir = mkdtempSync(join(ROOT, 't-'));
   const file = join(dir, 'script.json');
-  writeFileSync(file, JSON.stringify([`together ${JSON.stringify(calls.map(({ name, ...one }) => ({ ...one, tool: 'do', args: { name } })))}`, ...next]));
+  writeFileSync(file, JSON.stringify([`together ${JSON.stringify(calls.map(({ name, ...one }) => ({ tool: 'do', ...one, args: { name } })))}`, ...next]));
   const adapter = codexAdapter({
     model: 'luna-test',
     provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' },
@@ -48,6 +51,78 @@ for (const lagMs of [160, 360, 760]) test(`two calls of one tool are not swapped
   await session.send('go');
   assert.equal((await session.turnEnd()).status, 'completed');
   assert.deepEqual(w.ran, ['1:one', '1:two']);
+});
+
+for (const [what, calls, ran] of [
+  ['two, the second first', [{ name: 'one', at: 60 }, { name: 'two', at: 0 }], ['1:one', '1:two']],
+  ['three, the last first', [{ name: 'one', at: 60 }, { name: 'two', at: 120 }, { name: 'three', at: 0 }], ['1:one', '1:two', '1:three']],
+]) for (const lagMs of [0, 200]) test(`calls Codex asks for in another order than the model made them (${what}; their lines ${lagMs} ms late) run in the model's`, { timeout: 60_000 }, async (t) => {
+  const w = line(t, calls, lagMs);
+  const session = await w.open();
+  await session.send('go');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  assert.deepEqual(w.ran, ran);
+});
+
+test('an earlier call that comes after the bound: the later one has gone in, and each runs once', { timeout: 60_000 }, async (t) => {
+  const w = line(t, [{ name: 'one', at: 2 * ARRIVAL_WAIT_MS }, { name: 'two', at: 0 }], 0);
+  const session = await w.open();
+  await session.send('go');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  assert.deepEqual(w.ran, ['1:two', '1:one']);
+});
+
+test('earlier calls that never come hold the ones behind them for one bound together, once', { timeout: 60_000 }, async (t) => {
+  const at = [];
+  const w = line(t, [{ name: 'one', asked: false }, { name: 'two', asked: false }, { name: 'three', at: 0 }, { name: 'four', at: 0 }], 0, { during: async () => void at.push(Date.now()) });
+  const session = await w.open();
+  const begun = Date.now();
+  await session.send('go');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  assert.deepEqual(w.ran, ['1:three', '1:four']);
+  assert.ok(at[0] - begun >= ARRIVAL_WAIT_MS * 0.9, `it waited: ${at[0] - begun} ms`);
+  assert.ok(at[1] - at[0] < ARRIVAL_WAIT_MS / 2, `the next one did not wait again: ${at[1] - at[0]} ms`);
+});
+
+test('a call Codex answers itself (a tool of its own, arguments that are no JSON) is not waited for', { timeout: 60_000 }, async (t) => {
+  let at;
+  let asked;
+  const w = line(t, [{ name: 'one', tool: 'shell', asked: false }, { name: 'two', raw: '{"name": ', asked: false }, { name: 'three', at: 0 }], 0, { during: async () => void (at = Date.now()) });
+  const session = await w.open();
+  asked = Date.now();
+  await session.send('go');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  assert.deepEqual(w.ran, ['1:three']);
+  assert.ok(at - asked < ARRIVAL_WAIT_MS * 0.8, `no wait: ${at - asked} ms`);
+});
+
+test('a stop while a call waits for an earlier one: the turn ends, and neither runs', { timeout: 60_000 }, async (t) => {
+  const w = line(t, [{ name: 'one', at: 2 * ARRIVAL_WAIT_MS }, { name: 'two', at: 0 }], 0);
+  const session = await w.open();
+  await session.send('go');
+  await sleep(ARRIVAL_WAIT_MS / 2);
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted');
+  await sleep(2 * ARRIVAL_WAIT_MS);
+  assert.deepEqual(w.ran, []);
+});
+
+test('a runner lost while a call waits for an earlier one: the next one runs each once, in order', { timeout: 60_000 }, async (t) => {
+  const w = line(t, [{ name: 'one', asked: false }, { name: 'two', at: 0 }], 0);
+  let lost = false;
+  const gone = new AbortController();
+  const a = await w.open({ signal: gone.signal, writer: (one) => ({ key: one.key, read: () => one.read(), sync: () => one.sync(), append: (records) => (lost ? Promise.reject(new Error('the claim is lost')) : one.append(records)) }) });
+  await a.send('go');
+  await sleep(500);
+  lost = true;
+  gone.abort();
+  await a.close().catch(() => {});
+  assert.deepEqual(w.ran, []);
+  const b = await w.open();
+  assert.equal(b.state, 'open_turn');
+  await b.recover();
+  assert.equal((await b.turnEnd()).status, 'completed');
+  assert.deepEqual(w.ran, ['2:one', '2:two']);
 });
 
 test('calls whose lines never come wait out one bound together, are not run, and the one behind them runs', { timeout: 90_000 }, async (t) => {
@@ -129,6 +204,27 @@ test("a sub-agent's call that waits for its line holds neither the main thread's
   await until(() => w.ran.length === 3, 60_000);
   assert.ok(w.ran.slice(0, 2).includes('main'), `the main thread's call ran while a sub-agent's waited: ${w.ran}`);
   assert.equal(new Set(w.ran).size, 3, 'each once');
+});
+
+test("a sub-agent's second call reaches the host first: it waits for its own thread's first one, and the main thread's call for neither", { skip, timeout: 90_000 }, async (t) => {
+  const plain = AppServer.prototype.answer;
+  t.after(() => { AppServer.prototype.answer = plain; });
+  const come = new Set();
+  const w = world(t, CLASSIC, async (who, k) => {
+    if (who === MAIN) return k === 0 ? [spawn('a'), lookupBy(CLASSIC, 'main')] : [words('done')];
+    return k === 0 ? [lookupBy(CLASSIC, 'a1'), lookupBy(CLASSIC, 'a2')] : [words('a done')];
+  });
+  AppServer.prototype.answer = async function (request) {
+    const said = request.method === 'item/tool/call' ? JSON.stringify(request.params.arguments) : '';
+    for (const name of ['main', 'a2']) if (said.includes(name)) come.add(name);
+    if (said.includes('main')) await until(() => come.has('a2'));
+    if (said.includes('a1')) await until(() => come.has('a2') && w.ran.length > 0).then(() => sleep(100));
+    return plain.call(this, request);
+  };
+  const session = await w.open_();
+  await session.send('go');
+  await until(() => w.ran.length === 3, 60_000);
+  assert.deepEqual(w.ran, ['main', 'a1', 'a2']);
 });
 
 // The script yielded, so its thread has gone on to a call of its own, which waits for its line.

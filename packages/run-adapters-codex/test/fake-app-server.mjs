@@ -94,7 +94,9 @@
  *   drive's answer or not (a rollout writer behind a slow disk);
  * - `together <JSON list of {tool, args, after, line}>` makes one answer's
  *   calls, each asked `after` ms after the one before it, their lines written
- *   together (`line: false`: that one's never);
+ *   together (`line: false`: that one's never). `at` asks a call that many ms
+ *   after the answer instead, `asked: false` never, and `raw` is its line's
+ *   arguments as they stand;
  * - `escalate <command>` asks for its approval with `additionalPermissions`;
  * - `tamper shrink` / `tamper replace` truncates or replaces the rollout
  *   file mid-turn (`FAKE_CODEX_TAMPER` does it in every turn);
@@ -648,11 +650,16 @@ async function runTurn(turnId, clientId, text) {
     // One answer's calls: each asked `after` ms after the one before it, their lines written together, in the answer's
     // order, `FAKE_CODEX_LAG_MS` after the first was asked. A call with `line: false` never gets its line.
     const calls = JSON.parse(together[1]).map((one) => ({ ...one, args: one.args ?? {}, callId: `call_${randomUUID().replaceAll('-', '').slice(0, 20)}` }));
-    lineOf(() => { for (const one of calls) if (one.line !== false) write('response_item', { type: 'function_call', name: one.tool, arguments: JSON.stringify(one.args), call_id: one.callId }); });
+    lineOf(() => { for (const one of calls) if (one.line !== false) write('response_item', { type: 'function_call', name: one.tool, arguments: one.raw ?? JSON.stringify(one.args), call_id: one.callId }); });
     const answers = [];
     for (const one of calls) {
-      await sleep(one.after ?? 0);
-      answers.push(request('item/tool/call', { threadId: thread.id, turnId, callId: one.callId, namespace: null, tool: one.tool, arguments: one.args }));
+      const ask = () => request('item/tool/call', { threadId: thread.id, turnId, callId: one.callId, namespace: null, tool: one.tool, arguments: one.args });
+      if (one.asked === false) answers.push({});
+      else if (one.at !== undefined) answers.push(sleep(one.at).then(ask));
+      else {
+        await sleep(one.after ?? 0);
+        answers.push(ask());
+      }
     }
     for (const [at, result] of (await Promise.all(answers)).entries()) write('response_item', { type: 'function_call_output', call_id: calls[at].callId, output: result.contentItems?.map((c) => c.text).join('') ?? '' });
     last = 'All answered.';

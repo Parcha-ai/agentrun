@@ -3494,9 +3494,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           }
           // A CLI run parked on its question (its turn cut there, TurnCut): no turn is in flight for a steer to reach (a CLI
           // steers only the turn in flight), so the person's answer is this claim's turn, sent as a reopened run's follow-up
-          // is (steer, through `reopen`), the row's waiting summary going in its take. A turn the session still reads open is
-          // the one the cut stopped: settled first, never recovered (recovered, the CLI would go on past its question).
-          if (!endsRoot && !inFlight && spec.record === "loop" && turnEndedOnAsk(foundEntries as never) !== undefined) {
+          // is (steer, through `reopen`), the row's waiting summary going in its take. The cut settles its turn before the run
+          // parks: one still open here on a run that never parked is one whose runner was lost before the cut. It is
+          // recovered below, so the answer's calls that had not begun run, and it is cut at its next request (openRound).
+          // Where the record names no request (an earlier version's), nothing could cut it there: it is settled.
+          if (!endsRoot && !inFlight && spec.record === "loop" && turnEndedOnAsk(foundEntries as never) !== undefined && (session!.state === "idle" || claim.from === "parked" || openRound(foundEntries as never)?.asked === undefined)) {
             if (session!.state === "open_turn") await session!.settleOpenTurn();
             if (session!.state === "idle") reopen = askReopen = {};
           }

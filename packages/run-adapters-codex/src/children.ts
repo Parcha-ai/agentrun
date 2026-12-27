@@ -11,6 +11,7 @@
 import type { GateAnswer, GateCall, OwnCalls } from '@parcha/agentrun-kernel';
 import type { RpcNotification } from './app-server.js';
 import { untilLogged } from './barrier.js';
+import { CallLine } from './call-line.js';
 import { codeMode, type CodeModeDeps, endedTurnSince } from './code-mode.js';
 import { CUT_CALL_TEXT, repairOutput } from './harness.js';
 import type { Drive } from '@parcha/agentrun-kernel/kernel';
@@ -50,8 +51,8 @@ export interface Child {
   readonly bridge: ExtrasBridge;
   /** Its host tool calls, one at a time, beside every other thread's. */
   readonly slot: Mutex;
-  /** Its calls wait here for their lines, in the order it asked for them (harness.ts Lane.entry). */
-  readonly entry: Mutex;
+  /** Its calls wait here for their lines, in the order its model made them (harness.ts Lane.entry). */
+  readonly entry: CallLine;
   readonly code: ReturnType<typeof codeMode>;
   tail?: MachineTail;
 }
@@ -280,7 +281,7 @@ export class Children {
       outsideTurn: (callId) => NESTED_CALL.test(callId),
     }).fan;
     const logged = new Set(lines.flatMap((line) => callIdOf(line) ?? []));
-    // A script in the history it was started with is its parent's: its row and its end are the parent's to say.
+    // A script or a call in the history it was started with is its parent's: its row and its end are the parent's to say.
     const inherited = (exec: string) => (record.parent === undefined ? deps.logged() : this.known.get(record.parent)?.logged)?.has(exec) ?? false;
     const own = deps.ownCalls;
     const child: Child = {
@@ -289,7 +290,7 @@ export class Children {
       logged,
       bridge,
       slot: new Mutex(),
-      entry: new Mutex(),
+      entry: new CallLine((name, callId) => Boolean(bridge.get(name)) && !inherited(callId), AbortSignal.any([ctx.signal, deps.machine.signal])),
       code: codeMode({
         ctx,
         machine: deps.machine.thread!(id),
@@ -557,6 +558,7 @@ export class Children {
       this.deps.journal.append(rolloutStream(child.record.threadId), line);
       const callId = callIdOf(line);
       if (callId) child.logged.add(callId);
+      child.entry.wrote(line);
     }
   }
 
