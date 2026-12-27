@@ -34,6 +34,7 @@ import { inLogOrder } from "../store-reads/journal.js";
 import type { RunPatch } from "../store/store.js";
 import { runGate } from "../tool-gate.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
+import { LinkedFolder } from "../workspace/folder-links.js";
 import { openRunWorkspace, mountRefused } from "../workspace/run-workspace.js";
 import { withoutAbsorbed } from "./adapter-loop.js";
 import { runAndRevision, storeSettings, type AdapterSpecDeps } from "./adapter-run-spec.js";
@@ -461,7 +462,7 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         }
         // Never copy vendor text, code, source references or signed URLs to the run's public summary.
         const message = error instanceof Error ? error.message : "";
-        const summary = error instanceof MediaProblem ? error.message
+        const summary = error instanceof MediaProblem || error instanceof LinkedFolder ? error.message
           : message === "Media cap exceeded." ? message
           : message.startsWith("Media submission refused") ? "Media submission refused. No job was made for that step."
           : message.startsWith("Media submit outcome unknown.")
@@ -472,7 +473,7 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
         // this host could not save, a catalog that failed or a submit this server or its gateway refused is `platform`.
         const cause = problem ? mediaFailureCause(problem)
           : message === "Media cap exceeded." ? "limit"
-          : message.startsWith("Media submission refused") ? "refused" : "internal";
+          : error instanceof LinkedFolder || message.startsWith("Media submission refused") ? "refused" : "internal";
         end = { state: "failed", summary, cause, ...(problem ? { mediaFailure: problem } : {}) };
         // The run's error says only its class and the host's sentence; what failed is said here, on the runner's log, by
         // run id, so a reader of the run's error (and any ref a host shows with it) can find its cause.

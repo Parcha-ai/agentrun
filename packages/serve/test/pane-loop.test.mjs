@@ -10,7 +10,7 @@ import { spawn } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
 import { createServer } from "node:http";
 import { EventEmitter, once } from "node:events";
-import { appendFileSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
@@ -670,6 +670,32 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, layerM
   const entries = async () => (await journalEntries(server.readJournal(started?.runId ?? RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
   return { server, store, sandbox, logged, requests, entries, runner, another, dir };
 }
+
+test("a pane whose agent's workspace folder is a link ends the run at its claim, nothing made or changed where it points", { timeout: 120_000 }, async (t) => {
+  const { agentWorkspaceFolder } = await import("../dist/workspace/paths.js");
+  const target = scratch(t, "pane-link");
+  writeFileSync(join(target, "kept"), "kept\n");
+  chmodSync(target, 0o751);
+  let link;
+  const { server, requests, dir } = await paneRun(t, {
+    setup: (_server, data) => {
+      link = agentWorkspaceFolder(data, "agent-1");
+      mkdirSync(join(link, ".."), { recursive: true });
+      symlinkSync(target, link);
+    },
+  });
+  await until(async () => ["completed", "failed"].includes((await server.runs.get(RUN)).state), "the run ended");
+  const run = await server.runs.get(RUN);
+  assert.equal(run.state, "failed", JSON.stringify(run));
+  assert.ok(JSON.stringify(run).includes(`${link.slice(dir.length + 1)} is a symbolic link, and a run's folder is never made through one`), JSON.stringify(run));
+  assert.ok(!JSON.stringify(run).includes(target), "the words name the link, not where it points");
+  assert.deepEqual(readdirSync(target), ["kept"], "nothing made where the link points");
+  assert.equal(statSync(target).mode & 0o7777, 0o751, "no mode changed where the link points");
+  assert.equal(readFileSync(join(target, "kept"), "utf8"), "kept\n");
+  assert.equal(requests.length, 0);
+  assert.equal((await server.runAttempts.forRun(RUN)).length, 1, "claimed once");
+  assert.ok(!(await server.claim(RUN, "runner-after")), "final: no claim takes it again");
+});
 
 test("a guarded pane measures input without an explicit cap", { timeout: 120_000 }, async t => {
   const { requests, entries } = await paneRun(t, {
