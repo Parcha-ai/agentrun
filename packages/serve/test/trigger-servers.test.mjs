@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { StoreConstraint } from "../dist/store/index.js";
-import { Triggers } from "../dist/triggers.js";
+import { BACKOFF_MS, Triggers } from "../dist/triggers.js";
 import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
 import { onPostgres, raw } from "./store-target.mjs";
 import { fakeClock, LOOK_MS, until } from "./trigger-support.mjs";
@@ -163,6 +163,28 @@ for (const when of ["before", "after"]) test(`a server killed with a firing in h
   await settled(two);
   assert.deepEqual(await counts(two.file), { by: { started: 1 }, tries: 0, off: 0, runs: 1 });
   assert.deepEqual([one.did.length, two.did.length], when === "before" ? [0, 1] : [1, 0]);
+});
+
+test("a firing whose next try has come and that another server has in hand is looked at again after the first wait, and is started once that server is gone", async (t) => {
+  const hand = Promise.withResolvers();
+  const [one, two] = await pair(t, { before: () => (hand.resolve(), new Promise(() => {})) });
+  await one.store.triggers.record(TRIGGER, [{ key: "fir_tried_once", by: "schedule", nominalAt: T0, status: "due" }], { patch: { nextAt: null } });
+  await one.store.triggers.settle(TRIGGER, "fir_tried_once", { attempts: 1, retryAt: T0 + 5_000, reason: "busy" });
+  one.clock.t = two.clock.t = T0 + 60_000;
+  await one.engine.start();
+  await hand.promise;
+  await two.engine.start();
+  for (let look = 1; look <= 3; look++) {
+    await pause(100);
+    assert.equal(two.clock.timer.at - two.clock.t, BACKOFF_MS[0], `after look ${look}`);
+    two.clock.to(at(two.clock.timer.at));
+  }
+  assert.deepEqual(two.did, [], "still in the first one's hand");
+  one.kill();
+  await looks(two, HELD_MS, async () => (await two.store.triggers.firings(TRIGGER))[0].status === "started");
+  await settled(two);
+  assert.deepEqual(await counts(two.file), { by: { started: 1 }, tries: 0, off: 0, runs: 1 });
+  assert.deepEqual([one.did.length, two.did.length], [0, 1]);
 });
 
 for (const when of ["before", "after"]) test(`a server that is slow, not gone, comes back ${when} it made the run, another having finished the firing: one run, and nothing is fired again`, async (t) => {
