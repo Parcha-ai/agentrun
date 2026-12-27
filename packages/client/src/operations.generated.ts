@@ -1989,6 +1989,7 @@ export type Features = {
   tool_quota_check?: boolean;
   message_check?: boolean;
   run_onepassword?: boolean;
+  empty_run_secrets?: boolean;
   github_operator?: boolean;
   model_login?: boolean;
   model_login_move?: boolean;

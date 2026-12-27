@@ -68,7 +68,7 @@ import { type RecordInput, type Recording, type RecordWatch, startRecording } fr
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
 import { capacityEndMessage, createRefusal, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
-import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, LOOK_AGAIN, noNewOneWords, RESTARTED_WORDS, waitingWords } from "../computer-lost.js";
+import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, RESTARTED_WORDS, waitingWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { inToolCall, stopRun } from "../paid-calls.js";
 import { archilBoxRegion, archilRegionsEnabled } from "../archil-settings.js";
@@ -1503,11 +1503,11 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
    *  owner's computer channel), its own code in those words, as every later call outside one answers the loss. */
   const cutBy = (held: ProviderComputer, why: ComputerError): ComputerError => {
     const words = lossWords.get(held) ?? ofLoss(renewal.words(why));
-    return renewal.may() ? { code: "gone", message: lostInCallWords(held.ref.name, missing(words)) } : { code: why.code, message: words };
+    return renewal.may() ? { code: "gone", message: missing(lostInCallWords(renewal.replaces)) } : { code: why.code, message: words };
   };
   /** `words`, with what a loss may miss of the run's folder. */
   const missing = (words: string): string => (renewal.copies ? `${words} ${FILES_MAY_MISS}` : words);
-  const cutError = (held: ProviderComputer): ComputerError => ({ code: "gone", message: renewal.replaces ? cutInCallWords(held.ref.name) : `${cutInCallWords(held.ref.name)} ${LOOK_AGAIN}` });
+  const cutError = (): ComputerError => ({ code: "gone", message: cutInCallWords(renewal.replaces) });
   /** A loss in words, saying for one that is not replaced that no new one comes. */
   const ofLoss = (words: string): string => (renewal.replaces ? words : noNewOneWords(words));
   /** `held`, the current one, lost (`end`), its cut call's own answer `why`: its time ended, and past the bound the run's
@@ -1596,7 +1596,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       return cutBy(held, why);
     }
     if (going.told === "nothing") going.told = "cut";
-    return cutError(held);
+    return cutError();
   };
   /** How long `held` has been silent, in ms: 0 while it answers, asked with a call of its own, so a quiet connection or a
    *  long command never reads as dead; else since its last answer. Its time is booked up to then and no further. */
@@ -1703,7 +1703,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
         return refusal;
       }
       // Serve's own refusal (a folder over a cap, the run's spend cap) stands as it is; a provider's is said in serve's words.
-      return { code: "gone", message: `the computer ${gone.ref.name} was lost, and a new one could not be started: ${isOwnWords(error) ? error.message : renewal.said(error, "lost-start")}` };
+      return { code: "gone", message: noneInPlaceWords(isOwnWords(error) ? error.message : renewal.said(error, "lost-start")) };
     }
     record({ type: "replaced", computer: fresh });
     take(fresh);
@@ -1743,7 +1743,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
           if (!back) {
             if (!lost.has(held)) return { ok: false, error: { code: "gone", message: waitingWords(held.ref.name) } };
             waiting.told = "lost";
-            return { ok: false, error: { code: "gone", message: lostBeforeCallWords(held.ref.name, missing(state.loss?.error.message ?? lossWords.get(held) ?? "")) } };
+            return { ok: false, error: { code: "gone", message: lostBeforeCallWords(missing(state.loss?.error.message ?? lossWords.get(held) ?? "")) } };
           }
           if (!renewal.replaces && FOR_THE_SCREEN.test(method)) return { ok: false, error: { code: "gone", goneReason: "not_connected", message: backLookAgainWords(held.ref.name) } };
           continue;
@@ -1754,9 +1754,9 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
           // A loss no call was answered (found between two, or after the cut call had answered) is this one's to say.
           if (untold?.held === gone && untold.told !== "lost") {
             untold.told = "lost";
-            return { ok: false, error: { code: "gone", message: lostBeforeCallWords(gone.ref.name, missing(why.message)) } };
+            return { ok: false, error: { code: "gone", message: lostBeforeCallWords(missing(why.message)) } };
           }
-          if (!renewal.replaces) return { ok: false, error: { code: "gone", message: lostBeforeCallWords(gone.ref.name, missing(why.message)) } };
+          if (!renewal.replaces) return { ok: false, error: { code: "gone", message: lostBeforeCallWords(missing(why.message)) } };
           const failed = await (state.pending ?? share(renew(why, gone).finally(() => record({ type: "settled" }))));
           if (failed) return { ok: false, error: failed };
         }
@@ -1778,7 +1778,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
           continue;
         }
         // Back already on a connection made since: this call was cut with the one before.
-        const said = going ? await cutAnswer(held, going, answered.error, options?.signal) : cutError(held);
+        const said = going ? await cutAnswer(held, going, answered.error, options?.signal) : cutError();
         // One never sent did not run, whatever became of the connection: it never says that it may have.
         return { ok: false, error: unsent && !state.spent && !lost.has(held) ? { code: "gone", goneReason: "not_connected", message: waitingWords(held.ref.name) } : said };
       }

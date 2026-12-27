@@ -39,6 +39,7 @@ test('a change to what a job alone tests starts that job', () => {
     'packages/serve/docker/Dockerfile': ['deploy-compose', 'image-custody'],
     'deploy/compose.yaml': ['deploy-compose'],
     'packages/serve/src/workspace/beneath.ts': ['macos-local-run'],
+    'packages/serve/src/runner/agent-repo.ts': ['macos-local-run'],
     'packages/pi-browser/src/core/contract.ts': ['real-chrome'],
     'packages/import/src/cli.ts': ['binary'],
     'python/agentrun/client.py': ['python-client'],
