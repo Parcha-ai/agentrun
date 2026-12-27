@@ -732,7 +732,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           // next turn's model never saw, so carrying it never sends it twice.
           const folded = drive.state();
           const rollout = await resumedRollout(new NativeJournal(drive), spec.withdrawable);
-          const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout).clientIds).map((s) => s.id);
+          const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout)).map((s) => s.id);
           // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
           if (options.stopped) await answerStoppedCalls(drive, rollout);
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });

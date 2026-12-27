@@ -391,7 +391,6 @@ export async function answerStoppedCalls(drive: Drive): Promise<void> {
  *  - `reasked`: this call was asked while an allow (`instead`) was still not asked for again. */
 type PermissionRecord = { type: "asked" | "answered" | "given" | "reasked"; callId: string; toolCallId?: string; title?: string; kind?: string; input?: unknown; server?: string; ours?: string; answer?: "allow" | "deny"; words?: string; settled?: true; turn?: string; instead?: string; ungranted?: true };
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 /** An agent that ended, or whose connection closed: its stderr read to the end (its process's close), for at most
  *  LAST_WORDS_MS, so its last words (a refusal it names on its way out) are in its tail. One still running: at once. */
 async function stderrRead(agent: AgentProcess): Promise<void> {
@@ -1164,7 +1163,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     rt.dispose = () =>
       (disposed ??= (async () => {
         stopped.abort(new Error("the agent's drive ended"));
-        ended = !agent || (await Promise.race([Promise.all([agent.exited, rt.ownEnded]).then(() => true), sleep(EXIT_WAIT_MS).then(() => false)]));
+        ended = !agent || (await settledWithin(new Set([Promise.all([agent.exited, rt.ownEnded])]), EXIT_WAIT_MS));
         // The sealed work directory is the owner's again once the agent is gone: the host can remove it, and the next
         // start empties it.
         if (rt.sealed) ownersAgain(rt.sealed.root);
@@ -1417,6 +1416,11 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           rt.ownLook();
           if (!rt.ownWay) await new Promise((resolve) => setTimeout(resolve, OWN_WATCH_MS));
         }
+        // One that ended since it answered has no process left to find: it is told as every other early end is.
+        if (!rt.ownWay && !tripped)
+          await ask("initialize", async () => {
+            if (!live.alive() || live.connection.signal.aborted) throw new Error("it ended once it had answered");
+          });
         if (!rt.ownWay && !tripped) trip(rt, `${recipe.label ?? recipe.id}'s own process is not one its launch can name (its command runs another program), so the processes it starts cannot be told from it`, { pid: live.pid });
         if (tripped) throw new Error(tripped);
       }
@@ -1611,7 +1615,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         // both the agent and our tools let go: none writes through this drive's journal after it.
         turn.stop.abort();
         await agent.agent.connection.agent.notify("session/cancel", { sessionId: agent.sessionId }).catch(() => {});
-        if (await Promise.race([turn.ended.then(() => true), sleep(ms).then(() => false)])) return true;
+        if (await settledWithin(new Set([turn.ended]), ms)) return true;
         // The drive is halted next, and writes nothing more but through this window: the copy under way, and one of the
         // store as it is now, read before the agent's process is ended.
         journal.checkpointOnClose({ signal: AbortSignal.timeout(STOP_COPY_MS), deadline: Date.now() + STOP_COPY_MS });

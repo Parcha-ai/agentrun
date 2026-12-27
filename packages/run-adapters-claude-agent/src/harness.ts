@@ -1392,7 +1392,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           if (!input.closed) input.end();
           q.close();
           const p = proc as SessionProcess | undefined;
-          if (p?.alive()) await Promise.race([p.exited, new Promise((r) => setTimeout(r, 2000))]);
+          if (p?.alive()) await atMost(p.exited, 2000);
         }
       } finally {
         ctx.signal.removeEventListener('abort', stop);
@@ -1618,13 +1618,20 @@ function errorResult(text: string) {
   return { content: [{ type: 'text' as const, text }], isError: true };
 }
 
+/** What `promise` answers, or 'timeout' once `ms` passed. The timer is cleared as soon as either is in. */
+function atMost<T>(promise: Promise<T>, ms: number): Promise<T | 'timeout'> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<'timeout'>((ok) => (timer = setTimeout(() => ok('timeout'), ms)));
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
 /** Read the iterator to its end (or until `ms` passed). */
 async function drain(it: AsyncIterator<unknown>, ms: number): Promise<void> {
   const deadline = Date.now() + ms;
   for (;;) {
     const left = deadline - Date.now();
     if (left <= 0) return;
-    const r = await Promise.race([it.next().catch(() => ({ done: true as const, value: undefined })), new Promise<'timeout'>((ok) => setTimeout(() => ok('timeout'), left))]);
+    const r = await atMost(it.next().catch(() => ({ done: true as const, value: undefined })), left);
     if (r === 'timeout' || r.done) return;
   }
 }

@@ -419,6 +419,7 @@
         "Run.on_model_key_spent",
         "Run.raises",
         "Run.idle_paused",
+        "Run.wake",
         "Run.waiting",
         "Run.paid_calls_refused",
         "Run.after_message_id",
@@ -448,6 +449,7 @@
         "InputIssue.code",
         "InputIssue.example",
         "RunSummary.idle_paused",
+        "RunSummary.wake",
         "RunSummary.computer",
         "RunSummary.sdk",
         "RunSummary.cli_learning",
@@ -480,6 +482,7 @@
         "TimelineRow.paused",
         "TimelineRow.refused",
         "TimelineRow.interrupted",
+        "TimelineRow.reason",
         "TimelineRow.turn_error",
         "TimelineRow.phase",
         "TimelineRow.origin",
@@ -32124,6 +32127,7 @@
                           "email_send",
                           "email_file",
                           "calendar_events",
+                          "wake",
                           "browser",
                           "subagent",
                           "pdf_pages",
@@ -32370,6 +32374,7 @@
                         "email_send",
                         "email_file",
                         "calendar_events",
+                        "wake",
                         "browser",
                         "subagent",
                         "pdf_pages",
@@ -32607,6 +32612,20 @@
                     }
                   },
                   "calendar_events": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "permission": {
+                        "enum": [
+                          "allow",
+                          "ask",
+                          "deny"
+                        ],
+                        "description": "What the tool gate does with each call a model makes: allow runs it; ask parks the run until the owner answers (POST /runs/{run_id}/approvals/{approval_id}); deny refuses it at once, and the model reads why. The owner's defaults: allow for this server's tools, ask for a catalog tool (mcp:<server>/<tool>, monid:<provider>/<endpoint>). ask is offered for the tools whose approved call the kernel runs itself (read, write, edit, bash, web_fetch, web_search, learned_workflow) and for catalog tools. On Archil, grep follows read's setting. Any other tool is allow or deny."
+                      }
+                    }
+                  },
+                  "wake": {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
@@ -32888,6 +32907,7 @@
                           "email_send",
                           "email_file",
                           "calendar_events",
+                          "wake",
                           "browser",
                           "subagent",
                           "pdf_pages",
@@ -39298,7 +39318,7 @@
           "agents"
         ],
         "summary": "Forget one of the agent's saved sign-ins",
-        "description": "Deletes the browser vendor's object the sign-in points to (a Browserbase context, a Kernel profile), then the sealed pointer this server kept; GET /agents/{agent_id} lists it no more, and the agent's next run with the browser starts signed out, on a new one. Best effort at the vendor: a delete it does not answer, or refuses, is said in `removed[].message` (`at_vendor: not_deleted`), and the pointer is forgotten all the same. 404 for a key the agent has no sign-in under; 409 `sign_in_held` while a run that was handed it is running, and for the browser vendor's settle window after such a run ends or parks (10 seconds on Browserbase, none on Kernel), since the vendor may still be saving it (`details.handed_to` in both). A run parked longer than that does not hold it. The message names the run, never the pointer.",
+        "description": "Moves the sealed pointer this server kept out of the agent's sign-ins, then deletes the browser vendor's object it points to (a Browserbase context, a Kernel profile); GET /agents/{agent_id} lists it no more, and the agent's next run with the browser starts signed out, on a new one. Best effort at the vendor: a delete it does not answer, or refuses, is said in `removed[].message` (`at_vendor: not_deleted`), and the pointer is forgotten all the same. 404 for a key the agent has no sign-in under; 409 `sign_in_held` while a run that was handed it is running, and for the browser vendor's settle window after such a run ends or parks (10 seconds on Browserbase, none on Kernel), since the vendor may still be saving it (`details.handed_to` in both). A run parked longer than that does not hold it. The message names the run, never the pointer.",
         "parameters": [
           {
             "$ref": "#/components/parameters/AgentId"
@@ -42273,6 +42293,31 @@
                                       }
                                     },
                                     "description": "The message: its content, then a webhook's payload marked untrusted, then a line naming the trigger and when it fired."
+                                  },
+                                  "wake": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": [
+                                      "by",
+                                      "reason",
+                                      "until"
+                                    ],
+                                    "properties": {
+                                      "by": {
+                                        "const": "run"
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "description": "The run's own note, read back to it in a block marked untrusted."
+                                      },
+                                      "until": {
+                                        "type": "string",
+                                        "format": "date-time",
+                                        "description": "The last time it may wake the run."
+                                      }
+                                    },
+                                    "description": "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",
+                                    "x-agentrun-serve": "runwake/1"
                                   }
                                 }
                               }
@@ -42301,6 +42346,45 @@
                           },
                           "disabled": {
                             "oneOf": [
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "at",
+                                  "reason",
+                                  "detail"
+                                ],
+                                "properties": {
+                                  "at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  },
+                                  "reason": {
+                                    "const": "wake_rests"
+                                  },
+                                  "detail": {
+                                    "type": "string",
+                                    "description": "Why its run can't be woken by it."
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "at",
+                                  "reason"
+                                ],
+                                "properties": {
+                                  "at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  },
+                                  "reason": {
+                                    "const": "turned_off_by_person"
+                                  }
+                                }
+                              },
                               {
                                 "type": "object",
                                 "additionalProperties": false,
@@ -44675,6 +44759,31 @@
                                 }
                               },
                               "description": "The message: its content, then a webhook's payload marked untrusted, then a line naming the trigger and when it fired."
+                            },
+                            "wake": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "by",
+                                "reason",
+                                "until"
+                              ],
+                              "properties": {
+                                "by": {
+                                  "const": "run"
+                                },
+                                "reason": {
+                                  "type": "string",
+                                  "description": "The run's own note, read back to it in a block marked untrusted."
+                                },
+                                "until": {
+                                  "type": "string",
+                                  "format": "date-time",
+                                  "description": "The last time it may wake the run."
+                                }
+                              },
+                              "description": "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",
+                              "x-agentrun-serve": "runwake/1"
                             }
                           }
                         }
@@ -44703,6 +44812,45 @@
                     },
                     "disabled": {
                       "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "at",
+                            "reason",
+                            "detail"
+                          ],
+                          "properties": {
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "reason": {
+                              "const": "wake_rests"
+                            },
+                            "detail": {
+                              "type": "string",
+                              "description": "Why its run can't be woken by it."
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "at",
+                            "reason"
+                          ],
+                          "properties": {
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "reason": {
+                              "const": "turned_off_by_person"
+                            }
+                          }
+                        },
                         {
                           "type": "object",
                           "additionalProperties": false,
@@ -46052,6 +46200,31 @@
                                 }
                               },
                               "description": "The message: its content, then a webhook's payload marked untrusted, then a line naming the trigger and when it fired."
+                            },
+                            "wake": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "by",
+                                "reason",
+                                "until"
+                              ],
+                              "properties": {
+                                "by": {
+                                  "const": "run"
+                                },
+                                "reason": {
+                                  "type": "string",
+                                  "description": "The run's own note, read back to it in a block marked untrusted."
+                                },
+                                "until": {
+                                  "type": "string",
+                                  "format": "date-time",
+                                  "description": "The last time it may wake the run."
+                                }
+                              },
+                              "description": "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",
+                              "x-agentrun-serve": "runwake/1"
                             }
                           }
                         }
@@ -46080,6 +46253,45 @@
                     },
                     "disabled": {
                       "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "at",
+                            "reason",
+                            "detail"
+                          ],
+                          "properties": {
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "reason": {
+                              "const": "wake_rests"
+                            },
+                            "detail": {
+                              "type": "string",
+                              "description": "Why its run can't be woken by it."
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "at",
+                            "reason"
+                          ],
+                          "properties": {
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "reason": {
+                              "const": "turned_off_by_person"
+                            }
+                          }
+                        },
                         {
                           "type": "object",
                           "additionalProperties": false,
@@ -48436,6 +48648,31 @@
                                 }
                               },
                               "description": "The message: its content, then a webhook's payload marked untrusted, then a line naming the trigger and when it fired."
+                            },
+                            "wake": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "by",
+                                "reason",
+                                "until"
+                              ],
+                              "properties": {
+                                "by": {
+                                  "const": "run"
+                                },
+                                "reason": {
+                                  "type": "string",
+                                  "description": "The run's own note, read back to it in a block marked untrusted."
+                                },
+                                "until": {
+                                  "type": "string",
+                                  "format": "date-time",
+                                  "description": "The last time it may wake the run."
+                                }
+                              },
+                              "description": "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",
+                              "x-agentrun-serve": "runwake/1"
                             }
                           }
                         }
@@ -48464,6 +48701,45 @@
                     },
                     "disabled": {
                       "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "at",
+                            "reason",
+                            "detail"
+                          ],
+                          "properties": {
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "reason": {
+                              "const": "wake_rests"
+                            },
+                            "detail": {
+                              "type": "string",
+                              "description": "Why its run can't be woken by it."
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "at",
+                            "reason"
+                          ],
+                          "properties": {
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "reason": {
+                              "const": "turned_off_by_person"
+                            }
+                          }
+                        },
                         {
                           "type": "object",
                           "additionalProperties": false,
@@ -67268,6 +67544,7 @@
                     "email_send",
                     "email_file",
                     "calendar_events",
+                    "wake",
                     "browser",
                     "subagent",
                     "pdf_pages",
@@ -67587,6 +67864,20 @@
                 }
               },
               "calendar_events": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "permission": {
+                    "enum": [
+                      "allow",
+                      "ask",
+                      "deny"
+                    ],
+                    "description": "What the tool gate does with each call a model makes: allow runs it; ask parks the run until the owner answers (POST /runs/{run_id}/approvals/{approval_id}); deny refuses it at once, and the model reads why. The owner's defaults: allow for this server's tools, ask for a catalog tool (mcp:<server>/<tool>, monid:<provider>/<endpoint>). ask is offered for the tools whose approved call the kernel runs itself (read, write, edit, bash, web_fetch, web_search, learned_workflow) and for catalog tools. On Archil, grep follows read's setting. Any other tool is allow or deny."
+                  }
+                }
+              },
+              "wake": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
@@ -71576,6 +71867,35 @@
             "description": "`true` while the run is paused with nothing to do: no runner holds it (`claim` null), it reads `working`/`idle`, and a message wakes it (`expect_mode` `steer` is taken). Absent otherwise. A host that ends a run no runner holds must read `idle_paused` first.",
             "x-agentrun-serve": "idlepause/1"
           },
+          "wake": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "trigger_id",
+              "why",
+              "at"
+            ],
+            "properties": {
+              "trigger_id": {
+                "type": "string",
+                "description": "The wake: a trigger the run set on itself. DELETE /triggers/{trigger_id} takes it away, and the run can't set it again until a person writes to it."
+              },
+              "why": {
+                "type": "string",
+                "description": "The run's own reason, cut of every secret as its other words are."
+              },
+              "at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "When it comes; null for one that waits on an event."
+              }
+            },
+            "description": "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
+            "x-agentrun-serve": "runwake/1"
+          },
           "waiting": {
             "type": "object",
             "required": [
@@ -73769,6 +74089,35 @@
             "description": "`true` while the run is paused with nothing to do: no runner holds it (`claim` null), it reads `working`/`idle`, and a message wakes it (`expect_mode` `steer` is taken). Absent otherwise. A host that ends a run no runner holds must read `idle_paused` first.",
             "x-agentrun-serve": "idlepause/1"
           },
+          "wake": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "trigger_id",
+              "why",
+              "at"
+            ],
+            "properties": {
+              "trigger_id": {
+                "type": "string",
+                "description": "The wake: a trigger the run set on itself. DELETE /triggers/{trigger_id} takes it away, and the run can't set it again until a person writes to it."
+              },
+              "why": {
+                "type": "string",
+                "description": "The run's own reason, cut of every secret as its other words are."
+              },
+              "at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "When it comes; null for one that waits on an event."
+              }
+            },
+            "description": "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
+            "x-agentrun-serve": "runwake/1"
+          },
           "computer": {
             "type": "object",
             "additionalProperties": false,
@@ -75714,6 +76063,26 @@
             "const": true,
             "description": "On the `tool_result` row of a call that was cut off before it ended: the run was stopped or cancelled, or the process running it ended. The call may have done none or part of its work, and it did not fail by itself. Its `summary` ends \"interrupted\", with what it had put out in `tool_result_preview`. Its `tool_status` stays `failed`, or is null on one the run's end closed: a client shows it apart from a call that ran and failed. Never on a call that ended with an error of its own, nor beside `refused`. Absent on every other row.",
             "x-agentrun-serve": "interrupted/1"
+          },
+          "reason": {
+            "enum": [
+              "model_error",
+              "harness_error",
+              "harness_install",
+              "harness_signin",
+              "child_exit",
+              "refused",
+              "setup",
+              "protocol",
+              "platform",
+              "limit",
+              "no_answer",
+              "model_not_answering",
+              "workflow_failed",
+              "internal"
+            ],
+            "description": "On the `error` row of the turn a coding agent's run failed in (every harness but pi, whose row is its model's own answer): the class of its failure, the one the run's own error carries as `details.reason`, so a client can word the row without reading the harness's own words in it. Absent on every other row, on an error the run went on from, on a run whose error has a code or a reason of its own instead (`moderated`, `spend_cap_reached`, `output_limit`), and on a run an earlier version ended.",
+            "x-agentrun-serve": "errorrowreason/1"
           },
           "turn_error": {
             "const": true,
