@@ -9,7 +9,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { embedKind } from "@/lib/artifact";
 import { chargeWords, clock, markdown, openLinkedFile } from "@/lib/format";
 import { mcpToolLabel } from "@/lib/mcp";
-import { rowDetail, rowFailed, rowPaused, rowRefused, type Step, steps } from "@/lib/timeline";
+import { rowDetail, rowFailed, rowInterrupted, rowPaused, rowRefused, type Step, steps } from "@/lib/timeline";
 import { kindWithModel, ranOnWords } from "@/workflow-ui/lib/nodeModel";
 import { REDACTION_SOURCE, Redactions } from "@/lib/redaction";
 import { cn } from "@/lib/utils";
@@ -169,6 +169,9 @@ function Row({ step, last, ended, waitingChip, files, onOpen, fileUrl, shared }:
                   script reads the same whether the run refused it before it started or it stopped at a refused call, which only
                   its nested rows tell apart (the calls before that one ran). */}
               {rowRefused(row) && <Chip tone="muted" title={row.tool_name === "codemode" ? "Refused before it started, or stopped at a refused call: the calls under it say which ran" : "Not run: refused before it ran"}>Refused</Chip>}
+              {/* A call cut off never failed by itself: the neutral chip a cancelled run has. The server's mark does not say
+                  whether a stop or a lost process cut it, so the title names both. */}
+              {rowInterrupted(row) && <Chip tone="muted" title="Cut off before it ended: the run was stopped, or the process running it ended">Stopped</Chip>}
               {row.agent_label && <Chip label title={row.agent_label}>{row.agent_label}</Chip>}
               {step.ms !== undefined && <span className="font-mono text-label">{took(step.ms)}</span>}
               {step.times && <span className="font-mono text-label">{step.times} times{step.until ? ` over ${took(Math.max(0, Date.parse(step.until) - Date.parse(row.timestamp)))}` : ""}</span>}

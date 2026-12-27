@@ -318,6 +318,7 @@ export function traceSpans(given: readonly TimelineEvent[], entries: readonly En
         : !result ? ["running", undefined]
         : cutShort ? ["interrupted", undefined]
         : result.refused ? ["refused", Date.parse(result.timestamp)]
+        : result.interrupted ? ["interrupted", Date.parse(result.timestamp)]
         : result.tool_status === "failed" ? ["failed", Date.parse(result.timestamp)]
         : result.tool_status === "success" ? ["ok", Date.parse(result.timestamp)]
         : ["interrupted", Date.parse(result.timestamp)];
