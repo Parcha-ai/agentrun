@@ -2130,6 +2130,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // can of them first and tells the rest, as a turn with no client does, so the outcome is the same either way.
       if (!note && resume && !callsLeft) {
         await code.repairUnnoted(lines);
+        await code.tellCutOff(lines);
         await children?.tell(lines, synced);
       }
       if (note) {
@@ -2175,6 +2176,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
             text += `\n\nMessages that may not have reached you before the interruption:\n${owed.map((s) => quote(s.text ?? '')).join('\n')}`;
           }
           text = await code.resumeTurn(note, owed);
+          if (resume) await code.tellCutOff(lines);
           if (resume) await children?.tell(lines, synced);
           const n = transcriptOf(ctx.state()).filter((r) => r.data.type === 'message' && r.data.role === 'user').length;
           journal.message({ type: 'message', role: 'user', text: notes ? `${notes}\n\n${text}` : text, synthetic: 'recovery' } satisfies TranscriptEntry);

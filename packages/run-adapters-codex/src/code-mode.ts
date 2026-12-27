@@ -20,7 +20,7 @@ import { boundKey, boundResult, failureText, openTurn, recoveryNote, recoverySys
 import { repairOutput } from "./harness.js";
 import { untilLogged } from "./barrier.js";
 import { parseLine, type RolloutSummary, summarizeRollout } from "./rollout.js";
-import { callKey, completedNested, execRecovery, LOST_SCRIPT, NESTED_CALL, type NestedFact, outputTextOf, parkedKey, recoveredFailed, recoveredRowText, recoveryFacts, Scripts, settle, UNWATCHED, waitResumed } from "./scripts.js";
+import { callKey, completedNested, cutOffText, execRecovery, LOST_SCRIPT, NESTED_CALL, type NestedFact, outputTextOf, parkedKey, recoveredFailed, recoveredRowText, recoveryFacts, Scripts, settle, UNWATCHED, waitResumed } from "./scripts.js";
 
 /** The stream that ties each nested call to the `exec` it ran under: `{ callId, exec, since }` (`since`: the turn it ran in), written before the call runs. */
 export const NESTED_STREAM = "codex.nested";
@@ -40,6 +40,9 @@ export const SHOWN_STREAM = "codex.nested-shown";
 export const RECOVERED_END_STREAM = "codex.exec-recovered-end";
 /** The answers of Codex's to a script whose host was known to have exited, where the words alone leave it open: `{ answer }`, its call id. */
 export const LOST_STREAM = "codex.exec-host-lost";
+
+/** The scripts left running whose end the model was told of (tellCutOff): `{ exec, threadId }`, written once the words are in the log. */
+export const CUT_OFF_STREAM = "codex.exec-cut-off-told";
 
 interface Journal {
   append(stream: string, record: unknown): void;
@@ -663,6 +666,25 @@ export function codeMode(deps: CodeModeDeps) {
       await this.recoverItems(items, dangling, lines, endedTurnSince(ctx.state()));
       await deps.guard(deps.rpc().request("thread/inject_items", { threadId: deps.threadId(), items }));
       await deps.guard(synced());
+    },
+
+    /** Before a turn is sent on a resumed thread: a script the model left running went with the Codex that ran it, and the thread says
+     *  only "Script running". The model is told once that it ended, with how each of its calls ended (cutOffText). */
+    async tellCutOff(lines: readonly string[]): Promise<void> {
+      const thread = deps.threadId();
+      const cut = scripts.cutOff().filter(({ exec }) => !answeredHere.has(exec));
+      if (cut.length === 0) return;
+      const told = new Set((await journal.read<{ exec: string; threadId: string }>(CUT_OFF_STREAM)).flatMap((r) => (r.data.threadId === thread ? [r.data.exec] : [])));
+      const owed = cut.filter(({ exec }) => !told.has(exec));
+      if (owed.length === 0) return;
+      const ties = (await journal.read<Tie>(NESTED_STREAM)).map((r) => r.data);
+      const rolled = completedNested(lines);
+      const text = cutOffText(owed.map(({ exec, cell }) => ({ cell, facts: ties.filter((tie) => tie.exec === exec).map((tie) => factOf(ctx.state(), rolled, tie)) })), deps.budget);
+      await deps.guard(deps.rpc().request("thread/inject_items", { threadId: thread, items: [{ type: "message", role: "developer", content: [{ type: "input_text", text }] }] }));
+      // In the log before it is recorded as told: a crash between the two tells it again and never leaves it out.
+      await deps.guard(synced());
+      for (const { exec } of owed) journal.append(CUT_OFF_STREAM, { exec, threadId: thread });
+      await deps.guard(journal.flush());
     },
 
     /** The user's turn that resumes an interrupted one: only the user's own words, or a bare nudge. The harness's note about the turn goes to
