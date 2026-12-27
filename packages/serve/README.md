@@ -4244,23 +4244,28 @@ picks which one a run gets, never the model.
   way, its end kept. That mark is the SHA-256 of each pointer the run was handed (a list, one per pointer; never a
   pointer), and what a run was handed is read back by it alone: each hash matched to the agent's live pointer or a
   forgotten one (below). A run with no mark was never handed one. When any of its hashes matches no pointer that opens
-  (one under another seal key or none, one forgotten and since dropped out of the newest 32 kept, the agent's sign-ins
-  file gone), the run is hidden or withheld as above, and shown again, cut, once every one does: nothing keeps that
-  verdict, each server reads it anew. Forgetting the agent's other sign-ins never withholds it. A mark of any other
-  shape (one an older build wrote, `true` or a single hash, or a damaged one) is read as handed some sign-in no one
-  can name: the run is hidden or withheld, never served uncut, and forget waits for it while it goes. A run list's row
-  for an ended run the server has not read (from its row and `serve.json` alone) serves its error (its details too)
-  and review cut the same way, or withholds them in the same words, and withholds them when its `serve.json` is
-  damaged. Its `held_by` still names a run that holds its lease, as a held one does.
-  Never the pointer. `DELETE /v2/agents/{id}/sign-ins/{key}` forgets one: the vendor's context or profile is deleted,
-  then the pointer. A delete the vendor does not answer is said in the answer (`at_vendor: "not_deleted"`), and the
-  pointer goes all the same. It is `409 sign_in_held` while a run that was handed it is running, and for the vendor's
-  settle window after such a run ends or parks (10 seconds on Browserbase, none on Kernel), since the vendor may still
-  be saving it; `details.handed_to` names the run in both. A run parked longer than that does not hold it. The message
-  names the run, never the pointer. A forgotten pointer is still kept, sealed as it was, in the agent's sign-ins file
-  (`forgotten`), the newest 32 per agent: never listed in `sign_ins`, never served, never handed to a run, never a
-  sign-in a forget finds. It is kept only so a later server still cuts it from what a run that was handed it said: one
-  that ended before the forget, or one opened again since on a new sign-in. Archiving an agent keeps its sign-ins; this server has no route that deletes an agent.
+  (one under another seal key or none, one the server's store no longer holds), the run is hidden or withheld as above,
+  and shown again, cut, once every one does: nothing keeps that verdict, each server reads it anew. Forgetting the
+  agent's other sign-ins never withholds it. A mark of any other shape (one an older build wrote, `true` or a single
+  hash, or a damaged one) is read as handed some sign-in no one can name: the run is hidden or withheld, never served
+  uncut, and forget waits for it while it goes. A run list's row for an ended run the server has not read (from its
+  row and `serve.json` alone) serves its error (its details too) and review cut the same way, or withholds them in the
+  same words, and withholds them when its `serve.json` is damaged. Its `held_by` still names a run that holds its
+  lease, as a held one does.
+  Never the pointer. `DELETE /v2/agents/{id}/sign-ins/{key}` forgets one: the pointer leaves the agent's sign-ins
+  first, then the vendor's context or profile is deleted. A delete the vendor does not answer is said in the answer
+  (`at_vendor: "not_deleted"`), and the pointer is forgotten all the same. It is `409 sign_in_held` while a run that
+  was handed it is running, and for the vendor's settle window after such a run ends or parks (10 seconds on
+  Browserbase, none on Kernel), since the vendor may still be saving it; `details.handed_to` names the run in both. A
+  run parked longer than that does not hold it. The message names the run, never the pointer. A forgotten pointer is
+  still kept, sealed as it was, in the server's store, every one with no limit, until the agent itself is purged or
+  deleted: never listed in `sign_ins`, never served, never handed to a run, never a sign-in a forget finds. It is kept
+  only so a later server still cuts it from what a run that was handed it said: one that ended before the forget, or
+  one opened again since on a new sign-in. Archiving an agent keeps its sign-ins; `DELETE /v2/agents/{id}` ([a
+  purge](#purging-a-run-or-an-agent-made-here) of an archived agent made here, [a whole
+  delete](#deleting-an-agent-another-system-owns) of one another system owns) forgets each, deletes at its vendor the
+  object of every one whose pointer opens, those forgotten before included, then drops the pointers, and is `503
+  unavailable`, for the next `DELETE` to finish, while a settle window still holds one or a vendor's delete fails.
 
 <a id="monid"></a>
 An agent is granted [monid](https://monid.ai)'s data endpoints on one key, `MONID_API_KEY`, by name:
