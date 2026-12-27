@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { existsSync } from "node:fs";
-import { afterEach, test } from "node:test";
+import { afterEach, beforeEach, test } from "node:test";
 import { parentWatchHere } from "@parcha/agentrun-kernel/host";
 import { FeedParseUnserved, PARSE_HEAP_MB, PARSE_THREAD_CHARS, PARSED_MOST_CHARS, parseMemory, parseOffLoop } from "../dist/feed/parse-pool.js";
 import { LISTING_THREAD_BYTES, listingCheck } from "../dist/mcp-listing-pool.js";
@@ -30,6 +30,8 @@ const gone = (pid) => !existsSync(`/proc/${pid}`);
 const linux = process.platform === "linux" ? false : "reads /proc";
 const { ms } = listingCheck;
 
+// A job is answered before its process has ended: each row starts once none of the last one's is left.
+beforeEach(() => until(() => workersOf().length === 0, "no worker left"));
 afterEach(() => {
   Object.assign(parseMemory, { now: memoryNow, heapMb: PARSE_HEAP_MB, mostChars: PARSED_MOST_CHARS });
   Object.assign(listingCheck, { ms, heapMb: 1024, memory: memoryNow });
