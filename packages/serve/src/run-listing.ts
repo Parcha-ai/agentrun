@@ -19,17 +19,44 @@
 // learning moved since has its held listings relisted). A list that finds a listing behind builds it
 // through the lister too (Lister.build), so every build of a held listing hands the lister the folder state it read, and
 // a list never builds a run beside another build of it at the same mark: it joins that build, and a pass passes over a run
-// a list is building.
+// a list is building. A working run's last build is a list's too, for as long as a pass would leave the run alone, and never
+// longer than LISTING_KEPT_MS (Lister.recent): however often lists are read, one run at work is built no more often.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, createHmac } from "node:crypto";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { type Definition, settingOfDefinition } from "./computer-setting.js";
+import { heldWait } from "./held-waits.js";
 import { harnessTable } from "./harness-table.js";
 import { runKeyOf } from "./key-refusal.js";
 import { MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
 import type { ItemStatus } from "./learning.js";
-import type { RunListing, Store } from "./store/store.js";
+import { runCutValues } from "./run-cut.js";
+import { COMPUTER_HANDOVER_KIND } from "./computer-commands.js";
+import { newestRootEntryId, rootEntriesSince } from "./runner/journal-reader.js";
+import { KINDS } from "./runner/journal-kinds.js";
+import { LIGHT_JOURNAL } from "./store-reads/journal.js";
+import type { RunListing, RunRow, Store } from "./store/store.js";
 import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
-import { LISTING_RETRY_MS, listingOverStore, type ViewDeps } from "./store-view.js";
+import { builtOfNow, LISTING_RETRY_MS, listingOverStore, liveOf, type ViewDeps } from "./store-view.js";
 import { loopDoing } from "./loop-doing.js";
+
+/** What run `run`'s listing may be shown under after its build (createLister `keepOf`): a digest of every value the run is cut
+ *  of but the passing ones (a list cuts those as it serves: listedItem), so one saved since has the list build it again.
+ *  Undefined where its cut can't be read, and for a run with a desktop or a phone: its agent can ask its person there, and
+ *  its row does not say so. */
+export async function listingKeepOf(store: Store, run: RunRow, deps: ViewDeps): Promise<string | undefined> {
+  const [launch, revision] = await Promise.all([store.runs.launch(run.id), store.agents.revision(run.revisionId)]);
+  const computer = (launch.body as { computer?: { kind?: string } } | null)?.computer ?? settingOfDefinition((revision?.body ?? {}) as Definition)?.computer;
+  if (computer?.kind === "desktop" || computer?.kind === "phone") return undefined;
+  const cut = await runCutValues(deps, store, run.id);
+  if (cut === "unreadable") return undefined;
+  const passing = new Set(deps.passingSecrets?.());
+  return createHash("sha256").update(JSON.stringify([...new Set(cut.values)].filter((value) => !passing.has(value)).sort())).digest("hex");
+}
+
+/** What a run writes to its journal when its status may change while its row still reads running: its job's end, kept before
+ *  its look-back; an ask of its person and its answer; a park at its cap, or a turn that ended at it, and a raise; a pause. */
+const STATUS_KINDS: ReadonlySet<string> = new Set([KINDS.jobEnd, KINDS.end, KINDS.turnEnd, KINDS.ask, KINDS.answer, KINDS.personAsked, KINDS.handover, COMPUTER_HANDOVER_KIND, KINDS.budget, KINDS.raise, KINDS.pause, KINDS.pausePending, KINDS.resume]);
 
 /** Most rows one read of a pass reads. */
 const PASS_ROWS = 32;
@@ -85,6 +112,11 @@ function savedFolders(row: unknown): Map<string, string | null> | undefined {
 export const LISTER_IDLE_MS = 400;
 /** The least time between two builds of one run a runner holds (ms), unless AGENTRUN_LISTING_MIN_MS says. */
 export const LISTING_MIN_MS = 2_000;
+/** The oldest a working run's last build may be when a list shows it (ms). Four times a long run's build can be more, and a
+ *  person reading the list follows its cost: past this, the list builds the run again. */
+export const LISTING_KEPT_MS = 10_000;
+/** The most working runs whose last build is kept for lists. */
+const KEPT_RUNS = 1_000;
 /** The build time after which a pass stops (ms), unless AGENTRUN_LISTER_PASS_MS says. */
 export const PASS_MS = 50;
 
@@ -110,6 +142,12 @@ export interface Lister {
   /** Builds at the given mark, joining a build of the same run and mark. A changed mark defeats the write. A held
    *  listing whose folder still needs enrollment or invalidation can answer the list before it can be kept. */
   build(runId: string, mark: number, deps: ViewDeps): Promise<{ listing: RunListing | undefined; written: boolean }>;
+  /** The last build of run `row`, a run at work, when a list may still show it: built here less than its rebuild time ago
+   *  (LISTING_MIN_MS, or four times its build; at most LISTING_KEPT_MS), and nothing but its work moved since. A build under
+   *  way is waited for. Undefined, so the list builds it now, when a runner does not hold it (it ended, stopped, failed or
+   *  parked), when it waits on its person (its row's summary: heldWait), when its journal says its job ended or asks its person, when a stop or a cancel is asked, when any secret
+   *  it is cut of changed, and for a run `keepOf` keeps none of. */
+  recent(row: RunRow, deps: ViewDeps): Promise<RunListing | undefined>;
   /** Resolves once a pass finds nothing it may build now: every run's listing is current, but for a held run built within
    *  its rebuild time. For tests and benchmarks; the server never waits on it. */
   settled(): Promise<void>;
@@ -140,6 +178,9 @@ export function createLister(
     readonly minMs?: number;
     /** The build time after which a pass stops (PASS_MS). */
     readonly passMs?: number;
+    /** What a run's last build may be shown under later: a digest of the values the run is cut of (listingKeepOf), or
+     *  undefined where a list must build the run each time. Without it no build is kept for a list. */
+    readonly keepOf?: (run: RunRow, deps: ViewDeps) => Promise<string | undefined>;
   } = {},
 ): Lister {
   const now = options.now ?? Date.now;
@@ -150,8 +191,11 @@ export function createLister(
   let closing = false;
   let timer: NodeJS.Timeout | undefined;
   let pass: Promise<number> = Promise.resolve(0);
-  /** A held run's last build: when, and how long it took. */
-  const built = new Map<string, { at: number; ms: number }>();
+  /** A held run's last build: when, how long it took, and what a list may show of it (`keep`: options.keepOf, and `tip`: its
+   *  root's newest entry, both read before it). */
+  const built = new Map<string, { at: number; ms: number; listing: RunListing; keep: string | undefined; tip: number }>();
+  /** The least time between two builds of a held run whose last one took `ms`. */
+  const restOf = (ms: number): number => Math.max(minMs, 4 * ms);
   /** The agents with a run whose learning holds items for the owner's OK, with their folder's statuses as last read (for an
    *  agent first met in a build, as that build read them). */
   type Statuses = ReadonlyMap<string, ItemStatus> | undefined;
@@ -206,12 +250,49 @@ export function createLister(
   function build(id: string, mark: number, deps: ViewDeps): Promise<Built> {
     const under = building.get(id);
     if (under?.mark === mark) return under.done;
-    const done = (under ? under.done.then(() => undefined, () => undefined) : Promise.resolve()).then(() => buildOnce(id, mark, deps));
+    const done = (under ? under.done.then(() => undefined, () => undefined) : Promise.resolve()).then(() => buildTimed(id, mark, deps));
     const entry = { mark, done };
     building.set(id, entry);
     const over = () => void (building.get(id) === entry && building.delete(id));
     done.then(over, over);
     return done;
+  }
+
+  /** One build, and its time noted for the next (built): a list's counts as a pass's does. */
+  async function buildTimed(id: string, mark: number, deps: ViewDeps): Promise<Built> {
+    // Read before the build, so a value saved while it builds reads as a change.
+    const { held, keep, tip } = await loopDoing.around(`listing ${id}`, async () => {
+      const row = await store.runs.get(id);
+      const held = row !== undefined && liveOf(row, now());
+      if (!held || !options.keepOf) return { held, keep: undefined, tip: 0 };
+      const tip = await newestRootEntryId(store.readJournal(id, LIGHT_JOURNAL), BACKGROUND_CONTEXT).catch(() => undefined);
+      return { held, keep: tip === undefined ? undefined : await options.keepOf(row, deps).catch(() => undefined), tip: tip ?? 0 };
+    });
+    const start = now();
+    const result = await buildOnce(id, mark, deps);
+    built.delete(id);
+    if (held && result.listing) {
+      built.set(id, { at: now(), ms: now() - start, listing: result.listing, keep, tip });
+      if (built.size > KEPT_RUNS) built.delete(built.keys().next().value!);
+    }
+    return result;
+  }
+
+  /** Lister.recent. */
+  async function recent(row: RunRow, deps: ViewDeps): Promise<RunListing | undefined> {
+    if (!options.keepOf || row.state !== "running" || !liveOf(row, now()) || heldWait(row)) return undefined;
+    await building.get(row.id)?.done.catch(() => undefined);
+    const last = built.get(row.id);
+    if (last?.keep === undefined || last.listing.status !== "working" || last.listing.item.kind !== "agentic") return undefined;
+    if (now() - last.at >= Math.min(restOf(last.ms), LISTING_KEPT_MS)) return undefined;
+    if (!builtOfNow(last.listing, deps.serverSecrets(), deps.passingSecrets?.() ?? [])) return undefined;
+    // A person's stop or cancel shows from its request on, before the runner takes it.
+    const commands = await store.commands(row.id, 0);
+    if (commands.some((command) => command.refused === null && (command.kind === "cancel" || (command.kind === "stop" && command.takenAt === null)))) return undefined;
+    // Its status can change in its journal alone (STATUS_KINDS). More written since than one page is built again.
+    const since = await rootEntriesSince(store.readJournal(row.id, LIGHT_JOURNAL), last.tip, BACKGROUND_CONTEXT).catch(() => undefined);
+    if (!since || since.some((entry) => STATUS_KINDS.has(entry.kind))) return undefined;
+    return (await options.keepOf(row, deps).catch(() => undefined)) === last.keep ? last.listing : undefined;
   }
 
   /** One build of run `id`'s listing at `mark` (Lister.build). */
@@ -341,7 +422,7 @@ export function createLister(
       if (closing || (tried && spent >= passMs)) return false;
       const last = built.get(id);
       // A run a list is building now is passed over: its row stays behind if that build's write misses, for the next pass.
-      if (building.has(id) || (held && last && now() - last.at < Math.max(minMs, 4 * last.ms)) || (failed.get(id) ?? -Infinity) > now() - LISTING_RETRY_MS) {
+      if (building.has(id) || (held && last && now() - last.at < restOf(last.ms)) || (failed.get(id) ?? -Infinity) > now() - LISTING_RETRY_MS) {
         passed++;
         return true;
       }
@@ -368,8 +449,6 @@ export function createLister(
       if (!written) passed++;
       if (!listing) return true;
       count++;
-      if (held) built.set(id, { at: now(), ms: now() - start });
-      else built.delete(id);
       return true;
     };
     for (;;) {
@@ -403,6 +482,7 @@ export function createLister(
       next(0);
     },
     build,
+    recent,
     async settled() {
       while ((await turn()) > 0);
     },

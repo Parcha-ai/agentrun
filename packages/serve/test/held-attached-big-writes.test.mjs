@@ -14,6 +14,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { duplexPair } from "node:stream";
 import { test } from "node:test";
+import { bookedIn } from "../dist/paid-calls.js";
+import { adapterRunSpecFromLaunch } from "../dist/runner/adapter-run-spec.js";
+import { cliRunSpecFromLaunch } from "../dist/runner/cli-run-spec.js";
+import { KEY, mode2Run } from "./fixtures/mode2-mounted-run.mjs";
 import { storeOn } from "./store-helpers.mjs";
 /** A redactor that holds no value: what the Mode 2 Workspace writes goes as it is (held-files.ts). */
 const KEEP_FILES = Object.defineProperty((text) => text, "heldValues", { value: () => [] });
@@ -209,10 +213,6 @@ test("in a run's own process, web_save through the attached Workspace refuses a 
 // In a run built by the spec (pi's and the CLI's), its computer mounting the run's folder: web_save goes through the
 // computer, and on that path the guard and the folder's bounds hold as they do on the disk's file API.
 
-const { KEY, mode2Run } = await import("./fixtures/mode2-mounted-run.mjs");
-const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
-const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
-const { bookedIn } = await import("../dist/paid-calls.js");
 
 const CSV = "name,program\nACME LTD,SDGT\n";
 const PRIVATE = ["http://127.0.0.1/sdn.csv", "http://10.0.0.7/sdn.csv", "http://[::1]/sdn.csv", "http://169.254.169.254/sdn.csv", "https://lists.example.org:8443/sdn.csv"];

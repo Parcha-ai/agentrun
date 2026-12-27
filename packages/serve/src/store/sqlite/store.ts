@@ -31,7 +31,7 @@ import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evid
 import { requireFinalUsage, usageSnapshots } from "../usage-snapshots.js";
 import { AGENT_ATTACHES, AGENT_NAMED_PANES, TRIGGER_HOLDS, USAGE_CUTS, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
-  ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CapFenced, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, ExternalWorkspaceConflict, Fenced, FiringMoved, PaneLimit, PaneLive, PaneStopping, PANE_MAIN, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, RunKeyNeeded, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
+  ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CapFenced, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, ExternalWorkspaceConflict, Fenced, FiringMoved, PaneLimit, PaneLive, PaneStopping, PANE_MAIN, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, RunKeyNeeded, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type StartRefusal, type RoomTaker, type AgentRow, type Agents, type ConversationClaim,
   type AttemptDeath, type LivePane, type AttemptFault, type Claim, type Command, type DeviceAdmission, type NewFiring, type FiringChange, type FiringHold, type FiringHooked, type FiringStart, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
   type CommandWrite, type JournalReadOptions, type KeptListing, type LaunchSealedWrite, type RootMarks, type RunBookings, type RunLabels, type ServedJournalReads, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
@@ -47,7 +47,7 @@ import { dropToolContent, toolAdmissions } from "../tool-admission.js";
 import { replayRecords } from "../replay-records.js";
 import { COMPUTER_LEASES, TOOL_ADMISSION } from "../schema.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
-import { awaitsHost, FIRING_COLUMNS, firingOf, firingStateOf, holdsRoom, reopensRun, settledFiringTime, type FiringRecord } from "../trigger-firing-state.js";
+import { awaitsHost, FIRING_COLUMNS, firingOf, firingStateOf, holdsRoom, reopensRun, settledFiringTime, startable, type FiringRecord } from "../trigger-firing-state.js";
 import { deliverable, deviceCursor, deviceKey, linkConversation, recordFiring, recordStartedFiring, retireDeliveriesTo, skipDelivery, startRecordedFiring, writeDelivery } from "../trigger-firings.js";
 
 /** The run a launch body is made from (Runs.madeFrom): the run whose input it replays (`replay.of`) or audits (`audit.of`). */
@@ -259,6 +259,50 @@ const roomRun = (r: string, t: string): string => `(${r}.state NOT IN (${FINAL_S
  *  sent to it: what roomRun counts the trigger's room by, so no prune of the history drops it while its run works (a
  *  moved trigger's conversation is gone, and its follow-up's firing alone still counts the run it opened again). */
 const namesWorkingRun = (f: string): string => `(${f}status IN ('started', 'sent') AND ${f}run_id IN (SELECT id FROM runs WHERE state NOT IN (${FINAL_SQL})))`;
+/** What holds the trigger's room (Triggers.roomTaken), read on `on`: the store, or the transaction a start is written in. */
+async function roomTakenOf(on: Pick<Tx, "all">, triggerId: string, clockNow: number): Promise<RoomTaker[]> {
+  // Each run in progress (roomRun), with the trigger's firings that name it; then each held firing, by its key; then
+  // each ended run a message its host took will open again (reopensRun), with those firings.
+  const rows = await on.all<{ id: string; key: string | null }>(
+    `SELECT r.id AS id, s.key AS key FROM runs r LEFT JOIN trigger_firings s ON s.trigger_id = ? AND s.run_id = r.id WHERE ${roomRun("r", "?")}
+     UNION ALL SELECT f.key AS id, f.key AS key FROM trigger_firings f WHERE f.trigger_id = ? AND ${holdsRoom("f")}
+     UNION ALL SELECT f.run_id AS id, f.key AS key FROM trigger_firings f WHERE f.trigger_id = ? AND ${reopensRun("f")}`,
+    triggerId, triggerId, triggerId, triggerId, clockNow, triggerId, clockNow,
+  );
+  const taken = new Map<string, string[]>();
+  for (const { id, key } of rows) {
+    const keys = taken.get(id) ?? [];
+    if (key !== null) keys.push(key);
+    taken.set(id, keys);
+  }
+  return [...taken].map(([id, keys]) => ({ id, keys }));
+}
+
+/** Why a host's start of a firing that still takes a run is refused as it lands (`landed`), with its trigger's row
+ *  locked, or undefined. Checked past its start_by, it is late. Under max_active_runs, a firing its host took holds its
+ *  place up to its start_by; a due one, or one landing past its start_by, needs room now, since another server may have
+ *  given its place away: with none, the first is refused for the room and the second as late. Beside roomTaken, a firing
+ *  a server is handing over (trigger_holds, kind room) fills a place when it was taken before this start's own hold, or
+ *  that hold is gone: one taken after a hold that stands has counted this start. Another host's start being written
+ *  (kind start) fills none: its own write looks for room too. */
+async function startRefusal(tx: Tx, { triggerId, key }: FiringStart, admittedAt: number, landed: number): Promise<StartRefusal | undefined> {
+  const row = await tx.get<{ status: string; retry_at: number | null; cap: number | null }>(
+    `SELECT f.status, f.retry_at, (SELECT max_active_runs FROM triggers WHERE id = f.trigger_id) AS cap FROM trigger_firings f WHERE f.trigger_id = ? AND f.key = ? AND ${startable}`,
+    triggerId, key,
+  );
+  if (!row) return undefined;
+  const late = row.status === "due" ? undefined : { kind: "late" as const, startBy: row.retry_at! };
+  if (late && late.startBy < admittedAt) return late;
+  if (row.cap === null || (late && late.startBy >= landed)) return undefined;
+  const taken = await roomTakenOf(tx, triggerId, landed);
+  const counted = new Set([key, ...taken.flatMap((one) => one.keys)]);
+  const holds = await tx.all<{ key: string; kind: string; held_until: number }>("SELECT key, kind, held_until FROM trigger_holds WHERE trigger_id = ? AND kind != 'drive' AND held_until >= ?", triggerId, landed);
+  const mine = Math.min(...holds.filter((one) => one.key === key).map((one) => one.held_until));
+  const handing = new Set(holds.filter((one) => one.kind === "room" && !counted.has(one.key) && one.held_until < mine).map((one) => one.key));
+  const active = taken.length + handing.size;
+  return active < row.cap ? undefined : late ?? { kind: "room", active, max: row.cap };
+}
+
 /** An ended run, not imported, whose stored cost is unknown: null with no bound beside it (cost_upper_bound 0, never NULL).
  *  What Runs.healCost writes over and Runs.costUnknown lists. */
 const COST_UNKNOWN = `cost_usd IS NULL AND cost_upper_bound = 0 AND state IN (${FINAL_SQL}) AND imported_from IS NULL AND ended_at IS NOT NULL`;
@@ -1802,23 +1846,7 @@ class SqliteStore implements Store, LeaseStore {
           triggerId, key,
         ))?.key,
       soonest: async () => (await db.get<{ at: number | null }>("SELECT MIN(next_at) AS at FROM triggers WHERE enabled = 1 AND next_at IS NOT NULL"))?.at ?? null,
-      roomTaken: async (triggerId, clockNow) => {
-        // Each run in progress (roomRun), with the trigger's firings that name it; then each held firing, by its key; then
-        // each ended run a message its host took will open again (reopensRun), with those firings.
-        const rows = await db.all<{ id: string; key: string | null }>(
-          `SELECT r.id AS id, s.key AS key FROM runs r LEFT JOIN trigger_firings s ON s.trigger_id = ? AND s.run_id = r.id WHERE ${roomRun("r", "?")}
-           UNION ALL SELECT f.key AS id, f.key AS key FROM trigger_firings f WHERE f.trigger_id = ? AND ${holdsRoom("f")}
-           UNION ALL SELECT f.run_id AS id, f.key AS key FROM trigger_firings f WHERE f.trigger_id = ? AND ${reopensRun("f")}`,
-          triggerId, triggerId, triggerId, triggerId, clockNow, triggerId, clockNow,
-        );
-        const taken = new Map<string, string[]>();
-        for (const { id, key } of rows) {
-          const keys = taken.get(id) ?? [];
-          if (key !== null) keys.push(key);
-          taken.set(id, keys);
-        }
-        return [...taken].map(([id, keys]) => ({ id, keys }));
-      },
+      roomTaken: (triggerId, clockNow) => roomTakenOf(db, triggerId, clockNow),
       held: async (triggerId, clockNow) =>
         (await db.get<{ key: string }>(
           `SELECT f.key FROM trigger_firings f WHERE f.trigger_id = ? AND ${holdsRoom("f")} ORDER BY f.at DESC, f.${d.firingOrder} DESC LIMIT 1`, triggerId, clockNow,
@@ -1971,9 +1999,10 @@ class SqliteStore implements Store, LeaseStore {
     const startFiring = async (tx: Tx, firing: FiringStart, runId: string, at: number): Promise<void> => {
       const { triggerId, key } = firing;
       await d.lockRow(tx, "triggers", "id", triggerId);
-      if (!(await startRecordedFiring(tx, firing, runId, at, { kind: "host", admittedAt: firing.admittedAt ?? at }))) {
-        throw new FiringMoved(triggerId, key);
-      }
+      const admittedAt = firing.admittedAt ?? at;
+      // The clock is read again once the lock is held: `at` is from before the wait for it.
+      const refusal = await startRefusal(tx, firing, admittedAt, now());
+      if (refusal || !(await startRecordedFiring(tx, firing, runId, at, { kind: "host", admittedAt }))) throw new FiringMoved(triggerId, key, refusal);
       const trigger = await tx.get<{ last_run_id: string | null }>("SELECT last_run_id FROM triggers WHERE id = ?", triggerId);
       // Run ids are UUIDv7s, sorted by when the run started: an older run never takes a later one's place (settle).
       const last = trigger?.last_run_id && trigger.last_run_id > runId ? trigger.last_run_id : runId;
@@ -3876,6 +3905,10 @@ class SqliteStore implements Store, LeaseStore {
           await d.lockKey(tx, SIGN_IN_HANDED_LOCK);
           const holder = held.hash !== undefined ? await handedHolderIn(tx, held.hash) : held.heldUnreadable ? await handedAnyIn(tx) : undefined;
           if (holder) throw new SignInHandedTo(holder.id);
+          // None is running: one that left running within the vendor's settle window still refuses it, the write-back of
+          // what it saved in flight.
+          const left = held.hash !== undefined && held.settleMs ? await handedHolderIn(tx, held.hash, { settleMs: held.settleMs, now: clock() }) : undefined;
+          if (left) throw new SignInHandedTo(left.id, true);
           const live = await tx.get<SignInRecord>(`SELECT ${SIGN_IN_COLUMNS} FROM sign_ins WHERE agent_id = ? AND provider = ?`, agentId, provider);
           if (!live) throw new SignInMissing(agentId, provider);
           const at = now();

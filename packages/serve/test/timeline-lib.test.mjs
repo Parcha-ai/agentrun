@@ -399,8 +399,8 @@ test("a message after a tool round that ends the turn is the person's next messa
   ]);
   assert.deepEqual(
     rows.filter((r) => r.kind === "user_message").map((r) => r.summary),
-    ["You: Pick a region", "You: EU", "You (steer): Use pnpm", "You (steer): Yes", "You: Paris, Monday"],
-    "a round that only partly ends the turn goes on, so what comes in it steers; one whose tools all end it does not",
+    ["You: Pick a region", "You: EU", "You (steer): Use pnpm", "You: Yes", "You: Paris, Monday"],
+    "a round that asked the person ends the turn, whatever calls stood beside the question; one that did not goes on, so what comes in it steers",
   );
 });
 

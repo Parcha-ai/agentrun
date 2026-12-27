@@ -172,7 +172,7 @@ import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { acknowledgeProjects } from "./source-sync/checkpoint-gate.js";
 import { LocalSources } from "./source-sync/local.js";
 import { beginSourceIO } from "./source-sync/io.js";
-import { createLister, listerTimesOf } from "./run-listing.js";
+import { createLister, listerTimesOf, listingKeepOf } from "./run-listing.js";
 import { heldWaitRereadMsOf } from "./held-waits.js";
 import { createRunChangeFeed } from "./jobs/run-change-feed.js";
 import { createRunNotices } from "./jobs/run-notices.js";
@@ -1187,6 +1187,10 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  OP_SERVICE_ACCOUNT_TOKEN. The capabilities route answers it against the live runners' builds (runner/presence.ts
        *  runOnePasswordKnown), as run_tool_denies. */
       run_onepassword: true as boolean,
+      /** A message takes an empty `mcp_auth` (`{}`) and an empty `onepassword_token` (`""`) as none of that set
+       *  (emptyrunsecrets/1, routes/run-launch-secrets.ts messageSeal). Both together, on every profile, whatever runner
+       *  is there: the launch it leaves is one a run handed none has. */
+      empty_run_secrets: true,
       /** POST /agents/{agent_id}/runs and POST /runs take `tool_settings` (runtooldenies/1, run-tool-settings.ts): a deny
        *  per settings key for that run alone, read as if its definition denied each (an on-by-default tool it names is left
        *  out, with why; its gate refuses a named one's calls). The stored definition is never changed. The capabilities
@@ -1943,6 +1947,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ...(options.listerIdleMs !== undefined ? { idleMs: options.listerIdleMs } : {}),
     minMs: checked.listerTimes.minMs,
     passMs: checked.listerTimes.passMs,
+    keepOf: (run, deps) => listingKeepOf(store, run, deps),
   });
   /** Whether the offers held now were made from `inputs` (offersInputs). */
   const offersMadeFrom = (inputs: readonly (string | undefined)[]): boolean => offersFrom !== undefined && sameInputs(inputs, offersFrom);
@@ -2826,7 +2831,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     };
     sourcesBy.set(from.store, noted);
     return noted;
-  });
+  }, (line) => log?.(line));
   const runReadDepsFor = (origin: string, from?: ReadSources): ViewDeps => ({ ...viewDepsFor(origin, from), recordings: (from ?? readSources).recordings, artifactFile: (from ?? readSources).artifactFile });
   const ownOriginOf = (): string => options.publicUrl ?? url;
   // The run read routes (a run's files, its browser state, its workflow graph) over the one store (run-reads-over-store):

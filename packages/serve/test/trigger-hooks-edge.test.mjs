@@ -4,14 +4,14 @@
 // run already took is not sent again after a restart, nor does it open the run.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { ROUTES } from "../dist/server.js";
-import { call, follow, runDir, scratch, serve, withEnv } from "./support.mjs";
-import { RUN_EXEC, firings, made } from "./trigger-support.mjs";
+import { call, follow, launchOf, scratch, serve, withEnv } from "./support.mjs";
+import { firings, made } from "./trigger-support.mjs";
 
 const { Webhook } = createRequire(import.meta.url)("standardwebhooks");
 const SEAL = { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") };
@@ -126,7 +126,7 @@ test("malformed, duplicated or oversized webhook headers, a webhook-id past 255 
   assert.deepEqual((await api("GET", `/triggers/${id}/firings`)).body.firings, [], "none fired");
 });
 
-test("the signature covers the exact bytes: a body serialised again differently fails; the content type is not trusted; a signed body that is no JSON fires with its raw text as the payload; the 401's log line holds no signature, secret or body", { timeout: 120_000, skip: RUN_EXEC }, async (t) => {
+test("the signature covers the exact bytes: a body serialised again differently fails; the content type is not trusted; a signed body that is no JSON fires with its raw text as the payload; the 401's log line holds no signature, secret or body", { timeout: 120_000 }, async (t) => {
   withEnv(t, SEAL);
   const lines = [];
   const { api, baseUrl, data } = await serve(t, { log: (line) => lines.push(line) });
@@ -148,7 +148,7 @@ test("the signature covers the exact bytes: a body serialised again differently 
     assert.equal(answer.status, 202, `${type}: ${answer.text}`);
     const [firing] = await firings(api, id, n + 1);
     assert.equal(firing.status, "started", `${type}: ${JSON.stringify(firing)}`);
-    const { content } = JSON.parse(await readFile(join(runDir(data, firing.run_id), "serve.json"), "utf8")).input;
+    const { content } = launchOf(data, firing.run_id).input;
     assert.ok(content.includes(`<trigger-payload source="webhook" scheme="standard" untrusted>\n${text}\n</trigger-payload>`), content);
     await follow(api, firing.run_id, ["completed"]);
   }

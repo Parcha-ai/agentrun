@@ -321,6 +321,22 @@ function exited(pid: number): boolean {
   }
 }
 
+/** PF_EXITING, in the flags /proc/<pid>/stat shows (field 9). */
+const PF_EXITING = 0x4;
+
+/** Whether `pid` is a process of one thread on its way out, or gone: the kernel marks it so before it takes its
+ *  memory, from when its files can't be read, and closes them only then. No code of its program runs from that mark on,
+ *  and nothing clears it. A live process that hides its files doesn't carry it. */
+function exiting(pid: number): boolean {
+  try {
+    const text = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const fields = text.slice(text.lastIndexOf(")") + 2).split(" ");
+    return (Number(fields[9 - 3]) & PF_EXITING) !== 0 && fields[20 - 3] === "1";
+  } catch {
+    return true;
+  }
+}
+
 /** The most a walk of /proc reads before it lets the event loop run, in milliseconds. Each read is a short system call,
  *  but a host of a thousand processes of the user, each with dozens of open files, takes over a second to walk: the
  *  proxy's host (a terminal pane's pty host among them) shares the loop, and runs between slices. */
@@ -719,6 +735,9 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
     shortSettle.set(child.pid, child.start);
     return true;
   };
+  /** The children read holding the socket while they still ran the pin's program, or in the middle of their exec, every
+   *  copy they held close-on-exec: whatever such a child runs next doesn't have the socket. By pid, with the start time. */
+  const closing = new Map<number, string>();
   const readExec = (pid: number, parent: number): boolean => {
     const probe = execProbe(pid, parent, `socket:[${inode}]`);
     const check = childChecks.get(pid)!;
@@ -730,9 +749,9 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
   };
   /** Whether every holder in `found` that is no pin is a live pin's own child that still runs the pin's own program (not
    *  exec'd yet: only the pin's code has run in it), is in the middle of its exec (midExec), or has let go of the socket
-   *  since, or is gone. A child that runs another program and still holds the socket kept it across exec: it is refused
-   *  at once, even if it lets go later. One that runs another program and holds it no more exec'd after the scan read
-   *  it, and its exec closed it. */
+   *  since, or is gone, or was to close it at its exec (closing) and is on its way out (exiting). A child that runs
+   *  another program and still holds the socket kept it across exec: it is refused at once, even if it lets go later. One
+   *  that runs another program and holds it no more exec'd after the scan read it, and its exec closed it. */
   const settleLimit = async (found: number[]): Promise<number> => {
     let limit = SETTLE_MS.length;
     for (const pid of found) {
@@ -756,7 +775,7 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
         // socket, and closed it. It is read again, as it is now.
         holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
       }
-      if (holds === null || (holds === undefined && exited(pid))) continue;
+      if (holds === null || (holds === undefined && (exited(pid) || (closing.get(pid) === stat.start && exiting(pid))))) continue;
       if (holds !== false) return 0;
     }
     return limit;
@@ -770,8 +789,18 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
     if (!stat || live.some((own) => samePin(own, { pid, start: stat.start }))) return false;
     const parent = live.find((own) => own.pid === stat.ppid);
     if (!parent) return false;
-    if (canSettle({ pid, start: stat.start }, parent, imageNow(pid), imageNow(stat.ppid))) return false;
-    if (readExec(pid, parent.pid)) return false;
+    closing.delete(pid);
+    const runsPins = () => canSettle({ pid, start: stat.start }, parent, imageNow(pid), imageNow(stat.ppid));
+    if (runsPins()) {
+      // Its program is read again after the marks are: they are the marks of a process that hadn't exec'd.
+      const { cloexec } = execProbe(pid, parent.pid, `socket:[${inode}]`);
+      if (cloexec.length > 0 && cloexec.every(Boolean) && runsPins()) closing.set(pid, stat.start);
+      return false;
+    }
+    if (readExec(pid, parent.pid)) {
+      closing.set(pid, stat.start);
+      return false;
+    }
     // Its exec may have closed the socket since it was read: only one that holds it still kept it.
     const kept = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`) === true;
     childChecks.get(pid)!.kept = kept;

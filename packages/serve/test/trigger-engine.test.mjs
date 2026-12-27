@@ -9,7 +9,8 @@ import { Cron } from "croner";
 import { ApiError } from "../dist/errors.js";
 import { sealedSettingsOverStore } from "../dist/sealed-settings-store.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { FiringMoved, StoreLaunchMissing } from "../dist/store/store.js";
+import { withHeldFiles } from "../dist/runs-over-store.js";
+import { FiringMoved, StoreConstraint, StoreLaunchMissing } from "../dist/store/store.js";
 import { BEHIND_OPENER, conversationState, firingKey, Triggers } from "../dist/triggers.js";
 import { storeOn } from "./store-helpers.mjs";
 import { fakeClock } from "./trigger-support.mjs";
@@ -1051,6 +1052,186 @@ function countedReads(on) {
   };
   return { looked, deps: { ...reads, runOf } };
 }
+
+/** Two servers (engines) on one store, over one launch hook host: `later(ms)` moves the store's clock and the second
+ *  server's, never the first's, whose start is the one held. `took` answers the host's POST `n` with no run. */
+async function twoServers(t, trigger) {
+  const on = await shared(t, "2026-06-01T00:00:00Z");
+  const host = await heldHost(t);
+  const deps = { launchHook: host.launchHook, ...storeReads(on) };
+  const one = await engine(t, deps, { on });
+  const two = await engine(t, deps, { on });
+  const { store } = on;
+  const { id } = await one.triggers.create({ ...hookBody, ...trigger });
+  const sent = async (event) => {
+    const n = host.open.length;
+    await one.triggers.receive(id, event, "{}");
+    const key = firingKey("webhook", id, event);
+    await until(() => host.open.length === n + 1, `the host has ${event}'s POST`);
+    host.open[n].writeHead(200).end();
+    await until(async () => (await store.triggers.firing(id, key)).status === "sent", `${event}'s host took it with no run`);
+    return key;
+  };
+  const due = (event) => timedOut(one.triggers, store, host, id, event);
+  const start = (server, key, runId, write = hostRun(store, key, runId)) => server.triggers.handedStart({ trigger_id: id, firing_id: key }, "a", write);
+  const later = (ms) => two.clock.to(new Date(two.clock.now() + ms).toISOString());
+  const refusedWith = (start) => start.then((ran) => assert.fail(`started ${JSON.stringify(ran)}`), (error) => (notDue(/./)(error), error.message));
+  return { on, host, store, one, two, id, sent, due, start, later, refusedWith };
+}
+
+/** Nothing of a refused start of `key` is in the store: no run, launch, claim or origin, and the firing as it was. */
+async function nothingLeft({ on, store, id }, key, runId, before) {
+  assert.equal(await store.runs.get(runId), undefined, "no run");
+  await assert.rejects(store.runs.launch(runId), StoreLaunchMissing, "no launch");
+  assert.ok(!(await store.runs.claimable()).includes(runId), "no run for a server to claim");
+  assert.equal(await store.claim(runId, "runner-1"), null, "no claim");
+  const probe = { key: "probe", holder: "probe", kind: "drive" };
+  await until(async () => {
+    const holds = await store.triggers.hold(id, probe, { now: 0, until: 1 });
+    await store.triggers.letGo(id, probe);
+    return !holds.some((hold) => hold.key === key);
+  }, "the start's own hold on its firing is let go");
+  assert.equal(await on.store.runOfOrigin(key), undefined, "no run under the firing's key");
+  assert.deepEqual(await store.triggers.firing(id, key), before, "the firing is as it was");
+}
+
+for (const atStartBy of [false, true]) test(`two servers, max_active_runs 1: a host start that lands after its firing's start_by${atStartBy ? ", pushed out as it began," : ""} is refused as late once the other server started another firing in its place, and leaves nothing`, async (t) => {
+  const s = await twoServers(t, { max_active_runs: 1 });
+  const b = await s.due("evt-b");
+  const a = await s.sent("evt-a");
+  const before = await s.store.triggers.firing(s.id, a);
+  const window = before.startBy - s.one.clock.now();
+  if (atStartBy) {
+    s.one.clock.to(new Date(before.startBy).toISOString());
+    s.later(window);
+  }
+  const slow = heldStart(s.one.triggers, s.store, s.id, a, "run-a");
+  await until(() => slow.entered, "a's start is writing its run");
+  s.later(atStartBy ? 60_001 : window + 1);
+  assert.deepEqual(await s.start(s.two, b, "run-b"), { run_id: "run-b", replayed: false }, "a's place is free past its start_by");
+  slow.writing.resolve();
+  const words = await s.refusedWith(slow.done);
+  await nothingLeft(s, a, "run-a", before);
+  assert.equal(words, await s.refusedWith(s.start(s.two, a, "run-a")), "the early check's own words");
+  assert.match(words, new RegExp(`start_by ${new Date(before.startBy).toISOString()}`));
+  assert.deepEqual((await s.store.triggers.roomTaken(s.id, s.two.clock.now())).map((one) => one.id), ["run-b"], "one run: the trigger's one place");
+});
+
+test("two servers, max_active_runs 1: a due firing's host start that lands after the other server's start took the room is refused in the early check's words, and leaves nothing", async (t) => {
+  const s = await twoServers(t, { max_active_runs: 1 });
+  const b = await s.due("evt-b");
+  const a = await s.due("evt-a");
+  const before = await s.store.triggers.firing(s.id, b);
+  const slow = heldStart(s.one.triggers, s.store, s.id, b, "run-b");
+  await until(() => slow.entered, "b's start is writing its run");
+  await assert.rejects(s.start(s.two, a, "run-a"), notDue(/max_active_runs 1/), "b's hold stands");
+  s.later(121_000);
+  assert.deepEqual(await s.start(s.two, a, "run-a"), { run_id: "run-a", replayed: false }, "b's hold ran out");
+  slow.writing.resolve();
+  const words = await s.refusedWith(slow.done);
+  await nothingLeft(s, b, "run-b", before);
+  assert.equal(words, await s.refusedWith(s.start(s.two, b, "run-b")), "the early check's own words");
+  assert.deepEqual((await s.store.triggers.roomTaken(s.id, s.two.clock.now())).map((one) => one.id), ["run-a"]);
+});
+
+test("two servers, max_active_runs 1: a due firing's host start that lands while the other server is handing another firing over in its place is refused, and leaves nothing", async (t) => {
+  const s = await twoServers(t, { max_active_runs: 1 });
+  const b = await s.due("evt-b");
+  const before = await s.store.triggers.firing(s.id, b);
+  const slow = heldStart(s.one.triggers, s.store, s.id, b, "run-b");
+  await until(() => slow.entered, "b's start is writing its run");
+  s.later(121_000);
+  await s.two.triggers.receive(s.id, "evt-c", "{}");
+  await until(() => s.host.open.length === 2, "the host has c's POST from the second server");
+  slow.writing.resolve();
+  assert.match(await s.refusedWith(slow.done), /1 of this trigger's runs have not ended \(max_active_runs 1\)/);
+  await nothingLeft(s, b, "run-b", before);
+});
+
+test("two servers, max_active_runs 1, both writing a start: the one that lands first has the room, and the other is refused", async (t) => {
+  const s = await twoServers(t, { max_active_runs: 1 });
+  const b = await s.due("evt-b");
+  const a = await s.due("evt-a");
+  const first = heldStart(s.one.triggers, s.store, s.id, b, "run-b");
+  await until(() => first.entered, "b's start is writing its run");
+  s.later(121_000);
+  const second = heldStart(s.two.triggers, s.store, s.id, a, "run-a");
+  await until(() => second.entered, "a's start is writing its run");
+  first.writing.resolve();
+  assert.deepEqual(await first.done, { run_id: "run-b", replayed: false });
+  second.writing.resolve();
+  assert.match(await s.refusedWith(second.done), /max_active_runs 1/);
+  assert.equal(await s.store.runs.get("run-a"), undefined);
+});
+
+test("a host start refused as it lands undoes what was prepared for its run: its project's placement is undone, and its hold settled", async (t) => {
+  const s = await twoServers(t, { max_active_runs: 1 });
+  const b = await s.due("evt-b");
+  const a = await s.due("evt-a");
+  const hex = (c) => c.repeat(64);
+  const revision = { id: "rev-a", kind: "agentic", body: { sourceSync: { id: hex("c"), snapshot: hex("a"), project: hex("b"), configuration: hex("d") } } };
+  const kept = { computers: 0, holds: 0 };
+  const project = {
+    hold: async () => (kept.holds++, { settled: async () => void kept.holds-- }),
+    place: async ({ launch }) => {
+      kept.computers++;
+      return { launch: { ...launch, sourceProject: { version: 1, sourceId: hex("c"), digest: hex("b"), receipt: hex("e"), baselineRevision: "rev-a" } }, admitted: async () => {}, undo: async () => void kept.computers-- };
+    },
+  };
+  const writing = held();
+  let prepared = false;
+  const slow = s.start(s.one, b, "run-b", async (handed) => {
+    await withHeldFiles(s.store, { project }, "run-b", "a", revision, { input: {} }, async () => {
+      prepared = true;
+      await writing.promise;
+      await hostRun(s.store, b, "run-b")(handed);
+      return s.store.runs.get("run-b");
+    });
+    return { run_id: "run-b" };
+  });
+  await until(() => prepared, "b's run is prepared, and its write held");
+  assert.deepEqual(kept, { computers: 1, holds: 1 });
+  s.later(121_000);
+  await s.start(s.two, a, "run-a");
+  writing.resolve();
+  await s.refusedWith(slow);
+  assert.deepEqual(kept, { computers: 0, holds: 0 });
+});
+
+test("two servers: a retry of a host start already made answers the same run on either, past its start_by and with the room full", async (t) => {
+  const s = await twoServers(t, { max_active_runs: 1 });
+  const a = await s.sent("evt-a");
+  assert.deepEqual(await s.start(s.one, a, "run-a"), { run_id: "run-a", replayed: false });
+  s.later(3_600_000);
+  for (const server of [s.one, s.two]) assert.deepEqual(await s.start(server, a, "run-again", async () => assert.fail("no second write")), { run_id: "run-a", replayed: true });
+  await assert.rejects(s.store.runs.create({ id: "run-again", agentId: "a", revisionId: "rev-a", origin: { key: a }, firing: { triggerId: s.id, key: a } }), StoreConstraint, "the write names the key taken, which startRun answers with its run");
+});
+
+test("two servers, max_active_runs 1: a slow host start whose place nobody took still starts, its hold or its start_by past", async (t) => {
+  for (const kind of ["due", "sent"]) await t.test(kind, async (t) => {
+    const s = await twoServers(t, { max_active_runs: 1 });
+    const a = await s[kind]("evt-a");
+    const slow = heldStart(s.one.triggers, s.store, s.id, a, "run-a");
+    await until(() => slow.entered, "a's start is writing its run");
+    s.later(3_600_000);
+    slow.writing.resolve();
+    assert.deepEqual(await slow.done, { run_id: "run-a", replayed: false });
+  });
+});
+
+test("two servers, no max_active_runs: a slow host start is not refused as it lands, another run of its trigger in progress", async (t) => {
+  for (const kind of ["due", "sent"]) await t.test(kind, async (t) => {
+    const s = await twoServers(t, {});
+    const a = await s[kind]("evt-a");
+    const slow = heldStart(s.one.triggers, s.store, s.id, a, "run-a");
+    await until(() => slow.entered, "a's start is writing its run");
+    s.later(3_600_000);
+    await s.store.triggers.record(s.id, [{ key: "fir-other", by: "webhook", nominalAt: s.two.clock.now(), status: "due" }]);
+    await s.store.runs.create({ id: "run-other", agentId: "a", revisionId: "rev-a", origin: { key: "fir-other" }, firing: { triggerId: s.id, key: "fir-other" } });
+    slow.writing.resolve();
+    assert.deepEqual(await slow.done, { run_id: "run-a", replayed: false });
+  });
+});
 
 test("two host starts of one firing at once start one run: the second waits on the first's and answers it, replayed, with no start of its own", async (t) => {
   const on = await shared(t, "2026-06-01T00:00:00Z");

@@ -40,7 +40,7 @@ test("the machine's proxy stops a request at the bound the host gives it: the CL
     },
   } });
   const handler = gatewayHandler({ routes: [], models: { model: 'claude-main' }, credential: () => 'provider-secret', target: 'https://provider.invalid' });
-  const machine = await acquire({ ctx: { runId: 'r-stall', halt: (error) => halted.push(error.message) }, model: handler });
+  const machine = await acquire({ ctx: { runId: 'r-stall', signal: new AbortController().signal, halt: (error) => halted.push(error.message) }, model: handler });
   t.after(() => machine.close());
   const res = await fetch(`${machine.modelUrl}/v1/messages?beta=true`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${machine.modelKey}` }, body: JSON.stringify({ model: 'claude-main', max_tokens: 64, stream: true, thinking: { type: 'adaptive' }, messages: [{ role: 'user', content: 'hi' }] }) });
   assert.equal(res.status, 200);

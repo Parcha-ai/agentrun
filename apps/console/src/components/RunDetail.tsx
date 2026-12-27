@@ -186,7 +186,9 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   // A tool call waiting on the owner's approval takes the question's place: an earlier question, answered, may still be
   // the newest waiting row, and is no question now.
   const approval = approvalOf(run);
-  const waiting = approval || ask ? null : pendingQuestion(run.status, run.state, rows);
+  const asked = approval || ask ? null : pendingQuestion(run.status, run.state, rows);
+  // Every question of the answer that asked, as the run read says them: the newest row holds the last one alone.
+  const waiting = asked && run.pending?.kind === "question" ? { ...asked, text: run.pending.question } : asked;
   // The approval's timeline row, which follows the call's result: its step points to the card above.
   const approvalRow = approval ? rows.findLast((r) => r.kind === APPROVAL_ROW && r.tool_use_id === approval.call_id) : undefined;
   // A refused answer, in words. The run is read again after it, and when another answer, a stop or a cancel came first

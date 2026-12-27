@@ -23,7 +23,7 @@ export type PoolOptions<Value> = {
   answer: (reply: { id: number }) => PoolAnswer<Value>;
   /** The worker's heap limits, when it has any: past them it fails and refuses the job it held. */
   resourceLimits?: ResourceLimits;
-  /** What runs the pool's file when it is no thread of this process: a process of its own (row-cut-pool.ts). One that
+  /** What runs the pool's file when it is no thread of this process: a process of its own (worker-apart.ts). One that
    *  throws refuses the job. */
   make?: (url: URL, job: object) => PoolWorker;
   /** Each job gets a worker of its own, let go when the job is settled: one made to the job's measure (make). */

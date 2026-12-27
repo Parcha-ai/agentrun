@@ -444,16 +444,20 @@ function unsupported(bytes) {
 /** A server restarting (or a gateway in front of it) answers 503 with `details.reason` `server_unavailable` until it is
  *  back, which can take a minute or more: a GET, or a request with an Idempotency-Key, is sent again for up to
  *  RESTART_BUDGET_MS from the first such answer, each wait the backoff capped at RESTART_STEP_MS and never under the
- *  server's own (its Retry-After, or its error's retry_after_ms). A write with no key is sent once. */
+ *  server's own (its Retry-After, or its error's retry_after_ms). A read the server was too busy for (RESTART_REASONS)
+ *  is waited out the same way. A write with no key is sent once. */
 const RESTART_BUDGET_MS = 120_000;
 const RESTART_STEP_MS = 5_000;
+/** The `details.reason`s waited out, each with the one status the server gives it: a restart, and the three a read is
+ *  turned away with, nothing read, while too many are under way or the server is behind. */
+const RESTART_REASONS = new Map([["server_unavailable", 503], ["loop_behind", 503], ["server_busy", 503], ["caller_busy", 429]]);
 
 /** One request: `{ response, bytes }`, `{ code, status, resent }` once it was refused (its error on stderr; `resent` when
  *  it had been sent again after a restart's or a gateway's 5xx, so an earlier try may have been taken), or `{ late: true }` once
- *  `signal`, when given, ended it first. A server restarting is waited out as RESTART_BUDGET_MS says, nothing printed
- *  until its last answer. With `retryable`, a refusal to send again (retryAfterOf) is
- *  `{ retryAfterMs, response, bytes }` instead, nothing printed: the caller sends it again or refuses it (its own rule,
- *  the restart's too); and a request that got no answer (a connection refused or closed before it) is
+ *  `signal`, when given, ended it first. A server restarting, or too busy for a read, is waited out as
+ *  RESTART_BUDGET_MS says, nothing printed until its last answer. With `retryable`, a refusal to send again
+ *  (retryAfterOf) is `{ retryAfterMs, response, bytes }` instead, nothing printed: the caller sends it again or refuses
+ *  it (its own rule, the restart's too); and a request that got no answer (a connection refused or closed before it) is
  *  `{ dropped: error }`, not exit 3. */
 async function request(client, { method, path, headers, body, type, signal, retryable }) {
   const sent = new Headers(headers);
@@ -468,12 +472,12 @@ async function request(client, { method, path, headers, body, type, signal, retr
       const edge = edgeError(response, answered);
       const bytes = edge ?? answered;
       // A gateway's 5xx is waited out as a restart is only by a request with a key (a start's): it may have been taken.
-      if (restartable && ((response.status === 503 && jsonOf(bytes)?.value?.error?.details?.reason === "server_unavailable") || (edge && sent.has(IDEMPOTENCY_KEY)))) {
+      if (restartable && (RESTART_REASONS.get(jsonOf(bytes)?.value?.error?.details?.reason) === response.status || (edge && sent.has(IDEMPOTENCY_KEY)))) {
         since ??= Date.now();
         const wait = Math.max(retryAfterHeader(response), namedWaitOf(bytes), Math.min(RESTART_STEP_MS, backoff(++restarts)));
         if (Date.now() + wait - since <= RESTART_BUDGET_MS) {
           await pauseOrAbort(wait, signal);
-          // A wait in a suspended process ends late: past the budget, this 503 is the answer.
+          // A wait in a suspended process ends late: past the budget, this refusal is the answer.
           if (Date.now() - since <= RESTART_BUDGET_MS) continue;
         }
       }

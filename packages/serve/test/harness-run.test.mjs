@@ -615,6 +615,30 @@ test("pi: after a stopped turn's commentary and a follow-up answered with nothin
   assert.equal(await answer(two.api, runId), "", "and on the next server, read from the run's store");
 });
 
+test("pi: a follow-up whose answer stops at its length is the run's answer, never the earlier turn's, on this server and the next", { timeout: 120_000 }, async (t) => {
+  const CUT = "The follow-up's answer, cut at its length";
+  const data = join(await scratch(t), "agents");
+  const one = await serve(t, { data });
+  const { api } = one;
+  assert.equal((await api("POST", "/agents", agent("cut-follow-up"))).status, 201);
+  const run = await api("POST", "/agents/cut-follow-up/runs", { input: { content: "Stop the follow-up at its length." } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const runId = run.body.run_id;
+  await follow(api, runId, ["completed"], { deadlineMs: 55_000 });
+  assert.equal(await answer(api, runId), "On Stop the follow-up at its length.: done.", "the first turn's answer");
+  assert.equal((await api("POST", `/runs/${runId}/messages`, { content: "Go on." })).status, 202);
+  await follow(api, runId, ["completed"], { deadlineMs: 55_000 });
+  // The run goes on from a cut answer twice by itself, and this model cuts each: its answer is the three pieces.
+  const read = async (from) => {
+    const { status, result } = (await from("GET", `/runs/${runId}`)).body;
+    return [status, result?.final_answer, result?.cut?.reason];
+  };
+  assert.deepEqual(await read(api), ["completed", CUT.repeat(3), "output_limit"]);
+  await one.stop();
+  const two = await serve(t, { data });
+  assert.deepEqual(await read(two.api), ["completed", CUT.repeat(3), "output_limit"], "and on the next server, read from the run's store");
+});
+
 test("a write that names its file by an absolute path in the workspace reads by its name there (hello.md) in the tool rows and the Saved row; a path outside the run's directory stays as given; the call's arguments are kept", { timeout: 60_000 }, async (t) => {
   const { api, data } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS) });
   const runId = await started(api, "absolute", "Write by the absolute path.", "claude-agent", ["write"]);
@@ -671,6 +695,24 @@ test("a capped run with a request cut by a crash goes on: on a model listed at $
   assert.deepEqual(turns.map((entry) => entry.data.cut === true), [false, true, false], `the cut one booked as cut, once: ${JSON.stringify(turns.map((entry) => entry.data))}`);
   const cut = turns.find((entry) => entry.data.cut === true).data;
   assert.deepEqual([cut.usd, cut.bookedUsd, cut.free], [0, 0, true], `booked a known $0: ${JSON.stringify(cut)}`);
+});
+
+test("codex: a run whose runner dies after its answer was saved, its turn still open, completes with that answer, shown once, on the next runner", { timeout: 90_000 }, async (t) => {
+  const { api, crashRunner } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), runnerTiming: CRASHABLE });
+  const dir = await scratch(t);
+  const [go, signal] = [join(dir, "go"), join(dir, "holding")];
+  const runId = await started(api, "saved-answer", `Answer, then hold until ${go} (signal ${signal}), then end showing nothing.`, "codex");
+  const said = (rows) => rows.filter((r) => r.text === "Saved answer.").length;
+  for (let i = 0; !(existsSync(signal) && said((await api("GET", `/runs/${runId}/timeline`)).body.rows)); i++) {
+    assert.ok(i < 300, "the answer's row is in and the turn holds");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  await crashRunner();
+  await writeFile(go, "");
+  const { rows } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 55_000 });
+  const ended = (await api("GET", `/runs/${runId}`)).body;
+  assert.deepEqual([ended.status, ended.result?.final_answer], ["completed", "Saved answer."], JSON.stringify(ended.error));
+  assert.equal(said(rows), 1, JSON.stringify(rows.map((r) => [r.kind, r.summary])));
 });
 
 test("a run rejects unsupported explicit effort and forwards a supported override unchanged", async (t) => {

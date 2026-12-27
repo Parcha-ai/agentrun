@@ -7,7 +7,7 @@ import { ApiError } from "../errors.js";
 import { observationOf } from "../factory-activity.js";
 import { factoryRunsPage } from "../factory-runs.js";
 import type { Lister } from "../run-listing.js";
-import type { ListedFilter, Store } from "../store/store.js";
+import type { ListedFilter, RunRow, Store } from "../store/store.js";
 import { builtOfNow, keptFactory, listedItem, liveOf, type ViewDeps } from "../store-view.js";
 import { archivedParam, nextCursor, pageOf } from "../http-list-params.js";
 import { labelFilter } from "../run-labels.js";
@@ -77,7 +77,7 @@ const LIST_BUILD_MS = 5_000;
 interface RunListDeps {
   readonly store: Store;
   readonly ctx: Context;
-  readonly lister: Pick<Lister, "build">;
+  readonly lister: Pick<Lister, "build" | "recent">;
   viewDepsFor(origin: string): ViewDeps;
   serverSecrets(): string[];
   /** A run's cut (run-cut.ts runCutValues), which the names in its spend are cut by. */
@@ -134,11 +134,16 @@ export function runListRoutes({
     // journals. An audit's shadow run is no row of the list (learn/audit.ts): it is read by id, and its cost is its served
     // run's. A run's archive is its own or its agent's.
     const where = { ...(filter.agent !== undefined ? { agentId: filter.agent } : {}), ...(filter.revision !== undefined ? { revisionId: filter.revision } : {}), ...(labels ? { labels } : {}), ...only, archived, ...scopeOf() };
-    const listNow = async (runId: string, read: number) => {
+    // A run at work is shown as its last build has it while that is recent (Lister.recent), so its own writes never have it
+    // built over and over; any other is built until its write lands.
+    const listNow = async (row: RunRow, read: number) => {
       for (let mark: number | undefined = read, tries = 1; ; tries++) {
-        const { listing, written } = await lister.build(runId, mark, vd);
+        const { listing, written } = await lister.build(row.id, mark, vd);
         if (!listing || written || tries === LIST_TRIES) return listing;
-        if ((mark = await store.runs.listMark(runId)) === undefined) return listing;
+        const moved = await store.runs.get(row.id);
+        const recent = moved && (await lister.recent(moved, vd));
+        if (recent) return recent;
+        if ((mark = await store.runs.listMark(row.id)) === undefined) return listing;
       }
     };
     const secrets = serverSecrets(), passing = vd.passingSecrets?.() ?? [];
@@ -169,7 +174,8 @@ export function runListRoutes({
           // A row the offset skips is built only when its row may not say its status: an ended or failed run's does.
           if (skipped < offset && listStatus === status && (row.state === "ended" || row.state === "failed")) { skipped++; continue; }
           let kept: typeof listing | undefined = listing;
-          if (listing === null || behind || !builtOfNow(listing, secrets, passing)) {
+          if (listing === null || behind || !builtOfNow(listing, secrets, passing)) kept = await lister.recent(row, vd);
+          if (!kept) {
             // The offset counts matches, so a page cut short before its first one would be given again: it goes on to that.
             if (res.destroyed || (runs.length > 0 && spent())) return { runs, next_cursor: nextCursor(offset + runs.length, Infinity) };
             began ??= clock();
@@ -190,11 +196,12 @@ export function runListRoutes({
       // One cut of other secrets (a secret saved since, or the server's own keys at another start) is built again too: at most the page's `limit` builds, and each writes
       // its listing back, so the next list finds it current.
       let kept: typeof listing | undefined = listing;
-      if (listing === null || behind || !builtOfNow(listing, secrets, passing)) {
+      if (listing === null || behind || !builtOfNow(listing, secrets, passing)) kept = await lister.recent(row, vd);
+      if (!kept) {
         // The offset counts the rows read, listed or not.
         if (res.destroyed || spent()) return { runs, next_cursor: nextCursor(offset + i, Infinity) };
         began ??= clock();
-        kept = await listNow(row.id, listMark);
+        kept = await listNow(row, listMark);
       }
       if (kept) runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, secrets, passing));
     }
