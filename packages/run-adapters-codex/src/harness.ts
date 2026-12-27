@@ -38,7 +38,7 @@ import {
   type TranscriptEntry,
 } from './host/process.js';
 import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SANDBOX_DOC } from './host/sandbox.js';
-import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest } from './app-server.js';
+import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest, within } from './app-server.js';
 import type { AttachLink, AttachPoint } from './attach.js';
 import { threadInstructions } from './catalog.js';
 import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
@@ -1053,7 +1053,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       /** A halted drive's last rollout lines (mirror's `closing`), each step bounded by FINAL_MIRROR_MS: never more than that
        *  holds the stop. Lines it can't keep are said, and left as before (the next drive resumes from what is kept). */
       finalMirror = async () => {
-        const bound = <T>(p: Promise<T>) => Promise.race([p, sleep(FINAL_MIRROR_MS).then(() => { throw new Error(`not within ${FINAL_MIRROR_MS} ms`); })]);
+        const bound = <T>(p: Promise<T>) => within(p, FINAL_MIRROR_MS, (): never => { throw new Error(`not within ${FINAL_MIRROR_MS} ms`); });
         journal.checkpointOnClose({ signal: AbortSignal.timeout(2 * FINAL_MIRROR_MS), deadline: Date.now() + 2 * FINAL_MIRROR_MS });
         try {
           await bound(tail!.sync());
@@ -2217,7 +2217,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // A client that comes from here on waits for the next drive: this app-server answers nothing more.
       if (linked) options.attach?.unlink(linked, ctx.signal);
       child.end();
-      await Promise.race([child.exited, sleep(2000)]);
+      await within(child.exited, 2000, () => undefined);
       if (!ctx.signal.aborted && !machine.signal.aborted) {
         const live = <T>(p: Promise<T>): Promise<T> => Promise.race([p, stopped, lost]);
         await live(synced());
