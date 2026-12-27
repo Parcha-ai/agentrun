@@ -111,7 +111,7 @@ describe("a sleeping run's page", () => {
     expect(t.held.reads).toBe(reads);
   });
   it("a person removes the wake, once it asked", async () => {
-    const deleteTrigger = vi.fn(async () => { t.held.run = run({ wake: null }); return { deleted: true }; });
+    const deleteTrigger = vi.fn(async () => { t.held.run = run(); return { deleted: true }; });
     const t = await open(run({ wake: WAKE }), { deleteTrigger });
     await t.press("Remove wake");
     expect(deleteTrigger).not.toHaveBeenCalled();
@@ -123,7 +123,7 @@ describe("a sleeping run's page", () => {
   });
   it("a wake that is gone already is no error; one that could not be removed says so and stays", async () => {
     let answer = new ClientError(404, "not_found", "No such trigger.");
-    const t = await open(run({ wake: WAKE }), { deleteTrigger: async () => { if (answer.status === 404) t.held.run = run({ wake: null }); throw answer; } });
+    const t = await open(run({ wake: WAKE }), { deleteTrigger: async () => { if (answer.status === 404) t.held.run = run(); throw answer; } });
     answer = new ClientError(403, "forbidden", "Only an editor may remove it.");
     await t.press("Remove wake"); await t.press("Remove");
     expect(t.host.textContent).toContain("Only an editor may remove it.");

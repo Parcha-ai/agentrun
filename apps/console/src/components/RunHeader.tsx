@@ -122,7 +122,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
               <p className="min-w-0 break-words">{sleepWords(wake)}</p>
               {actions.onRemoveWake && <Button size="xs" onClick={() => setToRemove(wake.trigger_id)} disabled={!!actions.busy}>Remove wake</Button>}
               <ConfirmDialog open={toRemove === wake.trigger_id} title="Remove this wake?" confirm="Remove" onConfirm={() => { setToRemove(null); actions.onRemoveWake?.(wake.trigger_id); }} onCancel={() => setToRemove(null)}>
-                The run does not wake by itself for this. You can still write to it.
+                The run won't wake itself for this any more. You can still write to it.
               </ConfirmDialog>
             </div>
           )}
