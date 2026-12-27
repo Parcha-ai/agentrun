@@ -8,11 +8,16 @@
 // A push is no news. It takes back what is not told yet of the commit before it (`moved`).
 // GitHub sends no event when a pull request comes to conflict with its base, and none when every check has passed: a run
 // that needs those sets a time as well, and looks.
+// Behind a launch hook the server has no App: its host takes the events, and hands over those of a pull request the run
+// claimed there (runner/wake-rows.ts), each cut down to the fields read here (handedNews). Who may wake the run is that
+// host's to judge, so nothing here asks again. It hands the failed checks of a commit in one event of its own, `check_runs`.
 // What the run is told is one line of names and links, each of a checked shape: never a title, a comment or any other
 // words of whoever caused the event.
+import { createHash } from "node:crypto";
+import type { InputIssue } from "./errors.js";
 import type { Rule } from "./trigger-accept.js";
 import type { Source } from "./trigger-adapter.js";
-import { isObject, type Json } from "./validate.js";
+import { isObject, type Json, unknownFields } from "./validate.js";
 
 export type WatchedPull = { readonly repository: string; readonly number: number };
 
@@ -31,6 +36,13 @@ const linkIn = (value: unknown, repository: string): string | undefined => {
   const url = typeof value === "string" && value.length <= 500 && /^[\x21-\x7e]+$/.test(value) ? URL.parse(value) : null;
   return url?.protocol === "https:" && url.pathname.toLowerCase().startsWith(`/${repository.toLowerCase()}/`) && !/["<>]/.test(value as string) ? (value as string) : undefined;
 };
+
+/** What the name of a pull request's branch holds when the pull request is run `runId`'s own, for a host that has only the
+ *  name to tell by: made from the run's id, which can't be read back from it. */
+export const branchCode = (runId: string): string => createHash("sha256").update(`pull_request branch\n${runId}`).digest("hex").slice(0, 16);
+
+export const samePull = (one: WatchedPull | undefined, other: WatchedPull): boolean =>
+  one?.number === other.number && one.repository.toLowerCase() === other.repository.toLowerCase();
 
 export function watchedPull(value: unknown): WatchedPull | undefined {
   if (!isObject(value) || Object.keys(value).some((key) => key !== "repository" && key !== "number")) return undefined;
@@ -53,8 +65,9 @@ export function pullSource(pull: WatchedPull): Source {
  *  `closed`: nothing follows it; `moved`: a push, its new head. */
 export type PullNews = { readonly line: string; readonly head?: string; readonly closed?: true } | { readonly moved: string };
 
-/** What `event` with the signed body `doc` says of `pull`, or undefined for nothing. `app`: the slug of this server's App. */
-export function pullNews(pull: WatchedPull, event: string | undefined, doc: unknown, app: string | undefined): PullNews | undefined {
+/** What `event` with the signed body `doc` says of `pull`, or undefined for nothing. `app`: the slug of this server's App;
+ *  `judged`: whose review it is was judged before it came here. */
+export function pullNews(pull: WatchedPull, event: string | undefined, doc: unknown, app: string | undefined, judged = false): PullNews | undefined {
   const repository = at(doc, "repository", "full_name");
   if (typeof repository !== "string" || repository.toLowerCase() !== pull.repository.toLowerCase()) return undefined;
   const action = at(doc, "action");
@@ -79,8 +92,71 @@ export function pullNews(pull: WatchedPull, event: string | undefined, doc: unkn
     const said = REVIEWS[String(at(doc, "review", "state")).toLowerCase()];
     if (typeof login !== "string" || !LOGIN.test(login) || !said) return undefined;
     const bot = at(doc, "review", "user", "type") === "Bot";
-    if (bot ? app !== undefined && login.toLowerCase() === `${app.toLowerCase()}[bot]` : !TRUSTED.includes(String(at(doc, "review", "author_association")))) return undefined;
+    if (!judged && (bot ? app !== undefined && login.toLowerCase() === `${app.toLowerCase()}[bot]` : !TRUSTED.includes(String(at(doc, "review", "author_association"))))) return undefined;
     return { line: `A review: ${login} ${said}: ${linkIn(at(doc, "review", "html_url"), repository) ?? page}` };
   }
   return undefined;
+}
+
+/** What a wake's firing keeps of `news`: its line, and what the trigger engine reads of it. */
+export const newsTold = (news: PullNews): [text: string, attrs: Record<string, string>] =>
+  "moved" in news ? ["", { moved: news.moved }] : [news.line, { ...(news.head ? { head: news.head } : {}), ...(news.closed ? { closed: "true" } : {}) }];
+
+/** The most failed checks one line names. */
+const CHECKS_NAMED = 10;
+/** The most a host hands over in one `check_runs` event, and the longest key of an event. */
+export const CHECKS_HANDED = 100;
+export const HANDED_KEY_MAX = 200;
+const HANDED: Readonly<Record<string, readonly string[]>> = { pull_request_review: ["submitted"], check_runs: ["completed"], pull_request: ["closed", "synchronize"] };
+
+/** One event a launch hook's host hands over (POST /runs/{run_id}/pull-request-events). `pull`: as the run's wake names it. */
+export type HandedEvent = { readonly key: string; readonly pull: WatchedPull; readonly event: string; readonly doc: Json };
+
+/** `body` read as a handed event, or what is wrong with it. Its fields are GitHub's own, those alone that are read here:
+ *  one that carries more (a title, a review's text) is refused, so none is ever kept. */
+export function handedEvent(body: Json): HandedEvent | { readonly issues: InputIssue[] } {
+  const issues: InputIssue[] = [...unknownFields(body, ["key", "pull_request", "event", "body"])];
+  const bad = (field: string, message: string) => void issues.push({ field, reason: "invalid", message });
+  const only = (value: unknown, field: string, fields: readonly string[]): value is Json => {
+    if (!isObject(value)) return bad(field, `${field} is an object.`), false;
+    issues.push(...unknownFields(value, fields).map((one) => ({ ...one, field: `${field}.${one.field}` })));
+    return true;
+  };
+  const { key, event } = body;
+  if (typeof key !== "string" || key.length > HANDED_KEY_MAX || !/^[\x21-\x7e]+$/.test(key)) bad("key", `key names the event, the same each time it is sent: 1 to ${HANDED_KEY_MAX} printable characters.`);
+  const pull = watchedPull(body.pull_request);
+  if (!pull) bad("pull_request", 'pull_request is { repository: "owner/name", number }, as the run named it.');
+  if (typeof event !== "string" || !Object.hasOwn(HANDED, event)) bad("event", `event is one of ${Object.keys(HANDED).join(", ")}.`);
+  const doc = body.body;
+  const review = event === "pull_request_review";
+  const checks = event === "check_runs";
+  if (only(doc, "body", ["action", "repository", "pull_request", ...(review ? ["review"] : []), ...(checks ? ["check_runs"] : [])])) {
+    if (typeof event === "string" && !HANDED[event]?.includes(String(doc.action))) bad("body.action", `the action of ${event} is ${HANDED[event]?.join(" or ") ?? "missing"}.`);
+    only(doc.repository, "body.repository", ["full_name"]);
+    if (watchedPull({ repository: at(doc, "repository", "full_name"), number: 1 }) === undefined) bad("body.repository.full_name", "full_name is owner/name, as it is now.");
+    if (only(doc.pull_request, "body.pull_request", ["number", "html_url", "merged", "head"]) && doc.pull_request.head !== undefined) only(doc.pull_request.head, "body.pull_request.head", ["sha"]);
+    if (pull && at(doc, "pull_request", "number") !== pull.number) bad("body.pull_request.number", "number is that of pull_request.");
+    if ((checks || doc.action === "synchronize") && !SHA.test(String(at(doc, "pull_request", "head", "sha")))) bad("body.pull_request.head.sha", "sha is the commit, 40 hex characters.");
+    if (review && only(doc.review, "body.review", ["state", "html_url", "user"])) only(doc.review.user, "body.review.user", ["login", "type"]);
+    if (checks) {
+      const runs = doc.check_runs;
+      if (!Array.isArray(runs) || runs.length === 0 || runs.length > CHECKS_HANDED) bad("body.check_runs", `check_runs lists the failed checks, 1 to ${CHECKS_HANDED}.`);
+      else runs.forEach((one, index) => {
+        if (only(one, `body.check_runs.${index}`, ["name", "conclusion", "html_url"]) && !FAILED.includes(String(one.conclusion))) bad(`body.check_runs.${index}.conclusion`, `conclusion is one of ${FAILED.join(", ")}.`);
+      });
+    }
+  }
+  return issues.length || !pull ? { issues } : { key: key as string, pull, event: event as string, doc: doc as Json };
+}
+
+/** What a handed event says of its pull request, or undefined for nothing. The repository is read by its name now, which
+ *  its links are under; the wake keeps the name the run gave. */
+export function handedNews({ pull, event, doc }: HandedEvent): PullNews | undefined {
+  const now = { repository: String(at(doc, "repository", "full_name")), number: pull.number };
+  if (event !== "check_runs") return pullNews(now, event, doc, undefined, true);
+  const head = String(at(doc, "pull_request", "head", "sha"));
+  const failed = (doc.check_runs as Json[]).map((one) => `"${plain(one.name)}" (${String(one.conclusion)})`).sort();
+  const more = failed.length - CHECKS_NAMED;
+  const link = linkIn(at(doc, "pull_request", "html_url"), now.repository);
+  return { line: `${failed.length === 1 ? "One check" : `${failed.length} checks`} failed on commit ${head.slice(0, 12)}: ${failed.slice(0, CHECKS_NAMED).join(", ")}${more > 0 ? ` and ${more} more` : ""}: ${link ? `${link}/checks` : `${now.repository}#${now.number}`}`, head };
 }

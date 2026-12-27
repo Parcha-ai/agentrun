@@ -134,7 +134,7 @@ import { heldJev } from "./held-jev.js";
 import { needsOf } from "../run-secrets.js";
 import { bindJev, hostedJev } from "../jev-operator.js";
 import { webCheckFor } from "./web-check.js";
-import { emailModeOf, type EmailSendQuestion, emailSendOf, readLearningJudge, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
+import { emailModeOf, type EmailSendQuestion, emailSendOf, pullRequestOf, readLearningJudge, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { type RunCompiled, runCompiled } from "./run-compiled.js";
 import { RUN_COMPILED_ENV } from "./run-compiled-env.js";
@@ -1815,7 +1815,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       if (!runWakes(deps.env)) throw new ClaimRefused("This server wakes no run.");
       // One at a time for the claim: the most a run may have set is counted and written with no other call in between.
       const call = wakeLine.then(() => accountCall(WAKE_TOOL, input, callId, async (args) =>
-        (await import("./wake-rows.js")).wakeCall(store, { runId: claim.runId, agentId: run.agentId }, args, typeof callId === "string" ? callId : undefined, Date.now())));
+        (await import("./wake-rows.js")).wakeCall(store, { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {}, askPull: pullRequestOf(store.settings, deps.data) }, args, typeof callId === "string" ? callId : undefined, Date.now())));
       wakeLine = call.then(() => undefined, () => undefined);
       return call;
     },

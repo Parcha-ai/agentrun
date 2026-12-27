@@ -19,7 +19,7 @@ import { NO_MESSAGES, runState } from "@/lib/runState";
 import type { RaiseAnswer, Run, RunUsage } from "@/lib/v2";
 import { modelLabel, runModel } from "@/lib/models";
 import { runPlaceWords } from "@/lib/place";
-import { missedWakeOf, missedWords, sleepWords, wakeOf } from "@/lib/wake";
+import { missedWakeOf, missedWords, sleepParts, wakeOf } from "@/lib/wake";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
 
 /** `onRaiseCap`: raises the run's spend cap (PATCH /v2/runs/{id}) and reads the run again; offered on a capped agentic
@@ -119,7 +119,8 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
           {run.status === "completed" && run.review && <p className="mt-2 text-body text-warning-text max-sm:mt-0 max-sm:basis-full">Needs review: {run.review.reason}</p>}
           {wake && (
             <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2 text-body text-muted-foreground max-sm:mt-0 max-sm:basis-full">
-              <p className="min-w-0 break-words">{sleepWords(wake)}</p>
+              <p className="min-w-0 break-words">{sleepParts(wake).map((part, i) => (typeof part === "string" ? part
+                : <a key={i} href={part.href} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-foreground">{part.label}</a>))}</p>
               {actions.onRemoveWake && <Button size="xs" onClick={() => setToRemove(wake.trigger_id)} disabled={!!actions.busy}>Remove wake</Button>}
               <ConfirmDialog open={toRemove === wake.trigger_id} title="Remove this wake?" confirm="Remove" onConfirm={() => { setToRemove(null); actions.onRemoveWake?.(wake.trigger_id); }} onCancel={() => setToRemove(null)}>
                 The run won't wake itself for this any more. You can still write to it.

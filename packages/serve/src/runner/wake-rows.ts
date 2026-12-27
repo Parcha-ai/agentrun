@@ -13,7 +13,8 @@ import type { Source } from "../trigger-adapter.js";
 import { schedule } from "../trigger-schedule.js";
 import type { Json } from "../validate.js";
 import { WAKE_TOOL } from "../wake-names.js";
-import { pullSource, type WatchedPull, watchedPull } from "../wake-pull-request.js";
+import type { PullRequestAsk } from "../learning-judge.js";
+import { branchCode, pullSource, samePull, type WatchedPull, watchedPull } from "../wake-pull-request.js";
 import { GITHUB_FIELDS, GITHUB_SCOPE } from "../github.js";
 
 /** The last instant a date-time of this server names. */
@@ -21,7 +22,23 @@ const DATE_LAST_MS = Date.parse("9999-12-31T23:59:59Z");
 const TIMES = ["in_s", "at", "every_s", "cron"] as const;
 const FIELDS: Readonly<Record<string, readonly string[]>> = { set: ["action", "reason", ...TIMES, "pull_request", "timezone", "until"], list: ["action"], remove: ["action", "id"] };
 
-export type WakeRun = { readonly runId: string; readonly agentId: string };
+export type WakeRun = {
+  readonly runId: string; readonly agentId: string; readonly labels?: Readonly<Record<string, string>>;
+  /** Asks the launch hook's host whether a pull request is the run's own. */
+  readonly askPull?: PullRequestAsk;
+};
+
+const NOT_HEARD = "on this server a run can't wait for this pull request: set a time and look at it then.";
+/** Why the host did not claim a pull request for the run, by the host's code; any other is NOT_HEARD. */
+const NOT_CLAIMED: Readonly<Record<string, (code: string) => string>> = {
+  branch_name: (code) => `its branch has to carry ${code} in its name, which says that it is yours. Open it from a branch named so, or set a time and look at it then.`,
+  not_open: () => "it is not open.",
+  not_ours: () => "you did not open it: a run waits for a pull request of its own.",
+  fork: () => "it comes from a fork: only one from a branch of the same repository can wake you. Set a time and look at it then.",
+  no_access: () => "this run has no access to that repository on GitHub.",
+  taken: () => "another run waits for it already.",
+  try_later: () => "GitHub could not be asked just now. Try once more, or set a time and look at it then.",
+};
 type Rows = { readonly triggers: Pick<Store["triggers"], "list" | "create" | "remove" | "pending" | "wakesAtHost" | "get">; readonly runs: Pick<Store["runs"], "workspace">; readonly triggerSettings: Pick<Store["triggerSettings"], "get">; readonly commands: Store["commands"] };
 
 const refuse = (words: string): ToolExecutionResult => forModel(`${WAKE_TOOL}: ${words}`, { isError: true });
@@ -77,7 +94,9 @@ export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, u
   const waiting = new Set([...(await store.triggers.pending()).filter((firing) => firing.status === "due"), ...(await store.triggers.wakesAtHost(run.runId))].map((firing) => firing.triggerId));
   // Set, or its last time come and not told yet.
   const live = all.filter((row) => (row.enabled && lastOf(wakeOf(row.target)!) > now) || (waiting.has(row.id) && row.disabled === null));
-  if (action === "list") return forModel(JSON.stringify({ wakes: live.map(viewOf) }));
+  // A host in front of the server hears of its workspaces' pull requests, and knows a run's own by its branch's name.
+  const workspace = await store.runs.workspace(run.runId);
+  if (action === "list") return forModel(JSON.stringify({ wakes: live.map(viewOf), ...(workspace != null ? { branch_code: branchCode(run.runId) } : {}) }));
   if (action === "remove") {
     const row = live.find(({ id }) => id === args.id);
     if (!row) return refuse("you have no wake with that id: list shows yours.");
@@ -104,12 +123,10 @@ export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, u
   let source: Source;
   let next: number | null = null;
   if (pull) {
-    const same = (other: WatchedPull | undefined) => other?.number === pull.number && other.repository.toLowerCase() === pull.repository.toLowerCase();
-    if (live.some((row) => same((row.source as { pull_request?: WatchedPull }).pull_request))) return refuse("you have a wake for this pull request already: list shows it.");
-    // An event is matched to a pull request by its repository's name alone, so a run of one workspace among several would
-    // hear of any repository the server's App is installed on.
-    if ((await store.runs.workspace(run.runId)) != null) return refuse("on this server a run can't wait for a pull request: set a time and look at it then.");
-    if (!(await store.triggerSettings.get("github", GITHUB_SCOPE)).some((row) => row.field === GITHUB_FIELDS.webhookSecret)) return refuse("this server has no GitHub App connected, so it hears of no pull request: set a time and look at it then.");
+    if (live.some((row) => samePull((row.source as { pull_request?: WatchedPull }).pull_request, pull))) return refuse("you have a wake for this pull request already: list shows it.");
+    // This server's own App hears for a run of no workspace alone: it matches an event by its repository's name, whoever's
+    // that is.
+    if (workspace == null && !(await store.triggerSettings.get("github", GITHUB_SCOPE)).some((row) => row.field === GITHUB_FIELDS.webhookSecret)) return refuse("this server has no GitHub App connected, so it hears of no pull request: set a time and look at it then.");
     source = pullSource(pull);
   } else {
     const when = timed(args, now, until);
@@ -122,6 +139,12 @@ export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, u
   if (taken >= 0) {
     const spoke = (await store.commands(run.runId, 0)).some((row) => row.kind === "steer" && row.createdAt > taken && originOf((row.body as { origin?: unknown } | null)?.origin) === undefined);
     if (!spoke) return refuse("a person took a wake of yours away, so you set none like it until they write to you again. End your turn as usual.");
+  }
+  // Asked last, so a call refused for any other reason claims nothing.
+  if (pull && workspace != null) {
+    const code = branchCode(run.runId);
+    const said = await run.askPull?.({ kind: "pull_request", agent_id: run.agentId, run_id: run.runId, labels: { ...run.labels }, workspace, repository: pull.repository, number: pull.number, branch_code: code });
+    if (!said?.claimed) return refuse((said?.code !== undefined && Object.hasOwn(NOT_CLAIMED, said.code) ? NOT_CLAIMED[said.code]!(code) : undefined) ?? NOT_HEARD);
   }
   // Its ended wakes past the last few to end go, but those a person ended: a run that wakes itself each hour leaves no
   // thousand rows.

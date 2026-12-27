@@ -13,13 +13,14 @@ import { scopedShown, triggerMade, triggerRotated } from "../trigger-secrets-sho
 import type { GivenSecret } from "../trigger-signatures.js";
 import type { Triggers } from "../triggers.js";
 import { type Json, unknownFields } from "../validate.js";
+import { handedEvent } from "../wake-pull-request.js";
 import { workspaceNow } from "../workspace-scope.js";
 
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
 
 interface TriggerRouteDeps {
   readonly triggers: Pick<Triggers,
-    "list" | "create" | "rotate" | "give" | "get" | "update" | "remove" | "fire" | "firings" | "firing" | "conversation" | "release" |
+    "list" | "create" | "rotate" | "give" | "get" | "update" | "remove" | "fire" | "firings" | "firing" | "conversation" | "release" | "handedPull" |
     "pushedSource" | "ignored" | "listening" | "receive" | "scoped">;
   readonly agents: Pick<Agents, "list">;
   apiOnly(): boolean | undefined;
@@ -28,6 +29,8 @@ interface TriggerRouteDeps {
     readonly bodyMs: number | undefined;
   };
   embeddedBackend(req: IncomingMessage): boolean;
+  /** Whether the launch hook's host sent it: a server token, naming no person. */
+  byHost(req: IncomingMessage): boolean;
   bodyOf(req: IncomingMessage): Promise<Json>;
   send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
   keyedMake: ReturnType<typeof createIdempotency>["keyedMake"];
@@ -42,7 +45,7 @@ interface TriggerRouteDeps {
 }
 
 export function triggerRoutes({
-  triggers, agents, apiOnly, hasLaunchHook, embeddedBackend, bodyOf, send, keyedMake, mayHoldSecrets,
+  triggers, agents, apiOnly, hasLaunchHook, embeddedBackend, byHost, bodyOf, send, keyedMake, mayHoldSecrets,
   withSecretOf, givenFor, cachedMaskedGone, idempotencySaid, cutRelease, push,
 }: TriggerRouteDeps) {
   return {
@@ -185,6 +188,15 @@ export function triggerRoutes({
 
     async getTriggerConversation(res: ServerResponse, id: string, second: string | undefined) {
       return send(res, 200, await triggers.conversation(id, decodeRouteParam(second!, "getTriggerConversation")));
+    },
+
+    async handPullRequestEvent(req: IncomingMessage, res: ServerResponse, run: () => Promise<{ readonly id: string; readonly agentId: string }>) {
+      if (!hasLaunchHook()) throw new ApiError("not_found", "This server has no launch hook: its own GitHub App brings it what happens to a pull request.");
+      if (!byHost(req)) throw new ApiError("forbidden", "What happened to a pull request is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller).");
+      const { id, agentId } = await run();
+      const event = handedEvent(await bodyOf(req));
+      if ("issues" in event) throw invalid(event.issues);
+      return send(res, 200, { taken: await triggers.handedPull(agentId, id, event) });
     },
 
     async releaseTriggerFiring(req: IncomingMessage, res: ServerResponse, id: string, second: string | undefined) {

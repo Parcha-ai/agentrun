@@ -1436,6 +1436,7 @@ __all__ = [
     "RunSummaryTrigger",
     "RunSummaryWake",
     "RunSummaryWakeMissed",
+    "RunSummaryWakePullRequestsItem",
     "RunSummaryWorkflow",
     "RunSummaryWorkflowCallsItem",
     "RunToolQuotasItem",
@@ -1444,6 +1445,7 @@ __all__ = [
     "RunWaiting",
     "RunWake",
     "RunWakeMissed",
+    "RunWakePullRequestsItem",
     "RunWebRanking",
     "RunWorkflow",
     "RunWorkflowCallsItem",
@@ -4116,10 +4118,19 @@ class CostPlan(TypedDict):
     on: Literal["chatgpt", "claude_code"]
 
 
-class RunSummaryWake(TypedDict):
+class _RunSummaryWakeRequired(TypedDict):
     trigger_id: str
     why: str
     at: str | None
+
+
+class RunSummaryWake(_RunSummaryWakeRequired, total=False):
+    pull_requests: list[RunSummaryWakePullRequestsItem]
+
+
+class RunSummaryWakePullRequestsItem(TypedDict):
+    repository: str
+    number: int
 
 
 class RunSummaryWakeMissed(TypedDict):
@@ -8262,10 +8273,19 @@ class RunPlanLimit(_RunPlanLimitRequired, total=False):
     resets_at: str
 
 
-class RunWake(TypedDict):
+class _RunWakeRequired(TypedDict):
     trigger_id: str
     why: str
     at: str | None
+
+
+class RunWake(_RunWakeRequired, total=False):
+    pull_requests: list[RunWakePullRequestsItem]
+
+
+class RunWakePullRequestsItem(TypedDict):
+    repository: str
+    number: int
 
 
 class RunWakeMissed(TypedDict):
