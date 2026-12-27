@@ -664,7 +664,8 @@ async function parkedInDrain(t, { runnerA = {}, b = true, atTheClose, ...options
   const one = await parkedOnA(t, { ...options, runnerA: { drainMs: 60_000, drainClaimLeftMs: 0, ...runnerA } });
   await one.server.runs.create({ id: HELD_RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Hold." }, title: "h", place: { mode: "runner" }, harness: "hold", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } } });
   await until(one.changed, () => one.holds.get(HELD_RUN));
-  assert.equal(one.holds.get(HELD_RUN).runner, "runner-a");
+  const hold = one.holds.get(HELD_RUN);
+  assert.equal(hold.runner, "runner-a");
   if (b) await one.start("runner-b", "b");
   const drain = { closed: false };
   const held = one.gate.holdNext();
@@ -678,7 +679,7 @@ async function parkedInDrain(t, { runnerA = {}, b = true, atTheClose, ...options
   held.release();
   await over;
   one.gate.open();
-  return { ...one, drain, release: () => one.holds.get(HELD_RUN).finish() };
+  return { ...one, drain, release: () => { hold.finish(); one.holds.get(HELD_RUN).finish(); } };
 }
 /** A runner that claims by what its runs weigh, as a runner process does (RunnerOptions.memory). */
 const BY_MEMORY = { memory: { budgetMib: 1_000, weigh: async (runIds) => new Map(runIds.map((runId) => [runId, 100])) } };
@@ -873,25 +874,32 @@ for (const how of ["cut at the drain's end", "killed"]) {
   test(`a drain: a run taken back in it and ${how} goes on on another runner: the approved call ran once, the answer asked once, one desktop after the other`, { timeout: 120_000 }, async (t) => {
     const model = heldSecond();
     const one = await parkedInDrain(t, { wrapFetch: model.wrapFetch, runnerA: how === "killed" ? {} : { drainMs: 3_000 } });
-    await answer(one);
-    await model.reached;
-    assert.equal((await one.server.runs.get(RUN)).runner, "runner-a");
-    if (how === "killed") {
-      one.a.kill();
-      one.clock.skewMs += Math.max(RUNNER_STALE_MS, TIMING.leaseMs) + 1_000;
-    } else {
-      await one.drain.closing;
-      assert.deepEqual(one.drains, [[2, 2]], "the run taken back is counted beside the one still held, both left at the drain's end");
+    try {
+      await answer(one);
+      await model.reached;
+      assert.equal((await one.server.runs.get(RUN)).runner, "runner-a");
+      if (how === "killed") {
+        one.a.kill();
+        one.clock.skewMs += Math.max(RUNNER_STALE_MS, TIMING.leaseMs) + 1_000;
+      } else {
+        await one.drain.closing;
+        assert.deepEqual(one.drains, [[2, 2]], "the run taken back is counted beside the one still held, both left at the drain's end");
+      }
+      await ends(one);
+      assert.deepEqual([creates(one.hosts.a), creates(one.hosts.b)], [["a-d1"], ["b-d1"]], "gone on on B's own desktop");
+      const { epoch, state } = await one.server.runs.get(RUN);
+      const records = await journalRecords(one.server.journal({ runId: RUN, runner: "reader", epoch, until: 0, from: state }), ctx);
+      const asks = records.entries.filter((entry) => entry.kind === "agentrun.ask").map((entry) => entry.data.callId);
+      assert.deepEqual(asks, [one.ask.callId], "asked once");
+      // The cut request alone goes out again: neither the one before the park nor the approved call does.
+      assert.equal(model.asked(), 3);
+      assert.equal(one.requests.length, 2);
+      if (how !== "killed") {
+        await until(one.changed, () => one.ended.includes(RUN));
+        assert.deepEqual(await intervals(one), ["a-d1", "b-d1"], "each paid once, one after the other");
+      }
+    } finally {
+      if (how === "killed") one.release();
     }
-    await ends(one);
-    assert.deepEqual([creates(one.hosts.a), creates(one.hosts.b)], [["a-d1"], ["b-d1"]], "gone on on B's own desktop");
-    const { epoch, state } = await one.server.runs.get(RUN);
-    const records = await journalRecords(one.server.journal({ runId: RUN, runner: "reader", epoch, until: 0, from: state }), ctx);
-    const asks = records.entries.filter((entry) => entry.kind === "agentrun.ask").map((entry) => entry.data.callId);
-    assert.deepEqual(asks, [one.ask.callId], "asked once");
-    // The cut request alone goes out again: neither the one before the park nor the approved call does.
-    assert.equal(model.asked(), 3);
-    assert.equal(one.requests.length, 2);
-    if (how !== "killed") assert.deepEqual(await intervals(one), ["a-d1", "b-d1"], "each paid once, one after the other");
   });
 }

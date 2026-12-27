@@ -14,6 +14,7 @@ import { sessionSpendOf } from "@parcha/agentrun-kernel";
 import { capRun, quiet, specCap } from "./adapter-pi-cap-support.mjs";
 import { closeOpenSessions, hostTools } from "./conformance-pi-adapter.mjs";
 import { hostToolsOf } from "./host-tools-of.mjs";
+import { until } from "./runner-support.mjs";
 
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
@@ -51,14 +52,19 @@ function answer(id, item, usage, cut) {
 }
 
 /** A run of `calls` (one tool call an answer, then "all done") at high effort. `summaryTokens`: what a whole summary takes
- *  in output; one asked for with less is cut at what it was given. Returns the run, what each request was billed, and what
- *  the run booked. */
-async function run(t, { input, tools, calls, summaryTokens = 200, capUsd }) {
+ *  in output; one asked for with less is cut at what it was given. `summaryBeside`: the turn pi sends a summary beside, by
+ *  its number: its answer waits until that summary was put to the run's booking, as it is long before a provider answers
+ *  (it goes out on a connection of its own, whose caller the proxy checks first). Returns the run, what each request was
+ *  billed, and what the run booked. */
+async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside, capUsd }) {
   const bills = [];
   let made = 0;
+  let turns = 0;
+  let judged = 0;
   const fetch = async (_url, init) => {
     const body = JSON.parse(init.body);
     const summary = isSummary(body);
+    if (!summary && (turns += 1) === summaryBeside) await until(() => judged > summaryBeside, "the summary beside the turn to be put to the booking");
     const id = `r${bills.length + 1}`;
     const sent = Math.ceil(JSON.stringify([body.instructions, body.tools, body.input]).length / 3.5);
     const output = summary ? Math.min(summaryTokens, body.max_output_tokens) : 200;
@@ -76,7 +82,7 @@ async function run(t, { input, tools, calls, summaryTokens = 200, capUsd }) {
   const route = await routeOf(undefined, { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1", AGENT_MODEL_GATEWAY_IDS: "bare", AGENT_MODEL: MODEL, AGENT_MODEL_PRICE: "1,10,0.1" }, "default", PI_WIRES);
   const ran = await capRun(t, {
     specOf: () => (_claim, held) => ({
-      adapter: piAdapter({ redact: heldRedactor((text) => text), run: held, model: route.model, provider: route.provider, ...(route.like ? { like: route.like } : {}), price: priceOf, fetch }),
+      adapter: counting(piAdapter({ redact: heldRedactor((text) => text), run: held, model: route.model, provider: route.provider, ...(route.like ? { like: route.like } : {}), price: priceOf, fetch }), () => (judged += 1)),
       session: { key: "root", label: "root", system: ["Answer."], tools, context: "fresh", thinking: "high" },
       input,
       hooks: quiet,
@@ -97,11 +103,19 @@ async function run(t, { input, tools, calls, summaryTokens = 200, capUsd }) {
   }
   return { row: ran.row, bills, booked, refused: ran.asked.map((ask) => ask.answer?.refuse).filter(Boolean) };
 }
+/** `adapter`, each paid request it puts to the run's booking told to `asked` as it comes. */
+const counting = (adapter, asked) => ({
+  ...adapter,
+  open: (spec, io) => adapter.open(spec, { ...io, models: { ...io.models, beforeRequest: (request) => (asked(), io.models.beforeRequest(request)) } }),
+});
 const sum = (figures) => figures.reduce((total, usd) => total + usd, 0);
 const near = (actual, expected, what) => assert.ok(Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
 
-/** Three pages of 20,000 tokens after a message of 60,000: past the point where pi summarises in a 128,000-token window. */
+/** Three pages of 20,000 tokens after a message of 60,000: past the point where pi summarises in a 128,000-token window,
+ *  which the second turn's request is the first to pass (the third's under a cap this near, where the first page is not
+ *  read). */
 const LONG = {
+  summaryBeside: 2,
   input: tokens(60_000),
   tools: hostTools({ read: { name: "read", replaySafe: true, run: async () => tokens(20_000) } }),
   calls: Array.from({ length: 3 }, () => ({ name: "read", args: {} })),
@@ -120,7 +134,7 @@ test("a conversation at high effort whose summary takes 20,000 output tokens is 
 
 for (const capUsd of [0.45, 0.5]) {
   test(`with too little of a $${capUsd} cap left for the whole summary, the run waits at its cap in the cap's words, and nothing passes the cap`, { timeout: 90_000 }, async (t) => {
-    const { row, bills, booked, refused } = await run(t, { ...LONG, summaryTokens: 20_000, capUsd });
+    const { row, bills, booked, refused } = await run(t, { ...LONG, summaryBeside: 3, summaryTokens: 20_000, capUsd });
     assert.equal(row.state, "parked", JSON.stringify(row));
     assert.match(String(refused.at(-1)), /spend_cap_reached.*Raise the cap to at least \$\d/s);
     const summaries = bills.filter((bill) => bill.summary);
