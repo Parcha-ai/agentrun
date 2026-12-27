@@ -11,12 +11,15 @@ import "./email/labels.js";
 import { CALENDAR_EVENTS, CALENDAR_SUMMARY } from "./calendar/names.js";
 // calendar_events' timeline line (registerLabel), registered as this module loads.
 import "./calendar/labels.js";
+import { RUN_WAKES_ENV, runWakes } from "./env-switch.js";
+import { WAKE_SUMMARY, WAKE_TOOL } from "./wake-names.js";
+import "./wake-label.js";
 import { mcpNameOf } from "./tool-names.js";
 import type { TSchema } from "typebox";
 import { isUtf8 } from "node:buffer";
 import { appendFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { defineExtension, defineTool, type Extension, type Harness, ROOT_CONVERSATION_ID, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
+import { defineExtension, defineTask, defineTool, type Extension, GenerationTask, type Harness, hook, hookTask, ROOT_CONVERSATION_ID, ToolResultEntry, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import type { Revision } from "./agent-rows.js";
 import { registerTurnEnding, webCut } from "./timeline/index.js";
 import { isWorkspaceError, localWorkspace, workspaceErrorWords, type Workspace } from "./workspace/index.js";
@@ -100,6 +103,28 @@ export const askPerson = defineTool({
 // loop parks on it or waits on it in its claim (adapter-loop endedOnTurnEndingTool), whichever module loads — the loop
 // never imports the view.
 registerTurnEnding(ASK_TOOL);
+
+/** Ends the turn after the round that asked the person: pi ends it by itself only when every call of the round asks to. */
+const EndAfterQuestion = defineTask<Record<string, never>, { phase: "end" }, { terminate: true }>({
+  name: "agentrun.ask-person.end", version: 1, initial: () => ({ phase: "end" }),
+  phases: { end: async (_task, runtime, context) => void (await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: { terminate: true } } }), context)) },
+  abort: async (_task, runtime, context) => void (await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context)),
+});
+/** ask_person on pi: the tool, and the turn's end after a round that holds an answered one, beside whatever other calls. */
+export const askPersonExtension: Extension = defineExtension({
+  name: "ask_person",
+  tools: [askPerson],
+  tasks: [EndAfterQuestion],
+  hooks: [hook(GenerationTask, {
+    afterTools: async (_assistant, results, api, context) => {
+      for (const id of results) {
+        const message = (await api.entry(ToolResultEntry, id, context))?.model?.[0] as { toolName?: string; isError?: boolean } | undefined;
+        if (message?.toolName === ASK_TOOL && message.isError !== true) return { tasks: [hookTask(EndAfterQuestion, {})] };
+      }
+      return undefined;
+    },
+  })],
+});
 
 /** Where a run's tools are bound: the run, by its id, its folder and the folder its tools work in. */
 export type RunWhere = { readonly ref: { readonly id: string }; readonly root: string; readonly work: string };
@@ -236,6 +261,8 @@ export type EffectRun = { signal: AbortSignal; redact: Redact; env: NodeJS.Proce
 export type AskContext = { readonly host: ToolHost; ran(tool: string): Promise<number>; made(tool: string): Promise<readonly unknown[]> };
 
 export type ToolEntry = {
+  /** Why this server offers it to no run, by its own settings; undefined where it does. */
+  readonly off?: (env: NodeJS.ProcessEnv) => string | undefined;
   /** One line, for capabilities. */
   summary: string;
   /** The same line for a caller who can't change this server's keys (capability-words.ts), where `summary` names a
@@ -964,6 +991,8 @@ const browserTool: ToolEntry = {
         // holds go. The asks are the journal's, and stay there with their answers.
         await view.close();
         hands.close();
+        // Those holds' steps are written before the release returns, as its charges' are.
+        await spend.ledgerIdle();
         await viewers.released();
         // The download sockets this run's sessions hold go with it, released or left to the next claim (whose attach
         // opens its own): one left open would keep the process from exiting.
@@ -1073,6 +1102,14 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
     needs: [],
     nodes: false,
     bind: async (host) => (await import("./calendar/tools.js")).bindCalendar(host),
+  },
+  // The run's wakes on itself (wake-tool.ts), every harness's as web_fetch is; offered where AGENTRUN_RUN_WAKES is on.
+  [WAKE_TOOL]: {
+    summary: WAKE_SUMMARY,
+    needs: [],
+    off: (env) => (runWakes(env) ? undefined : `Needs ${RUN_WAKES_ENV}=1 on the server`),
+    nodes: false,
+    bind: async (host) => (await import("./wake-tool.js")).bindWake(host),
   },
   browser: browserTool,
   // A pi run's subagent (runner/subagent.ts): a native tool of the run's root agent, bound by the runner's pi spec
@@ -1233,6 +1270,7 @@ export const toolsView = (env: NodeJS.ProcessEnv, settings: ToolSettingsMap = {}
     const plane = view?.resolves;
     const missing = plane && Object.values(plane).includes(NO_FIRECRAWL_KEY) ? [FIRECRAWL_KEY_ENV] : plane && Object.values(plane).includes(NO_PARALLEL_KEY) ? [PARALLEL_KEY_ENV] : missingEnv(entry, env);
     const boxless = entry.sandboxOnly && !runnerShell.has(name) ? noBox : undefined;
+    const off = entry.off?.(env);
     // The browser needs the keys of the vendor it resolves to: one refused at the start leaves it unavailable, never on the
     // other vendor, as a refused Parallel key never moves web_search elsewhere.
     const needs = name === "browser" ? [...new Set(Object.values(plane ?? {}).flatMap(browserNeeds))] : entry.needs;
@@ -1240,10 +1278,10 @@ export const toolsView = (env: NodeJS.ProcessEnv, settings: ToolSettingsMap = {}
     // here was refused at the start.
     const oneOf = (entry.needsOneOf ?? []).filter((name) => env[name]);
     const refusal = needs.map((name) => (Object.hasOwn(refused, name) ? refused[name] : undefined)).find((why) => why !== undefined) ?? (oneOf.length && oneOf.every((name) => Object.hasOwn(refused, name)) ? refused[oneOf[0]!] : undefined);
-    const available = (plane ? Object.values(plane).some((resolution) => !isUnavailable(resolution)) : missing.length === 0) && boxless === undefined && refusal === undefined;
+    const available = (plane ? Object.values(plane).some((resolution) => !isUnavailable(resolution)) : missing.length === 0) && boxless === undefined && refusal === undefined && off === undefined;
     // Unavailable says why: a sandbox-only tool no box here can run, why none can (`noBox`); on a tool a user picks a
     // provider for, the resolutions' own words (`web_search is turned off in settings`); else the variables it needs.
-    const reason = available ? undefined : refusal ?? boxless ?? (plane ? [...new Set(Object.values(plane).filter(isUnavailable).map(whyUnavailable))].join("; ") : `Needs ${needsWords(entry, missing)}`);
+    const reason = available ? undefined : off ?? refusal ?? boxless ?? (plane ? [...new Set(Object.values(plane).filter(isUnavailable).map(whyUnavailable))].join("; ") : `Needs ${needsWords(entry, missing)}`);
     return { name, summary: entry.summary, ...(blurbOf(name) ? { blurb: blurbOf(name) } : {}), nodes: entry.nodes, calls: entry.effect !== undefined, effect: builtInEffect(name), ...(entry.outputSchema ? { output_schema: entry.outputSchema } : {}), ...(entry.inputSchema ? { input_schema: entry.inputSchema } : {}), ...(entry.callOnly ? { call_only: true } : {}), ...(entry.sandboxOnly ? { sandbox_only: true } : {}), ...(entry.runnerOnly ? { runner_only: true } : {}), ...(entry.byDefault ? { by_default: true } : {}), available, ...(reason ? { reason } : {}), ...(missing.length ? { missing } : {}), harnesses: adapterBinds(name) ? [...everyHarness] : [...generalSpec], ...serverGate(name, settings), ...(plane ? { providers: [...PROVIDERS[name as Pickable]], provider: picked[name as Pickable].provider, default_provider: PROVIDERS[name as Pickable][0], resolves: plane, why: view!.why } : {}) };
   });
   // The host tools over a run's own tools (META_TOOLS): not in the table, never granted or named by a node (`meta`), listed

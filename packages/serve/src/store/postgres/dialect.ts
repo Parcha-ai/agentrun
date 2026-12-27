@@ -35,6 +35,7 @@ export function postgresDialect(schema: string, { testClock = false }: { testClo
     jsonWithout: (column, key) => `(${column}::jsonb - '${key.replaceAll("'", "''")}')::text`,
     // The text as it is: the reader cuts it (store/journal/light-record.ts), after it arrives.
     textOrBytesOver: (column) => column,
+    sha256Hex: (column) => `encode(sha256(convert_to(${column}, 'UTF8')), 'hex')`,
     firingOrder: "ord",
     limitAll: "LIMIT ALL",
     nullSafeEquals: (column) => `${column} IS NOT DISTINCT FROM ?`,

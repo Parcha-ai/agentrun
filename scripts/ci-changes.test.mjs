@@ -45,6 +45,7 @@ test('a change to what a job alone tests starts that job', () => {
     'python/agentrun/client.py': ['python-client'],
     'packages/dsl/src/workflow.ts': ['lean'],
     'spec/lean/AgentRun/Model.lean': ['lean'],
+    '.github/actions/lean-toolchain/action.yml': ['lean'],
     'packages/serve/test/durable-crash-sweep.test.mjs': ['lean'],
     'packages/serve/package.json': ['stranger', 'packages'],
     'pnpm-lock.yaml': ['packages'],

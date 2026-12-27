@@ -22,6 +22,7 @@ import { ALL, FLAGS, MAX_PAGES, REQUEST_MS, START_ANSWER_MS, START_MS, WAIT, bac
 import { guarded, refusalExit } from "./login.mjs";
 import { LOCAL } from "./local.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
+import { noAgentThere, refusalOf } from "./pane.mjs";
 import { apiBase, checkedBase, consoleOf, entitlementLine } from "./target.mjs";
 
 /** Names of removed commands, and pi's, removed and built in again. An older CLI installed agentrun-NAME programs for them,
@@ -108,7 +109,8 @@ const HELP = ({ keep = () => true, note } = {}) => {
     "runs wait, runs start --wait and runs message --wait",
     "print the run once it ends or waits on a person (runs message --wait and runs wait --message MESSAGE_ID once the",
     "message's own turn does), or once a turn ends on a run a terminal attached to it keeps open: 0 completed or that",
-    "turn ended, 1 failed, cancelled or --timeout passed (it goes on),",
+    "turn ended, 1 failed, cancelled or --timeout passed (it goes on), 6 the run refused the message waited for (nothing is",
+    "printed; the reason is on stderr), or runs wait alone printed an answer older than a message the run refused,",
     "8 it waits on a person (a question, its spend cap, a stopped turn, a paused workflow). runs timeline --follow prints",
     "the timeline's pages as they come, one JSON object per line, until the run ends: 0 completed, 1 failed or cancelled.",
   ].join("\n");
@@ -179,7 +181,8 @@ function commandHelp(entry) {
     flags.push(["--body-type TYPE", `the body's type: ${entry.bodyTypes.join(", ")} (default ${entry.rawBody ? "application/octet-stream, its bytes as they are; JSON when a field flag is given" : defaultType(entry.bodyTypes)})${asGiven(entry.bodyTypes)}`]);
   }
   const filled = entry.bodyFill ? `\n\n${fillLine(entry.bodyFill)}` : "";
-  const help = `${helpOf(entry, [...flags, ...(FLAGS[entry.operationId]?.help ?? [])])}${filled}`;
+  const own = FLAGS[entry.operationId];
+  const help = `${helpOf(entry, [...flags, ...(own?.help ?? [])])}${filled}${own?.fieldsNote ? `\n\n${own.fieldsNote}` : ""}`;
   // The document's working body, ready to paste: single-quoted for a POSIX shell.
   return entry.example === undefined ? help : `${help}\n\nExample:\n  ${usageOf(entry)} --body '${JSON.stringify(entry.example).replace(/'/g, "'\\''")}'`;
 }
@@ -443,15 +446,20 @@ function unsupported(bytes) {
 /** A server restarting (or a gateway in front of it) answers 503 with `details.reason` `server_unavailable` until it is
  *  back, which can take a minute or more: a GET, or a request with an Idempotency-Key, is sent again for up to
  *  RESTART_BUDGET_MS from the first such answer, each wait the backoff capped at RESTART_STEP_MS and never under the
- *  server's own (its Retry-After, or its error's retry_after_ms). A write with no key is sent once. */
+ *  server's own (its Retry-After, or its error's retry_after_ms). A read the server was too busy for (RESTART_REASONS)
+ *  is waited out the same way. A write with no key is sent once. */
 const RESTART_BUDGET_MS = 120_000;
 const RESTART_STEP_MS = 5_000;
+/** The `details.reason`s waited out, each with the one status the server gives it: a restart, and the three a read is
+ *  turned away with, nothing read, while too many are under way or the server is behind. */
+const RESTART_REASONS = new Map([["server_unavailable", 503], ["loop_behind", 503], ["server_busy", 503], ["caller_busy", 429]]);
 
-/** One request: `{ response, bytes }`, `{ code }` once it was refused (its error on stderr), or `{ late: true }` once
- *  `signal`, when given, ended it first. A server restarting is waited out as RESTART_BUDGET_MS says, nothing printed
- *  until its last answer. With `retryable`, a refusal to send again (retryAfterOf) is
- *  `{ retryAfterMs, response, bytes }` instead, nothing printed: the caller sends it again or refuses it (its own rule,
- *  the restart's too); and a request that got no answer (a connection refused or closed before it) is
+/** One request: `{ response, bytes }`, `{ code, status, resent }` once it was refused (its error on stderr; `resent` when
+ *  it had been sent again after a restart's or a gateway's 5xx, so an earlier try may have been taken), or `{ late: true }` once
+ *  `signal`, when given, ended it first. A server restarting, or too busy for a read, is waited out as
+ *  RESTART_BUDGET_MS says, nothing printed until its last answer. With `retryable`, a refusal to send again
+ *  (retryAfterOf) is `{ retryAfterMs, response, bytes }` instead, nothing printed: the caller sends it again or refuses
+ *  it (its own rule, the restart's too); and a request that got no answer (a connection refused or closed before it) is
  *  `{ dropped: error }`, not exit 3. */
 async function request(client, { method, path, headers, body, type, signal, retryable }) {
   const sent = new Headers(headers);
@@ -466,17 +474,17 @@ async function request(client, { method, path, headers, body, type, signal, retr
       const edge = edgeError(response, answered);
       const bytes = edge ?? answered;
       // A gateway's 5xx is waited out as a restart is only by a request with a key (a start's): it may have been taken.
-      if (restartable && ((response.status === 503 && jsonOf(bytes)?.value?.error?.details?.reason === "server_unavailable") || (edge && sent.has(IDEMPOTENCY_KEY)))) {
+      if (restartable && (RESTART_REASONS.get(jsonOf(bytes)?.value?.error?.details?.reason) === response.status || (edge && sent.has(IDEMPOTENCY_KEY)))) {
         since ??= Date.now();
         const wait = Math.max(retryAfterHeader(response), namedWaitOf(bytes), Math.min(RESTART_STEP_MS, backoff(++restarts)));
         if (Date.now() + wait - since <= RESTART_BUDGET_MS) {
           await pauseOrAbort(wait, signal);
-          // A wait in a suspended process ends late: past the budget, this 503 is the answer.
+          // A wait in a suspended process ends late: past the budget, this refusal is the answer.
           if (Date.now() - since <= RESTART_BUDGET_MS) continue;
         }
       }
       const again = retryable ? retryAfterOf(response, bytes) : undefined;
-      return again === undefined ? { code: client.refused(response, bytes) } : { retryAfterMs: again, response, bytes };
+      return again === undefined ? { code: client.refused(response, bytes), status: response.status, resent: since !== undefined } : { retryAfterMs: again, response, bytes };
     } catch (error) {
       if (signal?.aborted) return { late: true };
       if (retryable) return { dropped: error };
@@ -620,7 +628,7 @@ async function wait(argv, env, io) {
   if (!runIdOk(args[0])) throw usageError(`${usageOf(WAIT)}: RUN_ID may not be empty, . or ..`);
   if (values.message !== undefined && !messageIdOk(values.message)) throw usageError(`${usageOf(WAIT)}: --message takes a message id, the message_id runs message answers.`);
   const timeout = timeoutOf(values.timeout);
-  return waitRun(clientOf(targetOf(values, env), io), args[0], timeout, values.message === undefined ? undefined : { message: values.message });
+  return waitRun(clientOf(targetOf(values, env), io), args[0], timeout, values.message === undefined ? undefined : { message: values.message }, undefined, { refusals: values.message === undefined });
 }
 
 /** `runs message RUN_ID ... --wait`: the timeline read to its end first (timelineMark), then the message sent, then its
@@ -645,7 +653,7 @@ async function messageAndWait(client, req, runId, timeout) {
   // made for this command, a replayed answer is this command's own message, sent after the mark: the mark holds.
   const replayed = !sent.ownKey && sent.response.headers.get("idempotent-replayed") === "true";
   if (replayed) client.io.stderr.write(`The server answered this --idempotency-key with the message sent before (Idempotent-Replayed): waiting for its turn as \`agentrun runs wait ${runId} --message\` does.\n`);
-  return waitRun(client, runId, timeout === undefined ? undefined : Math.max(1, deadline - Date.now()), { message: messageIdOk(message) ? message : undefined, mark: replayed ? undefined : mark.value, replayed });
+  return waitRun(client, runId, timeout === undefined ? undefined : Math.max(1, deadline - Date.now()), { message: messageIdOk(message) ? message : undefined, mark: replayed ? undefined : mark.value, replayed, at: Date.parse(sent.response.headers.get("date")) });
 }
 
 /** How long `runs message` goes on sending a refused message again, from its first try: as long as a request with a key
@@ -851,7 +859,7 @@ async function command(entry, argv, env, io) {
   if (values.all) return listAll(client, req, entry);
   if (entry.operationId === "stopRun") return stopAndSettle(client, req, args[0]);
   if (entry.operationId === "listWorkspaceDiskFiles") return diskListed(client, req);
-  if (!waits && starting) return keyedStart(client, req);
+  if (!waits && starting) return keyedStart(client, req, { say: "agentrun runs start", flags: targetFlags(values) });
   if (!waits && entry.operationId === "applyTemplate") return appliedTemplate(client, req, values, args[0]);
   if (!waits && entry.operationId === "sendMessage") {
     const sent = await sendMessage(client, req, args[0]);
@@ -865,7 +873,7 @@ async function command(entry, argv, env, io) {
     return code;
   }
   if (entry.operationId === "sendMessage") return messageAndWait(client, req, args[0], timeout);
-  return startAndWait(client, req, args[0], timeout);
+  return startAndWait(client, req, args[0], timeout, undefined, { say: "agentrun runs start", flags: targetFlags(values) });
 }
 
 const IDEMPOTENCY_KEY = "Idempotency-Key";
@@ -932,13 +940,35 @@ function grantLine(applied, sent, values) {
 /** The line a failed start ends with: its key, to send it again with and get the run it may have made, never a second. */
 const keyLine = (key) => `This start's Idempotency-Key is ${key}: send it again with --idempotency-key ${key} to get the run it may have started rather than a second one.`;
 
+/** How long a start already refused waits to learn whether its agent is there (sayNoAgent). */
+const AGENT_READ_MS = 10_000;
+
+/** After a start (`req`, POST /agents/{agent_id}/runs) the server answered 404, its error already on stderr: whether its
+ *  agent is there, asked once (GET /agents/{agent_id}, never sent again, AGENT_READ_MS at most, or `within` ms), and one line
+ *  when it is not (noAgentThere). `from` is the command it is said for: `{ say, flags }`, flags targetFlags'. True when it
+ *  said so: no run was started, so the caller leaves its keyLine out. Nothing is said when the agent is there, or when the read gives no answer to that: refused for another reason (a key that may
+ *  not read agents), late or cut off. Only for a start sent once: after a second try the first may have been taken. */
+async function sayNoAgent(client, req, { say, flags }, within = AGENT_READ_MS) {
+  const path = /^\/agents\/([^/?]+)(?=\/runs(?:\?|$))/.exec(req.path);
+  if (!path) return false;
+  let refused;
+  const quiet = { ...client, refused: (response, bytes) => ((refused = refusalOf(response, bytes)), 1) };
+  await request(quiet, { method: "GET", path: path[0], headers: {}, retryable: true, signal: AbortSignal.timeout(timerMs(Math.max(1, Math.min(AGENT_READ_MS, within)))) });
+  const none = refused && noAgentThere(decodeURIComponent(path[1]), refused);
+  if (none) client.io.stderr.write(`${say}: ${none} \`agentrun agents list${flags}\` shows the ids: give one of them instead.\n`);
+  return Boolean(none);
+}
+
 /** `runs start` without --wait: the start sent as `send` sends it (a gateway's 5xx or a server restarting waited out
- *  under its key, as request does for a keyed request), and a start that fails ends with its key (keyLine) on stderr. */
-async function keyedStart(client, req) {
+ *  under its key, as request does for a keyed request), and a start that fails ends with its key (keyLine) on stderr. A
+ *  404 whose agent is not there says that in the key's place (sayNoAgent, `from`). */
+async function keyedStart(client, req, from) {
   const key = req.headers[IDEMPOTENCY_KEY];
   try {
-    const code = await send(client, req);
-    if (code !== 0 && key !== undefined) client.io.stderr.write(`${keyLine(key)}\n`);
+    const { response, bytes, code, status, resent } = await request(client, req);
+    if (code === undefined) return printed(client, req, response, bytes);
+    const none = status === 404 && !resent && (await sayNoAgent(client, req, from));
+    if (key !== undefined && !none) client.io.stderr.write(`${keyLine(key)}\n`);
     return code;
   } catch (error) {
     if (error instanceof Exit && key !== undefined) error.message = `${error.message}\n${keyLine(key)}`;
@@ -1044,13 +1074,14 @@ async function stopAndSettle(client, req, runId) {
  *  (retryAfterOf: `retryable: true`, such as a run still starting, a busy store or an install restarting, or a 409
  *  `idempotency_in_progress`) is sent again with the same body and the same Idempotency-Key, after the wait it names
  *  (else 2 s), backing off, until that bound: the server answers a retry with the run it started, never a second one.
- *  Past the bound it exits 1 naming the key, and the run when the refusal named one. A start whose connection closed before its answer (CLOSED_MID_ANSWER:
+ *  Past the bound it exits 1 naming the key, and the run when the refusal named one. A wait that ended past the bound (the
+ *  process was suspended) is not followed by a try. A start whose connection closed before its answer (CLOSED_MID_ANSWER:
  *  the server may have taken it) is sent again the same way, after the backoff. Any other failure is not: before any
  *  answer (no server reached, a failed TLS handshake) it is exit 3 at once; after one, it gives up naming the key. The key is
  *  --idempotency-key's, else one made once for this command; a trigger firing's start (`trigger_firing` in the body)
  *  gets none made, the firing being its key (createRun refuses one with it, 422, and a key given is sent as given).
- *  `waiting`: waitRun's options (`turnEnd`). */
-async function startAndWait(client, req, agentId, timeout, waiting) {
+ *  `waiting`: waitRun's options (`turnEnd`). A 404 to the first try says, in the key's place, when the agent is not there (sayNoAgent, `from`). */
+async function startAndWait(client, req, agentId, timeout, waiting, from) {
   const { io } = client;
   const began = Date.now();
   const bound = timeout ?? START_MS;
@@ -1083,12 +1114,14 @@ async function startAndWait(client, req, agentId, timeout, waiting) {
       // A connection closed mid-answer was made: the server may hold the start, so a later failure names the key.
       reached = true;
       const wait = backoff(tries);
-      if (Date.now() + wait < deadline) {
-        io.stderr.write(`The connection closed before the server answered the start (${cause}); sending it again in ${wait / 1000} s with the same ${same}.\n`);
-        await pause(wait);
-        continue;
-      }
-      throw new Exit(3, `The connection closed before the server answered the start (${cause}), ${tries} tries in ${Math.round((Date.now() - began) / 1000)} s; the run may already be running: ${again}`);
+      const over = () => {
+        throw new Exit(3, `The connection closed before the server answered the start (${cause}), ${tries} tries in ${Math.round((Date.now() - began) / 1000)} s; the run may already be running: ${again}`);
+      };
+      if (Date.now() + wait >= deadline) return over();
+      io.stderr.write(`The connection closed before the server answered the start (${cause}); sending it again in ${wait / 1000} s with the same ${same}.\n`);
+      await pause(wait);
+      if (Date.now() >= deadline) return over();
+      continue;
     }
     reached = true;
     if (started.retryAfterMs !== undefined) {
@@ -1096,22 +1129,26 @@ async function startAndWait(client, req, agentId, timeout, waiting) {
       // At the concurrency limit the start waits for a free slot until --timeout, with none for as long as it takes, as
       // the run's own wait does: each wait the one the 429 asks for (Retry-After), backing off to 30 s at most.
       const slot = started.response.status === 429 && jsonOf(started.bytes)?.value?.error?.details?.reason === CONCURRENCY_LIMIT;
-      if (Date.now() + wait < (slot && timeout === undefined ? Infinity : deadline)) {
-        io.stderr.write(slot
-          ? `At the concurrency limit (${limitOf(started.bytes)}); sending the start again in ${wait / 1000} s with the same ${same}, until a run ends and frees a slot.\n`
-          : `The server has not started the run yet (${started.response.status} ${reasonOf(started.bytes)}); sending the start again in ${wait / 1000} s with the same ${same}.\n`);
-        slotted = slot && timeout === undefined;
-        await pause(wait);
-        continue;
-      }
-      const code = client.refused(started.response, started.bytes);
-      const runId = namedRunOf(started.bytes);
-      const named = runId === undefined ? "" : ` The server named its run ${runId}: wait for it with \`agentrun runs wait ${runId}\`.`;
-      io.stderr.write(`The server still had not started the run after ${Math.round((Date.now() - began) / 1000)} s (${tries} tries); the run may already be running: ${again}${named}\n`);
-      return code;
+      const until = slot && timeout === undefined ? Infinity : deadline;
+      const over = () => {
+        const code = client.refused(started.response, started.bytes);
+        const runId = namedRunOf(started.bytes);
+        const named = runId === undefined ? "" : ` The server named its run ${runId}: wait for it with \`agentrun runs wait ${runId}\`.`;
+        io.stderr.write(`The server still had not started the run after ${Math.round((Date.now() - began) / 1000)} s (${tries} tries); the run may already be running: ${again}${named}\n`);
+        return code;
+      };
+      if (Date.now() + wait >= until) return over();
+      io.stderr.write(slot
+        ? `At the concurrency limit (${limitOf(started.bytes)}); sending the start again in ${wait / 1000} s with the same ${same}, until a run ends and frees a slot.\n`
+        : `The server has not started the run yet (${started.response.status} ${reasonOf(started.bytes)}); sending the start again in ${wait / 1000} s with the same ${same}.\n`);
+      slotted = slot && timeout === undefined;
+      await pause(wait);
+      if (Date.now() >= until) return over();
+      continue;
     }
     if (started.code !== undefined) {
-      if (key !== undefined) io.stderr.write(`${keyLine(key)}\n`);
+      const none = started.status === 404 && tries === 1 && (await sayNoAgent(client, req, from, timeout === undefined ? undefined : deadline - Date.now()));
+      if (key !== undefined && !none) io.stderr.write(`${keyLine(key)}\n`);
       return started.code;
     }
     const run = jsonOf(started.bytes)?.value;
@@ -1155,8 +1192,9 @@ async function local(entry, argv, env, io) {
   // An entry that passes its trailing arguments to a program of its own (`codex -- ARGS`) takes any number.
   if (!entry.restArgs && args.length !== count && !(entry.argsOptional && args.length === 0)) throw usageError(`${helpOf(entry, entry.help)}\n\n${usageOf(entry)} takes ${count || "no"} argument${count === 1 ? "" : "s"}, given ${args.length}.`);
   // startAndWait, keyedStart and uploaded are `runs start` (with --wait or not) and --attach's upload, for a command that
-  // starts runs of its own (team run): the same paths, never a copy of them.
-  const cli = { fail: (code, message) => new Exit(code, message), baseOf, targetOf, localToken, clientOf, request, privateFile, alive, BAD_HEADER, startAndWait, keyedStart, uploaded };
+  // starts runs of its own (team run): the same paths, never a copy of them, their words naming that command (`from`).
+  const from = { say: `agentrun ${entry.command.join(" ")}`, flags: targetFlags(values) };
+  const cli = { fail: (code, message) => new Exit(code, message), baseOf, targetOf, localToken, clientOf, request, privateFile, alive, BAD_HEADER, startAndWait: (client, req, agentId, timeout, waiting) => startAndWait(client, req, agentId, timeout, waiting, from), keyedStart: (client, req) => keyedStart(client, req, from), uploaded };
   return entry.run({ values, args, env, io, cli });
 }
 

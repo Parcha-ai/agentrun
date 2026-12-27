@@ -15,7 +15,7 @@ import type { AdapterEvent, AgentAdapter, GateCall, HostTool, SessionSpec, TurnS
 import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
-import { INTERRUPT_MS, openCodeHarness, sentSubmissions, type DriveControl } from "./harness.js";
+import { answerStoppedCalls, INTERRUPT_MS, openCodeHarness, sentSubmissions, type DriveControl } from "./harness.js";
 import { openCodePolicy, TOOL_PREFIX } from "./host/policy.js";
 import type { ConfineChild } from "./host/server.js";
 import { verifyOpenCode } from "./verify.js";
@@ -310,6 +310,11 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
           const unsent = (recoveryNote(folded)?.turn.placed ?? []).filter((id) => !sent.has(id));
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
           session.settled();
+        },
+        async stopCalls() {
+          if (session.state !== "open_turn") throw new Error("opencode: there is no open turn");
+          await ready();
+          await answerStoppedCalls(drive);
         },
         turnEnd: session.turnEnd,
         async interrupt() {

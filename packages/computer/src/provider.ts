@@ -468,6 +468,13 @@ export interface CreatedComputer extends ComputerRef {
 	 * holds every answer of the computer's until it settles, and ends its use of the computer on a failure.
 	 */
 	tripwire?: Promise<Result<void>>;
+	/**
+	 * What attach answers of this computer, begun once its init was started (nothing after that changes its network, its user
+	 * or its mount) and beside create's own checks, where the caller asked (CreateContext.attachAhead) and the provider can:
+	 * the vendor's record of it, read again, and its daemon's answers on a connection of its own. It reads from inside only
+	 * once create's checks passed. A caller puts nothing in the computer before it answers ok, and ends it on a failure.
+	 */
+	attached?: Promise<Result<AttachedComputer>>;
 }
 
 /** A computer attach found: its ref, and the spec read back from it, so a caller sees what it attached to (root, open). */
@@ -541,6 +548,8 @@ export interface CreateContext extends CallContext {
 	/** EXPERIMENTAL. An agent's workspace on a workspace disk (a mount with view) found held at its mount: the server's
 	 *  takeover of a dead box's hold (mount-archil.ts ArchilTakeOver). None, and such a held folder is refused. */
 	archilTakeOver?: ArchilTakeOver;
+	/** Asks create to begin attach's read of the computer it makes, beside its own checks (CreatedComputer.attached). */
+	attachAhead?: true;
 }
 
 /**
@@ -700,6 +709,13 @@ export interface ComputerProvider {
 	network(ref: ComputerRef, policy?: NetworkSpec, context?: CallContext): Promise<Result<NetworkPolicy>>;
 	/** Checks hello against this provider's version, kind and groups, and refuses on a mismatch. */
 	connect(ref: ComputerRef, context?: ConnectContext): Promise<Result<ComputerConnection>>;
+	/**
+	 * Has the vendor close the way to a computer this provider connected to before and open it again, for one that runs
+	 * and whose way in takes no connection (ComputerError.refusal). The computer, its programs and its time stay as they
+	 * are. ok says only that the vendor gave a new way: a connect, which takes that one alone, says whether it answers. A
+	 * failure with standing failed left no way to it. One whose release has begun gets none.
+	 */
+	renewLine?(ref: ComputerRef, context?: CallContext): Promise<Result<void>>;
 	/**
 	 * Idempotent: a computer already gone is ok. A "stop" capabilities().release does not declare is refused in words. A
 	 * "detach" is refused in words, the computer as it was, on a provider with no persistence and on a run's computer.

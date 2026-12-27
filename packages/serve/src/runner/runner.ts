@@ -38,7 +38,7 @@ import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
 import type { EndableRun, StartingRun } from "./memory-pressure.js";
 import { startTimeSampler, watchReleasedTime } from "../usage-sampler.js";
 import { isFenced, type RunnerStore } from "./store-port.js";
-import { RunFinal, StoreLaunchMissing, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
+import { KEPT_PREFIX, RunFinal, StoreLaunchMissing, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
 import type { CensusTally, CensusWatch } from "../run-census.js";
 import { Unanswered } from "../store/postgres/connection.js";
 import { isFinalRunState } from "../store/run-states.js";
@@ -48,7 +48,7 @@ import { closedForGood, COMPUTER_REFUSED_BACKOFF_MS, RUN_COMPUTER_REFUSED_RESUME
 import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { RunnerClosing } from "../workspace/archil-claim.js";
-import { keptBy, parkedAtCap, readKept } from "../workspace/computer-kept.js";
+import { keptBy, keptOf, parkedAtCap, readKept } from "../workspace/computer-kept.js";
 import { causeOfEnd, type FailureCause, isFailureCause } from "./failure-cause.js";
 import { lostTooOftenWords } from "./lost-too-often.js";
 import { hostedOutcomeFields, outcomeModelPhase, type ModelPhase, type OutcomeFields } from "./outcome-fields.js";
@@ -86,6 +86,9 @@ export const RUNNER_STOP_MARGIN_MS = 5_000;
  *  timer on a loop that is not held fires within a few ms. */
 export const RUNNER_LATE_MARGIN_MS = 1_000;
 export { runnerReserveMs, runnerStopBy } from "./process-close.js";
+/** A draining runner goes on with a run kept on it (Runner.close) only while this much of its drain is left: with less, the
+ *  turn would likely be cut at the drain's end and part of it paid again, so the run waits for the next runner instead. */
+export const DRAIN_CLAIM_LEFT_MS = 60_000;
 /** The longest close() takes with the default lease and cleanup bound (Runner.close, runnerStopBy): its drain and the
  *  lease less its margin, or the providers' cleanup bound and its margins, whichever is longer (40 s with the default
  *  6 s drain). A claim in flight at the close is waited for inside them, never in a window of its own. A stop deadline that cuts the process sooner cuts a run's end or release short, and the run waits out its
@@ -312,6 +315,8 @@ export interface RunnerOptions {
    *  run's own process drained on the server's stop) before it stops the rest for a shutdown, to resume. Its commands
    *  still reach it meanwhile (a person's stop ends it at once). Default 0: every loop stopped at once. */
   drainMs?: number;
+  /** For tests: DRAIN_CLAIM_LEFT_MS. */
+  drainClaimLeftMs?: number;
   /** How many times in a row a run's turn may lose its runner before the claim that takes it over next ends it failed
    *  instead of resuming it (lostInARow; default MAX_LOST_RUNNERS; 0: never). */
   maxLostRunners?: number;
@@ -435,7 +440,8 @@ export type RunnerEvent =
   /** A release that left the run running for another claim (the store keeps it: hand_backs), after its `released`, and
    *  why (HandBackCause). */
   | { type: "handed-back"; runId: string; epoch: number; cause: HandBackCause }
-  /** close()'s drain is over: how long it took (`ms`), how many held runs it began with (`held`) and how many were still
+  /** close()'s drain is over: how long it took (`ms`), how many runs it held (`held`: those it began with, and those kept
+   *  here that were answered meanwhile) and how many were still
    *  going at its end (`left`: stopped for the shutdown and handed back). Said once per close that held a run, a drain of
    *  0 ms (no --drain-timeout) included. */
   | { type: "drained"; ms: number; held: number; left: number }
@@ -496,8 +502,9 @@ export interface Runner {
    *  stopping or ending, whose loop knows its own processes (Loop.processes). A run's `end` resolves once its end is done, its
    *  processes gone: true when it ended for the machine's cause, false when it ended on its own terms first. */
   endable(): EndableRun[];
-  /** Stops claiming, lets each held run go on to its own end for up to drainMs, then stops every loop left where it can
-   *  resume, flushes and releases their runs. `loopsStopping`: told once, RUNNER_RENEWALS_SERVED_MS into the close or
+  /** Stops claiming (but for a run whose computer is kept here and that is answered during the drain:
+   *  DRAIN_CLAIM_LEFT_MS), lets each held run go on to its own end for up to drainMs, then stops every loop left where it
+   *  can resume, flushes and releases their runs. `loopsStopping`: told once, RUNNER_RENEWALS_SERVED_MS into the close or
    *  once the drain is over and every loop left has been told to stop, whichever comes first, with the end of a whole
    *  window from then (epoch ms; none told on a close already made): a run that drain lets finish may still need what
    *  its caller stops there (a ChatGPT renewal: stopRenewals), and what the caller waits for from then ends by that end,
@@ -632,6 +639,7 @@ export function startRunner(options: RunnerOptions): Runner {
     unknownBackoffMs = 200,
     endWaitMs = 5_000,
     drainMs = 0,
+    drainClaimLeftMs = DRAIN_CLAIM_LEFT_MS,
     maxLostRunners = MAX_LOST_RUNNERS,
     cleanupMs,
     releaseMarginMs = RELEASE_MARGIN_MS,
@@ -1868,12 +1876,13 @@ export function startRunner(options: RunnerOptions): Runner {
       clearTimeout(waited);
     }
     advance(held.fence, { type: "seal" });
+    // The loop's own final end, which gives the claim up: a refusal after it is expected.
+    const endedItself = !threw && isFinalRunState(end.state);
     try {
       if (shutdown.killed) return;
       // A loop that came back with a final end wrote it: its end commit landed, and a write that makes the run final is its
       // release (the store's rule). A renew answered Fenced after that commit is expected, never a lost claim: the end goes
       // on as any end does, made durable (a flush) before the runner says released. Any other lost claim writes nothing.
-      const endedItself = !threw && isFinalRunState(end.state);
       if (held.fence.state.lost && !endedItself) return;
       // A parked run brought back (a raise, an approval) whose loop threw before it could start stays parked: its waking
       // row keeps one more try, and the run is claimable again after a backoff; after the last try that row is refused
@@ -1973,6 +1982,11 @@ export function startRunner(options: RunnerOptions): Runner {
       if (end.state === "interrupted") emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: shutdown.closed && !closedItself ? "drain" : "interrupted" });
       if (isFinalRunState(end.state)) await announceEnd(claim, end.state === "failed" ? causeOfEnd(end) : undefined, held.asked());
     } catch (error) {
+      // The claim was lost while its loop was ending: its lease ran out, whether or not another runner has the run by now.
+      // A renewal's refusal is not read then (loseClaim), so the loss is said here, once, and only said: the next claim
+      // reads this one's attempt as before.
+      const { lost, landed: over } = held.fence.state;
+      if (isFenced(error) && !lost && !over && !endedItself && !shutdown.closed) emit({ type: "claim-lost", runId: claim.runId, epoch: claim.epoch, why: "fenced" });
       emit({ type: "error", runId: claim.runId, step: isFenced(error) ? "release (fenced)" : "release", message: message(error) });
     } finally {
       // Only its own entry: a run this runner lost and claimed again holds a new one under the same id. Its own keys go
@@ -2335,8 +2349,63 @@ export function startRunner(options: RunnerOptions): Runner {
     }
     return claims;
   };
+  /** Whether `value`, a run's kept row, keeps its computer here (computer-kept.ts keptBy) at `at`, nobody taking or ending it. */
+  const keepsHere = (value: unknown, at: number): boolean => {
+    const kept = keptOf(value);
+    return kept !== undefined && kept.until > at && !kept.ending && !kept.ended && kept.taking === undefined && incarnation !== undefined && keptBy(kept, { runner: name, incarnation });
+  };
+  const storeClock = async (): Promise<number> => (store.sealedKeys ? await store.sealedKeys.clock() : Date.now());
+  /** Whether a claim that a poll begun before the close made goes on in the drain all the same: a parked run whose computer
+   *  is kept here. Given back it would rest running, which no pin holds, and the next runner would take it on a new
+   *  computer. A read that fails says no: it is given back. */
+  const goesOnHere = async (claim: Claim): Promise<boolean> => {
+    if (!shutdown.closed || !drainClaims() || claim.from !== "parked" || !store.settings) return false;
+    try {
+      return keepsHere(await store.settings.get(`${KEPT_PREFIX}${claim.runId}`), await storeClock());
+    } catch {
+      return false;
+    }
+  };
+  /** The runs only this process can go on with on their own computer: parked, kept here (keepsHere), and
+   *  claimable now (answered, woken, stopped), its time to be kept not over. What a runner still claims while it drains,
+   *  and nothing else: the claim rule leaves them to it until that time, and to any runner after it. */
+  const keptHere = async (): Promise<string[]> => {
+    if (!store.settings || !incarnation) return [];
+    const rows = await store.settings.all({ prefix: KEPT_PREFIX });
+    const at = await storeClock();
+    const mine = rows.filter((row) => keepsHere(row.value, at)).map((row) => row.key.slice(KEPT_PREFIX.length));
+    if (mine.length === 0) return [];
+    const waiting = new Set(await store.runs.claimable({ runner: name }));
+    return mine.filter((runId) => waiting.has(runId) && !liveHold(runs.get(runId)));
+  };
+  /** Up to `free` of `runIds`, each claimed on its own; one another runner took meanwhile is passed over. */
+  const claimEach = async (runIds: readonly string[], free: number): Promise<Claim[]> => {
+    const claims: Claim[] = [];
+    for (const runId of runIds) {
+      if (claims.length >= free || !drainClaims()) break;
+      try {
+        const claim = await store.claim(runId, name, { leaseMs });
+        if (claim) claims.push(claim);
+      } catch (error) {
+        emit({ type: "error", runId, step: "claim", message: message(error) });
+        if (error instanceof Unanswered) await giveBackUnknown(claims);
+        break;
+      }
+    }
+    return claims;
+  };
+  /** Until when a draining runner still claims the runs kept here (Date.now()): DRAIN_CLAIM_LEFT_MS before its drain ends. */
+  let drainClaimsUntil = 0;
+  /** The runs the drain held, each by its newest hold (its `drained` event): those it began with, and those claimed in it. */
+  const heldInDrain = new Map<string, Held>();
+  const drainClaims = (): boolean => shutdown.draining && Date.now() < drainClaimsUntil;
   const claimMore = async () => {
-    if (polling || shutdown.closed) return;
+    // A poll begun before the close gives back what it claimed, but for a run the drain goes on with (goesOnHere); one begun
+    // in the drain claims the runs kept here alone, and gives them back once the drain is over.
+    const inDrain = shutdown.closed;
+    const claimsOver = () => (inDrain ? !shutdown.draining : shutdown.closed);
+    if (polling || (inDrain && !drainClaims())) return;
+    if (inDrain) shutdown.recoverUntil(Date.now() + leaseMs - stopMarginMs);
     polling = true;
     // Each claimed run's `runner.claim` step runs from here: the gate's read, then the claim's.
     const polledAt = stepNow();
@@ -2359,7 +2428,10 @@ export function startRunner(options: RunnerOptions): Runner {
       let claims: Claim[];
       try {
         const except = memory ? [] : [...runs.values()].filter(liveHold).map((held) => held.claim.runId);
-        claims = free <= 0 ? await claimPausedStops() : memory ? await claimByMemory(memory, free, weights) : await store.runs.claimMany(name, free, { leaseMs, ...(except.length > 0 ? { except } : {}) });
+        if (inDrain) {
+          const kept = free > 0 ? await keptHere() : [];
+          claims = kept.length === 0 ? [] : memory ? await claimByMemory(memory, free, weights, kept) : await claimEach(kept, free);
+        } else claims = free <= 0 ? await claimPausedStops() : memory ? await claimByMemory(memory, free, weights) : await store.runs.claimMany(name, free, { leaseMs, ...(except.length > 0 ? { except } : {}) });
       } catch (error) {
         if (error instanceof Unanswered) await giveBackUnknown([]);
         throw error;
@@ -2433,7 +2505,7 @@ export function startRunner(options: RunnerOptions): Runner {
             }, () => {});
             return;
           }
-          if (typeof lost === "number" && lost >= maxLostRunners && !shutdown.closed) endLost(claim, lost);
+          if (typeof lost === "number" && lost >= maxLostRunners && !claimsOver()) endLost(claim, lost);
         };
         if (!(deadlines instanceof Map)) {
           emit({ type: "error", runId: claim.runId, step: "learning deadline", message: deadlines.unread });
@@ -2460,8 +2532,10 @@ export function startRunner(options: RunnerOptions): Runner {
           }
         }
         const endsOnly = stop !== undefined && (overdue || claim.from === "queued" || stop.tries > 0 || (claim.from === "running" && (await neverStarted(claim))) || (claim.from === "parked" && ((await pausedIdle(claim.runId)) || (await keptElsewhere(claim)) || (stop.kind === "stop" && (await keptAtCap(claim))))));
+        const goesOn = await goesOnHere(claim);
         // Check intake after the last read, before choosing an end, a give-back or a loop.
-        const { closed, killed } = shutdown;
+        const { killed } = shutdown;
+        const closed = claimsOver() && !(goesOn && drainClaims());
         if (stop && endsOnly && !closed && !killed && !runs.has(claim.runId)) {
           const key = `${claim.runId}:${claim.epoch}`;
           endingClaims.add(key);
@@ -2504,6 +2578,8 @@ export function startRunner(options: RunnerOptions): Runner {
             void before.done.finally(() => replaced.delete(before));
           }
           hold(claim, leaseFrom, weights.get(claim.runId) ?? 0, deadline, before?.done, liveUsage.has(claim.runId));
+          const held = runs.get(claim.runId);
+          if (held && shutdown.draining) heldInDrain.set(claim.runId, held);
         } catch (error) {
           // The loop could not be made: the run fails here, so it is not claimed again and again.
           emit({ type: "error", runId: claim.runId, step: "create loop", message: message(error) });
@@ -2522,9 +2598,10 @@ export function startRunner(options: RunnerOptions): Runner {
   /** Up to `free` waiting runs, oldest first, while they fit `memory`'s budget beside what this runner holds (a lost
    *  claim's loop still running holds its weight too): each claimed on its own, its weight put in `weights`. The first that
    *  does not fit ends the claim, unless the runner holds nothing: then it is claimed alone. */
-  const claimByMemory = async (budget: RunnerMemory, free: number, weights: Map<string, number>): Promise<Claim[]> => {
+  const claimByMemory = async (budget: RunnerMemory, free: number, weights: Map<string, number>, kept?: readonly string[]): Promise<Claim[]> => {
     // As this runner's claimer: a run whose computer is kept for another runner still there is not among them.
-    const waiting = await store.runs.claimable({ limit: free, runner: name });
+    // `kept`: those a draining runner may still claim (keptHere).
+    const waiting = kept?.slice(0, free) ?? await store.runs.claimable({ limit: free, runner: name });
     if (waiting.length === 0) return [];
     const weighed = await budget.weigh(waiting);
     let heldMib = [...runs.values(), ...replaced].reduce((sum, held) => sum + held.mib, 0);
@@ -2541,7 +2618,7 @@ export function startRunner(options: RunnerOptions): Runner {
       if (liveHold(runs.get(runId))) continue;
       if (holding > 0 && heldMib + mib > budget.budgetMib) break;
       if (holding > 0 && room !== undefined && mib > room) break;
-      if (shutdown.closed) break;
+      if (kept ? !drainClaims() : shutdown.closed) break;
       // Another runner may have taken it since the read: then it is not this one's, and the next is tried. A claim that
       // throws ends this poll's claims, keeping those that landed: they are held below, never left claimed and unstarted.
       let claim: Claim | null;
@@ -2669,7 +2746,7 @@ export function startRunner(options: RunnerOptions): Runner {
     for (const held of runs.values()) if (held.learningDeadline !== undefined && at >= held.learningDeadline) cancelOverdue(held);
   };
   const poll = () => {
-    if (shutdown.closed) return;
+    if (shutdown.closed && !drainClaims()) return;
     clearTimeout(pollTimer);
     pollAgain = false;
     beat();
@@ -2678,7 +2755,7 @@ export function startRunner(options: RunnerOptions): Runner {
     claiming = claimed;
     void claimed.finally(() => {
       if (claiming === claimed) claiming = undefined;
-      if (shutdown.closed) return;
+      if (shutdown.closed && !drainClaims()) return;
       pollIn(pollAgain ? wakeWait(load(), random) : pollWait(pollMs, load(), random));
     });
   };
@@ -2699,7 +2776,7 @@ export function startRunner(options: RunnerOptions): Runner {
    *  claimed after its wake's wait (wakeWait), not up to a whole poll later. A poll in flight may have read the runs
    *  before it was queued, so one more follows that poll's end, after the same wait. */
   const claimNow = () => {
-    if (shutdown.closed) return;
+    if (shutdown.closed && !drainClaims()) return;
     if (claiming) pollAgain = true;
     else {
       const ms = wakeWait(load(), random);
@@ -2863,15 +2940,40 @@ export function startRunner(options: RunnerOptions): Runner {
         return Promise.all(ended);
       });
       const drained = going.filter((held) => !handedOn.includes(held));
+      for (const held of drained) heldInDrain.set(held.claim.runId, held);
       const drainFrom = Date.now();
       if (shutdown.draining && going.length > 0) {
+        // A run parked with its computer kept here and answered before the drain ends goes on here: no other runner
+        // reaches that computer, and none may claim the run while this one is there (the claim rule's pin). It is one more
+        // run of the drain, inside the same bound. A parked run nobody answered holds nothing up: once no run is held, one
+        // last read finds none to go on with, and the drain is over.
+        drainClaimsUntil = drainFrom + drainMs - drainClaimLeftMs;
+        const settledAll = async (): Promise<void> => {
+          const waited = new Set(going);
+          await Promise.all([handingOn, ...drained.map((held) => held.done)]);
+          while (shutdown.draining) {
+            await claiming;
+            let more = [...runs.values()].filter((held) => !waited.has(held));
+            if (more.length === 0 && drainClaims()) {
+              if (!claiming) poll();
+              await claiming;
+              more = [...runs.values()].filter((held) => !waited.has(held));
+            }
+            if (more.length === 0 && endings.size === 0) return;
+            for (const held of more) waited.add(held);
+            await Promise.all([...more.map((held) => held.done), ...endings]);
+          }
+        };
+        // A poll the close found in flight goes on by itself (poll's end).
+        if (!claiming) poll();
         let bound: NodeJS.Timeout | undefined;
-        await Promise.race([Promise.all([handingOn, ...drained.map((held) => held.done)]), new Promise<void>((resolve) => (bound = setTimeout(resolve, drainMs)))]);
+        await Promise.race([settledAll(), new Promise<void>((resolve) => (bound = setTimeout(resolve, drainMs)))]);
         clearTimeout(bound);
       }
+      clearTimeout(pollTimer);
       shutdown.endDrain();
       // How long the drain took, and what it left for the shutdown to hand back (the runner's metrics: runner-metrics.ts).
-      if (drained.length > 0) emit({ type: "drained", ms: Date.now() - drainFrom, held: drained.length, left: drained.filter((held) => !held.fence.state.ending && !held.fence.state.lost).length });
+      if (heldInDrain.size > 0) emit({ type: "drained", ms: Date.now() - drainFrom, held: heldInDrain.size, left: [...heldInDrain.values()].filter((held) => !held.fence.state.ending && !held.fence.state.lost).length });
       clearTimeout(commandTimer);
       const live = [...runs.values()].filter((held) => !held.fence.state.lost);
       // One window for the stop after the drain, the one runnerCloseBoundMs counts (runnerStopBy): the read below and
@@ -2909,7 +3011,8 @@ export function startRunner(options: RunnerOptions): Runner {
       for (const held of runs.values()) void held.done?.then(() => over.add(held));
       // Claims are renewed while the loops stop; a loop that never stops is given up at the end of the window the read
       // above began (runnerStopBy). A claim still in flight is waited for up to claimBy, inside that window.
-      await stopWithin(Promise.all([...live.map((held) => held.done), ...endings, until(claimBy, claiming)]));
+      // One the drain began has the stop's own window: its time began later than the close's.
+      await stopWithin(Promise.all([...live.map((held) => held.done), ...endings, drainClaimsUntil > closedAt ? claiming : until(claimBy, claiming)]));
       // Nothing of a run outlives its runner: every run's processes still alive at the window's end are killed now, at once.
       // So are those of an earlier hold of a run claimed again, kept beside its new hold until it settles (`replaced`: a
       // lost claim's loop still cleaning up), which leaves that set once it has.

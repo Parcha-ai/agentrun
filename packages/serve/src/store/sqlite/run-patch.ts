@@ -3,7 +3,7 @@
 // runs.update and for the journal's commit (store/journal), which stages the patch and calls this inside its own
 // transaction: the run's end and its outbox rows commit with the journal's last entry, or none of them do. The fence is
 // the first statement: `WHERE id = ? AND epoch = ?` changing no row throws Fenced, and the caller's transaction rolls back.
-import { CapFenced, CENSUS_UNSCANNED, endedReason, Fenced, lastMessageId, RUNNER_STALE_MS, STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, WITHDRAWN_BY_STOP, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
+import { CapFenced, CENSUS_UNSCANNED, endedReason, Fenced, lastMessageId, RUNNER_STALE_MS, STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, WAKE_OPENS, WITHDRAWN_BY_STOP, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
 import { NOT_A_LEARNING_RUN, reopenableRun } from "../run-life-sql.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
@@ -318,6 +318,7 @@ export const reopenableWhere = (d: Dialect): string =>
  *  A person's stop is the same (reopenableWhere): a message waiting at it is the run's next turn, as main's stop leaves one
  *  submitted before it to run, but not when the stop came before the turn began (turnBegan): then the person's messages
  *  sent before that stop are refused with WITHDRAWN_BY_STOP, and one sent after it still opens the run. A cancel's refuses it.
+ *  A person's stop refuses the messages of the run's own wakes, whenever they came: it ended those wakes.
  *  A run left final here has its launch secrets erased (its
  *  launch row's `sealed`); a run opened again keeps the ones its waiting message wrote.
  *  An end that keeps its job's end (`keepsEnd`: a look-back's, RunPatch.keepsEnd) is that end, which every reader served
@@ -407,11 +408,19 @@ async function eraseLaunchSecrets(tx: Pick<SqliteExecutor, "run">, runId: string
  *  'stopped', outcome 'stopped') that has a stop row of this end's: S, the newest by id, never by clock, that is not refused
  *  and is untaken or in this end's own takes (`takes`). A stop an earlier end took withdraws nothing here. A message is a
  *  person's own when its row names no origin and no feedback and does not say `reopens: false`. A message after S, and the
- *  rows of any other kind, are left to the end's usual handling. */
+ *  rows of any other kind, are left to the end's usual handling; but the messages of the run's own wakes, which such a stop
+ *  always refuses. */
 async function withdrawBeforeTurn(tx: Pick<SqliteExecutor, "run" | "get" | "all">, runId: string, now: number, dialect: Dialect, endEntry: number | undefined, takes: readonly number[]): Promise<void> {
   const body = readableJson(dialect, "commands.body");
   const stop = await tx.get<{ id: number | string | null }>("SELECT MAX(commands.id) AS id FROM commands, runs WHERE commands.run_id = ? AND runs.id = commands.run_id AND runs.state = 'stopped' AND runs.outcome = 'stopped' AND commands.kind = 'stop' AND commands.refused IS NULL AND (commands.taken_at IS NULL" + (takes.length ? ` OR commands.id IN (${takes.map(() => "?").join(", ")})` : "") + ")", runId, ...takes);
   if (stop?.id === null || stop?.id === undefined) return;
+  // A stop ends the run's own wakes (triggers.ts restWakes), so one whose message no turn took is refused with them, whether
+  // a turn had begun or not, and one that came between the stop and this end too: none opens the run after a stop.
+  // The run may have deleted the wake's row since: then a deleted trigger's message in the server's own words is one.
+  const trigger = dialect.jsonText(body, ["origin", "trigger_id"]);
+  await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer'
+    AND (EXISTS (SELECT 1 FROM triggers WHERE triggers.id = ${trigger} AND ${dialect.jsonText("triggers.target", ["wake", "by"])} = 'run')
+      OR (${trigger} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM triggers WHERE triggers.id = ${trigger}) AND substr(${dialect.jsonText(body, ["text"])}, 1, ${WAKE_OPENS.length}) = ?))`, now, endedReason("stopped"), runId, WAKE_OPENS);
   // A person's untaken message before the stop: a steer naming no origin and no feedback. An answer to a question (`reopens:
   // false`) is one too, but only a marked send refuses it here; the others are the end's usual handling.
   const person = `commands.run_id = ? AND commands.id < ? AND commands.taken_at IS NULL AND commands.refused IS NULL AND commands.kind = 'steer'

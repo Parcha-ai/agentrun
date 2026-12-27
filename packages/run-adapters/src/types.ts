@@ -625,6 +625,9 @@ export type TurnStatus = "completed" | "interrupted" | "failed";
 /** A session as `open` found it: new, cut off inside a turn (the adapter owes a recovery turn), or between turns. */
 export type SessionState = "new" | "open_turn" | "idle";
 
+/** How a turn no process answers any more ends (AdapterSession.owedTurn), as the run's person reads it. */
+export const TURN_UNANSWERED = "The last message may not have been answered.";
+
 export interface AdapterSession {
   readonly state: SessionState;
   /** Place the input, then send it: a new turn. `id`: the input's own request id (a follow-up's, such as a raised run's
@@ -641,8 +644,16 @@ export interface AdapterSession {
    *  written, its sub-agents' too, and the next turn runs none of them. An adapter whose next turn never runs a call an
    *  ended turn left has nothing to do for it. */
   settleOpenTurn(options?: { opening?: string; stopped?: boolean }): Promise<void>;
+  /** Answer as stopped each call the open turn left with no answer, its sub-agents' too, and leave the turn open: a person
+   *  stopped the turn and the session goes on, so what comes next runs none of them. A call whose end is recorded keeps it.
+   *  Only when `state` is `open_turn`. Absent: the harness's next turn never runs a call an earlier turn left. */
+  stopCalls?(): Promise<void>;
   /** Resolves when the turn in flight ends. */
   turnEnd(): Promise<{ status: TurnStatus; error?: string }>;
+  /** Asked once a turn ended: the end of a turn the session's records still hold open, or whose input they hold with no
+   *  turn for it yet; undefined when they hold none. It sends nothing: a turn already running is waited for, and one that
+   *  nothing runs ends failed (TURN_UNANSWERED). Absent: the harness cannot tell, and the host ends as the last turn did. */
+  owedTurn?(): Promise<{ status: TurnStatus; error?: string }> | undefined;
   /** Stop the turn in flight; calls it left open end interrupted. With `drainMs`, a pause: no new turn is sent, and the
    *  calls in flight run on until their outcomes are recorded, for at most `drainMs`, before the turn stops; the host
    *  refuses new calls and paid requests meanwhile (the runner's `stop` does). An adapter that cannot drain stops at

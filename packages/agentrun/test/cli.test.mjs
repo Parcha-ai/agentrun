@@ -294,10 +294,16 @@ test("help: agentrun help lists the commands, a noun lists its verbs, a command'
   const start = cli(["runs", "start", "--help"]);
   assert.equal(start.code, 0);
   assert.match(start.out, /--max-cost-usd NUMBER/);
+  // The two commands whose body fields differ between servers say so, and no other does.
+  const fieldsNote = "\n\nA server may not take every body field above: it then refuses the request, and its error names the field.";
+  assert.ok(start.out.includes(fieldsNote), start.out);
+  assert.ok(cli(["runs", "message", "--help"]).out.includes(fieldsNote));
+  assert.ok(!cli(["agents", "create", "--help"]).out.includes(fieldsNote.trim()));
   const guide = readFileSync(join(ROOT, "packages/agentrun/skills/agentrun-cli/references/commands.md"), "utf8");
   assert.match(guide, /\bagentrun codex\b/);
   assert.match(guide, /\bagentrun claude\b/);
   assert.match(guide, /\bagentrun pi\b/);
+  assert.equal(guide.split(fieldsNote).length, 3, "the guide says it at the same two commands");
   assert.doesNotMatch(guide, /\bagentrun agy\b/);
   assert.match(cli(["--help"]).out, /^Usage: npx @parcha\/agentrun \[--port N\]/);
 });

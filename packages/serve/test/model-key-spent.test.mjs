@@ -819,6 +819,20 @@ test("a stop of a run waiting on its key outlives its server, and the run can st
   await follow(next.api, at.runId, ["cancelled"], { deadlineMs: 60_000 });
 });
 
+test("a stop of a waiting run sent again under its key to a new server answers as stopped, marked replayed, and writes nothing", { timeout: 200_000 }, async (t) => {
+  const data = join(await scratch(t), "agents");
+  const at = await waitingRun(t, "pi", { server: { data } });
+  const stop = async (on) => {
+    const answered = await on.api("POST", `/runs/${at.runId}/stop`, {}, { "idempotency-key": "stop-once" });
+    return [answered.status, answered.body.stopped, answered.headers.get("idempotent-replayed")];
+  };
+  assert.deepEqual(await stop(at), [200, true, null]);
+  const written = await commandsOf(at, at.runId);
+  await at.close();
+  const next = await serve(t, { data, faux: undefined });
+  assert.deepEqual([await stop(next), await commandsOf(next, at.runId), await pendingOf(next, at.runId), at.posts().length], [[200, true, "true"], written, "stopped", 1]);
+});
+
 test("a person's message with a new key that a stop lands under still opens the waiting run, once", { timeout: 200_000 }, async (t) => {
   let stop;
   const at = await waitingRun(t, "pi", { server: { beforeSubmit: async () => {

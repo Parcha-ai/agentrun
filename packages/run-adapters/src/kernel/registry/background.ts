@@ -215,7 +215,7 @@ const bashBackground = async (processes: Processes, args: unknown, hands: Hands,
   watch.quiet = undefined; // one runs now, whatever an older end still waits for
   changed(processes);
   const told = [...watch.listeners.values()].map((tells) => tells()).find((words) => words) ?? "";
-  return { text: `Started background process ${id} (process group ${pid})${tty ? " on a terminal" : ""}.${told} Its output goes to ${log} in work/: read it with bash_output {"id": "${id}"}, write its stdin with bash_input, end it with bash_signal.${after(note)}`, details: { id, log, pid, ...(tty ? { tty } : {}) } };
+  return { text: `Started background process ${id} (process group ${pid})${tty ? " on a terminal" : ""}.${told} Its output goes to ${log} in work/: read it with bash_output {"id": "${id}"}, write its stdin with bash_input, end it with bash_signal. It is ended when this run ends: say so to a person who expects it to stay.${after(note)}`, details: { id, log, pid, ...(tty ? { tty } : {}) } };
 };
 
 const bashOutput = async (processes: Processes, args: unknown): Promise<ToolAnswer> => {

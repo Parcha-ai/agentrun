@@ -92,17 +92,17 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | @connectrpc/connect-web | 2.3.0 | Apache-2.0 | agentrun, computer, serve | no | 1 |
 | @connectrpc/connect | 2.3.0 | Apache-2.0 | agentrun, computer, serve | no | 1 |
 | @e2b/dockerfile-utils | 0.1.1 | Apache-2.0 | agentrun, computer, serve | no | 1 |
-| @earendil-works/chord | 1.11.0 | MIT | agentrun, pi-browser, serve | no | 1 |
-| @earendil-works/pi-agent-core | 1.11.0 | MIT | agentrun, serve | no | 1 |
-| @earendil-works/pi-ai | 1.11.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
-| @earendil-works/pi-codemode | 1.11.0 | MIT | agentrun, pi-browser, serve | no | 1 |
-| @earendil-works/pi-coding-agent | 1.11.0 | MIT | agentrun, serve | no | 1 |
-| @earendil-works/pi-durable | 1.11.0 | MIT | agentrun, pi-browser, serve | no | 1 |
+| @earendil-works/chord | 1.12.0 | MIT | agentrun, pi-browser, serve | no | 1 |
+| @earendil-works/pi-agent-core | 1.12.0 | MIT | agentrun, serve | no | 1 |
+| @earendil-works/pi-ai | 1.12.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @earendil-works/pi-codemode | 1.12.0 | MIT | agentrun, pi-browser, serve | no | 1 |
+| @earendil-works/pi-coding-agent | 1.12.0 | MIT | agentrun, serve | no | 1 |
+| @earendil-works/pi-durable | 1.12.0 | MIT | agentrun, pi-browser, serve | no | 1 |
 | @earendil-works/pi-images | 0.1.1 | MIT | agentrun, pi-browser, serve | no | 1 |
-| @earendil-works/pi-mcp | 1.11.0 | MIT | agentrun, serve | no | 1 |
-| @earendil-works/pi-schema | 1.11.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
-| @earendil-works/pi-telemetry | 1.11.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
-| @earendil-works/pi-tui | 1.11.0 | MIT | agentrun, serve | no | 1 |
+| @earendil-works/pi-mcp | 1.12.0 | MIT | agentrun, serve | no | 1 |
+| @earendil-works/pi-schema | 1.12.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @earendil-works/pi-telemetry | 1.12.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @earendil-works/pi-tui | 1.12.0 | MIT | agentrun, serve | no | 1 |
 | @emnapi/core | 2.0.0-beta.2 | MIT | eve | yes | 1 |
 | @emnapi/runtime | 2.0.0-beta.2 | MIT | eve | yes | 1 |
 | @emnapi/wasi-threads | 2.2.0 | MIT | eve | yes | 1 |

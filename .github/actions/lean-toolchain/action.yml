@@ -1,0 +1,44 @@
+name: Lean toolchain
+description: >
+  What spec/lean's build (lake build) runs on: elan, and the Lean toolchain that spec/lean/lean-toolchain names, both under
+  ~/.elan, with ~/.elan/bin on the path. The folder is restored from the Actions cache by its exact key; where the cache
+  holds none, elan's installer is downloaded, checked against its sha256 and run, and elan downloads the toolchain.
+inputs:
+  save:
+    description: >
+      'true' stores ~/.elan when the cache held none under the key. For a run on main alone (main-check.yml): every other
+      run can restore what main stored, and nothing can restore what a merge-queue group's branch stored.
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    # The key names the installer's version, the one of the download below, and the toolchain's: a new version of either
+    # starts from an empty folder, so no restore-keys.
+    - name: Restore elan and the Lean toolchain
+      id: cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.elan
+        key: lean-toolchain-${{ runner.os }}-elan-v4.2.4-${{ hashFiles('spec/lean/lean-toolchain') }}
+    - name: Install elan
+      shell: bash
+      run: |
+        if [ ! -x "$HOME/.elan/bin/elan" ]; then
+          # A 5xx answer, a 429 or a timeout is asked again, for about a minute in all.
+          curl -sSfL --retry 6 https://raw.githubusercontent.com/leanprover/elan/v4.2.4/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+          # Reviewed installer bytes for elan v4.2.4; a retargeted tag fails here instead of running.
+          echo "a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53  $RUNNER_TEMP/elan-init.sh" | sha256sum --check --strict
+          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+        fi
+        echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+    # Without this, lake's first run downloads the toolchain, after the folder was stored. One already there is kept.
+    - name: Install the toolchain lean-toolchain names
+      shell: bash
+      run: |
+        "$HOME/.elan/bin/elan" toolchain install "$(cat spec/lean/lean-toolchain)"
+    - name: Store elan and the Lean toolchain
+      if: inputs.save == 'true' && steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.elan
+        key: ${{ steps.cache.outputs.cache-primary-key }}

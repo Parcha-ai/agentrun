@@ -21,7 +21,7 @@ after(() => rmSync(ROOT, { recursive: true, force: true }));
 const SCHEMAS = { Out: { type: 'object', required: ['answer'], properties: { answer: { type: 'string' } }, additionalProperties: false } };
 const doc = (root) => ({ v: 2, name: 'codex', schemas: SCHEMAS, output: { schemaId: 'Out', path: 'final' }, root });
 
-function lagging(script, lagMs) {
+function lagging(script, lagMs, more = {}) {
   const dir = mkdtempSync(join(ROOT, 't-'));
   const file = join(dir, 'script.json');
   writeFileSync(file, JSON.stringify(script));
@@ -36,6 +36,7 @@ function lagging(script, lagMs) {
     sessionsDir: join(dir, 'sessions'),
     standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_MODEL: 'remote', FAKE_CODEX_SCRIPT: file, FAKE_CODEX_LAG_MS: String(lagMs) } },
     fetch,
+    ...more,
   });
 }
 
@@ -50,6 +51,18 @@ test("a never tool's call whose function_call line reaches the log 2 s late runs
   assert.equal(result.status, 'complete', JSON.stringify(result.error ?? null));
   assert.deepEqual(result.output, { answer: 'paid' });
   assert.equal(charged, 1, 'the charge ran once, not declined for its lagging line');
+});
+
+// Each call looks for its line with pauses of its own, so the one asked later can see it first.
+for (const lagMs of [160, 360, 760]) test(`one answer's calls run in the order Codex asked for them, whichever sees its line first (the lines ${lagMs} ms late)`, { timeout: 120_000 }, async () => {
+  const ran = [];
+  const tools = ['first', 'second', 'third'].map((name, at) => ({ name, description: `Do the ${name}.`, inputSchema: { type: 'object' }, replay: at === 1 ? 'safe' : 'never', call: async () => { ran.push(name); return { text: name }; } }));
+  const calls = [{ tool: 'first' }, { tool: 'second', after: 60 }, { tool: 'third', after: 60 }];
+  const codex = lagging([`together ${JSON.stringify(calls)}`, 'call submit {"value":{"answer":"done"}}'], lagMs, { gate: async () => 'allow' });
+  const result = await runWorkflow(doc({ node: 'agent', label: 'task', instructions: 'Answer.', tools: tools.map((tool) => tool.name), out: 'Out', as: 'final' }), {}, { runNode: createHarnessRunner(codex, { store: memorySessionStore(), tools }) });
+
+  assert.equal(result.status, 'complete', JSON.stringify(result.error ?? null));
+  assert.deepEqual(ran, ['first', 'second', 'third']);
 });
 
 test('the barrier looks until the line comes, stops at once on a no, and declines at its bound', async () => {

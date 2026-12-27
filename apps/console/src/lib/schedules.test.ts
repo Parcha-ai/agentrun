@@ -106,6 +106,9 @@ describe("why a trigger turned itself off", () => {
     expect(disabledWords(trigger({ enabled: false, disabled: { at: "2026-11-05T09:00:00Z", reason: "agent_archived", detail: "Its agent Triage is archived." } }))).toBe("Turned off: Its agent Triage is archived.");
     expect(disabledWords(trigger({ enabled: false, disabled: null }))).toBeNull();
   });
+  it("says a person turned it off when the server names that, which comes with no detail", () => {
+    expect(disabledWords(trigger({ enabled: false, disabled: { at: "2026-11-05T09:00:00Z", reason: "turned_off_by_person" } }))).toBe("Turned off by a person.");
+  });
 });
 
 describe("a schedule's cost cap, in words", () => {

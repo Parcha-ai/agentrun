@@ -15,6 +15,7 @@ import {
   gatewayHandler,
   gatewayUrl,
   isBrandedMachine,
+  journalRecords,
   type MachineTail,
   ModelSteps,
   journalTurn,
@@ -22,6 +23,7 @@ import {
   NativeJournal,
   placeSubmissions,
   recoveryNote,
+  recoveryUserTurn,
   restartEvent,
   type ResultBudget,
   type TurnBudget,
@@ -38,10 +40,11 @@ import {
   type TranscriptEntry,
 } from './host/process.js';
 import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SANDBOX_DOC } from './host/sandbox.js';
-import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest } from './app-server.js';
+import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest, within } from './app-server.js';
 import type { AttachLink, AttachPoint } from './attach.js';
 import { threadInstructions } from './catalog.js';
 import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
+import { CallLine } from './call-line.js';
 import { codeMode, REAL_CLOCK, type SilenceClock } from './code-mode.js';
 import { BEGIN_MS, childContext, Children } from './children.js';
 import { NESTED_CALL } from './scripts.js';
@@ -53,6 +56,7 @@ import {
   isRolloutPath,
   isSessionMeta,
   type RolloutCall,
+  type RolloutSummary,
   rolloutPathIn,
   rolloutStream,
   rolloutText,
@@ -914,6 +918,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const id = callIdOf(line);
         if (id) logged.add(id);
       }
+      const callLine = new CallLine((name) => Boolean(bridge.get(name)), AbortSignal.any([ctx.signal, machine.signal]));
       const children = options.subagents ? new Children({
         ctx,
         machine,
@@ -1043,6 +1048,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           journal.append(stream, line);
           const id = callIdOf(line);
           if (id) logged.add(id);
+          callLine.wrote(line);
           children?.readLine(line);
           if (endsTurn(line)) turnEnds++;
         }
@@ -1050,7 +1056,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       /** A halted drive's last rollout lines (mirror's `closing`), each step bounded by FINAL_MIRROR_MS: never more than that
        *  holds the stop. Lines it can't keep are said, and left as before (the next drive resumes from what is kept). */
       finalMirror = async () => {
-        const bound = <T>(p: Promise<T>) => Promise.race([p, sleep(FINAL_MIRROR_MS).then(() => { throw new Error(`not within ${FINAL_MIRROR_MS} ms`); })]);
+        const bound = <T>(p: Promise<T>) => within(p, FINAL_MIRROR_MS, (): never => { throw new Error(`not within ${FINAL_MIRROR_MS} ms`); });
         journal.checkpointOnClose({ signal: AbortSignal.timeout(2 * FINAL_MIRROR_MS), deadline: Date.now() + 2 * FINAL_MIRROR_MS });
         try {
           await bound(tail!.sync());
@@ -1606,6 +1612,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         fan: typeof bridge;
         code: ReturnType<typeof codeMode>;
         slot: Mutex;
+        /** Where a thread's calls stand, in the order its model made them, until each has its line and takes the slot. */
+        entry: CallLine;
         barrier(callId: string): Promise<boolean>;
         read(): void;
         /** Whether the turn that made the call was interrupted: a call still waiting for its slot is not run. */
@@ -1624,26 +1632,36 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // host's gate, every fresh call's line goes in first too: a park seals the run's log, and a resume settles a
         // parked call only from its line (a replay-safe call whose line lags is still asked, as before). A script's nested
         // call has no line of its own: code mode tied it to its script's line before this, or declined it (code-mode.ts admit).
+        const nested = NESTED_CALL.test(callId);
         const fresh = Boolean(callId) && !ctx.isMemoized(toolKey(callId));
-        const inLog = fresh && !NESTED_CALL.test(callId) && (tool?.replay === 'never' || options.gate) ? await lane.barrier(callId) : true;
-        if (tool?.replay === 'never' && !inLog) {
-          return { contentItems: [{ type: 'inputText', text: LAGGING_RESULT }], success: false };
-        }
-        lane.read();
-        lane.before?.(callId, String(p.tool));
-        // Tracked for the invocation: a re-attach waits for it, so the next drive reads its real outcome.
-        // A script's replay-safe call runs beside its siblings, a few at a time; every other call takes the one app tool slot.
-        const fans = NESTED_CALL.test(callId) && tool?.replay === 'safe';
         // A nested call of a script that ended while the call waited for its slot is not run (code-mode.ts endedScript).
         const call = (via: typeof bridge) => (lane.cut?.(p.turnId) ? notRun(callId, String(p.tool), p.arguments ?? {}, CUT_CALL_TEXT) : lane.code.endedScript(callId) ? notRun(callId, String(p.tool), p.arguments ?? {}) : via.call(String(p.tool), p.arguments ?? {}, callId));
-        // The call's transcript entry is in the log before its intent, as the one slot's calls have it: a recovery reads which
-        // turn's script made a call from that order. Calls arriving together share the commit.
-        const run = fans
-          ? invocation.nested.run(async () => {
-              await journal.flush();
-              return call(lane.fan);
-            })
-          : lane.slot.run(() => call(lane.bridge));
+        // It looks for its line from now on, beside its siblings: calls whose lines never come wait out one bound together.
+        const looked = fresh && !nested && (tool?.replay === 'never' || options.gate) ? lane.barrier(callId) : Promise.resolve(true);
+        looked.catch(() => {}); // Read in its turn, below.
+        /** The call's line, its transcript entry, and its place in the slot. Undefined: its line never came, and it is not run. */
+        const enter = async (): Promise<{ run: Promise<ToolResult> } | undefined> => {
+          const inLog = await looked;
+          if (tool?.replay === 'never' && !inLog) return undefined;
+          lane.read();
+          lane.before?.(callId, String(p.tool));
+          // A script's replay-safe call runs beside its siblings, a few at a time; every other call takes the one app tool slot.
+          // The call's transcript entry is in the log before its intent, as the one slot's calls have it: a recovery reads which
+          // turn's script made a call from that order. Calls arriving together share the commit.
+          const run = nested && tool?.replay === 'safe'
+            ? invocation.nested.run(async () => {
+                await journal.flush();
+                return call(lane.fan);
+              })
+            : lane.slot.run(() => call(lane.bridge));
+          return { run };
+        };
+        // The calls of one answer take the slot in the order the model made them, not in the order they or their looks came.
+        // A script's call has no line to wait for, and its script may be what the calls in line wait behind.
+        const entered = await (nested ? enter() : lane.entry.enter(callId, () => looked.then(() => lane.read()), enter));
+        if (!entered) return { contentItems: [{ type: 'inputText', text: LAGGING_RESULT }], success: false };
+        // Tracked for the invocation: a re-attach waits for it, so the next drive reads its real outcome.
+        const { run } = entered;
         invocation.inflight.add(run);
         void run.then(
           () => invocation.inflight.delete(run),
@@ -1657,6 +1675,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         fan: fanBridge,
         code,
         slot: invocation.fg,
+        entry: callLine,
         barrier,
         read: () => mirror(),
         before: (callId, name) => {
@@ -1746,7 +1765,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
        *  built-ins are off, so nothing of its own is approved). */
       const childAnswer = async (from: Children, id: string, req: RpcServerRequest): Promise<unknown> => {
         const child = await guard(from.ready(id));
-        const lane: Lane = { bridge: child.bridge, fan: child.bridge, code: child.code, slot: child.slot, barrier: (callId) => from.barrier(child, callId), read: () => mirrorChildren(), cut: (turn) => from.cut(turn) };
+        const lane: Lane = { bridge: child.bridge, fan: child.bridge, code: child.code, slot: child.slot, entry: child.entry, barrier: (callId) => from.barrier(child, callId), read: () => mirrorChildren(), cut: (turn) => from.cut(turn) };
         return child.code.request((r: RpcServerRequest) => (r.method === 'item/tool/call' ? hostCall(r.params ?? {}, lane) : onRequest(r)))(req);
       };
       const handlers: AppServerOptions = {
@@ -2094,7 +2113,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       }
       if (note) {
         const summary = summarizeRollout(lines);
-        const owed = owedSubmissions(ctx.state(), note.turn.placed, summary.clientIds);
+        const owed = owedSubmissions(ctx.state(), note.turn.placed, summary);
         // The host takes a steer's row on `message_taken`, and a crash may have come before it was said: the steers Codex
         // already has are said here, those this recovery's turn carries once they are placed with it. Nothing is re-sent.
         const sayTaken = (ids: readonly string[]) => {
@@ -2201,7 +2220,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // A client that comes from here on waits for the next drive: this app-server answers nothing more.
       if (linked) options.attach?.unlink(linked, ctx.signal);
       child.end();
-      await Promise.race([child.exited, sleep(2000)]);
+      await within(child.exited, 2000, () => undefined);
       if (!ctx.signal.aborted && !machine.signal.aborted) {
         const live = <T>(p: Promise<T>): Promise<T> => Promise.race([p, stopped, lost]);
         await live(synced());
@@ -2328,9 +2347,12 @@ export function recoveryClientId(n: number, carried: readonly Submission[]): str
  * Placed submissions of the open turn that Codex never recorded: no user
  * message in the rollout has their id as its `client_id`, alone or among
  * the ids a recovery note's turn carried. A crash between placing and
- * sending, or a steer it accepted but had not written yet.
+ * sending, or a steer it accepted but had not written yet. One whose line
+ * is in the rollout and not the next, which has its id, is not owed: a
+ * line logged after the submission was placed, and saying what it says. An
+ * earlier line with the same words is an earlier message.
  */
-export function owedSubmissions(state: SessionState, placed: string[], clientIds: Set<string>): Submission[] {
+export function owedSubmissions(state: SessionState, placed: string[], { clientIds, unnamed, threadId }: Pick<RolloutSummary, 'clientIds' | 'unnamed' | 'threadId'>): Submission[] {
   const recorded = new Set<string>();
   for (const id of clientIds) {
     recorded.add(id);
@@ -2338,10 +2360,19 @@ export function owedSubmissions(state: SessionState, placed: string[], clientIds
     const at = id.indexOf(':', RECOVER_PREFIX.length);
     if (at >= 0) for (const carried of id.slice(at + 1).split(',')) recorded.add(carried);
   }
-  return placed
+  let owed = placed
     .filter((id) => !recorded.has(id))
     .map((id) => state.submissions.find((s) => s.id === id))
     .filter((s): s is Submission => !!s && (s.kind === 'prompt' || s.kind === 'steer' || s.kind === 'followUp'));
+  if (!threadId || owed.length === 0 || unnamed.length === 0) return owed;
+  const loggedAt = journalRecords(state, rolloutStream(threadId)).map((r) => r.at);
+  const placedAt = new Map(state.effectOrder.flatMap((e, at) => e.placed.map((id) => [id, at] as const)));
+  for (const { line, text } of unnamed) {
+    // The first of what is left, or the first few in one message, as a recovery's turn carries them.
+    const last = owed.findIndex((s, i) => (loggedAt[line] ?? -1) > placedAt.get(s.id)! && recoveryUserTurn(owed.slice(0, i + 1).map((o) => o.text ?? ''), []) === text);
+    owed = owed.slice(last + 1);
+  }
+  return owed;
 }
 
 /**

@@ -298,6 +298,9 @@ async function responsesGateway(t, text) {
  *  `land` lays it, or fails with `fails`). The gate opens once the claim is seen waiting for the install (its spec's
  *  installSettled entered) with the run still running; `stop`: the person stops the run instead. Returns the run's end. */
 async function claimedMidInstall(t, harness, { fails, stop = false, whileWaiting } = {}) {
+  // Hooks run in the order they were made: the runner is closed before its folder is removed.
+  let close = async () => {};
+  t.after(() => close());
   const dir = scratch(t, "runner-cli-install-wait");
   const { env: harnessEnv, model, answer } = await harness.setup(t, dir);
   const entry = HARNESS_INSTALLS[harness.id];
@@ -316,13 +319,13 @@ async function claimedMidInstall(t, harness, { fails, stop = false, whileWaiting
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
   let runner;
-  t.after(async () => {
+  close = async () => {
     held.open();
     await installing;
     await runner?.close().catch(() => {});
     await store.close().catch(() => {});
     await server.close().catch(() => {});
-  });
+  };
   await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer briefly.", harness: harness.id, tools: ["read"] } });
   const launch = { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness: harness.id, model };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });

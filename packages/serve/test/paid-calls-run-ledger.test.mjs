@@ -113,6 +113,55 @@ test("a charge whose commit lands and whose booking does not (its claim lost bet
   assert.deepEqual(requests.map(({ call, tool, tag, owed }) => ({ call, tool, tag, owed })), [{ call: "c1", tool: "browser", tag: "s1", owed: true }], "one owed step, under its call, for the browser's session");
 });
 
+for (const [how, refuseBooking] of [
+  ["its write fails", (claim) => void (claim.failing = true)],
+  ["a newer claim holds the ledger", async (_claim, store) => void (await claimOn(store))],
+]) test(`a charge journaled and not booked when its runner was killed, and which the ledger does not take at the next claim's reopen either (${how}), is booked from the journal by a later claim, once`, async () => {
+  const store = memorySessionStore();
+  const root = [];
+  /** The run taken up by a new claim: its browser on the ledger, what it logs, and its reopen, which reads the root's
+   *  charges back. While `failing`, no write of its ledger lands. */
+  const takeUp = async () => {
+    const claim = { failing: false, said: [] };
+    const sessions = { ...store, open: async (key) => {
+      const writer = await store.open(key);
+      return { ...writer, append: async (records) => { if (claim.failing) throw new Error("the ledger's write failed"); return writer.append(records); } };
+    } };
+    const spend = browserSpend("browserbase", { usdPerHour: 0.12, minimumS: 60 }, 180, async () => {}, (line) => void claim.said.push(line), { paid: await claimOn(sessions) });
+    const harness = { snapshot: async () => ({ rows: {} }), conversation: async () => ({ entries: async () => ({ items: root, next: undefined }) }) };
+    const reopen = async () => {
+      await spend.reopened(harness, { Inventory: "inventory", Sessions: "sessions" }, {});
+      await spend.ledgerIdle?.();
+    };
+    return Object.assign(claim, { spend, reopen });
+  };
+  // Read off the records: a claim opened to read them would fence the one under test.
+  const spent = async () => sessionSpendOf(await store.read(cap.TOOL_SESSION)).spentUsd;
+  const unbooked = (claim) => claim.said.filter((line) => line.includes("browser_spend_unbooked")).length;
+
+  // The killed runner: its charge's commit lands on the root, and it is gone before that commit reaches its booking.
+  const killed = await takeUp();
+  await killed.spend.onCharge({ state: "priced", usd: 0.0014, seconds: 42, tag: "s1", conversationId: 1, provider: "browserbase", at: new Date().toISOString(), final: true }, { appendEntry: async (_conversation, value) => void root.push(value) });
+  assert.deepEqual(root.map(({ kind }) => kind), [BROWSER_CHARGED], "the charge is journaled");
+  near(await spent(), 0, "the ledger never saw it");
+
+  const next = await takeUp();
+  await refuseBooking(next, store);
+  await next.reopen();
+  assert.equal(unbooked(next), 1, `the next claim's booking did not land, and is said: ${JSON.stringify(next.said)}`);
+  near(await spent(), 0, "still not booked");
+
+  const later = await takeUp();
+  await later.reopen();
+  assert.equal(unbooked(later), 0, `the later claim's booking landed: ${JSON.stringify(later.said)}`);
+  near(await spent(), 0.0014, "booked by the later claim");
+  await later.reopen();
+  await (await takeUp()).reopen();
+  near(await spent(), 0.0014, "the total holds it once, after a second reopen and one more claim's");
+  const requests = (await store.read(cap.TOOL_SESSION)).filter((r) => r.kind === "runner.request").map((r) => r.data);
+  assert.deepEqual(requests.map(({ tool, tag, owed }) => ({ tool, tag, owed })), [{ tool: "browser", tag: "s1", owed: true }], "one owed step, for the browser's session");
+});
+
 test("a charge whose commit fails books nothing on the ledger", async () => {
   const store = memorySessionStore();
   const spend = browserSpend("browserbase", { usdPerHour: 0.12, minimumS: 60 }, 180, async () => {}, () => {}, { paid: await claimOn(store) });

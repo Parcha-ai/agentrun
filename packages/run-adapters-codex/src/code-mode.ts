@@ -150,9 +150,9 @@ export function endedTurnSince(state: SessionState): number {
 export const waitStoppedText = (cell: string) =>
   `The session stopped while waiting on cell ${cell}; that cell's script was cut off, and nothing was run again. Check the actual state before relying on it.`;
 
-/** A nested call's tie record: its exec, the turn it ran in, and the call itself (Codex's name for its tool, its arguments), so a
+/** A nested call's tie record: its exec, the turn it ran in (`since` the session's, `turn` Codex's), and the call itself (Codex's name for its tool, its arguments), so a
  *  resume can run a call that never reached its intent (a park held it at the host's gate) under its own id. */
-type Tie = { callId: string; exec: string | null; since?: number; tool?: string; args?: unknown };
+type Tie = { callId: string; exec: string | null; since?: number; turn?: string; tool?: string; args?: unknown };
 
 /** What the log holds of one nested call: the session's record, the rollout's completion line, and what the turn's recovery note
  *  calls it (`told`, by call id). */
@@ -513,7 +513,7 @@ export function codeMode(deps: CodeModeDeps) {
               deps.ownCalls.nestedIn(callId, exec);
             }
             // Never the unwatched-answer marker: a call tied to no known exec is journaled with none.
-            journal.append(NESTED_STREAM, { callId, exec: exec === undefined || exec === UNWATCHED ? null : exec, since: openTurn(ctx.state())?.since ?? -1, tool: String(p.tool), args: p.arguments ?? {} } satisfies Tie);
+            journal.append(NESTED_STREAM, { callId, exec: exec === undefined || exec === UNWATCHED ? null : exec, since: openTurn(ctx.state())?.since ?? -1, ...(typeof p.turnId === "string" ? { turn: p.turnId } : {}), tool: String(p.tool), args: p.arguments ?? {} } satisfies Tie);
             // The tie is in the log before the call goes on to the host's gate or runs: a park seals the log, and a resume
             // finishes a parked call only from its tie (the harness's barrier, which flushes a call of the model's own, is
             // not run for a nested call).
@@ -555,8 +555,9 @@ export function codeMode(deps: CodeModeDeps) {
      *  both repairs (with a recovery note and without) inject what this leaves. A recovered script's output (a cut-off exec's, a resumed
      *  `wait`'s) quotes each finished call's result as the script was handed it and holds its whole to its own bound
      *  (scripts.ts recoveryMaxChars, at the session's window); on a resume, the calls it tells the outcome of are recorded for the note (SHOWN_STREAM). `resume`: the open turn a recovery note resumes, whose
-     *  parked nested calls run now; the repair of an ended turn (repairUnnoted) only tells, and runs nothing. */
-    async recoverItems(items: Record<string, unknown>[], dangling: readonly Dangling[], lines: readonly string[], since: number, resume = false): Promise<void> {
+     *  parked nested calls run now; the repair of an ended turn (repairUnnoted) only tells, and runs nothing. `stopped`: the ids of
+     *  turns that were stopped, and of their calls: nothing of their scripts runs, nor, with any, a call that names neither. */
+    async recoverItems(items: Record<string, unknown>[], dangling: readonly Dangling[], lines: readonly string[], since: number, resume = false, stopped: ReadonlySet<string> = new Set()): Promise<void> {
       const ties = (await journal.read<Tie>(NESTED_STREAM)).map((r) => r.data);
       const execs = dangling.filter(isExec).map((d) => d.callId);
       const rolled = completedNested(lines);
@@ -574,6 +575,8 @@ export function codeMode(deps: CodeModeDeps) {
       const yieldedTies: Tie[] = [];
       const ranBefore = resume ? new Set((await journal.read<{ callId: string }>(RESUMED_STREAM)).map((r) => r.data.callId)) : new Set<string>();
       for (const tie of resume ? ties : []) {
+        const from = tie.exec ?? tie.turn;
+        if (from === undefined ? stopped.size > 0 : stopped.has(from)) continue;
         const cutOff = tie.exec === null ? tie.since === since && execs.length > 0 : cut.has(tie.exec);
         const yielded = !cutOff && carrier >= 0 && tie.since === since;
         const done = ctx.state().effects.get(toolKey(tie.callId));
