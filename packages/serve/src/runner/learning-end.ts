@@ -927,10 +927,13 @@ export function traceFrom(timeline: readonly TimelineEvent[], refuse: readonly s
 }
 
 /** Whether a correction merged into agent `agentId`'s learning after `since`: a time (ms), or a save (`seed`, a run's
- *  start: null, the empty seed before any save). A correction is a run's or a person's save that changed corrections.md,
- *  read newest first, a page of CORRECTED_SAVES at a time, until a save at or before `since` (that save itself). */
-export async function correctedSince(store: Pick<Store, "learning">, agentId: string, since: number | { readonly seed: string | null }): Promise<boolean> {
-  const reached = (save: { readonly at: number; readonly id: string }) => (typeof since === "number" ? save.at <= since : save.id === since.seed);
+ *  start: null, the empty seed before any save), or a save's `version`, which finds its place in the saves' order also
+ *  once a purge hid that save (0: before any save). A correction is a run's or a person's save that changed
+ *  corrections.md, read newest first, a page of CORRECTED_SAVES at a time, until a save at or before `since` (that save
+ *  itself). */
+export async function correctedSince(store: Pick<Store, "learning">, agentId: string, since: number | { readonly seed: string | null } | { readonly version: number }): Promise<boolean> {
+  const reached = (save: { readonly at: number; readonly id: string; readonly version: number }) =>
+    typeof since === "number" ? save.at <= since : "version" in since ? save.version <= since.version : save.id === since.seed;
   for (let before: number | undefined; ;) {
     const { saves, more } = await store.learning.saves(agentId, { limit: CORRECTED_SAVES, ...(before !== undefined ? { before } : {}) });
     for (const save of saves) {
