@@ -23,6 +23,7 @@ import {
 } from "@earendil-works/pi-durable/env";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { forModelBlocks } from "../result.js";
+import { OUTPUT_DIR } from "./attach.js";
 import { portPath, relativePath } from "./paths.js";
 import type { CommandEnv } from "../runner/operator-github.js";
 import { noteLine, type Stat, type Workspace, WorkspaceError } from "./workspace.js";
@@ -30,7 +31,7 @@ import { noteLine, type Stat, type Workspace, WorkspaceError } from "./workspace
 /** The most names a read of a folder lists (fileAt). */
 export const FOLDER_ENTRIES = 200;
 /** Where a long bash output is spilled whole, in the run's folder. */
-export const OUTPUT_DIR = ".agentrun/output";
+export { OUTPUT_DIR };
 /** How much of a spill is held before it is appended to its file. */
 const SPILL_FLUSH_BYTES = 1024 * 1024;
 /** How much one step of a line scan reads. */
@@ -120,6 +121,8 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
       return err(failure(error, abs.value));
     }
   }
+  /** A file whole, its wait for other large reads (pieced.ts) ended by a stop of the tool call that asked. */
+  const wholeRead = (rel: string, context: Context | undefined) => workspace.read(rel, context?.abortSignal ? { signal: context.abortSignal } : undefined);
   const infoOf = (stat: Stat, abs: string): FileInfo => ({
     name: posix.basename(abs), path: abs, kind: stat.kind === "dir" ? "directory" : stat.kind === "link" ? "symlink" : "file", size: stat.size, mtimeMs: stat.mtimeMs,
   });
@@ -331,13 +334,13 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
       if (stat === undefined) throw new FileError("not_found", `ENOENT: no such file or directory, open '${abs}'`, abs);
       return infoOf(stat, abs);
     }),
-    readTextFile: (path) => on(path, async (rel, abs) => {
+    readTextFile: (path, context) => on(path, async (rel, abs) => {
       await fileAt(rel, abs);
-      return Buffer.from(await workspace.read(rel)).toString("utf8");
+      return Buffer.from(await wholeRead(rel, context)).toString("utf8");
     }),
-    readBinaryFile: (path) => on(path, async (rel, abs) => {
+    readBinaryFile: (path, context) => on(path, async (rel, abs) => {
       await fileAt(rel, abs);
-      return workspace.read(rel);
+      return wholeRead(rel, context);
     }),
     openBinaryReader: (path) => on(path, async (rel, abs) => reader(rel, abs, await fileAt(rel, abs))),
     openTextLineReader: unoffered("openTextLineReader"),

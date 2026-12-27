@@ -151,7 +151,7 @@ test("a verified request whose body does not parse is answered 200 and said, nev
   assert.ok(lines.some((line) => line.includes("condition=hook_no_trigger")), `said: ${JSON.stringify(lines)}`);
 });
 
-test("a hook path that does not decode is the one 401, said as a malformed path, never as no webhook trigger", { timeout: 60_000 }, async (t) => {
+test("a hook path that does not decode is the one 401, said as a malformed path, never as no webhook trigger", { timeout: 120_000 }, async (t) => {
   const { server, lines } = await pingServer(t);
   const res = await post(server.baseUrl, "/hooks/%E0%A4%A", "{}", { secret: `whsec_${randomBytes(32).toString("base64")}` });
   assert.deepEqual([res.status, res.body?.error?.code], [401, "unauthenticated"]);

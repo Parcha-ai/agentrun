@@ -231,10 +231,7 @@ export async function call(cli, target, io, method, path, value, { signal, heade
   const client = {
     ...cli.clientOf(target, io),
     refused: (response, bytes) => {
-      const answer = parsed(bytes);
-      // The error's other fields kept beside them (a 402's next_action, its details), for the words a refusal adds.
-      const error = answer?.error !== null && typeof answer?.error === "object" && !Array.isArray(answer.error) ? answer.error : {};
-      said = { ...error, status: response.status, code: error.code ?? `http_${response.status}`, message: error.message ?? `HTTP ${response.status}`, waitMs: askedWait(response, error) };
+      said = refusalOf(response, bytes);
       return 1;
     },
   };
@@ -242,6 +239,20 @@ export async function call(cli, target, io, method, path, value, { signal, heade
   if (late) return {};
   return code !== undefined ? { refused: said } : { answer: parsed(bytes) };
 }
+
+/** A refused answer as `{ status, code, message, waitMs }` (`waitMs`: askedWait's), its error's other fields kept beside
+ *  them (a 402's next_action, its details), for the words a refusal adds. */
+export function refusalOf(response, bytes) {
+  const answer = parsed(bytes);
+  const error = answer?.error !== null && typeof answer?.error === "object" && !Array.isArray(answer.error) ? answer.error : {};
+  return { ...error, status: response.status, code: error.code ?? `http_${response.status}`, message: error.message ?? `HTTP ${response.status}`, waitMs: askedWait(response, error) };
+}
+
+/** The sentence for a start whose agent is not on the server, by the refusal (refusalOf) of a read of that agent: a
+ *  `not_found` that is not the router's "no route" (a wrong address). Undefined for any other refusal, a 403 too, which
+ *  says nothing of whether the agent is there. The pane commands and `runs start` (cli.mjs) both say it. */
+export const noAgentThere = (agent, refused) =>
+  refused.status === 404 && refused.code === "not_found" && !noRoute(refused) ? `there is no agent ${printable(agent)} on this server, so no run was started.` : undefined;
 
 /** Every agent the server lists (not archived), page by page. */
 async function agentsOf(cli, target, io, { archived = false } = {}) {
@@ -304,7 +315,8 @@ export async function checkPaneAgent({ cli, target, io, say, agent, harness = "c
   if (read.refused) {
     const words = `${printable(read.refused.code)}: ${printable(read.refused.message)}`;
     const end = /[.!?]$/.test(words) ? "" : ".";
-    if (read.refused.status === 404 && read.refused.code === "not_found" && !noRoute(read.refused)) throw cli.fail(1, `${say}: there is no agent ${printable(agent)} on this server, so no run was started. ${words}${end} ${missing ?? `\`agentrun agents list${flags}\` shows the ids, or name another with --agent AGENT_ID.`}`);
+    const none = noAgentThere(agent, read.refused);
+    if (none) throw cli.fail(1, `${say}: ${none} ${words}${end} ${missing ?? `\`agentrun agents list${flags}\` shows the ids, or name another with --agent AGENT_ID.`}`);
     if (read.refused.status === 403) throw cli.fail(refusalExit(403), `${say}: this key can't read agent ${printable(agent)} (${words}), so ${what} can't be checked, and no run was started. Use a key that may read the agent.`);
     throw cli.fail(refusalExit(read.refused.status), `${say}: agent ${printable(agent)} was not read (${words}), so ${what} can't be checked, and no run was started.`);
   }

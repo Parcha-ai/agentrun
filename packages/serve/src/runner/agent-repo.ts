@@ -110,6 +110,8 @@ export interface AgentRepoOptions {
   /** EXPERIMENTAL: the workspace's mirror of the repository (repo-mirror.ts), a key from its disk's root, where an
    *  Archil exec runs the clone: the clone borrows its objects (alternates at /ws/<key>/objects) and needs no token. */
   readonly mirror?: string;
+  /** A line for the runner's log. */
+  readonly say?: (line: string) => void;
   /** GitHub's site: a test's own. Absent, https://github.com. */
   readonly web?: string;
   readonly signal?: AbortSignal;
@@ -133,8 +135,9 @@ const CLONE_FILES = "agentrun-files";
  *  prefix the header is for, $3 the clone's id, $4 "copy" when the clone is then copied (Mode 1: links become files,
  *  core.symlinks false), $5 the owner, uid:gid, an exec running as root writes the clone as, and where it borrows from
  *  the workspace's mirror (EXPERIMENTAL): $6 the mirror as the exec mounts it, $7 the mirror as the pane reads it
- *  (/ws/<key>). Then the branch is the mirror's HEAD, its objects borrowed through alternates (nothing fetched from
- *  GitHub, no token, no partial clone), and the .git copied into the workspace names $7/objects as its alternates. Its
+ *  (/ws/<key>). Then the branch is the mirror's HEAD, its commit read by the mirror's name (--git-dir) and taken once it is
+ *  found among the objects borrowed through alternates (no git is started in the mirror, nothing fetched from GitHub, no
+ *  token, no partial clone), and the .git copied into the workspace names $7/objects as its alternates. Its
  *  stdin's first line is an Authorization header, or empty. Exit 0 with "present" when a .git is there; else "cloned <branch> <sha>". Its exit
  *  codes name the step that failed: 10 the folder, 11 the fetch, 12 the checkout, 13 no default branch, 14 a path of the
  *  clone's the workspace holds already (printed "conflict <path>"), before anything is copied: a folder on both sides is
@@ -184,7 +187,10 @@ if [ -n "$mirror" ]; then
   branch=$(g --git-dir="$mirror" symbolic-ref -q --short HEAD)
   [ -n "$branch" ] && g check-ref-format "refs/heads/$branch" || exit 13
   mkdir -p .git/objects/info && printf '%s\\n' "$mirror/objects" > .git/objects/info/alternates || exit 10
-  g -c protocol.file.allow=always -c maintenance.auto=false -c gc.auto=0 fetch -q --no-tags --no-recurse-submodules "$mirror" "+refs/heads/$branch:refs/remotes/origin/$branch" || exit 11
+  tip=$(g --git-dir="$mirror" rev-parse --verify -q "refs/heads/$branch") || exit 11
+  case $tip in *[!0-9a-f]*) exit 11 ;; esac
+  [ \${#tip} = 40 ] || [ \${#tip} = 64 ] || exit 11
+  [ "$(g cat-file -t "$tip")" = commit ] && g update-ref "refs/remotes/origin/$branch" "$tip" || exit 11
 else
   branch=$(net ls-remote --symref origin HEAD 2>/dev/null | awk '$1 == "ref:" { sub("^refs/heads/", "", $2); print $2; exit }')
   [ -n "$branch" ] && g check-ref-format "refs/heads/$branch" || exit 13
@@ -366,9 +372,28 @@ async function standing({ workspace, repo, signal }: AgentRepoOptions, kind: str
   return { cloned: false, note: repoNote(repo, "It holds a git repository (.git), so the server cloned nothing into it.") };
 }
 
-/** The agent's repository cloned into its workspace's root, once: nothing when a .git is there. Never throws for a clone
- *  that could not be made (a stop's abort aside): the pane's first thread is told why. */
-export async function cloneAgentRepo(options: AgentRepoOptions & { readonly execIn?: CloneExecIn }): Promise<AgentRepoNote> {
+type CloneOptions = AgentRepoOptions & { readonly execIn?: CloneExecIn };
+
+/** The agent's repository cloned into its workspace's root, once: nothing when a .git is there. Where it cannot borrow from
+ *  the workspace's mirror, it is cloned from GitHub instead, once, as with no mirror, in what is left of the one time both
+ *  have. Never throws for a clone that could not be made (a stop's abort aside): the pane's first thread is told why. */
+export async function cloneAgentRepo(options: CloneOptions): Promise<AgentRepoNote> {
+  const deadline = Date.now() + (options.timeoutMs ?? CHECKOUT_MS);
+  const got = await cloneOnce(options);
+  if (!("unborrowed" in got)) return got;
+  options.say?.(`the clone did not borrow from the workspace's mirror, so it is made from GitHub: ${got.unborrowed}`);
+  options.signal?.throwIfAborted();
+  const { mirror: _, ...rest } = options;
+  const left = deadline - Date.now();
+  if (left <= 0) return { cloned: false, note: repoNote(options.repo, `The repository ${options.repo} could not be cloned into it in its time, so it holds no repository yet: the server clones it again when the next pane starts while there is no .git.`) };
+  const again = await cloneOnce({ ...rest, timeoutMs: left });
+  if ("unborrowed" in again) throw new Error("a clone with no mirror borrows from none");
+  return again;
+}
+
+/** One clone. "unborrowed": why the clone from the workspace's mirror was not made, with nothing of it left in the
+ *  workspace but whole files of the repository's, and no .git there. */
+async function cloneOnce(options: CloneOptions): Promise<AgentRepoNote | { readonly unborrowed: string }> {
   const { workspace, repo } = options;
   const at = await workspace.stat(".git").catch((error: unknown) => {
     if (isWorkspaceError(error) && error.code === "ESCAPE") return { kind: "link" as const };
@@ -429,10 +454,24 @@ export async function cloneAgentRepo(options: AgentRepoOptions & { readonly exec
     if ((await workspace.list("").catch(() => [])).some((entry) => entry.kind === "dir" && CLONE_ASIDE.test(entry.name))) await comesSoon(workspace, ".git", options.signal);
     return unless(said);
   };
+  // Of a borrowed clone alone: whether its own command is over, and what is said where that failed.
+  let cloned = false;
+  const unborrowed = async (why: string): Promise<AgentRepoNote | { readonly unborrowed: string }> => {
+    if ((await workspace.stat(".git").catch(() => ({ kind: "link" as const }))) !== undefined) return present();
+    try {
+      await workspace.remove(`.git.agentrun-${claim}`, { recursive: true, force: true });
+    } catch (error) {
+      options.signal?.throwIfAborted();
+      return failed(`what a first try left could not be removed: ${tail(String((error as Error)?.message ?? error), [])}`);
+    }
+    return { unborrowed: why };
+  };
   try {
+    options.signal?.throwIfAborted();
     const runIn = box ? box.workspace : local ? localWorkspace((made = await mkdtemp(join(tmpdir(), "agentrun-clone-")))) : workspace;
     const borrowing = borrow === undefined ? [] : [`/mnt/archil/${MIRROR_MOUNT}`, `${WORKSPACE_VIEW}/${borrow}`];
     result = await runIn.exec(["sh", "-c", CLONE_SCRIPT, "sh", `${web}/${repo}.git`, `${web}/`, claim, local ? "copy" : "in-place", CLONE_OWNER, ...borrowing], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), secretStdin: true, timeoutMs, ...(borrow === undefined ? {} : { mounts: { [MIRROR_MOUNT]: borrow } }), ...(options.signal ? { signal: options.signal } : {}) });
+    cloned = true;
     await revoke();
     // Only once the clone's command has answered well: its .git takes its name.
     if (!local && !result.timedOut && result.code === 0 && Buffer.from(result.stdout).toString("utf8").startsWith("cloned ")) {
@@ -445,6 +484,7 @@ export async function cloneAgentRepo(options: AgentRepoOptions & { readonly exec
     await revoke();
     if (made) await rm(made, { recursive: true, force: true });
     if (options.signal?.aborted) throw error;
+    if (borrow !== undefined && !cloned) return await unborrowed(`its command could not run: ${tail(String((error as Error)?.message ?? error), [])}`);
     return await unless(failed(`the clone could not run: ${tail(String((error as Error)?.message ?? error), got.secrets)}`));
   } finally {
     await box?.release().catch(() => {});
@@ -455,6 +495,10 @@ export async function cloneAgentRepo(options: AgentRepoOptions & { readonly exec
       const path = Buffer.from(result.stdout).toString("utf8").trim();
       if (result.code === 14) return await unlessSoon(conflicted(path.replace(/^conflict /, "")));
       if (result.code === 15) return await unlessSoon(cameSince(path.replace(/^came /, "")));
+      if (borrow !== undefined && result.code !== 16) {
+        options.signal?.throwIfAborted();
+        return await unborrowed(`exit ${result.code ?? result.signal}: ${tail(result.stderr, [])}`);
+      }
       const step = result.code === 10 ? "its folder could not be made" : result.code === 11 ? `${web}/${repo} did not give its default branch${got.token ? "" : `, fetched with no token: ${got.why}`}` : result.code === 12 ? "its default branch could not be checked out" : result.code === 16 ? "the workspace's disk could not give its files their names without the risk of writing over others" : result.code === 13 ? `${web}/${repo} named no default branch${got.token ? "" : `, asked with no token: ${got.why}`}` : `git ended with ${result.code ?? result.signal}`;
       const said = tail(result.stderr, got.secrets);
       return await unless(failed(said ? `${step}: ${said}` : step));

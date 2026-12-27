@@ -188,8 +188,9 @@ export function triggerRoutes({
     },
 
     async releaseTriggerFiring(req: IncomingMessage, res: ServerResponse, id: string, second: string | undefined) {
-      // The launch hook's host took the firing and will start no run for it: failed now, its trigger's room free. Its
-      // words are kept and sent on (trigger.failed) as any stored string is, cut of every secret the server holds.
+      // The launch hook's host took the firing and will start no run for it: failed now, or skipped when its job was
+      // cancelled, its trigger's room free. Its words are kept, and a failure's sent on (trigger.failed), as any stored
+      // string is, cut of every secret the server holds.
       return send(res, 200, await triggers.release(id, decodeRouteParam(second!, "releaseTriggerFiring"), await bodyOf(req), (text) => cutRelease(text)));
     },
   };

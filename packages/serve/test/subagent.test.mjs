@@ -289,7 +289,7 @@ test("a child mid-turn when its runner goes is the same child on the next claim:
   assert.deepEqual(resultsOf(done.rows).map((row) => row.tool_status), ["success", "success"]);
 });
 
-test("a child's command that its runner's stop cut: the runner closes, the next one finds the same child, which is told the command may have partly run, and it ran once", { timeout: 240_000 }, async (t) => {
+test("a child's command that its runner's stop cut: the runner closes, the next one finds the same child, which is told the command may still be running, and it ran once", { timeout: 240_000 }, async (t) => {
   let data;
   // Letting the computer go takes a while: the run's journal takes its last commits until it has.
   const computerForClaim = async (launch) => {
@@ -313,7 +313,7 @@ test("a child's command that its runner's stop cut: the runner closes, the next 
   t.after(() => closeSecond());
   const done = await ended(runId, ["completed", "failed", "cancelled"]);
   assert.equal(done.last.status, "completed", JSON.stringify(done.view));
-  assert.match(done.answer, /^Results: Tool said: [^|]*interrupted and may have partially run[^|]*$/);
+  assert.match(done.answer, /^Results: Tool said: [^|]*may still be running, or may have ended[^|]*$/);
   assert.equal(readFileSync(times, "utf8"), "ran\n", "the command ran once");
   assert.equal(done.rows.filter((row) => row.kind === "subagent_started").length, 1, "one child");
   assert.equal(resultsOf(done.rows).length, 1, "the parent got one answer");

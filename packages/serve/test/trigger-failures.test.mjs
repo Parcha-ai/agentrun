@@ -9,8 +9,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { schemaProblems } from "./schema-support.mjs";
-import { follow, scratch, serve, withEnv } from "./support.mjs";
-import { fakeClock, firings, keyOf, made, schedule } from "./trigger-support.mjs";
+import { follow, scratch, serve, webhookDeliveryLog, withEnv } from "./support.mjs";
+import { fakeClock, firings, keyOf, made, onlyLooks, schedule } from "./trigger-support.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 
 // The spec's own library, in the lockfile through the Anthropic SDK: what a receiver would install.
@@ -102,7 +102,7 @@ test("five failed firings in a row turn the trigger off; each sends one signed t
   assert.equal((await fire(8)).status, "failed");
   const off = (await api("GET", `/triggers/${id}`)).body;
   assert.deepEqual([off.enabled, off.next_at, off.failures_in_a_row, off.disabled?.reason], [false, null, 5, "auto_paused"]);
-  await until(() => clock.timer === null, "nothing armed");
+  await until(() => onlyLooks(clock), "nothing armed but the next look");
 
   const failedKeys = [1, 2, 4, 5, 6, 7, 8].map((n) => keyOf("schedule", id, slot(n)));
   const failures = () => hook.got.filter((r) => JSON.parse(r.body).type === "trigger.failed");
@@ -119,6 +119,9 @@ test("five failed firings in a row turn the trigger off; each sends one signed t
   }
   assert.deepEqual(failures().map((m) => JSON.parse(m.body).data.firing_key).sort(), [...failedKeys].sort(), "one for each failed firing");
 
+  // Received is not yet recorded as sent: a server stopped in between sends that message again, under the same webhook-id.
+  const recorded = async () => new Set((await webhookDeliveryLog(api)).attempts.filter((a) => a.type === "trigger.failed" && a.error === null).map((a) => a.webhook_id)).size;
+  await until(async () => (await recorded()) === 7, "seven messages recorded as sent");
   await first.close();
   const second = await serve(t, { webhookPrivateTargets: true, data, triggerClock: clock });
   assert.equal((await second.api("GET", `/triggers/${id}`)).body.disabled.reason, "auto_paused");

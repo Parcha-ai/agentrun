@@ -11,7 +11,6 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { handedValuesOf, launchRowOf, launchValuesOf } from "./handed-values.js";
 import { keyRefusal, runKeyOf } from "./key-refusal.js";
 import { MIN_SECRET } from "./redact/secrets.js";
-import { censusDigest } from "./run-census.js";
 import { ApiError } from "./errors.js";
 import { ScrubFailed } from "./first-read.js";
 import { importedTexts, passes, personSaid, personSaidBy, personScrubFailed, personTexts } from "./person-text.js";
@@ -39,10 +38,10 @@ export async function runCutValues(deps: { serverSecrets: () => string[]; signIn
   if (handed === "unreadable") return "unreadable";
   const launch = launchValuesOf(deps.sealKey, runId, row.sealed);
   if (launch === "unreadable") return "unreadable";
-  // A launch no end has counted yet (census null) has no census to cut its files by: the values cut them. Every other
+  // A launch no end has counted yet (censusDigest null) has no census to cut its files by: the values cut them. Every other
   // census does, live or ended: an earlier turn's, which says where what that turn's caller handed sat; or a marker, or
   // text this build doesn't read, which says nothing, so the files are withheld (censusCut).
-  const census = row.census ?? undefined;
+  const censusDigest = row.censusDigest;
   // What the person said to the run that the scrubber cuts (person-text.ts personSaid): held as any value is, so their
   // words and every echo of them are cut on every read.
   // Its launch's input and title never change once written and its messages are only added, so their count and last id
@@ -69,7 +68,7 @@ export async function runCutValues(deps: { serverSecrets: () => string[]; signIn
     }
     throw error;
   }
-  return { values: [...deps.serverSecrets(), ...handed.refs.filter((ref) => ref.length >= MIN_SECRET), ...launch, ...said], ...(census !== undefined ? { censusDigest: censusDigest(census) } : {}) };
+  return { values: [...deps.serverSecrets(), ...handed.refs.filter((ref) => ref.length >= MIN_SECRET), ...launch, ...said], ...(censusDigest !== null ? { censusDigest } : {}) };
 }
 
 /** How long a client waits before it reads a run whose cut was not read in time again (CutNotReadYet). */

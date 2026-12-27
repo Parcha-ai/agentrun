@@ -343,6 +343,8 @@ const ONE_PUT_MAX = 16 * 1024 * 1024;
 const PUT_TRIES = 3;
 /** How long one try of a create's PUT or complete may take. */
 const WRITE_TIMEOUT_MS = 300_000;
+/** How long a create's PUT may take in all its tries: the longest a write to the store is still waited for. */
+export const WRITE_TRIES_MS = PUT_TRIES * WRITE_TIMEOUT_MS;
 /** The owner every write that can make an object gives it, and any folder the gateway makes above it: the tool user a
  *  mount's commands run as (mount-archil.ts). Without it the gateway makes them root's (0:0), and an overwrite without it
  *  turns the tool user's file into root's. No mode: a new file is 0644, a folder 0755, as without it (an overwrite sets

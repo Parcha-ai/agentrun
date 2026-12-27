@@ -2,11 +2,12 @@
 // the code, the exit and the agent's own words. Wherever something was asked, or may have been, or the requests are not
 // counted, or the program never ran, the failure says what is known, as before.
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { ACP_CODES } from '@parcha/agentrun-harness-acp';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { fakeEvents, fakeRecipe, openSession, scratch, until } from './helpers.mjs';
+import { FAKE, fakeEvents, fakeRecipe, openSession, scratch, until } from './helpers.mjs';
 
 const test = (name, fn) => nodeTest(name, { timeout: 60_000 }, fn);
 const PLAIN = 'the fake ACP agent stopped by itself before it could start. Nothing was sent to the model. Try again.';
@@ -90,3 +91,22 @@ test('a program that never started is named as such, with the reason: trying aga
   assert.match(end.error, new RegExp(`${EXITED.source}initialize: .*no-such-program`));
   assert.equal(early().length, 0);
 });
+
+// With its own tools refused, an agent's process is looked for once it has answered: one that has ended by then is not
+// there to find, whether its launch could name it or not (behind a launcher that runs another program it never can).
+for (const [how, launcher] of [['', false], [' behind a launcher', true]])
+  nodeTest(`an agent${how} that ends right after its first answer, its own tools refused, is told as any early end, and the next message goes on`, { timeout: 60_000, skip: process.platform !== 'linux' && 'reads /proc (Linux)' }, async (t) => {
+    const { open, early, ends } = sessions(t);
+    const path = join(scratch(), 'launch.sh');
+    writeFileSync(path, `#!/bin/sh\nshift\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAKE)} "$@"\n`, { mode: 0o700 });
+    const refused = { ownTools: 'refused' };
+    const first = await open({ dieInit: true, style: 'antigravity' }, { ...refused, ...(launcher ? { command: path } : {}) });
+    const end = await first.say('go');
+    assert.deepEqual([end.status, end.error], ['failed', PLAIN]);
+    assert.deepEqual(ends(), ['signal SIGKILL']);
+    assert.deepEqual(early().map(({ code }) => code), [ACP_CODES.agentExited]);
+    assert.equal(first.seen('new'), 0, 'no session was opened');
+    await first.session.close();
+    const next = await (await open({ script: [{ say: 'here' }], style: 'antigravity' }, refused)).say('again');
+    assert.deepEqual([next.status, next.error], ['completed', undefined]);
+  });
