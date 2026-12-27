@@ -2,15 +2,16 @@
 // trigger path (store.triggers.fire) both write a run's launch row inside their own transaction, through one
 // helper, with no second copy of the SQL. The launch body itself is opaque here (run-launch.ts owns its shape); sealed
 // bytes are the caller's, which the store never opens.
-import { type LaunchSealed, type RunLaunchInput, type RunLaunchRow, type Runs, StoreLaunchMissing } from "../store.js";
+import { type LaunchSealed, type RunLaunchCensusDigestRow, type RunLaunchCensusRow, type RunLaunchInput, type RunLaunchRow, type Runs, StoreLaunchMissing } from "../store.js";
 import { initializeUsage } from "../usage-snapshots.js";
 import type { Dialect } from "../dialect.js";
 import { claimFence, type StoreNow } from "../fence.js";
 import type { SqliteExecutor } from "./connection.js";
 
-type RunLaunchRecord = { run_id: string; body: string; sealed: Uint8Array | null; census: string | null; created_at: number };
-const RUN_LAUNCH_COLUMNS = "run_id, body, sealed, census, created_at";
-const runLaunchOf = (r: RunLaunchRecord): RunLaunchRow => ({ runId: r.run_id, body: JSON.parse(r.body), sealed: r.sealed === null ? null : Uint8Array.from(r.sealed), census: r.census, createdAt: r.created_at });
+type RunLaunchRecord = { run_id: string; body: string; sealed: Uint8Array | null; created_at: number };
+// Never the census: up to 512 KiB, which only launchWithCensus takes.
+const RUN_LAUNCH_COLUMNS = "run_id, body, sealed, created_at";
+const runLaunchOf = (r: RunLaunchRecord): RunLaunchRow => ({ runId: r.run_id, body: JSON.parse(r.body), sealed: r.sealed === null ? null : Uint8Array.from(r.sealed), createdAt: r.created_at });
 
 /** JSON text `column` (a launch body, a command's body, a journal record) as every read of one id, number or flag out of
  *  it takes it: on Postgres its copy with escaped NULs and lone surrogates blanked (postgresReadableJson), so a run's text
@@ -85,12 +86,28 @@ export async function writeRecensus(tx: Pick<SqliteExecutor, "get">, runId: stri
   return now !== null && Buffer.compare(Buffer.from(now), Buffer.from(over.sealed)) === 0 ? "waiting" : "moved";
 }
 
-/** The run's launch row, read by the runner at its claim (and the server for views). StoreLaunchMissing when the run has
- *  none, never a default. */
-export async function readLaunch(executor: Pick<SqliteExecutor, "get">, runId: string): Promise<RunLaunchRow> {
-  const row = await executor.get<RunLaunchRecord>(`SELECT ${RUN_LAUNCH_COLUMNS} FROM run_launch WHERE run_id = ?`, runId);
+/** Run `runId`'s launch columns, and `more` beside them. StoreLaunchMissing when the run has none, never a default. */
+async function launchRecord<T>(executor: Pick<SqliteExecutor, "get">, runId: string, more = ""): Promise<RunLaunchRecord & T> {
+  const row = await executor.get<RunLaunchRecord & T>(`SELECT ${RUN_LAUNCH_COLUMNS}${more} FROM run_launch WHERE run_id = ?`, runId);
   if (!row) throw new StoreLaunchMissing(runId);
-  return runLaunchOf(row);
+  return row;
+}
+
+/** The run's launch row without its census (Runs.launch), read by the runner at its claim (and the server for views). */
+export async function readLaunch(executor: Pick<SqliteExecutor, "get">, runId: string): Promise<RunLaunchRow> {
+  return runLaunchOf(await launchRecord(executor, runId));
+}
+
+/** The run's launch row and its census's text (Runs.launchWithCensus). */
+export async function readLaunchWithCensus(executor: Pick<SqliteExecutor, "get">, runId: string): Promise<RunLaunchCensusRow> {
+  const row = await launchRecord<{ census: string | null }>(executor, runId, ", census");
+  return { ...runLaunchOf(row), census: row.census };
+}
+
+/** The run's launch row and its census's digest, made by the database (Runs.launchWithCensusDigest). */
+export async function readLaunchWithCensusDigest(executor: Pick<SqliteExecutor, "get">, dialect: Dialect, runId: string): Promise<RunLaunchCensusDigestRow> {
+  const row = await launchRecord<{ census_digest: string | null }>(executor, runId, `, ${dialect.sha256Hex("census")} AS census_digest`);
+  return { ...runLaunchOf(row), censusDigest: row.census_digest };
 }
 
 /** Whether `error` (or a cause of it, six deep) is Postgres refusing a JSON document for an escaped NUL or a lone
