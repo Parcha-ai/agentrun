@@ -508,16 +508,17 @@ for (const [kind, readWhole] of [
     assert.equal(seen.length, 1);
   });
 
-  test(`a read stopped while it waits for the body's end, ${kind}, lets go at once`, { timeout: 20_000 }, async (t) => {
+  test(`a read stopped while it waits for the body's end, ${kind}, ends at once as stopped`, { timeout: 20_000 }, async (t) => {
     const { disk, seen } = await endless(t);
     const stop = new AbortController();
     let settled = false;
-    const reading = readWhole(disk, stop.signal).catch(() => undefined).finally(() => { settled = true; });
+    const reading = readWhole(disk, stop.signal).finally(() => { settled = true; });
+    const ended = assert.rejects(reading, /stopped/);
     await new Promise((resolve) => setTimeout(resolve, 300));
     assert.equal(settled, false, "it waits for the end");
     const at = Date.now();
     stop.abort(new Error("stopped"));
-    await reading;
+    await ended;
     assert.ok(Date.now() - at < 300, `${Date.now() - at} ms`);
     assert.equal(seen.length, 1);
   });

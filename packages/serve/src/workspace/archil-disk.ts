@@ -416,8 +416,8 @@ const escapeXml = (text: string): string => text.replace(/[&<>"']/g, (c) => `&#$
 /** How long a body whose every byte is here is still read for its end. */
 const BODY_END_MS = 1_000;
 /** Reads on to the end of a body whose bytes all came, so its stream closes by the end the endpoint sends and other
- *  reads on the connection are left alone. One that sends no end in time, or is stopped, is let go; none of it fails a
- *  read. */
+ *  reads on the connection are left alone. One that sends no end in time is let go; a stopped read is the caller's
+ *  to refuse. */
 async function toItsEnd(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<void>((resolve) => (timer = setTimeout(resolve, BODY_END_MS)));
@@ -558,6 +558,7 @@ class SdkArchilDisk implements ArchilDisk {
         try {
           // A 200 ignored the range: the same slice, the bytes before it dropped as they stream, and nothing read past it.
           const body = await slice(response, skip, limit);
+          signal?.throwIfAborted();
           if (response.status !== 206 || body.length === limit) return { status: response.status, body };
           broke = endedShort(body.length, limit);
         } catch (error) {
@@ -653,7 +654,10 @@ class SdkArchilDisk implements ArchilDisk {
           sent += piece.length;
           yield piece;
         }
-        if (broke === undefined && got.response.status === 206) await toItsEnd(reader);
+        if (broke === undefined && got.response.status === 206) {
+          await toItsEnd(reader);
+          signal?.throwIfAborted();
+        }
       } finally {
         clearTimeout(timer);
         await reader.cancel().catch(() => undefined);
