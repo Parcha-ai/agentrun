@@ -1009,7 +1009,9 @@ export interface Firing {
   readonly payload?: string | null;
 }
 
-/** A hosted firing start whose run and receipt commit together. Without prior admission, use the store's clock. */
+/** A hosted firing start whose run and receipt commit together. Its start_by is judged at `admittedAt`,
+ *  the time of the host's check (without one, the store's clock). Under max_active_runs the write also judges, as it
+ *  lands, whether the firing still has its place in the trigger's room (FiringMoved `refusal`). */
 export interface FiringStart {
   readonly triggerId: string;
   readonly key: string;
@@ -3048,9 +3050,14 @@ export class RunsMadeFromLeft extends StoreConstraint {
   }
 }
 
-/** A run's firing (Runs.create `firing`) that no longer takes it: no longer due or sent with a start_by, or it has a run. */
+/** Why a host's start was refused as its write landed: `late`, its firing's start_by had passed, and with it the place
+ *  it held in the trigger's room; `room`, `active` of its trigger's runs left none under `max`. */
+export type StartRefusal = { readonly kind: "late"; readonly startBy: number } | { readonly kind: "room"; readonly active: number; readonly max: number };
+
+/** A run's firing (Runs.create `firing`) that no longer takes it: no longer due or sent with a start_by, or it has a run;
+ *  or, with `refusal`, it still stands and its start came too late or found no room. */
 export class FiringMoved extends Error {
-  constructor(readonly triggerId: string, readonly key: string) {
+  constructor(readonly triggerId: string, readonly key: string, readonly refusal?: StartRefusal) {
     super(`firing ${key} of trigger ${triggerId} no longer takes a run: nothing was written`);
     this.name = "FiringMoved";
   }
