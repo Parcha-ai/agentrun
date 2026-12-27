@@ -1610,7 +1610,10 @@ export function computerShell(hands: Hands, cwd: string, admit: RunShell["admit"
       } catch {
         output = "[redacted]\n";
       }
-      return { exitCode: exitCodeOf(ran) ?? null, output, timedOut: ran.timedOut };
+      // null says that a signal ended the command. One that ended with neither a code nor a signal known has undefined,
+      // which the front reads as "unknown", though RunShell's type does not name it.
+      const exitCode = exitCodeOf(ran) ?? (ran.signal === null ? undefined : null);
+      return { exitCode: exitCode as number | null, output, timedOut: ran.timedOut };
     },
   };
 }

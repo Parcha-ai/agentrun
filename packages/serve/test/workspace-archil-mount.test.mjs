@@ -5,6 +5,7 @@
 // own epoch. The disk token is never asked for by attach and never in an error.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readBackOf as copyReadBackOf } from "@parcha/agentrun-computer";
 import { archilWorkspace, openRunWorkspace, runKey, WorkspaceError } from "../dist/workspace/index.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { readBackOf } from "./fixtures/archil-readback.mjs";
@@ -162,4 +163,46 @@ test("archil attach across the run channel: the run's process hands its check to
     runner.close();
     child.close();
   }
+});
+
+test("archil attach: only a copied folder's command past its limit answers before its end is seen; a mounted folder's waits for it", { timeout: 60_000 }, async () => {
+  /** A command with a limit of 500 ms whose end the computer says 8 seconds after its start; a wait for it asked before
+   *  that fails. */
+  const run = async (back, check) => {
+    const disk = new FakeArchilDisk();
+    const lines = [];
+    const { workspace } = mounted(disk, { tell: { runId: RUN, log: (line) => void lines.push(line) } });
+    let over = false;
+    let end;
+    const ended = new Promise((resolve) => { end = () => { over = true; resolve(); }; });
+    const ok = (value) => ({ ok: true, value });
+    const answers = {
+      "process.start": async () => ok({ id: "p1", pid: 42 }),
+      "process.signal": async () => ok({}),
+      "process.read": async () => (await ended, ok({ data: "", nextOffset: 0, dropped: 0, exited: true, size: 0 })),
+      "process.list": async () => ok({ processes: [], truncated: false, next: 0 }),
+      "process.wait": async () => (over ? ok({ running: false, exitCode: null, signal: "KILL" }) : { ok: false, error: { code: "gone", message: "the computer went away" } }),
+    };
+    const client = { call: (method) => answers[method](), close: () => {} };
+    const attached = await workspace.attach({ id: "computer-1", client, readBack: async () => ok(back(disk)) }, check);
+    const from = Date.now();
+    const timer = setTimeout(end, 8_000);
+    const done = await attached.exec(["sleep", "300"], { env: {}, timeoutMs: 500 });
+    const took = Date.now() - from;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    clearTimeout(timer);
+    end();
+    return { took, signal: done.signal, timedOut: done.timedOut, note: done.note, lines };
+  };
+  const [copy, mount] = await Promise.all([
+    run(() => ({ kind: "sync", epoch: EPOCH }), { readBackOf: copyReadBackOf, epoch: EPOCH, sync: true }),
+    run((disk) => ({ kind: "archil", disk: disk.id, region: REGION, folder: runKey(AGENT, RUN), exclusive: true, epoch: EPOCH }), CHECK),
+  ]);
+  assert.ok(mount.took >= 7_900, `a mounted folder answered after ${mount.took} ms, before the command's end`);
+  assert.deepEqual([mount.signal, mount.timedOut, mount.note, mount.lines], ["SIGKILL", true, undefined, []]);
+  assert.ok(copy.took < 7_500, `a copied folder answered after ${copy.took} ms`);
+  assert.deepEqual([copy.signal, copy.timedOut], [null, true]);
+  assert.match(copy.note, /has not confirmed that it ended/);
+  assert.equal(copy.lines.length, 1, "what the wait behind the answer met is said on the run's log");
+  assert.match(copy.lines[0], new RegExp(` event=command_end_sync_failed run=${RUN} code=gone level=warn$`));
 });
