@@ -686,6 +686,13 @@ export function pendingPauseOf(entries: readonly { readonly kind?: string; reado
   }
   return undefined;
 }
+/** What the wrap-up's note and the reserve kept back count a request's input at: `counted` (BeforeRequest's
+ *  `inputTokensCounted`), never above its bound, and its cached part never above that. Nothing where there is none. */
+const countedInput = (counted: number | undefined, bound: number | undefined, cached: number | undefined): { inputTokensMax?: number; inputTokensCached?: number } => {
+  if (counted === undefined || bound === undefined) return {};
+  const inputTokensMax = Math.min(counted, bound);
+  return { inputTokensMax, ...(cached === undefined ? {} : { inputTokensCached: Math.min(cached, inputTokensMax) }) };
+};
 /** How long a server note (the replaced computer's, a wrap-up), once a request took it, waits for that request's
  *  admission before a later request may take it. A request that leaves before its admission gives it back as it goes
  *  (ModelPort.noteReturned): this is only the backstop for a path that never does. A proxy's token count and admission
@@ -2437,7 +2444,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
          *  prices it), for the wrap-up's note and what the run keeps back to answer. A request the note takes is measured as
          *  its client sent it (NoteRequest), by the input count its admission reads (a provider's or a local count, else its
          *  bytes) and the cache it is expected to read. */
-        const pricedOf = (model: string, asked?: Omit<PricedRequest, "model">) => theCap().asked({ ...asked, model });
+        const pricedOf = (model: string, asked?: Omit<PricedRequest, "model"> & { inputTokensCounted?: number }) => theCap().asked({ ...asked, ...countedInput(asked?.inputTokensCounted, asked?.inputTokensMax, asked?.inputTokensCached), model });
         /** A main-model request's figures as the run's cap prices them (kernel cap requestFigures), for what it keeps back. */
         const figuresOf = (model: string, asked?: Omit<PricedRequest, "model">): RequestFigures | undefined => {
           const config = specNow?.runCap;
@@ -2455,7 +2462,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         keepBackOf = (request, asked) => {
           const config = specNow?.runCap;
           if (!config || spec.record !== "loop" || request.key !== spec.session.key || request.host !== undefined || request.side || request.unanswered || request.paid) return undefined;
-          return reserveOf(requestFigures(asked));
+          const counted = countedInput(request.inputTokensCounted, asked.inputTokens, asked.cachedInputTokens);
+          return reserveOf(requestFigures(counted.inputTokensMax === undefined ? asked : { ...asked, inputTokens: counted.inputTokensMax, ...(counted.inputTokensCached === undefined ? {} : { cachedInputTokens: counted.inputTokensCached }) }));
         };
         let bookingNow: ModelBooking | undefined;
         // The computer's notes, in order, each until a request carrying it is answered: the replaced computer's
@@ -2988,7 +2996,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (!request.side && request.host === undefined) {
                 // Its rate beside its figures, on a run with rates (the model's provider's): the wrap-up's words name the cap
                 // as its host set it and the share of it left for the model (wrap-up.ts capBelowText).
-                const priced = specNow?.runCap?.modelOf(request.model) ? pricedOf(request.model, request) : undefined;
+                const priced = specNow?.runCap?.modelOf(request.model) ? pricedOf(request.model, { ...request, ...(ticket?.inputTokensCounted === undefined ? {} : { inputTokensCounted: ticket.inputTokensCounted }) }) : undefined;
                 const figures = priced && requestFigures(priced);
                 if (figures) Object.assign(capNote, { lastFigures: figures, lastModel: request.model, lastEffort: request.effort, lastRate: priced.rate });
               }

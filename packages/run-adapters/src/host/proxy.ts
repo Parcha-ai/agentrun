@@ -2274,7 +2274,7 @@ type RequestBody = { readonly body: Record<string, unknown>; readonly sent: stri
 /** Prepare the note on the same bounds that admission reads. Keep the plain request for a ticket that drops the note. */
 function prepareNote({
   policy, hooks, asked, eligible, body, sent, measuring, byteBound, inputTokensMax, inputTokensCached,
-  inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, taken, say,
+  inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, recorded, taken, say,
 }: {
   policy: ProviderPolicy;
   hooks: ModelProxyHooks;
@@ -2289,6 +2289,8 @@ function prepareNote({
   inputTokensCachedUntil: number | undefined;
   outputTokensAsked: number | undefined;
   outputTokensLeast: number | undefined;
+  /** What the request's record would keep of its size and where it was asked (NoteRequest). */
+  recorded: Pick<NoteRequest, "inputSize" | "conversation" | "thread">;
   taken: { note?: string };
   say: MeasureLog;
 }) {
@@ -2298,6 +2300,7 @@ function prepareNote({
     ...(inputTokensCached === undefined ? {} : { inputTokensCached, ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }) }),
     ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }),
     ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }),
+    ...recorded,
   });
   if (!note) return undefined;
   // Until admission takes it, the request wrapper returns the note if the request leaves.
@@ -2765,6 +2768,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         policy, hooks, asked, eligible: !route.free && asked === model && host === undefined && answering,
         body, sent, measuring, byteBound, inputTokensMax, inputTokensCached, inputTokensCachedUntil,
         outputTokensAsked, outputTokensLeast, taken, say,
+        recorded: { ...(inputSize === undefined ? {} : { inputSize }), ...(conversation === undefined ? {} : { conversation }), ...(billedKey === asked ? {} : { thread: billedKey.slice(asked.length + 1) }) },
       });
       if (prepared) ({ body, sent, plainPair, inputTokensMax, inputTokensMaxWithoutNote } = prepared);
       // With a note, its size is the body's as sent; a local count grows by the bytes the note adds to the bound.

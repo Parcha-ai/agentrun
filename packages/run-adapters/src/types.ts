@@ -425,8 +425,10 @@ export interface ModelPort {
 
 /** A request about to take its host's note, as its client sent it: its input bound (the provider's count or the local
  *  count where the proxy took one, else its bytes) and the output it asks for and needs at least, as the model proxy reads
- *  them: ModelRequest's figures without the note (its `inputTokensMaxWithoutNote`), the same ones the cap admits it by. */
-export type NoteRequest = { inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number };
+ *  them: ModelRequest's figures without the note (its `inputTokensMaxWithoutNote`), the same ones the cap admits it by.
+ *  `inputSize`, `conversation` and `thread` as its record would keep them; `inputTokensCounted` as BeforeRequest's, which
+ *  the booking adds. */
+export type NoteRequest = { inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number; inputSize?: import("./booking.js").InputSize; conversation?: string; thread?: string; inputTokensCounted?: number };
 
 /** What a cut answer says when the run's cap limited its output: the cap, and the least cap that sends its request with
  *  all the output it asked (its whole input uncached and that output, beside what the run had spent and held), in USD. */
@@ -447,6 +449,9 @@ export interface ModelTicket {
   /** Admitted only without its host's note (ModelRequest.noted): its bytes did not fit what is left of the cap. The
    *  request goes as its client sent it, and the note waits for another request. */
   noteDropped?: true;
+  /** The input the last billed answer says this request is (BeforeRequest.inputTokensCounted): what the run keeps back
+   *  is counted from it. Admission and its hold read the bound. */
+  inputTokensCounted?: number;
   /** Limited below the output it asked (`outputTokensMax`) by what is left of its host's spend cap: an answer the provider
    *  cuts at that limit is the cap's cut, said with these figures (turn_end's capCut), never a normal answer. `again`:
    *  what its figure grows by when the step is asked again with more input (CapCutAgain). */
