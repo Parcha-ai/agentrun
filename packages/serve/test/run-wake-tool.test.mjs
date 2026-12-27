@@ -1,12 +1,16 @@
 // The wake tool: a run sets a wake on itself, sleeps completed, and has its next turn when the time comes, on every
 // harness; what it is then told, who may take the wake away, and what ends it.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
+import { RUN_STOPPED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_WORDS } from "../dist/run-wakes.js";
 import { isMessageRow } from "../dist/timeline/index.js";
+import { Triggers } from "../dist/triggers.js";
+import { fakeDesktopProvider } from "./computer-live-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
@@ -38,9 +42,9 @@ async function server(t, options = {}) {
   return { api, store, clock, on };
 }
 /** A run of a new agent `id` that made `calls` and went to sleep, by its id. */
-async function asleep(api, id, calls, { harness, hold, cap = 1 } = {}) {
-  const words = `Calls ${JSON.stringify(calls)}${hold ? `\nHold until ${hold}.` : ""}`;
-  const made = await api("POST", "/agents", agent(id, { instructions: words, tools: ["wake"], ...(harness ? { harness } : {}) }));
+async function asleep(api, id, calls, { harness, hold, cap = 1, say = "", computer } = {}) {
+  const words = `Calls ${JSON.stringify(calls)}${hold ? `\nHold until ${hold}.` : ""}${say}`;
+  const made = await api("POST", "/agents", agent(id, { instructions: words, tools: ["wake"], ...(harness ? { harness } : {}), ...(computer ? { computer } : {}) }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const run = await api("POST", `/agents/${id}/runs`, { input: { content: words }, ...(cap ? { max_cost_usd: cap } : {}) });
   assert.ok(run.status < 300, JSON.stringify(run.body));
@@ -48,7 +52,19 @@ async function asleep(api, id, calls, { harness, hold, cap = 1 } = {}) {
   return run.body.run_id;
 }
 const read = async (api, run) => (await api("GET", `/runs/${run}`)).body;
+/** What the run cost and used: its model requests and their output, in all. Its usage answer, there once it has completed, says the same. */
+async function spent(api, run) {
+  const { status, cost } = await read(api, run);
+  const said = { usd: cost.usd, requests: cost.tokens.requests, output: cost.tokens.output };
+  if (status !== "completed") return said;
+  const { lines, total } = (await api("GET", `/runs/${run}/usage`)).body;
+  const sum = (of) => lines.reduce((n, line) => n + of(line), 0);
+  assert.deepEqual({ usd: total.usd, requests: sum((line) => line.requests), output: sum((line) => line.tokens.output) }, said, JSON.stringify(lines));
+  return said;
+}
 const wakesOf = async (api, run) => (await api("GET", "/triggers")).body.triggers.filter((one) => one.target.run_id === run);
+/** The key the store holds run `run`'s stop under, sent with the Idempotency-Key `sent`. */
+const stopKey = (run, sent) => `idk_${createHash("sha256").update(`/runs/${run}/stop\n${sent}`).digest("hex").slice(0, 32)}`;
 /** The messages run `id` was given, once it has completed holding `n` of them. */
 async function messages(api, id, n) {
   const { rows } = await follow(api, id, ["completed"], { deadlineMs: 60_000, done: (all) => all.filter(isMessageRow).length >= n });
@@ -57,7 +73,7 @@ async function messages(api, id, n) {
 
 for (const harness of [undefined, "claude-agent", "codex"]) {
   test(`on ${harness ?? "pi"} a run sets a wake on itself, sleeps, and has its next turn in the same run when the time comes`, { timeout: 180_000 }, async (t) => {
-    const { api, on } = await server(t);
+    const { api, store, on } = await server(t);
     const run = await asleep(api, "sleeper", [setIn()], { harness });
     const [wake, ...more] = await wakesOf(api, run);
     assert.equal(more.length, 0);
@@ -70,6 +86,9 @@ for (const harness of [undefined, "claude-agent", "codex"]) {
     assert.equal(got.length, 2, JSON.stringify(got));
     assert.ok(got[1].includes(SENTENCE), got[1]);
     assert.match(got[1], new RegExp(`<trigger-payload source="schedule" note="your own" untrusted>\\s+${NOTE}\\s+</trigger-payload>`));
+    // As the store keeps it: a stop tells a wake's message by its trigger and, once that is gone, by these words.
+    const kept = (await store.commands(run, 0)).findLast((command) => typeof command.body?.message_id === "string");
+    assert.deepEqual([kept.body.origin.kind, kept.body.origin.trigger_id, kept.body.text.startsWith(WAKE_WORDS)], ["trigger", wake.id, true], JSON.stringify(kept));
     const [sent, ...others] = await firings(api, wake.id, 1);
     assert.deepEqual([sent.status, sent.run_id, others.length], ["sent", run, 0]);
     const awake = await read(api, run);
@@ -106,7 +125,7 @@ test("two wakes that come due while the run works are one message, after its tur
   assert.equal((await messages(api, run, 2)).length, 2);
 });
 
-test("a run whose cap is spent, with a wake that repeats: the first time pauses it at its cap with nothing sent, and no later time opens a turn", { timeout: 180_000 }, async (t) => {
+test("a run whose cap is spent, with a wake that repeats: the first time pauses it at its cap with nothing sent, and no later time opens a turn; once a person raises it, those that waited are one", { timeout: 180_000 }, async (t) => {
   const file = join(await scratch(t), "requests");
   withEnv(t, { [REQUESTS_ENV]: file });
   const { api, on } = await server(t, { faux: PRICED });
@@ -115,6 +134,8 @@ test("a run whose cap is spent, with a wake that repeats: the first time pauses 
   const [wake] = await wakesOf(api, run);
   const statuses = async () => (await api("GET", `/triggers/${wake.id}/firings`)).body.firings.map((one) => one.status);
   assert.equal(notedRequests(file).length, 2, "the call and the answer");
+  const before = await spent(api, run);
+  assert.deepEqual(before, { usd: 1.6394, requests: 2, output: 16_394 }, "10 tokens for the call, 16,384 for the answer, at $100 a million");
   await on(75);
   await follow(api, run, ["input_required"], { deadlineMs: 60_000 });
   const paused = await read(api, run);
@@ -127,6 +148,64 @@ test("a run whose cap is spent, with a wake that repeats: the first time pauses 
     assert.deepEqual((await read(api, run)).pending, paused.pending, "the run still waits for its cap to be raised");
   }
   assert.equal(notedRequests(file).length, 2, "no request past the cap");
+  assert.deepEqual(await spent(api, run), before, "and nothing on its bill");
+
+  // A person raises the cap: the time that paused the run has its turn, and the two that waited are one message, one turn.
+  const waited = (await api("GET", `/triggers/${wake.id}/firings`)).body.firings.filter((one) => one.status === "due").map((one) => one.nominal_at).sort();
+  assert.equal((await api("PATCH", `/runs/${run}`, { max_cost_usd: 10 })).status, 200);
+  await messages(api, run, 3); // The task, the wake that paused it, and the server's line on the raise.
+  await on(31); // The server looks again at what waits for a turn, by the triggers' clock.
+  await until(async () => !(await statuses()).includes("due"), 30_000, "nothing waits any more");
+  await sleep(1_500);
+  const got = await messages(api, run, 4);
+  assert.equal(got.length, 4, JSON.stringify(got));
+  assert.deepEqual(got.map((text) => text.includes(SENTENCE)), [false, true, false, true], JSON.stringify(got));
+  assert.ok(got[3].includes(`set for ${waited.join(", ")}`), got[3]);
+  assert.equal(notedRequests(file).length, 4, "one request for each of the two turns");
+});
+
+test("each waking is a turn of the run's own: its answer is on the run's bill once and counts towards its cap, and how often it was woken is in its wakes' firings", { timeout: 180_000 }, async (t) => {
+  const file = join(await scratch(t), "requests");
+  withEnv(t, { [REQUESTS_ENV]: file });
+  const { api, on } = await server(t, { faux: PRICED });
+  // The first turn is $1.6394, as above, and each answer awake $1.6384: the cap holds one waking, not two.
+  const run = await asleep(api, "spender", [["wake", { action: "set", reason: NOTE, every_s: 60 }]], { cap: 3.3, say: "\nAwake at length." });
+  const [wake] = await wakesOf(api, run);
+  await on(75);
+  await messages(api, run, 2);
+  assert.deepEqual(await spent(api, run), { usd: 3.2778, requests: 3, output: 32_778 });
+  await on(65);
+  await follow(api, run, ["input_required"], { deadlineMs: 60_000 });
+  assert.equal((await read(api, run)).pending.kind, "budget");
+  assert.deepEqual([(await spent(api, run)).usd, notedRequests(file).length], [3.2778, 3], "the second waking sent no request");
+  assert.deepEqual((await firings(api, wake.id, 2)).map((one) => one.status), ["sent", "sent"]);
+});
+
+test("no computer time is booked while a run sleeps, and each computer it had is booked once", { timeout: 180_000 }, async (t) => {
+  // 2 vCPUs at $0.01 and 4 GiB at $0.001 a second: $0.024.
+  withEnv(t, { E2B_API_KEY: "fake-test-key", AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_E2B: "0.01", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_E2B: "0.001" });
+  const desktop = fakeDesktopProvider({ resources: { cpus: 2, memoryMb: 4096 } });
+  const { api, on } = await server(t, { computers: { load: desktop.load } });
+  const run = await asleep(api, "desk", [setIn()], { cap: 50, say: "\nGo.", computer: { kind: "desktop", provider: "e2b" } });
+  const timeOf = async () => (await api("GET", `/runs/${run}/usage`)).body;
+  const ended = (n) => until(async () => { const { computer_intervals: all } = await timeOf(); return all.length === n && all.every((one) => one.ended_at) && all; }, 30_000, `${n} computers, each let go`);
+  const [first] = await ended(1);
+  const slept = await timeOf();
+  await sleep(4_000);
+  assert.deepEqual(await timeOf(), slept, "asleep, it books nothing");
+  assert.deepEqual([desktop.record.created.length, desktop.record.released], [1, [["desk-1", "delete"]]]);
+  await on(75);
+  await messages(api, run, 2);
+  const [kept, second] = await ended(2);
+  assert.deepEqual(kept, first, "the first computer's time stands as it was");
+  assert.equal(desktop.record.created.length, 2);
+  assert.ok(Date.parse(second.started_at) - Date.parse(first.ended_at) >= 4_000, JSON.stringify([first, second]));
+  for (const one of [first, second]) {
+    const held = (Date.parse(one.ended_at) - Date.parse(one.started_at)) / 1000;
+    assert.ok(one.booked_seconds > 0 && one.booked_seconds <= held, `booked within the time it was up: ${JSON.stringify(one)}`);
+  }
+  const bill = (await timeOf()).lines.filter((line) => line.meter === "compute_time").reduce((sum, line) => sum + line.usd, 0);
+  assert.ok(Math.abs(bill - 0.024 * (first.booked_seconds + second.booked_seconds)) < 1e-6, `each second once: ${bill}`);
 });
 
 test("a person's removal, stop, cancel or archive ends a sleeping run's wake, and the wake a person removed is not set again", { timeout: 180_000 }, async (t) => {
@@ -150,6 +229,118 @@ test("a person's removal, stop, cancel or archive ends a sleeping run's wake, an
   await sleep(1_500);
   for (const [name, run] of Object.entries(runs)) assert.equal((await api("GET", `/runs/${run}/timeline`)).body.rows.filter(isMessageRow).length, 1, `${name} was woken`);
 });
+
+test("a stop sent again with its key ends the wakes the first try left when it broke off, and none set since", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await server(t);
+  const run = await asleep(api, "worker", [setIn(600)], { hold: join(await scratch(t), "never") });
+  await until(async () => (await wakesOf(api, run)).length === 1, 60_000, "the run set its wake");
+  const [first] = await wakesOf(api, run);
+  // The first try broke off once its stop was written, before the wakes were ended: the store holds the command under its key.
+  await store.command(run, { kind: "stop", body: { key: stopKey(run, "stop-1") } });
+  await until(async () => (await store.runs.get(run)).state === "stopped", 30_000, "the run is stopped");
+  assert.equal((await store.triggers.get(first.id)).disabled, null, "the first try left the wake");
+  // A person goes on with the run, and it has a new wake.
+  assert.ok((await api("POST", `/runs/${run}/messages`, { content: "Go on." })).status < 300);
+  await messages(api, run, 2);
+  const { source, target, nextAt } = await store.triggers.get(first.id);
+  await store.triggers.create({ id: "trg-later", agentId: "worker", name: "Later", enabled: true, source, target, nextAt, catchupWindowS: 3600 });
+  const again = await api("POST", `/runs/${run}/stop`, {}, { "idempotency-key": "stop-1" });
+  assert.deepEqual([again.status, again.headers.get("idempotent-replayed")], [200, "true"], JSON.stringify(again.body));
+  assert.equal((await store.triggers.get(first.id)).disabled?.reason, "wake_rests", "the wake the stop was sent for");
+  assert.equal((await store.triggers.get("trg-later")).disabled, null, "the wake set since stays");
+});
+
+/** A run at work with a wake every ten minutes whose first time waits for the turn's end, and a server whose store takes the
+ *  write that turns a wake off and not the one that drops the time that waits. `release` ends the turn. */
+async function waitsAtWork(t) {
+  const noted = join(await scratch(t), "requests");
+  withEnv(t, { [REQUESTS_ENV]: noted });
+  const { api, store, on } = await server(t);
+  const file = join(await scratch(t), "release");
+  const run = await asleep(api, "worker", [["wake", { action: "set", reason: NOTE, every_s: 600 }]], { hold: file });
+  await until(async () => (await wakesOf(api, run)).length === 1, 60_000, "the run set its wake");
+  const [{ id }] = await wakesOf(api, run);
+  await on(615);
+  await until(async () => (await store.triggers.pending(id)).some((firing) => firing.waitsOn !== null), 30_000, "the wake waits for the turn's end");
+  const [{ key }] = await store.triggers.pending(id);
+  const { source, target, nextAt } = await store.triggers.get(id);
+  const over = (target, own) => new Proxy(target, { get: (of, name) => own[name] ?? (typeof of[name] === "function" ? of[name].bind(of) : of[name]) });
+  const gone = over(store, { triggers: over(store.triggers, { settle: async () => assert.fail("the store went away") }) });
+  const broken = new Triggers({ store: gone, clock: fakeClock(new Date().toISOString()), wakes: true, settings: () => undefined, targetIssues: async () => [], say: () => {} });
+  t.after(() => broken.close());
+  const breaksOff = async (end) => {
+    await assert.rejects(end(broken), /the store went away/);
+    const { enabled, disabled } = await store.triggers.get(id);
+    assert.deepEqual([enabled, disabled !== null, (await store.triggers.firing(id, key)).status], [false, true, "due"], "off, its time still due");
+  };
+  const settled = async () => {
+    await on(5);
+    await until(async () => (await store.triggers.firing(id, key)).status !== "due", 30_000, "the time that waited is settled");
+    const { status, reason } = await store.triggers.firing(id, key);
+    return [status, reason];
+  };
+  /** Another wake of the run, due when the first one's next time was. */
+  const another = () => store.triggers.create({ id: "trg-other", agentId: "worker", name: "Other", enabled: true, source, target, nextAt, catchupWindowS: 3600 });
+  return { api, store, on, run, id, key, breaksOff, settled, another, requests: () => notedRequests(noted).length, release: () => writeFile(file, "") };
+}
+
+for (const [what, end, words] of [
+  ["stopped", (engine, run) => engine.restWakes("worker", run, RUN_STOPPED), RUN_STOPPED],
+  ["turned off", (engine, _run, wake) => engine.update(wake, { enabled: false }), WAKE_TURNED_OFF],
+  ["removed", (engine, _run, wake) => engine.remove(wake), WAKE_REMOVED],
+]) {
+  test(`a wake that waits for its run's turn and is ${what}, the request broken off once the wake is off, is not told when the run completes later`, { timeout: 180_000 }, async (t) => {
+    const { api, store, on, run, id, key, breaksOff, settled, another, requests, release } = await waitsAtWork(t);
+    if (what === "stopped") await store.command(run, { kind: "stop", body: { key: stopKey(run, "stop-1") } });
+    await breaksOff((engine) => end(engine, run, id));
+    let given = 1;
+    if (what === "stopped") {
+      const again = await api("POST", `/runs/${run}/stop`, {}, { "idempotency-key": "stop-1" });
+      assert.deepEqual([again.status, again.headers.get("idempotent-replayed")], [200, "true"], JSON.stringify(again.body));
+      await until(async () => (await store.runs.get(run)).state === "stopped", 30_000, "the run is stopped");
+      assert.ok((await api("POST", `/runs/${run}/messages`, { content: "Go on." })).status < 300);
+      given = 2;
+    } else await release();
+    await messages(api, run, given);
+    const asked = requests();
+    assert.deepEqual(await settled(), ["skipped", words]);
+    await sleep(1_500);
+    assert.equal((await messages(api, run, given)).length, given, "the run is told nothing");
+    assert.equal(requests(), asked, "and the model is asked nothing");
+    // Another wake of the run tells of itself alone.
+    await another();
+    await on(615);
+    const last = (await messages(api, run, given + 1)).at(-1);
+    assert.ok(last.includes("(Wake trg-other, ") && !last.includes(id), last);
+    await on(5);
+    await sleep(1_500);
+    assert.equal((await messages(api, run, given + 1)).length, given + 1, "one turn");
+    assert.equal(requests(), asked + 1, "of one request");
+    const { status, reason } = await store.triggers.firing(id, key);
+    assert.deepEqual([status, reason], ["skipped", words], "the first stays dropped");
+  });
+}
+
+for (const [when, looked] of [["after the server looked at it", true], ["before the server looked at it", false]]) {
+  test(`a wake turned off in a request that broke off and on again ${when} is told ${looked ? "at its next time, once" : "of the time that waited, once, and then at its next time"}`, { timeout: 180_000 }, async (t) => {
+    const { api, store, on, run, id, breaksOff, settled, release } = await waitsAtWork(t);
+    await breaksOff((engine) => engine.update(id, { enabled: false }));
+    const turnOn = async () => assert.equal((await api("PATCH", `/triggers/${id}`, { enabled: true })).status, 200);
+    if (!looked) await turnOn();
+    await release();
+    await messages(api, run, 1);
+    assert.deepEqual(await settled(), looked ? ["skipped", WAKE_TURNED_OFF] : ["sent", null]);
+    if (looked) await turnOn();
+    const before = looked ? 1 : 2;
+    assert.equal((await messages(api, run, before)).length, before);
+    await on(615);
+    assert.equal((await messages(api, run, before + 1)).length, before + 1);
+    await on(5);
+    await sleep(1_500);
+    assert.equal((await messages(api, run, before + 1)).length, before + 1, "once");
+    assert.equal((await store.triggers.get(id)).enabled, true);
+  });
+}
 
 test("no body makes or changes a wake: its mark, its reason and its run are the server's", { timeout: 120_000 }, async (t) => {
   const { api } = await server(t);
@@ -192,21 +383,56 @@ test("with the setting off a wake stays as it is, nothing fired; on again, the r
   assert.equal((await messages(on.api, run, 2)).length, 2);
 });
 
-test("a server killed while the run sleeps wakes it once when it is back", { timeout: 240_000 }, async (t) => {
+test("a wake hours past its time, every server down since before it, wakes its run once", { timeout: 180_000 }, async (t) => {
+  const data = join(await scratch(t), "agents");
   withEnv(t, ON);
   await serverStoreOnTarget();
-  const data = join(await scratch(t), "agents");
-  const first = await processOn(t, data, [CLI, "--data", data, "--port", "0", "--faux", FAUX_WAKE]);
+  const at = (ms) => ({ data, faux: FAUX_WAKE, childRuns: {}, triggerClock: fakeClock(new Date(ms).toISOString()) });
+  const first = await serve(t, at(Date.now()));
   const run = await asleep(first.api, "sleeper", [setIn()]);
+  const [wake] = await wakesOf(first.api, run);
+  await first.stop();
+  const later = Date.now() + 3 * 3_600_000; // Past the hour any other trigger's time is caught up for.
+  for (const again of [false, true]) {
+    const { api, stop } = await serve(t, at(later));
+    if (again) await sleep(1_500);
+    assert.equal((await messages(api, run, 2)).length, 2);
+    assert.deepEqual((await firings(api, wake.id, 1)).map((one) => one.status), ["sent"]);
+    await stop();
+  }
+});
+
+test("a server killed while the run sleeps, and again while the woken turn waits for the model, wakes it once, billed once", { timeout: 240_000 }, async (t) => {
+  const dir = await scratch(t);
+  const [file, go, data] = [join(dir, "requests"), join(dir, "go"), join(dir, "agents")];
+  withEnv(t, { ...ON, [REQUESTS_ENV]: file });
+  await serverStoreOnTarget();
+  const start = () => processOn(t, data, [CLI, "--data", data, "--port", "0", "--faux", PRICED]);
+  const first = await start();
+  const run = await asleep(first.api, "sleeper", [setIn()], { cap: 10, say: `\nHold awake until ${go}.\nAwake at length.` });
   await killed(first.child);
-  const second = await processOn(t, data, [CLI, "--data", data, "--port", "0", "--faux", FAUX_WAKE]);
+  const second = await start();
   assert.ok((await read(second.api, run)).wake, "it still sleeps");
-  const { rows } = await follow(second.api, run, ["completed"], { deadlineMs: 120_000, done: (all) => all.filter(isMessageRow).length >= 2 });
-  assert.equal(rows.filter(isMessageRow).length, 2);
+  await until(() => notedRequests(file).length === 3, 120_000, "awake, its request is out");
   await killed(second.child);
-  const third = await processOn(t, data, [CLI, "--data", data, "--port", "0", "--faux", FAUX_WAKE]);
+  await writeFile(go, "");
+  // The run is taken again once the dead server's claim has run out, and the request the crash cut is asked again. What the
+  // cut one cost nobody was told: it stands apart, never billed to the run.
+  const bill = async (api) => {
+    const { body } = await api("GET", `/runs/${run}/usage`);
+    const of = (billable) => body.lines.filter((line) => line.billable === billable).map((line) => [line.requests, line.tokens.output]);
+    return { billed: of(true), cut: of(false), requests: notedRequests(file).length };
+  };
+  const once = { billed: [[2, 16_394], [1, 16_384]], cut: [[1, 0]], requests: 4 };
+  const third = await start();
+  const { rows } = await follow(third.api, run, ["completed"], { deadlineMs: 120_000, done: (all) => all.filter(isMessageRow).length >= 2 });
+  assert.equal(rows.filter(isMessageRow).length, 2);
+  assert.deepEqual(await bill(third.api), once);
+  await killed(third.child);
+  const fourth = await start();
   await sleep(2_000);
-  assert.equal((await messages(third.api, run, 2)).length, 2, "nothing fired again");
+  assert.equal((await messages(fourth.api, run, 2)).length, 2, "nothing fired again");
+  assert.deepEqual(await bill(fourth.api), once);
 });
 
 test("a wake's reason is cut on every read", { timeout: 120_000 }, async (t) => {
@@ -251,7 +477,7 @@ test("a wake whose run can't be read back shows no reason, and hides no other tr
   }
   const engine = new Triggers({ store, clock: fakeClock(new Date().toISOString()), wakes: true, runCut: (runId) => cuts[runId](), settings: () => undefined, targetIssues: async () => [], say: () => {} });
   t.after(() => engine.close());
-  const withheld = "Its reason is withheld: this server can't read back a sign-in the run was handed.";
+  const withheld = "Its reason is withheld: this server can't read now what has to be cut from it.";
   const want = { fine: "Look with [redacted].", unreadable: withheld, failing: withheld };
   const { triggers } = await engine.list();
   assert.deepEqual(Object.fromEntries(triggers.map((one) => [one.target.run_id, one.target.wake.reason])), want);
