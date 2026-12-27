@@ -1157,13 +1157,41 @@ test("after a new way in, a phone that reads as another or started again is lost
 	assert.equal((await provider.renewLine(ref)).ok, true);
 	const mark = fake.phone.mark;
 	const started = fake.phone.phoned.length;
-	fake.phone.mark = "mark 5b1c:9911";
+	fake.phone.mark = "mark 7c0e4a52-91d3-4f6b-8a17-2f5be0c4d961:9911";
 	const other = await provider.connect(ref);
 	assert.deepEqual([other.error.code, other.error.standing], ["vendor", "failed"]);
 	fake.phone.mark = "mark :";
 	const silent = await provider.connect(ref);
 	assert.deepEqual([silent.error.code, silent.error.standing], ["vendor", undefined]);
 	assert.equal(fake.phone.phoned.length, started, "phoned started on neither");
+	fake.phone.mark = mark;
+	assert.equal((await provider.connect(ref)).ok, true);
+});
+
+test("a phone that could not read its boot id at the first connect gets no new way in, also when a later connect reads one: its first program's ticks alone tell no phone from another", async () => {
+	const { provider, fake } = await setup();
+	const real = fake.phone.mark;
+	fake.phone.mark = "mark :1207";
+	const { value: ref } = await provider.create(SPEC, req());
+	const first = await provider.connect(ref);
+	assert.equal(first.ok, true, "it is used as any phone is");
+	const off = () => fake.requests().filter((one) => one.method === "DELETE").length;
+	assert.deepEqual([(await provider.renewLine(ref)).error?.code, off()], ["refused", 0], "nothing is turned off");
+	fake.phone.mark = real;
+	fake.dropConnection([...fake.phone.connected][0]);
+	assert.equal((await provider.connect(ref)).ok, true, "its line comes back at the address it had");
+	assert.deepEqual([(await provider.renewLine(ref)).error?.code, off()], ["refused", 0]);
+});
+
+test("after a new way in, a phone that reads the same ticks and no boot id is not taken for the same one: nothing is sent to it, and it is asked again", async () => {
+	const { provider, fake, ref } = await refusing();
+	assert.equal((await provider.renewLine(ref)).ok, true);
+	const mark = fake.phone.mark;
+	const started = fake.phone.phoned.length;
+	fake.phone.mark = `mark :${mark.split(":")[1]}`;
+	const unread = await provider.connect(ref);
+	assert.deepEqual([unread.ok, unread.error?.code, unread.error?.standing], [false, "vendor", undefined]);
+	assert.equal(fake.phone.phoned.length, started, "phoned is not started there");
 	fake.phone.mark = mark;
 	assert.equal((await provider.connect(ref)).ok, true);
 });

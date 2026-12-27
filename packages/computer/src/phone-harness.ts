@@ -589,10 +589,12 @@ function linkOf(adb: { host?: unknown; port?: unknown; code?: unknown } | null |
 const refusedBy = (refusal: "connection" | "device" | "locked", message: string): Result<never> => ({ ok: false, error: { code: "vendor", vendor: "phone-harness", message, refusal } });
 
 /**
- * What tells one phone from another, and from itself started again: the boot id of the kernel it runs on, where it may
- * read it, and when its first program started, in ticks since that boot.
+ * What tells one phone from another, and from itself started again: the boot id of the kernel it runs on, and when its
+ * first program started, in ticks since that boot. The ticks alone are near the same on every phone, so an answer
+ * without the boot id tells nothing (markOf).
  */
 const PHONE_MARK = `shell:echo "mark $(cat /proc/sys/kernel/random/boot_id 2>/dev/null):$(cut -d ' ' -f 22 /proc/1/stat)"`;
+const markOf = (answer: string): string | undefined => /^mark ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:\d+)\s*$/.exec(answer)?.[1];
 
 interface Session {
 	id: string;
@@ -650,9 +652,10 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	readonly #apks: readonly PinnedApk[];
 	/**
 	 * What each phone read of itself at its first connect (PHONE_MARK), and the host it was reached at, by session id: a
-	 * later connect that reads another is of another phone, or of one that started again, and nothing is sent to it.
+	 * later connect that reads another is of another phone, or of one that started again, and nothing is sent to it. No
+	 * mark: that connect read none, so the phone gets no new way in (renewLine), whatever a later one reads.
 	 */
-	readonly #marks = new Map<string, { readonly mark: string; readonly host: string }>();
+	readonly #marks = new Map<string, { readonly mark: string | undefined; readonly host: string }>();
 	/** The adb link renewLine was given, by session id: a connect after it takes that one alone. undefined: it got none. */
 	readonly #renewed = new Map<string, AdbLink | undefined>();
 	/** The endpoints whose connection went silent (watched): the adb server may still list its transport as a device. */
@@ -1398,12 +1401,11 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		}
 		// Before anything is put or started there: a port is another phone's once its session ends.
 		const read = await onPhone(PHONE_MARK, id);
-		const mark = read.ok ? /^mark (\S*:\d+)\s*$/.exec(read.value)?.[1] : undefined;
+		const mark = read.ok ? markOf(read.value) : undefined;
 		const first = this.#marks.get(ref.id);
-		if (first === undefined) {
-			if (mark !== undefined) this.#marks.set(ref.id, { mark, host });
-		} else if (mark === undefined) return letGo(vendorFail("phone-harness", "the phone does not say whether it is the one this connection was to"));
-		else if (mark !== first.mark) return letGo({ ok: false, error: { code: "vendor", vendor: "phone-harness", message: "the phone is not the one this connection was to, or it started again", standing: "failed" } });
+		if (first === undefined) this.#marks.set(ref.id, { mark, host });
+		else if (first.mark !== undefined && mark === undefined) return letGo(vendorFail("phone-harness", "the phone does not say whether it is the one this connection was to"));
+		else if (first.mark !== undefined && mark !== first.mark) return letGo({ ok: false, error: { code: "vendor", vendor: "phone-harness", message: "the phone is not the one this connection was to, or it started again", standing: "failed" } });
 		let started = this.#daemons.get(endpoint);
 		if (started === undefined) {
 			const starting: Promise<Result<Phoned>> = this.#startPhoned(endpoint, id, adb, onPhone, () => {
@@ -1439,7 +1441,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			const { signal } = context;
 			const over = async () => signal?.aborted === true || this.#ending.has(ref.id) || (await this.#ledger.get(ref.id))?.released !== undefined;
 			const known = this.#marks.get(ref.id);
-			if (known === undefined) return fail("refused", "the phone never said which one it is, so it gets no new way in");
+			if (known?.mark === undefined) return fail("refused", "the phone never said which one it is, so it gets no new way in");
 			if ((await this.#ledger.get(ref.id)) === undefined || (await over())) return fail("aborted", "the phone is let go");
 			const session = await this.#session(ref.id, signal);
 			if (!session.ok) return session;

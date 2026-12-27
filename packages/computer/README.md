@@ -3360,7 +3360,8 @@ the API's control URL) is a later change: `platform: "ios"` is refused in words.
   never listed the phone as one) or `locked`. `renewLine` turns a phone's adb access off and on, once, for one that is
   ready and whose address refuses: DELETE and then POST of `/sessions/<id>/adb`. Only the link that POST gave is used
   from then on. Each connect reads which phone it reached (its boot id and when its first program started) before it puts
-  anything there, and one that reads otherwise than the first time gets nothing.
+  anything there, and one that reads otherwise than the first time gets nothing. A phone whose first connect could not
+  read a boot id gets no new way in.
 - **A phone that owes an answer and sends nothing** for 15 s is pinged once, however many calls wait. phoned answers a
   ping while other calls run, so a long command is not silence. One that sends nothing for 15 s more loses its
   connection: its calls answer `gone`, and the next connect makes a new transport. The `silence` option sets both times.
