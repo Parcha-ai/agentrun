@@ -2343,17 +2343,31 @@ export function startRunner(options: RunnerOptions): Runner {
     }
     return claims;
   };
-  /** The runs only this process can go on with on their own computer: parked, kept here (computer-kept.ts keptBy), and
+  /** Whether `value`, a run's kept row, keeps its computer here (computer-kept.ts keptBy) at `at`, nobody taking or ending it. */
+  const keepsHere = (value: unknown, at: number): boolean => {
+    const kept = keptOf(value);
+    return kept !== undefined && kept.until > at && !kept.ending && !kept.ended && kept.taking === undefined && incarnation !== undefined && keptBy(kept, { runner: name, incarnation });
+  };
+  const storeClock = async (): Promise<number> => (store.sealedKeys ? await store.sealedKeys.clock() : Date.now());
+  /** Whether a claim that a poll begun before the close made goes on in the drain all the same: a parked run whose computer
+   *  is kept here. Given back it would rest running, which no pin holds, and the next runner would take it on a new
+   *  computer. A read that fails says no: it is given back. */
+  const goesOnHere = async (claim: Claim): Promise<boolean> => {
+    if (!shutdown.closed || !drainClaims() || claim.from !== "parked" || !store.settings) return false;
+    try {
+      return keepsHere(await store.settings.get(`${KEPT_PREFIX}${claim.runId}`), await storeClock());
+    } catch {
+      return false;
+    }
+  };
+  /** The runs only this process can go on with on their own computer: parked, kept here (keepsHere), and
    *  claimable now (answered, woken, stopped), its time to be kept not over. What a runner still claims while it drains,
    *  and nothing else: the claim rule leaves them to it until that time, and to any runner after it. */
   const keptHere = async (): Promise<string[]> => {
     if (!store.settings || !incarnation) return [];
     const rows = await store.settings.all({ prefix: KEPT_PREFIX });
-    const at = store.sealedKeys ? await store.sealedKeys.clock() : Date.now();
-    const mine = rows.filter((row) => {
-      const kept = keptOf(row.value);
-      return kept !== undefined && kept.until > at && !kept.ending && !kept.ended && kept.taking === undefined && keptBy(kept, { runner: name, incarnation });
-    }).map((row) => row.key.slice(KEPT_PREFIX.length));
+    const at = await storeClock();
+    const mine = rows.filter((row) => keepsHere(row.value, at)).map((row) => row.key.slice(KEPT_PREFIX.length));
     if (mine.length === 0) return [];
     const waiting = new Set(await store.runs.claimable({ runner: name }));
     return mine.filter((runId) => waiting.has(runId) && !liveHold(runs.get(runId)));
@@ -2378,8 +2392,8 @@ export function startRunner(options: RunnerOptions): Runner {
   let drainClaimsUntil = 0;
   const drainClaims = (): boolean => shutdown.draining && Date.now() < drainClaimsUntil;
   const claimMore = async () => {
-    // A poll begun before the close gives back what it claimed; one begun in the drain claims the runs kept here alone,
-    // and gives them back once the drain is over.
+    // A poll begun before the close gives back what it claimed, but for a run the drain goes on with (goesOnHere); one begun
+    // in the drain claims the runs kept here alone, and gives them back once the drain is over.
     const inDrain = shutdown.closed;
     const claimsOver = () => (inDrain ? !shutdown.draining : shutdown.closed);
     if (polling || (inDrain && !drainClaims())) return;
@@ -2510,9 +2524,10 @@ export function startRunner(options: RunnerOptions): Runner {
           }
         }
         const endsOnly = stop !== undefined && (overdue || claim.from === "queued" || stop.tries > 0 || (claim.from === "running" && (await neverStarted(claim))) || (claim.from === "parked" && ((await pausedIdle(claim.runId)) || (await keptElsewhere(claim)) || (stop.kind === "stop" && (await keptAtCap(claim))))));
+        const goesOn = await goesOnHere(claim);
         // Check intake after the last read, before choosing an end, a give-back or a loop.
         const { killed } = shutdown;
-        const closed = claimsOver();
+        const closed = claimsOver() && !(goesOn && drainClaims());
         if (stop && endsOnly && !closed && !killed && !runs.has(claim.runId)) {
           const key = `${claim.runId}:${claim.epoch}`;
           endingClaims.add(key);
