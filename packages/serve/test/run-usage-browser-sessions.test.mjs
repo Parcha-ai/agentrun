@@ -112,3 +112,34 @@ test("through the API: a provider record that can't be read is `failed`, and the
   assert.ok(session.ended_at, "its end is still recorded");
   assert.equal(usage.lines.find((one) => one.meter === "browser_time").usd, 0.002);
 });
+
+// The agent asks for the person in its browser (faux-browse-handoff.mjs), and the run ends before anyone answers: the
+// session's last charge has the person's time, so the browser's line and the run's total have their figures.
+for (const end of ["cancel", "stop"]) test(`through the API: a run ended by ${end} while the agent's ask is open has a figure for its browser time, and a total`, { timeout: 120_000 }, async (t) => {
+  withEnv(t, KEYS, ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID", "FAUX_BROWSER_PROVIDER", "FAUX_BROWSER_SESSION_USAGE"]);
+  const { api } = await serve(t, { faux: new URL("./fixtures/faux-browse-handoff.mjs", import.meta.url).pathname, fauxBrowser: FAUX_BROWSER });
+  assert.equal((await api("POST", "/agents", agent("browse", { tools: ["browser", "ask_person"] }))).status, 201);
+  const started = await api("POST", "/agents/browse/runs", { input: { content: "Browse the example page." } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const id = started.body.run_id;
+  await follow(api, id, ["input_required"], { deadlineMs: 60_000 });
+  const ended = await api("POST", `/runs/${id}/${end}`, {});
+  assert.ok(ended.status < 300, JSON.stringify(ended.body));
+  let usage;
+  for (let i = 0; i < 120 && !usage?.browser_sessions?.[0]?.ended_at; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    usage = (await api("GET", `/runs/${id}/usage`)).body;
+  }
+  assert.ok(usage.browser_sessions?.[0]?.ended_at, `the session was let go: ${JSON.stringify(usage.browser_sessions)}`);
+  // The session's end is journaled as the release goes on: the steps after it are in once the usage reads the same twice.
+  for (let same = 0, i = 0; i < 40 && same < 4; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const { body } = await api("GET", `/runs/${id}/usage`);
+    same = JSON.stringify(body.lines) === JSON.stringify(usage.lines) ? same + 1 : 0;
+    usage = body;
+  }
+  const line = usage.lines.find((one) => one.meter === "browser_time");
+  assert.equal(line.usd, 0.002, `Browserbase's one-minute minimum, booked once: ${JSON.stringify(line)}`);
+  assert.equal(line.unpriced, undefined, "every step has its figure");
+  assert.equal(typeof usage.total.usd, "number", JSON.stringify(usage.total));
+});

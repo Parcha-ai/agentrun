@@ -265,6 +265,27 @@ test("take-over time counts: what the person used stays held until a charge book
   assert.ok(Math.abs(paid.heldUsd() - 0.04) < 1e-9, `held: ${paid.heldUsd()}`);
 });
 
+test("a take-over still on as the run's process lets go, its session not released: the time the person had stays held, and no more than it", async (t) => {
+  const { createDrivingGates } = await import("@parcha/pi-browser/live-view");
+  const { browserSpend } = await import("../dist/browser-cost.js");
+  const paid = await toolLedger(1);
+  const spend = browserSpend("browserbase", { usdPerHour: 0.12, minimumS: 60 }, 180, async () => undefined, () => {}, { paid });
+  const root = await scratch(t);
+  const clock = fakeClock();
+  const gates = createDrivingGates({ timers: clock.timers });
+  const person = personAt({ root, gates, timers: clock.timers, now: clock.now, personTime: spend.personTime, carry: spend.carry, note: async () => {}, pollMs: 60_000 });
+  t.after(() => person.close());
+  const tag = "ar-run-14-1";
+  gates(tag).setPresent(true);
+  const take = await person.take(tag);
+  assert.equal("refused" in take, false, JSON.stringify(take));
+  gates(tag).take((why) => take.end(why), () => take.started());
+  await clock.tick(60_000);
+  person.close();
+  await spend.ledgerIdle();
+  assert.ok(Math.abs(paid.heldUsd() - 0.002) < 1e-9, `one minute of the fifteen: ${paid.heldUsd()}`);
+});
+
 test("while the cap refuses more of the person's time on a session, a new ask there is refused too, in its own words; and one that waited on a refused first hold is refused in its own words, not the take's", async (t) => {
   const { createDrivingGates } = await import("@parcha/pi-browser/live-view");
   const root = await scratch(t);
