@@ -1867,9 +1867,9 @@ sandbox is made when the first one's delete fails, the run was stopped or anothe
 other: the disk's, a refusal, or the sandbox's set-up after the push.
 
 **A lost sandbox.** A run's sandbox can be lost mid-run: its vendor deleted it (from its own console or API), or no
-longer has it. The tool call in flight when the loss is confirmed fails with code `gone`: `the computer <name> was lost
-while this call ran, and it was not run again: <Provider> refused the sandbox, or no longer has it. Try again, and a new
-one starts.` It is
+longer has it. The tool call in flight when the loss is confirmed fails with code `gone`: `The computer was lost while
+this call ran. The call may have run in part, and it was not run again. The next call gets a new computer. Check what was
+done before you run it again.` Why it was lost is in the runner's log or on the Timeline. The call is
 never sent again, to the new sandbox or anywhere, so a command that is not safe to repeat runs at most once. Whatever it
 wrote to the run's folder before the loss stays there. The run's next tool call starts a new
 sandbox under the same claim and runs there, also when the lost one was kept through a park. A start that fails is
