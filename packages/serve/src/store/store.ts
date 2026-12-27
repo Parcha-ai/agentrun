@@ -1185,7 +1185,7 @@ export type FiringChange =
   | { readonly status?: undefined; readonly retryAt?: number | null; readonly waitsOn?: string | null; readonly reason?: string | null; readonly attempts?: number; readonly error?: { code: string; message: string } }
   | { readonly status?: undefined; readonly notified: true }
   | ({ readonly status: "sent"; readonly reason?: string | null } & (
-    | { readonly runId: string; readonly startBy?: number; readonly startByWas?: undefined; readonly holdsAt?: undefined }
+    | { readonly runId: string; readonly startBy?: number; /** Its payload stays too, for a wake its host may never deliver. */ readonly keepsPayload?: true; readonly startByWas?: undefined; readonly holdsAt?: undefined }
     | { readonly runId?: undefined; readonly startBy: number; readonly startByWas?: undefined; readonly holdsAt?: undefined }
     | { readonly runId?: undefined; readonly startBy: number; readonly startByWas: number; readonly holdsAt?: number }
   ))
@@ -1402,6 +1402,16 @@ export interface Triggers {
   /** Every due firing, and every failed one whose trigger.failed is not marked queued, oldest first; with `triggerId`,
    *  that trigger's. */
   pending(triggerId?: string): Promise<FiringRow[]>;
+  /** The firings of runs' own wakes (of run `runId`, when given) a launch hook's host took and has not delivered, its window
+   *  open or past, the soonest to close first. */
+  wakesAtHost(runId?: string): Promise<FiringRow[]>;
+  /** Those whose window ended before `now`, due again under their own key, in one write: their host is asked again, and may
+   *  still deliver them. */
+  wakesBack(now: number): Promise<void>;
+  /** Firing `key` of a wake, due or at its host, ended in `reason`'s words, and fired again as `next.key` in the same write,
+   *  for the same time and with what it carried, tried from `next.retryAt` on. False, nothing written, once it was delivered
+   *  or is over. */
+  fireAgain(triggerId: string, key: string, reason: string, next: { readonly key: string; readonly retryAt: number }): Promise<boolean>;
   /** A message_run firing's message queued for run `runId` as a command row (its body's origin names the trigger), with
    *  the firing marked sent and the trigger's streak reset, in one transaction; unless the run already holds `bound.max`
    *  untaken command rows from this trigger, read in that same transaction: then the firing is skipped with

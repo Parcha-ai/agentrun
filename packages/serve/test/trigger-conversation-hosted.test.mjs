@@ -189,6 +189,29 @@ test("a message the host took for a conversation's completed run is delivered to
   assert.deepEqual([kept.status, kept.run_id], ["sent", runId], JSON.stringify(kept));
 });
 
+test("with wakes on, a conversation's next event still opens its completed run behind a launch hook", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { ...SEAL, AGENTRUN_RUN_WAKES: "1" });
+  let api;
+  const hook = await hookServer(t, async (res, sent) => {
+    if (sent.kind !== undefined) return answerJson(res, 202, {});
+    const run = await api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, max_cost_usd: 0.5, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } });
+    return answerJson(res, run.status < 300 ? 202 : 500, {});
+  });
+  const served = await serve(t, { triggerClock: fakeClock(new Date().toISOString()), launchHook: { url: hook.url, secret: mintSecret() } });
+  api = served.api;
+  await made(api, "threads");
+  const { id, signing_secret: signing } = (await api("POST", "/triggers", conversational("threads"))).body;
+  const opened = await post(served.baseUrl, id, { conversation: THREAD, text: "What changed in the deploy?" }, signing);
+  const runId = (await firingOnce(api, id, opened.body.key, (f) => f.status === "started", "the opener started")).run_id;
+  await follow(api, runId, ["completed"]);
+  const next = await post(served.baseUrl, id, { conversation: THREAD, text: "And the rollback?" }, signing);
+  await firingOnce(api, id, next.body.key, (f) => f.status === "sent" && f.start_by, "the host took the message");
+  const delivered = await api("POST", `/runs/${runId}/messages`, { content: handOf(hook, next.body.key).sent.input.content, trigger_firing: { trigger_id: id, firing_id: next.body.key } });
+  assert.equal(delivered.status, 202, JSON.stringify(delivered.body));
+  const after = await follow(api, runId, ["completed"], { done: (rows) => saying(rows, "And the rollback?").length > 0 });
+  assert.equal(saying(after.rows, "And the rollback?").length, 1);
+});
+
 test("purging a conversation's run leaves its pending host delivery unable to start a run", { timeout: 120_000 }, async (t) => {
   const requests = join(await scratch(t), "model-requests");
   withEnv(t, { ...SEAL, [REQUESTS_ENV]: requests });

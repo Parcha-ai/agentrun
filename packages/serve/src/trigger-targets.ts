@@ -414,7 +414,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // is refused for the keys the run owes.
       const owes = options?.handed ? undefined : await targetRefusal(target);
       if (owes) throw owes;
-      if (conversation !== undefined || runWakes(deps.env)) return openingMessage(run, input, key, from, bound, conversation, options?.handed, expected, options?.wake);
+      // Behind a launch hook only a run's own wake (`wake`) opens a completed run: another trigger's message goes as it does
+      // with wakes off, since the host in front of this server decides on each turn.
+      if (conversation !== undefined || (runWakes(deps.env) && (options?.wake !== undefined || !deps.hooked))) return openingMessage(run, input, key, from, bound, conversation, options?.handed, expected, options?.wake);
       try {
         // The firing's key is the message's id; the message answers no person (answers false), its origin the trigger's.
         // Its command row is written with its firing marked sent, in one transaction, within the trigger's bound per run

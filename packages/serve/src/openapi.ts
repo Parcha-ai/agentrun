@@ -1983,6 +1983,15 @@ const RUN_WAKE: Json = {
   description: "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
   "x-agentrun-serve": "runwake/1",
 };
+/** runwake/1: on Run and on RunSummary alike (run-wake-view.ts). */
+const RUN_WAKE_MISSED: Json = {
+  ...closed({
+    at: { type: "string", format: "date-time", description: "When the wake was due." },
+    reason: { type: "string", description: "Why it did not wake the run: a sentence, or the `code` the launch hook's host refused it with. Cut of every secret." },
+  }),
+  description: "On a completed run whose newest wake came due and opened no turn. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
+  "x-agentrun-serve": "runwake/1",
+};
 /** A run's `trigger`, on Run and on RunSummary alike. */
 const RUN_TRIGGER: Json = {
   oneOf: [closed({ id: { type: "string", description: "The trigger (GET /triggers/{trigger_id}); it may have been deleted since." }, firing_key: { type: "string", pattern: "^fir_[0-9a-f]{32}$", description: "The firing that started it." } }), { type: "null" }],
@@ -6018,6 +6027,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     raises: { enum: ["never"], description: "On the run read alone, never a list's: `never` when its start said its host never raises it while it is paused at its cap (RunCreate `raises`), so a paid tool call refused for room was answered to the agent; absent when it did not.", "x-agentrun-serve": "raises/1" },
     idle_paused: IDLE_PAUSED,
     wake: RUN_WAKE,
+    wake_missed: RUN_WAKE_MISSED,
     waiting: {
       type: "object",
       required: ["for", "ahead", "message"],
@@ -6137,6 +6147,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   RunSummary: {
     idle_paused: IDLE_PAUSED,
     wake: RUN_WAKE,
+    wake_missed: RUN_WAKE_MISSED,
     computer: RUN_COMPUTER,
     sdk: SDK_RUN,
     cli_learning: CLI_LEARNING_RUN,

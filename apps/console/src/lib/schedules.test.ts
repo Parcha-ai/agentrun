@@ -109,6 +109,14 @@ describe("why a trigger turned itself off", () => {
   it("says a person turned it off when the server names that, which comes with no detail", () => {
     expect(disabledWords(trigger({ enabled: false, disabled: { at: "2026-11-05T09:00:00Z", reason: "turned_off_by_person" } }))).toBe("Turned off by a person.");
   });
+  it("a wake at rest is told in words, its host's bare code never", () => {
+    const rests = (detail: string) => disabledWords(trigger({ enabled: false, disabled: { at: "2026-11-05T09:00:00Z", reason: "wake_rests", detail } }));
+    expect(rests("The run is archived: it is not woken.")).toBe("Turned off: The run is archived: it is not woken.");
+    expect(rests("wakes_off")).toBe("Turned off: It couldn't be woken.");
+    const skipped = { key: "fir_1", by: "schedule", nominal_at: "2026-11-05T09:00:00Z", status: "skipped", reason: "wakes_off" } as unknown as Parameters<typeof firingWords>[0];
+    expect(firingWords(skipped, true)).toBe("Skipped: It couldn't be woken.");
+    expect(firingWords(skipped)).toBe("Skipped: wakes_off");
+  });
 });
 
 describe("a schedule's cost cap, in words", () => {

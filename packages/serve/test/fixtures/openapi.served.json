@@ -420,6 +420,7 @@
         "Run.raises",
         "Run.idle_paused",
         "Run.wake",
+        "Run.wake_missed",
         "Run.waiting",
         "Run.paid_calls_refused",
         "Run.after_message_id",
@@ -450,6 +451,7 @@
         "InputIssue.example",
         "RunSummary.idle_paused",
         "RunSummary.wake",
+        "RunSummary.wake_missed",
         "RunSummary.computer",
         "RunSummary.sdk",
         "RunSummary.cli_learning",
@@ -71896,6 +71898,27 @@
             "description": "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
             "x-agentrun-serve": "runwake/1"
           },
+          "wake_missed": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "at",
+              "reason"
+            ],
+            "properties": {
+              "at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "When the wake was due."
+              },
+              "reason": {
+                "type": "string",
+                "description": "Why it did not wake the run: a sentence, or the `code` the launch hook's host refused it with. Cut of every secret."
+              }
+            },
+            "description": "On a completed run whose newest wake came due and opened no turn. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
+            "x-agentrun-serve": "runwake/1"
+          },
           "waiting": {
             "type": "object",
             "required": [
@@ -74116,6 +74139,27 @@
               }
             },
             "description": "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
+            "x-agentrun-serve": "runwake/1"
+          },
+          "wake_missed": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "at",
+              "reason"
+            ],
+            "properties": {
+              "at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "When the wake was due."
+              },
+              "reason": {
+                "type": "string",
+                "description": "Why it did not wake the run: a sentence, or the `code` the launch hook's host refused it with. Cut of every secret."
+              }
+            },
+            "description": "On a completed run whose newest wake came due and opened no turn. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
             "x-agentrun-serve": "runwake/1"
           },
           "computer": {

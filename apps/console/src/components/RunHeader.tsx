@@ -19,7 +19,7 @@ import { NO_MESSAGES, runState } from "@/lib/runState";
 import type { RaiseAnswer, Run, RunUsage } from "@/lib/v2";
 import { modelLabel, runModel } from "@/lib/models";
 import { runPlaceWords } from "@/lib/place";
-import { sleepWords, wakeOf } from "@/lib/wake";
+import { missedWakeOf, missedWords, sleepWords, wakeOf } from "@/lib/wake";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
 
 /** `onRaiseCap`: raises the run's spend cap (PATCH /v2/runs/{id}) and reads the run again; offered on a capped agentic
@@ -56,7 +56,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
   const state = runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, run.computer, !!wakeOf(run));
   const view = sdk || cli ? { ...state, canStop: false, canCancel: false } : state;
   const [confirming, setConfirming] = useState(false);
-  const wake = wakeOf(run);
+  const wake = wakeOf(run), missed = missedWakeOf(run);
   // The wake the question is about: one that woke the run meanwhile, or gave way to the next, takes the question with it.
   const [toRemove, setToRemove] = useState<string | null>(null);
   const archived = !!run.archived_at;
@@ -126,6 +126,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
               </ConfirmDialog>
             </div>
           )}
+          {missed && <p className="mt-2 break-words text-body text-warning-text max-sm:mt-0 max-sm:basis-full">{missedWords(missed)} You can still write to it.</p>}
         </div>
         {(view.canStop || view.canCancel || actions.onArchive || raisable) && (
           <div className="flex shrink-0 flex-wrap items-center gap-2">

@@ -1752,8 +1752,9 @@ class SqliteStore implements Store, LeaseStore {
             // The host's receipt owns this clock slot. Leaving due clears its retry, wait, payload and attempts.
             const startBy = status === "sent" ? change.startBy : undefined;
             const reason = "reason" in change ? change.reason : undefined;
-            set.push(["status", status], ["retry_at", settledFiringTime(status, startBy)], ["waits_on", null], ["payload", null], ["reason", reason ?? null], ["attempts", 0]);
+            set.push(["status", status], ["retry_at", settledFiringTime(status, startBy)], ["waits_on", null], ["reason", reason ?? null], ["attempts", 0]);
             if (startBy === undefined) set.push(["attrs", null]);
+            if (startBy === undefined || !("keepsPayload" in change)) set.push(["payload", null]);
           } else if ("notified" in change) {
             set.push(["notified", 1]);
           } else {
@@ -1800,6 +1801,28 @@ class SqliteStore implements Store, LeaseStore {
           `SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE ${triggerId === undefined ? "" : "trigger_id = ? AND "}(status = 'due' OR (status = 'failed' AND (notified IS NULL OR notified = 0))) ORDER BY at, ${d.firingOrder}`,
           ...(triggerId === undefined ? [] : [triggerId]),
         )).map(firingOf),
+      wakesAtHost: async (runId) =>
+        (await db.all<FiringRecord>(
+          `SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE status = 'sent' AND retry_at IS NOT NULL AND run_id ${runId === undefined ? "IS NOT NULL" : "= ?"}
+             AND trigger_id IN (SELECT id FROM triggers WHERE target LIKE ?) ORDER BY retry_at, ${d.firingOrder}`,
+          ...(runId === undefined ? [] : [runId]), '%"wake"%',
+        )).map(firingOf),
+      wakesBack: (clockNow) =>
+        db.write([{ sql: `UPDATE trigger_firings SET status = 'due', run_id = NULL, retry_at = NULL WHERE status = 'sent' AND retry_at < ? AND run_id IS NOT NULL
+             AND trigger_id IN (SELECT id FROM triggers WHERE target LIKE ?)`, params: [clockNow, '%"wake"%'] }]).then(() => undefined),
+      fireAgain: async (triggerId, key, reason, next) =>
+        db.transaction(async (tx) => {
+          await d.lockRow(tx, "triggers", "id", triggerId);
+          const open = "trigger_id = ? AND key = ? AND (status = 'due' OR (status = 'sent' AND retry_at IS NOT NULL))";
+          const was = await tx.get<FiringRecord>(`SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE ${open}`, triggerId, key);
+          if (!was) return false;
+          await tx.run(
+            `INSERT INTO trigger_firings (trigger_id, key, by, nominal_at, status, at, retry_at, payload, attrs, shown) SELECT trigger_id, ?, by, nominal_at, 'due', ?, ?, payload, attrs, shown FROM trigger_firings WHERE ${open}`,
+            next.key, now(), next.retryAt, triggerId, key,
+          );
+          await tx.run(`UPDATE trigger_firings SET status = 'skipped', run_id = NULL, reason = ?, retry_at = NULL, waits_on = NULL, payload = NULL, attrs = NULL, attempts = 0 WHERE ${open}`, reason, triggerId, key);
+          return true;
+        }),
       message: async (firing, runId, command, bound, launchSealed) => {
         const sent = await db.transaction(async (tx) => {
           const { triggerId, key, conversation } = firing;
