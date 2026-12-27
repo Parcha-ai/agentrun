@@ -130,7 +130,7 @@ test("what happens while the run works is told once its turn is over, in one mes
 test("after its last time a wake hears nothing more, a push neither; what came before it is told once", { timeout: 180_000 }, async (t) => {
   const hold = join(await scratch(t), "go");
   const last = new Date(Date.now() + 600_000).toISOString();
-  const { api, clock, run, wake, answer, settle, told, read } = await waiting(t, { hold, until: last });
+  const { api, clock, wake, answer, settle, told, read } = await waiting(t, { hold, until: last });
   const before = await answer("check_run", check("unit"));
   assert.equal(before.body.firings.length, 1);
   await until(() => clock.timer !== null, 30_000, "the timer is armed");
@@ -152,7 +152,21 @@ test("after its last time a wake hears nothing more, a push neither; what came b
   await settle();
   await sleep(1_500);
   assert.equal((await told(2)).length, 2, "told once");
-  assert.equal((await api("GET", `/runs/${run}`)).body.wake, undefined);
+});
+
+test("a run whose wake is past its last time no longer reads as one that will wake, on its own read and in the lists", { timeout: 120_000 }, async (t) => {
+  const { api, store, run, wake } = await waiting(t);
+  const { target } = await store.triggers.get(wake.id);
+  // The reads go by the machine's clock, so the last time is moved and not the clock.
+  const reads = async (ms) => {
+    await store.triggers.update(wake.id, { target: { ...target, wake: { ...target.wake, until: new Date(Date.now() + ms).toISOString() } } });
+    const lists = await Promise.all(["/runs", "/agents/mender/runs"].map(async (path) => (await api("GET", path)).body.runs.find((one) => one.run_id === run)));
+    return [(await api("GET", `/runs/${run}`)).body, ...lists].map((one) => [one.status, one.wake]);
+  };
+  const waits = ["completed", { trigger_id: wake.id, why: "Mend what the review asks.", at: null }];
+  assert.deepEqual(await reads(60_000), [waits, waits, waits]);
+  const over = ["completed", undefined];
+  assert.deepEqual(await reads(-1_000), [over, over, over]);
 });
 
 test("a run on a server with no GitHub App is told so, and no body can name a pull request", { timeout: 120_000 }, async (t) => {
