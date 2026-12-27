@@ -1,0 +1,8 @@
+// The wake tool's name and words, read by the tool table, the tool list and the label apart from the code that runs it.
+import { WAKE_DAYS_MAX, WAKE_MIN_S, WAKE_REASON_MAX, WAKES_MAX } from "./run-wakes.js";
+
+export const WAKE_TOOL = "wake";
+export const WAKE_SUMMARY = `Wake this run later, once its turn is over: { action: "set", reason, in_s | at | every_s | cron + timezone, until? } | { action: "list" } | { action: "remove", id } -> { wakes: [{ id, reason, at?, every_s?, cron?, timezone?, until, next_at }] }. At most ${WAKES_MAX} at once, ${WAKE_MIN_S} s or more from now, ${WAKE_DAYS_MAX} days ahead at most. Needs a spend cap on the run, and AGENTRUN_RUN_WAKES on the server.`;
+export const WAKE_DESCRIPTION = `Sleep until something is due, without a person: set a wake, then end your turn. When its time comes you get a new turn in this same conversation, with your own reason read back to you. While you sleep nothing runs and nothing is spent. Each wake is a turn of the run.
+action "set": give reason (what to look at or do then: your own note, at most ${WAKE_REASON_MAX} characters) and exactly one of in_s (seconds from now), at (an ISO date-time with an offset, once), every_s (again and again) or cron (five fields, with timezone). until is the last time a repeating wake may come; by default, and at most, ${WAKE_DAYS_MAX} days from now. action "list": the wakes you have set. action "remove": take one back, by id.
+At most ${WAKES_MAX} wakes at once, none sooner than ${WAKE_MIN_S} s. Remove a repeating wake once its work is done. Never wait with a sleep command for something that takes longer than a few minutes: set a wake.`;

@@ -5380,6 +5380,36 @@ sends the message once. A firing to a run that is working waits for it (tried ev
 5 s), and a trigger holds at most 20 firings due: past them a webhook event and a run now answer `429 rate_limited`
 with `Retry-After: 30`, recording nothing, and a schedule's time is `skipped`.
 
+#### Runs that wake themselves: `AGENTRUN_RUN_WAKES=1`
+
+Off by default. On, two things change:
+
+- **A trigger's message opens a completed run again.** A `message_run` firing to a completed run starts that run's next
+  turn, in the same run and under the same cap, once per firing also when the server dies in between. A run a person
+  stopped is not opened: the firing is `skipped`. Off, it is `failed` (`not_continuable`), as above.
+- **A run may set a wake on itself** with the tool `wake`, granted by name in an agent's `tools`, on every harness. It
+  ends its turn, reads `completed`, and goes on by itself when the wake comes. Each wake is a turn of the run, paid under
+  its cap; a run with no cap can set none.
+
+```json
+{ "action": "set", "reason": "Look whether the export is done.", "in_s": 3600 }
+```
+
+A wake comes once (`in_s`, `at`) or again and again (`every_s`, `cron` with `timezone`), then until `until`. A run has at most 5 wakes at once, each 60 s or more away and none more than 30
+days ahead. `list` shows its own and `remove` takes one back.
+
+- **What the run reads** is a sentence of the server's. Its own reason stands in a block marked
+  untrusted, so words it copied from elsewhere never come back to it as a person's. Wakes due together are one message.
+- **What a person sees.** A completed run that will wake has `wake: {trigger_id, why, at}` in `GET /v2/runs/{id}` and in
+  the runs lists, and the console shows it as Sleeping. The wake is a row of
+  `GET /v2/triggers`: `PATCH` turns it on or off or renames it, `DELETE /v2/triggers/{trigger_id}` removes it, and the
+  run sets none like it until a person writes to it again.
+- **When it never comes.** Stopping, cancelling or archiving the run puts its wakes to rest, and deleting the run deletes
+  them. A wake due while the run works waits for the end of its turn.
+- **Turning it on and off.** Turn it on once every server and runner of the store runs this version, and off before you
+  go back to an older one. Off, the wakes stay in the store as they are: nothing fires and nothing is lost, and what came
+  due meanwhile comes once when it is on again.
+
 #### Conversations: one run per sender thread
 
 `conversation: true` makes each request an event in a sender's thread (a chat thread, a ticket, an email chain), and

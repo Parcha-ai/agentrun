@@ -48,7 +48,7 @@ import { replayRecords } from "../replay-records.js";
 import { COMPUTER_LEASES, TOOL_ADMISSION } from "../schema.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { awaitsHost, FIRING_COLUMNS, firingOf, firingStateOf, holdsRoom, reopensRun, settledFiringTime, startable, type FiringRecord } from "../trigger-firing-state.js";
-import { deliverable, deviceCursor, deviceKey, linkConversation, recordFiring, recordStartedFiring, retireDeliveriesTo, skipDelivery, startRecordedFiring, writeDelivery } from "../trigger-firings.js";
+import { deliverable, deviceCursor, deviceKey, linkConversation, recordFiring, recordStartedFiring, retireDeliveriesTo, skipDelivery, skipTold, startRecordedFiring, writeDelivery } from "../trigger-firings.js";
 
 /** The run a launch body is made from (Runs.madeFrom): the run whose input it replays (`replay.of`) or audits (`audit.of`). */
 const madeOf = (body: unknown): string | undefined => {
@@ -1829,11 +1829,12 @@ class SqliteStore implements Store, LeaseStore {
         (await db.all<FiringRecord & { free: number | boolean }>(
           `SELECT ${FIRING_COLUMNS.split(", ").map((c) => `f.${c}`).join(", ")},
              (NOT EXISTS (SELECT 1 FROM trigger_firings e WHERE ${earlierInConversation("e", "f", d)})
-               AND ((substr(f.waits_on, 1, 4) = 'fir_' AND NOT EXISTS (SELECT 1 FROM trigger_firings h WHERE h.trigger_id = f.trigger_id AND h.key = f.waits_on
+               AND CASE WHEN substr(f.waits_on, 1, 5) = 'turn:' THEN NOT EXISTS (SELECT 1 FROM runs w WHERE w.id = substr(f.waits_on, 6) AND w.state NOT IN (${FINAL_SQL}))
+                 ELSE ((substr(f.waits_on, 1, 4) = 'fir_' AND NOT EXISTS (SELECT 1 FROM trigger_firings h WHERE h.trigger_id = f.trigger_id AND h.key = f.waits_on
                        AND (h.status = 'started' OR (h.status = 'sent' AND h.run_id IS NULL))))
                  OR t.max_active_runs IS NULL OR (SELECT COUNT(*) FROM runs r WHERE ${roomRun("r", "f.trigger_id")})
                    + (SELECT COUNT(*) FROM trigger_firings s WHERE s.trigger_id = f.trigger_id AND ${holdsRoom("s")})
-                   + (SELECT COUNT(DISTINCT s.run_id) FROM trigger_firings s WHERE s.trigger_id = f.trigger_id AND ${reopensRun("s")}) < t.max_active_runs)) AS free
+                   + (SELECT COUNT(DISTINCT s.run_id) FROM trigger_firings s WHERE s.trigger_id = f.trigger_id AND ${reopensRun("s")}) < t.max_active_runs) END) AS free
            FROM trigger_firings f JOIN triggers t ON t.id = f.trigger_id
            WHERE f.status = 'due' AND f.waits_on IS NOT NULL ORDER BY f.at, f.${d.firingOrder}`,
           clockNow, clockNow,
@@ -2663,7 +2664,8 @@ class SqliteStore implements Store, LeaseStore {
           if (of) await refuseDeleting(tx, of.agent_id);
           // A conversation's firing: its trigger's row after the agent's (as triggers.fire and a trigger's update take
           // them) and before the run's (as store.triggers.message takes them), so no two writes wait on each other.
-          if (firing) await d.lockRow(tx, "triggers", "id", firing.triggerId);
+          // Those of the other firings its message tells of with it, in one order, so two such writes never wait on each other.
+          if (firing) for (const id of [...new Set([firing.triggerId, ...(firing.told ?? []).map((one) => one.triggerId)])].sort()) await d.lockRow(tx, "triggers", "id", id);
           // A follow-up's conversation still reaching this run, read under that lock: a trigger moved since forgot it.
           if (firing?.conversation !== undefined) await refuseConversationMoved(tx, firing.triggerId, firing.conversation, runId);
           // Resolution, purge and command admission share this lock. Check the winner
@@ -2716,6 +2718,7 @@ class SqliteStore implements Store, LeaseStore {
           // The conversation's firing sent with it, or none of it written: a firing driven again finds it sent.
           if (firing) {
             await writeDelivery(tx, firing, runId, firing.admittedAt ?? written);
+            await skipTold(tx, firing);
             await tx.run("UPDATE triggers SET failures_in_a_row = 0, updated_at = ? WHERE id = ?", written, firing.triggerId);
           }
           return { ...commandOf(row!), ...(acknowledgement ? { acknowledgement } : {}) };

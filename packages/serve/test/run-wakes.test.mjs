@@ -97,6 +97,19 @@ test("a run a person stopped is not woken: skipped, in words, and no failure of 
   assert.equal((await api("GET", `/runs/${run}`)).body.status, "input_required");
 });
 
+test("a run is stopped from the moment a person asks, before its runner has ended it: a trigger's message is not queued to it", { timeout: 60_000 }, async (t) => {
+  withEnv(t, ON);
+  const clock = fakeClock(START);
+  const { api } = await serve(t, { triggerClock: clock, runner: false });
+  await made(api, "chat");
+  const run = (await api("POST", "/agents/chat/runs", { input: { content: "Hello." }, max_cost_usd: 1 })).body.run_id;
+  const id = await set(api, once(run, "2026-12-01T13:00:00Z"));
+  assert.equal((await api("POST", `/runs/${run}/stop`)).body.stopped, true);
+  clock.to("2026-12-01T13:00:00Z");
+  const [skipped] = await firings(api, id, 1);
+  assert.deepEqual([skipped.status, skipped.reason], ["skipped", RUN_STOPPED], JSON.stringify(skipped));
+});
+
 test("with the setting off, a trigger's message to a run that completed fails as it always did", { timeout: 120_000 }, async (t) => {
   withEnv(t, {}, ["AGENTRUN_RUN_WAKES"]);
   const clock = fakeClock(START);

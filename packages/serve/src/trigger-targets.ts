@@ -10,13 +10,15 @@ import { RUN_EGRESS_OPEN } from "./run-egress.js";
 import { heldEgressOf, message, type MessageMode, modeNotExpected, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { runOfOrigin } from "./store-reads/runs.js";
 import { WITHHELD_MESSAGE } from "./handed-values.js";
-import { RunKeyNeeded, type FiringHooked, type LaunchSealed, RunFinal, type Store } from "./store/index.js";
+import { RunKeyNeeded, type FiringHooked, type LaunchSealed, type MessageFiring, RunFinal, type Store } from "./store/index.js";
+import { isFinalRunState } from "./store/run-states.js";
 import type { AgentEntry } from "./agents-store.js";
 import { NATIVE_CAP_UNSUPPORTED, NATIVE_RUN_OVERRIDES_UNSUPPORTED, nativeOf, nativeRunOverrides } from "./native/binding.js";
 import { toldCap } from "./trigger-launch-hook.js";
 import { firingsOwe, keysOwedRefusal } from "./run-keys.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { isObject, type Json } from "./validate.js";
+import { RUN_STOPPED, WAKE_BEHIND_TURN } from "./run-wakes.js";
 import type { RunTrigger, Target } from "./triggers.js";
 import { DEFAULT_HARNESS } from "./harness.js";
 
@@ -28,9 +30,6 @@ const NO_CAP = "The run has no spend cap: a trigger only messages a run with one
  *  only what a person starts (HARNESS.md#run-it); a trigger's turn runs on the saved keys alone (the claim's
  *  RECIPE_SIGN_IN_PERSON_ONLY, for a new run). */
 export const RECIPE_MESSAGE_PERSON_ONLY = "The run is on a harness recipe billed to its vendor's plan, which runs on its owner's own sign-in only for what a person starts: a trigger's turn runs on keys saved for that harness, and not every one is saved. Save them in Settings → Harness keys, message the run yourself, or target a run on a harness billed through this server's model proxy.";
-
-/** Why a trigger's message to a run a person stopped is skipped, with AGENTRUN_RUN_WAKES on. */
-export const RUN_STOPPED = "The run is stopped: it goes on with a person's message, never a trigger's.";
 
 /** What the trigger target policy needs that lives elsewhere: the run-start leaves (StartDeps, shared with the create
  *  route), the agent reads, and the run view that gives a run's live moment and its v2 status. */
@@ -203,13 +202,16 @@ function handedCap(bound: number | undefined, host: unknown): unknown {
  *  text. */
 export type MessageHanded = { readonly admittedAt: number; readonly sealed?: LaunchSealed; readonly values: readonly string[] };
 
+/** A wake's message (TriggerDeps.message `wake`): the other firings it tells of, settled in its write. */
+export type WakeSend = { readonly told: NonNullable<MessageFiring["told"]> };
+
 /** The trigger-facing run policy: the subset of the trigger engine's deps this module owns. The engine's other deps (an
  *  adapter's sealed settings, the failed-firing webhook) stay server-wired. */
 export type TriggerTargets = {
   targetIssues(target: Target, options?: { readonly awaitsEvent?: boolean }): Promise<InputIssue[]>;
   targetRefusal(target: Target): Promise<ApiError | undefined>;
   start(target: Extract<Target, { kind: "start_run" }>, input: unknown, origin: RunTrigger, from: MessageOrigin, title: string | undefined, previous: boolean, host?: HostStart): Promise<{ run_id: string }>;
-  message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string; handed?: MessageHanded; expectMode?: MessageMode }): Promise<void | { skipped: string }>;
+  message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string; handed?: MessageHanded; expectMode?: MessageMode; wake?: WakeSend }): Promise<void | { skipped: string; working?: true }>;
   statusOf(runId: string): Promise<string | null>;
   runOf(key: string): Promise<{ run_id: string } | null>;
 };
@@ -251,19 +253,27 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
   /** A message that opens a completed run again, its firing marked sent in that write: a conversation's event, and, with
    *  AGENTRUN_RUN_WAKES on, any message_run trigger's (no `conversation`), which answers no question and leaves a run a
    *  person stopped as it is. */
-  async function openingMessage(run: RunMoment, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, conversation: string | undefined, handed?: MessageHanded, expected?: MessageMode): Promise<void | { skipped: string }> {
+  async function openingMessage(run: RunMoment, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, conversation: string | undefined, handed?: MessageHanded, expected?: MessageMode, wake?: WakeSend): Promise<void | { skipped: string; working?: true }> {
     const steerOnly = expected === "steer" || expected === "answer";
     const triggerId = (from as { trigger_id: string }).trigger_id;
     // Either write reads the conversation again under its trigger's lock: one that no longer reaches the run (its trigger
     // moved to another agent since) writes nothing (ConversationMoved).
-    const firing = { triggerId, key, ...(conversation === undefined ? { completedOnly: true as const } : { conversation }), admittedAt: handed?.admittedAt };
+    const firing = { triggerId, key, ...(conversation === undefined ? { completedOnly: true as const, ...(wake ? { told: wake.told } : {}) } : { conversation }), admittedAt: handed?.admittedAt };
     // A host's launch secrets ride in whichever write takes it: the queued row's, or the reopen's.
     const queue = async (command: SteerCommand) => {
+      // A wake never lands in a turn under way: it opens the run again, or waits.
+      if (wake || (await stopped())) throw new RunFinal(run.id);
       const done = await store.triggers.message(firing, run.id, command, bound, handed?.sealed);
       return done && "skipped" in done ? { skipped: done.skipped } : undefined;
     };
     // A run a person stopped waits for that person: only their message goes on with it.
-    const stopped = async () => conversation === undefined && (await store.runs.get(run.id))?.state === "stopped";
+    // Stopped from the moment they ask: the run's end is written by its runner, some time after the command.
+    const stopped = async () => {
+      if (conversation !== undefined) return false;
+      const state = (await store.runs.get(run.id))?.state;
+      if (state === undefined || isFinalRunState(state)) return state === "stopped";
+      return (await store.commands(run.id, 0)).some((row) => row.kind === "stop" && row.takenAt === null && row.refused === null);
+    };
     if (await stopped()) return { skipped: RUN_STOPPED };
     // The run as the write turn last read it: what the catch below decides on, since the door it took was read off it.
     let seen = run;
@@ -273,6 +283,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // The run as this write turn reads it: whether it opens again with the message (`firing`) is read off it too.
         const now = await stillAs(run, expected);
         seen = now;
+        if (wake && !now.terminal) throw new RunFinal(run.id);
         return message(store, now, await deps.cutHeld(run.id, String((input as { content?: unknown }).content), handed?.values), {
         env: deps.env,
         answers: conversation === undefined ? false : "question",
@@ -291,6 +302,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (error instanceof ApiError && error.message === WAITS_ON_A_PERSON) return { skipped: WAITS_ON_A_PERSON };
       if (error instanceof ApiError && error.message === WITHHELD_MESSAGE) return { skipped: WITHHELD_MESSAGE };
       if ((error instanceof RunFinal || (error instanceof ApiError && error.code === "not_continuable")) && (await stopped())) return { skipped: RUN_STOPPED };
+      if (wake && (error instanceof RunFinal || (error instanceof ApiError && error.code === "not_continuable")) && !(await deps.momentOf(run.id))?.terminal) return { skipped: WAKE_BEHIND_TURN, working: true };
       // A run that waits for its caller's own key is none of the install's firings' to open: skipped, once, in the refusal's
       // words. A host's delivery (`handed`) without a key keeps its 422.
       if (!handed && error instanceof ApiError && error.message === new RunKeyNeeded().message) return { skipped: error.message };
@@ -300,7 +312,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (error instanceof RunFinal && !seen.terminal && steerOnly) throw modeNotExpected("follow_up");
       if (error instanceof RunFinal && !seen.terminal) {
         const again = await deps.momentOf(run.id);
-        if (again?.terminal) return openingMessage(again, input, key, from, bound, conversation, handed, expected);
+        if (again?.terminal) return openingMessage(again, input, key, from, bound, conversation, handed, expected, wake);
       }
       throw error;
     }
@@ -402,7 +414,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // is refused for the keys the run owes.
       const owes = options?.handed ? undefined : await targetRefusal(target);
       if (owes) throw owes;
-      if (conversation !== undefined || runWakes(deps.env)) return openingMessage(run, input, key, from, bound, conversation, options?.handed, expected);
+      if (conversation !== undefined || runWakes(deps.env)) return openingMessage(run, input, key, from, bound, conversation, options?.handed, expected, options?.wake);
       try {
         // The firing's key is the message's id; the message answers no person (answers false), its origin the trigger's.
         // Its command row is written with its firing marked sent, in one transaction, within the trigger's bound per run

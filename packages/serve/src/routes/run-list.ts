@@ -16,6 +16,7 @@ import { utcOf } from "../stats.js";
 import { ID } from "../validate.js";
 import type { RunCut } from "../run-cut.js";
 import { workingSpend } from "../working-spend.js";
+import { nextWakes } from "../run-wake-view.js";
 
 /** GET /runs' `source`, once: a source's name (claude-code, codex, ...) keeps the runs imported from it, `live` the runs not imported. */
 function sourceParam(url: URL): string | undefined {
@@ -82,6 +83,8 @@ interface RunListDeps {
   serverSecrets(): string[];
   /** A run's cut (run-cut.ts runCutValues), which the names in its spend are cut by. */
   runCut(runId: string): Promise<RunCut>;
+  /** Runs are woken here (AGENTRUN_RUN_WAKES): a completed run that will wake says so. */
+  readonly wakes?: boolean;
   scopeOf(): { workspace?: string };
   needAgent(id: string): Promise<AgentEntry>;
   linkOrigin(req: IncomingMessage): string;
@@ -90,7 +93,7 @@ interface RunListDeps {
 }
 
 export function runListRoutes({
-  store, ctx, lister, viewDepsFor, serverSecrets, runCut, scopeOf, needAgent, linkOrigin, clock = () => performance.now(),
+  store, ctx, lister, viewDepsFor, serverSecrets, runCut, scopeOf, needAgent, linkOrigin, wakes = false, clock = () => performance.now(),
 }: RunListDeps) {
   /** A page of runs from the store, newest first: `agent`, `revision` and `status` narrow it. `res` is the answer it is
    *  for: once that is closed (its client left), no further listing is built. */
@@ -217,16 +220,23 @@ export function runListRoutes({
     return { runs: [], working, next_cursor: nextCursor(offset + limit, offset + limit + (more ? 1 : 0)) };
   }
 
+  /** `page` with each run's next wake (run-wake-view.ts), read once for them all. */
+  async function withWakes<P extends { runs: Record<string, unknown>[] }>(page: P): Promise<P> {
+    if (!wakes) return page;
+    const next = await nextWakes(store, page.runs, runCut);
+    return next.size === 0 ? page : { ...page, runs: page.runs.map((run) => (next.has(String(run.run_id)) ? { ...run, wake: next.get(String(run.run_id)) } : run)) };
+  }
+
   async function listRuns(req: IncomingMessage, res: ServerResponse, url: URL, id: string) {
     await needAgent(id);
-    return send(res, 200, await runsPage(res, url, { agent: id }, linkOrigin(req)));
+    return send(res, 200, await withWakes(await runsPage(res, url, { agent: id }, linkOrigin(req))));
   }
 
   async function listAllRuns(req: IncomingMessage, res: ServerResponse, url: URL) {
     if (url.searchParams.has("view")) return send(res, 200, await lightRunsPage(url));
     const agent = url.searchParams.get("agent") ?? undefined;
     const revision = url.searchParams.get("revision") ?? undefined;
-    return send(res, 200, await runsPage(res, url, { ...(agent ? { agent } : {}), ...(revision ? { revision } : {}) }, linkOrigin(req), runsOnly(url)));
+    return send(res, 200, await withWakes(await runsPage(res, url, { ...(agent ? { agent } : {}), ...(revision ? { revision } : {}) }, linkOrigin(req), runsOnly(url))));
   }
 
   return { listRuns, listAllRuns };

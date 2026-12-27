@@ -42,6 +42,9 @@ const web = { ...(await import("@parcha/agentrun-web")), ...(await import("@parc
 const search = { ...(await import("@parcha/agentrun-web")), ...(await import("@parcha/agentrun-web/server")), ...(await import("../dist/web-search.js")) };
 import { emailError, emailText } from "../dist/email/answer.js";
 import { emailRegistrations } from "../dist/email/tools.js";
+import { WAKE_REASON_MAX, WAKES_MAX, wakeTarget } from "../dist/run-wakes.js";
+import { wakeCall } from "../dist/runner/wake-rows.js";
+import { wakeRegistration } from "../dist/wake-tool.js";
 import { calendarError, calendarRegistrations, calendarText } from "../dist/calendar/tools.js";
 const PRIVATE_HOST = "10.0.0.1"; // key-gate: denylist an address the guard must refuse
 
@@ -122,6 +125,12 @@ test("every host tool's largest result is within the host's result bound, which 
   const widestCalendar = JSON.parse(calendars[0]);
   assert.ok(widestCalendar.truncated === true && widestCalendar.events.length > 0 && widestCalendar.events.length < 200, "the events that do not fit are dropped from the end, and the answer says truncated");
   keep("calendar_events", ...calendars);
+  // wake: the most wakes a run has, each with the longest reason.
+  const wakes = await Promise.all(fills.map(async (fill) => {
+    const rows = Array.from({ length: WAKES_MAX }, (_, i) => ({ id: `trg_${String(i).repeat(24)}`, enabled: true, disabled: null, nextAt: null, source: { kind: "schedule", cron: "59 23 31 12 6", timezone: "America/Argentina/ComodRivadavia" }, target: wakeTarget("run-1", { by: "run", reason: fill.repeat(WAKE_REASON_MAX).slice(0, WAKE_REASON_MAX), until: "2099-12-31T23:59:59.999Z" }) }));
+    return (await wakeCall({ triggers: { list: async () => rows, pending: async () => [] } }, { runId: "run-1", agentId: "a", capped: true }, { action: "list" }, "call-1", 0)).output[0].text;
+  }));
+  keep("wake", ...wakes);
 
   // web_save: its answers made by its own code from inputs past every cap: a URL at URL_MAX, a path at PATH_MAX_CHARS
   // (and one past it), a redirect to a URL far past URL_MAX, a declared type and a failure's words far past theirs, each in
@@ -251,7 +260,7 @@ test("every host tool's largest result is within the host's result bound, which 
   // client), carries the bound as its result size; the CLI takes one up to 500,000.
   // learned_workflow is the run's own tool, given beside the table's when its pin names a learned workflow.
   const learned = learnedWorkflowTool({ workflows: [{ name: "answer", description: "Answers a question", workflow: "{}" }], granted: [], env: {}, work, models: { getModel: () => undefined, getModels: () => [], completeSimple: async () => ({}) }, policy: () => "allow", denyFrom: () => "default" });
-  const registrations = [...fileTools(), bashTool(), web.webFetchTool(process.env), search.webSearchTool(process.env), save.webSaveTool(() => saveWork, () => ({})), fal.falTool(() => ({ base: undefined, key: undefined, models: undefined, work: saveWork }), undefined), learned, askPerson, ...emailRegistrations({}), ...calendarRegistrations({})];
+  const registrations = [...fileTools(), bashTool(), web.webFetchTool(process.env), search.webSearchTool(process.env), save.webSaveTool(() => saveWork, () => ({})), fal.falTool(() => ({ base: undefined, key: undefined, models: undefined, work: saveWork }), undefined), learned, askPerson, ...emailRegistrations({}), ...calendarRegistrations({}), wakeRegistration()];
   const endpoints = monidForClaim({ [MONID_ENDPOINT]: { description: "Enrich a person.", input: { type: "object", properties: {} }, usd: 0.003 } }, {}, () => ws).tools;
   const all = [...hostToolsOf(run, HOSTED, ctx, new Map(), registrations), ...endpoints];
   assert.deepEqual(all.map((tool) => tool.name).sort(), [...HOSTED, "monid__faux__person__enrich"].sort(), "every host tool, and a monid endpoint, under its wire name");
