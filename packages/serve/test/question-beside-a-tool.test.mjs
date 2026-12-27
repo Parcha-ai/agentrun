@@ -498,14 +498,51 @@ describe("codex: a question asked from a script", { concurrency: 3 }, () => {
     await oneEnd(run);
   });
 
-  test("answered while the call beside it runs: the answer is asked once, the call runs once", { timeout: 120_000 }, async (t) => {
+  test("its call done, the script's next one still to come: both finish, then the run waits", { timeout: 120_000 }, async (t) => {
+    const run = await open(t, "codex", script([toAsk, `${toWrite}.then(() => ${inAMoment(toWrite, 1_200)})`]), { hang: true });
+    await heldBeside(run);
+    run.hung[0]();
+    await until(() => run.hung.length > 1, "the script's next call");
+    run.hung[1]();
+    waits(ofTools(await run.look("waits")), QUESTION.alone, [ASKED, WROTE, WROTE]);
+    await run.answer();
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    goesOn(ofTools(await run.look("answered")), [ASKED, WROTE, WROTE]);
+    bookedOnce(await run.recordOf());
+  });
+
+  test("answered while the call beside it runs: the call finishes once, then the next request has the answer", { timeout: 120_000 }, async (t) => {
     const run = await open(t, "codex", script([toWrite, toAsk]), { hang: true });
     await heldBeside(run);
     await run.answer();
-    await until(() => run.llm.seen.length >= 2, "the answer's request");
+    await new Promise((resolve) => setTimeout(resolve, 4_000));
+    assert.equal(run.llm.seen.length, 1, "no request without the answer");
     for (const letGo of run.hung) letGo();
+    goesOn(ofTools(await run.look("answered")), [ASKED, WROTE]);
+    assert.equal(run.hung.length, 1, "the call ran once");
+    bookedOnce(await run.recordOf());
+    await oneEnd(run);
+  });
+
+  test("answered before the script is given back, the call beside it running: the next request has the answer", { timeout: 120_000 }, async (t) => {
+    const run = await open(t, "codex", script([toWrite, toAsk], { yieldMs: 9_000 }), { hang: true });
+    await besideRunning(run);
+    await run.answer();
+    await new Promise((resolve) => setTimeout(resolve, 12_000));
+    for (const letGo of run.hung) letGo();
+    goesOn(ofTools(await run.look("answered")), [ASKED, WROTE]);
+    assert.equal(run.hung.length, 1, "the call ran once");
+    bookedOnce(await run.recordOf());
+    await oneEnd(run);
+  });
+
+  test("answered beside a call that does not end: past the bound the next request has the answer", { timeout: 120_000 }, async (t) => {
+    const run = await open(t, "codex", script([toWrite, toAsk]), { hang: true, beside: 10_000 });
+    await heldBeside(run);
+    await run.answer();
     const seen = await run.look("answered");
-    assert.deepEqual([seen.state, seen.words.filter(Boolean).length, seen.words.at(-1), run.hung.length], ["ended", 1, 1, 1]);
+    assert.deepEqual([seen.state, seen.words, run.hung.length], ["ended", [0, 1], 1]);
+    bookedOnce(await run.recordOf());
     await oneEnd(run);
   });
 

@@ -31,6 +31,8 @@ interface TurnCut {
   hold(): Promise<void>;
   /** How long a request has been held, in ms; 0 with none. */
   heldMs(): number;
+  /** How long, up to now, only the script the question was asked from has been open (`alone`), in ms; 0 while a call is. */
+  scriptMs(alone: boolean): number;
   /** No cut: the held request carries the person's message to the model, and is sent. */
   goOn(): void;
   /** Resolves once a held request asks for the cut. */
@@ -58,6 +60,7 @@ const BESIDE_QUESTION_MS = 10 * 60_000;
 function turnCut(): TurnCut {
   let armedAt: string | undefined;
   let heldAt: number | undefined;
+  let scriptAt: number | undefined;
   let ask!: () => void;
   let asked = new Promise<void>((resolve) => (ask = resolve));
   const held: { resolve(): void; reject(error: Error): void }[] = [];
@@ -65,6 +68,7 @@ function turnCut(): TurnCut {
   const over = () => {
     armedAt = undefined;
     heldAt = undefined;
+    scriptAt = undefined;
     asked = new Promise<void>((resolve) => (ask = resolve));
     return held.splice(0);
   };
@@ -76,6 +80,10 @@ function turnCut(): TurnCut {
       return armedAt !== undefined;
     },
     heldMs: () => (heldAt === undefined ? 0 : performance.now() - heldAt),
+    scriptMs(alone) {
+      scriptAt = alone ? (scriptAt ?? performance.now()) : undefined;
+      return scriptAt === undefined ? 0 : performance.now() - scriptAt;
+    },
     hold() {
       heldAt ??= performance.now();
       ask();
@@ -184,7 +192,8 @@ export function createPersonWait(live: {
    *  as a stop is: a turn that does not settle in time fails the run in words.
    *
    *  "held" while a call beside the question still runs: the request stays held, nothing is asked of the model, and the
-   *  loop comes back here unless a stop, a park or the claim's end came first. No longer than `besideMs`.
+   *  loop comes back here unless a stop, a park or the claim's end came first. No longer than `besideMs`. A message the
+   *  person sends meanwhile is not in that request, made before it: it goes in the next one, once the calls are through.
    *
    *  Undefined when the turn goes on, as pi's does: the person's message reached the CLI with its question's answer. The
    *  held request carries it to the model and is sent. One the CLI said it took only as the turn was stopped has no
@@ -195,13 +204,11 @@ export function createPersonWait(live: {
     // The loop ends a turn that is stopping itself.
     if (live.stopping) return undefined;
     const stands = await standsAtAsk();
-    const beside = stands?.open === "call";
-    // Said to a turn whose calls still run, the person's message is that turn's: a held request would keep it from the model.
-    if (!stands || (beside && unreadSteers().length > 0)) {
+    if (!stands) {
       live.askCut.goOn();
       return undefined;
     }
-    if (stands.open && live.askCut.heldMs() < (beside ? besideMs : SCRIPT_END_MS)) {
+    if (stands.open && live.askCut.heldMs() < besideMs && live.askCut.scriptMs(stands.open === "script") < SCRIPT_END_MS) {
       await new Promise((resolve) => setTimeout(resolve, BESIDE_LOOK_MS));
       return "held";
     }
