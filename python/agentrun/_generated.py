@@ -11627,7 +11627,7 @@ class GetRunUsageResponseBrowserSends(TypedDict):
     refused: int
 
 
-class GetRunUsageResponseComputerIntervalsItem(TypedDict):
+class _GetRunUsageResponseComputerIntervalsItemRequired(TypedDict):
     provider: str
     provider_id: str
     kind: str | None
@@ -11641,6 +11641,10 @@ class GetRunUsageResponseComputerIntervalsItem(TypedDict):
     booked_seconds: float
     attempt: int | None
     billable: bool
+
+
+class GetRunUsageResponseComputerIntervalsItem(_GetRunUsageResponseComputerIntervalsItemRequired, total=False):
+    connected_at: str | None
 
 
 class GetRunUsageResponseComputerIntervalsItemGpu(TypedDict):

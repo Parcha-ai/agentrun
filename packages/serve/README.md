@@ -8821,7 +8821,9 @@ were reached. Nothing is priced here, and nothing is rounded to a billing increm
   `kind`, what it was made with (`gpu` with its `type` and `count`, `cpus`, `memory_mb`, `disk_gb`: the provider's own
   figures where its answer gave them, as Daytona's, E2B's and Fly's do, else what its create asked for; null where neither
   says, and none is guessed), how much of its time a claim held and booked (`booked_seconds`), when the create answered
-  (`started_at`), and when the provider's delete of it answered ok (`ended_at`). `ended_at` is written only on that ok:
+  (`started_at`), when this server's connection to it first stood (`connected_at`, `runusage/14`: null while none has,
+  so no call could reach it; never moved by a reconnection; absent on a computer made by an earlier build, which did
+  not keep it), and when the provider's delete of it answered ok (`ended_at`). `ended_at` is written only on that ok:
   null means no delete was proven (the computer may still be running, or its delete failed or never answered), never a
   guessed end. `kept` is true once the run's park kept the computer past its claim, for the person's answer. A computer
   is ended wherever this server deletes it: the claim's release, a later claim letting an earlier one's go, the run's

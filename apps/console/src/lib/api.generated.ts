@@ -4967,6 +4967,7 @@ export interface operations {
         ended_at: string | null;
         kept: boolean;
         booked_seconds: number;
+        connected_at?: string | null;
         attempt: number | null;
         billable: boolean;
       }[] | null;
