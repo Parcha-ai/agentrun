@@ -15,10 +15,13 @@ AppServer.prototype.read = function () {
   const tell = this.options.onNotification;
   const kids = new Set();
   const begun = new Set();
+  let main;
   let parked;
   const hear = (n) => {
     const { item, threadId } = n.params ?? {};
     if (item?.agentThreadId) kids.add(item.agentThreadId), late.kinds.push(item.kind);
+    // Its turn may be told before the call that gave it: any thread but the first to start a turn is a sub-agent's.
+    if (n.method === 'turn/started' && (main ??= threadId) !== threadId) kids.add(threadId);
     if (n.method === 'turn/started' || n.method === 'turn/completed') late.order.push(`${kids.has(threadId) ? 'sub-agent' : 'main'} ${n.method.slice(5)}`);
     if (late.on && kids.has(threadId) && parked?.id !== threadId) return void late.held.push(() => tell(n));
     tell(n);
