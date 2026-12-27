@@ -15,10 +15,14 @@ export function fakeClock(start) {
   const clock = {
     t: Date.parse(start),
     timer: null,
+    /** Whether a timer armed for a time already come fires by itself, as a real one does (armed sets it); else it waits
+     *  for the next move. */
+    late: false,
     now: () => clock.t,
     arm(fire, ms) {
       const held = { at: clock.t + ms, fire };
       clock.timer = held;
+      if (clock.late && ms <= 0) setImmediate(() => void (clock.timer === held && ((clock.timer = null), fire())));
       return { clear: () => void (clock.timer === held && (clock.timer = null)) };
     },
     to(time) {
@@ -31,6 +35,15 @@ export function fakeClock(start) {
     },
   };
   return clock;
+}
+
+/** Until the engine's one timer is armed for `at` (ms) or sooner, so a move of the clock to `at` fires it. That timer need
+ *  not be the one for what is due at `at`: the engine arms its next look (LOOK_MS) past a firing it still has in hand. The
+ *  tick at `at` then passes that firing over, and the engine arms for it once it lets go, at a time already come: from
+ *  such a timer on, the clock fires one like it by itself. */
+export async function armed(clock, at, ms = 10_000) {
+  await until(() => clock.timer !== null && clock.timer.at <= at, ms, `the timer armed by ${new Date(at).toISOString()}`);
+  clock.late = clock.timer.at < at || at - clock.t >= LOOK_MS;
 }
 
 /** A case whose firing must run on a runner that dispatches it and delivers its commands: the fired run executes, reaches a
