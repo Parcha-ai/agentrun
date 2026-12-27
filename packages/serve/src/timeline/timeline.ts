@@ -2,7 +2,7 @@ import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
 import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
-import { BESIDE_SUFFIX, isPersonShellRow, NOTE_SUFFIX, originMatcher, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
+import { BESIDE_SUFFIX, isPersonShellRow, NOTE_SUFFIX, originMatcher, SERVER_REASONS, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
 import { type FailureCause, isFailureCause } from "../runner/failure-cause.js";
 import { webHeld, webShownOf, webWithin } from "./web-calls.js";
@@ -20,10 +20,11 @@ export type TimelineKind =
   | "tool_approval_requested";
 
 /** What a `phase` row says it is (`TimelineEvent.phase`). */
-export const PHASES = ["runner_claimed", "model_note", "computer_starting", "computer_ready"] as const;
 /** The ones a host's own step says itself, kept beside its words (HOST_PHASE's `tells`). */
-export type HostStep = Extract<(typeof PHASES)[number], `computer_${string}`>;
-const HOST_STEPS: ReadonlySet<unknown> = new Set<HostStep>(["computer_starting", "computer_ready"]);
+const HOST_STEPS = ["computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held"] as const;
+export type HostStep = (typeof HOST_STEPS)[number];
+const isHostStep = (tells: unknown): tells is HostStep => (HOST_STEPS as readonly unknown[]).includes(tells);
+export const PHASES = ["runner_claimed", "model_note", ...HOST_STEPS, "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "folder_sync_failed", ...SERVER_REASONS, "approval_declined"] as const;
 
 /** The public `TimelineEvent` (its 13 base fields) plus the open additions, all optional. */
 export type TimelineEvent = {
@@ -73,7 +74,14 @@ export type TimelineEvent = {
   /** On a `phase` row, what it tells, for the ones a client needs to know without reading the summary: `runner_claimed`,
    *  a runner took the run up, never which runner; `model_note`, the server told the run's model where its computer
    *  reaches or where the run's files are, which asks nothing of a person; `computer_starting`, the run's computer is
-   *  being made or connected to; `computer_ready`, it is there, and nothing was lost with one before it. */
+   *  being made or connected to; `computer_ready`, it is there, and nothing was lost with one before it; `computer_kept`,
+   *  it is there, the one kept while the run waited; `computer_replaced`, it is there in place of an earlier one, whose
+   *  contents are not on it (`computer_replaced_folder_kept`: the run's folder is); `computer_held`, the run pauses and
+   *  its computer is kept for it. The server's notes (`origin` `server`): `computer_replaced_note`, the model was told of
+   *  the replacement its computer's own row says; `cap_near` and `free_limit_near`, it was told to finish near the run's
+   *  spend cap or its free-request limit; `browsers_released`, browsers a create left running were let go;
+   *  `folder_sync_failed`, the last copy of the run's files did not land. The server's messages: why it wrote one
+   *  (origin.ts ServerReason, and `approval_declined`). */
   phase?: (typeof PHASES)[number];
   /** `true` on the `tool_result` row of a call refused before it ran (its host's mark, CALL_REFUSED: a gate's deny, a
    *  person's, a call held for an approval the run ended or stopped without): it never ran, so it never failed, though
@@ -962,6 +970,17 @@ const waitedFirst = (tool: string, result: ToolResultView | undefined, said: str
   return `Waited for you ${long}, then ${said.charAt(0).toLowerCase()}${said.slice(1)}`;
 };
 
+/** What a server's note is, by its entry's kind and the marks its writer left (runner/adapter-loop.ts). Where the computer
+ *  reaches, where its files are, and a cap told before anything has a price are words for the model alone. A replaced
+ *  computer's note has no mark. */
+function notePhase(kind: string, data: Obj | undefined): (typeof PHASES)[number] | undefined {
+  if (kind === FOLDER_SYNC_FAILED) return "folder_sync_failed";
+  if (kind === BROWSERS_UNHELD) return "browsers_released";
+  if (kind === COMPUTER_NOTE) return data?.reach === true || data?.files === true ? "model_note" : "computer_replaced_note";
+  if (data?.nonePriced === true) return "model_note";
+  return data?.capUsd !== undefined ? "cap_near" : data?.freeLimit !== undefined ? "free_limit_near" : undefined;
+}
+
 /** One place turns entries into rows, whether they come from a released store or from live events. */
 function createProjector(options: TimelineOptions) {
   const redactedWhy = redactOf(options);
@@ -1252,10 +1271,8 @@ function createProjector(options: TimelineOptions) {
       const data = obj(entry.data);
       const told = str(data?.words);
       const words = told && entry.kind === CAP_WRAPUP && data?.capUsd !== undefined && options.costWords === false ? CAP_WRAPUP_UNPRICED : told;
-      // Where the computer reaches and where its files are (the marks runner/adapter-loop.ts writes): words for the model
-      // alone. A replaced computer's note has neither mark: what was on the old one is gone, which a person should see.
-      const forModel = entry.kind === COMPUTER_NOTE && (data?.reach === true || data?.files === true);
-      if (words) add(make("phase", conv, `${base}${NOTE_SUFFIX}`, { summary: `AgentRun: ${words}`, text: words, origin: "server", ...(forModel ? { phase: "model_note" as const } : {}) }));
+      const phase = notePhase(entry.kind, data);
+      if (words) add(make("phase", conv, `${base}${NOTE_SUFFIX}`, { summary: `AgentRun: ${words}`, text: words, origin: "server", ...(phase ? { phase } : {}) }));
       return out;
     }
     const metered = meter.push(entry);
@@ -1447,7 +1464,7 @@ function createProjector(options: TimelineOptions) {
       // Only the row naming a claim's runner keeps a `runner` beside its words (runner/adapter-loop.ts claimedByEntry).
       const claimed = typeof obj(entry.data)?.runner === "string";
       const tells = obj(entry.data)?.tells;
-      if (summary) add(make("phase", conv, base, { summary: firstLine(redactText(summary)), ...(obj(entry.data)?.turnError === true ? { turn_error: true as const } : {}), ...(claimed ? { phase: "runner_claimed" as const } : HOST_STEPS.has(tells) ? { phase: tells as HostStep } : {}), ...(sandbox ? { sandbox } : {}) }));
+      if (summary) add(make("phase", conv, base, { summary: firstLine(redactText(summary)), ...(obj(entry.data)?.turnError === true ? { turn_error: true as const } : {}), ...(claimed ? { phase: "runner_claimed" as const } : isHostStep(tells) ? { phase: tells } : {}), ...(sandbox ? { sandbox } : {}) }));
     } else if (entry.kind === USER_SHELL) {
       // A person's command and its output, as the model's record has them: redacted by the host once more before any cut,
       // as a person's message is. Its rows are a call's pair, the person's, so a client shows it as a command that ran.
@@ -1520,9 +1537,9 @@ function createProjector(options: TimelineOptions) {
       if (origin.kind === "trigger") add(make("phase", conv, base, { summary: `${TRIGGER_LABELS[origin.source]} ${origin.trigger_id}: ${firstLine(text)}`, text, origin: "trigger", trigger: { id: origin.trigger_id, source: origin.source, owner: origin.owner } }));
       else if (origin.reason === "approval_declined") {
         const said = redactText(origin.said.trim());
-        add(make("phase", conv, `${base}${BESIDE_SUFFIX}`, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server" }));
+        add(make("phase", conv, `${base}${BESIDE_SUFFIX}`, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server", phase: origin.reason }));
         add(make("user_message", conv, base, { summary: `You: ${firstLine(said)}`, text: shownMessage(said, caps.text) }));
-      } else add(make("phase", conv, base, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server" }));
+      } else add(make("phase", conv, base, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server", phase: origin.reason }));
       // A CLI may have recovered several times internally. Once its last
       // fragment moves into a continuation, earlier texts are provisional.
       const earlier = provisional.get(conv);
