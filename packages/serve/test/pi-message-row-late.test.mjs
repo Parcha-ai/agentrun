@@ -113,7 +113,7 @@ async function lateRow(t, { round, had = [], later = [], then = [], sent }) {
   return { state: last.state, sent: llm.seen.length, rows, times, view, ends: record.filter((one) => one.kind === "agentrun.end").map((one) => [one.data.state, one.data.outcome, one.data.summary]) };
 }
 
-describe("pi: a message whose turn is over as its row comes", { concurrency: 4 }, () => {
+describe("pi: a message whose turn is over as its row comes", { concurrency: 2 }, () => {
   for (const [what, round] of [["an answer to the run's question", ["ask-1", "write-1"]], ["a message no question asked for", ["write-1"]]]) {
     test(`${what}: its row is taken, nothing is sent again, the run ends as it had`, { timeout: 120_000 }, async (t) => {
       const run = await lateRow(t, { round, had: [["m-1", WORDS]] });
