@@ -22,6 +22,7 @@ import { randomUUID } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import type { Conversation, ConversationView, ConversationWindow, Cursor, EntryId, EntryQuery, EntryRecord, InboxState, LiveState } from "@earendil-works/pi-durable";
 import type { AttachDoor } from "../codex-run-front.js";
+import { proxyAnswerOf } from "../../timeline/legacy-cap-refusal.js";
 import { tooLongWords } from "../../too-long.js";
 import { KINDS } from "../journal-kinds.js";
 import { recordCallRunsOf, recordMessagesOf, recordTurnOf } from "./record-attach.js";
@@ -63,6 +64,7 @@ export const NEW_RUN = "agentrun: a new conversation is a new run: start one wit
 export const TEXT_ONLY = "agentrun: the run takes text alone from a terminal: no image is sent";
 export const UNREAD = "agentrun: the run's conversation could not be read: attach again";
 export const EMPTY = "agentrun: an empty message is not sent";
+export const CAP_REACHED = "The run reached its spend cap, so this request was not sent.";
 
 /** pi's commands on its session file, which a run has none of: a new conversation is a new run. */
 const SESSION_OPS = new Set(["new_session", "switch_session", "fork", "clone", "get_tree", "navigate_tree", "set_session_name", "export_html"]);
@@ -80,9 +82,10 @@ const isObject = (value: unknown): value is Frame => typeof value === "object" &
 const omit = (value: Frame, keys: ReadonlySet<string>): Frame => Object.fromEntries(Object.entries(value).filter(([key]) => !keys.has(key)));
 
 /** A message as a client is sent it: pi's own price of its request (`usage.cost`: not what the run is billed) and every
- *  content part's provider signature left out, a refusal for its length in plain words (tooLongWords); the rest as pi keeps it. */
+ *  content part's provider signature left out, a spend-cap refusal (proxyAnswerOf) and a refusal for its length
+ *  (tooLongWords) in plain words; the rest as pi keeps it. */
 function shown(message: Frame): Frame {
-  const plain = tooLongWords(message);
+  const plain = message.stopReason === "error" && proxyAnswerOf(message.errorMessage)?.code === "spend_cap_reached" ? CAP_REACHED : tooLongWords(message);
   return Object.fromEntries(Object.entries(plain === undefined ? message : { ...message, errorMessage: plain }).map(([key, value]) => [key, key === "usage" && isObject(value) ? omit(value, COST) : key === "content" && Array.isArray(value) ? value.map((part) => (isObject(part) ? omit(part, SIGNATURES) : part)) : value]));
 }
 
