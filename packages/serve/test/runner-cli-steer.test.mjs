@@ -245,6 +245,33 @@ test("ending is read live before arming the gate, and failed placements never en
   assert.deepEqual(claim.steeredIn, []);
 });
 
+for (const [whose, commandId, by] of [["a person's message", 7, undefined], ["the runner's own text", undefined, { kind: "server" }]]) {
+  test("a steer that throws at once ends as one that fails later: " + whose, async () => {
+    const lost = new Error("gone");
+    const steers = { later: async () => { throw lost; }, "at once": () => { throw lost; } };
+    for (const [sealed, askOpen, want] of [
+      [false, false, { refused: "the steer was not placed: gone" }],
+      [true, false, { later: "the run is parking: the steer waits for its resume" }],
+      // A resumed turn does not wait for the placing: it is placed again as the turn ends.
+      [false, true, { taken: true }],
+    ]) {
+      for (const [when, steer] of Object.entries(steers)) {
+        const claim = createTurnMessages({});
+        const expected = [];
+        const writes = [];
+        const captured = { sealed, expect(_match, patch) { expected.push(patch); return Promise.resolve(); } };
+        const outcome = await claim.steerCli({ steer }, { steered: async () => { writes.push("record"); } }, captured, commandId, "check", id, by, undefined, askOpen);
+        assert.deepEqual(outcome, want, when);
+        assert.deepEqual(expected, commandId === undefined ? [] : [{ take: [commandId] }], when);
+        assert.deepEqual(claim.steeredIn, askOpen ? [id] : [], when);
+        claim.tookNow([id]);
+        await drain();
+        assert.deepEqual(writes, askOpen ? ["record"] : [], when);
+      }
+    }
+  });
+}
+
 // Characterize steer-placed-crash on the Claude stand-in: the model answers the steer once, after its one record. A client's steer (a
 // session with clients, its row's message_id the client's) is placed under the client's id by both runners, and its
 // record keeps the request id.
