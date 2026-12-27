@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { existsSync } from "node:fs";
-import { afterEach, test } from "node:test";
+import { afterEach, beforeEach, test } from "node:test";
 import { parentWatchHere } from "@parcha/agentrun-kernel/host";
 import { FeedParseUnserved, PARSE_HEAP_MB, PARSE_THREAD_CHARS, PARSED_MOST_CHARS, parseMemory, parseOffLoop } from "../dist/feed/parse-pool.js";
 import { LISTING_THREAD_BYTES, listingCheck } from "../dist/mcp-listing-pool.js";
@@ -30,6 +30,8 @@ const gone = (pid) => !existsSync(`/proc/${pid}`);
 const linux = process.platform === "linux" ? false : "reads /proc";
 const { ms } = listingCheck;
 
+// A job is answered before its process has ended: each row starts once none of the last one's is left.
+beforeEach(() => until(() => workersOf().length === 0, "no worker left"));
 afterEach(() => {
   Object.assign(parseMemory, { now: memoryNow, heapMb: PARSE_HEAP_MB, mostChars: PARSED_MOST_CHARS });
   Object.assign(listingCheck, { ms, heapMb: 1024, memory: memoryNow });
@@ -38,7 +40,8 @@ afterEach(() => {
 test("a large feed is read whole in a process of its own, which gets no environment and none of the feed, and is gone after it", { skip: linux }, async () => {
   assert.ok(LARGE.length > PARSE_THREAD_CHARS && SMALL.length < PARSE_THREAD_CHARS);
   const reading = parseOffLoop(LARGE);
-  const [worker] = await until(() => { const now = workersOf(); return now.length && envNamesOf(now[0].pid).length < 5 && now; });
+  // Past its launcher: the worker's own command line, not setpriv's or the shell's.
+  const [worker] = await until(() => { const now = workersOf().filter(({ args }) => args.startsWith(process.execPath)); return now.length && now; });
   assert.deepEqual(envNamesOf(worker.pid).filter((name) => !name.startsWith("NODE_CHANNEL_")), []);
   assert.match(worker.args, /^\S+ --max-old-space-size=512 --max-semi-space-size=4 \S+parse-worker\.js$/);
   const feed = await reading;
@@ -127,7 +130,6 @@ test("a large listing its process can't be made for, or that outgrows it, is ref
 test("a server that is killed leaves no such process behind", { skip: linux || (parentWatchHere() === "pdeathsig" ? false : "no parent-death signal here") }, async (t) => {
   const server = fork(new URL("./fixtures/parse-apart-parent.mjs", import.meta.url));
   t.after(() => server.kill("SIGKILL"));
-  // Past its launcher: the worker's own command line, not setpriv's or the shell's.
   const [worker] = await until(() => { const now = workersOf(server.pid).filter(({ args }) => args.startsWith(process.execPath)); return now.length && now; });
   process.kill(worker.pid, "SIGSTOP"); // held mid-job, so its end is the kernel's signal, never its own
   server.kill("SIGKILL");
