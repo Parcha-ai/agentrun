@@ -22,6 +22,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 
 const { openSqliteStore, RUNNER_STALE_MS } = await import("../dist/store/index.js");
@@ -253,6 +254,26 @@ function claimGate() {
   return gate;
 }
 
+/** A run that only holds its runner's drain open: its turn is over when the test calls its `finish`. */
+const heldLoop = (holds, changed) => (deps) => {
+  let over;
+  const done = new Promise((resolve) => (over = resolve));
+  return {
+    async start(claim) {
+      holds.set(claim.runId, { runner: claim.runner, finish: () => over("ended") });
+      changed.fire();
+      if ((await done) !== "ended") return { state: "interrupted" };
+      const journal = deps.journal(claim);
+      const id = await journal.mintId();
+      journal.stage({ run: { state: "ended" }, effect: id });
+      await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, { type: "entry", value: { id, conversationId: 1, kind: "message" } }], ctx);
+      return { state: "ended" };
+    },
+    command: async () => ({ taken: true }),
+    stop: async () => over("stopped"),
+  };
+};
+
 /**
  * run-1 on a pinned desktop whose tools ask, parked on its screenshot's ask by runner-a (host a). The server's store and
  * the runners' stores share one clock the test moves (`clock.skewMs`, from `skewMs`); the runners' own clocks (their
@@ -261,7 +282,7 @@ function claimGate() {
  * diskFreeGate does), so it stays there and claims nothing. `script`: the model's turns (default: one screenshot, which
  * asks and parks, then done).
  */
-async function parkedOnA(t, { skewMs = 0, script = [{ call: "computer_screenshot", args: {} }, { say: "done" }] } = {}) {
+async function parkedOnA(t, { skewMs = 0, runnerA = {}, price = () => 0, wrapFetch = (fetch) => fetch, script = [{ call: "computer_screenshot", args: {} }, { say: "done" }] } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-claim-affinity-"));
   const clock = { skewMs };
   const now = () => Date.now() + clock.skewMs;
@@ -279,15 +300,17 @@ async function parkedOnA(t, { skewMs = 0, script = [{ call: "computer_screenshot
   await server.settings.put("approvers", { approvers: true });
   await server.flush?.();
   const requests = [];
-  const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin(script, requests), price: () => 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 100 };
+  const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: wrapFetch(scriptedOrigin(script, requests)), price, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 100 };
   /** Fired at each thing a wait here reads again on (changes()): every runner's events, every call into a runner's store,
    *  each host's creates and releases. */
   const changed = changes();
   const hosts = { a: hostVendor("a", changed), b: hostVendor("b", changed) };
   const claimManyCalls = {};
+  /** The runs of the "hold" harness by id: the runner that has each, and how the test lets it end (heldLoop). */
+  const holds = new Map();
   /** The runs any runner said ended (its `ended` event: after the run's loop, its computers' release with it, settled). */
   const ended = [];
-  const start = async (name, host, { gate, keptReads, refusal } = {}) => {
+  const start = async (name, host, { gate, keptReads, refusal, ...options } = {}) => {
     const raw = await openSqliteStore({ dataDir: dir, role: "runner", now });
     stores.push(raw);
     claimManyCalls[name] = { n: 0, claimed: [] };
@@ -295,20 +318,20 @@ async function parkedOnA(t, { skewMs = 0, script = [{ call: "computer_screenshot
     const computerDeps = { kinds: PINNED_KINDS, keyTable: FAUX.keyTable, providers: { "faux-desktop": () => hosts[host].provider }, spec: () => ({ image: "faux", lifetimeMs: 600_000, network: "open" }), check: { readBackOf } };
     const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
     const runner = startRunner({
-      store, name, ...TIMING,
+      store, name, ...TIMING, ...options,
       ...(refusal ? { claimGate: async () => refusal.words } : {}),
       onEvent: (event) => {
         if (event.type === "ended") ended.push(event.runId);
         changed.fire();
       },
-      createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (harness, given) => (harness === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
+      createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (harness, given) => (harness === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : harness === "hold" ? heldLoop(holds, changed) : undefined) }),
     });
     runners.push(runner);
     return runner;
   };
   const gate = claimGate();
   const refusal = { words: undefined };
-  const a = await start("runner-a", "a", { gate, refusal });
+  const a = await start("runner-a", "a", { gate, refusal, ...runnerA });
   const parked = await until(changed, async () => {
     const row = await server.runs.get(RUN);
     return ["ended", "failed", "stopped", "parked"].includes(row.state) && row.runner === null && row;
@@ -318,7 +341,7 @@ async function parkedOnA(t, { skewMs = 0, script = [{ call: "computer_screenshot
   const [ask] = records.entries.filter((entry) => entry.kind === "agentrun.ask").map((entry) => entry.data);
   assert.ok(ask, "parked on the screenshot's ask");
   assert.deepEqual(creates(hosts.a), ["a-d1"], "runner-a made the desktop on its host");
-  return { server, clock, storeNow: now, changed, hosts, ask, a, gate, refusal, start, claimManyCalls, ended, parkedEpoch: parked.epoch };
+  return { server, clock, storeNow: now, changed, hosts, ask, a, gate, refusal, start, claimManyCalls, ended, holds, requests, parkedEpoch: parked.epoch };
 }
 
 /** Until runner-a's word in the store says it refuses claims. */
@@ -618,3 +641,193 @@ test("a single runner, unchanged: its resume gets the same desktop at once; afte
   assert.deepEqual(creates(two.hosts.a), ["a-d1"], "the same container, from the same host's engine");
   assert.equal(again.filter((summary) => summary.endsWith(SAME)).length, 1, `the same one: ${JSON.stringify(again)}`);
 });
+
+/** run-1 parked on A, A holding a second run (HELD_RUN) and closing: its drain lasts until the test lets that run end. B
+ *  polls beside it on host b. `closed` says whether A's close is over. */
+const HELD_RUN = "run-held";
+async function parkedInDrain(t, { runnerA = {}, b = true, ...options } = {}) {
+  const one = await parkedOnA(t, { ...options, runnerA: { drainMs: 60_000, drainClaimLeftMs: 0, ...runnerA } });
+  await one.server.runs.create({ id: HELD_RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Hold." }, title: "h", place: { mode: "runner" }, harness: "hold", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } } });
+  await until(one.changed, () => one.holds.get(HELD_RUN));
+  assert.equal(one.holds.get(HELD_RUN).runner, "runner-a");
+  if (b) await one.start("runner-b", "b");
+  const drain = { closed: false };
+  drain.closing = one.a.close().then(() => {
+    drain.closed = true;
+    one.changed.fire();
+  });
+  return { ...one, drain, release: () => one.holds.get(HELD_RUN).finish() };
+}
+/** A runner that claims by what its runs weigh, as a runner process does (RunnerOptions.memory). */
+const BY_MEMORY = { memory: { budgetMib: 1_000, weigh: async (runIds) => new Map(runIds.map((runId) => [runId, 100])) } };
+const answer = (one, ask = one.ask) => one.server.command(RUN, { kind: "approve", body: { approval: ask.callId } });
+/** Until runner `name` polled `polls` more times. */
+const polls = async (one, name, count) => {
+  const from = one.claimManyCalls[name].n;
+  await until(one.changed, () => one.claimManyCalls[name].n - from >= count);
+};
+/** run-1's computers as they are paid for: each opened once, closed once, none overlapping the next. */
+async function intervals(one) {
+  const rows = [...(await one.server.computerIntervals.forRun(RUN))].sort((x, y) => x.startedAt - y.startedAt);
+  for (const [at, row] of rows.entries()) {
+    assert.ok(row.endedAt !== null && row.endedAt !== undefined, `closed: ${JSON.stringify(row)}`);
+    if (at > 0) assert.ok(rows[at - 1].endedAt <= row.startedAt, `one after the other: ${JSON.stringify(rows)}`);
+  }
+  return rows.map((row) => row.providerId);
+}
+
+test("a drain: a run parked before it and answered in it goes on at once on the runner that keeps its desktop, on the same one, while another runner polls; its cost is counted on", { timeout: 120_000 }, async (t) => {
+  const one = await parkedInDrain(t, { price: () => 0.25 });
+  await answer(one);
+  const said = await ends(one);
+  assert.equal(one.drain.closed, false, "gone on while A was still draining");
+  assert.deepEqual([creates(one.hosts.a), creates(one.hosts.b)], [["a-d1"], []], "the same desktop, none made elsewhere");
+  assert.equal(said.filter((summary) => summary.endsWith(SAME)).length, 1, `said the same one: ${JSON.stringify(said)}`);
+  const row = await one.server.runs.get(RUN);
+  assert.equal(row.epoch, one.parkedEpoch + 1 + 1, "claimed once and released once");
+  assert.equal(one.requests.length, 2, "each model request once");
+  assert.equal(row.costUsd, 0.5, "both booked, once each");
+  one.release();
+  await one.drain.closing;
+  await until(one.changed, () => one.ended.includes(RUN));
+  assert.deepEqual([...one.hosts.a.computers.keys()], [], "no desktop left");
+  assert.deepEqual(await intervals(one), ["a-d1"], "one desktop, paid once");
+});
+
+test("a drain: a run answered, parked again in it and answered again goes on both times on the same desktop, and the drain ends when nothing is held (a runner that claims by memory)", { timeout: 120_000 }, async (t) => {
+  const one = await parkedInDrain(t, { script: TWO_ASKS, runnerA: BY_MEMORY });
+  await answer(one);
+  const again = await parksAgain(one, one.parkedEpoch);
+  assert.notEqual(again.ask.callId, one.ask.callId, "its second ask");
+  await answer(one, again.ask);
+  await ends(one);
+  assert.equal(one.drain.closed, false);
+  assert.deepEqual([creates(one.hosts.a), creates(one.hosts.b)], [["a-d1"], []], "one desktop throughout");
+  one.release();
+  await one.drain.closing;
+});
+
+test("a drain: a parked run nobody answered holds nothing up: the runner leaves as its last held run ends, and an answer after it is the next runner's", { timeout: 120_000 }, async (t) => {
+  const one = await parkedInDrain(t);
+  await polls(one, "runner-b", 5);
+  one.release();
+  await one.drain.closing;
+  assert.equal((await one.server.runs.get(RUN)).epoch, one.parkedEpoch, "nobody claimed it");
+  assert.equal((await readKept(one.server.settings, RUN))?.id, "a-d1", "its desktop's row is there for whoever ends it");
+  await answer(one);
+  const said = await ends(one);
+  assert.deepEqual(creates(one.hosts.b), ["b-d1"], "gone on on B");
+  assert.equal(said.filter((summary) => summary.includes(NEW)).length, 1, `said a new one: ${JSON.stringify(said)}`);
+});
+
+/** run-1's desktop kept for `ms` more on the store's clock, everything else as it is. */
+const keptUntil = async (one, ms) => {
+  const kept = await readKept(one.server.settings, RUN);
+  await one.server.settings.put(keptKeyOf(RUN), { ...kept, until: (await one.server.sealedKeys.clock()) + ms });
+};
+
+test("a drain: answered shortly before the desktop's time is over, the run goes on on it; answered after, another runner takes it at once", { timeout: 120_000 }, async (t) => {
+  const before = await parkedInDrain(t);
+  await keptUntil(before, 30_000);
+  await answer(before);
+  await ends(before);
+  assert.deepEqual([creates(before.hosts.a), creates(before.hosts.b)], [["a-d1"], []], "still its own");
+  before.release();
+
+  const after = await parkedInDrain(t);
+  await keptUntil(after, 0);
+  await answer(after);
+  await ends(after);
+  assert.equal(after.drain.closed, false, "not waiting for A to leave");
+  assert.deepEqual([creates(after.hosts.a), creates(after.hosts.b)], [["a-d1"], ["b-d1"]], "B's at once: A, draining, takes no run it no longer keeps");
+  after.release();
+});
+
+for (const [by, runnerA] of [["count", {}], ["memory", BY_MEMORY]]) test(`a drain claims nothing but the runs kept there: a run queued in it waits for another runner (a runner that claims by ${by})`, { timeout: 120_000 }, async (t) => {
+  const one = await parkedInDrain(t, { b: false, runnerA });
+  await one.server.runs.create({ id: "run-new", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "New." }, title: "n", place: { mode: "runner" }, harness: "hold", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } } });
+  // run-1 taken back proves A polled past the queued run.
+  await answer(one);
+  await ends(one);
+  const row = await one.server.runs.get("run-new");
+  assert.deepEqual([row.state, row.epoch], ["queued", 0], "A left it as it was");
+  await one.start("runner-b", "b");
+  assert.equal((await until(one.changed, () => one.holds.get("run-new"))).runner, "runner-b");
+  one.holds.get("run-new").finish();
+  one.release();
+  await one.drain.closing;
+});
+
+test("a drain with too little time left takes no answered run: it waits for the next runner, as before", { timeout: 120_000 }, async (t) => {
+  const one = await parkedInDrain(t, { runnerA: { drainClaimLeftMs: 60_000 } });
+  await answer(one);
+  await polls(one, "runner-b", 25);
+  assert.equal((await one.server.runs.get(RUN)).epoch, one.parkedEpoch, "neither runner claimed it");
+  one.release();
+  await one.drain.closing;
+  await ends(one);
+  assert.deepEqual([creates(one.hosts.a), creates(one.hosts.b)], [["a-d1"], ["b-d1"]], "gone on on B once A left");
+});
+
+test("a drain with no free place: the answered run waits for one, and goes on on the same desktop when the held run ends", { timeout: 120_000 }, async (t) => {
+  const one = await parkedInDrain(t, { runnerA: { loops: 1 } });
+  await answer(one);
+  await polls(one, "runner-b", 25);
+  assert.equal((await one.server.runs.get(RUN)).epoch, one.parkedEpoch, "no place on A, and not B's");
+  one.release();
+  await ends(one);
+  await one.drain.closing;
+  assert.deepEqual([creates(one.hosts.a), creates(one.hosts.b)], [["a-d1"], []], "the same desktop: A went on with it before it left");
+});
+
+test("a drain: a person's stop after the answer, before the run is taken back, ends it stopped: no call runs, no model is asked", { timeout: 120_000 }, async (t) => {
+  // No place on A until the held run ends, so both rows are there when the run is claimed.
+  const one = await parkedInDrain(t, { runnerA: { loops: 1 }, b: false });
+  await answer(one);
+  await one.server.command(RUN, { kind: "stop" });
+  one.release();
+  await ends(one, "stopped");
+  await one.drain.closing;
+  assert.equal(one.requests.length, 1, "no model request after the stop");
+  assert.deepEqual(creates(one.hosts.a), ["a-d1"]);
+});
+
+/** A model whose second request is held until `let go`: the resumed turn is in flight while the test acts. */
+function heldSecond() {
+  let asked = 0;
+  let inFlight;
+  const reached = new Promise((resolve) => (inFlight = resolve));
+  const wrapFetch = (fetch) => async (url, init) => {
+    asked += 1;
+    if (asked === 2) {
+      inFlight();
+      await new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal.reason), { once: true }));
+    }
+    return fetch(url, init);
+  };
+  return { wrapFetch, reached, asked: () => asked };
+}
+
+for (const how of ["cut at the drain's end", "killed"]) {
+  test(`a drain: a run taken back in it and ${how} goes on on another runner: the approved call ran once, the answer asked once, one desktop after the other`, { timeout: 120_000 }, async (t) => {
+    const model = heldSecond();
+    const one = await parkedInDrain(t, { wrapFetch: model.wrapFetch, runnerA: how === "killed" ? {} : { drainMs: 3_000 } });
+    await answer(one);
+    await model.reached;
+    assert.equal((await one.server.runs.get(RUN)).runner, "runner-a");
+    if (how === "killed") {
+      one.a.kill();
+      one.clock.skewMs += Math.max(RUNNER_STALE_MS, TIMING.leaseMs) + 1_000;
+    } else await one.drain.closing;
+    await ends(one);
+    assert.deepEqual([creates(one.hosts.a), creates(one.hosts.b)], [["a-d1"], ["b-d1"]], "gone on on B's own desktop");
+    const { epoch, state } = await one.server.runs.get(RUN);
+    const records = await journalRecords(one.server.journal({ runId: RUN, runner: "reader", epoch, until: 0, from: state }), ctx);
+    const asks = records.entries.filter((entry) => entry.kind === "agentrun.ask").map((entry) => entry.data.callId);
+    assert.deepEqual(asks, [one.ask.callId], "asked once");
+    // The cut request alone goes out again: neither the one before the park nor the approved call does.
+    assert.equal(model.asked(), 3);
+    assert.equal(one.requests.length, 2);
+    if (how !== "killed") assert.deepEqual(await intervals(one), ["a-d1", "b-d1"], "each paid once, one after the other");
+  });
+}
