@@ -1598,8 +1598,9 @@ function listedPending(pending: Pending) {
   if (pending?.kind !== "question" || !pending.questions) return pending;
   const { questions, ...rest } = pending;
   const [q] = questions;
-  return questions.length === 1 && q?.options && !q.multiSelect && q.options.every(o => !o.preview && !o.left_out)
-    ? pending : { ...rest, question_count: questions.length };
+  if (!q) return rest;
+  const single = questions.length === 1 && q.options && !q.multiSelect && q.options.every(o => !o.preview && !o.left_out);
+  return { ...rest, first_question: q.question, ...(single ? { questions } : { question_count: questions.length }) };
 }
 
 /** What a list shows of a run's view (summaryOverStore). */
@@ -1770,7 +1771,7 @@ export async function momentOverStore(store: Store, runId: string, deps: ViewDep
   // What is archived of it: its agent (whose archive holds its runs too, so it is said first: unarchiving the run alone would
   // not open it), else the run's own archive time.
   const archived = (await store.agents.get(run.row.agent))?.archivedAt ? "agent" : run.row.archivedAt ? "run" : undefined;
-  const moment = momentOf(run.view, factsOf(run), run.live);
+  const moment = momentOf(run.view, factsOf(run), run.live, !run.unshown);
   const loginStopped = stoppedTurn(run.view, statusOf(run.view, factsOf(run))) && loginStopOf(run, run.runRow.summary, undefined).reason !== undefined;
   return { ...moment, ...(loginStopped ? { loginStopped } : {}), ...(run.paneCeilingUsd !== undefined ? { paneCeilingUsd: run.paneCeilingUsd } : {}), ...(archived ? { archived } : {}) };
 }

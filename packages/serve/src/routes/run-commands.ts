@@ -209,9 +209,10 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     const moveIssues = moveBodyIssues(body, sent.model_key !== undefined);
     if (moveIssues.length) throw invalid(moveIssues);
     const answers = readAnswers(body, MAX_MESSAGE);
-    const given = answers ? answerWords(answers) : body.content;
-    if (typeof given !== "string" || (!answers && !/\S/.test(given))) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
-    if (!answers && given.length > MAX_MESSAGE) throw invalid([{ field: "content", reason: "too_long", message: `content is at most ${MAX_MESSAGE} characters` }]);
+    const structured = answers !== undefined;
+    const given = structured ? answerWords(answers) : body.content;
+    if (typeof given !== "string" || (!structured && !/\S/.test(given))) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
+    if (!structured && given.length > MAX_MESSAGE) throw invalid([{ field: "content", reason: "too_long", message: `content is at most ${MAX_MESSAGE} characters` }]);
     // The person's own words, when `content` is a host's text around them: what the run's learning keeps of the
     // message (runner/learning-end.ts ownerWords); the model gets `content`. It need not be inside `content`; text
     // shaped like a secret is the learning checker's to refuse, as any correction's is.
@@ -259,7 +260,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (after !== undefined && after !== null && typeof after !== "string") throw invalid([{ field: "after_message_id", reason: "wrong_type", message: "after_message_id is a message id, or null, when sent" }]);
     if (after !== undefined && hostFiring) throw invalid([{ field: "after_message_id", reason: "not_allowed", message: "after_message_id does not go with a firing." }]);
     const answer = await keyedMessage(store, req, id, body, Boolean(apiOnly()), async (key) => {
-      if (answers) validateAnswers(run, asked, answers);
+      if (structured) validateAnswers(run, asked, answers);
       // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
       const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
       const move = signIn ? await signInMove(run, signIn) : moves ? await keyMove(run, secrets.model!, Object.keys(secrets.keys ?? {})) : undefined;
@@ -284,12 +285,12 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       // The host's text is cut as it is made, of these and of what the run holds then (`cutFor`, read again: another
       // message may hand the run one while the check reads the run); what is written is cut of `cutFor` too, and shows
       // nothing the host's text did not (furtherCut).
-      const heldNow = async () => [...(answers ? serverSecrets() : []), ...(await heldValues(run.id))];
+      const heldNow = async () => [...(structured ? serverSecrets() : []), ...(await heldValues(run.id))];
       let cutFor = [...handedSecretValues(secrets), ...(await heldNow())];
       let hostText: string | undefined;
       const checked = await checkMessage(req, run, async () => {
         cutFor = [...cutFor, ...(await heldNow())];
-        const text = answers ? answerWords(cutHanded(answers, cutFor)) : given;
+        const text = structured ? answerWords(cutHanded(answers, cutFor)) : given;
         return (hostText = cutHanded(text, cutFor));
       });
       // Its mcp_auth and model_key replace the run's in the steer's own write, so the turn it starts uses them.
@@ -314,7 +315,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         // The run as it is now when the host was asked: it may have moved on (ended, its agent archived, waiting on an
         // approval) while it answered, and the message goes to the run it finds, answered as what it became.
         const now = question === undefined && expected === undefined && !checked ? run : await needRun(run.id);
-        const questions = answers && validateAnswers(now, asked, answers);
+        const questions = structured ? validateAnswers(now, asked, answers) : undefined;
         if (target && now.terminalKind !== "completed" && !now.loginStopped) throw turn ? staleTurn() : modeNotExpected(modeOf(now));
         if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
         if (question !== undefined && (mark === undefined || now.questionAskedAt !== question || now.ambiguousQuestion)) {
@@ -325,7 +326,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         let said: string | undefined;
         let forget = learn === false;
         let kept: typeof answers;
-        if (answers && questions) {
+        if (structured && questions) {
           const values = [...cutFor, ...(await heldNow())];
           kept = cutHanded(answers, values);
           validateAnswers(now, asked, kept);
@@ -355,8 +356,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           ...(move ? { relaunch: move.relaunch } : {}),
           ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
           ...(key && before ? { anyMode: true, receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, mode === "follow_up" ? { status: "queued", state: "working" } : before) }) } : {}),
-          ...(kept ? { questionAnswers: kept, answers: "question" as const } : {}),
-          ...(said !== undefined ? { said } : {}), ...(forget ? { learn: false as const } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(!answers && (expected === "steer" || expected === "answer") ? { steerOnly: true } : {}) });
+          ...(kept !== undefined ? { questionAnswers: kept, answers: "question" as const } : {}),
+          ...(said !== undefined ? { said } : {}), ...(forget ? { learn: false as const } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(!structured && (expected === "steer" || expected === "answer") ? { steerOnly: true } : {}) });
       }).catch(async (error: unknown) => {
         if (!(error instanceof CommandRaced)) throw error;
         const current = await needRun(run.id);

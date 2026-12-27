@@ -3338,7 +3338,8 @@ Calls in one model reply share a wait. Only the first four places can offer choi
 characters, dropping previews from the end first, then choices. The run shows the whole list in `pending.questions`
 and a text version in `pending.question`. A waiting row shows its call’s questions, their zero-based starting
 place `first` and the total `of`. Run lists show the choices for one complete single-choice question without
-previews. Otherwise they give `question_count` for a structured wait.
+previews. Otherwise they give `question_count` for a structured wait. In both cases `first_question` gives the first
+question’s words without numbering or labels.
 
 When `pending.questions` is present, send `answers` to `POST /runs/{id}/messages` with the run’s
 `pending.asked_at` as `question_asked_at`. For example,

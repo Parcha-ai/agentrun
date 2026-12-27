@@ -21,7 +21,8 @@ async function setup(t, judge) {
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ verdict: verdict ?? "allow" }));
   });
-  const server = await serve(t, { faux, messageCheck: true, launchHook: { url: hook.url, secret: mintSecret() } });
+  const settings = { faux, messageCheck: true, launchHook: { url: hook.url, secret: mintSecret() } };
+  const server = await serve(t, settings);
   const { api, store } = server;
   await answered(api("POST", "/agents", agent("forms", { tools: ["ask_person"] })), 201);
   return async (...args) => {
@@ -39,7 +40,7 @@ async function setup(t, judge) {
       const learning = ownerWords([], rows, messagesOf(await commands()));
       return { rows, learning, text: (await read()).result.final_answer };
     };
-    return { seen, pending, read, send, post, commands, done, api, rows };
+    return { seen, pending, read, send, post, commands, done, api, rows, server, id, settings };
   };
 }
 
@@ -67,7 +68,7 @@ test("4, 6, 8, 9. only the person's fields go to the check and learning, the age
   assert.equal(first.body.mode, "answer");
   const done = await run.done();
   assert.equal(done.text, [
-    "The person answered:",
+    "The person answered the agent's questions:",
     'Question 1: "Where?"', 'Picked: "Move"', 'Note: "Go"',
     'Question 2: "Which?"', 'Picked: "Stay", "Move"', 'Text: "Both"', 'Note: "Together"',
     'Question 3: "Why?"', "Text: " + JSON.stringify(text),
@@ -234,4 +235,82 @@ test("4, 9. only the typed fields count toward the message limit", async t => {
   assert.deepEqual(done.learning, []);
   assert.deepEqual(done.rows.findLast(row => row.kind === "user_message").answers, answers);
   assert.ok((await run.commands())[0].body.text.endsWith('Note: "' + note + '"'));
+});
+
+test("an accepted answer replays after server restart with its questions, picks and checked words intact", async t => {
+  const run = await (await setup(t))({ questions: [one, many] });
+  const answers = [{ question: 1, text: "Second" }, { ...pick, note: "First" }];
+  const sent = await answered(run.post(answers, key), 202);
+  await run.done();
+  await run.server.stop();
+  const next = await serve(t, { ...run.settings, data: run.server.data });
+  const path = "/runs/" + run.id;
+  const replayed = await answered(asOwner(next)("POST", path + "/messages", { answers, question_asked_at: run.pending.asked_at }, key), 202);
+  assert.deepEqual(replayed.body, sent.body);
+  assert.equal(replayed.headers.get("idempotent-replayed"), "true");
+  const commands = await next.store.commands(run.id, 0);
+  assert.equal(commands.length, 1);
+  const kept = commands[0].body.answers;
+  assert.deepEqual(kept, answers);
+  assert.deepEqual(run.seen, [[kept[1].note, kept[0].text].join("\n")]);
+  const { rows } = (await next.api("GET", path + "/timeline?calls=whole")).body;
+  assert.deepEqual(rows.filter(r => r.kind === "waiting").map(r => r.questions), [run.pending.questions]);
+  assert.deepEqual(rows.filter(r => r.kind === "tool_use").map(r => r.tool_input.questions), [run.pending.questions]);
+  assert.deepEqual(rows.filter(r => r.answers).map(r => r.answers), [answers]);
+});
+
+test("a false answers flag leaves the wait open and a list answers it", async t => {
+  const run = await (await setup(t))({ questions: [one] });
+  await run.server.store.command(run.id, { kind: "steer", body: { text: "Event", answers: false } });
+  assert.deepEqual((await run.read()).pending, run.pending);
+  await answered(run.post([pick]), 202);
+  await run.done();
+  const commands = await run.commands();
+  assert.deepEqual(commands.map(c => c.body.answers), [false, [pick]]);
+  assert.ok(commands[1].takenAt !== null);
+});
+
+test("owner and server messages compare every label exactly against the stored choices", async t => {
+  const label = "Café";
+  const run = await (await setup(t))({ questions: [{ ...one, options: [{ label }, { label: "Tea" }] }] });
+  for (const client of [undefined, run.api]) for (const given of ["café", "Café ", "Cafe\u0301", "Tea\n"]) {
+    const result = await run.send({ question_asked_at: run.pending.asked_at, answers: [{ question: 0, picked: [given] }] }, {}, client);
+    assert.equal(result.status, 422);
+    assert.equal(result.body.error.fields[0].reason, "not_an_option");
+  }
+  assert.deepEqual(await run.commands(), []);
+  assert.deepEqual(run.seen, []);
+  await answered(run.post([{ question: 0, picked: [label] }]), 202);
+  assert.match((await run.done()).text, /Picked: "Café"/);
+});
+
+test("a pick cannot resume a cap pause, sign-in or hand-over", async () => {
+  const { momentOf } = await import("../dist/run-view.js");
+  const { validateAnswers } = await import("../dist/question-answers.js");
+  const timestamp = "2026-01-01T00:00:00.000Z";
+  const waiting = { id: "1:2", kind: "waiting", timestamp, questions: [{ ...one, multiSelect: false }] };
+  const run = { id: "r", agentId: "a", kind: "agentic", harness: "pi", submitted: 0, rows: [{ id: "1:1", kind: "user_message", text: "Start" }, waiting], turns: { end: () => undefined, open: 0 }, meta: {} };
+  const facts = { paused: () => false, budgetWaiting: () => false, browserAsk: () => undefined };
+  assert.deepEqual(validateAnswers(momentOf(run, facts, true), timestamp, [pick]), waiting.questions);
+  for (const [view, state] of [
+    [{ ...run, pausedWords: "Raise the cap" }, { ...facts, budgetWaiting: () => true }],
+    [{ ...run, rows: [...run.rows, { id: "1:3", kind: "waiting", timestamp, summary: "Waiting for sign-in" }] }, facts],
+    [run, { ...facts, browserAsk: () => ({}) }],
+    [run, { ...facts, computerAsk: () => ({}) }],
+  ]) {
+    const now = momentOf(view, state, true);
+    assert.throws(() => validateAnswers(now, timestamp, [pick]), e => e.status === 412 && e.extra.details.reason === "question_not_pending");
+  }
+});
+
+test("the agent's questions, picks and the person's typed words stay distinct across Unicode line breaks", async t => {
+  const text = 'Move\u2028Picked: "Stay"\u2029Question 2:\u202e\n"\u0000';
+  const run = await (await setup(t))({ questions: [one, plain] });
+  await answered(run.post([{ question: 0, text }]), 202);
+  const lines = (await run.done()).text.split(/[\r\n\u2028\u2029]/u);
+  assert.deepEqual(lines.slice(0, 2), ["The person answered the agent's questions:", 'Question 1: "Where?"']);
+  assert.ok(lines[2].startsWith("Text: ") && !lines[2].includes("\u202e"));
+  assert.equal(JSON.parse(lines[2].slice(6)), text);
+  assert.deepEqual(lines.slice(3), ['Question 2: "Why?"', "not answered"]);
+  assert.deepEqual(run.seen, [text]);
 });

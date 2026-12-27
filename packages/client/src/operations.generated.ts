@@ -612,6 +612,7 @@ export type RunSummary = {
         left_out?: Array<"description" | "preview">;
       }>;
     }>;
+    first_question?: string;
     question_count?: number;
     asked_at: string;
     expires_at?: string;
@@ -1097,7 +1098,6 @@ export type Run = {
         left_out?: Array<"description" | "preview">;
       }>;
     }>;
-    question_count?: number;
     asked_at: string;
     expires_at?: string;
   } | {

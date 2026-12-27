@@ -5541,7 +5541,7 @@ const QUESTIONS = {
 
 /** What a run waits on, one field for every kind, told apart by `kind`: a question it asked a person, or a tool call
  *  that waits for approval. */
-const PENDING: Json = {
+const pendingSchema = (listed: boolean): Json => ({
   oneOf: [
     {
       type: "object", additionalProperties: false, required: ["kind", "question", "asked_at"],
@@ -5549,7 +5549,10 @@ const PENDING: Json = {
         kind: { const: "question" },
         question: { type: "string", description: "What it asked, including the offered labels." },
         questions: QUESTIONS,
-        question_count: { type: "integer", minimum: 1, description: "On lists when questions are omitted. Read the run for all questions." },
+        ...(listed ? {
+          first_question: { type: "string", maxLength: 2000, description: "The first open question without numbering or choice labels." },
+          question_count: { type: "integer", minimum: 1, description: "On lists when questions are omitted. Read the run for all questions." },
+        } : {}),
         asked_at: { type: "string", format: "date-time" },
         expires_at: { type: "string", format: "date-time", description: "When the question expires unanswered, where the backend sets it a deadline (the hosted API does). Absent where none is set, as on this server.", "x-agentrun-serve": "questionexpires/1" },
       },
@@ -5646,7 +5649,7 @@ const PENDING: Json = {
   ],
   description: "What the run waits on, told apart by kind; null when it waits on nothing. A run read from its stored row alone has ended, so null.",
   "x-agentrun-serve": "pending/1",
-};
+});
 /** This server's own properties on the contract's objects, outside the contract, by where they go (a schema of
  *  components.schemas, then property names down to the object that takes them). Each is marked x-agentrun-serve with
  *  the addition that made it: `harness/1` and `place/1` are ones a later contract version would take on; `model/1` and
@@ -6132,7 +6135,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     computer: RUN_COMPUTER,
     learning: LEARNING,
     review: REVIEW,
-    pending: PENDING,
+    pending: pendingSchema(false),
     imported_from: {
       type: ["object", "null"],
       additionalProperties: false,
@@ -6171,7 +6174,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     error: { oneOf: [{ $ref: "#/components/schemas/RunError" }, { type: "null" }], description: "Set when `failed`, as the run's own.", "x-agentrun-serve": "serve/1" },
     learning: LEARNING_SHORT,
     review: REVIEW,
-    pending: PENDING,
+    pending: pendingSchema(true),
     imported_from: {
       type: ["object", "null"],
       additionalProperties: false,

@@ -1,4 +1,4 @@
-import { type Question, questionsOf } from "../questions.js";
+import { type Answer, type Question, questionsOf } from "../questions.js";
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
@@ -113,7 +113,7 @@ export type TimelineEvent = {
    *  posted digest). Absent when `holds` withholds them whole. */
   tool_input?: Obj;
   questions?: Question[];
-  answers?: import("../question-answers.js").Answer[];
+  answers?: Answer[];
   first?: number;
   of?: number;
   /** On a `tool_result` row of a timeline read with `calls`: the call's output whole to `calls.result` characters (its

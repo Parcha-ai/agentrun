@@ -72588,11 +72588,6 @@
                       }
                     }
                   },
-                  "question_count": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "On lists when questions are omitted. Read the run for all questions."
-                  },
                   "asked_at": {
                     "type": "string",
                     "format": "date-time"
@@ -75298,6 +75293,11 @@
                         }
                       }
                     }
+                  },
+                  "first_question": {
+                    "type": "string",
+                    "maxLength": 2000,
+                    "description": "The first open question without numbering or choice labels."
                   },
                   "question_count": {
                     "type": "integer",

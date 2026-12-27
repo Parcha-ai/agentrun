@@ -1,8 +1,6 @@
 import { ApiError, invalid } from "./errors.js";
-import type { Question } from "./questions.js";
+import type { Answer, Question } from "./questions.js";
 import type { RunMoment } from "./run-view.js";
-
-export type Answer = { question: number; picked?: string[]; text?: string; note?: string };
 
 function refuse(field: string, reason: string): never {
   throw invalid([{ field, reason, message: "Send a valid answer to the pending questions." }]);
@@ -80,7 +78,7 @@ const quote = (text: string) => JSON.stringify(text).replace(/[\p{Zl}\p{Zp}\p{Cf
 
 export function answerText(questions: Question[], answers: Answer[]): string {
   const byPlace = new Map(answers.map(a => [a.question, a]));
-  const lines = ["The person answered:"];
+  const lines = ["The person answered the agent's questions:"];
   for (const [i, q] of questions.entries()) {
     lines.push(`Question ${i + 1}: ${quote(q.question)}`);
     const a = byPlace.get(i);

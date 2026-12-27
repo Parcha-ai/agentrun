@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { join } from "node:path";
+import { raw } from "./store-target.mjs";
 import { readFileSync } from "node:fs";
 import { follow, serve, withEnv } from "./support.mjs";
 import { timelineOf } from "../dist/timeline/index.js";
@@ -52,7 +54,7 @@ test("14. a list offers choices only for a single complete single-select questio
 test("2. generated clients include the choices, offsets and omission reasons", () => {
   for (const path of ["../client/src/operations.generated.ts", "../../python/agentrun/_generated.py"]) {
     const source = readFileSync(new URL("../" + path, import.meta.url), "utf8");
-    for (const name of ["questions", "question_count", "multiSelect", "left_out", "first", "of"]) assert.ok(source.includes(name), name);
+    for (const name of ["questions", "question_count", "first_question", "multiSelect", "left_out", "first", "of"]) assert.ok(source.includes(name), name);
   }
 });
 
@@ -98,4 +100,50 @@ test("7, 11. the shared limit drops previews then choices across calls and prese
     assert.equal(row.of, 17);
     assert.deepEqual(row.questions, questions.slice(row.first, row.first + row.questions.length));
   }
+});
+
+test("14. a list shows the first question alone for several questions", () => {
+  const pending = pendingOf(replay(plain, { questions: [one] }));
+  const item = summaryOfView({ pending }).pending;
+  assert.equal(item.question_count, 2);
+  assert.equal(item.first_question, "Why?");
+  assert.equal(item.question, "1. Why?\n\n2. Where? [Move, Stay]");
+});
+
+test("14. a list shows one question's words both with choices and with a count", () => {
+  for (const q of [one, many]) {
+    const pending = pendingOf(replay({ questions: [q] }));
+    const item = summaryOfView({ pending }).pending;
+    assert.equal(item.first_question, "Where?");
+    assert.equal(item.question, "Where? [Move, Stay]");
+    assert.equal(item.question_count, q.multiSelect ? 1 : undefined);
+    assert.deepEqual(item.questions, q.multiSelect ? undefined : [one]);
+  }
+});
+
+test("14. the list cuts held words before shortening and withholds the first question with the run", async t => {
+  const held = "held-question-123456789";
+  withEnv(t, { FAUX_HELD_API_KEY: held }, ["FAUX_HELD_API_KEY"]);
+  const { api, data } = await serve(t, { faux: new URL("./fixtures/faux-question-choices.mjs", import.meta.url).pathname });
+  assert.equal((await api("POST", "/agents", { definition: { id: "forms", name: "Forms", instructions: "Ask.", tools: ["ask_person"] } })).status, 201);
+  const prefix = "word ".repeat(397);
+  const questions = [{ ...one, question: prefix + "HELD_VALUE suffix" }, plain];
+  const id = (await api("POST", "/agents/forms/runs", { input: { content: JSON.stringify([{ questions }]) } })).body.run_id;
+  await follow(api, id, ["input_required"]);
+  const listed = async () => (await api("GET", "/runs")).body.runs.find(r => r.run_id === id);
+  const pending = (await listed()).pending;
+  assert.equal(pending.first_question, (prefix + "[redacted] suffix").slice(0, 2000));
+  assert.equal(pending.first_question, (await api("GET", "/runs/" + id)).body.pending.questions[0].question);
+  const db = await raw(join(data, "store.sqlite"));
+  try {
+    await db.run("UPDATE runs SET sign_in_handed = ?, list_mark = list_mark + 1 WHERE id = ?", "true", id);
+  } finally { await db.close(); }
+  assert.equal((await api("GET", "/runs/" + id)).body.pending, null);
+  const hidden = await listed();
+  assert.equal(hidden.pending, null);
+  assert.ok(!JSON.stringify(hidden).includes("first_question"));
+  const attempt = await api("POST", "/runs/" + id + "/messages", {
+    answers: [{ question: 0, picked: ["Move"] }], question_asked_at: pending.asked_at,
+  });
+  assert.equal(attempt.status, 412);
 });

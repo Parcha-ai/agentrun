@@ -1365,7 +1365,6 @@ export interface components {
           left_out?: ("description" | "preview")[];
         }[];
       }[];
-      question_count?: number;
       asked_at: string;
       expires_at?: string;
     } | {
@@ -2052,6 +2051,7 @@ export interface components {
           left_out?: ("description" | "preview")[];
         }[];
       }[];
+      first_question?: string;
       question_count?: number;
       asked_at: string;
       expires_at?: string;

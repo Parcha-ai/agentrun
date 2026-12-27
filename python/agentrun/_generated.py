@@ -4390,6 +4390,7 @@ class _RunSummaryPending1Required(TypedDict):
 
 class RunSummaryPending1(_RunSummaryPending1Required, total=False):
     questions: list[RunSummaryPending1QuestionsItem]
+    first_question: str
     question_count: int
     expires_at: str
 
@@ -8413,7 +8414,6 @@ class _RunPending1Required(TypedDict):
 
 class RunPending1(_RunPending1Required, total=False):
     questions: list[RunPending1QuestionsItem]
-    question_count: int
     expires_at: str
 
 

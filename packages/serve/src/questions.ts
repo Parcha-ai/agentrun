@@ -1,3 +1,4 @@
+export type Answer = { question: number; picked?: string[]; text?: string; note?: string };
 export type Choice = { label: string; description?: string; preview?: string; left_out?: ("description" | "preview")[] };
 export type Question = { question: string; header?: string; multiSelect: boolean; options?: Choice[] };
 
