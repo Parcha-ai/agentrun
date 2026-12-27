@@ -360,7 +360,7 @@ export async function recordMetaOnDisk(store: FolderStore, folder: Pick<Workspac
 /** The folder's files, folders and links (sockets, pipes and devices are none of a synced folder's), at most $1 fields. */
 const LIST_SCRIPT = `find . -mindepth 1 \\( -type f -o -type d -o -type l \\) -printf '%y %m %s %P\\0%l\\0' | head -z -n "$1"`;
 /** The most bytes the listing may say: the cap's entries at paths of a few hundred bytes each. */
-const LIST_OUTPUT_MAX = 16 * 1024 * 1024;
+const LIST_OUTPUT_MAX = 64 * 1024 * 1024;
 
 /** A failed recordMeta at release, in words. */
 export const recordWords = (why: string): string => `the run's folder's modes and links were not recorded in its sync.json (${why}), so a later claim that syncs the folder may not have them`;
@@ -445,11 +445,13 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): Fold
         const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
         try {
           const once = () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } });
-          // One whose connection died under it is made again, once: its calls wait for the connection first
-          // (computer-for-claim.ts lostAware's ownOf), and fail at once where the computer was lost.
+          // One that failed is made again, once, while its computer is there: what landed is not sent again. After a
+          // connection that died under it, its calls wait for the connection first (computer-for-claim.ts lostAware's
+          // ownOf), and fail at once where the computer was lost. A folder over a cap, or a file refused until it changes,
+          // would fail the same way.
           const folder = held.folder;
           let synced = await once();
-          if (!synced.ok && synced.error.code === "gone" && held.folder === folder) synced = await once();
+          if (!synced.ok && synced.error.code !== "limit" && !synced.error.unsaved && held.folder === folder) synced = await once();
           mark?.("computer.sync", at, synced.ok ? { why, listed, put: synced.value.put + synced.value.mkdir, coalesced } : { why, listed, coalesced, failed: 1, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved.paths.length } : {}) });
           return synced;
         } catch (error) {

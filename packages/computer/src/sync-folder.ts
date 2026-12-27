@@ -29,13 +29,13 @@
 import { createHash } from "node:crypto";
 import { pullTarStream, pushTar } from "./files.js";
 import { WORKSPACE } from "./mount.js";
-import { type ComputerClient, type FileEntry, MAX_CHUNK_BYTES, MAX_LIST_DEPTH, MAX_LIST_ENTRIES } from "./protocol.js";
+import { type ComputerClient, type FileEntry, MAX_CHUNK_BYTES, MAX_LIST_DEPTH } from "./protocol.js";
 import { type ComputerError, type ComputerErrorCode, fail, failAs, ok, type Result } from "./result.js";
 import { type ByteBudget, type Release, SYNC_WINDOW_BYTES, syncBudget } from "./sync-budget.js";
 import { type TarEntry, tarStream, untarPieces } from "./tar.js";
 
 /** The most entries (files, directories and links) a synced folder holds: over it, a sync fails, kind limit. */
-export const SYNC_MAX_ENTRIES = 20_000;
+export const SYNC_MAX_ENTRIES = 200_000;
 /** The most bytes a synced folder's files hold together: over it, a sync fails, kind limit. */
 export const SYNC_MAX_BYTES = 2 * 1024 ** 3;
 /** How many pulls (files.read or tar.pull) are in flight at once, and how many puts: computerd's MaxPulls is 8. */
@@ -234,6 +234,8 @@ export class FolderSync {
 	#unsaved = new Map<string, { readonly size: number; readonly mtimeMs: number }>();
 	/** Told each time the sync under way got further (sync's `moved`); one sync at a time, so one is held. */
 	#moved: (() => void) | undefined;
+	/** Whether the daemon pages a listing by offset alone: one from before `after` refused it. */
+	#byOffset = false;
 
 	/** `budget`: what the bytes this sync holds are granted from, the process's syncBudget unless given. */
 	constructor(client: ComputerClient, sink: SyncSink, { root = WORKSPACE, now = Date.now, budget = syncBudget }: { root?: string; now?: () => number; budget?: ByteBudget } = {}) {
@@ -574,7 +576,8 @@ export class FolderSync {
 		}
 
 		// The racy rule: a file within RACY_MS of the newest listed, not yet read that long after, is pulled again later.
-		const newest = Math.max(0, ...[...listing.values()].filter((entry) => entry.type === "file").map((entry) => entry.mtimeMs));
+		let newest = 0;
+		for (const entry of listing.values()) if (entry.type === "file") newest = Math.max(newest, entry.mtimeMs);
 		for (const [path, entry] of listing) {
 			const known = manifest.get(path);
 			if (entry.type === "file" && entry.mtimeMs >= newest - RACY_MS && known?.settled === false && !this.#racy.has(path)) this.#racy.set(path, at);
@@ -845,8 +848,7 @@ export class FolderSync {
 	}
 
 	/**
-	 * The folder's entries by their path relative to it: files.list from the root, MAX_LIST_DEPTH deep, its pages
-	 * pipelined (the next asked for at the last page's count, and asked again where the daemon cut a page short), and
+	 * The folder's entries by their path relative to it: files.list from the root, MAX_LIST_DEPTH deep, and
 	 * listed again from each directory at the depth limit. A path the relative-path rule refuses fails the sync in words;
 	 * an entry neither file, directory nor link (a socket, a fifo) is not the folder's. Over a cap, it fails, kind limit.
 	 */
@@ -874,48 +876,27 @@ export class FolderSync {
 	}
 
 	/**
-	 * Every entry files.list gives below dir, MAX_LIST_DEPTH deep. Past a truncated page, the next is asked for while the
-	 * one before is in flight, at the last page's count (the daemon may cut a page short of MAX_LIST_ENTRIES by bytes):
-	 * one asked for where the count read so far is not is dropped, and asked for again there. More than `room` entries
-	 * (what the folder's cap leaves) fails at once, kind limit, so no listing past the cap is held.
+	 * Every entry files.list gives below dir, MAX_LIST_DEPTH deep, page by page, each asked for after the last entry of the
+	 * one before (by the count read so far where the daemon is older than that). More than `room` entries (what the
+	 * folder's cap leaves) fails at once, kind limit, so no listing past the cap is held.
 	 */
 	async #pages(dir: string, room: number, signal?: AbortSignal): Promise<Result<FileEntry[]>> {
 		const entries: FileEntry[] = [];
-		const ask = (offset: number) => this.#client.call("files.list", { path: dir, depth: MAX_LIST_DEPTH, offset }, signal ? { signal } : {});
-		let current = ask(0);
-		let next: { offset: number; page: ReturnType<typeof ask> } | undefined;
-		const drop = async () => {
-			await next?.page.catch(() => undefined);
-			next = undefined;
-		};
+		const ask = (from: { after?: string; offset?: number }) => this.#client.call("files.list", { path: dir, depth: MAX_LIST_DEPTH, ...from }, signal ? { signal } : {});
 		for (;;) {
-			const page = await current;
-			if (!page.ok) {
-				await drop();
-				return fail(page.error.code, `files.list of ${dir} at ${entries.length}: ${page.error.message}`);
+			const last = entries.at(-1);
+			let page = await ask(last === undefined || this.#byOffset ? { offset: entries.length } : { after: last.path });
+			if (!page.ok && page.error.code === "invalid" && last !== undefined && !this.#byOffset) {
+				this.#byOffset = true;
+				page = await ask({ offset: entries.length });
 			}
+			if (!page.ok) return fail(page.error.code, `files.list of ${dir} at ${entries.length}: ${page.error.message}`);
 			this.#moved?.();
-			entries.push(...page.value.entries);
-			if (entries.length > room) {
-				await drop();
-				return fail("limit", TOO_MANY);
-			}
-			if (!page.value.truncated) {
-				await drop();
-				return ok(entries);
-			}
+			for (const entry of page.value.entries) entries.push(entry);
+			if (entries.length > room) return fail("limit", TOO_MANY);
+			if (!page.value.truncated) return ok(entries);
 			// Each truncated page holds an entry at least, so the room bounds how many pages there are.
-			if (page.value.entries.length === 0) {
-				await drop();
-				return fail("refused", `files.list of ${dir} at ${entries.length} gave a truncated page with no entries`);
-			}
-			if (next !== undefined && next.offset === entries.length) current = next.page;
-			else {
-				await drop();
-				current = ask(entries.length);
-			}
-			const guess = Math.min(page.value.entries.length, MAX_LIST_ENTRIES);
-			next = { offset: entries.length + guess, page: ask(entries.length + guess) };
+			if (page.value.entries.length === 0) return fail("refused", `files.list of ${dir} at ${entries.length} gave a truncated page with no entries`);
 		}
 	}
 }
