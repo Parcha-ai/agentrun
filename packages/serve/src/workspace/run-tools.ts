@@ -59,7 +59,7 @@ import { enableFalVoices } from "./fal-voices.js";
 import { deviceOffer } from "./kind-skills.js";
 import type { ComputerClient, HelloResult, Result } from "@parcha/agentrun-computer";
 import { type Card, createSurface } from "@parcha/agentrun-computer/surface";
-import type { AttachableComputer, AttachCaller, MountCheck, Processes, ReadBackOptions } from "./attach.js";
+import type { AttachableComputer, AttachCaller, Behind, MountCheck, Processes, ReadBackOptions } from "./attach.js";
 import { claimCutClient } from "../computer-calls.js";
 import { portOf, type ShellPolicy } from "./computer-ports.js";
 import type { CommandEnv } from "../runner/operator-github.js";
@@ -93,8 +93,8 @@ import { type Workspace, WorkspaceError } from "./workspace.js";
  * dead connection is made again.
  */
 export type RunComputer =
-  | { readonly kind: "sandbox"; readonly computer: AttachableComputer; readonly check?: MountCheck; readonly lazy?: LazySandbox }
-  | ({ readonly kind: "desktop"; readonly computer: AttachableComputer; readonly hello: HelloResult; readonly check?: MountCheck } & AgentComputer)
+  | { readonly kind: "sandbox"; readonly computer: AttachableComputer; readonly check?: MountCheck; readonly behind?: Behind; readonly lazy?: LazySandbox }
+  | ({ readonly kind: "desktop"; readonly computer: AttachableComputer; readonly hello: HelloResult; readonly check?: MountCheck; readonly behind?: Behind } & AgentComputer)
   | ({ readonly kind: "phone"; readonly computer: { readonly client: ComputerClient; readonly lost?: () => boolean }; readonly hello: HelloResult } & AgentComputer)
   | { readonly kind: "embedded"; readonly computer: { readonly client: ComputerClient }; readonly hello: HelloResult }
   | { readonly kind: "browser"; readonly browser: ClaimBrowser };
@@ -192,8 +192,9 @@ function claimCut(claimed: RunComputer | undefined, signal: AbortSignal | undefi
  *  exec and whose provider mounts the folder; none for any other. Read off the computer as it is, never its agent's card:
  *  the attach is serve's own calls on it, so a desktop whose agent has exec off is mounted all the same. */
 function mountedIn(computer: RunComputer | undefined): { readonly computer: AttachableComputer; readonly check: MountCheck } | undefined {
-  if (computer?.kind === "sandbox") return computer.check ? { computer: computer.computer, check: computer.check } : undefined;
-  if (computer?.kind === "desktop" && computer.check && computer.hello.groups.includes("files") && computer.hello.groups.includes("exec")) return { computer: computer.computer, check: computer.check };
+  const checkOf = (check: MountCheck, behind: Behind | undefined): MountCheck => (behind ? { ...check, behind } : check);
+  if (computer?.kind === "sandbox") return computer.check ? { computer: computer.computer, check: checkOf(computer.check, computer.behind) } : undefined;
+  if (computer?.kind === "desktop" && computer.check && computer.hello.groups.includes("files") && computer.hello.groups.includes("exec")) return { computer: computer.computer, check: checkOf(computer.check, computer.behind) };
   return undefined;
 }
 

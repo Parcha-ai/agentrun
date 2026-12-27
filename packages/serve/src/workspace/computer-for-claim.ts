@@ -295,8 +295,8 @@ export interface ComputerForClaimDeps {
   /** How long a sandbox whose connection died is waited for before it is given up (computer-reconnect.ts). Default
    *  RECONNECT. */
   readonly reconnect?: ReconnectBounds;
-  /** How long the release waits for a last copy of a synced folder it makes itself. Default releaseCopy's
-   *  (synced-folder.ts). */
+  /** How long the release waits for a last copy of a synced folder it makes itself, and how long the syncs behind a
+   *  command answered early may stand still (`openStillMs`). Default releaseCopy's and earlyAnswers' (synced-folder.ts). */
   readonly releaseCopy?: ReleaseCopyBounds;
   /** Told of such a copy that did not land (synced-folder.ts CopyLost). Absent: the log line alone says it. */
   readonly onCopyLost?: CopyLost;
@@ -397,11 +397,12 @@ export interface ClaimComputer {
    *  The release after it makes none. Absent: the claim's computer holds no synced folder. `copy`: the folder's delta
    *  landed now, the computer still in use and the final sync still to come (made before a job's end is kept for the
    *  run's look-back, from when readers serve the run as ended); undefined as for `sync`. `copyLeft`: its caller stopped waiting for
-   *  `copy`, or for the final sync, so nothing that syncs waits behind it any longer. `moves`: how often either got
+   *  `copy`, or for the final sync, so nothing that syncs waits behind it any longer. `open`: answers once no command
+   *  answered early has its end or its sync open (synced-folder.ts earlyAnswers), at once without one. `moves`: how often either got
    *  further so far, so a copy still working is told from one that stands still. `lostAtKeep`: why the copy
    *  `keepRow` made for the park did not land, when that is why it answered false; undefined when it landed, or when
    *  something else kept nothing (the final sync's own failure among them, said already). */
-  readonly finalSync?: { readonly provider: string; sync(how?: SyncHow): Promise<Result<void> | undefined>; copy(): Promise<Result<void> | undefined>; copyLeft?(): void; moves?(): number | Promise<number>; lostAtKeep(): Promise<LostCopy | undefined> };
+  readonly finalSync?: { readonly provider: string; sync(how?: SyncHow): Promise<Result<void> | undefined>; copy(): Promise<Result<void> | undefined>; copyLeft?(): void; open?(): Promise<void>; moves?(): number | Promise<number>; lostAtKeep(): Promise<LostCopy | undefined> };
   /** Opens `port` of the claim's computer through its provider's own tunnel (ComputerProvider.port): its URL and how the
    *  provider guards it. Only a desktop, a phone or a sandbox this claim made or took back through its provider opens one;
    *  a sandbox not made yet, or one whose provider opens no port, is refused unsupported in words. Absent: the claim's
@@ -3125,7 +3126,7 @@ export async function computerForClaim(
     // provider's tunnel to its port. A browser, a paired computer and --faux's open none.
     ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, outcome.reach, port, signal, deps.onSandbox) } : {}),
     release,
-    ...(started.final && resolved.provider ? { finalSync: finalSyncOf({ final: started.final, copy: started.copy, copyLeft: started.copyLeft, moves: started.moves, lostAtKeep: () => lostAtKeep }, resolved.provider, closing, (taken) => void (finalTaken = taken)) } : {}),
+    ...(started.final && resolved.provider ? { finalSync: finalSyncOf({ final: started.final, copy: started.copy, copyLeft: started.copyLeft, open: started.open, moves: started.moves, lostAtKeep: () => lostAtKeep }, resolved.provider, closing, (taken) => void (finalTaken = taken)) } : {}),
     async syncProject(signal) {
       const cancellation = signal && deps.signal ? AbortSignal.any([signal, deps.signal]) : signal ?? deps.signal;
       cancellation?.throwIfAborted();
@@ -3250,7 +3251,7 @@ type FinalTaken = { answered: "pending" | "ok" | "failed" };
 
 /** A claim's final sync of its synced folder (ClaimComputer.finalSync): made unless its release began already (its
  *  computer let go, or going: nothing to sync). `taken`: told once it is made, its answer filled in when it comes. */
-function finalSyncOf({ final, copy, copyLeft, moves, lostAtKeep }: { final(how?: SyncHow): Promise<Result<void>>; copy: (() => Promise<Result<void>>) | undefined; copyLeft: (() => void) | undefined; moves: (() => number) | undefined; lostAtKeep(): LostCopy | undefined }, provider: string, closing: ClaimRelease, taken: (made: FinalTaken) => void): NonNullable<ClaimComputer["finalSync"]> {
+function finalSyncOf({ final, copy, copyLeft, open, moves, lostAtKeep }: { final(how?: SyncHow): Promise<Result<void>>; copy: (() => Promise<Result<void>>) | undefined; copyLeft: (() => void) | undefined; open: (() => Promise<void>) | undefined; moves: (() => number) | undefined; lostAtKeep(): LostCopy | undefined }, provider: string, closing: ClaimRelease, taken: (made: FinalTaken) => void): NonNullable<ClaimComputer["finalSync"]> {
   let made: FinalTaken | undefined;
   return {
     provider,
@@ -3265,6 +3266,7 @@ function finalSyncOf({ final, copy, copyLeft, moves, lostAtKeep }: { final(how?:
     },
     copy: async () => closing.available(copy)?.(),
     ...(copyLeft ? { copyLeft } : {}),
+    ...(open ? { open: async () => closing.available(open)?.() } : {}),
     ...(moves ? { moves } : {}),
     lostAtKeep: async () => lostAtKeep(),
   };
