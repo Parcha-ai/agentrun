@@ -15,6 +15,9 @@ import { readFileSync } from "node:fs";
 import { ApiError, invalid } from "../errors.js";
 import { POLICY_VERSION } from "../timeline/sandbox.js";
 import { isolationIssue, MODEL_ACCESS_CODES } from "../model-access.js";
+import { needsOwnUser, ownUserRefusal } from "../harness-own-user.js";
+import { HARNESS_NOT_ALLOWED } from "../harness-allow.js";
+import { IMAGE_ENV } from "../place-offers.js";
 import { RUNNER_STALE_MS, type RunnerRow, type Runners, type Settings } from "../store/store.js";
 import { serveFile } from "../serve-file.js";
 import { LOGIN_EGRESS_ENV, loginEgressOf, loginEgressProblem, missetEgress } from "./login-egress.js";
@@ -672,13 +675,35 @@ export async function refuseHarnessWhileEarlierRunner(runners: Pick<Runners, "li
   if (why !== undefined) throw new ApiError("unavailable", why, { retry_after_ms: PRESENCE_RENEW_MS });
 }
 
-/** Capabilities' `harnesses` with each one a live runner of an earlier build does not run (harnessBehind) served
- *  `available: false`, its `reason` those words, as a start of it is refused then. One already unavailable keeps its
- *  own reason (what its owner does about it); a read that fails leaves the offer as it was. */
-export async function offersRunnersRun<T extends { readonly id: string; readonly available: boolean; readonly reason?: string }>(runners: Pick<Runners, "live">, offers: readonly T[], build: string = RUNNER_VERSION): Promise<T[]> {
+/** Why a run of `harness` is not run here for the user its runs have (harness-own-user.ts), as the runners that can claim
+ *  say they keep them (runnersIsolation), and whether that can change by itself (`unsaid`: one that is starting says so
+ *  within seconds); undefined where it is run. With none there, nothing: the run queues, and the runner that claims it
+ *  checks itself. A harness that needs no user of its own, or a server not in the image, reads no row. */
+export async function harnessSharesUser(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, harness: string, env: NodeJS.ProcessEnv = process.env): Promise<{ readonly why: string; readonly unsaid: boolean } | undefined> {
+  if (!needsOwnUser(harness) || env[IMAGE_ENV] !== "1") return undefined;
+  const { kind } = await runnersIsolation(runners, settings);
+  const why = kind === "none" ? undefined : ownUserRefusal(harness, kind, true);
+  return why === undefined ? undefined : { why, unsaid: kind === "unsaid" };
+}
+
+/** Refuses a start of, or a message to, a run of `harness` that is not run here for its user (harnessSharesUser), nothing
+ *  written: 409 `harness_not_allowed`, or 503 `unavailable`, retryable, while a runner has not said. */
+export async function refuseHarnessSharingUser(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, harness: string, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const shares = await harnessSharesUser(runners, settings, harness, env);
+  if (shares?.unsaid) throw new ApiError("unavailable", shares.why, { retry_after_ms: PRESENCE_RENEW_MS });
+  if (shares) throw new ApiError(HARNESS_NOT_ALLOWED, shares.why, { details: { harness } });
+}
+
+/** Capabilities' `harnesses` with each one a live runner of an earlier build does not run (harnessBehind), or that is not
+ *  run here for its runs' user (harnessSharesUser), served `available: false`, its `reason` those words, as a start of it
+ *  is refused then. One already unavailable keeps its own reason (what its owner does about it); a read that fails leaves
+ *  the offer as it was, but for one that needs a user of its own: how its runs are kept is then not known. */
+export async function offersRunnersRun<T extends { readonly id: string; readonly available: boolean; readonly reason?: string }>(runners: Pick<Runners, "live">, offers: readonly T[], build: string = RUNNER_VERSION, settings?: Pick<Settings, "all">, env: NodeJS.ProcessEnv = process.env): Promise<T[]> {
   return Promise.all(offers.map(async (offer) => {
-    const behind = offer.available ? await harnessBehind(runners, offer.id, build).catch(() => undefined) : undefined;
-    return behind === undefined ? offer : { ...offer, available: false, reason: behind };
+    if (!offer.available) return offer;
+    const why = (await harnessBehind(runners, offer.id, build).catch(() => undefined))
+      ?? (settings && await harnessSharesUser(runners, settings, offer.id, env).then((shares) => shares?.why, () => ownUserRefusal(offer.id, "unsaid", true)));
+    return why === undefined ? offer : { ...offer, available: false, reason: why };
   }));
 }
 

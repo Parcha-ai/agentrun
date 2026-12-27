@@ -112,7 +112,7 @@ import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from 
 import { createDispatchLoop } from "./dispatch.js";
 import type { PaneAccount } from "./pane-jail.js";
 import type { PaneHost } from "./pane-drivers.js";
-import { checkCliConfinement, isWorkflowRevision, refuseHarnessOff, refuseInactiveDevice, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
+import { checkCliConfinement, isWorkflowRevision, refuseHarnessOff, refuseInactiveDevice, refuseRecipeTriggerRun, refuseSharedUser, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
 import { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib } from "./memory-claim.js";
 import { type ClaudeAgentLogin, testLoginOrigin } from "@parcha/agentrun-harness-claude";
 import { loginForRun } from "../claude-login.js";
@@ -120,6 +120,7 @@ import { harnessOfBody } from "../harness.js";
 import { agentRunLogin, LOGIN_CHANGED_SINCE_CLAIM, loginRunnerInProcess, loginTokensFor } from "../claude-login-token.js";
 import { logLine } from "../print.js";
 import { IMAGE_ENV } from "../place-offers.js";
+import { needsOwnUser } from "../harness-own-user.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { type Held, type HeldComputerAsk, type HeldEmailSend, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
@@ -2204,6 +2205,13 @@ export { RECIPE_SIGN_IN_PERSON_ONLY } from "./harness-loops.js";
  *  sends no model key (sendsNoModelKey) reads no login at its claim: it is never handed one, so never refused for one. */
 export type ClaimPlace = { readonly stays: true } | { readonly stays: false; readonly login: ClaudeAgentLogin | undefined };
 export async function staysInRunner(deps: Pick<AdapterSpecDeps, "store" | "data" | "env" | "sealKey" | "serverFacts">, harness: string, launch: RunLaunch, runId: string, isolation: RunIsolation): Promise<ClaimPlace> {
+  const place = await claimPlaceOf(deps, harness, launch, runId, isolation);
+  // After the offer, so a harness this runner does not run is refused in those words. One that stays runs as its runner's
+  // own user, whatever user the others get.
+  await refuseSharedUser(deps, harness, launch, runId, place.stays ? "process" : isolation.kind);
+  return place;
+}
+async function claimPlaceOf(deps: Pick<AdapterSpecDeps, "store" | "data" | "env" | "sealKey" | "serverFacts">, harness: string, launch: RunLaunch, runId: string, isolation: RunIsolation): Promise<ClaimPlace> {
   // A harness this runner does not offer (harness-allow.ts): refused before its process or folder is made.
   await checkCliConfinement(deps, harness, launch, runId);
   await refuseHarnessOff(deps, harness);
@@ -3048,6 +3056,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           const reach = await mcpReachOf(deps);
           const init = {
             childIsolation: isolation.kind, harnessFolder,
+            // The user this runner is, for a harness whose run must not be it (harness-own-user.ts): its process checks its own.
+            ...(claimEnv[IMAGE_ENV] === "1" && isolation.kind === "uid" && needsOwnUser(launch.harness ?? String((revisionRow.body as { harness?: unknown } | null)?.harness ?? "")) ? { notUser: process.getuid?.() ?? -1 } : {}),
             claim, data: deps.data, signal: loopDeps.signal, where: deps.store.where, ...(traced ? { traced: true } : {}), ...(traced && content ? { content: true } : {}),
             // A learning child's deadline, its abort posted across (run-channel.ts) to the process's request gate.
             ...(loopDeps.pastDeadline ? { pastDeadline: loopDeps.pastDeadline } : {}),

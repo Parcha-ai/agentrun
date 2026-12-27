@@ -199,7 +199,7 @@ const loopCall = async (method: string, args: unknown[]): Promise<unknown> => {
         return read && runId === init.claim.runId ? { body: read.launchBody } : await store.runs.launch(runId);
       };
       // Its runner counted the harness's key rows before it made this process (staysInRunner): never again here.
-      loop = createDispatchLoop({ launchOf, resolve: resolveRunnerLoop(deps, { keysCounted: true }) })(loopDeps);
+      loop = createDispatchLoop({ launchOf, resolve: resolveRunnerLoop(deps, { keysCounted: true, ...(init.notUser === undefined ? {} : { notUser: init.notUser }) }) })(loopDeps);
       made(loop);
       // The loop's held state and whether a plain stop keeps its computer, posted when either moved.
       const poll = setInterval(
