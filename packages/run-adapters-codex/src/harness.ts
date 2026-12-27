@@ -10,6 +10,7 @@ import {
   BuiltinCalls,
   type BuiltinStart,
   CODEX_ROUTES,
+  contextNote,
   failureText,
   gatewayCredential,
   gatewayHandler,
@@ -21,6 +22,7 @@ import {
   journalTurn,
   Mutex,
   NativeJournal,
+  NOTE_HEAD,
   placeSubmissions,
   recoveryNote,
   recoveryUserTurn,
@@ -101,7 +103,7 @@ import {
  */
 
 /** The run's log line when a resume starts a new Codex thread because instructions its thread started with were withdrawn. */
-export const CONVERSATION_RESTARTED = 'This turn starts a new Codex conversation, without the earlier turns: part of the instructions the earlier conversation started with was withdrawn since, and Codex would have gone on sending it.';
+export const CONVERSATION_RESTARTED = 'This turn starts a new Codex conversation, given the conversation so far as a note: part of the instructions the earlier conversation started with was withdrawn since, and Codex would have gone on sending it.';
 
 export interface CodexHarnessOptions {
   /**
@@ -888,7 +890,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       const restored = thread ? (await journal.read<string>(rolloutStream(thread.threadId))).map((r) => r.data) : [];
       const resumable = thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) ? thread : undefined;
       // A thread started with instructions this launch withdrew: Codex would go on sending them (it keeps a thread's first
-      // developer instructions), so a new thread starts, without the earlier turns, and the run's log says so.
+      // developer instructions), so a new thread starts, given the earlier turns as a note, and the run's log says so.
       const restart = resumable !== undefined && withdrawnSince(resumable.withdrawable, options.withdrawable);
       if (restart) ctx.live({ type: 'notice', text: CONVERSATION_RESTARTED });
       const resume = restart ? undefined : resumable;
@@ -1837,6 +1839,9 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         ...(developerInstructions ? { developerInstructions } : {}),
         ...(options.baseInstructions ? { baseInstructions: options.baseInstructions } : {}),
       };
+      // What a thread started in place of an earlier one is given of the turns before it. A crash can come before it has it:
+      // a resume of a thread whose rollout does not hold the note gives it then.
+      let context = resume?.note && !lines.some((line) => line.includes(NOTE_HEAD)) ? contextNote(ctx.state()) : undefined;
       if (resume) {
         await guard(rpc.request('thread/resume', { threadId: resume.threadId, ...threadParams, excludeTurns: true }));
         threadId = resume.threadId;
@@ -1854,7 +1859,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const path = rolloutPathIn(homes, String(started?.thread?.path ?? ''), id);
         threadId = id;
         children?.setRoot(id);
-        journal.append(THREAD_STREAM, { threadId, path, ...(options.withdrawable ? { withdrawable: [...options.withdrawable] } : {}) } satisfies ThreadRecord, { id: `thread:${threadId}` });
+        context = contextNote(ctx.state());
+        journal.append(THREAD_STREAM, { threadId, path, ...(context ? { note: true as const } : {}), ...(options.withdrawable ? { withdrawable: [...options.withdrawable] } : {}) } satisfies ThreadRecord, { id: `thread:${threadId}` });
         tail = await machine.tail('codex-home', path, { offset: 0 });
       }
       stream = rolloutStream(threadId);
@@ -1863,6 +1869,11 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         mirrorChildren();
       }, ROLLOUT_LOOK_MS);
       mirror();
+      // As a user's words, never the host's: it quotes answers and what tools returned.
+      if (context) {
+        await guard(rpc.request('thread/inject_items', { threadId, items: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: context }] }] }));
+        await guard(synced());
+      }
       if (options.attach) {
         // A thread with no turn yet has no rollout, and a client can't resume a thread with none: it is given one now, an
         // item Codex keeps out of the model's input.

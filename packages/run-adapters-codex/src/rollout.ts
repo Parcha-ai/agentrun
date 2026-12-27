@@ -35,6 +35,8 @@ export interface ThreadRecord {
   path: string;
   /** The `withdrawable` digests the thread was started with (SessionSpec.withdrawable), when its session had any. */
   withdrawable?: string[];
+  /** The conversation had turns before the thread was started: it is given them once, as a note (harness.ts). */
+  note?: true;
 }
 
 /** One rollout line, parsed. */
