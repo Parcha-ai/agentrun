@@ -48,7 +48,7 @@ import { MAX_EVERY_S } from "./trigger-schedule.js";
 import { shownReason } from "./run-wake-view.js";
 import type { RunCut } from "./run-cut.js";
 import { earlierFirings, hostKeptUntil, WAKE_AT_HOST, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_UNDELIVERED } from "./run-wakes-host.js";
-import { OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, wakeToldWith } from "./run-wakes.js";
+import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, wakeToldWith } from "./run-wakes.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { GivenSecret } from "./trigger-signatures.js";
 import { ID, IDEMPOTENCY_TTL_S, isObject, type Json, unknownFields } from "./validate.js";
@@ -347,7 +347,7 @@ function nextAfter(adapter: TriggerAdapter | undefined, source: Source, after: n
 function nextFor(adapter: TriggerAdapter | undefined, source: Source, target: unknown, after: number): number | null {
   const at = nextAfter(adapter, source, after);
   const wake = wakeOf(target);
-  return at !== null && wake && at > Date.parse(wake.until) ? null : at;
+  return at !== null && wake && at > lastOf(wake) ? null : at;
 }
 
 /** A time in `zone` as a person reads it: "Nov 1, 2026, 1:30 AM PDT". */
@@ -898,7 +898,7 @@ export class Triggers {
     const { id } = trigger;
     const now = this.clock.now();
     const { moved, closed } = attrs;
-    const over = now >= Date.parse(wakeOf(trigger.target)!.until);
+    const over = now >= lastOf(wakeOf(trigger.target)!);
     const recorded = await this.record(trigger, { key, by: trigger.source.kind, nominalAt: Math.floor(now / 1000) * 1000, attrs, ...(moved || over ? { status: "ignored" as const, shown: false } : { status: "due" as const, payload: cut(payload) }) }, { room: !moved && !over });
     if (over && recorded.created) return { created: true, firing: firingView(recorded.firing), settled: true };
     if (moved && !over) {
@@ -1372,7 +1372,7 @@ export class Triggers {
     const missed = capped || !fires ? count : count - 1;
     // Every time reckoned before anything is written: a source that throws leaves the trigger as it was.
     const following = nextOf(last);
-    const next = wake && following !== null && following > Date.parse(wake.until) ? null : following;
+    const next = wake && following !== null && following > lastOf(wake) ? null : following;
     const firings: NewFiring[] = [];
     if (missed > 0) firings.push({ key: firingKey(by, trigger.id, `missed\n${second(first)}`), by, nominalAt: first, status: "missed", count: missed, reason: `The server was down or its timer late: ${missed === 1 && !capped ? "this time was" : `${missed}${capped ? " or more" : ""} times from this one were`} not fired.` });
     // A full trigger skips its time, never queues a 21st.
@@ -1730,7 +1730,7 @@ export class Triggers {
 
   /** wake, in the run's turn. The run is woken only once its turn is over; while it is at work, or waits for a person, its
    *  wakes wait (waits_on `turn:<run>`: the store says when). A run a person stopped is not woken. One that can't be woken
-   *  at all (it failed, was archived, has no cap) has its wakes put to rest, in words. */
+   *  at all (it failed, was archived) has its wakes put to rest, in words. */
   private async wakeRun(runId: string, key: string): Promise<void> {
     if (this.closed) return;
     const now = this.clock.now();
@@ -1741,7 +1741,7 @@ export class Triggers {
     if (!own || (own.retryAt !== null && own.retryAt > now)) return;
     const untilOf = (f: FiringRow) => {
       const wake = wakeOf(rows.get(f.triggerId)!.target)!;
-      return this.deps.launchHook ? hostKeptUntil(wake, f.nominalAt) : Date.parse(wake.until) + WAKE_KEPT_PAST_MS;
+      return this.deps.launchHook ? hostKeptUntil(wake, f.nominalAt) : lastOf(wake) + WAKE_KEPT_PAST_MS;
     };
     const skip = async (firings: readonly FiringRow[], reason: string) => {
       for (const f of firings) await this.store.triggers.settle(f.triggerId, f.key, { status: "skipped", reason });

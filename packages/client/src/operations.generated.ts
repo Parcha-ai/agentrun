@@ -8836,7 +8836,7 @@ export type CreateTriggerResponse = {
     wake?: {
       by: "run";
       reason: string;
-      until: string;
+      until?: string;
     };
   };
   catchup_window_s: number;
@@ -9110,7 +9110,7 @@ export type GetTriggerResponse = {
     wake?: {
       by: "run";
       reason: string;
-      until: string;
+      until?: string;
     };
   };
   catchup_window_s: number;
@@ -9327,7 +9327,7 @@ export type ListTriggersResponse = {
       wake?: {
         by: "run";
         reason: string;
-        until: string;
+        until?: string;
       };
     };
     catchup_window_s: number;
@@ -9732,7 +9732,7 @@ export type UpdateTriggerResponse = {
     wake?: {
       by: "run";
       reason: string;
-      until: string;
+      until?: string;
     };
   };
   catchup_window_s: number;

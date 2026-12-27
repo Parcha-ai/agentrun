@@ -3135,7 +3135,7 @@ export interface operations {
         wake?: {
           by: "run";
           reason: string;
-          until: string;
+          until?: string;
         };
       };
       catchup_window_s: number;
@@ -5586,7 +5586,7 @@ export interface operations {
         wake?: {
           by: "run";
           reason: string;
-          until: string;
+          until?: string;
         };
       };
       catchup_window_s: number;
@@ -7757,7 +7757,7 @@ export interface operations {
           wake?: {
             by: "run";
             reason: string;
-            until: string;
+            until?: string;
           };
         };
         catchup_window_s: number;
@@ -10427,7 +10427,7 @@ export interface operations {
         wake?: {
           by: "run";
           reason: string;
-          until: string;
+          until?: string;
         };
       };
       catchup_window_s: number;

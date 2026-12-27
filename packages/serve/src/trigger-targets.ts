@@ -18,11 +18,11 @@ import { toldCap } from "./trigger-launch-hook.js";
 import { firingsOwe, keysOwedRefusal } from "./run-keys.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { isObject, type Json } from "./validate.js";
-import { RUN_STOPPED, WAKE_BEHIND_TURN } from "./run-wakes.js";
+import { RUN_STOPPED, WAKE_BEHIND_TURN, wakeOf } from "./run-wakes.js";
 import type { RunTrigger, Target } from "./triggers.js";
 import { DEFAULT_HARNESS } from "./harness.js";
 
-/** Why a trigger may not message a run with no cap (server.ts NO_CAP). */
+/** Why a trigger may not message a run with no cap (server.ts NO_CAP). A run's own wake may. */
 const NO_CAP = "The run has no spend cap: a trigger only messages a run with one, as every turn it drives is capped.";
 
 /** Why a trigger may not message a run on a harness recipe billed to its vendor's plan while not every key it runs on is
@@ -328,7 +328,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // A run whose computer has open egress takes its messages from a server token alone: with no launch hook a firing
         // is delivered as the trigger's own, which is none.
         if (!deps.hooked && (await openRunOf(target.run_id))) return [{ field: "target.run_id", reason: "not_allowed", message: OPEN_RUN_TRIGGER }];
-        return run.maxCostUsd === undefined ? [{ field: "target.run_id", reason: "not_allowed", message: NO_CAP }] : [];
+        return run.maxCostUsd === undefined && !wakeOf(target) ? [{ field: "target.run_id", reason: "not_allowed", message: NO_CAP }] : [];
       }
       const entry = await deps.getAgent(target.agent_id);
       if (!entry) return [{ field: "target.agent_id", reason: "not_found", message: `no agent ${target.agent_id}` }];
@@ -406,7 +406,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // Never an uncapped turn, nor an answer to a person's question, an approval or a budget pause: a run that waits on its
       // person is told nothing by a trigger (skipped, never queued behind the person). A conversation's event is the
       // exception for a question alone: the conversation is the run's person, so its event answers the question.
-      if (run.maxCostUsd === undefined) throw new ApiError("not_continuable", NO_CAP);
+      // A run's own wake goes by the run's own rule: under its cap when a person set one, with none when none did.
+      if (run.maxCostUsd === undefined && options?.wake === undefined) throw new ApiError("not_continuable", NO_CAP);
       const conversation = options?.conversation;
       if (run.waitsOnPerson && !(conversation !== undefined && run.awaitingAnswer && run.waitingApprovalId === undefined && !run.paused)) return { skipped: WAITS_ON_A_PERSON };
       // A host's delivery (`handed`) brings its own keys: they are checked in its seal (routes/run-launch-secrets.ts messageSeal), against

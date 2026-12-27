@@ -42301,8 +42301,7 @@
                                     "additionalProperties": false,
                                     "required": [
                                       "by",
-                                      "reason",
-                                      "until"
+                                      "reason"
                                     ],
                                     "properties": {
                                       "by": {
@@ -42315,7 +42314,7 @@
                                       "until": {
                                         "type": "string",
                                         "format": "date-time",
-                                        "description": "The last time it may wake the run."
+                                        "description": "The last time it may wake the run; absent when the run named none."
                                       }
                                     },
                                     "description": "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",
@@ -44767,8 +44766,7 @@
                               "additionalProperties": false,
                               "required": [
                                 "by",
-                                "reason",
-                                "until"
+                                "reason"
                               ],
                               "properties": {
                                 "by": {
@@ -44781,7 +44779,7 @@
                                 "until": {
                                   "type": "string",
                                   "format": "date-time",
-                                  "description": "The last time it may wake the run."
+                                  "description": "The last time it may wake the run; absent when the run named none."
                                 }
                               },
                               "description": "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",
@@ -46208,8 +46206,7 @@
                               "additionalProperties": false,
                               "required": [
                                 "by",
-                                "reason",
-                                "until"
+                                "reason"
                               ],
                               "properties": {
                                 "by": {
@@ -46222,7 +46219,7 @@
                                 "until": {
                                   "type": "string",
                                   "format": "date-time",
-                                  "description": "The last time it may wake the run."
+                                  "description": "The last time it may wake the run; absent when the run named none."
                                 }
                               },
                               "description": "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",
@@ -48656,8 +48653,7 @@
                               "additionalProperties": false,
                               "required": [
                                 "by",
-                                "reason",
-                                "until"
+                                "reason"
                               ],
                               "properties": {
                                 "by": {
@@ -48670,7 +48666,7 @@
                                 "until": {
                                   "type": "string",
                                   "format": "date-time",
-                                  "description": "The last time it may wake the run."
+                                  "description": "The last time it may wake the run; absent when the run named none."
                                 }
                               },
                               "description": "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",

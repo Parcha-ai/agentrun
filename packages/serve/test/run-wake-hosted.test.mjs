@@ -28,7 +28,7 @@ const TAKEN = answers(202, {});
 const keep = (retry_after_s) => answers(503, { code: "wake_not_yet", wake: "keep", retry_after_s });
 
 /** A server with wakes on and a launch hook, one run asleep on it, and `say`, what the host answers each hand with. */
-async function hosted(t, { wakes = true, ...more } = {}) {
+async function hosted(t, { wakes = true, cap = 1, ...more } = {}) {
   withEnv(t, wakes ? { AGENTRUN_RUN_WAKES: "1" } : {}, ["AGENTRUN_RUN_WAKES"]);
   await serverStoreOnTarget();
   const host = { say: TAKEN };
@@ -38,7 +38,7 @@ async function hosted(t, { wakes = true, ...more } = {}) {
   const options = { data, triggerClock: clock, launchHook: { url: hook.url, secret: mintSecret() }, ...more };
   let server = await serve(t, options);
   await made(server.api, "chat");
-  const began = await server.api("POST", "/agents/chat/runs", { input: { content: "Say hello." }, max_cost_usd: 1 });
+  const began = await server.api("POST", "/agents/chat/runs", { input: { content: "Say hello." }, ...(cap === null ? {} : { max_cost_usd: cap }) });
   assert.ok(began.status < 300, JSON.stringify(began.body));
   const run = began.body.run_id;
   await follow(server.api, run, ["completed"]);
@@ -49,7 +49,7 @@ async function hosted(t, { wakes = true, ...more } = {}) {
     /** A wake the run set, due at `due`; with `every_s`, again and again. */
     wake: async (id, { due = T + MINUTE, until: last = T + 30 * DAY, reason = NOTE, every_s } = {}) => {
       const source = every_s ? { kind: "schedule", every_s, start_at: iso(due) } : { kind: "schedule", at: iso(due) };
-      await server.store.triggers.create({ id, agentId: "chat", name: `wake ${id}`, enabled: true, source, nextAt: due, catchupWindowS: 3_600, target: { kind: "message_run", run_id: run, input: { content: "Wake." }, wake: { by: "run", reason, until: iso(last) } } });
+      await server.store.triggers.create({ id, agentId: "chat", name: `wake ${id}`, enabled: true, source, nextAt: due, catchupWindowS: 3_600, target: { kind: "message_run", run_id: run, input: { content: "Wake." }, wake: { by: "run", reason, ...(last === null ? {} : { until: iso(last) }) } } });
     },
     row: (id) => server.store.triggers.get(id),
     store: () => server.store,
@@ -124,8 +124,20 @@ test("the seconds a host names are bounded: none, zero, a negative one, a word a
   assert.equal(at.hook.got.length, 9);
 });
 
+test("a run with no cap and a wake with no last time: its host brings it to the run each time, months on too", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t, { cap: null });
+  await at.wake("w", { every_s: 45 * 86_400, until: null });
+  for (const n of [1, 2, 3]) {
+    await at.on(T + MINUTE + (n - 1) * 45 * DAY, n);
+    await atHost(at);
+    assert.equal((await at.deliver(at.hands()[n - 1])).status, 202);
+    assert.equal((await at.messages(n + 1)).length, n + 1);
+  }
+  assert.deepEqual([(await at.row("w")).enabled, (await at.row("w")).disabled], [true, null]);
+});
+
 for (const [what, { last, end }] of Object.entries({
-  "seven days after it came due": { last: T + 30 * DAY, end: T + MINUTE + 7 * DAY },
+  "seven days after it came due": { last: null, end: T + MINUTE + 7 * DAY },
   "a day past its own last time": { last: T + 2 * MINUTE, end: T + 2 * MINUTE + DAY },
 })) {
   test(`time wins over a host that says keep for ever: the wake is dropped ${what}, told once`, { timeout: 120_000 }, async (t) => {

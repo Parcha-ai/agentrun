@@ -5412,7 +5412,7 @@ A trigger's target may also be `{kind: "message_run", run_id, input: {content}}`
 each firing sends its input to that run as a message, under the run's own cap. A firing to a run that has already
 ended when it is read is `failed` (`not_continuable`, for a completed run "This run is finished. Start a new run of the agent."): this server's
 own firing doesn't open it again. The run must have a cap (`422` on `target.run_id` otherwise, and a firing to a run
-that has none fails), and a firing never answers a run that waits on its person (a question, an approval, its cap): it
+that has none fails; a run's own wake needs none), and a firing never answers a run that waits on its person (a question, an approval, its cap): it
 is `skipped`, "The run is waiting on a person.", and the run still waits. The firing's key is the message's id in the
 run's store, which takes one message per id; a firing driven again after a restart first looks for it there, so it
 sends the message once. A firing to a run that is working waits for it (tried every
@@ -5429,14 +5429,17 @@ agent the tool `wake`; the run then calls it itself, on every harness:
 ```
 
 While it sleeps, the run reads `completed`, with `wake: {trigger_id, why, at}` beside it, and makes no model call. The
-console shows it as Sleeping, with why and until when, and a person can remove the wake there. Each wake is a turn under
-the run's own spend cap; a run with no cap can set none.
+console shows it as Sleeping, with why and until when, and a person can remove the wake there. Each wake is a turn of
+the run: a spend cap a person set on it holds over all of them, and pauses the run when it is reached. A run with no cap
+can wake itself too.
 
 A wake that came due and opened no turn stands on the run as `wake_missed: {at, reason}`, until the run goes on. `reason`
 is a sentence, or the code the launch hook's host refused it with. One a person removed or turned off is not missed.
 
 **Other wakes.** `at` for a date-time, `every_s` or `cron` for again and again, `pull_request` for a review, a failed
-check, the merge or the close of a pull request. A run has at most 5 wakes, each 60 s to 30 days away.
+check, the merge or the close of a pull request. A wake is 60 s away or more. One that repeats goes on until `until`, when
+the run names it, or until the run or a person removes it. A run has at most 10 wakes at once, since those due together
+are one message of 20,000 characters at most.
 
 **What ends a wake.** Stopping, cancelling, archiving or deleting the run. After a person removes one, the run sets none
 like it until a person writes to it again.
