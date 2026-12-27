@@ -235,7 +235,8 @@ test("Mode 1: a file of the clone's the workspace already holds is compared in b
   assert.equal(localFolderOf(workspace), folder, "still the local Workspace: Mode 1");
   const made = await cloneAgentRepo({ workspace, repo: "acme/private", ...gh.access });
   assert.equal(made.cloned, true, made.note);
-  assert.deepEqual(ranges, [["main.txt", 0, "base 1\n".length]], "read in a bounded range, never whole");
+  const range = ["main.txt", 0, "base 1\n".length];
+  assert.deepEqual(ranges, [range, range], "read in a bounded range, never whole: at the first look, and where the clone's own is not made");
   assert.equal(git(folder, "status", "--porcelain", "--untracked-files=no"), "", "the work tree is the branch's");
 });
 

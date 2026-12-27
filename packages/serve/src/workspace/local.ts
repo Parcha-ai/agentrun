@@ -378,7 +378,8 @@ class LocalWorkspace implements Workspace {
     }, { make: true });
   }
 
-  async writeNew(path: string, data: Uint8Array | string): Promise<boolean> {
+  /** Workspace.writeNew; `executable` as write's. */
+  async writeNew(path: string, data: Uint8Array | string, options: { readonly executable?: boolean } = {}): Promise<boolean> {
     const bytes = bytesOf(data);
     const segments = LocalWorkspace.#below(path, "a file");
     const name = segments.at(-1)!;
@@ -390,6 +391,10 @@ class LocalWorkspace implements Workspace {
         const handle = await dir.open(temp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0o666);
         let made = false;
         try {
+          if (options.executable) {
+            const mode = (await handle.stat()).mode & 0o777;
+            await handle.chmod(mode | ((mode & 0o444) >> 2));
+          }
           await handle.writeFile(bytes);
           await handle.sync();
           await handle.close();
@@ -732,6 +737,10 @@ export async function removeFolderHeld(folder: string): Promise<void> {
 /** `work`'s write with LocalWorkspace's `executable` option, where `work` is a LocalWorkspace; undefined for any other. */
 export const localWriter = (work: Workspace): ((path: string, data: Uint8Array | string, options?: { readonly executable?: boolean }) => Promise<void>) | undefined =>
   work instanceof LocalWorkspace ? (path, data, options) => work.write(path, data, options) : undefined;
+
+/** `work`'s writeNew with the same option, where `work` is a LocalWorkspace; undefined for any other. */
+export const localMaker = (work: Workspace): ((path: string, data: Uint8Array | string, options?: { readonly executable?: boolean }) => Promise<boolean>) | undefined =>
+  work instanceof LocalWorkspace ? (path, data, options) => work.writeNew(path, data, options) : undefined;
 
 /** `work` as a Workspace: a folder of this machine, by its path, becomes its LocalWorkspace. For the callers that still
  *  hand a run's folder by its path (the run's start and its process), until they hand the run's Workspace. */

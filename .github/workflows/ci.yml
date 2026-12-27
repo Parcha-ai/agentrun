@@ -1394,6 +1394,10 @@ jobs:
         run: |
           AGENTRUN_TEST_RESULTS="$RUNNER_TEMP/test-results/workspace-local" node scripts/test-run.mjs --test-timeout=240000 --test-name-pattern="^local, resolving paths" test/workspace-local.test.mjs
           AGENTRUN_TEST_RESULTS="$RUNNER_TEMP/test-results/beneath-flags" node scripts/test-run.mjs test/beneath-flags.test.mjs
+      - name: A repository cloned into a folder of this machine
+        # The clone's script with the Mac's own cp and git (agent-repo.ts).
+        working-directory: packages/serve
+        run: AGENTRUN_TEST_RESULTS="$RUNNER_TEMP/test-results/clone-local" node scripts/test-run.mjs --test-timeout=240000 --test-name-pattern="^clone into a folder of this machine" test/checkout-confirmed.test.mjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:
