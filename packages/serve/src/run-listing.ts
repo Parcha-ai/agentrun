@@ -23,6 +23,7 @@
 // longer than LISTING_KEPT_MS (Lister.recent): however often lists are read, one run at work is built no more often.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, createHmac } from "node:crypto";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type Definition, settingOfDefinition } from "./computer-setting.js";
 import { heldWait } from "./held-waits.js";
 import { harnessTable } from "./harness-table.js";
@@ -30,6 +31,10 @@ import { runKeyOf } from "./key-refusal.js";
 import { MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
 import type { ItemStatus } from "./learning.js";
 import { runCutValues } from "./run-cut.js";
+import { COMPUTER_HANDOVER_KIND } from "./computer-commands.js";
+import { newestRootEntryId, rootEntriesSince } from "./runner/journal-reader.js";
+import { KINDS } from "./runner/journal-kinds.js";
+import { LIGHT_JOURNAL } from "./store-reads/journal.js";
 import type { RunListing, RunRow, Store } from "./store/store.js";
 import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
 import { builtOfNow, LISTING_RETRY_MS, listingOverStore, liveOf, type ViewDeps } from "./store-view.js";
@@ -48,6 +53,10 @@ export async function listingKeepOf(store: Store, run: RunRow, deps: ViewDeps): 
   const passing = new Set(deps.passingSecrets?.());
   return createHash("sha256").update(JSON.stringify([...new Set(cut.values)].filter((value) => !passing.has(value)).sort())).digest("hex");
 }
+
+/** What a run writes to its journal when its status may change while its row still reads running: its job's end, kept before
+ *  its look-back; an ask of its person and its answer; a park at its cap, and a raise; a pause. */
+const STATUS_KINDS: ReadonlySet<string> = new Set([KINDS.jobEnd, KINDS.end, KINDS.ask, KINDS.answer, KINDS.personAsked, KINDS.handover, COMPUTER_HANDOVER_KIND, KINDS.budget, KINDS.raise, KINDS.pause, KINDS.pausePending, KINDS.resume]);
 
 /** Most rows one read of a pass reads. */
 const PASS_ROWS = 32;
@@ -136,7 +145,7 @@ export interface Lister {
   /** The last build of run `row`, a run at work, when a list may still show it: built here less than its rebuild time ago
    *  (LISTING_MIN_MS, or four times its build; at most LISTING_KEPT_MS), and nothing but its work moved since. A build under
    *  way is waited for. Undefined, so the list builds it now, when a runner does not hold it (it ended, stopped, failed or
-   *  parked), when it waits on its person (its row's summary: heldWait), when a stop or a cancel is asked, when any secret
+   *  parked), when it waits on its person (its row's summary: heldWait), when its journal says its job ended or asks its person, when a stop or a cancel is asked, when any secret
    *  it is cut of changed, and for a run `keepOf` keeps none of. */
   recent(row: RunRow, deps: ViewDeps): Promise<RunListing | undefined>;
   /** Resolves once a pass finds nothing it may build now: every run's listing is current, but for a held run built within
@@ -182,8 +191,9 @@ export function createLister(
   let closing = false;
   let timer: NodeJS.Timeout | undefined;
   let pass: Promise<number> = Promise.resolve(0);
-  /** A held run's last build: when, how long it took, and what a list may show of it (`keep`: options.keepOf, read before it). */
-  const built = new Map<string, { at: number; ms: number; listing: RunListing; keep: string | undefined }>();
+  /** A held run's last build: when, how long it took, and what a list may show of it (`keep`: options.keepOf, and `tip`: its
+   *  root's newest entry, both read before it). */
+  const built = new Map<string, { at: number; ms: number; listing: RunListing; keep: string | undefined; tip: number }>();
   /** The least time between two builds of a held run whose last one took `ms`. */
   const restOf = (ms: number): number => Math.max(minMs, 4 * ms);
   /** The agents with a run whose learning holds items for the owner's OK, with their folder's statuses as last read (for an
@@ -251,16 +261,18 @@ export function createLister(
   /** One build, and its time noted for the next (built): a list's counts as a pass's does. */
   async function buildTimed(id: string, mark: number, deps: ViewDeps): Promise<Built> {
     // Read before the build, so a value saved while it builds reads as a change.
-    const { held, keep } = await loopDoing.around(`listing ${id}`, async () => {
+    const { held, keep, tip } = await loopDoing.around(`listing ${id}`, async () => {
       const row = await store.runs.get(id);
-      if (!row || !liveOf(row, now())) return { held: false, keep: undefined };
-      return { held: true, keep: await options.keepOf?.(row, deps).catch(() => undefined) };
+      const held = row !== undefined && liveOf(row, now());
+      if (!held || !options.keepOf) return { held, keep: undefined, tip: 0 };
+      const tip = await newestRootEntryId(store.readJournal(id, LIGHT_JOURNAL), BACKGROUND_CONTEXT).catch(() => undefined);
+      return { held, keep: tip === undefined ? undefined : await options.keepOf(row, deps).catch(() => undefined), tip: tip ?? 0 };
     });
     const start = now();
     const result = await buildOnce(id, mark, deps);
     built.delete(id);
     if (held && result.listing) {
-      built.set(id, { at: now(), ms: now() - start, listing: result.listing, keep });
+      built.set(id, { at: now(), ms: now() - start, listing: result.listing, keep, tip });
       if (built.size > KEPT_RUNS) built.delete(built.keys().next().value!);
     }
     return result;
@@ -277,6 +289,9 @@ export function createLister(
     // A person's stop or cancel shows from its request on, before the runner takes it.
     const commands = await store.commands(row.id, 0);
     if (commands.some((command) => command.refused === null && (command.kind === "cancel" || (command.kind === "stop" && command.takenAt === null)))) return undefined;
+    // Its status can change in its journal alone (STATUS_KINDS). More written since than one page is built again.
+    const since = await rootEntriesSince(store.readJournal(row.id, LIGHT_JOURNAL), last.tip, BACKGROUND_CONTEXT).catch(() => undefined);
+    if (!since || since.some((entry) => STATUS_KINDS.has(entry.kind))) return undefined;
     return (await options.keepOf(row, deps).catch(() => undefined)) === last.keep ? last.listing : undefined;
   }
 

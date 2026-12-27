@@ -8,7 +8,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { runListRoutes } from "../dist/routes/run-list.js";
 import { createLister, LISTING_KEPT_MS, LISTING_MIN_MS, listingKeepOf } from "../dist/run-listing.js";
-import { ASK_PERSON_WAITING, HANDOVER_WAITING } from "../dist/runner/journal-kinds.js";
+import { ASK_PERSON_WAITING, HANDOVER_WAITING, KINDS } from "../dist/runner/journal-kinds.js";
 import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
 
 const ORIGIN = "http://127.0.0.1:7340";
@@ -42,6 +42,8 @@ async function lists(t) {
 }
 
 const say = async ({ journal }, text = "And then?") => commitWrites(journal, [{ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: "pi.user", model: [{ role: "user", content: [{ type: "text", text }], timestamp: 0 }] } }], BACKGROUND_CONTEXT);
+
+const write = async ({ journal }, kind, data) => commitWrites(journal, [{ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind, data } }], BACKGROUND_CONTEXT);
 
 /** A run a runner holds and works on. */
 async function working(store, id, { agentId = "agent-1", revisionId = "rev-1", startedAt } = {}) {
@@ -134,6 +136,27 @@ test("a run that waits on its person, parked or in its claim, or whose stop is a
     assert.deepEqual((await page()).built, [id], id);
     await store.runs.update(run.claim, { state: "ended", summary: null }).catch(() => {});
     await page();
+  }
+});
+
+test("a run whose job ended while it still learns is built at once: completed, and gone from the runs at work", async (t) => {
+  const { store, page } = await lists(t);
+  const run = await working(store, "run-1");
+  assert.deepEqual((await page()).built, ["run-1"]);
+  await write(run, KINDS.jobEnd, { end: { state: "ended", summary: "Done." }, endedAt: T0 });
+  assert.equal((await store.runs.get("run-1")).state, "running", "its row does not say so");
+  assert.deepEqual((await page("status=completed")).ids, ["run-1"]);
+  assert.deepEqual((await page("status=working")).ids, []);
+  assert.equal((await page()).runs[0].status, "completed");
+});
+
+test("a run whose journal says its status may have changed is built at once, whatever its row says", async (t) => {
+  const { store, page } = await lists(t);
+  for (const kind of [KINDS.ask, KINDS.answer, KINDS.personAsked, KINDS.handover, KINDS.budget, KINDS.raise, KINDS.pause, KINDS.resume, "computer.handover"]) {
+    const run = await working(store, kind);
+    await page();
+    await write(run, kind, { callId: "call-1", id: "ask-1", tool: "shell", args: {}, pending: { kind: "budget", cap_usd: 1 }, words: "At its cap." });
+    assert.ok((await page()).built.includes(kind), kind);
   }
 });
 
