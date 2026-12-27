@@ -30,7 +30,7 @@ import { type EntryLike, isMessageRow, isPersonShellRow, rootAnswerRow, type Tim
 import { shownMessage } from "../timeline/timeline.js";
 import type { McpPin } from "../mcp-gateway.js";
 import type { AgentLearning } from "../learn/rows.js";
-import { type CorrectionJudge, correctionRefused, learningCommit, type LearningChange, type LearningCommitResult } from "../learn/commit.js";
+import { type CorrectionJudge, correctionRefused, learningCommit, type LearningChange, type LearningCommitResult, purgedSinceRead } from "../learn/commit.js";
 import { type LearningJudge, learningJudgeOf, type LearningQuestion, type ServedCheck, servedCheckOf } from "../learning-judge.js";
 import { CAPS, type Change, checkDraft, correctionLine, problemWords, type Problem, unstorable } from "../learn/index.js";
 import { repickSiteOf } from "../learn/check.js";
@@ -203,6 +203,8 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
       }
       return runnerSecrets(env, [...(deps.handed ?? []), ...stored, ...pointers.refs.filter((ref) => ref.length >= MIN_SECRET)]);
     },
+    // The merge's own question, over the saves `commit` below gives it.
+    purgedSinceRead: ({ runId, agentId, round: at, base }) => purgedSinceRead(learningOf(deps.store, agentId), { runId, round: at, seed, ...(mustHold ? { mustHold } : {}), ...(base ? { bases: [base] } : {}) }),
     // A draft is checked against the seed the run was laid from (its conflict base: the merge refuses a file main changed
     // since); a workflow the compile turn revised from main's text (`revised`) against the commit its first ask read it
     // at (kept with that ask, so a restart that replays its answer never reads main again).

@@ -30,12 +30,12 @@ const REVISE = { mode: "revise", workflow: "answer", current: FLOW, held: HELD, 
 const DRAFT = { name: "answer", files: [{ path: "workflows/answer/workflow.json", text: FLOW }, { path: "workflows/answer/README.md", text: "---\nname: answer\ndescription: d\n---\n" }] };
 
 /** A hook over fake deps. `answers`: what each compile ask resolves with, in turn (a further ask fails the test). */
-function hookWith({ facts = {}, answers = [{ ended: true, answer: BLOCK }], words = [], refused = [], compile, checks, commit, nothingNew, refuse, round } = {}) {
-  const calls = { asked: [], checked: [], committed: [], failed: [], refusedAsked: [], logged: [] };
+function hookWith({ facts = {}, answers = [{ ended: true, answer: BLOCK }], words = [], refused = [], compile, checks, commit, nothingNew, refuse, round, purged, factsOf } = {}) {
+  const calls = { asked: [], checked: [], committed: [], failed: [], refusedAsked: [], logged: [], purgeAsked: [] };
   const checkQueue = [...(checks ?? [])];
   const deps = {
     log: (line) => void calls.logged.push(line),
-    facts: async () => ({ learns: true, costUsd: 0.01, ...facts }),
+    facts: async () => ({ learns: true, costUsd: 0.01, ...(factsOf ? factsOf() : facts) }),
     feedback: async () => words,
     correctionRefused: async (input) => (calls.refusedAsked.push(input), refused),
     ...(compile !== undefined ? { compileFacts: async (input) => (typeof compile === "function" ? compile(input) : compile) } : {}),
@@ -46,6 +46,7 @@ function hookWith({ facts = {}, answers = [{ ended: true, answer: BLOCK }], word
     },
     commit: async (input) => (calls.committed.push(input), commit ? commit(input) : { ok: true, commit: "c1" }),
     ...(nothingNew ? { nothingNew } : {}),
+    ...(purged ? { purgedSinceRead: async (input) => (calls.purgeAsked.push(input), purged()) } : {}),
     ...(refuse ? { refuse } : {}),
     ...(round ? { round } : {}),
     now: () => AT,
@@ -285,6 +286,46 @@ test("a merge that could not be written drops the learning: unavailable as faile
   const purged = hookWith({ compile: NEW, words: ["Keep it short."], commit: () => ({ ok: false, reason: "purged", problems: [] }) });
   const three = kept(await purged.hook(purged.input()));
   assert.deepEqual([three.state, three.reason, three.detail], ["dropped", "purged_since_seed", said.purgedSinceSeed]);
+});
+
+test("a purge since the run's seed ends its learning before its compile turn: nothing is asked or written, in the merge's own words, and the turn that did not run cost 0", async () => {
+  for (const [compile, base] of [[NEW, undefined], [REVISE, "base-1"]]) {
+    const { hook, input, calls } = hookWith({ compile, words: ["Keep it short."], purged: () => true });
+    const end = kept(await hook(input()));
+    assert.deepEqual([calls.asked.length, calls.checked.length, calls.committed.length, calls.failed.length], [0, 0, 0, 0], `${compile.mode}: nothing asked, checked or written`);
+    assert.deepEqual([end.state, end.reason, end.detail], ["dropped", "purged_since_seed", said.purgedSinceSeed]);
+    assert.deepEqual([end.answered_at, end.job_cost_usd, end.look_back_usd], [ANSWERED.answered_at, 0.01, 0]);
+    assert.equal(end.compiled, undefined, "no turn, no record of one");
+    assert.equal(end.compile.outcome, "errored");
+    assert.deepEqual(runCostOf(0.01, end), { cost_usd: 0.01, learning_usd: 0, total_usd: 0.01 });
+    assert.deepEqual(calls.purgeAsked, [{ runId: "run-1", agentId: "agent-1", round: 1, ...(base ? { base } : {}) }]);
+  }
+});
+
+test("a job whose last request is still out as a purge ends its learning is waited for, so its cost is known and the compile turn's is 0", async () => {
+  let reads = 0;
+  const { hook, input, calls } = hookWith({ compile: NEW, purged: () => true, factsOf: () => (++reads < 3 ? { costUsd: null, open: 1 } : { costUsd: 0.02, open: 0 }) });
+  const end = kept(await hook(input()));
+  assert.deepEqual([end.reason, end.job_cost_usd, end.look_back_usd, calls.asked.length], ["purged_since_seed", 0.02, 0, 0]);
+});
+
+test("with no purge since the run's seed, or when the store can't say, the compile turn is asked and its draft merged", async () => {
+  for (const purged of [() => false, () => { throw new Error("the store is away"); }]) {
+    const { hook, input, calls } = hookWith({ compile: NEW, purged });
+    const end = kept(await hook(input()));
+    assert.equal(calls.purgeAsked.length, 1, "asked before the turn");
+    assert.deepEqual([calls.asked.length, calls.committed.length, end.state, end.compile.outcome], [1, 1, "merged", "kept"]);
+  }
+});
+
+test("a purge is asked about only before a compile turn's first request: not when none is due, whose correction merges alone, nor on a turn an earlier claim began", async () => {
+  const none = hookWith({ words: ["Keep it short."], purged: () => true });
+  const alone = kept(await none.hook(none.input()));
+  assert.deepEqual([none.calls.purgeAsked, alone.state, alone.corrections], [[], "merged", 1]);
+  const begun = hookWith({ compile: NEW, purged: () => true, commit: () => ({ ok: false, reason: "purged", problems: [] }) });
+  const end = kept(await begun.hook({ ...begun.input(), keptOf: () => ({ answered_at: ANSWERED.answered_at, job_cost_usd: 0.002 }) }));
+  assert.deepEqual([begun.calls.purgeAsked, begun.calls.asked.length, end.reason, end.look_back_usd], [[], 1, "purged_since_seed", 0.008]);
+  assert.equal(end.compiled.workflow, "answer", "the turn that ran keeps its record");
 });
 
 test("every string the step keeps is cut of what the run must never learn", async () => {
