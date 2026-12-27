@@ -1387,6 +1387,11 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           rt.ownLook();
           if (!rt.ownWay) await new Promise((resolve) => setTimeout(resolve, OWN_WATCH_MS));
         }
+        // One that ended since it answered has no process left to find: it is told as every other early end is.
+        if (!rt.ownWay && !tripped)
+          await ask("initialize", async () => {
+            if (!live.alive() || live.connection.signal.aborted) throw new Error("it ended once it had answered");
+          });
         if (!rt.ownWay && !tripped) trip(rt, `${recipe.label ?? recipe.id}'s own process is not one its launch can name (its command runs another program), so the processes it starts cannot be told from it`, { pid: live.pid });
         if (tripped) throw new Error(tripped);
       }
