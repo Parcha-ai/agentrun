@@ -26,7 +26,11 @@ export function wakeRegistration(): ToolRegistration {
         every_s: { type: "integer", description: "With set: every this many seconds, first that long from now." },
         cron: { type: "string", description: "With set: five cron fields, minute hour day-of-month month day-of-week." },
         timezone: { type: "string", description: "With cron: the IANA zone it is read in. Default UTC." },
-        until: { type: "string", description: "With every_s or cron: the last time it may come, an ISO date-time with an offset." },
+        pull_request: {
+          type: "object", additionalProperties: false, required: ["repository", "number"], description: "With set: when something happens on your pull request.",
+          properties: { repository: { type: "string", description: "owner/name" }, number: { type: "integer" } },
+        },
+        until: { type: "string", description: "With every_s, cron or pull_request: the last time it may come, an ISO date-time with an offset." },
         id: { type: "string", description: "With remove: the wake's id." },
       },
     } as unknown as TSchema,

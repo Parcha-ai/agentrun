@@ -44,7 +44,7 @@ import { RUN_DELETED } from "./store/trigger-firings.js";
 import { type Handed, handToHost, HookFailed, type HookFiring, type HookMessage, LAUNCH_HOOK_LATE_START_MS, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
 import { API_ONLY_ENV } from "./env-switch.js";
 import { MAX_EVERY_S } from "./trigger-schedule.js";
-import { OFF_BY_PERSON, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_LOOK_MS, WAKE_REMOVED, WAKE_RESTS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, wakeToldWith } from "./run-wakes.js";
+import { OFF_BY_PERSON, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_LOOK_MS, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, wakeToldWith } from "./run-wakes.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { GivenSecret } from "./trigger-signatures.js";
 import { ID, IDEMPOTENCY_TTL_S, isObject, type Json, unknownFields } from "./validate.js";
@@ -832,6 +832,7 @@ export class Triggers {
     const by = trigger.source.kind;
     const key = firingKey(by, id, eventId);
     const now = this.clock.now();
+    if (wakeOf(trigger.target)) return this.receiveWake(trigger, key, payload, attrs);
     const talk = conversation && this.adapter(trigger.source).conversation?.(trigger.source) ? conversation : undefined;
     const kept = talk ? { ...attrs, conversation: talk.key, ...(talk.opens ? {} : { opens: "false" }) } : attrs;
     const firing = { key, by, nominalAt: Math.floor(now / 1000) * 1000, ...(kept && Object.keys(kept).length ? { attrs: kept } : {}) };
@@ -854,6 +855,29 @@ export class Triggers {
       const reaches = read?.state === "open" ? read.row!.runId : null;
       return { created: recorded.created, firing: talk ? { ...view, conversation: talk.key, run_id: view.run_id ?? reaches } : view, ...(settled ? { settled } : {}) };
     }
+  }
+
+  /** receive, for a wake that waits for a pull request (wake-pull-request.ts): kept due for WAKE_SETTLE_MS, told with what
+   *  else comes by then. A push (`moved`) wakes nobody: a check of an older commit not told yet is dropped with it. A
+   *  closed pull request is the wake's last event. */
+  private async receiveWake(trigger: Trigger, key: string, payload: string, attrs: Record<string, string> = {}): Promise<{ created: boolean; firing: ReturnType<typeof firingView> | { ok: "duplicate" }; settled?: boolean }> {
+    const { id } = trigger;
+    const now = this.clock.now();
+    const { moved, closed } = attrs;
+    const recorded = await this.record(trigger, { key, by: trigger.source.kind, nominalAt: Math.floor(now / 1000) * 1000, attrs, ...(moved ? { status: "ignored" as const, shown: false } : { status: "due" as const, payload: cut(payload) }) }, { room: !moved });
+    if (moved) {
+      for (const firing of await this.store.triggers.pending()) {
+        const head = (firing.attrs as { head?: unknown } | null)?.head;
+        if (firing.triggerId === id && firing.status === "due" && head !== undefined && head !== moved) await this.store.triggers.settle(id, firing.key, { status: "skipped", reason: WAKE_MOVED });
+      }
+      return recorded.created ? { created: true, firing: firingView(recorded.firing), settled: true } : { created: false, firing: { ok: "duplicate" } };
+    }
+    if (recorded.created) {
+      await this.store.triggers.settle(id, key, { retryAt: now + WAKE_SETTLE_MS });
+      if (closed) await this.store.triggers.update(id, { enabled: false, nextAt: null });
+      await this.arm();
+    } else if (recorded.firing.status === "ignored") return { created: false, firing: { ok: "duplicate" } };
+    return { created: recorded.created, firing: firingView(recorded.firing) };
   }
 
   /** Conversation `key` of trigger `triggerId` as the store holds it now: its row, its run's status (an open row's) and
@@ -1673,7 +1697,8 @@ export class Triggers {
     if (this.deps.launchHook) return this.handMessage(rows.get(own.triggerId)!, own, runId, null, this.deps.launchHook);
     const told = [...rows.values()].flatMap((row) => {
       const mine = due.filter((f) => f.triggerId === row.id);
-      return mine.length ? [{ id: row.id, source: row.source.kind, reason: wakeOf(row.target)!.reason, times: mine.map((f) => second(f.nominalAt)) }] : [];
+      const news = mine.flatMap((f) => (f.payload === null ? [] : [f.payload]));
+      return mine.length ? [{ id: row.id, source: row.source.kind, reason: wakeOf(row.target)!.reason, times: mine.map((f) => second(f.nominalAt)), news }] : [];
     });
     const input = wakeInput(told);
     const others = due.slice(1);
@@ -2556,7 +2581,7 @@ export class Triggers {
   /** The run's input (firedInput). `reply`: a later event of a conversation, a message to its run. */
   private inputOf(trigger: Trigger, firing: Pick<FiringRow, "by" | "nominalAt" | "payload"> & { attrs?: unknown }, reply = false): Json {
     const wake = wakeOf(trigger.target);
-    if (wake) return wakeInput([{ id: trigger.id, source: trigger.source.kind, reason: wake.reason, times: [second(firing.nominalAt)] }]);
+    if (wake) return wakeInput([{ id: trigger.id, source: trigger.source.kind, reason: wake.reason, times: [second(firing.nominalAt)], news: firing.payload === null ? [] : [firing.payload] }]);
     return firedInput(this.adapters, trigger, firing, reply);
   }
 }

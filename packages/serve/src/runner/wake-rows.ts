@@ -13,13 +13,15 @@ import type { Source } from "../trigger-adapter.js";
 import { schedule } from "../trigger-schedule.js";
 import type { Json } from "../validate.js";
 import { WAKE_TOOL } from "../wake-names.js";
+import { pullSource, watchedPull } from "../wake-pull-request.js";
+import { GITHUB_FIELDS, GITHUB_SCOPE } from "../github.js";
 
 const DAY_MS = 86_400_000;
 const TIMES = ["in_s", "at", "every_s", "cron"] as const;
-const FIELDS: Readonly<Record<string, readonly string[]>> = { set: ["action", "reason", ...TIMES, "timezone", "until"], list: ["action"], remove: ["action", "id"] };
+const FIELDS: Readonly<Record<string, readonly string[]>> = { set: ["action", "reason", ...TIMES, "pull_request", "timezone", "until"], list: ["action"], remove: ["action", "id"] };
 
 export type WakeRun = { readonly runId: string; readonly agentId: string; /** The run has a spend cap. */ readonly capped: boolean };
-type Rows = { readonly triggers: Pick<Store["triggers"], "list" | "create" | "remove" | "pending" | "get">; readonly commands: Store["commands"] };
+type Rows = { readonly triggers: Pick<Store["triggers"], "list" | "create" | "remove" | "pending" | "get">; readonly runs: Pick<Store["runs"], "workspace">; readonly triggerSettings: Pick<Store["triggerSettings"], "get">; readonly commands: Store["commands"] };
 
 const refuse = (words: string): ToolExecutionResult => forModel(`${WAKE_TOOL}: ${words}`, { isError: true });
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -88,17 +90,30 @@ export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, u
   const reason = typeof args.reason === "string" ? args.reason.trim() : "";
   if (!reason || reason.length > WAKE_REASON_MAX) return refuse(`reason is your note to yourself, 1 to ${WAKE_REASON_MAX} characters.`);
   const given = TIMES.filter((field) => args[field] !== undefined && args[field] !== null);
-  if (given.length !== 1) return refuse("give exactly one of in_s, at, every_s and cron.");
+  const pull = args.pull_request == null ? undefined : watchedPull(args.pull_request);
+  if (args.pull_request != null && !pull) return refuse('pull_request is { repository: "owner/name", number }.');
+  if (given.length + (pull ? 1 : 0) !== 1) return refuse("give exactly one of in_s, at, every_s, cron and pull_request.");
   if (args.timezone != null && given[0] !== "cron") return refuse("timezone goes with cron.");
-  const repeats = given[0] === "every_s" || given[0] === "cron";
-  if (args.until != null && !repeats) return refuse("until goes with every_s or cron.");
+  const repeats = pull !== undefined || given[0] === "every_s" || given[0] === "cron";
+  if (args.until != null && !repeats) return refuse("until goes with every_s, cron or pull_request.");
   const latest = now + WAKE_DAYS_MAX * DAY_MS;
   const until = args.until == null ? latest : instant(args.until);
   if (until === undefined) return refuse("until is an ISO date-time with an offset.");
   if (until > latest) return refuse(`until is at most ${WAKE_DAYS_MAX} days from now: ${iso(latest)}.`);
-  const when = timed(args, now, until);
-  if ("refused" in when) return refuse(when.refused);
-  const { source, next } = when;
+  let source: Source;
+  let next: number | null = null;
+  if (pull) {
+    if (live.some((row) => JSON.stringify((row.source as Source).pull_request).toLowerCase() === JSON.stringify(pull).toLowerCase())) return refuse("you have a wake for this pull request already: list shows it.");
+    // An event is matched to a pull request by its repository's name alone, so a run of one workspace among several would
+    // hear of any repository the server's App is installed on.
+    if ((await store.runs.workspace(run.runId)) != null) return refuse("on this server a run can't wait for a pull request: set a time and look at it then.");
+    if (!(await store.triggerSettings.get("github", GITHUB_SCOPE)).some((row) => row.field === GITHUB_FIELDS.webhookSecret)) return refuse("this server has no GitHub App connected, so it hears of no pull request: set a time and look at it then.");
+    source = pullSource(pull);
+  } else {
+    const when = timed(args, now, until);
+    if ("refused" in when) return refuse(when.refused);
+    ({ source, next } = when);
+  }
   if (live.length >= WAKES_MAX) return refuse(`you have ${WAKES_MAX} wakes set, the most there can be: remove one first.`);
   // What a person took away stays away until that person writes to the run again.
   const taken = Math.max(-1, ...all.filter((row) => (offReason(row.disabled) === REMOVED_BY_PERSON || offReason(row.disabled) === OFF_BY_PERSON) && (row.source as Source).kind === source.kind).map((row) => Date.parse((row.disabled as { at: string }).at)));

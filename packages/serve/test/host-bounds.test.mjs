@@ -45,6 +45,7 @@ import { emailRegistrations } from "../dist/email/tools.js";
 import { WAKE_REASON_MAX, WAKES_MAX, wakeTarget } from "../dist/run-wakes.js";
 import { wakeCall } from "../dist/runner/wake-rows.js";
 import { wakeRegistration } from "../dist/wake-tool.js";
+import { pullSource } from "../dist/wake-pull-request.js";
 import { calendarError, calendarRegistrations, calendarText } from "../dist/calendar/tools.js";
 const PRIVATE_HOST = "10.0.0.1"; // key-gate: denylist an address the guard must refuse
 
@@ -125,9 +126,9 @@ test("every host tool's largest result is within the host's result bound, which 
   const widestCalendar = JSON.parse(calendars[0]);
   assert.ok(widestCalendar.truncated === true && widestCalendar.events.length > 0 && widestCalendar.events.length < 200, "the events that do not fit are dropped from the end, and the answer says truncated");
   keep("calendar_events", ...calendars);
-  // wake: the most wakes a run has, each with the longest reason.
+  // wake: the most wakes a run has, each with the longest reason and the longest repository's name.
   const wakes = await Promise.all(fills.map(async (fill) => {
-    const rows = Array.from({ length: WAKES_MAX }, (_, i) => ({ id: `trg_${String(i).repeat(24)}`, enabled: true, disabled: null, nextAt: null, source: { kind: "schedule", cron: "59 23 31 12 6", timezone: "America/Argentina/ComodRivadavia" }, target: wakeTarget("run-1", { by: "run", reason: fill.repeat(WAKE_REASON_MAX).slice(0, WAKE_REASON_MAX), until: "2099-12-31T23:59:59.999Z" }) }));
+    const rows = Array.from({ length: WAKES_MAX }, (_, i) => ({ id: `trg_${String(i).repeat(24)}`, enabled: true, disabled: null, nextAt: null, source: pullSource({ repository: `${"o".repeat(39)}/${"r".repeat(100)}`, number: Number.MAX_SAFE_INTEGER }), target: wakeTarget("run-1", { by: "run", reason: fill.repeat(WAKE_REASON_MAX).slice(0, WAKE_REASON_MAX), until: "2099-12-31T23:59:59.999Z" }) }));
     return (await wakeCall({ triggers: { list: async () => rows, pending: async () => [] } }, { runId: "run-1", agentId: "a", capped: true }, { action: "list" }, "call-1", 0)).output[0].text;
   }));
   keep("wake", ...wakes);

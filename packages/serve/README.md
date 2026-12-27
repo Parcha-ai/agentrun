@@ -5393,19 +5393,29 @@ Off by default. On, two things change:
 
 ```json
 { "action": "set", "reason": "Look whether the export is done.", "in_s": 3600 }
+{ "action": "set", "reason": "Mend what the review asks.", "pull_request": { "repository": "acme/widgets", "number": 12 } }
 ```
 
-A wake comes once (`in_s`, `at`) or again and again (`every_s`, `cron` with `timezone`), then until `until`. A run has at most 5 wakes at once, each 60 s or more away and none more than 30
+A wake comes once (`in_s`, `at`), again and again (`every_s`, `cron` with `timezone`), or when something happens on a
+pull request. `until` ends the last two. A run has at most 5 wakes at once, each 60 s or more away and none more than 30
 days ahead. `list` shows its own and `remove` takes one back.
 
-- **What the run reads** is a sentence of the server's. Its own reason stands in a block marked
+- **What the run reads** is a sentence of the server's. Its own reason and what an event names stand in a block marked
   untrusted, so words it copied from elsewhere never come back to it as a person's. Wakes due together are one message.
 - **What a person sees.** A completed run that will wake has `wake: {trigger_id, why, at}` in `GET /v2/runs/{id}` and in
-  the runs lists, and the console shows it as Sleeping. The wake is a row of
+  the runs lists (`at` null: it waits for its pull request), and the console shows it as Sleeping. The wake is a row of
   `GET /v2/triggers`: `PATCH` turns it on or off or renames it, `DELETE /v2/triggers/{trigger_id}` removes it, and the
   run sets none like it until a person writes to it again.
 - **When it never comes.** Stopping, cancelling or archiving the run puts its wakes to rest, and deleting the run deletes
   them. A wake due while the run works waits for the end of its turn.
+- **A pull request** needs a GitHub App connected here, and a run in no workspace. The run hears of a review (by a
+  person the repository trusts, or by another App), of a check that failed on the newest commit, and of the merge or the
+  close, which is the last. What comes within 30 s is one message, of names and links only. It hears nothing of a push,
+  of a check of an older commit, of a cancelled check, or of reviews by this server's own App. GitHub sends no event for
+  a new conflict or for all checks having passed, and it names no pull request on a check of a fork's: a run that needs
+  those sets a time too. Issue comments and commit statuses do not wake it either.
+- **An App connected before the switch was on** hears of no review and no check. On GitHub, give it Checks: read and
+  subscribe it to "Pull request review" and "Check run". Connect GitHub asks for both while the switch is on.
 - **Turning it on and off.** Turn it on once every server and runner of the store runs this version, and off before you
   go back to an older one. Off, the wakes stay in the store as they are: nothing fires and nothing is lost, and what came
   due meanwhile comes once when it is on again.
