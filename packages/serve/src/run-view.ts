@@ -166,21 +166,22 @@ registerTurnEnding(ASK_TOOL);
  *  through this; the store-backed view feeds the same rows through it, so a run waiting on a question reads the same
  *  pending. */
 export function withAsks(rows: readonly TimelineEvent[]): TimelineEvent[] {
+  const callKey = (row: TimelineEvent) => JSON.stringify([row.conversation_id, row.round, row.tool_use_id]);
   const uses = new Map<string, TimelineEvent>();
   const calls = new Map<TimelineEvent, TimelineEvent>();
   const updated = new Map<TimelineEvent, TimelineEvent>();
   const after = new Map<number, TimelineEvent[]>();
-  for (const row of rows) if (row.kind === "tool_use" && row.tool_name === ASK_TOOL && row.tool_use_id && row.summary?.startsWith(ASKED)) uses.set(row.tool_use_id, row);
+  for (const row of rows) if (row.kind === "tool_use" && row.tool_name === ASK_TOOL && row.tool_use_id && row.summary?.startsWith(ASKED)) uses.set(callKey(row), row);
   // One round's questions stand in the order it asked them, whichever call ended first.
-  const askedAt = (result: TimelineEvent) => rows.findIndex((row) => row.kind === "tool_use" && row.tool_use_id === result.tool_use_id);
+  const askedAt = (result: TimelineEvent) => rows.findIndex((row) => row.kind === "tool_use" && callKey(row) === callKey(result));
   for (const row of rows.filter((one) => one.kind === "tool_result" && one.tool_name === ASK_TOOL && one.tool_status === "success").sort((a, b) => askedAt(a) - askedAt(b))) {
     const end = roundEnd(rows, row);
     if (end === undefined) continue;
-    const question = uses.get(row.tool_use_id ?? "")?.summary?.slice(ASKED.length) || "the agent asked you a question";
+    const use = uses.get(callKey(row));
+    const question = use?.summary?.slice(ASKED.length) || "the agent asked you a question";
     const last = rows[end]!;
     const waiting: TimelineEvent = { ...row, ...(last.seq === undefined ? {} : { seq: last.seq }), id: `${row.id}:waiting`, kind: "waiting", summary: `Waiting for you: ${clip(question, 480)}`, text: clip(question, 2000), tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null };
     after.set(end, [...(after.get(end) ?? []), waiting]);
-    const use = uses.get(row.tool_use_id ?? "");
     if (use) calls.set(waiting, use);
   }
   for (const group of after.values()) {

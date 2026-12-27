@@ -58,7 +58,7 @@ export function createTurnMessages(live: {
   readonly stopped: boolean;
   readonly cliRecord: {
     sending(commandId: number): Promise<boolean>;
-    message(text: string, origin?: MessageOrigin, requestId?: string): Promise<void>;
+    message(text: string, origin?: MessageOrigin, commandId?: number): Promise<void>;
     followUp(text: string, requestId: string, origin?: MessageOrigin): Promise<void>;
   } | undefined;
   readonly session: AdapterSession | undefined;
@@ -320,7 +320,7 @@ export function createTurnMessages(live: {
     // A client's message (sendId, adapter-loop.ts clientIdOf) goes under the client's id, which its turn/start waits on.
     await live.session!.send(next.text, { id: next.sendId ?? next.requestId, ...(next.origin ? { origin: next.origin } : {}) });
     await live.specNow?.hooks?.afterMessageSent?.();
-    if (next.commandId !== undefined) await live.cliRecord?.message(next.text, next.origin, next.requestId);
+    if (next.commandId !== undefined) await live.cliRecord?.message(next.text, next.origin, next.commandId);
     return live.session!.turnEnd();
   };
 

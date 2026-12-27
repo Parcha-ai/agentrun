@@ -287,7 +287,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         let content: string;
         let said: string | undefined;
         let forget = learn === false;
-        let kept;
+        let kept: typeof answers;
         if (answers && questions) {
           const values = [...cutFor, ...(await heldNow())];
           kept = cutHanded(answers, values);
@@ -319,7 +319,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
           ...(key && before ? { anyMode: true, receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, mode === "follow_up" ? { status: "queued", state: "working" } : before) }) } : {}),
           ...(kept ? { questionAnswers: kept, answers: "question" as const } : {}),
-          ...(said !== undefined ? { said } : {}), ...(forget ? { learn: false as const } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}) });
+          ...(said !== undefined ? { said } : {}), ...(forget ? { learn: false as const } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(!answers && (expected === "steer" || expected === "answer") ? { steerOnly: true } : {}) });
       }).catch(async (error: unknown) => {
         if (!(error instanceof CommandRaced)) throw error;
         const current = await needRun(run.id);

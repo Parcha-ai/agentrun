@@ -29,7 +29,7 @@ async function setup(t, judge) {
     const id = start.body.run_id;
     const path = "/runs/" + id;
     const read = async () => (await api("GET", path)).body;
-    const { rows } = await follow(api, id, ["input_required"]);
+    const { rows } = await follow(api, id, ["input_required", "completed", "failed"]);
     const { pending } = await read();
     const send = (body, headers, client = asOwner(server)) => client("POST", path + "/messages", body, headers);
     const post = (answers, headers) => send({ answers, question_asked_at: pending.asked_at }, headers);
@@ -80,6 +80,9 @@ test("4, 6, 8, 9. only the person's fields go to the check and learning, the age
   assert.equal((await run.post([pick])).status, 412);
   assert.deepEqual(run.seen, done.learning);
   assert.equal((await run.commands()).length, 1);
+  await answered(run.send({ content: done.text }), 202);
+  const repeated = (await run.done()).rows.filter(row => row.kind === "user_message");
+  assert.deepEqual(repeated.map(row => row.answers), [undefined, answers, undefined]);
 });
 
 test("5. invalid bodies fail without writing or repeating input", async t => {
@@ -186,4 +189,25 @@ test("12. an Allow pick cannot answer or decline a separate approval", async t =
   await answered(api("POST", "/runs/" + id + "/messages", { question_asked_at: waiting.requested_at, answers: [{ question: 0, picked: ["Allow"] }] }), 412);
   assert.deepEqual(await pending(), waiting);
   assert.deepEqual(await store.commands(id, 0), []);
+});
+
+test("3. malformed optional fields do not prevent a wait on the harness", async t => {
+  const questions = [{ ...one, options: [{ label: "Move" }, {}] }, { ...one, header: 7 }, { ...one, options: [{ label: "Move", preview: false }, one.options[1]] }];
+  const run = await (await setup(t))({ questions, answers: [pick] });
+  assert.deepEqual(run.pending?.questions, [
+    { question: "Where?", multiSelect: false }, { ...one, multiSelect: false },
+    { ...one, multiSelect: false, options: [{ label: "Move", left_out: ["preview"] }, one.options[1]] },
+  ]);
+});
+
+test("4, 9. only the typed fields count toward the message limit", async t => {
+  const run = await (await setup(t))({ questions: [one] });
+  const note = "near ".repeat(4000);
+  const answers = [{ ...pick, note }];
+  await answered(run.send({ question_asked_at: run.pending.asked_at, answers, expect_mode: "answer" }), 202);
+  const done = await run.done();
+  assert.deepEqual(run.seen, [note]);
+  assert.deepEqual(done.learning, []);
+  assert.deepEqual(done.rows.findLast(row => row.kind === "user_message").answers, answers);
+  assert.ok((await run.commands())[0].body.text.endsWith('Note: "' + note + '"'));
 });

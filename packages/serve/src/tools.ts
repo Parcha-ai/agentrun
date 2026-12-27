@@ -66,8 +66,7 @@ import type { Claim, Store } from "./store/store.js";
 import { type RunSignIn, runSignIn, verifyRunSignIn } from "./sign-ins-store.js";
 import { held } from "./runner/held.js";
 import { browserNoPerson, NO_PERSON_WORDS } from "./browser-no-person.js";
-
-import { askParameters, fitQuestions, questionsOf, questionText } from "./questions.js";
+import { askParameters, fitQuestions, prepareAsk, questionsOf, questionText } from "./questions.js";
 
 export const ASK_TOOL = "ask_person";
 /** Under `--faux` only: a module whose default export gives the browser's `{ computer, driver }` for the run's
@@ -86,6 +85,7 @@ export const askPerson = defineTool({
   name: ASK_TOOL,
   description: "Ask the person who started this run when you need a decision or information you cannot get yourself. Supply question or questions. Use short, distinct labels and explain each choice. Do not list Other, the person can always write their own words. Use previews only for things to compare in a single choice. Call it alone. It ends your turn and the reply comes as the next message.",
   parameters: askParameters as unknown as TSchema,
+  prepareArguments: prepareAsk,
   replay: "safe",
   execute: async (args) => {
     const input = args as Record<string, unknown>;

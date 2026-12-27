@@ -22,6 +22,13 @@ export async function consumer(): Promise<void> {
   await client.template.delete("upload:notes", { signal: AbortSignal.timeout(5_000), timeoutMs: 5_000 });
   await client.template.delete("upload:notes", { sha: "a".repeat(64) }, { timeoutMs: 5_000 });
   if (run.status === "input_required" && run.pending?.kind === "question") await client.runs.message(run.run_id, { content: "Europe" });
+  if (run.pending?.kind === "question" && run.pending.questions) {
+    const item = run.pending.questions[0];
+    const option = item?.options?.[0];
+    if (item && option && !option.left_out && !item.multiSelect) {
+      await client.runs.message(run.run_id, { question_asked_at: run.pending.asked_at, answers: [{ question: 0, picked: [option.label] }] });
+    }
+  }
   if (run.pending?.kind === "budget") await client.runs.raiseCap(run.run_id, { max_cost_usd: 1 });
   const listed = await client.runs.list({ limit: 10 });
   const first: string | undefined = listed.runs[0]?.run_id;

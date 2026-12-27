@@ -26,12 +26,11 @@ import { launchOf } from "./handed-values.js";
 import { capNowOf, type EndData, KINDS } from "./runner/journal-kinds.js";
 import { redactedOutputWhole } from "./key-refusal.js";
 import { commandRequest } from "./runner/loop.js";
-import type { Command } from "./store/store.js";
 import { type JournalRecords, journalRecords } from "./runner/journal-reader.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
 import { runKindAndState } from "./store-reads/runs.js";
 import { callCutsOnce, runTimeline, servedSince, wholeAnswerFor, wholeAnswers, paneReadsAhead, SERVED_JOURNAL } from "./store-reads/journal.js";
-import { FINAL_STATES, type Store } from "./store/store.js";
+import { FINAL_STATES, type Command, type Store } from "./store/store.js";
 
 export type ServedTimelineDeps = {
   readonly serverSecrets: () => string[];
@@ -89,8 +88,9 @@ function withQuestionAnswers(rows: TimelineEvent[], commands: readonly Command[]
   }
   for (const entry of records.entries) {
     if (entry.kind !== KINDS.message) continue;
-    const id = (entry.data as { requestId?: unknown })?.requestId;
-    if (typeof id === "string") requests.set(Number(entry.id), id);
+    const data = entry.data as { requestId?: unknown; commandId?: unknown } | null;
+    if (typeof data?.requestId === "string") requests.set(Number(entry.id), data.requestId);
+    else if (typeof data?.commandId === "number") requests.set(Number(entry.id), commandRequest(data.commandId));
   }
   return rows.map(row => {
     if (row.kind !== "user_message") return row;

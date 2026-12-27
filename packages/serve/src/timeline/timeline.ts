@@ -1350,13 +1350,14 @@ function createProjector(options: TimelineOptions) {
         // A reply that stopped at the output its request's cap limited it to says so, with the numbers.
         const clamp = metered === "answer" && message.stopReason === "length" ? meter.clamp() : undefined;
         if (clamp) add(make("phase", conv, `${base}:clamp`, { summary: clampSaid(clamp, options.costWords !== false) }));
+        const structuredAsk = blocks.some(b => b.type === "toolCall" && b.name === "ask_person" && obj(b.arguments)?.questions !== undefined);
         blocks.forEach((block, index) => {
           const [id, name] = [str(block.id), str(block.name)];
           if (block.type !== "toolCall" || !id || !name) return;
           const input = obj(block.arguments) ?? {};
           const raw = name !== "ask_person" ? input : {
             ...(typeof input.question === "string" ? { question: input.question } : {}),
-            ...(input.questions !== undefined ? { questions: input.questions } : {}),
+            ...(structuredAsk ? { questions: input.questions ?? [] } : {}),
           };
           const args = argsOf(raw);
           if (BROWSER_OPENERS.has(name) && !browsers.has(conv)) {

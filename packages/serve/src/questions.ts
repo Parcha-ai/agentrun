@@ -82,6 +82,22 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
   return questions;
 }
 
+/** Pi validates before execute. Repair each entry separately so a malformed choice cannot reject
+ *  its question. Leave the grouping of excess questions to execute, just as on the other harnesses. */
+export function prepareAsk(input: unknown) {
+  if (!record(input)) return {};
+  const plain = typeof input.question === "string" && input.question ? { question: input.question } : {};
+  if (input.questions === undefined) return plain;
+  const list = Array.isArray(input.questions) ? input.questions : [];
+  const questions = list.flatMap(item => questionsOf({ questions: [item] }));
+  for (const q of questions) for (const option of q.options ?? []) {
+    // An empty field is the schema-valid spelling of an omitted value. Execute records the omission.
+    for (const key of option.left_out ?? []) option[key] = "";
+    delete option.left_out;
+  }
+  return { ...plain, questions };
+}
+
 /** Apply once across the calls of a round, before taking any call's slice. */
 export function fitQuestions(questions: Question[]) {
   let size = 0;

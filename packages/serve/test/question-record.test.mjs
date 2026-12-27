@@ -16,8 +16,7 @@ const shown = { ...plain, multiSelect: false };
 function replay(...calls) {
   const content = calls.map((args, i) => ({ type: "toolCall", id: String(i), name: "ask_person", arguments: args }));
   const entries = [{ id: 1, conversationId: 1, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "tool_use", content }] },
-    ...content.reverse().map(({ id }, i) => ({ id: i + 2, conversationId: 1, kind: "pi.tool-result", model: [{ role: "tool", toolCallId: id, content: "ok" }] }))];
-  content.reverse();
+    ...content.toReversed().map(({ id }, i) => ({ id: i + 2, conversationId: 1, kind: "pi.tool-result", model: [{ role: "tool", toolCallId: id, content: "ok" }] }))];
   return withAsks(timelineOf(entries, { calls: { result: 120000 } }));
 }
 
@@ -83,5 +82,20 @@ test("2, 3, 10. the file view, store view, full read and stream agree", async t 
       assert.deepEqual(pendingOf(replay(input)).questions, expected);
       assert.equal(view.pending.question, "1. Where? [Move, Stay]\n\n2. Where? [Move, Stay]\n\n3. Where? [Move, Stay]\n\n4. Why?");
     }
+  }
+});
+
+test("7, 11. the shared limit drops previews then choices across calls and preserves long plain questions", () => {
+  const big = { question: "x".repeat(2000) };
+  const choices = { ...big, options: ["A","B","C","D"].map(label => ({ label, description: "d".repeat(1000), preview: "p" })) };
+  const rows = replay({ questions: Array(4).fill(choices) }, ...Array(13).fill(big));
+  const questions = pendingOf(rows).questions;
+  assert.equal(questions.length, 17);
+  assert.deepEqual(questions.map(q => q.question), Array(17).fill(big.question));
+  assert.deepEqual(questions.map(q => Boolean(q.options)), [true, true, true, ...Array(14).fill(false)]);
+  assert.ok(questions.slice(0, 3).every(q => q.options.every(o => o.left_out[0] === "preview" && !o.preview)));
+  for (const row of rows.filter(r => r.kind === "waiting")) {
+    assert.equal(row.of, 17);
+    assert.deepEqual(row.questions, questions.slice(row.first, row.first + row.questions.length));
   }
 });
