@@ -607,6 +607,8 @@ test('no call of an interrupted sub-agent runs after a crash', { skip, timeout: 
   await until(() => w.children().get('child_a')?.state === 'idle');
   assert.ok(looks.held > 0, 'the look is held back');
   // The crash comes once the log holds the end of both calls, or of their turn. One before that finds a sub-agent still at work, and its calls go on.
+  // What Codex writes after the one read at the turn's end comes in with the next look.
+  looks.on = true;
   await until(async () => {
     const [items, calls] = [await kept(w), await lookups()];
     return items.some((item) => item?.type === 'turn_aborted') || calls.every((id) => items.some((item) => item?.type === 'function_call_output' && item.call_id === id));
