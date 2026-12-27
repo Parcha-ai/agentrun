@@ -701,6 +701,13 @@ export interface ComputerProvider {
 	/** Checks hello against this provider's version, kind and groups, and refuses on a mismatch. */
 	connect(ref: ComputerRef, context?: ConnectContext): Promise<Result<ComputerConnection>>;
 	/**
+	 * Has the vendor close the way to a computer this provider connected to before and open it again, for one that runs
+	 * and whose way in takes no connection (ComputerError.refusal). The computer, its programs and its time stay as they
+	 * are. ok says only that the vendor gave a new way: a connect, which takes that one alone, says whether it answers. A
+	 * failure with standing failed left no way to it. One whose release has begun gets none.
+	 */
+	renewLine?(ref: ComputerRef, context?: CallContext): Promise<Result<void>>;
+	/**
 	 * Idempotent: a computer already gone is ok. A "stop" capabilities().release does not declare is refused in words. A
 	 * "detach" is refused in words, the computer as it was, on a provider with no persistence and on a run's computer.
 	 * context.claim: a delete under that claim alone (ReleaseContext).

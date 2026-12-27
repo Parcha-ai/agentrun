@@ -1899,14 +1899,19 @@ the run's folder may lose what was written since the last copy, and the words of
 is charged once, as before, when it comes back, and only up to its last answer when it does not. That time still counts
 against the run's spending limit. At the run's end a dead connection is tried again within the last copy's own time, so the
 files are copied before the sandbox is deleted. Each try is one line on the runner's log (`computer_reconnect`), which for a phone says which end broke
-(`ended`): `connection`, the way to the phone, or `program`, the driver on a phone still there. This holds while
+(`ended`): `connection`, the way to the phone, or `program`, the driver on a phone still there, and what turned the try away
+(`refusal`): the `connection`, an adb server that never listed the phone as a `device`, or its `locked` unlock code. This holds while
 the same runner has the run: a run that another runner takes over starts a new sandbox, as before.
 A desktop that runs commands is waited for the same way. A click or a key press that was on its way when the connection
 was cut is not sent again, and its answer says that it is not known whether it happened; one made during the wait is not
 sent either: the answer says that the desktop is back and to look at the screen first. A desktop that does not come back is deleted
 and no new one starts: each later call of it says so, and the run goes on.
 A phone is waited for as a desktop is: the same phone, its apps as they were, or none. A phone's time ends at its last
-answer when it does not come back. While a phone held for its owner is waited for, its owner's calls answer `timeout`, and
+answer when it does not come back. When its adb address refuses three tries in a row while its provider has it ready, its
+adb access is turned off and on once, inside the same 90 s (`computer_line_renewed` on the log says how that ended: `on`,
+`none` or `failed`), and nothing runs on it before it reads as the same phone, not started again. A phone that owes an
+answer and sends nothing for 15 s is asked once for a sign of life; one that gives none within 15 s is connected to
+again the same way. While a phone held for its owner is waited for, its owner's calls answer `timeout`, and
 `gone` only once it is lost, so nobody lets go of a phone that may come back.
 
 **A one-phone plan.** Set `PHONE_HARNESS_SESSION_LIMIT=1` on the server if the account can run one phone at a time.

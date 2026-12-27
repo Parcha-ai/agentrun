@@ -74,7 +74,7 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
   const paid = await runCap({ sessions, capUsd: () => capUsd, now: () => clock.now, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
   const vendor = kind === "phone" ? "phone-harness" : synced ? "daytona" : "modal";
   const disk = new FakeArchilDisk();
-  const seen = { created: [], released: [], hows: [], attaches: 0, sent: [], notes: [], lines: [], connects: 0, closed: 0, ticks: [], paused: [], watched: [], views: [] };
+  const seen = { created: [], released: [], hows: [], attaches: 0, sent: [], notes: [], lines: [], connects: 0, closed: 0, ticks: [], paused: [], watched: [], views: [], renewed: [] };
   const machines = new Map();
   const newMachine = (id) => {
     const machine = { id, root: join(dir, id), computer: synced ? syncedComputer(join(dir, id), held.epoch) : fakeComputer(dir), up: true, live: new Set(), attach: undefined, connect: undefined, connecting: undefined, releaseFails: false, dials: false, socket: 1, reading: undefined,
@@ -122,6 +122,11 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
         close() {},
       };
       return ok({ client, hello: kind === "phone" ? { ...HELLO, os: "android", kind: "android", groups: [...PHONE_GROUPS] } : kind === "desktop" ? { ...HELLO, kind, groups: [...HELLO.groups, "screen", "input.pointer", "input.keys"] } : HELLO, close: async () => { seen.closed += 1; dead = true; machine.live.delete(end); end(); }, stay: () => void (stays = true), ...(kind === "phone" ? { endedBy: () => (dead ? machine.endedBy : undefined) } : {}) });
+    },
+    /** A new way in to the computer: `renew` of its machine says what came of it. */
+    async renewLine({ id }, { signal } = {}) {
+      seen.renewed.push(id);
+      return (await machines.get(id).renew?.(signal)) ?? err("vendor");
     },
     async attach({ id }) {
       seen.attaches += 1;
@@ -793,6 +798,126 @@ test("each try's line says which end of a phone's connection broke, the first tr
   await answer.release();
 });
 
+/** A phone cut while it worked, whose way in turns every connect away as its provider says (`refusal`). */
+const turnedAway = (machine, refusal = "connection") => {
+  machine.connect = err("vendor", { refusal });
+  machine.cut();
+};
+const renewals = (seen) => seen.lines.filter((line) => line.includes("computer_line_renewed"));
+
+test("a phone that turns three connects in a row away gets a new way in, once: the same phone goes on, the tap that was cut is not run again, its time is whole, and the log names the refusal alone", async (t) => {
+  const { seen, answer, call, pass, machine, asked, lived } = await phone(t);
+  pass(10_000);
+  machine.hold = () => new Promise(() => {});
+  const cut = call(...TAP);
+  await until(() => taps(seen) === 1);
+  let before;
+  machine.renew = () => ((before = seen.connects), (machine.connect = undefined), (machine.up = true), ok());
+  const from = seen.connects;
+  turnedAway(machine);
+  machine.hold = undefined;
+  assert.match((await cut).error.message, /may have run in part, and it was not run again/);
+  pass(20_000);
+  assert.equal((await call(...SHOT)).ok, true);
+  assert.deepEqual([seen.renewed, before - from, taps(seen)], [["c1"], 3, 1]);
+  assert.deepEqual([seen.created, seen.released], [["c1"], []], "no second phone");
+  assert.deepEqual(asked().map((line) => / (found=.*) ms=/.exec(line)[1]), [...Array(3).fill("found=again code=vendor refusal=connection"), "found=back"]);
+  assert.deepEqual(renewals(seen).map((line) => line.replace(/ms=\d+/, "ms=0").replace(/^.*event=/, "event=").trim()), ["event=computer_line_renewed run=run-1 provider=phone-harness computer=c1 line=on ms=0"]);
+  await answer.settle();
+  await answer.release();
+  assert.deepEqual(await lived(), { c1: 30_000 });
+  assert.deepEqual(seen.released, ["c1"]);
+});
+
+test("a new way in that turns connects away as well: not asked for twice, the wait no longer than without it, the phone let go once and its time ended at its last answer", async (t) => {
+  const { seen, answer, call, pass, machine, lived } = await phone(t);
+  pass(10_000);
+  assert.equal((await call(...SHOT)).ok, true);
+  pass(5_000);
+  machine.renew = () => ok();
+  const at = performance.now();
+  turnedAway(machine);
+  assert.match((await call(...SHOT)).error.message, /its connection was cut and did not come back within .* no new one starts in this run\./);
+  assert.ok(performance.now() - at < BOUNDS.withinMs * 2);
+  assert.deepEqual(seen.renewed, ["c1"]);
+  await until(() => seen.released.length === 1);
+  pass(60_000);
+  await answer.settle();
+  await answer.release();
+  assert.deepEqual([await lived(), seen.created, [...new Set(seen.released)]], [{ c1: 10_000 }, ["c1"], ["c1"]]);
+});
+
+test("a phone whose old way in is off and that got no new one is lost at once: let go, its time ended at its last answer, no connect after it", async (t) => {
+  const { seen, answer, call, pass, machine, lived } = await phone(t, { reconnect: { ...BOUNDS, withinMs: 60_000 } });
+  pass(10_000);
+  assert.equal((await call(...SHOT)).ok, true);
+  pass(5_000);
+  let connects;
+  machine.renew = () => ((connects = seen.connects), err("vendor", { standing: "failed" }));
+  turnedAway(machine);
+  assert.match((await call(...SHOT)).error.message, /no new one starts in this run\./);
+  await until(() => seen.released.length === 1);
+  assert.deepEqual([seen.renewed, seen.connects - connects], [["c1"], 0]);
+  assert.match(renewals(seen).join(), /line=none /);
+  pass(60_000);
+  await answer.settle();
+  await answer.release();
+  assert.deepEqual([await lived(), [...new Set(seen.released)]], [{ c1: 10_000 }, ["c1"]]);
+});
+
+test("a new way in whose asking failed, by an answer or a throw, changes nothing: not asked for again, and the phone still comes back by itself", async (t) => {
+  for (const failing of [() => err("vendor"), () => { throw new Error("SECRET"); }]) {
+    await t.test(String(failing), async (t) => {
+      const { seen, answer, call, machine } = await phone(t);
+      machine.renew = failing;
+      turnedAway(machine);
+      const waiting = call(...SHOT);
+      await until(() => seen.renewed.length === 1);
+      const from = seen.connects;
+      await until(() => seen.connects >= from + 4);
+      Object.assign(machine, { connect: undefined, up: true });
+      assert.equal((await waiting).ok, true);
+      assert.deepEqual([seen.renewed, seen.released], [["c1"], []]);
+      assert.match(renewals(seen).join(), /line=failed /);
+      assert.ok(!seen.lines.join().includes("SECRET"));
+      await answer.release();
+      t.mock.timers.reset();
+    });
+  }
+});
+
+test("no new way in for a phone that turns away otherwise, or not three times in a row", async (t) => {
+  for (const turns of [["device"], ["locked"], [undefined], ["connection", "connection", "device"]]) {
+    await t.test(turns.join(), async (t) => {
+      const { seen, answer, call, machine } = await phone(t);
+      let n = 0;
+      Object.defineProperty(machine, "connect", { get: () => err("vendor", { refusal: turns[n++ % turns.length] }) });
+      machine.cut();
+      assert.equal((await call(...SHOT)).ok, false);
+      assert.ok(n > 5, String(n));
+      assert.deepEqual(seen.renewed, []);
+      await answer.release();
+    });
+  }
+});
+
+test("a phone let go while its new way in is asked for: the asking is told to end, and no connect follows it", async (t) => {
+  const { seen, answer, machine, call } = await phone(t, { reconnect: { ...BOUNDS, withinMs: 60_000 } });
+  let told;
+  let done;
+  machine.renew = (signal) => ((told = signal), new Promise((resolve) => (done = () => resolve(ok()))));
+  turnedAway(machine);
+  const waiting = call(...SHOT);
+  await until(() => seen.renewed.length === 1);
+  const from = seen.connects;
+  await answer.release();
+  assert.equal(told.aborted, true);
+  done();
+  await pause(60);
+  assert.equal((await waiting).ok, false);
+  assert.deepEqual([seen.connects, seen.renewed, seen.released], [from, ["c1"], ["c1"]]);
+});
+
 test("the phone provider itself, over its vendor's fake: an ended phone is lost at the first try, one closing or failed too, one still starting is tried again", async () => {
   const fake = fakePhoneHarness();
   const provider = await createPhones({ apiKey: PHONE_KEY, fetch: fake.fetch, adb: fake.adb, ledger: memoryLedger(), now: fake.clock.now, sleep: fake.clock.sleep, phoned: PHONED_JAR });
@@ -806,6 +931,29 @@ test("the phone provider itself, over its vendor's fake: an ended phone is lost 
   }
   fake.sessions.delete(ref.id);
   assert.deepEqual(await tried(), ["lost", "provider_deleted"]);
+  await line.close();
+});
+
+test("a ping of the phone provider's own is no sign of use: a command's phone was last heard before it, and once it answers no ping it is connected to again as the same phone", async () => {
+  const fake = fakePhoneHarness();
+  const provider = await createPhones({ apiKey: PHONE_KEY, fetch: fake.fetch, adb: fake.adb, ledger: memoryLedger(), now: fake.clock.now, sleep: fake.clock.sleep, phoned: PHONED_JAR, silence: { afterMs: 30, pingMs: 60 } });
+  const { value: ref } = await provider.create({ image: "android", lifetimeMs: 600_000, network: "open" }, { requestId: "one" });
+  const line = lineOf(provider, ref, (await provider.connect(ref)).value, () => performance.now());
+  const pings = () => fake.phone.calls.filter((call) => call.method === "ping").length;
+  assert.equal((await line.client.call("apps.list", {})).ok, true);
+  const heard = line.answeredAt();
+  const running = line.client.call("exec.run", { argv: ["sleep"], timeoutMs: 60_000 });
+  await until(() => pings() >= 2);
+  assert.equal(line.answeredAt(), heard, "answered pings move nothing it is billed by");
+  fake.phone.silent.add(0);
+  const cut = await running;
+  assert.deepEqual([cut.error.code, cut.error.goneReason], ["gone", undefined], "it was sent, so it may have run");
+  assert.equal(line.answeredAt(), heard);
+  const again = await provider.connect(ref);
+  assert.equal(again.ok, true, JSON.stringify(again));
+  assert.equal(fake.phone.calls.filter((call) => call.method === "exec.run").length, 1, "and it is not sent again");
+  assert.equal(fake.sessions.size, 1);
+  await again.value.close();
   await line.close();
 });
 
