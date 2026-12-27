@@ -209,6 +209,8 @@ export const END_RETRY_BACKOFF_MS = 5_000;
 /** The command rows a row that cannot be delivered yet does not hold back (runner.ts deliver), beside a stop and a cancel:
  *  those that act on the run's computer for its owner, so a stop that kept the computer can still let it go. */
 const PASSES_A_BLOCKED_ROW: ReadonlySet<string> = new Set([...HELD_COMMANDS, COMPUTER_CALL, HAND_BACK, COMPUTER_TAKE_OVER, COMPUTER_HAND_BACK]);
+/** How long the loop may have one row before a stop or a cancel behind it no longer waits its turn (runner.ts stopBeside). */
+const STANDING_ROW_MS = 2_000;
 
 /** The longest wait between those tries: 5 min. */
 export const END_RETRY_CAP_MS = 300_000;
@@ -541,6 +543,9 @@ interface Held {
   /** The rows handed on past a blocked row (PASSES_A_BLOCKED_ROW), by id: the cursor stays before the blocked row, so a
    *  later delivery reads them again and must not hand them on twice. */
   passed: Set<number>;
+  /** When the row the loop has now was handed to it (a clock that only goes forward): one it stands on holds back every
+   *  row behind it, but a stop or a cancel (stopBeside). */
+  handedAt?: number;
   readonly claim: Claim;
   loop: Loop;
   fence: Fence;
@@ -1315,7 +1320,26 @@ export function startRunner(options: RunnerOptions): Runner {
    *  stays with the runner, never the loop. */
   const handed = async (held: Held, row: Command): Promise<Awaited<ReturnType<Held["loop"]["command"]>>> => {
     const opened = openedCall(held.claim.runId, row, options.sealKey);
-    return "refused" in opened && !("id" in opened) ? { refused: opened.refused } : await held.loop.command(opened as Command);
+    if ("refused" in opened && !("id" in opened)) return { refused: opened.refused };
+    held.handedAt = performance.now();
+    try {
+      return await held.loop.command(opened as Command);
+    } finally {
+      held.handedAt = undefined;
+    }
+  };
+
+  /** The run's stop or cancel among `rows`, handed to its loop while the delivery under way stands on an earlier row: a
+   *  row the loop does not answer (a message whose turn never comes) never keeps a run from being ended. In its order as
+   *  long as that row has only just been handed on. */
+  const stopBeside = (held: Held, rows: readonly Command[]): void => {
+    if (held.handedAt === undefined || performance.now() - held.handedAt < STANDING_ROW_MS) return;
+    if (held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost || shutdown.killed) return;
+    const end = endingRow(rows.filter((row) => row.takenAt === null && row.id > held.cursor && !held.passed.has(row.id)));
+    if (!end) return;
+    // The delivery under way reads it too, once its row is answered.
+    held.passed.add(end.id);
+    stopLoop(held, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
   };
 
   /** Hands the run's new command rows to its loop: stop as stop(), the other kinds as command(); refusals are taken. The
@@ -1414,11 +1438,15 @@ export function startRunner(options: RunnerOptions): Runner {
   const deliverAll = () => {
     if (!shutdown.delivering) return;
     void (async () => {
-      const due = [...runs.values()].filter((held) => held.opened && !(held.delivering || held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost));
+      const due = [...runs.values()].filter((held) => held.opened && !((held.delivering && held.handedAt === undefined) || held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost));
       if (due.length === 0) return;
       try {
         const rows = await store.commandsOf(due.map((held) => ({ runId: held.claim.runId, after: held.cursor })));
-        for (const held of due) void deliver(held, rows.get(held.claim.runId) ?? []);
+        for (const held of due) {
+          const own = rows.get(held.claim.runId) ?? [];
+          if (held.delivering) stopBeside(held, own);
+          else void deliver(held, own);
+        }
       } catch (error) {
         for (const held of due) emit({ type: "error", runId: held.claim.runId, step: "commands", message: message(error) });
       }
