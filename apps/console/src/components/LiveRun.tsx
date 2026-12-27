@@ -162,10 +162,10 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
     } catch (e) { setError(failure(e)); }
     setBusy(null); void completeReadback("read-and-notify");
   };
-  // A wake that is gone already (it woke the run, or somebody removed it) is what the person asked for: no error.
+  // A wake that is gone already (it woke the run, or somebody removed it) is what the person asked for: no error, and one from an earlier try goes.
   const removeWake = async (triggerId: string) => {
     setBusy("wake");
-    try { await v2.deleteTrigger(triggerId); setError(null); } catch (e) { if (!(e instanceof ClientError && e.status === 404)) setError(failure(e)); }
+    try { await v2.deleteTrigger(triggerId); setError(null); } catch (e) { setError(e instanceof ClientError && e.status === 404 ? null : failure(e)); }
     setBusy(null); void completeReadback("read-and-notify");
   };
   // A raise is taken from its answer only by reading the run again (the pause gives way), and the timeline is followed

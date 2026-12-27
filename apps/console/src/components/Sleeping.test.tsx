@@ -137,5 +137,6 @@ describe("a sleeping run's page", () => {
     await t.press("Remove wake"); await t.press("Remove");
     expect(t.host.textContent).toContain("Completed");
     expect(t.host.textContent).not.toContain("No such trigger.");
+    expect(t.host.textContent).not.toContain("Only an editor may remove it.");
   });
 });
