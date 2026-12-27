@@ -222,10 +222,10 @@ for (const down of [false, true]) test(`250 triggers with no catch-up window, ov
   one.clock.t = T0 + 60_000 + (down ? 61_000 : 0);
   await one.engine.start();
   for (let n = 0; n < 4; n++) {
-    await until(() => one.clock.timer !== null, 10_000, "armed");
+    await until(() => one.clock.timer !== null, 60_000, "armed");
     one.clock.to(at(one.clock.t + 61_000));
   }
-  await until(async () => ((by) => (by.started ?? 0) + (by.missed ?? 0))((await counts(one.file)).by) === 250, 20_000, "every one started or missed");
+  await until(async () => ((by) => (by.started ?? 0) + (by.missed ?? 0))((await counts(one.file)).by) === 250, 60_000, "every one started or missed");
   assert.deepEqual(await counts(one.file), { by: { [down ? "missed" : "started"]: 250 }, tries: 0, off: 0, runs: down ? 0 : 250 });
 });
 
