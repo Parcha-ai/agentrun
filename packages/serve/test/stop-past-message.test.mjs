@@ -76,9 +76,15 @@ async function open(t, harness, { placed, rest }) {
   }) : undefined) });
   let shut = true;
   let handed = 0;
+  let sentAtStop;
   const createLoop = (given) => {
     const loop = dispatch(given);
     const command = loop.command.bind(loop);
+    const stop = loop.stop.bind(loop);
+    loop.stop = (reason) => {
+      sentAtStop ??= llm.seen.length;
+      return stop(reason);
+    };
     loop.command = async (row) => {
       if (!(["approve", "raise"].includes(row.kind) || row.body?.text === WORDS) || handed++ > 0) return command(row);
       if (!placed) return gone.then(() => command(row));
@@ -124,7 +130,7 @@ async function open(t, harness, { placed, rest }) {
       rows: (await server.commands(RUN, 0)).filter((one) => ["steer", "approve", "raise"].includes(one.kind)).map((one) => (one.refused ? "refused" : one.takenAt === null ? "untaken" : "taken")),
     };
   };
-  return { server, llm, letGo, answer, rests, look, handed: () => handed, send: (text, id, more = {}) => sendCommand(server, RUN, { kind: "steer", body: { text, message_id: id, ...more } }) };
+  return { server, llm, letGo, answer, rests, look, handed: () => handed, sentAtStop: () => sentAtStop, send: (text, id, more = {}) => sendCommand(server, RUN, { kind: "steer", body: { text, message_id: id, ...more } }) };
 }
 
 for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: the loop still has a message`, { concurrency: 2 }, () => {
@@ -161,7 +167,10 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: the loop stil
       await new Promise((resolve) => setTimeout(resolve, 2_500));
       const later = await run.look();
       t.diagnostic(`${harness} ${JSON.stringify({ rest, placed, ...end, later: later.rows })}`);
-      assert.deepEqual([end.state, end.sent, end.ran, end.ends], ["stopped", 1, rest === "cap" ? 1 : 0, rest === "ended" ? 2 : 1]);
+      // A message that opened the run again may have its turn's first request out before the loop is told of the stop.
+      const sent = rest === "ended" && placed ? run.sentAtStop() : 1;
+      assert.ok(sent <= 2, `at most its turn's first request: ${sent}`);
+      assert.deepEqual([end.state, end.sent, end.booked, end.ran, end.ends], ["stopped", sent, sent + 1, rest === "cap" ? 1 : 0, rest === "ended" ? 2 : 1]);
       assert.notEqual(end.rows[0], "untaken");
       assert.deepEqual([end.computer.released, end.computer.time.length], [end.computer.made, end.computer.made]);
       assert.deepEqual(later, end);

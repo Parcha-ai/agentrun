@@ -1321,25 +1321,52 @@ export function startRunner(options: RunnerOptions): Runner {
   const handed = async (held: Held, row: Command): Promise<Awaited<ReturnType<Held["loop"]["command"]>>> => {
     const opened = openedCall(held.claim.runId, row, options.sealKey);
     if ("refused" in opened && !("id" in opened)) return { refused: opened.refused };
-    held.handedAt = performance.now();
+    return held.loop.command(opened as Command);
+  };
+
+  /** Hands on a row that goes past one its loop can't take or has not answered (PASSES_A_BLOCKED_ROW), once (held.passed),
+   *  the cursor still before that one. */
+  const handPast = async (held: Held, row: Command): Promise<void> => {
+    held.passed.add(row.id);
     try {
-      return await held.loop.command(opened as Command);
-    } finally {
-      held.handedAt = undefined;
+      const passed = await handed(held, row);
+      if ("refused" in passed && !held.fence.state.sealed && !shutdown.killed) {
+        await store.take(held.claim, row.id, "refused", passed.refused);
+        emit({ type: "refused", runId: held.claim.runId, commandId: row.id, reason: passed.refused });
+      }
+    } catch (error) {
+      // Handed on only once its answer is kept: a refusal whose write fails is asked of the loop again at the next delivery,
+      // so its caller hears it once the store answers, never a silence.
+      held.passed.delete(row.id);
+      throw error;
     }
+  };
+
+  /** A delivery that threw: the claim is gone, or it is said and the next poll delivers again. */
+  const notHanded = (held: Held, error: unknown): void => {
+    if (held.fence.state.sealed || shutdown.killed) return;
+    if (isFenced(error)) loseClaim(held, "fenced");
+    else emit({ type: "error", runId: held.claim.runId, step: "commands", message: message(error) });
   };
 
   /** The run's stop or cancel among `rows`, handed to its loop while the delivery under way stands on an earlier row: a
    *  row the loop does not answer (a message whose turn never comes) never keeps a run from being ended. In its order as
-   *  long as that row has only just been handed on. */
+   *  long as that row has only just been handed on. After a stop that kept the run's computer, what its owner sends for it
+   *  goes on too, as past a row the loop can't take. */
   const stopBeside = (held: Held, rows: readonly Command[]): void => {
     if (held.handedAt === undefined || performance.now() - held.handedAt < STANDING_ROW_MS) return;
     if (held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost || shutdown.killed) return;
-    const end = endingRow(rows.filter((row) => row.takenAt === null && row.id > held.cursor && !held.passed.has(row.id)));
-    if (!end) return;
-    // The delivery under way reads it too, once its row is answered.
-    held.passed.add(end.id);
-    stopLoop(held, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
+    const waiting = rows.filter((row) => row.takenAt === null && row.id > held.cursor && !held.passed.has(row.id));
+    const end = endingRow(waiting);
+    // The delivery under way reads each of these too, once its row is answered.
+    if (end) {
+      held.passed.add(end.id);
+      stopLoop(held, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
+    }
+    if (held.fence.state.stopping || held.fence.state.stoppedFor !== "command") return;
+    for (const row of waiting) {
+      if (PASSES_A_BLOCKED_ROW.has(row.kind)) handPast(held, row).catch((error: unknown) => notHanded(held, error));
+    }
   };
 
   /** Hands the run's new command rows to its loop: stop as stop(), the other kinds as command(); refusals are taken. The
@@ -1386,14 +1413,7 @@ export function startRunner(options: RunnerOptions): Runner {
           if (blocked) {
             if (!PASSES_A_BLOCKED_ROW.has(row.kind) || held.passed.has(row.id)) continue;
             try {
-              const passed = await handed(held, row);
-              // Marked handed on only once its answer is kept: a refusal whose write fails is asked of the loop again at the
-              // next delivery, so its caller hears it once the store answers, never a silence.
-              if ("refused" in passed) {
-                await store.take(held.claim, row.id, "refused", passed.refused);
-                emit({ type: "refused", runId: held.claim.runId, commandId: row.id, reason: passed.refused });
-              }
-              held.passed.add(row.id);
+              await handPast(held, row);
             } catch (error) {
               if (isFenced(error) || held.fence.state.sealed || shutdown.killed) throw error;
             }
@@ -1401,11 +1421,14 @@ export function startRunner(options: RunnerOptions): Runner {
           }
           let outcome: Awaited<ReturnType<typeof held.loop.command>>;
           try {
+            held.handedAt = performance.now();
             outcome = COMMAND_KINDS.has(row.kind) ? await handed(held, row) : { refused: `no command is of kind ${JSON.stringify(row.kind)}` };
           } catch (error) {
             if (isFenced(error) || held.fence.state.sealed || shutdown.killed) throw error;
             blocked = { error };
             continue;
+          } finally {
+            held.handedAt = undefined;
           }
           if (held.fence.state.sealed || shutdown.killed) return;
           // `taken`: the loop's commit took it. `later`: left untaken for the run's next claim. Only a refusal is written here.
@@ -1417,9 +1440,7 @@ export function startRunner(options: RunnerOptions): Runner {
         }
         if (blocked) throw blocked.error;
       } catch (error) {
-        if (held.fence.state.sealed || shutdown.killed) return;
-        if (isFenced(error)) loseClaim(held, "fenced");
-        else emit({ type: "error", runId: held.claim.runId, step: "commands", message: message(error) });
+        notHanded(held, error);
       } finally {
         held.delivering = false;
         if (held.inFlight === delivery) held.inFlight = undefined;
