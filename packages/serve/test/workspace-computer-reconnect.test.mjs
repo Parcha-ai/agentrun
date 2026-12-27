@@ -1862,6 +1862,30 @@ test("a command whose KILL finds its computer lost, its output's read then faili
   await answer.release();
 });
 
+test("a command answered at its limit, its KILL the first to find its computer lost, and each of its reads failing by the same loss, before its answer or after: none of them counts as telling it, and the next call is told, once", { timeout: 60_000 }, async (t) => {
+  const one = await claim(t);
+  const { seen, answer, call, client, machine } = one;
+  const [atLimit, output] = [gate(), gate()];
+  let reads = 0;
+  let failed = 0;
+  machine.hold = (method) => (method === "process.read" ? ((reads += 1) <= 2 ? output.shut : atLimit.shut) : undefined);
+  goneAt(machine, "process.signal");
+  machine.computer.overrides["process.read"] = { get result() { failed += 1; return err("gone", { goneReason: "provider_deleted" }); } };
+  const command = copiedShell(one, "command", client, { timeoutMs: 100 });
+  await until(() => !machine.up);
+  await pause(20);
+  atLimit.open();
+  await until(() => failed === 2);
+  assert.equal((await command).timedOut, true);
+  output.open();
+  await until(() => failed === 4);
+  await pause(20);
+  await tells(call(...START), NOT_RUN);
+  assert.equal((await call(...START)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  await answer.release();
+});
+
 test("two steps of one call at once, one never sent: the call still counts as one that sent something", async (t) => {
   const { answer, call, machine } = await claim(t);
   const [start] = await Promise.all([call(...START, undefined, "command")]);
