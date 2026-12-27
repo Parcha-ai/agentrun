@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: fix
----
-A learning run whose last model request was not metered yet when its job answered no longer keeps an unknown cost in the learning ledger once the run's cost settles. The end-of-run step reads the job's cost as it starts, and a request still being metered then left the job's figure null. The run's own cost settled seconds later, at its end or at the heal of an unknown cost, but the ledger row kept `job_usd` null. So `GET /runs/{id}` showed a null `cost.usd`, the cost page counted the run unknown, and the money rule left it out of its by-hand side. The row now reads the settled cost less what looking back cost. Every reader of the ledger reads that figure on its next read, and the server logs one `event=ledger_settled` line the first time a row takes it. A row an earlier version already wrote this way is recorded again when the server starts. A run whose cost never settles still reads unknown. So does a run whose compile turn was asked while its job's cost was unknown, because its job can't be told apart from its look-back. The money rule decides as before, from the figure it now reads.
