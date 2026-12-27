@@ -1103,6 +1103,7 @@ __all__ = [
     "McpOAuthClientResponse",
     "McpServersResource",
     "MessageCreate",
+    "MessageCreateAnswersItem",
     "MessageCreateMcpAuthValue",
     "MessageCreateModelAccess1",
     "MessageCreateModelAccess2",
@@ -1633,6 +1634,7 @@ __all__ = [
     "TimelinePage",
     "TimelinePageInFlightItem",
     "TimelineRow",
+    "TimelineRowAnswersItem",
     "TimelineRowComputerCallsItem",
     "TimelineRowComputerCallsItemStepsItem",
     "TimelineRowComputerCallsItemStepsItemOn",
@@ -10967,11 +10969,9 @@ ListAllRunsResponse: TypeAlias = "RunList"
 SendMessageBody: TypeAlias = "MessageCreate"
 
 
-class _MessageCreateRequired(TypedDict):
+class MessageCreate(TypedDict, total=False):
     content: str
-
-
-class MessageCreate(_MessageCreateRequired, total=False):
+    answers: list[MessageCreateAnswersItem]
     max_cost_usd: float
     after_message_id: str | None
     question_asked_at: str
@@ -10986,6 +10986,16 @@ class MessageCreate(_MessageCreateRequired, total=False):
     trigger_firing: MessageCreateTriggerFiring
     onepassword_token: str
     keys: dict[str, str]
+
+
+class _MessageCreateAnswersItemRequired(TypedDict):
+    question: int
+
+
+class MessageCreateAnswersItem(_MessageCreateAnswersItemRequired, total=False):
+    picked: list[str]
+    text: str
+    note: str
 
 
 class MessageCreateModelAccess1(TypedDict):
@@ -11324,6 +11334,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     session: str
     path: str
     usage: TimelineUsage
+    answers: list[TimelineRowAnswersItem]
     questions: list[TimelineRowQuestionsItem]
     first: int
     of: int
@@ -11359,6 +11370,16 @@ class TimelineUsage(_TimelineUsageRequired, total=False):
     unpriced: int
     upper_bound: Literal[True]
     not_metered: int
+
+
+class _TimelineRowAnswersItemRequired(TypedDict):
+    question: int
+
+
+class TimelineRowAnswersItem(_TimelineRowAnswersItemRequired, total=False):
+    picked: list[str]
+    text: str
+    note: str
 
 
 class _TimelineRowQuestionsItemRequired(TypedDict):

@@ -316,6 +316,7 @@
         "Limits.sealed_model_login_max_bytes",
         "Limits.free_model_requests",
         "MessageResult.max_cost_usd",
+        "MessageCreate.answers",
         "MessageCreate.max_cost_usd",
         "MessageCreate.after_message_id",
         "MessageCreate.question_asked_at",
@@ -476,6 +477,7 @@
         "RunResult.artifact",
         "RunError.details",
         "RunError.limit",
+        "TimelineRow.answers",
         "TimelineRow.questions",
         "TimelineRow.first",
         "TimelineRow.of",
@@ -75669,6 +75671,41 @@
             "$ref": "#/components/schemas/TimelineUsage",
             "x-agentrun-serve-note": "On the `usage` row, the run's cost so far. On a paid tool's charge row (a `phase` row, \"Tool cost: monid charged $0.0260 for monid:apollo/people/match\", `tool_name` the tool, `tool_use_id` the call), that charge alone. On a browser call's `tool_use` row (`tool_name` one of the browser's tools: snapshot, run, browser_read, ...), the browser session time booked under that call: what the session ran since its last charge, and, on the session's last call, its release's charge topped up to the provider's minimum. A browser charge has no row of its own. A charge booked after the row was served (a release after the answer) is served as a change of that row, with the same `id` and its new `usage`. `requests` is 0 on every row but the usage row; `usd` is null once a charge on the row has no price, with `so_far_usd` and `unpriced` saying what is known; on the usage row, `free` says a $0 is because every model request went to a free model (\"Cost: $0 · free model over 3 model requests\"). The run's cost counts each charge once, wherever it shows: summing every row's `usage` but the usage row's gives what its paid tools charged."
           },
+          "answers": {
+            "type": "array",
+            "minItems": 1,
+            "x-agentrun-serve": "choices/1",
+            "description": "Answers by zero-based place in pending.questions. Send with question_asked_at in place of content, without said. An omitted or blank answer leaves that place unanswered.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "question"
+              ],
+              "properties": {
+                "question": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "picked": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Exact labels from the question, at most one unless multiSelect."
+                },
+                "text": {
+                  "type": "string",
+                  "description": "Your own answer, alongside picks only when multiSelect is true."
+                },
+                "note": {
+                  "type": "string",
+                  "description": "A note about your picks."
+                }
+              }
+            }
+          },
           "questions": {
             "type": "array",
             "minItems": 1,
@@ -76460,15 +76497,47 @@
       "MessageCreate": {
         "type": "object",
         "additionalProperties": false,
-        "required": [
-          "content"
-        ],
         "properties": {
           "content": {
             "type": "string",
             "minLength": 1,
             "description": "At most `limits.max_message_chars`. Not only whitespace.",
             "pattern": "\\S"
+          },
+          "answers": {
+            "type": "array",
+            "minItems": 1,
+            "x-agentrun-serve": "choices/1",
+            "description": "Answers by zero-based place in pending.questions. Send with question_asked_at in place of content, without said. An omitted or blank answer leaves that place unanswered.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "question"
+              ],
+              "properties": {
+                "question": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "picked": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Exact labels from the question, at most one unless multiSelect."
+                },
+                "text": {
+                  "type": "string",
+                  "description": "Your own answer, alongside picks only when multiSelect is true."
+                },
+                "note": {
+                  "type": "string",
+                  "description": "A note about your picks."
+                }
+              }
+            }
           },
           "max_cost_usd": {
             "type": "number",
@@ -76667,6 +76736,40 @@
             "description": "The run's own tool keys, by name: a value for each tool key its revision reads (its tools', its workflow nodes' and decision providers', and those its template declares), which its tools use in place of the server's key of that name. Sealed into the run's launch, opened at each claim for its tools alone, erased from the store by the write that ends the run's turn; never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint, and cut from what the run writes. 422 at `keys.<NAME>` for a name that is not a tool key, or one no tool of the run's revision reads (a model key goes in `model_key`), and 422 `invalid` there for a value under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII). On a server started with AGENTRUN_RUN_KEYS=1, a run of an agent made from a template that declares a tool key the server does not hold is 409 `agent_not_runnable` at `keys.<NAME>` without it. On a message they replace the run's keys in the message's own write, read from the run's next claim on (a turn still going keeps the keys it opened); a message without them keeps the keys the run holds, which are none once its last turn ended.",
             "x-agentrun-serve": "runkeys/1"
           }
+        },
+        "if": {
+          "required": [
+            "answers"
+          ]
+        },
+        "then": {
+          "required": [
+            "question_asked_at"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "content"
+                ]
+              },
+              {
+                "required": [
+                  "said"
+                ]
+              }
+            ]
+          },
+          "properties": {
+            "expect_mode": {
+              "const": "answer"
+            }
+          }
+        },
+        "else": {
+          "required": [
+            "content"
+          ]
         }
       },
       "MessageResult": {

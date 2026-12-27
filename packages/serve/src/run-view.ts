@@ -740,6 +740,7 @@ export interface RunMoment {
   /** When the question it waits on was asked (`pending.asked_at`, kind question), while that question is what it waits
    *  on (no approval, cap or hand-back before it): what a message's `question_asked_at` is checked against. */
   readonly questionAskedAt?: string;
+  readonly questions?: Question[];
   readonly ambiguousQuestion?: true;
   /** The run's harness takes a message mid-turn (pi and every workflow run): else a message to a working run follows the
    *  turn as a new one (follow_up), never a steer it cannot do. */
@@ -800,6 +801,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
   // before it (an approval, the cap, a hand-back) is what the run waits on.
   const asks = waiting === undefined && pausedWords === undefined && facts.browserAsk() === undefined && facts.computerAsk?.() === undefined;
   const question = status === "input_required" && state === "waiting" && asks ? pendingOf(run.rows, run.ofChild) : null;
+  const lastAsk = question?.kind === "question" && question.questions ? meaningful(run.rows, run.ofChild) : undefined;
   return {
     id: run.id,
     agentId: run.agentId,
@@ -815,7 +817,9 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
     heldIdle: run.kind === "agentic" && !run.pane && (live || run.idlePaused === true) && status === "working" && state === "idle" && !facts.holdFinishing?.(),
     awaitingAnswer: status === "input_required" && state === "waiting",
     ...(question?.kind === "question" ? { questionAskedAt: question.asked_at } : {}),
-    ...(question?.kind === "question" && run.rows.filter((event) => event.kind === "waiting" && event.timestamp === question.asked_at).length > 1
+    ...(question?.kind === "question" && question.questions ? { questions: question.questions } : {}),
+    ...(question?.kind === "question" && run.rows.filter((event) => event.kind === "waiting" && event.timestamp === question.asked_at
+      && (!lastAsk || event === lastAsk || !sameRound(event, lastAsk))).length > 1
       ? { ambiguousQuestion: true as const } : {}),
     // Whether its harness takes a message mid-turn (runs.ts steers): every workflow run, and an agentic run whose harness
     // steers (pi).

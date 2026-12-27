@@ -5495,6 +5495,16 @@ const RUN_FIELDS: Record<string, Json> = {
     "x-agentrun-serve": "stoppedfor/1",
   },
 };
+const ANSWERS = {
+  type: "array", minItems: 1, "x-agentrun-serve": "choices/1",
+  description: "Answers by zero-based place in pending.questions. Send with question_asked_at in place of content, without said. An omitted or blank answer leaves that place unanswered.",
+  items: closedWith({ question: { type: "integer", minimum: 0 } }, {
+    picked: { type: "array", uniqueItems: true, items: { type: "string" }, description: "Exact labels from the question, at most one unless multiSelect." },
+    text: { type: "string", description: "Your own answer, alongside picks only when multiSelect is true." },
+    note: { type: "string", description: "A note about your picks." },
+  }),
+};
+
 const QUESTIONS = {
   type: "array", minItems: 1, "x-agentrun-serve": "choices/1",
   description: "In pending, this means the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
@@ -5735,6 +5745,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     max_cost_usd: { type: "number", description: "The run's whole-run cap in USD after the message, when the message sent `max_cost_usd`; absent otherwise.", "x-agentrun-serve": "lowercap/1" },
   },
   MessageCreate: {
+    answers: ANSWERS,
     max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "The cap of the turn the message opens, for the whole run, written with the message and in force before that turn's first request. Today only a lower one is accepted. Only on a message to a run that is input_required, idle, with `pending.kind` stopped or model_key_spent (409 `not_continuable` otherwise, or when the run moved on meanwhile). 422, nothing written, the message included: not below the run's cap (raise it with PATCH), below what it spent, a spend that is not final yet (a bound, an unknown or unpriced cost, a call still held), a run started with `limits` or with no cap. From then on every PATCH of the run's cap sends `after_message_id`.", "x-agentrun-serve": "lowercap/1" },
     after_message_id: { type: ["string", "null"], description: "What the sender last read as the run's `after_message_id`: a run that has taken a message since is 409 `raise_superseded`, nothing written, so a message written for one stop never applies to a later one. Null: no message yet. Absent: not checked. A repeat of an accepted message (the same Idempotency-Key and body) is answered as the first time.", "x-agentrun-serve": "lowercap/1" },
     // messagequestion/1: a message that is the answer to one question, or nothing.
@@ -6214,6 +6225,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   TimelineRow: {
+    answers: ANSWERS,
     questions: QUESTIONS,
     first: { type: "integer", minimum: 0, description: "Index of this waiting row's first question in the wait.", "x-agentrun-serve": "choices/1" },
     of: { type: "integer", minimum: 1, description: "Total questions in this wait.", "x-agentrun-serve": "choices/1" },
@@ -7371,6 +7383,11 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   changed.push("POST /runs/{run_id}/stop");
   // messagequestion/1: a message sent as the answer to one question (MessageCreate.question_asked_at) is 412 once that
   // question is not the one the run waits on.
+  const message = schemas.MessageCreate!;
+  delete message.required;
+  message.if = { required: ["answers"] };
+  message.then = { required: ["question_asked_at"], not: { anyOf: [{ required: ["content"] }, { required: ["said"] }] }, properties: { expect_mode: { const: "answer" } } };
+  message.else = { required: ["content"] };
   const sendMessage = (doc.paths["/runs/{run_id}/messages"] as Json).post as Json & { responses: Record<string, Json> };
   sendMessage.responses = { ...sendMessage.responses, ...errors(412) };
   sendMessage.description = `${String(sendMessage.description ?? "").trimEnd()}\nHere a hosted server (\`features.messages.durable_after_message\`) keeps a message's \`Idempotency-Key\` for seven days, not \`limits.idempotency_ttl_s\`: the same key and body answers the first message, and another body is \`409 idempotency_mismatch\`.\n`.trimStart();

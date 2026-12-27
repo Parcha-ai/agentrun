@@ -989,7 +989,13 @@ export interface components {
     free_model_requests?: number;
   };
   MessageCreate: {
-    content: string;
+    content?: string;
+    answers?: {
+      question: number;
+      picked?: string[];
+      text?: string;
+      note?: string;
+    }[];
     max_cost_usd?: number;
     after_message_id?: string | null;
     question_asked_at?: string;
@@ -2195,6 +2201,12 @@ export interface components {
     session?: string;
     path?: string;
     usage?: components["TimelineUsage"];
+    answers?: {
+      question: number;
+      picked?: string[];
+      text?: string;
+      note?: string;
+    }[];
     questions?: {
       question: string;
       multiSelect: boolean;

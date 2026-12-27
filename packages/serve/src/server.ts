@@ -4286,7 +4286,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await refuseLoginEgressUnkept(store.runners, store.settings, env);
       return signInMoveOf((await store.runs.launch(run.id)).body, heldAccess(access, env));
     },
-    triggers, targets, runWrite, cutHeld,
+    triggers, targets, runWrite, cutHeld, serverSecrets,
     heldValues: (runId) => heldValuesOver(store, sealKey, runId),
     // A console key's or session's message, never a server token's (message-check.ts): put to the launch hook's host first.
     checkMessage: async (req, run, text) => {

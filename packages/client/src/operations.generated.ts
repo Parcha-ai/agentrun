@@ -1419,7 +1419,13 @@ export type RunFile = {
 };
 
 export type MessageCreate = {
-  content: string;
+  content?: string;
+  answers?: Array<{
+    question: number;
+    picked?: Array<string>;
+    text?: string;
+    note?: string;
+  }>;
   max_cost_usd?: number;
   after_message_id?: string | null;
   question_asked_at?: string;
@@ -1613,6 +1619,12 @@ export type TimelineRow = {
   session?: string;
   path?: string;
   usage?: TimelineUsage;
+  answers?: Array<{
+    question: number;
+    picked?: Array<string>;
+    text?: string;
+    note?: string;
+  }>;
   questions?: Array<{
     question: string;
     multiSelect: boolean;

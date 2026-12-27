@@ -106,6 +106,7 @@ export type TimelineEvent = {
    *  posted digest). Absent when `holds` withholds them whole. */
   tool_input?: Obj;
   questions?: Question[];
+  answers?: import("../question-answers.js").Answer[];
   first?: number;
   of?: number;
   /** On a `tool_result` row of a timeline read with `calls`: the call's output whole to `calls.result` characters (its

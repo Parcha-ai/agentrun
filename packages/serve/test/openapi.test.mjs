@@ -508,6 +508,17 @@ test("the contract's operations are as vendored; this server's own are added and
     for (const field of fields) assert.ok(!components.schemas[name].required.includes(field), `${name}.${field} is optional here`);
     components.schemas[name].required = VENDORED.components.schemas[name].required;
   }
+  // Only an answer to a specific open question can take the place of the required content.
+  const { if: condition, then: structured, else: plain, ...message } = components.schemas.MessageCreate;
+  assert.equal(message.required, undefined);
+  assert.equal(doc.components.schemas.MessageCreate.properties.answers["x-agentrun-serve"], "choices/1");
+  assert.deepEqual(condition, { required: ["answers"] });
+  assert.deepEqual(structured, {
+    required: ["question_asked_at"], not: { anyOf: [{ required: ["content"] }, { required: ["said"] }] },
+    properties: { expect_mode: { const: "answer" } },
+  });
+  assert.deepEqual(plain, { required: ["content"] });
+  components.schemas.MessageCreate = { ...message, ...plain };
   // A contract property this server always sends (CAPABILITIES_SENT's `models`) is required here though the contract's is
   // not: taken out of the required list, and listed with the rest.
   const capabilities = components.schemas.Capabilities;
