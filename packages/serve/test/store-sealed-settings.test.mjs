@@ -3,7 +3,7 @@
 // seal key none is read. And openServerSecretsOverStore wires each adapter's store settings into the server's redaction
 // list, the deleted door token no longer a source. A real store on a temp file.
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -149,7 +149,7 @@ test("openServerSecretsOverStore wires each adapter's store settings into the re
   assert.ok(secrets.values().includes("a-secret-bot-token-value"), "the set value is in the redaction list");
 });
 
-const { privateKey: PEM_KEY } = (await import("node:crypto")).generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs1", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
+const { privateKey: PEM_KEY } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs1", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
 const appSpec = { scope: "server", fields: { app_id: { public: true }, installations: { public: true }, private_key: { format: "pem" }, webhook_secret: {} } };
 
 test("a public field is kept sealed of any length and whitespace, and never listed as a secret; a PEM field takes only a PEM key and lists it whole and by its lines", async (t) => {

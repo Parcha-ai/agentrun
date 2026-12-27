@@ -24,13 +24,14 @@ import { SECRET_GRANTS_KEY } from "../dist/onepassword/grants.js";
 import { VaultLease } from "../dist/onepassword/lease.js";
 import { LATE, paneSecrets } from "../dist/onepassword/pane-secrets.js";
 import { SECRET_USAGE } from "../dist/onepassword/secret-command.js";
+import { operatorGithubTokens, paneGetsOperatorToken } from "../dist/runner/operator-github.js";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
 import { parse as parseToml } from "smol-toml";
 
 const { bridgeConnection, PANE_COMMAND_ENV, PANE_MODEL_KEY_ENV, runnerCodex, sessionConfig } = await import("../dist/runner/codex-attach.js");
 const { PANE_MCP_TOKEN_ENV } = await import("../dist/runner/pane-mcp.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
-const { secretRun } = await import("../dist/onepassword/codex-secrets.js");
+const { codexRelay, GRANT_MS, secretRun } = await import("../dist/onepassword/codex-secrets.js");
 
 /** A folder of the test's own, removed when it ends. Not support.mjs's scratch: support.mjs points npm at no registry,
  *  and the pinned Codex is fetched from npm as the runner fetches it. */
@@ -669,8 +670,6 @@ test("a person's own command in a Codex pane (the front's run: a !command, a vie
 
 // The run's operator GitHub token (runner/operator-github.ts), as pane-bridge.ts hands it to pi's and Claude Code's
 // commands: here to each command Codex starts through exec-server and each a person runs through the front.
-const { operatorGithubTokens, paneGetsOperatorToken } = await import("../dist/runner/operator-github.js");
-const { codexRelay, GRANT_MS } = await import("../dist/onepassword/codex-secrets.js");
 const TOKEN = "not-a-secret-operator-token-0001";
 const MINUTE = 60_000;
 /** A claim's operator tokens over an ask that always gives TOKEN; `revoked` lists each token the release revoked. */
