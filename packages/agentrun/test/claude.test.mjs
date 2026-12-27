@@ -14,6 +14,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { attachOf, CLAUDE_INTEGRITY, CLAUDE_SDK_VERSION, CLAUDE_VERSION, claudeToRun, pinnedClaude } from "../lib/claude.mjs";
 import { PinError, cacheOf } from "../lib/pin.mjs";
+import { stranger } from "../../serve/test/fixtures/stranger.mjs";
 import { cli, refusedPort, scratch } from "./support.mjs";
 
 const TOKEN = "cli-test-token-0123456789";
@@ -92,6 +93,7 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
   let stale = [];
   const sockets = new Set();
   const server = createServer(async (req, res) => {
+    if (stranger(req, res)) return;
     let body = "";
     for await (const chunk of req) body += chunk;
     seen.requests.push(`${req.method} ${req.url}`);
@@ -560,7 +562,11 @@ test("a close that refuses the terminal (1008, 4401, 4403) is said by its reason
 /** A platform package as npm publishes the SDK's (package/claude), its binary FAKE_CLAUDE; and a registry serving it. */
 async function registry(t, bytes) {
   const asked = [];
-  const server = createServer((req, res) => (asked.push(req.url), res.writeHead(200).end(bytes)));
+  const server = createServer((req, res) => {
+    if (stranger(req, res)) return;
+    asked.push(req.url);
+    res.writeHead(200).end(bytes);
+  });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => server.close());

@@ -12,6 +12,7 @@ import { constants as osConstants } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { stranger } from "../../serve/test/fixtures/stranger.mjs";
 import { cli, longCache, scratch as scratchOf } from "./support.mjs";
 import { startingSignals } from "../lib/codex.mjs";
 
@@ -1869,7 +1870,11 @@ function ownCodex(dir, version) {
 /** A registry that answers anything with `bytes`, counting what it was asked. */
 async function fakeRegistry(t, bytes) {
   const asked = [];
-  const server = createServer((req, res) => (asked.push(req.url), res.writeHead(200).end(bytes)));
+  const server = createServer((req, res) => {
+    if (stranger(req, res)) return;
+    asked.push(req.url);
+    res.writeHead(200).end(bytes);
+  });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => server.close());

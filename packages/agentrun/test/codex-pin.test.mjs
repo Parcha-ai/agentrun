@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { CODEX_INTEGRITY, CODEX_TRIPLES, CODEX_VERSION, pinnedCodex } from "../lib/codex-pin.mjs";
 import { PinError } from "../lib/pin.mjs";
+import { stranger } from "../../serve/test/fixtures/stranger.mjs";
 import { scratch } from "./support.mjs";
 
 const quiet = { stderr: { write: () => true } };
@@ -33,6 +34,7 @@ function packageOf(dir, platform, says) {
 async function registry(t, bytes) {
   const asked = [];
   const server = createServer((req, res) => {
+    if (stranger(req, res)) return;
     asked.push(req.url);
     if (req.url !== `/@openai/codex/-/codex-${CODEX_VERSION}-linux-x64.tgz`) return res.writeHead(404).end();
     res.writeHead(200, { "content-type": "application/octet-stream" }).end(bytes);
