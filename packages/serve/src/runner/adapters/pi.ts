@@ -450,6 +450,57 @@ export async function piReasoningOf(route: { readonly provider: { readonly api: 
   return Object.fromEntries(["thinking", "output_config", "reasoning"].filter((key) => built![key] !== undefined).map((key) => [key, built![key]]));
 }
 
+/** Appended to every compaction summary request Pi sends through `models.completeSimple`. Pi 1.12.0's compaction
+ *  shortens long tool results in the summary copy to 2,000 characters with `[... N more characters truncated]`, without
+ *  saying that only the summary copy was shortened, so summaries can wrongly describe tool results as truncated or
+ *  values the assistant read in full as unverified. Drop this once Pi's own note says the result was read whole. */
+const SUMMARY_COPY_NOTE =
+  'Additional focus: Long tool results are shortened in this copy only, at each note "[... N more characters truncated]". The assistant read every one of them in full. Record what it reported from them as it reported it, and never describe those results as truncated or those values as unverified because of such a note.';
+
+type SimpleContext = Parameters<Models["completeSimple"]>[1];
+
+/** Return a shallow copy of `context` whose last user message ends with `SUMMARY_COPY_NOTE`, without mutating `context`. */
+function withSummaryCopyNote(context: SimpleContext): SimpleContext {
+  const { messages } = context;
+  let lastUser = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === "user") {
+      lastUser = i;
+      break;
+    }
+  }
+  if (lastUser === -1) return context;
+  const message = messages[lastUser]!;
+  const { content } = message;
+  if (typeof content === "string") {
+    if (content.endsWith(SUMMARY_COPY_NOTE)) return context;
+    const next = messages.slice();
+    next[lastUser] = { ...message, content: `${content}\n\n${SUMMARY_COPY_NOTE}` } as typeof message;
+    return { ...context, messages: next };
+  }
+  if (Array.isArray(content)) {
+    let lastText = -1;
+    for (let i = content.length - 1; i >= 0; i -= 1) {
+      if (content[i]?.type === "text") {
+        lastText = i;
+        break;
+      }
+    }
+    const nextContent = content.slice();
+    if (lastText !== -1) {
+      const part = nextContent[lastText] as { type: "text"; text: string };
+      if (part.text.endsWith(SUMMARY_COPY_NOTE)) return context;
+      nextContent[lastText] = { ...part, text: `${part.text}\n\n${SUMMARY_COPY_NOTE}` };
+    } else {
+      nextContent.push({ type: "text", text: SUMMARY_COPY_NOTE });
+    }
+    const next = messages.slice();
+    next[lastUser] = { ...message, content: nextContent } as typeof message;
+    return { ...context, messages: next };
+  }
+  return context;
+}
+
 /** The session on its proxy: pi's models through it, the host's tools and the gate as pi's extension, the root's state. */
 async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: SessionSpec, io: PiSessionIO, context: Context, tiers: TierProxies, broken: Set<string>): Promise<AdapterSession> {
   const { run, model, like } = options;
@@ -465,11 +516,13 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   for (const [tier, route, at] of tiers.each) models.setProvider(sessionProvider(route.provider.api, at, route.model, { provider: tierProvider(tier), keyName: "AGENTRUN_SESSION_KEY", ...(route.like ? { like: route.like } : {}), reasoning: false, keepOutcome: true, ...(tierStallMs(route) === undefined ? {} : { wait: tierStallMs(route) }) }));
   // A child made on an earlier claim keeps the tier's model it was made on; when the tier's model has changed since (the
   // server's AGENT_MODEL_STRONG, say), that one is not here, and the child resumes on the tier's model now, as a new call
-  // on the tier would run.
+  // on the tier would run. Compaction summaries (`completeSimple`) also append `SUMMARY_COPY_NOTE` here, covering both
+  // the root session and every tier model in one place.
   const tierModel = new Map(tiers.each.map(([tier, route]) => [tierProvider(tier), route.model]));
-  run.setModels(tierModel.size === 0 ? models : new Proxy(models, {
+  run.setModels(new Proxy(models, {
     get(target, key) {
-      if (key === "getModel") return (provider: string, id: string) => target.getModel(provider, id) ?? (tierModel.has(provider) ? target.getModel(provider, tierModel.get(provider)!) : undefined);
+      if (key === "getModel" && tierModel.size > 0) return (provider: string, id: string) => target.getModel(provider, id) ?? (tierModel.has(provider) ? target.getModel(provider, tierModel.get(provider)!) : undefined);
+      if (key === "completeSimple") return (m: Parameters<Models["completeSimple"]>[0], c: SimpleContext, o?: Parameters<Models["completeSimple"]>[2]) => target.completeSimple(m, withSummaryCopyNote(c), o);
       const value = Reflect.get(target, key, target);
       return typeof value === "function" ? value.bind(target) : value;
     },
