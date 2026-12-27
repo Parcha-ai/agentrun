@@ -51,9 +51,11 @@ async function checked(t, scenario) {
   const hidden = scenario === 'hidden' || scenario === 'hidden-host';
   // ending: the walk reads the child holding the socket, still the pin's program; by the next look it runs another one and
   // its files can't be read. In 'ending' it is on its way out: its state is not yet a zombie's, its flags say it exits. In
-  // 'ending-thread' another thread of it lives on. In 'hiding' it lives on and hides its files. In 'ending-unrelated' it is
+  // 'ending-thread' another thread of it lives on and holds the socket; in 'ending-first' that one holds nothing; in
+  // 'ending-together' it is on its way out too. In 'hiding' it lives on and hides its files. In 'ending-unrelated' it is
   // on its way out and no child of the pin. In 'ending-kept' its copy of the socket was not close-on-exec.
-  const ending = ['ending', 'ending-kept', 'ending-thread', 'ending-unrelated', 'hiding'].includes(scenario);
+  const ending = ['ending', 'ending-kept', 'ending-thread', 'ending-first', 'ending-together', 'ending-unrelated', 'hiding'].includes(scenario);
+  const threaded = ['ending-thread', 'ending-first', 'ending-together'].includes(scenario);
   let walked = false;
   let left = false;
   function owns(pid) {
@@ -69,8 +71,10 @@ async function checked(t, scenario) {
   function contents(path) {
     if (path === '/proc/self/net/tcp') return tcp;
     if (path === '/proc/self/net/tcp6') return 'header\n';
-    const [, , pid, entry] = path.split('/');
+    const [, , pid, entry, tid] = path.split('/');
     const child = Number(pid) === CHILD;
+    // The child's second thread, on its way out only in 'ending-together'.
+    if (entry === 'task') return `${tid} (fixture (cli)) S ${Array(5).fill('0').join(' ')} ${scenario === 'ending-together' ? 0x4 : 0} ${Array(40).fill('0').join(' ')}\n`;
     if (entry === 'stat') {
       const fields = Array(50).fill('0');
       fields[0] = 'S';
@@ -78,7 +82,7 @@ async function checked(t, scenario) {
         : Number(pid) !== PIN.pid && !['unrelated', 'ending-unrelated'].includes(scenario) ? PIN.pid : 1;
       fields[19] = child ? 200 : PIN.start;
       fields[9 - 3] = child && left && scenario !== 'hiding' ? String(0x400000 | 0x4) : String(0x400000);
-      fields[20 - 3] = child && scenario === 'ending-thread' ? '2' : '1';
+      fields[20 - 3] = child && threaded ? '2' : '1';
       for (const field of [26, 27, 28, 48, 49, 50, 51]) {
         fields[field - 3] = child && scenario === 'unreadable-layout' ? '0' : 10000 + field;
       }
@@ -116,6 +120,8 @@ async function checked(t, scenario) {
   intercept(fsp, 'readdir', async (path) => (path === '/proc' ? listed() : missing()));
   intercept(fs, 'readdirSync', (path) => {
     if (path === '/proc') return listed();
+    if (path === `/proc/${CHILD}/task` && threaded) return [String(CHILD), String(CHILD + 100)];
+    if (path.startsWith(`/proc/${CHILD}/task/`)) return scenario === 'ending-thread' ? ['8'] : scenario === 'ending-first' ? [] : missing('EACCES');
     if (path.endsWith('/fd')) {
       if (hidden || (left && scans === 1 && path === `/proc/${CHILD}/fd`)) return missing('EACCES');
       return owns(Number(path.split('/')[2])) ? ['8'] : [];
@@ -126,6 +132,7 @@ async function checked(t, scenario) {
     const [, , pid, entry, fd] = path.split('/');
     if (entry === 'exe') return executable(Number(pid));
     if (entry === 'ns') return 'user:[fixture]';
+    if (entry === 'task' && Number(pid) === CHILD && scenario === 'ending-thread') return LINK;
     if (entry === 'fd' && fd === '8' && owns(Number(pid))) {
       if (closeAfterLink && Number(pid) === CHILD && !scheduled) {
         scheduled = true;
@@ -211,12 +218,14 @@ test("a child in the middle of its exec whose copy of the socket is not close-on
   }]);
 });
 
-test('a request can settle while a child that ran its program ends', async (t) => {
-  const verdict = await checked(t, 'ending');
-  assert.deepEqual([verdict.ok, verdict.step, verdict.rescans, verdict.holders], [true, 'pinned', 1, [PIN]]);
-});
+for (const [scenario, what] of [['ending', ''], ['ending-together', ', every thread of it'], ['ending-first', ', its first thread first']]) {
+  test(`a request can settle while a child that ran its program ends${what}`, async (t) => {
+    const verdict = await checked(t, scenario);
+    assert.deepEqual([verdict.ok, verdict.step, verdict.rescans, verdict.holders], [true, 'pinned', 1, [PIN]]);
+  });
+}
 
-for (const [scenario, what] of [['hiding', 'lives on and hides its files'], ['ending-thread', 'ends its first thread while another lives on'],
+for (const [scenario, what] of [['hiding', 'lives on and hides its files'], ['ending-thread', 'ends its first thread while another lives on with the socket'],
   ['ending-kept', 'kept the socket ends']]) {
   test(`a child that runs another program and ${what} is refused at once`, async (t) => {
     const verdict = await checked(t, scenario);
