@@ -52,6 +52,8 @@ export type BeforeRequest = (request: {
   /** The node's `budget_usd`, if it set one, and what its session has spent so far: a request whose cost is unknown at
    *  the figure its host held for it (`holdUsd`), and null when one has no such figure. */
   budgetUsd?: number; spentUsd: number | null;
+  /** `spentUsd` counts a request booked at the most it can have cost: a refusal's words say "at most". */
+  spentAtMost?: true;
   /** On a run with allowances (runBooking's `charges`), the part of `spentUsd` each provider charged, by the provider
    *  its runner.request names (`charged_by`); the rest of it names none. Absent: none of it is told apart. */
   spentByUsd?: Readonly<Record<string, number>>;
@@ -524,6 +526,10 @@ export async function modelPortFor(writer: SessionWriter, options: ModelPortOpti
   return bookingFor(writer, { ...options, records: options.records ?? (await writer.read()) });
 }
 
+/** Whether the spend `records` say counts a request booked at the most it can have cost (turnCostOf's `atMost`), as one
+ *  cut with no answer is. */
+export const countsAtMost = (records: readonly SessionRecord[]): boolean => records.some((r) => r.kind === RUNNER_RECORDS.turn && turnCostOf((r.data ?? {}) as Parameters<typeof turnCostOf>[0]).atMost);
+
 /** What a session's runner records say: the turn of each paid request that left, in order (`turns`), what its host held
  *  for each (`held`), the label of each the host sent beside the harness's own (`hosts`), which were answered, and the
  *  session's spend (null: unknown). A turn is a paid request that left: counted from the records written before each one
@@ -762,10 +768,16 @@ const handoffDone = (scope: string) => {
 function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records: readonly SessionRecord[] }): ModelBooking {
   const node = { key: options.key, label: options.label ?? options.key, ...(options.executionPath === undefined ? {} : { executionPath: options.executionPath }) };
   const limit = options.maxTurns ?? null;
-  const append = options.append ?? ((records: SessionRecord[]) => writer.append(records));
+  const appendRows = options.append ?? ((records: SessionRecord[]) => writer.append(records));
+  const append = async (records: SessionRecord[]) => {
+    await appendRows(records);
+    if (countsAtMost(records)) spentAtMost = true;
+  };
   const emit = (event: ModelPortEvent) => options.onEvent?.({ ...event, ...node });
   // What this session's records say when it opens (sessionSpendOf).
   const read = sessionSpendOf(options.records);
+  /** The session's spend counts a request booked at the most it can have cost (countsAtMost). */
+  let spentAtMost = countsAtMost(options.records);
   const inherited = read.turns;
   const hosts = read.hosts;
   let turns = inherited.length;
@@ -924,7 +936,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     if (limit !== null && turns >= limit) throw end("turn_limit");
     // A host that makes the request wait for room (runBooking) lets it go at its client's abort or the booking's own stop.
     const halted = () => options.stopped?.(host === undefined ? {} : { host }) ?? failed ?? options.draining?.();
-    const verdict = await options.beforeRequest?.({ ...node, model, turn: turns + 1, maxTurns: limit, ...(options.budgetUsd === undefined ? {} : { budgetUsd: options.budgetUsd }), spentUsd, inFlight: open.map((f) => ({ ...f })), inputTokensMax, ...(counted === undefined ? {} : { inputTokensCounted: Math.min(counted, measured!) }), ...(inputTokensCached === undefined ? {} : { inputTokensCached }), ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }), ...(signal ? { signal } : {}), halted,
+    const verdict = await options.beforeRequest?.({ ...node, model, turn: turns + 1, maxTurns: limit, ...(options.budgetUsd === undefined ? {} : { budgetUsd: options.budgetUsd }), spentUsd, ...(spentAtMost ? { spentAtMost: true as const } : {}), inFlight: open.map((f) => ({ ...f })), inputTokensMax, ...(counted === undefined ? {} : { inputTokensCounted: Math.min(counted, measured!) }), ...(inputTokensCached === undefined ? {} : { inputTokensCached }), ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }), ...(signal ? { signal } : {}), halted,
       ...(conversation === undefined ? {} : { conversation }), ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }), ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }), ...(outputShare === undefined ? {} : { outputShare }), ...(feeUsd === undefined ? {} : { feeUsd }), ...(paid ? { paid } : {}), ...(side ? { side } : {}), ...(unanswered ? { unanswered } : {}), ...(noted ? { noted,...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}), ...(inputTokensAgain === undefined ? {} : { inputTokensAgain }), ...(host === undefined ? {} : { host }), ...(route === undefined ? {} : { route }) });
     if (verdict && "refuse" in verdict) throw end("refused", verdict.refuse, typeof verdict.code === "string" ? verdict.code : undefined);
     const turn = turns + 1;
