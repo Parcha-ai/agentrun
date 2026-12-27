@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: fix
----
-A capped run on a server that absorbs providers (`AGENTRUN_ABSORBED_PROVIDERS`) is no longer wound down by their charges. The cap already admitted each absorbed step and left its charge out of the run's spend, but the cap's wrap-up still counted it: once what an absorbed provider charged passed the cap less what the run keeps back to answer, the next model request carried the "finish now" note and the tools gate refused every later tool call. The note and the gate now leave those charges out, and an absorbed step's hold while it is under way (a queued job, say), as admission does. This changes behavior today for servers that absorb `jev`, `parallel` or `exa`: a capped run whose web calls go through them keeps calling tools until its own model spend nears the cap, where before their charges ended its tool use early. On a server that absorbs `parallel`, a $0.113 run asked to read six pages through Parallel's extract read four before; it now reads all six. Each charge is still booked under its provider and shown by `GET /runs/{id}/usage`. A server that absorbs nothing is unchanged.
