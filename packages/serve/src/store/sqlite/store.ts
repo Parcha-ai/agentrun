@@ -2673,6 +2673,8 @@ class SqliteStore implements Store, LeaseStore {
           await lockCommandsOf(tx, runId);
           if (receipt) await reserveReceipt(tx, receipt, now);
           await d.lockRow(tx, "runs", "id", runId, "update");
+          // Read under the run's lock: a person's stop that landed since the caller read the run stands.
+          if (firing?.completedOnly && !await tx.get("SELECT 1 FROM runs WHERE id = ? AND state = 'ended'", runId)) throw new RunFinal(runId);
           const head = await readUsageHead(tx, runId);
           await refuseMovedOn(tx, runId, afterMessageId);
           // The one door every reopen goes through, a grade's, a trigger's and an attached client's with a message's.

@@ -34,9 +34,6 @@ export function fakeClock(start) {
  *  A fired run does run on the runner beside a test's server (support.mjs's serve) now: a case still off under these words
  *  either has not been looked at since, or expects of the server something else than it does today. */
 export const RUN_EXEC = "waits on running a fired run on the runner (dispatch and command delivery)";
-/** A case that sends a message_run firing to a run that has completed and expects it to open again. Today such a firing
- *  fails (not_continuable, "This run is finished.") and writes nothing; one to a run that is working is delivered. */
-export const MESSAGE_RUN = "waits on delivering a message_run target over the store";
 export const keyOf = (kind, id, what) => `fir_${createHash("sha256").update(`${kind}\n${id}\n${what}`).digest("hex").slice(0, 32)}`;
 export const schedule = (id, source, extra = {}) => ({ name: "nightly", source: { kind: "schedule", ...source }, target: { kind: "start_run", agent_id: id, input: { content: "Say hello." }, max_cost_usd: 0.5 }, ...extra });
 

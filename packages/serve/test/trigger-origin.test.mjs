@@ -14,7 +14,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import * as timeline from "../dist/timeline/index.js";
 import { follow, runDir, scratch, serve, withEnv } from "./support.mjs";
-import { MESSAGE_RUN, fakeClock, firings, made, schedule } from "./trigger-support.mjs";
+import { fakeClock, firings, made, schedule } from "./trigger-support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { offlineBrowserbase } from "./fixtures/offline-browserbase.mjs";
 
@@ -85,8 +85,8 @@ for (const harness of ["pi", "claude-agent"]) {
   });
 }
 
-test("a webhook trigger's message to a run is the trigger's, owner false: the run's first message stays the person's", { timeout: 120_000, skip: MESSAGE_RUN }, async (t) => {
-  withEnv(t, SEAL);
+test("a webhook trigger's message to a run is the trigger's, owner false: the run's first message stays the person's", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { ...SEAL, AGENTRUN_RUN_WAKES: "1" });
   const { api, baseUrl, data } = await serve(t);
   await made(api, "chat");
   const run = await api("POST", "/agents/chat/runs", { input: { content: "Say hello." }, max_cost_usd: 1 });

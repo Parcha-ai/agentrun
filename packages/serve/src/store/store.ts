@@ -1086,6 +1086,9 @@ export interface MessageFiring {
   readonly triggerId: string;
   readonly key: string;
   readonly conversation?: string;
+  /** The message opens only a run that completed (state 'ended'), never one a person stopped: that is RunFinal, nothing
+   *  written (Runs.reopen). */
+  readonly completedOnly?: true;
   /** The server clock at the host's delivery check. Without prior admission, use the store's clock. */
   readonly admittedAt?: number;
 }
