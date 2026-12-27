@@ -406,3 +406,119 @@ test("an HTTP/2 stream reset part way, and a session broken with invalid frames:
     }
   }
 });
+
+// Small reads and a long one on the same connection.
+for (const [kind, small] of [
+  ["read whole", async (disk, key, size) => (await disk.getRange(key, `bytes=0-${size - 1}`)).body],
+  ["streamed", async (disk, key, size) => {
+    const parts = [];
+    for await (const chunk of disk.getRangeStream(key, `bytes=0-${size - 1}`)) parts.push(Buffer.from(chunk));
+    return Buffer.concat(parts);
+  }],
+]) {
+  test(`many small files, ${kind}, beside a long read on the same connection: the long read ends whole on its first request`, { timeout: 60_000 }, async (t) => {
+    const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "archil-read-end-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const made = spawnSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", join(dir, "key.pem"), "-out", join(dir, "cert.pem"), "-days", "1", "-subj", "/CN=127.0.0.1"], { stdio: "ignore" });
+    if (made.status !== 0) return t.skip("the openssl CLI can't make a certificate here");
+    const [long, short] = [30_000, 2_000];
+    const headers = (id, size) => frame(HEADERS, 4, id, Buffer.concat([header(":status", "206"), header("content-range", `bytes 0-${size - 1}/${size}`), header("content-length", String(size)), header("etag", V1)]));
+    let sessions = 0;
+    let requests = 0;
+    let endLong;
+    const sockets = new Set();
+    const server = tls.createServer({ key: readFileSync(join(dir, "key.pem")), cert: readFileSync(join(dir, "cert.pem")), ALPNProtocols: ["h2"] }, (socket) => {
+      sessions++;
+      sockets.add(socket);
+      socket.on("error", () => {});
+      socket.write(frame(SETTINGS, 0, 0));
+      let held = Buffer.alloc(0);
+      let greeted = false;
+      socket.on("data", (bytes) => {
+        held = Buffer.concat([held, bytes]);
+        if (!greeted) {
+          if (held.length < 24) return;
+          held = held.subarray(24);
+          greeted = true;
+        }
+        while (held.length >= 9 && held.length >= 9 + held.readUIntBE(0, 3)) {
+          const [type, flags, id] = [held[3], held[4], held.readUInt32BE(5)];
+          held = held.subarray(9 + held.readUIntBE(0, 3));
+          if (type === SETTINGS && !(flags & 1)) socket.write(frame(SETTINGS, 1, 0));
+          if (type !== HEADERS) continue;
+          // The first request is the long read's: its first half now, the rest once the small ones are done.
+          if (++requests === 1) {
+            socket.write(Buffer.concat([headers(id, long), frame(DATA, 0, id, BODY.subarray(0, long / 2))]));
+            endLong = () => socket.write(Buffer.concat([frame(DATA, 0, id, BODY.subarray(long / 2, long)), frame(DATA, 1, id)]));
+          } else socket.write(Buffer.concat([headers(id, short), frame(DATA, 0, id, BODY.subarray(0, short)), frame(DATA, 1, id)]));
+        }
+      });
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const agent = new Agent({ allowH2: true, connections: 1, connect: { rejectUnauthorized: false } });
+    const plain = globalThis.fetch;
+    globalThis.fetch = (url, init) => undiciFetch(url, { ...init, dispatcher: agent });
+    try {
+      const base = `https://127.0.0.1:${server.address().port}`;
+      const disk = archilDisk({ disk: DISK, region: "aws-us-east-1", key: () => "loopback-dummy", baseUrl: base, s3BaseUrl: `${base}/` });
+      const parts = [];
+      let begun;
+      const first = new Promise((resolve) => (begun = resolve));
+      const reading = (async () => {
+        for await (const chunk of disk.getRangeStream("long", `bytes=0-${long - 1}`)) {
+          parts.push(Buffer.from(chunk));
+          begun();
+        }
+      })();
+      reading.catch(() => begun());
+      await first;
+      let next = 0;
+      await Promise.all(Array.from({ length: 8 }, async () => {
+        while (next++ < 1_100) assert.ok(Buffer.from(await small(disk, `small-${next}`, short)).equals(BODY.subarray(0, short)), "a small file is whole");
+      }));
+      endLong();
+      await reading;
+      assert.ok(Buffer.concat(parts).equals(BODY.subarray(0, long)), "the long read is whole");
+      assert.deepEqual({ sessions, requests }, { sessions: 1, requests: 1_101 });
+    } finally {
+      globalThis.fetch = plain;
+      for (const socket of sockets) socket.destroy();
+      await agent.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+}
+
+// A body whose every byte came and whose end does not.
+for (const [kind, readWhole] of [
+  ["read whole", async (disk, signal) => Buffer.from((await disk.getRange(`${ROOT}/${PATH}`, `bytes=0-${SIZE - 1}`, signal)).body)],
+  ["streamed", read],
+]) {
+  const endless = (t) => gateway(t, (_, { response }) => {
+    response.writeHead(206, { "content-range": `bytes 0-${SIZE - 1}/${SIZE}`, etag: V1 });
+    response.write(BODY);
+  });
+
+  test(`a body whose end never comes, ${kind}: the whole file is given after a second at most, on one request`, { timeout: 20_000 }, async (t) => {
+    const { disk, seen } = await endless(t);
+    const at = Date.now();
+    assert.ok((await readWhole(disk)).equals(BODY));
+    const took = Date.now() - at;
+    assert.ok(took >= 900 && took < 2_500, `${took} ms`);
+    assert.equal(seen.length, 1);
+  });
+
+  test(`a read stopped while it waits for the body's end, ${kind}, lets go at once`, { timeout: 20_000 }, async (t) => {
+    const { disk, seen } = await endless(t);
+    const stop = new AbortController();
+    let settled = false;
+    const reading = readWhole(disk, stop.signal).catch(() => undefined).finally(() => { settled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(settled, false, "it waits for the end");
+    const at = Date.now();
+    stop.abort(new Error("stopped"));
+    await reading;
+    assert.ok(Date.now() - at < 300, `${Date.now() - at} ms`);
+    assert.equal(seen.length, 1);
+  });
+}
