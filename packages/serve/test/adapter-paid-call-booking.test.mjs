@@ -128,12 +128,14 @@ test("a paid call answered 400 (Parallel refused it, unbilled) is settled at $0,
   assert.ok(asked.length >= 2 && typeof asked.at(-1) === "number" && Math.abs(asked.at(-1)) < 1e-12, `the request after it is asked with $0 (a known spend), its hold let go by its settle: ${JSON.stringify(asked)}`);
 });
 
-for (const [what, script, reads] of [
-  ["search the model called", { call: "tool" }, true],
-  ["search a script called", { call: "codemode", args: { script: "return await tools.tool({});" } }, true],
-  ["tool that acts", { call: "tool" }, false],
+const SCRIPT = { call: "codemode", args: { script: "return await tools.tool({});" } };
+for (const [what, script, reads, told] of [
+  ["search the model called", { call: "tool" }, true, "It has no result. Call it again if you still need it."],
+  ["search a script called", SCRIPT, true, "A call it had started may have taken effect: check before you run it again."],
+  ["tool that acts", { call: "tool" }, false, "may have ended with some or all of it done"],
+  ["tool that acts, which a script called", SCRIPT, false, "A call it had started may have taken effect: check before you run it again."],
 ]) {
-  test(`pi: a paid ${what}, cut by its runner's stop: sent once over both runners, and booked once`, { timeout: 60_000 }, async (t) => {
+  test(`pi: a paid ${what}, cut by its runner's stop: sent once over both runners, booked once, and the model told what it can know`, { timeout: 60_000 }, async (t) => {
     const opened = await stores({ runners: 2 });
     await queue(opened.server, "run-1");
     const requests = [];
@@ -166,6 +168,8 @@ for (const [what, script, reads] of [
     await until(async () => (await opened.server.runs.get("run-1")).state === "ended", "the run ends well", 15_000);
     await second.close();
     assert.equal(sent, 1);
+    const read = JSON.stringify(requests.at(-1).messages.at(-1));
+    assert.ok(read.includes(told), read);
     assert.equal((await paidRequestsOf(opened.runners[1])).length, 1);
     const booked = (await recordsOf(opened.runners[1])).filter((record) => record.kind === "runner.turn").map(({ data }) => data.usd ?? data.bookedUsd);
     assert.deepEqual(booked.filter((usd) => usd > 0), [0.001], "its price, once: the model's own requests are free here");
