@@ -152,6 +152,31 @@ const lastBegan = (lines: readonly string[]) => lines.reduce((at, raw) => {
   return line?.type === 'event_msg' && line.payload?.type === 'task_started' ? (line.timestamp ?? at) : at;
 }, '');
 
+/** The ids of a sub-agent's turns that were stopped, and of their calls: each turn another came after that did not complete,
+ *  and its last one when `last` or when it ended as aborted (its parent's word on that may not have reached the log). A turn whose
+ *  call waits for an approval has no such end: the drive that parks it ends Codex before it can write one. The log may lack
+ *  the outputs of a stopped turn's calls. */
+function stoppedTurnsCalls(lines: readonly string[], last: boolean): Set<string> {
+  const stopped = new Set<string>();
+  let ids: string[] = [];
+  let completed = false;
+  let aborted = false;
+  for (const raw of lines) {
+    const id = callIdOf(raw);
+    if (id) ids.push(id);
+    const line = raw.includes('"task_started"') || raw.includes('"task_complete"') || raw.includes('"turn_aborted"') ? parseLine(raw) : undefined;
+    if (line?.type !== 'event_msg') continue;
+    if (line.payload?.type === 'task_complete') completed = true;
+    else if (line.payload?.type === 'turn_aborted') aborted = true;
+    else if (line.payload?.type === 'task_started') {
+      if (!completed) for (const one of ids) stopped.add(one);
+      [ids, completed, aborted] = [[String(line.payload.turn_id)], false, false];
+    }
+  }
+  if (last || aborted) for (const one of ids) stopped.add(one);
+  return stopped;
+}
+
 /** `ctx` for the sub-agent `id`: its live events say whose they are. */
 export const childContext = (ctx: DriveContext, id: string): DriveContext => Object.create(ctx, { live: { value: (event: object) => ctx.live({ ...event, conversation: id }) } });
 
@@ -330,16 +355,18 @@ export class Children {
         journal.append(rolloutStream(record.threadId), line);
         await journal.flush();
       };
-      // The thread that gave it work interrupted its last turn, and the log lacks the ends Codex wrote for its calls: they
-      // are answered as a person's stop answers them, and none is run.
-      if ((interrupted.get(record.threadId) ?? '') > lastBegan(lines)) {
-        for (const { call, outcome } of stoppedCalls(ctx, own(danglingCalls(lines)))) await keep(settleCall(lines, call.callId, outcome).at(-1)!);
-      }
+      // The calls of its turns that were stopped, by the thread that gave it work or before it had new work, whose ends the log
+      // lacks: they are answered as a person's stop answers them, and none is run.
+      const stopped = stoppedTurnsCalls(lines, (interrupted.get(record.threadId) ?? '') > lastBegan(lines));
+      for (const id of inherited) stopped.delete(id);
+      for (const { call, outcome } of stoppedCalls(ctx, own(danglingCalls(lines)).filter((one) => stopped.has(one.callId)))) await keep(settleCall(lines, call.callId, outcome).at(-1)!);
       await resumeUnstartedCalls(ctx, child.bridge, own(danglingCalls(lines)), async (call, outcome) => keep(settleCall(lines, call.callId, outcome).at(-1)!));
-      const dangling = own(summarizeRollout(lines).dangling);
-      if (dangling.length > 0) {
+      const open = own(summarizeRollout(lines).dangling);
+      for (const over of [true, false]) {
+        const dangling = open.filter((call) => stopped.has(call.callId) === over);
+        if (dangling.length === 0) continue;
         const items: Record<string, unknown>[] = dangling.map((call) => ({ type: 'function_call_output', call_id: call.callId, output: repairOutput(ctx.state(), call) }));
-        await child.code.recoverItems(items, dangling, lines, since ?? endedTurnSince(ctx.state()), since !== undefined);
+        await child.code.recoverItems(items, dangling, lines, since ?? endedTurnSince(ctx.state()), since !== undefined && !over, stopped);
         for (const item of items) await keep(itemLine(lines, item));
       }
       const count = lostTokenCount(lines);
