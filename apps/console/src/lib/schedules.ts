@@ -366,7 +366,7 @@ export function firingWords(f: Firing, ofWake = false): string {
     case "skipped": return why("Skipped", ofWake && f.reason ? wakeReason(f.reason) : f.reason);
     case "missed": return why(`Missed ${f.count ?? 1} ${f.count === 1 || f.count === undefined ? "time" : "times"}`, f.reason);
     case "failed": return why("Failed", f.error?.message ?? f.reason);
-    case "due": return f.retry_at ? `Due: the server was full, tries again at ${clock(f.retry_at)}` : "Due";
+    case "due": return f.retry_at ? `Due: ${ofWake ? "not woken yet" : "the server was full"}, tries again at ${clock(f.retry_at)}` : "Due";
     case "sent": return "Sent";
     default: return String(f.status);
   }

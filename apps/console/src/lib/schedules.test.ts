@@ -117,6 +117,11 @@ describe("why a trigger turned itself off", () => {
     expect(firingWords(skipped, true)).toBe("Skipped: It couldn't be woken.");
     expect(firingWords(skipped)).toBe("Skipped: wakes_off");
   });
+  it("a wake put off is not woken yet, whatever its host lacks; another trigger's firing waits for a full server", () => {
+    const due = { key: "fir_1", by: "schedule", nominal_at: "2026-11-05T09:00:00Z", status: "due", retry_at: "2026-11-05T09:31:00Z", reason: "wake_not_yet" } as unknown as Parameters<typeof firingWords>[0];
+    expect(firingWords(due, true)).toBe("Due: not woken yet, tries again at 09:31 AM");
+    expect(firingWords(due)).toBe("Due: the server was full, tries again at 09:31 AM");
+  });
 });
 
 describe("a schedule's cost cap, in words", () => {

@@ -9,14 +9,17 @@ export type Wake = { trigger_id: string; why: string; at: string | null };
  *  as the bare code of the host that refused it. */
 export type MissedWake = NonNullable<Run["wake_missed"]>;
 
+const isCode = (reason: string) => /^[a-z0-9_]*$/.test(reason);
+
 /** `reason` as a person reads it: a sentence as it is, never a bare code. */
-export const wakeReason = (reason: string) => (/^[a-z0-9_]*$/.test(reason) ? "It couldn't be woken." : reason);
+export const wakeReason = (reason: string) => (isCode(reason) ? "It couldn't be woken." : reason);
 
 /** The wake a completed run missed, if the server names one. */
 export const missedWakeOf = (run: Pick<Run, "status" | "wake_missed">): MissedWake | null =>
   run.status === "completed" ? run.wake_missed ?? null : null;
 
-export const missedWords = ({ at, reason }: MissedWake) => `Its wake at ${when(at)} didn't run. ${wakeReason(reason)}`;
+/** A code is a refusal: that wake didn't run. A sentence speaks for itself: it can say that nobody knows. */
+export const missedWords = ({ at, reason }: MissedWake) => `Its wake at ${when(at)}${isCode(reason) ? " didn't run." : ":"} ${wakeReason(reason)}`;
 
 /** The wake a run sleeps for; null for a run at work, one that ended for good, and one that waits for a person's review,
  *  which comes first. */

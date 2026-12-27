@@ -60,7 +60,12 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
   it("a wake that came to nothing is told, with when and why", () => {
     const text = shown(run({ wake_missed: { at: MISSED, reason: "The run failed: no wake goes on with it." } }));
     expect(text).toContain("Completed");
-    expect(text).toContain(`Its wake at ${when(MISSED)} didn't run. The run failed: no wake goes on with it.`);
+    expect(text).toContain(`Its wake at ${when(MISSED)}: The run failed: no wake goes on with it.`);
+  });
+  it("one that nobody can speak for is never said not to have run", () => {
+    const text = shown(run({ wake_missed: { at: MISSED, reason: "Nobody can say whether the run heard this: the wake may have been missed." } }));
+    expect(text).toContain(`Its wake at ${when(MISSED)}: Nobody can say whether the run heard this: the wake may have been missed.`);
+    expect(text).not.toContain("didn't run");
   });
   it.each(["wakes_off", "http_409", "cap_spent"])("a refusal's bare code (%s) is never shown", (reason) => {
     const text = shown(run({ wake_missed: { at: MISSED, reason } }));
@@ -74,7 +79,7 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
     expect(text).toContain(`Its wake at ${when(MISSED)} didn't run.`);
   });
   it("a run at work again says nothing of a wake it missed", () => {
-    expect(shown(run({ wake_missed: { at: MISSED, reason: "wakes_off" }, status: "working", state: "working", ended_at: null }))).not.toContain("didn't run");
+    expect(shown(run({ wake_missed: { at: MISSED, reason: "wakes_off" }, status: "working", state: "working", ended_at: null }))).not.toContain("Its wake at");
   });
 });
 
