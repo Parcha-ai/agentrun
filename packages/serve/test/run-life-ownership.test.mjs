@@ -73,11 +73,12 @@ async function record(dialect) {
   return calls;
 }
 
-// Captured before extracting the writes, and again with the wait for a runner of this build (its clause, and its row's delete at a claim). Include SQL whitespace, locks,
-// parameters in bind order, fence expectations and transaction options.
+// Captured before extracting the writes, and again with the wait for a runner of this build (its clause, and its row's
+// delete at a claim). The claim now also asks that a runner of another build holding a drain hand-back has no drain mark
+// for its incarnation. Include SQL whitespace, locks, parameters in bind order, fence expectations and transaction options.
 for (const [dialect, expected] of [
-  [SQLITE, "379844b6ddd34c76fbe6baec5de4b7830e7ba73c60da7a39a2096a60cfb6888c"],
-  [postgresDialect("ownership"), "8655422e7692b27fb8acc1c4abf0a1df0ebe34950ca6acb740fe47fcdc031f4a"],
+  [SQLITE, "518b67661b71f53f42203c509d6a29cdbdc94cf50e25c359f6ae34aa483f0bea"],
+  [postgresDialect("ownership"), "69721a797fd8714987aa2955b554ead3a888c935ba2d4d5473e4bf40fe79328b"],
 ]) {
   test(`${dialect.name} claim and release keep the recorded locks, SQL and binds`, async () => {
     const calls = await record(dialect);
