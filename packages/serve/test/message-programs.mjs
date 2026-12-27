@@ -37,6 +37,11 @@ const anthropic = (body, n, step) => {
 };
 const responses = (body, n, step) => {
   const response = { id: `resp_${n}`, object: "response", created_at: 1, model: body.model, status: "in_progress", output: [] };
+  if (step?.script) {
+    const item = { type: "custom_tool_call", id: `ctc_${n}`, call_id: `call_${n}`, name: "exec", input: step.script, status: "completed" };
+    return [{ type: "response.created", response }, { type: "response.output_item.added", output_index: 0, item: { ...item, input: "" } }, { type: "response.output_item.done", output_index: 0, item },
+      { type: "response.completed", response: { ...response, status: "completed", output: [item], usage: { input_tokens: 10, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 15 } } }];
+  }
   const calls = callsOf(body, step);
   const items = calls.length ? calls.map((call) => ({ type: "function_call", id: `fc_${n}_${call.id}`, call_id: `call_${n}_${call.id}`, name: call.name, arguments: call.input, status: "completed" })) : [{ type: "message", id: `m_${n}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: "Answered.", annotations: [] }] }];
   const added = (item, output_index) => ({ type: "response.output_item.added", output_index, item: item.type === "message" ? { ...item, content: [] } : { ...item, arguments: "" } });
@@ -45,7 +50,7 @@ const responses = (body, n, step) => {
     { type: "response.completed", response: { ...response, status: "completed", output: items, usage: { input_tokens: 10, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 15 } } }];
 };
 
-/** The model: `steps[n]` is what request n gets ("silent", "hold", "read", "ask", "fail", "break", a list of calls, else an answer), the first one once `go` is called.
+/** The model: `steps[n]` is what request n gets ("silent", "hold", "read", "ask", "fail", "break", a list of calls, `{ script }` for a program that calls its tools from one, else an answer), the first one once `go` is called.
  *  After `answerAll` every request is answered, so a step the Stop came before never holds the next turn. */
 export async function model(t, steps) {
   const seen = [];
@@ -82,4 +87,6 @@ export const PROGRAMS = {
   codex: { model: { provider: "openai", modelId: "gpt-test" }, env: gateway, spec: cliRunSpecFromLaunch },
   opencode: { model: { provider: "openai", modelId: "gpt-test" }, env: (url) => ({ ...gateway(url), AGENTRUN_SERVE_OPENCODE_STANDIN: JSON.stringify({ command: process.execPath, args: [fileURLToPath(new URL("./fixtures/fake-opencode-serve.mjs", import.meta.url))] }) }), spec: cliRunSpecFromLaunch },
 };
+/** Codex on a model it gives a script tool: the calls come from the script. */
+export const CODEX_SCRIPT = { model: { provider: "openai", modelId: "gpt-6.1-terra" }, env: (url) => ({ ...gateway(url), AGENT_MODEL: "gpt-6.1-terra", AGENTRUN_SCRIPT_JAIL: "off" }), spec: cliRunSpecFromLaunch };
 process.env.AGENTRUN_OPENCODE_STANDIN = "1";
