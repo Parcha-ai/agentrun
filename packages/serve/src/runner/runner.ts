@@ -2390,6 +2390,8 @@ export function startRunner(options: RunnerOptions): Runner {
   };
   /** Until when a draining runner still claims the runs kept here (Date.now()): DRAIN_CLAIM_LEFT_MS before its drain ends. */
   let drainClaimsUntil = 0;
+  /** The runs the drain held, each by its newest hold (its `drained` event): those it began with, and those claimed in it. */
+  const heldInDrain = new Map<string, Held>();
   const drainClaims = (): boolean => shutdown.draining && Date.now() < drainClaimsUntil;
   const claimMore = async () => {
     // A poll begun before the close gives back what it claimed, but for a run the drain goes on with (goesOnHere); one begun
@@ -2570,6 +2572,8 @@ export function startRunner(options: RunnerOptions): Runner {
             void before.done.finally(() => replaced.delete(before));
           }
           hold(claim, leaseFrom, weights.get(claim.runId) ?? 0, deadline, before?.done, liveUsage.has(claim.runId));
+          const held = runs.get(claim.runId);
+          if (held && shutdown.draining) heldInDrain.set(claim.runId, held);
         } catch (error) {
           // The loop could not be made: the run fails here, so it is not claimed again and again.
           emit({ type: "error", runId: claim.runId, step: "create loop", message: message(error) });
@@ -2930,6 +2934,7 @@ export function startRunner(options: RunnerOptions): Runner {
         return Promise.all(ended);
       });
       const drained = going.filter((held) => !handedOn.includes(held));
+      for (const held of drained) heldInDrain.set(held.claim.runId, held);
       const drainFrom = Date.now();
       if (shutdown.draining && going.length > 0) {
         // A run parked with its computer kept here and answered before the drain ends goes on here: no other runner
@@ -2949,10 +2954,7 @@ export function startRunner(options: RunnerOptions): Runner {
               more = [...runs.values()].filter((held) => !waited.has(held));
             }
             if (more.length === 0 && endings.size === 0) return;
-            for (const held of more) {
-              waited.add(held);
-              drained.push(held);
-            }
+            for (const held of more) waited.add(held);
             await Promise.all([...more.map((held) => held.done), ...endings]);
           }
         };
@@ -2965,7 +2967,7 @@ export function startRunner(options: RunnerOptions): Runner {
       clearTimeout(pollTimer);
       shutdown.endDrain();
       // How long the drain took, and what it left for the shutdown to hand back (the runner's metrics: runner-metrics.ts).
-      if (drained.length > 0) emit({ type: "drained", ms: Date.now() - drainFrom, held: drained.length, left: drained.filter((held) => !held.fence.state.ending && !held.fence.state.lost).length });
+      if (heldInDrain.size > 0) emit({ type: "drained", ms: Date.now() - drainFrom, held: heldInDrain.size, left: [...heldInDrain.values()].filter((held) => !held.fence.state.ending && !held.fence.state.lost).length });
       clearTimeout(commandTimer);
       const live = [...runs.values()].filter((held) => !held.fence.state.lost);
       // One window for the stop after the drain, the one runnerCloseBoundMs counts (runnerStopBy): the read below and

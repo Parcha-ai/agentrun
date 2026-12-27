@@ -320,6 +320,8 @@ async function parkedOnA(t, { skewMs = 0, runnerA = {}, price = () => 0, launch 
   const holds = new Map();
   /** The runs any runner said ended (its `ended` event: after the run's loop, its computers' release with it, settled). */
   const ended = [];
+  /** What each drain said it held, and left at its end (the `drained` event). */
+  const drains = [];
   const start = async (name, host, { gate, keptReads, refusal, ...options } = {}) => {
     const raw = await openSqliteStore({ dataDir: dir, role: "runner", now });
     stores.push(raw);
@@ -332,6 +334,7 @@ async function parkedOnA(t, { skewMs = 0, runnerA = {}, price = () => 0, launch 
       ...(refusal ? { claimGate: async () => refusal.words } : {}),
       onEvent: (event) => {
         if (event.type === "ended") ended.push(event.runId);
+        if (event.type === "drained") drains.push([event.held, event.left]);
         changed.fire();
       },
       createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (harness, given) => (harness === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : harness === "hold" ? heldLoop(holds, changed) : undefined) }),
@@ -351,7 +354,7 @@ async function parkedOnA(t, { skewMs = 0, runnerA = {}, price = () => 0, launch 
   const [ask] = records.entries.filter((entry) => entry.kind === "agentrun.ask").map((entry) => entry.data);
   assert.ok(ask, "parked on the screenshot's ask");
   assert.deepEqual(creates(hosts.a), ["a-d1"], "runner-a made the desktop on its host");
-  return { server, clock, storeNow: now, changed, hosts, ask, a, gate, refusal, start, claimManyCalls, ended, holds, requests, parkedEpoch: parked.epoch };
+  return { server, clock, storeNow: now, changed, hosts, ask, a, gate, refusal, start, claimManyCalls, ended, drains, holds, requests, parkedEpoch: parked.epoch };
 }
 
 /** Until runner-a's word in the store says it refuses claims. */
@@ -724,6 +727,7 @@ test("a drain: a run answered, parked again in it and answered again goes on bot
   assert.deepEqual([creates(one.hosts.a), creates(one.hosts.b)], [["a-d1"], []], "one desktop throughout");
   one.release();
   await one.drain.closing;
+  assert.deepEqual(one.drains, [[2, 0]], "the drain held two runs, the one taken back twice counted once, and left none");
 });
 
 test("a drain: a parked run nobody answered holds nothing up: the runner leaves as its last held run ends, and an answer after it is the next runner's", { timeout: 120_000 }, async (t) => {
@@ -875,7 +879,10 @@ for (const how of ["cut at the drain's end", "killed"]) {
     if (how === "killed") {
       one.a.kill();
       one.clock.skewMs += Math.max(RUNNER_STALE_MS, TIMING.leaseMs) + 1_000;
-    } else await one.drain.closing;
+    } else {
+      await one.drain.closing;
+      assert.deepEqual(one.drains, [[2, 2]], "the run taken back is counted beside the one still held, both left at the drain's end");
+    }
     await ends(one);
     assert.deepEqual([creates(one.hosts.a), creates(one.hosts.b)], [["a-d1"], ["b-d1"]], "gone on on B's own desktop");
     const { epoch, state } = await one.server.runs.get(RUN);
