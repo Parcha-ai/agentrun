@@ -4520,7 +4520,8 @@ command of the run (bash, a background command, a computer's shell, a pane's com
 `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, and the box image's `op` (the 1Password CLI's shim) signs
 in with it: `op read op://Vault/Item/field` and `op run -- cmd` work as they do on a laptop. Nothing writes it to a file,
 the image or the run's folder. A bash policy or [strict command grants](#strict-command-grants) withholds the token
-from commands. The runner uses the run's token for 1Password references such as MCP headers and pane grants.
+from commands. A command that runs at the disk (bash in a run with no computer) gets no 1Password key either, and the
+agent is told that 1Password needs a computer. The runner uses the run's token for 1Password references such as MCP headers and pane grants.
 If a run supplies its own token, it takes precedence over the server's `OP_SERVICE_ACCOUNT_TOKEN`.
 An API-only server (`AGENTRUN_API_ONLY=1`), which hosts many workspaces, never reads with its own token: a run there
 that brings none reads no 1Password, and its commands get no `OP_SERVICE_ACCOUNT_TOKEN`. Its runners learn it from the
