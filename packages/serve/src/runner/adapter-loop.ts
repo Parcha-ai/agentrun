@@ -1009,7 +1009,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  shutdown's release is not let through the seal: it sets pi's tasks running, and with no model found pi would write the
    *  run's open turn failed. */
   let modelsSet = false;
-  /** Whether pi is to summarise all but the last answer (PiRun.summariseAll). */
+  /** Whether pi's next summary goes up to its last answer (PiRun.summariseAll). */
   let summariseAll = false;
   const releaseHostNow = async (on: Harness | undefined, how: { readonly end?: true }): Promise<void> => {
     endWait();

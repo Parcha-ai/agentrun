@@ -14,7 +14,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import type { Models } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, createModels, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
-import { AgentDoc, AssistantEntry, type Conversation, type Cursor, defineExtension, type EntryId, type EntryRecord, defineTool, type Extension, GenerationTask, type Harness, hook, type JsonObject, ProviderDoc, type Registry, ROOT_CONVERSATION_ID, type Submission, type ToolExecutionApi, ToolResultEntry, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
+import { AgentDoc, AssistantEntry, CompactionTask, type Conversation, type Cursor, defineExtension, type EntryId, type EntryRecord, defineTool, type Extension, GenerationTask, type Harness, hook, type JsonObject, ProviderDoc, type Registry, ROOT_CONVERSATION_ID, type Submission, type ToolExecutionApi, ToolResultEntry, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
 // The policy alone, not the package's entry, which would load the Claude adapter (and yaml) into every pi run's process.
 import { anthropicPolicy, withWebSearches } from "@parcha/agentrun-harness-claude/policy";
 import { type AdapterSession, type AgentAdapter, HOST_RESULT_MAX_CHARS, type HostTool, type InConversation, LET_GO_TEXT, letGoAfter, type NestedCalls, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus, type Wire } from "@parcha/agentrun-kernel";
@@ -43,8 +43,8 @@ export interface PiRun {
   readonly registry: Registry;
   /** The Harness reads its models through this (HarnessOptions.models as a function): the adapter sets them at open. */
   setModels(models: Models): void;
-  /** Whether the next summary leaves out nothing but the last answer and its results, as after a request the model refused
-   *  as too long. The Harness reads it as pi picks what to summarise (HarnessOptions.settings as a function). */
+  /** Whether the next summary goes up to the last answer, as after a request the model refused as too long. The Harness
+   *  reads it as pi picks what to summarise (HarnessOptions.settings as a function). */
   summariseAll?(all: boolean): void;
 }
 
@@ -536,8 +536,14 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   const tools = [...spec.tools.filter((tool) => !owned.has(tool.name)).map((tool) => piTool(tool, io, (callId) => (io.gate ? (passed.has(callId) ? 0 : 1) : undefined), touched, nestedRefusals, windowOf, turnOf, restoreOf, () => stopping)), ...(options.tools ?? []).map((tool) => announcing(tool, io))];
   // A refused call's words (the gate's deny, main's), by call: its result is those words alone, as main gives them.
   const refusals = refusalWords();
-  /** The conversations whose newest request was refused as longer than the window. */
+  // The conversations whose next summary goes up to the last answer: from a request refused as too long to that summary's
+  // choice of what it covers, or to the end of the conversation's turn, however it ends (a subagent's too).
   const tooLong = new Set<string>();
+  const summariseAll = (conversationId: unknown, all: boolean): void => {
+    if (all) tooLong.add(String(conversationId));
+    else tooLong.delete(String(conversationId));
+    run.summariseAll?.(tooLong.size > 0);
+  };
   const extension = defineExtension({
     name: `agentrun-session-${spec.key}`,
     tools,
@@ -610,12 +616,8 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           // replaced before the answer is stored, so neither the history every later request replays nor the journal
           // holds them, and that call alone fails (beforeTool, afterTool).
           omitNestedArguments(message);
-          // pi keeps the newest 20,000 tokens out of a summary, by its own estimate of 3.5 characters a token. After one
-          // long message, results of fewer than about 70,000 characters leave it nothing to summarise, so a request refused
-          // as too long would fail the run. That one is summarised up to the last answer; the next answer ends it.
-          if (message.stopReason === "error" && isContextOverflow(message)) tooLong.add(String(api.conversationId));
-          else tooLong.delete(String(api.conversationId));
-          run.summariseAll?.(tooLong.size > 0);
+          // After a request the model refuses as too long, pi summarises up to its last answer, and goes on.
+          if (message.stopReason === "error" && isContextOverflow(message)) summariseAll(api.conversationId, true);
           Object.assign(message, { agentrunRequestOutcome: sessionRequestOutcome(message) });
           // The turn's facts, for its calls' results: the input its request held (cached input included), the answer's
           // output, and the calls it made.
@@ -631,7 +633,9 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           const cost = (message.usage as { cost?: Record<string, unknown> } | undefined)?.cost;
           if (cost) cost.total = usd;
         },
+        onRunEnd: (_end, api) => summariseAll(api.conversationId, false),
       }),
+      hook(CompactionTask, { beforeCompact: (_compaction, api) => void summariseAll(api.conversationId, false) }),
     ],
   });
   run.registry.install(extension);
