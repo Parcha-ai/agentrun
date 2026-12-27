@@ -2,7 +2,7 @@ import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
 import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
-import { BESIDE_SUFFIX, isPersonShellRow, NOTE_SUFFIX, originMatcher, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
+import { BESIDE_SUFFIX, isMessageRow, isPersonShellRow, NOTE_SUFFIX, originMatcher, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
 import { type FailureCause, isFailureCause } from "../runner/failure-cause.js";
 import { webHeld, webShownOf, webWithin } from "./web-calls.js";
@@ -1717,34 +1717,76 @@ export async function timelineOfYielding(entries: readonly EntryLike[], options:
 export const sameRound = (a: Pick<TimelineEvent, "round" | "conversation_id">, b: Pick<TimelineEvent, "round" | "conversation_id">): boolean =>
   a.round !== undefined && a.round === b.round && a.conversation_id === b.conversation_id;
 
-/** Where the round of `result` (a call's result row) ends in `rows`: its last row, once each of its calls has a result;
- *  undefined while one has none. A row the timeline adds to a call's result (its sub-agent's start and end, a sign-in it
- *  waits for: the result's id with a suffix, or the call's own) is that call's, never something that came after it. */
-export function roundEnd(rows: readonly TimelineEvent[], result: TimelineEvent): number | undefined {
-  const calls = rows.filter((row) => row === result || ((row.kind === "tool_use" || row.kind === "tool_result") && sameRound(row, result)));
-  const results = calls.filter((row) => row.kind === "tool_result");
-  const answered = new Set(results.map((row) => row.tool_use_id));
-  if (calls.some((row) => row.kind === "tool_use" && row.tool_use_id && !answered.has(row.tool_use_id))) return undefined;
-  const added = (row: TimelineEvent) => row.kind !== "tool_use" && row.conversation_id === result.conversation_id
-    && ((row.tool_use_id !== null && answered.has(row.tool_use_id)) || results.some((one) => row.id.startsWith(`${one.id}:`)));
-  return rows.findLastIndex((row) => calls.includes(row) || added(row));
+/** The round of `result` (a turn-ending call's result row) in `rows`: `end`, its last row, once each of its calls has a
+ *  result, undefined while one has none (`open`, those); `script`, whether the call `result` was made in (a program's
+ *  script) has none yet.
+ *  A question asked from a script: the program may ask its model again while that script's calls still run (the script given
+ *  back unfinished), so what it calls before the last of them ends is of the round too. The script itself holds nothing up.
+ *  A person's message ends the round: it is the answer. A row the timeline adds to a call's result (its sub-agent's start
+ *  and end, a sign-in it waits for: the result's id with a suffix, or the call's own) is that call's, never something that
+ *  came after. */
+function roundOf(rows: readonly TimelineEvent[], result: TimelineEvent): { end: number | undefined; open: readonly string[]; script: boolean } {
+  const ours = (row: TimelineEvent) => row.conversation_id === result.conversation_id;
+  const asked = rows.indexOf(result);
+  const from = rows.findLastIndex((row, at) => at < asked && ours(row) && isMessageRow(row));
+  const said = rows.findIndex((row, at) => at > asked && ours(row) && row.kind === "user_message" && isMessageRow(row));
+  const uses = rows.flatMap((row, at) => (row.kind === "tool_use" && row.tool_use_id && ours(row) && (at > from || sameRound(row, result)) ? [{ row, at, id: row.tool_use_id }] : []));
+  const results = new Map(rows.flatMap((row, at) => (row.kind === "tool_result" && row.tool_use_id && ours(row) ? [[row.tool_use_id, at] as const] : [])));
+  const scripts = new Set<string>();
+  for (let parent = result.parent_tool_use_id; parent && !scripts.has(parent); parent = uses.find((use) => use.id === parent)?.row.parent_tool_use_id) scripts.add(parent);
+  // On a record that names its requests, a script and what it calls are one round; on an older one, never.
+  const scripted = uses.some((use) => scripts.has(use.id) && sameRound(use.row, result));
+  const calls = new Set<string>(result.tool_use_id ? [result.tool_use_id] : []);
+  const script = uses.some((use) => scripts.has(use.id) && !results.has(use.id));
+  // The calls beside the question and, in turn, those begun before the last of these ended.
+  let last = script ? rows.length : asked;
+  const open: string[] = [];
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const { row, at, id } of uses) {
+      const done = results.get(id);
+      if (calls.has(id) || !(sameRound(row, result) || (scripted && at < last && (done === undefined || done > asked)))) continue;
+      calls.add(id);
+      grew = true;
+      if (done === undefined) {
+        if (!scripts.has(id)) open.push(id);
+      } else last = Math.max(last, done);
+    }
+  }
+  if (open.length > 0 && said < 0) return { end: undefined, open, script };
+  const ends = rows.filter((row) => row === result || (row.kind === "tool_result" && row.tool_use_id !== null && ours(row) && calls.has(row.tool_use_id)));
+  const added = (row: TimelineEvent) => row.kind !== "tool_use" && ours(row) && ((row.tool_use_id !== null && calls.has(row.tool_use_id)) || ends.some((one) => row.id.startsWith(`${one.id}:`)));
+  const end = rows.findLastIndex((row) => ends.includes(row) || added(row));
+  return { end: said < 0 ? end : Math.min(end, said - 1), open, script };
 }
 
-/** The id of the call a run's turn ended waiting on a person by, or undefined: the last successful call of a tool that
- *  ends its turn (registerTurnEnding — ask_person is serve's), once every call of its round has its result, with nothing
- *  the model or a person said or did after that round (roundEnd). This is the one rule the view reads a
+/** Where the round of `result` ends in `rows` (roundOf): undefined while one of its calls has no result. */
+export const roundEnd = (rows: readonly TimelineEvent[], result: TimelineEvent): number | undefined => roundOf(rows, result).end;
+
+/** The question a turn stands at: the last successful call of a tool that ends its turn (registerTurnEnding, ask_person is
+ *  serve's), with nothing the model or a person said or did after its round (roundOf); `open`, what of that round has no
+ *  result yet: other calls of it (`calls`), or only the script the question was asked from. */
+export function questionAsked(entries: readonly EntryLike[]): { callId: string; open?: "call" | "script"; calls?: readonly string[] } | undefined {
+  // Not settled: a call of the round with no result yet is one the turn still waits for.
+  const rows = timelineOf(entries, { settled: false });
+  const asked = rows.findLast((row) => row.kind === "tool_result" && row.tool_name !== null && row.tool_status === "success" && endsTurn(row.tool_name));
+  if (!asked?.tool_use_id) return undefined;
+  const { end, open, script } = roundOf(rows, asked);
+  if (end === undefined) return { callId: asked.tool_use_id, open: "call", calls: open };
+  // A person's own command (isPersonShellRow) is no step of the turn's: one run after the turn ended on a person's
+  // question leaves it ended there, its question still the person's to answer.
+  if (rows.slice(end + 1).some((row) => row.kind !== "usage" && row.kind !== "phase" && !isPersonShellRow(row))) return undefined;
+  return { callId: asked.tool_use_id, ...(script ? { open: "script" as const } : {}) };
+}
+
+/** The id of the call a run's turn ended waiting on a person by, or undefined: the question it stands at (questionAsked),
+ *  once every call of its round has its result. This is the one rule the view reads a
  *  run `input_required` on a question by (the waiting rows withAsks adds sit right after that round), so the
  *  runner's loop parks on exactly the turn ends the view would call waiting, and the two can never disagree; the id is the
  *  call the park entry names. Truthy when it waits, undefined when it does not. */
 export function endedOnTurnEndingTool(entries: readonly EntryLike[]): string | undefined {
-  // Not settled: a call of the round with no result yet is one the turn still waits for.
-  const rows = timelineOf(entries, { settled: false });
-  // A person's own command (isPersonShellRow) is no step of the turn's: one run after the turn ended on a person's
-  // question leaves it ended there, its question still the person's to answer.
-  const asked = rows.findLast((row) => row.kind === "tool_result" && row.tool_name !== null && row.tool_status === "success" && endsTurn(row.tool_name));
-  const end = asked && roundEnd(rows, asked);
-  if (end === undefined || rows.slice(end + 1).some((row) => row.kind !== "usage" && row.kind !== "phase" && !isPersonShellRow(row))) return undefined;
-  return asked?.tool_use_id ?? undefined;
+  const question = questionAsked(entries);
+  return question?.open === "call" ? undefined : question?.callId;
 }
 
 /** A workflow's decision receipt as its run's store keeps it (workflow/decisions.ts's DecisionRow): the fields
