@@ -2063,6 +2063,30 @@ export function startRunner(options: RunnerOptions): Runner {
     let ending: () => void = () => {};
     // Set below, once held is made: the loop asks deliverNow only once its first turn has ended, well after.
     let heldNow: Held | undefined;
+    // A row the loop took for now and refused later (the dispatch's replay), with its reason, or one a turn before this
+    // claim had: written under the claim held now (its last renew's), as deliver writes a refusal the loop answered at
+    // once. As there, nothing is written once the end sealed the claim, and a fenced write loses the claim. As a commit
+    // (fenced), it waits for a late deadline's renew on its way (revive), and one the store refused on the lease that ran
+    // out while that renew was sent is written once more under the claim it keeps: the row's cursor is past it, so one
+    // dropped here is not asked again.
+    const settle = async (commandId: number, refused?: string): Promise<void> => {
+      const held = heldNow;
+      if (!held || held.fence.state.sealed || shutdown.killed) return;
+      for (let tries = 0; ; tries += 1) {
+        while (held.fence.state.reviving) await held.fence.state.reviving;
+        if (held.fence.state.lost || held.fence.state.sealed || shutdown.killed) return;
+        const revives = held.fence.state.revives;
+        try {
+          await store.take(held.claim, commandId, refused === undefined ? "taken" : "refused", refused);
+          break;
+        } catch (error) {
+          if (held.fence.state.sealed || shutdown.killed) return;
+          if (!isFenced(error)) throw error;
+          if (tries > 0 || held.fence.state.revives === revives) return void loseClaim(held, "fenced");
+        }
+      }
+      if (refused !== undefined) emit({ type: "refused", runId: held.claim.runId, commandId, reason: refused });
+    };
     // The run's session sent its first model request (LoopDeps.modelAsked): the claim reserve lets go of it.
     let asked = false;
     // The store fault the claim's journal threw (fenced), read at its loop's end (storeFaulted).
@@ -2094,29 +2118,8 @@ export function startRunner(options: RunnerOptions): Runner {
         await heldNow.inFlight?.catch(() => undefined);
         await deliver(heldNow);
       },
-      // A row the loop took for now and refused later (the dispatch's replay): written refused under the claim held now (its
-      // last renew's), as deliver writes a refusal the loop answered at once. As there, nothing is written once the end
-      // sealed the claim, and a fenced write loses the claim. As a commit (fenced), it waits for a late deadline's renew on
-      // its way (revive), and one the store refused on the lease that ran out while that renew was sent is written once
-      // more under the claim it keeps: the row's cursor is past it, so a refusal dropped here is not asked again.
-      refuse: async (commandId, reason) => {
-        const held = heldNow;
-        if (!held || held.fence.state.sealed || shutdown.killed) return;
-        for (let tries = 0; ; tries += 1) {
-          while (held.fence.state.reviving) await held.fence.state.reviving;
-          if (held.fence.state.lost || held.fence.state.sealed || shutdown.killed) return;
-          const revives = held.fence.state.revives;
-          try {
-            await store.take(held.claim, commandId, "refused", reason);
-            break;
-          } catch (error) {
-            if (held.fence.state.sealed || shutdown.killed) return;
-            if (!isFenced(error)) throw error;
-            if (tries > 0 || held.fence.state.revives === revives) return void loseClaim(held, "fenced");
-          }
-        }
-        emit({ type: "refused", runId: held.claim.runId, commandId, reason });
-      },
+      refuse: (commandId, reason) => settle(commandId, reason),
+      take: (commandId) => settle(commandId),
       redact,
       releaseBoundMs: releaseBoundMs(cleanupMs, releaseMarginMs),
       releaseMarginMs,

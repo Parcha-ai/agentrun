@@ -203,6 +203,12 @@ export function createTurnMessages(live: {
   const isPlaced = async (on: Harness, conversation: Conversation, requestId: string): Promise<boolean> =>
     (await on.commit((tx) => tx.submissionByRequest(conversation.id, requestId), live.context) as { entry?: unknown } | undefined)?.entry !== undefined;
 
+  /** Whether a turn of the conversation has had the message of `requestId` and is over, however it ended. */
+  const turnHad = async (on: Harness, conversation: Conversation, requestId: string): Promise<boolean> => {
+    const record = await on.commit((tx) => tx.submissionByRequest(conversation.id, requestId), live.context);
+    return record?.status === "done" || (record?.status === "unanswered" && record.entry !== undefined);
+  };
+
   /** After a client's stop of a pi turn: pi withdraws what was queued behind the turn, settled with no entry, so no turn
    *  ever reads it. Each such message becomes a turn of its own (afterTurn), ahead of what came after it, under a new
    *  request id: pi places nothing twice under one. One that joined pi's queue just after the stop emptied it is still
@@ -325,5 +331,5 @@ export function createTurnMessages(live: {
     return live.session!.turnEnd();
   };
 
-  return { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
+  return { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
 }
