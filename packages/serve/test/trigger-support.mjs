@@ -6,6 +6,10 @@ import { createServer } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
 import { agent } from "./support.mjs";
 
+/** The longest a server's timer sleeps (triggers.ts LOOK_MS): with nothing nearer to do, it is armed for this. */
+export const LOOK_MS = 30_000;
+export const onlyLooks = (clock) => clock.timer?.at === clock.now() + LOOK_MS;
+
 /** The triggers' clock: `to(time)` moves it, and fires the one timer the engine holds once its time has come. */
 export function fakeClock(start) {
   const clock = {
@@ -31,10 +35,9 @@ export function fakeClock(start) {
 
 /** A case whose firing must run on a runner that dispatches it and delivers its commands: the fired run executes, reaches a
  *  state (working, parked on a person, waiting on a tool-call approval or at its door), and the firing reads or messages it.
- *  The switch starts the run (fires against its own store), but running it is the runner's; these turn on when it does. */
+ *  A fired run does run on the runner beside a test's server (support.mjs's serve) now: a case still off under these words
+ *  either has not been looked at since, or expects of the server something else than it does today. */
 export const RUN_EXEC = "waits on running a fired run on the runner (dispatch and command delivery)";
-/** A case whose trigger target is a message_run: the message is delivered to an existing run over the store. */
-export const MESSAGE_RUN = "waits on delivering a message_run target over the store";
 export const keyOf = (kind, id, what) => `fir_${createHash("sha256").update(`${kind}\n${id}\n${what}`).digest("hex").slice(0, 32)}`;
 export const schedule = (id, source, extra = {}) => ({ name: "nightly", source: { kind: "schedule", ...source }, target: { kind: "start_run", agent_id: id, input: { content: "Say hello." }, max_cost_usd: 0.5 }, ...extra });
 

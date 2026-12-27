@@ -704,6 +704,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const repoNote = await cloneAgentRepo({
               ...repoAccess,
               ...(borrowFrom !== undefined ? { mirror: borrowFrom } : {}),
+              say: (line) => host.log?.(`pane ${claim.runId}: ${line}`),
               signal: held.signal,
               ...(mode === 2 && noExec
                 ? {

@@ -168,8 +168,10 @@ export async function writeAgain<T>(write: () => Promise<T>, { deadlineAt, ...ba
   }
 }
 
-/** How a claim's first writes are tried again: the pauses, how long in all, and the claim's signal, which ends the wait. */
-export type FirstWrite = Partial<Backoff> & { readonly budgetMs?: number; readonly signal?: AbortSignal };
+/** How a claim's first writes are tried again: the pauses, how long in all, and `signal`, which ends the wait (the claim let
+ *  go, or a person's stop). `claim`: the claim's own signal, aborted once its runner holds it no more. A person's stop is
+ *  not in it: that run's process still starts, takes the stop and ends the run. */
+export type FirstWrite = Partial<Backoff> & { readonly budgetMs?: number; readonly signal?: AbortSignal; readonly claim?: AbortSignal };
 /** A claim's first writes (its run's folder, its message) while the disk is out: how long they are tried, and the pauses
  *  between tries. */
 export const FIRST_WRITE: Backoff & { readonly budgetMs: number } = { baseMs: 1_000, capMs: 8_000, jitter: Math.random, budgetMs: 30_000 };
@@ -178,9 +180,14 @@ export const FIRST_WRITE: Backoff & { readonly budgetMs: number } = { baseMs: 1_
  *  pass (archilPassing), so a disk out for a few seconds does not end the run. Only a failure a Workspace marked is tried
  *  again: a full local disk has a network-like code too (ENOSPC) and no wait mends it. One still failing at the budget's
  *  end, or when `signal` lets the claim go, is thrown saying that the run's storage was unavailable, for how long, and
- *  what Archil did last. */
+ *  what Archil did last. With `claim` aborted before the first try, nothing is written, and the error says that the
+ *  claim was let go before this write. */
 export async function firstWriteAgain<T>(write: () => Promise<T>, options: FirstWrite = {}): Promise<T> {
-  const { signal, budgetMs, ...backoff } = { ...FIRST_WRITE, ...options };
+  const { signal, claim, budgetMs, ...backoff } = { ...FIRST_WRITE, ...options };
+  if (claim?.aborted) {
+    const words = "the run's claim was let go before this write, so nothing was written";
+    throw new WorkspaceError("UNAVAILABLE", words, { cause: claim.reason, words });
+  }
   const began = Date.now();
   for (let tries = 1; ; tries++) {
     try {

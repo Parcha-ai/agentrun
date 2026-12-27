@@ -17,6 +17,8 @@ let problem;
 try { verifyClaudeAgent({}); } catch (error) { problem = `${error.name}: ${error.message}`; }
 const options = { skip: problem && !required ? problem : false, timeout: 90_000 };
 
+const SUMMARISED = 'The conversation got long, so its earlier part was summarised to make room. The work goes on from the summary.';
+
 const tokensOf = (request) => Math.ceil(JSON.stringify(request.body).length / 4);
 const asksSummary = (request) => /Respond with TEXT ONLY/.test(JSON.stringify(request.messages.slice(-3).map((m) => m.content)));
 
@@ -60,6 +62,7 @@ describe('real CLI', { concurrency: 3 }, () => {
       assert.equal(s.seen.withheld, 0);
       for (const at of s.seen.asked) assert.ok(at > least && at < most, `${at} tokens`);
       assert.deepEqual(s.notices(), []);
+      assert.deepEqual(s.screen(), Array(s.seen.summaries).fill(SUMMARISED), 'an attached screen is told of each summary');
     });
   }
 
@@ -99,6 +102,8 @@ describe('real CLI', { concurrency: 3 }, () => {
     const s = await reader(t, { model: 'another-vendors-model', window: 128_000, atOnce: 5, answers: 25, summary: (n) => (n <= 4 ? REFUSED : { text: '<summary>THE-SUMMARY</summary>' }) });
     assert.deepEqual(await s.turn('Read the files.'), { status: 'completed' });
     assert.equal(s.notices().length, 1);
+    // Four asks made the one that failed; each ask after them worked.
+    assert.deepEqual(s.screen(), [...s.notices(), ...Array(s.seen.summaries - 4).fill(SUMMARISED)], 'an attached screen reads the failure first');
     assert.equal(s.seen.withheld, 0);
     assert.ok(s.seen.summaries >= 6, `${s.seen.summaries} asks`);
   });
@@ -107,7 +112,7 @@ describe('real CLI', { concurrency: 3 }, () => {
     const s = await reader(t, { model: 'another-vendors-model', window: 128_000, atOnce: 1, answers: 6 });
     assert.deepEqual(await s.turn('word '.repeat(80_000)), { status: 'completed' });
     assert.ok(s.seen.requests[0] > 95_000 && s.seen.summaries === 1, `${s.seen.summaries} summaries, ${s.seen.requests[0]} tokens at first`);
-    assert.deepEqual([s.notices(), s.screen(), s.seen.withheld], [[], [], 0]);
+    assert.deepEqual([s.notices(), s.screen(), s.seen.withheld], [[], [SUMMARISED], 0]);
   });
 
   // The provider refuses the first summary (four asks), one step follows, and from the next summary on the host refuses.

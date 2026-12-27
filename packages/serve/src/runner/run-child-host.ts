@@ -34,13 +34,14 @@ import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
 import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, viewerPublications, VIEWER_FD_ENV, type ViewerListener } from "../browser-live.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
+import { WAKE_TOOL } from "../wake-names.js";
 import { EMAIL_FILE, EMAIL_SEND, EMAIL_TOOLS } from "../email/names.js";
 import { forModel } from "../result.js";
 import { heldCodexStateSeed } from "../codex-seed-held.js";
 import { harnessOf, planRecipeOf, recipeHarness } from "../harness-table.js";
 import { openHarnessKeys } from "../harness-keys.js";
 import { installDirOf, installForClaim, shareInstall } from "../harness-install.js";
-import { runnerHarnessLook, warmHarnessLooks } from "./harness-look.js";
+import { type HarnessLook, runnerHarnessLook, warmHarnessLooks } from "./harness-look.js";
 import { claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { handingBack, type PlanReader, planOf } from "../chatgpt-plan.js";
 import { forgottenSignIns, handedSignInReadsBack, peekSignIn, runSignIn, signInReads, verifyRunSignIn } from "../sign-ins-store.js";
@@ -50,7 +51,7 @@ import { grantedOf } from "../tools.js";
 import type { Revision } from "../agent-rows.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
 import { agentJevOff, DECISION_PROVIDER_KEYS, isUnavailable } from "../tool-plane.js";
-import { pageGuardFrom, resultGuardFrom, webJevOff } from "../env-switch.js";
+import { pageGuardFrom, resultGuardFrom, runWakes, webJevOff } from "../env-switch.js";
 import { learningEndOfRun, processRoomReads, type RoomReads } from "./learning-end.js";
 import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, oneLine, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
 import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut, warmRunCuts } from "./run-cut-pool.js";
@@ -133,6 +134,8 @@ import { bindJev, hostedJev } from "../jev-operator.js";
 import { webCheckFor } from "./web-check.js";
 import { emailModeOf, type EmailSendQuestion, emailSendOf, readLearningJudge, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
+import { type RunCompiled, runCompiled } from "./run-compiled.js";
+import { RUN_COMPILED_ENV } from "./run-compiled-env.js";
 import { oomScoreOf, raiseOomScore, RUN_OOM_SCORE_ENV, runOomScore } from "./oom-score.js";
 import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
 import { errRoom } from "../line-out.js";
@@ -1174,7 +1177,7 @@ export function isolatedHeldFor(...args: Parameters<typeof heldFor>) {
 /** Held (held.ts) for one claim, on the runner: each answer the claim's own, read with the runner's seal key from the
  *  runner's own reads of the claim; every argument from the run's process is checked or ignored. `bigs`: the run's pieced
  *  writes (big-writes.ts), let go at the claim's release and, by the caller, when the run's channel ends. */
-export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; commandGrants: boolean; ledger: RunnerLedger; roomReads: RoomReads; jev: ReturnType<typeof heldJev>; inputs(): Promise<InputsPlaced>; release(): Promise<void>; projectEnd?(): Promise<void> } {
+export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; lookAhead(): void; commandGrants: boolean; ledger: RunnerLedger; roomReads: RoomReads; jev: ReturnType<typeof heldJev>; inputs(): Promise<InputsPlaced>; release(): Promise<void>; projectEnd?(): Promise<void> } {
   const { claim, run, revision, claimed } = reads;
   const launch = deps.claimedPlane ? { ...reads.launch, plane: deps.claimedPlane } : reads.launch;
   /** The CLI whose TUI the claim's run takes as a client (attach-clis.ts runAttachCliOf: by its harness, and a pi run's by
@@ -1310,6 +1313,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
    *  Archil claim's (registered after archilOf's). Each claim opens its own: a handle is never another claim's. */
   let opened: ReturnType<typeof openedAtUse> | undefined;
   const letGo = reads.stopped ?? reads.signal;
+  const firstWrite = { ...(letGo ? { signal: letGo } : {}), ...(reads.signal ? { claim: reads.signal } : {}) };
   /** The open made the run's folder (RunWorkspace.rootMade): the inputs look for nothing in it. */
   let rootMade = false;
   const runWorkspace = async (): Promise<Workspace> => {
@@ -1319,7 +1323,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         const began = stepNow();
         const ws = await (made === undefined
           ? openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
-          : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log, ...(letGo ? { firstWrite: { signal: letGo } } : {}) }));
+          : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log, firstWrite }));
         stepMarks(claim.runId, log)("workspace.open", began, { mode: made === undefined ? 1 : 2 });
         rootMade = ws.rootMade === true;
         return ws;
@@ -1410,6 +1414,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const mailSignals = reads.signal ? [reads.signal, mailStop.signal] : [mailStop.signal];
   const mailbox = async (name: string) => EMAIL_TOOLS.includes(name) && mayUse(name) && (await emailMode()) === "account";
   let accountGate: HeldCallCheck | undefined;
+  let wakeLine: Promise<void> = Promise.resolve();
   const accountCall = async (name: string, input: unknown, callId: unknown, execute: (args: Record<string, unknown>) => Promise<ToolExecutionResult>, signals?: readonly AbortSignal[]) => {
     const args = dataOnly(input);
     if (!isObject(args)) throw new ClaimRefused("Expected tool arguments.");
@@ -1424,6 +1429,14 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       throw new ClaimRefused(`${name}: the runner could not complete the call.`);
     }
   };
+  // The claim's own harness, whatever the process names: its image's install checked against its seal here, for this
+  // claim, with what the process walks again by stat (harness-look.ts).
+  const harnessLook = async (): Promise<HarnessLook> => {
+    const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
+    return runnerHarnessLook(harness === undefined ? undefined : harnessOf(deps.env, harness), claim, process.env, reads.slotUid);
+  };
+  // The same look, begun as the run's process starts (lookAhead) and handed to its first ask alone.
+  let ahead: Promise<HarnessLook> | undefined;
   const held: Held = {
     browserHold: async () => browserHoldWriter(store.settings, claim),
     browserWait: async () => waitEndedWriter(store.settings, claim),
@@ -1784,6 +1797,15 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         return calendarEvents({ store, sealKey, now: fakes?.now, calendarLoopback: reach.loopback, serverOwn: reach.own, redact: cut }, args, cancel);
       });
     },
+    wakeCall: async (input, callId) => {
+      if (!mayUse(WAKE_TOOL)) throw new ClaimRefused("This run may set no wake.");
+      if (!runWakes(deps.env)) throw new ClaimRefused("This server wakes no run.");
+      // One at a time for the claim: the most a run may have set is counted and written with no other call in between.
+      const call = wakeLine.then(() => accountCall(WAKE_TOOL, input, callId, async (args) =>
+        (await import("./wake-rows.js")).wakeCall(store, { runId: claim.runId, agentId: run.agentId, capped: launch.maxCostUsd !== undefined }, args, typeof callId === "string" ? callId : undefined, Date.now())));
+      wakeLine = call.then(() => undefined, () => undefined);
+      return call;
+    },
     install: async (name, signal) => {
       const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
       const entry = harness === undefined ? undefined : harnessOf(deps.env, harness);
@@ -1794,11 +1816,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // install from before installs were shared too.
       await shareInstall(installDirOf(deps.data, harness));
     },
-    // The claim's own harness, whatever the process names: its image's install checked against its seal here, for this
-    // claim, with what the process walks again by stat (harness-look.ts).
-    harnessLook: async () => {
-      const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
-      return runnerHarnessLook(harness === undefined ? undefined : harnessOf(deps.env, harness), claim, process.env, reads.slotUid);
+    // The look begun at its start, once; asked again, a new one. The process's own walk comes after either (bakedHolds),
+    // and what changed since the runner looked is refused there.
+    harnessLook: () => {
+      const begun = ahead;
+      ahead = undefined;
+      return begun ?? harnessLook();
     },
     // The claim's own harness, whatever the process names: a Codex claim's run alone is handed the seed's bytes.
     codexStateSeed: async () => heldCodexStateSeed(deps.data, launch.harness ?? (revision.body as { harness?: string }).harness),
@@ -1954,6 +1977,11 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   };
   return {
     held,
+    lookAhead: () => {
+      ahead = harnessLook();
+      // Its failure is its asker's; a process that never asks has none.
+      ahead.catch(() => undefined);
+    },
     commandGrants,
     ledger, jev,
     roomReads,
@@ -1964,7 +1992,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const workspace = await runWorkspace();
       // A computer held with no agent has none: nothing is written in its Workspace. A claim of a run whose computer was
       // kept writes none either: they are placed (kept-folder.ts), and the computer's mount would refuse the write.
-      const copied = agentless || await keptBefore(deps.store.settings, claim, run.startedAt) ? 0 : await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade, letGo ? { signal: letGo } : {});
+      const copied = agentless || await keptBefore(deps.store.settings, claim, run.startedAt) ? 0 : await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade, firstWrite);
       return inputsPlaced(launch.input, copied);
     }),
     release: () => projectRelease ??= (async () => {
@@ -2052,6 +2080,8 @@ export interface ChildLoopsOptions {
   /** How long the trace of a claim its runner may still hand back waits, once the claim's cleanup is done, for the
    *  runner's decision before it ends failed (TRACE_DECISION_MS by default). A test shortens it. */
   readonly traceDecisionMs?: number;
+  /** The compiled code its runs' processes read (run-compiled.ts): childLoops' own, by default. */
+  readonly compiled?: Pick<RunCompiled, "folder">;
 }
 
 /** The runner's switch for where each run's process starts from: `1` the self-contained bundle (scripts/bundle-runner.mjs),
@@ -2247,6 +2277,10 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
   }
   // The program each run's process starts with, decided once: a bundle asked for and not built refuses the start here.
   const program = options.argv ?? childArgv();
+  // The code the image's build compiled for that program, where each run is a user of its own (run-compiled.ts). Made
+  // ready in the background: a run started before it is compiles its own, as one does where there is none.
+  const { isolation: apart } = options;
+  const compiled = options.compiled ?? (options.argv || apart.kind !== "uid" ? undefined : runCompiled(dirname(program.at(-1)!), program.slice(0, program.indexOf("--import")), Array.from({ length: apart.slots }, (_, at) => slotId(apart.first + at))));
   const given = options.isolation.kind === "uid" || options.subreaper === false ? undefined : (options.subreaper ?? subreaperPrefix());
   if (options.isolation.kind !== "uid" && options.subreaper !== false && process.platform === "linux" && given === undefined) {
     options.log(`runner: no ${SUBREAPER_PERL} to make each run's process its tree's subreaper: a process whose parent and group leader exited is no run's, never counted nor killed with its run`);
@@ -2290,7 +2324,7 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
       stepMarks(runId, (line) => options.log(line, runId))("runner.place", at);
       if (place.stays) return here(harness, launch, runId, claim);
       await refuseInactiveDevice(options.deps, launch, runId);
-      const own: LoopFactory = (loopDeps) => childLoop({ ...options, argv: program }, slots, loopDeps, place.login, reaper, deaths);
+      const own: LoopFactory = (loopDeps) => childLoop({ ...options, argv: program, ...(compiled ? { compiled } : {}) }, slots, loopDeps, place.login, reaper, deaths);
       return own;
     },
   });
@@ -2357,7 +2391,7 @@ const warnedChildEndpoints = new Set<string>();
  *  not enumerable, so none is here), the ones run-env.ts names (each a setting the run's code reads; none a secret's or
  *  key-shaped, run-env-names.test.mjs holds that) and, on a faux runner, its test's faux names, and where its keys come
  *  from. Project endpoints after all claim overrides, on the copy that goes to spawn. */
-function childEnv(base: NodeJS.ProcessEnv, keys: Buffer, extra: Record<string, string>, log: (line: string) => void): NodeJS.ProcessEnv {
+export function childEnv(base: NodeJS.ProcessEnv, keys: Buffer, extra: Record<string, string>, log: (line: string) => void): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   const faux = Boolean(base[FAUX_ENV]);
   for (const name of Object.keys(base)) if (typeof base[name] === "string" && forRun(name, base[name], faux)) env[name] = base[name];
@@ -2851,7 +2885,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // The OOM kill's choice (oom-score.ts): the run's process raises its own score above the runner's at its first line
           // (run-child.ts), as the slot's uid where it has one, and each process it starts inherits it.
           const score = runScoreOf(options);
-          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), [SERVER_PAYS_JEV_ENV]: serverPaysJev(claimEnv) ? "1" : "0", [RUN_HARNESS_ENV]: launch.harness ?? harnessOfBody(revision.body as { harness?: string }), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(front ? { [ATTACH_FD_ENV]: String(ATTACH_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}), ...(score === undefined ? {} : { [RUN_OOM_SCORE_ENV]: String(score) }) }, log);
+          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), [SERVER_PAYS_JEV_ENV]: serverPaysJev(claimEnv) ? "1" : "0", [RUN_HARNESS_ENV]: launch.harness ?? harnessOfBody(revision.body as { harness?: string }), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(front ? { [ATTACH_FD_ENV]: String(ATTACH_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}), ...(score === undefined ? {} : { [RUN_OOM_SCORE_ENV]: String(score) }), ...(isolation.kind === "uid" && options.compiled?.folder ? { [RUN_COMPILED_ENV]: options.compiled.folder } : {}) }, log);
           // Under the shim, perl's startup variables are the shim's to give back (subreaper.ts subreaperEnv).
           const env = shim ? subreaperEnv(made) : made;
           const [program, ...rest] = argv;
@@ -2874,6 +2908,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           if (score !== undefined && child.pid !== undefined) checkOomScore(options, child, score);
           // The spawn call alone; the process's own start to its first line is its `child.import` (run-child.ts).
           mark("child.spawn", at);
+          // Beside the process's own loading: the runner's look at the image's install of its harness, which the process
+          // asks for once it is up and then holds to its own walk.
+          heldSide.lookAhead();
           // The process holds the viewer's socket now: the runner's own copy goes, so only the run's viewer takes its
           // connections.
           viewer?.close();

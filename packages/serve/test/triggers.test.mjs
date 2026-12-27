@@ -3,14 +3,13 @@
 // the last run is active, stops while paused and skips the paused range, runs now once per Idempotency-Key, and starts
 // no second run when a restart drives a firing left due. The triggers' clock is a fake one the test moves.
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { raw } from "./store-target.mjs";
 import { schemaProblems } from "./schema-support.mjs";
-import { flowAgent, follow, runDir, scratch, serve } from "./support.mjs";
-import { RUN_EXEC, fakeClock, firings, keyOf, made, schedule } from "./trigger-support.mjs";
+import { flowAgent, follow, launchOf, scratch, serve } from "./support.mjs";
+import { RUN_EXEC, fakeClock, firings, keyOf, made, onlyLooks, schedule, until } from "./trigger-support.mjs";
 
 async function documented(t, baseUrl) {
   const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
@@ -29,7 +28,7 @@ test("structured device input keeps its fixed fields and receives the untrusted 
   assert.ok(input.content.includes(payload));
 });
 
-test("a cron line in America/Los_Angeles fires at its UTC instants across the fall-back: 1:30 once, at its first pass, then at 1:30 PST; each firing starts one capped run that names its trigger and firing", { timeout: 120_000, skip: RUN_EXEC }, async (t) => {
+test("a cron line in America/Los_Angeles fires at its UTC instants across the fall-back: 1:30 once, at its first pass, then at 1:30 PST; each firing starts one capped run that names its trigger and firing", { timeout: 120_000 }, async (t) => {
   const clock = fakeClock("2026-10-31T12:00:00Z");
   const { api, baseUrl, data } = await serve(t, { triggerClock: clock });
   const meets = await documented(t, baseUrl);
@@ -49,8 +48,8 @@ test("a cron line in America/Los_Angeles fires at its UTC instants across the fa
   const run = await api("GET", `/runs/${first.run_id}`);
   assert.deepEqual(run.body.trigger, { id, firing_key: first.key }, "the run names its trigger and firing");
   assert.equal(run.body.cost.cap_usd, 0.5, "capped at the trigger's max_cost_usd");
-  const meta = JSON.parse(await readFile(join(runDir(data, first.run_id), "serve.json"), "utf8"));
-  assert.equal(meta.input.content, 'Say hello.\n\n(Started by the schedule "nightly" for Nov 1, 2026, 1:30 AM PDT.)', "its input says what started it, in the trigger's zone");
+  const launch = launchOf(data, first.run_id);
+  assert.equal(launch.input.content, 'Say hello.\n\n(Started by the schedule "nightly" for Nov 1, 2026, 1:30 AM PDT.)', "its input says what started it, in the trigger's zone");
   await follow(api, first.run_id, ["completed"]);
 
   const after = await api("GET", `/triggers/${id}`);
@@ -110,7 +109,7 @@ test("a one-time schedule fires once and turns itself off", { timeout: 120_000 }
   await follow(api, fired.run_id, ["completed"]);
   const after = (await api("GET", `/triggers/${body.id}`)).body;
   assert.deepEqual([after.enabled, after.next_at], [false, null]);
-  assert.equal(clock.timer, null, "no timer is left for it");
+  assert.ok(await until(() => onlyLooks(clock)), "no timer is left for it, only the next look");
   clock.to("2026-06-02T16:00:00Z");
   assert.equal((await firings(api, body.id, 1)).length, 1);
 });
@@ -142,8 +141,9 @@ test("paused, a trigger fires nothing; enabled again it goes on from now, the pa
   const off = await api("PATCH", `/triggers/${body.id}`, { enabled: false });
   assert.equal(off.status, 200, JSON.stringify(off.body));
   assert.deepEqual([off.body.enabled, off.body.next_at], [false, null]);
-  assert.equal(clock.timer, null, "nothing armed while it is off");
+  assert.ok(await until(() => onlyLooks(clock)), "nothing armed while it is off but the next look");
   clock.to("2026-06-01T00:50:00Z");
+  assert.ok(await until(() => onlyLooks(clock)), "looked, with nothing to do");
   const on = await api("PATCH", `/triggers/${body.id}`, { enabled: true });
   assert.deepEqual([on.body.enabled, on.body.next_at], [true, "2026-06-01T01:00:00.000Z"]);
   assert.equal((await firings(api, body.id, 1)).length, 1, "the paused range is no firing, missed or not");
@@ -284,7 +284,7 @@ test("with no catch-up window, times missed while the server was down are one mi
   assert.deepEqual((await second.api("GET", "/agents/down/runs")).body.runs, [], "nothing started for them");
 });
 
-test("a firing a full server refuses (429) stays due and starts its run once a place is free", { timeout: 120_000, skip: RUN_EXEC }, async (t) => {
+test("a firing a full server refuses (429) stays due and starts its run once a place is free", { timeout: 120_000, skip: "a full server refuses no firing: it starts its run at once, and the run waits queued for a place" }, async (t) => {
   const clock = fakeClock("2026-06-01T00:00:00Z");
   const { api } = await serve(t, { triggerClock: clock, maxRuns: 1 });
   await made(api, "busy");
@@ -313,7 +313,7 @@ test("a firing a full server refuses (429) stays due and starts its run once a p
   await follow(api, fired.run_id, ["completed"]);
 });
 
-test("a run parked on a person keeps every later firing skipped, after its firing has left the history", { timeout: 300_000, skip: RUN_EXEC }, async (t) => {
+test("a run parked on a person keeps every later firing skipped, after its firing has left the history", { timeout: 300_000, skip: "a firing stays in the history, past its 200, until its run ends: a parked run's firing never leaves it" }, async (t) => {
   const { api } = await serve(t, { triggerClock: fakeClock("2026-06-01T00:00:00Z") });
   await made(api, "parked", { tools: ["ask_person"] });
   const { body } = await api("POST", "/triggers", { ...schedule("parked", { cron: "0 9 * * *" }), target: { kind: "start_run", agent_id: "parked", input: { content: "Pick a region." }, max_cost_usd: 0.5 } });
@@ -335,15 +335,16 @@ test("a run parked on a person keeps every later firing skipped, after its firin
   assert.equal((await api("POST", `/runs/${first.body.run_id}/cancel`)).status, 202);
 });
 
-test("a run now's key retried after its firing left the history answers that firing for the key's day and moves no last run back; past the day it is a new firing, and still never starts its run twice", { timeout: 300_000, skip: RUN_EXEC }, async (t) => {
+test("a run now's key retried after its firing left the history answers that firing for the key's day and moves no last run back; past the day it is a new firing, and still never starts its run twice", { timeout: 300_000 }, async (t) => {
   const clock = fakeClock("2026-06-01T00:00:00Z");
-  const { api } = await serve(t, { triggerClock: clock });
+  const { api, data } = await serve(t, { triggerClock: clock });
   await made(api, "keys", { tools: ["ask_person"] });
   const { body } = await api("POST", "/triggers", schedule("keys", { cron: "0 9 * * *" }, { enabled: false }));
   const fire = (key) => api("POST", `/triggers/${body.id}/fire`, undefined, { "idempotency-key": key });
   const runs = async () => (await api("GET", "/agents/keys/runs")).body.runs.length;
   const lastRun = async () => (await api("GET", `/triggers/${body.id}`)).body.last_run_id;
-  // Run A completes; run B, of a later firing, waits on a person; 200 skipped firings push A's and B's out of the history.
+  // Run A completes; run B, of a later firing, waits on a person; 200 skipped firings push A's out of the history
+  // (B's stays in it while its run waits).
   const a = (await fire("first")).body;
   assert.equal(a.status, "started", JSON.stringify(a));
   await follow(api, a.run_id, ["completed"]);
@@ -361,6 +362,8 @@ test("a run now's key retried after its firing left the history answers that fir
   const next = (await fire("next")).body;
   assert.deepEqual([next.status, next.reason], ["skipped", `The last run, ${b.run_id}, is waiting for a person.`]);
   assert.equal(await runs(), 2);
+  // The history is trimmed before a firing is written, so again-1 leaves it at the firing after `next`.
+  assert.equal((await fire("after next")).body.status, "skipped");
   // A skipped key whose firing left the history, retried within its day once nothing is active: still skipped, no run.
   assert.equal((await api("POST", `/runs/${b.run_id}/cancel`)).status, 202);
   await follow(api, b.run_id, ["cancelled"]);
@@ -370,7 +373,15 @@ test("a run now's key retried after its firing left the history answers that fir
   assert.equal(await runs(), 2, "no run for a skipped key");
   // Past the key's day each is a new firing: again-1 starts run C, and first finds A again (its run's key in the store),
   // which neither starts a run nor takes the place of C.
+  // The store stamps a firing with its own time, not the triggers' clock, so the day passes in the rows too.
   clock.to("2026-06-02T00:00:01Z");
+  const db = await raw(join(data, "store.sqlite"));
+  try {
+    const { changes } = await db.run("UPDATE trigger_firings SET at = at - ? WHERE trigger_id = ?", 86_400_001, body.id);
+    assert.ok(changes > 200, `the trigger's firings are a day older: ${changes}`);
+  } finally {
+    await db.close();
+  }
   const c = await fire("again-1");
   assert.deepEqual([c.status, c.body.status], [202, "started"], JSON.stringify(c.body));
   const late = await fire("first");

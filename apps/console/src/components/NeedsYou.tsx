@@ -113,7 +113,7 @@ export function NeedsYou({ waiting }: { waiting: TimelineRow | null }) {
     return (
       <section className="border border-warning/50 bg-warning/5 p-4" aria-label="The agent asks">
         <p className="caps flex items-center gap-2 text-label text-warning-text"><MessageCircleQuestion className="size-3.5" aria-hidden /> Input required</p>
-        <p className="mt-2 text-prose leading-relaxed">{question}</p>
+        <p className="mt-2 whitespace-pre-line text-prose leading-relaxed">{question}</p>
       </section>
     );
   }

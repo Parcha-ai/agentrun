@@ -25,9 +25,13 @@ const keyLine = (key) => `This start's Idempotency-Key is ${key}: send it again 
 const ACCEPTED = [202, { run_id: "r1", status: "queued", state: "working", poll_after_ms: 10 }];
 const CF_PAGE = '<!DOCTYPE html><html><head><title>api.example | 520: Web server is returning an unknown error</title></head><body>Cloudflare</body></html>';
 
+/** An `answer` of `scripted` that closes the connection before any answer. */
+const DROP = [0];
+
 /** A loopback server, under a random path prefix, that answers each request with `answer(request, n)` ([status, body,
- *  headers]; a string body goes as text/html, any other as JSON), `n` the request's place from 0. Run r1 has completed,
- *  for a --wait. `requests` lists each: method, path, Idempotency-Key, content type, body and when it came. */
+ *  headers]; a string body goes as text/html, any other as JSON; DROP closes the connection unanswered), `n` the
+ *  request's place from 0. Run r1 has completed, for a --wait. `requests` lists each: method, path, Idempotency-Key,
+ *  content type, body and when it came. */
 async function scripted(t, answer) {
   const requests = [];
   const prefix = `/${randomBytes(8).toString("hex")}`;
@@ -47,6 +51,7 @@ async function scripted(t, answer) {
       const request = { method: req.method, path, key: req.headers["idempotency-key"], type: req.headers["content-type"], body: Buffer.concat(chunks), at: Date.now() };
       requests.push(request);
       const [status, body, headers = {}] = answer(request, requests.length - 1, requests);
+      if (status === 0) return void req.socket.destroy();
       if (typeof body === "string") return void res.writeHead(status, { "content-type": "text/html", ...headers }).end(body);
       json(status, body, headers);
     });
@@ -56,9 +61,10 @@ async function scripted(t, answer) {
   return { base: `http://127.0.0.1:${server.address().port}${prefix}/v2`, requests };
 }
 
-/** The CLI in a child process on the fast clock: `{ code, out, err }`. Killed after 30 s of the wall, a guard. */
-const cli = (args) => new Promise((resolve) => {
-  const child = spawn(process.execPath, ["--import", PRELOAD, BIN, ...args], { env: ENV, stdio: ["ignore", "pipe", "pipe"] });
+/** The CLI in a child process on the fast clock, `env` added to its environment: `{ code, out, err }`. Killed after 30 s
+ *  of the wall, a guard. */
+const cli = (args, env = {}) => new Promise((resolve) => {
+  const child = spawn(process.execPath, ["--import", PRELOAD, BIN, ...args], { env: { ...ENV, ...env }, stdio: ["ignore", "pipe", "pipe"] });
   const timer = wallTimeout(() => child.kill("SIGKILL"), 30_000);
   let out = "";
   let err = "";
@@ -170,6 +176,48 @@ test("runs start --wait at the concurrency limit waits for a free slot under its
   const key = bounded.requests[0].key;
   assert.ok(stopped.err.includes(`--idempotency-key ${key}`), stopped.err);
   assert.ok(bounded.requests.at(-1).at - bounded.requests[0].at < 100_000, "no start sent past --timeout");
+});
+
+/** The environment of a CLI whose first pause of `at` ms ends 200 s late, as in a suspended process. */
+const asleep = (at) => ({ FAST_CLOCK_SUSPEND_MS: "200000", FAST_CLOCK_SUSPEND_AT: String(at) });
+const FULL_5 = [429, { error: { code: "rate_limited", message: "Too many runs at once.", retryable: true, details: { reason: "concurrency_limit_exceeded", in_flight: 3, limit: 3 } } }, { "retry-after": "5" }];
+const BUSY_5 = [503, { error: { code: "unavailable", message: "The store is busy.", retryable: true } }, { "retry-after": "5" }];
+
+for (const [what, answer, code] of [["the server refused for now", BUSY_5, "unavailable"], ["the concurrency limit refused", FULL_5, "rate_limited"]]) {
+  test(`runs start --wait whose pause ends past --timeout (the process was suspended) sends nothing more after a start ${what}: the refusal and the key, exit 1`, { timeout: 60_000 }, async (t) => {
+    const server = await scripted(t, () => answer);
+    const done = await cli(["runs", "start", "a1", "--body", BODY, "--wait", "--timeout", "60", "--base-url", server.base], asleep(5_000));
+    assert.equal(server.requests.length, 1, `no start was sent after the time was over: ${done.err}`);
+    assert.equal(done.code, 1, done.err);
+    assert.equal(errorOf(done.err)?.code, code, done.err);
+    const last = done.err.trim().split("\n").at(-1);
+    const waited = Number(/^The server still had not started the run after (\d+) s \(1 tries\); the run may already be running: /.exec(last)?.[1]);
+    assert.ok(waited >= 205, `the pause was slept through: ${done.err}`);
+    assert.ok(last.includes(`--idempotency-key ${server.requests[0].key} `), done.err);
+    assert.ok(!done.err.includes("did not answer the start"), done.err);
+  });
+}
+
+test("runs start --wait whose pause after a closed connection ends past its time (the process was suspended) sends nothing more: the closed connection and the key, exit 3", { timeout: 60_000 }, async (t) => {
+  for (const bound of [["--timeout", "60"], []]) {
+    const server = await scripted(t, () => DROP);
+    const done = await cli(["runs", "start", "a1", "--body", BODY, "--wait", ...bound, "--base-url", server.base], asleep(500));
+    assert.equal(server.requests.length, 1, `no start was sent after the time was over: ${done.err}`);
+    assert.equal(done.code, 3, done.err);
+    const last = done.err.trim().split("\n").at(-1);
+    const waited = Number(/The connection closed before the server answered the start \(\w+\), 1 tries in (\d+) s; the run may already be running: /.exec(last)?.[1]);
+    assert.ok(waited >= 200, `the pause was slept through: ${done.err}`);
+    assert.ok(last.includes(`--idempotency-key ${server.requests[0].key} `), done.err);
+  }
+});
+
+test("runs start --wait at the concurrency limit with no --timeout sends the start again after a pause slept through, and waits for the run", { timeout: 60_000 }, async (t) => {
+  const server = await scripted(t, (request, n) => (n === 0 ? FULL_5 : ACCEPTED));
+  const done = await cli(["runs", "start", "a1", "--body", BODY, "--wait", "--base-url", server.base], asleep(5_000));
+  assert.equal(done.code, 0, done.err);
+  assert.equal(JSON.parse(done.out).result.final_answer, "42.");
+  assert.equal(server.requests.length, 2);
+  assert.equal(server.requests[1].key, server.requests[0].key);
 });
 
 /** The Idempotency-Key an --attach upload carries: a hash of the start's key (or its firing's id), the file's place and its sha256. */

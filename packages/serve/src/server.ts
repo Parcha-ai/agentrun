@@ -48,7 +48,7 @@ import { BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, br
 import { httpListener } from "./http-listener.js";
 import { outOfScope, outsideWorkspace, slotPath, WORKSPACE_HEADER, WORKSPACE_NAME, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpView, requestNames } from "./mcp-workspace.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, resultGuardFrom, RUN_KEYS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, resultGuardFrom, RUN_KEYS_ENV, runWakes } from "./env-switch.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
 import { budgetProviders, TOOL_PROVIDERS } from "./prices.js";
 import { composioOutsideNamespaceServers, holdApiOnlyMcpOrigins, offApiOnlyMcpOrigins, offApiOnlyMcpServers } from "./mcp-api-only-origins.js";
@@ -172,7 +172,7 @@ import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { acknowledgeProjects } from "./source-sync/checkpoint-gate.js";
 import { LocalSources } from "./source-sync/local.js";
 import { beginSourceIO } from "./source-sync/io.js";
-import { createLister, listerTimesOf } from "./run-listing.js";
+import { createLister, listerTimesOf, listingKeepOf } from "./run-listing.js";
 import { heldWaitRereadMsOf } from "./held-waits.js";
 import { createRunChangeFeed } from "./jobs/run-change-feed.js";
 import { createRunNotices } from "./jobs/run-notices.js";
@@ -1187,6 +1187,10 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  OP_SERVICE_ACCOUNT_TOKEN. The capabilities route answers it against the live runners' builds (runner/presence.ts
        *  runOnePasswordKnown), as run_tool_denies. */
       run_onepassword: true as boolean,
+      /** A message takes an empty `mcp_auth` (`{}`) and an empty `onepassword_token` (`""`) as none of that set
+       *  (emptyrunsecrets/1, routes/run-launch-secrets.ts messageSeal). Both together, on every profile, whatever runner
+       *  is there: the launch it leaves is one a run handed none has. */
+      empty_run_secrets: true,
       /** POST /agents/{agent_id}/runs and POST /runs take `tool_settings` (runtooldenies/1, run-tool-settings.ts): a deny
        *  per settings key for that run alone, read as if its definition denied each (an on-by-default tool it names is left
        *  out, with why; its gate refuses a named one's calls). The stored definition is never changed. The capabilities
@@ -1943,6 +1947,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ...(options.listerIdleMs !== undefined ? { idleMs: options.listerIdleMs } : {}),
     minMs: checked.listerTimes.minMs,
     passMs: checked.listerTimes.passMs,
+    keepOf: (run, deps) => listingKeepOf(store, run, deps),
   });
   /** Whether the offers held now were made from `inputs` (offersInputs). */
   const offersMadeFrom = (inputs: readonly (string | undefined)[]): boolean => offersFrom !== undefined && sameInputs(inputs, offersFrom);
@@ -2826,7 +2831,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     };
     sourcesBy.set(from.store, noted);
     return noted;
-  });
+  }, (line) => log?.(line));
   const runReadDepsFor = (origin: string, from?: ReadSources): ViewDeps => ({ ...viewDepsFor(origin, from), recordings: (from ?? readSources).recordings, artifactFile: (from ?? readSources).artifactFile });
   const ownOriginOf = (): string => options.publicUrl ?? url;
   // The run read routes (a run's files, its browser state, its workflow graph) over the one store (run-reads-over-store):
@@ -3089,7 +3094,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await github.setInstallations([{ id: FAUX_GITHUB.installation, account: FAUX_GITHUB.account }]);
     await writeFile(join(data, FAUX_GITHUB_FILE), `${JSON.stringify({ webhook_secret: fauxGitHub.app.webhookSecret, installation: FAUX_GITHUB.installation, account: FAUX_GITHUB.account, repositories: FAUX_GITHUB.repositories, api_url: fauxGitHub.url })}\n`, { mode: 0o600 });
   }
-  const githubConnect = new GitHubConnect(github, { ...(options.publicUrl ? { publicUrl: options.publicUrl.replace(/\/+$/, "") } : {}), api: fauxGitHub?.url ?? options.githubApi ?? GITHUB_API, say: (fields) => log?.(logLine("github", fields)) });
+  const githubConnect = new GitHubConnect(github, { ...(options.publicUrl ? { publicUrl: options.publicUrl.replace(/\/+$/, "") } : {}), api: fauxGitHub?.url ?? options.githubApi ?? GITHUB_API, say: (fields) => log?.(logLine("github", fields)), wakes: runWakes(env) });
   /** The connection a GitHub template or the console reads: the App's id, slug and installations, never a secret. */
   const githubConnection = () => github.view();
   /** What applying a template reads of the server (templates.ts TemplatesDeps). */
@@ -3169,6 +3174,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A Composio trigger's instance, and the project's subscription, are made and kept on Composio with its server's key.
     upstream: (kind) => (kind === "composio" ? composioTriggers : undefined),
     ...(options.launchHook ? { launchHook: options.launchHook } : {}),
+    ...(runWakes(env) ? { wakes: true } : {}),
+    runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
     // API-only, a firing with no hook to go to fails, never started on this server's keys (triggers.ts HOOKLESS).
     ...(options.apiOnly === true ? { hostOnly: true, ...(embeddedGrant ? { embeddedGrant } : {}) } : {}),
   });
@@ -3533,6 +3540,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // keys), in the agent's queue: a folder that can't be written now is 503, the run purged or kept as the purge had
     // got, and the next DELETE does it again.
     forgetCopies: async (agentId, runId) => {
+      // Its wakes hold its own words (their reasons), those a person removed too.
+      await triggers.forgetWakes(runId);
       await forgetRunCopies(store.learning, agentId, runId);
       await forgetSdkCopies(store, agentId, runId);
       await notYetWith(() => forgetLegacyRunLearning(data, agentId, runId, store), ["unavailable"], "The agent's old learning folder keeps the run's text until the DELETE is sent again.");
@@ -4213,9 +4222,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     rolloutsOf: (id, url) => runRollouts(servedTimelineDeps, store, id, url, ctx),
     traceOf: (id) => servedRunTrace(servedTimelineDeps, store, id, ctx),
     log,
+    runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
+    wakes: runWakes(env),
   });
   const { listRuns, listAllRuns } = runListRoutes({
-    store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin,
+    store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, wakes: runWakes(env),
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
   });
   const computerHttp = computerHttpRoutes({

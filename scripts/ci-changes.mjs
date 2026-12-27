@@ -36,11 +36,12 @@ export const JOBS = {
   'console-e2e': ['apps/console/e2e/'],
   'python-client': ['python/', 'connector/', 'examples/computers/', 'scripts/generate-clients.mjs', 'scripts/python-release-lock.mjs'],
   stranger: ['scripts/stranger/', 'scripts/stranger.mjs', MANIFEST],
-  'macos-local-run': ['packages/serve/src/workspace/', 'packages/serve/test/beneath-flags.test.mjs', 'packages/serve/test/workspace-local.test.mjs', TEST_RUN],
+  'macos-local-run': ['packages/serve/src/workspace/', 'packages/serve/src/runner/agent-repo.ts', 'packages/serve/test/beneath-flags.test.mjs', 'packages/serve/test/checkout-confirmed.test.mjs', 'packages/serve/test/workspace-local.test.mjs', TEST_RUN],
   binary: ['packages/import/', '.bun-version', 'scripts/build-binary.mjs', 'scripts/build-binary.test.mjs', TEST_RUN],
   'receipts-spec': ['spec/receipts/'],
-  // The lean pool's shards (the DSL's, Jev's, the examples' and the workflow tests) and the lean job that reads them.
-  lean: ['packages/dsl/', 'packages/jev/', 'spec/lean/', 'examples/', /^packages\/serve\/test\/(?:durable-|node-|record-|pi-runner|typed-submit-contract)[^/]*\.test\.mjs$/],
+  // The lean pool's shards (the DSL's, Jev's, the examples' and the workflow tests) and the lean job that reads them,
+  // with the action that gets its toolchain.
+  lean: ['packages/dsl/', 'packages/jev/', 'spec/lean/', '.github/actions/lean-toolchain/', 'examples/', /^packages\/serve\/test\/(?:durable-|node-|record-|pi-runner|typed-submit-contract)[^/]*\.test\.mjs$/],
   packages: [MANIFEST, 'scripts/verify-packages.mjs', 'pnpm-lock.yaml', 'pnpm-workspace.yaml'],
   source: ['scripts/export-source.mjs', 'scripts/verify-source.mjs'],
 };

@@ -14,9 +14,11 @@ import { test } from "node:test";
 import { inspect } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { runUsageOverStore } from "../dist/run-usage.js";
+import { spendsRead } from "../dist/store-reads/cap.js";
 import { storeOn, T0 } from "./store-helpers.mjs";
 
-const { viewOverStore } = await import("../dist/store-view.js");
+const { healedOverStore, runCostOverStore, viewOverStore } = await import("../dist/store-view.js");
 const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 const { timelineRenders, Whole, WholeRefused } = await import("../dist/store-reads/journal.js");
 const { KeptAnswers } = await import("../dist/kept-answers.js");
@@ -188,7 +190,7 @@ async function corpusRun(t, name) {
   return store;
 }
 
-const { readAheadTest } = await import("../dist/read-ahead.js");
+const { buildsOutside, outsideSnapshot, readAheadFallbacks, ReadAheadMiss, readAheadOf, readAheadSaid, readAheadTest, readPathOf } = await import("../dist/read-ahead.js");
 
 /** What `build` gives built as it was before: reads and build in one snapshot (read-ahead.ts readAheadTest). */
 async function oldPath(build) {
@@ -360,8 +362,6 @@ test("no transaction is open while the Timeline's rows render", async (t) => {
   assert.ok(old.length >= 1 && old.every((open) => open === 1), `the old path renders under an open snapshot: ${old}`);
 });
 
-const { spendsRead } = await import("../dist/store-reads/cap.js");
-
 /** Each time a run's spend is summed over its journal while `run` runs (store-reads/cap.ts spendOverStore), the snapshots
  *  open as it was. */
 async function spendsOf(seen, run) {
@@ -403,9 +403,6 @@ test("the old path renders inside the snapshot: the counter tells the two apart"
 // A run's usage, its cost's parts and its cost's heal are read in one snapshot and built after it too: each over the
 // corpus is byte-equal to its old build (reads and build in one snapshot), with no read missed, and no snapshot is open
 // when its build starts.
-const { runUsageOverStore } = await import("../dist/run-usage.js");
-const { runCostOverStore, healedOverStore } = await import("../dist/store-view.js");
-const { buildsOutside } = await import("../dist/read-ahead.js");
 const OUTSIDE = {
   usage: (store) => runUsageOverStore(store, "run-1"),
   cost: (store) => runCostOverStore(store, "run-1", null),
@@ -507,8 +504,6 @@ test("a long run's rows render letting the event loop run, the same rows as time
   assert.notDeepEqual(rows, timelineOf(entries, {}), "the call left open is ended in the settled rows");
   assert.equal(TIMELINE_YIELD_EVERY, 256);
 });
-
-const { outsideSnapshot, readAheadOf, ReadAheadMiss, readAheadSaid, readAheadFallbacks, readPathOf } = await import("../dist/read-ahead.js");
 
 /** A store-shaped object whose reads count and answer with their arguments; `snapshot` hands it to its callback. */
 function fakeStore() {

@@ -16,12 +16,12 @@ const TURN_CUT_AT_QUESTION = "the turn ended at its question to the person";
  *  (arm), the CLI's next request of its main model is held, never admitted or booked, and asks for the cut: the CLI has
  *  the answer by then, so the loop stops the turn there and reads it as ended on the question, as pi's is (the run parks
  *  on the person, or waits for them in its claim). While armed, what the model says is not on the record: pi's turn says
- *  nothing after the call either. Another call after it (one answer's several calls) disarms it, and the turn goes on, as
- *  pi's does when not every call of a round ends it. */
+ *  nothing after the call either. The other calls of the same answer finish and leave it armed. Where the loop saw no main
+ *  request, it cannot tell the same answer's call from a later one's: another call then disarms it, and the turn goes on. */
 interface TurnCut {
   /** The turn-ending call `callId` ended on the record: the next main request cuts the turn. */
   arm(callId: string): void;
-  /** Another call came after it: the turn goes on. */
+  /** A call that may be a later answer's came after it: the turn goes on. */
   disarm(): void;
   readonly armed: boolean;
   /** A main request while armed: held until the cut is done, then refused (TURN_CUT_AT_QUESTION), or until the turn goes
@@ -104,6 +104,9 @@ export function createPersonWait(live: {
   readonly askCut: TurnCut;
   readonly closeParkAdmission: (gate: Gate) => void;
   parkClaim(on: Harness, gate: Gate, cause: "answer"): Promise<LoopEnd>;
+  /** The wait for what a command answered early left open, before the park can be read; an end when the claim ended in it.
+   *  Without it nothing is waited for. */
+  openEndedBeforePark?(on: Harness, conversation: Conversation, gate: Gate): Promise<LoopEnd | undefined>;
   parkingOnAsk(): undefined;
   /** The messages being placed now, waited for, at most `ms` (as a stop's settle by default); `more`: those still being
    *  placed then, once they are. */
@@ -115,7 +118,7 @@ export function createPersonWait(live: {
   endsOnAsk(): Promise<boolean>;
   readonly stopping: boolean;
 }) {
-  const { options, now, said, parkingOnAsk, settlePlacing, answerHeld, unreadSteers, steersTaken, endsOnAsk, parkClaim } = live;
+  const { options, now, said, parkingOnAsk, settlePlacing, answerHeld, unreadSteers, steersTaken, endsOnAsk, parkClaim, openEndedBeforePark } = live;
   /** The tool hosts' holds while the run waits in its claim on the person's answer (HostLifecycle.personWait): dropped
    *  once the wait is over, whichever way it ends. */
   const waitHolds: PersonWait[] = [];
@@ -147,6 +150,8 @@ export function createPersonWait(live: {
   async function parkOnAsk(on: Harness, conversation: Conversation, theGate: Gate, callId: string): Promise<LoopEnd> {
     parkingOnAsk();
     live.closeParkAdmission(theGate);
+    const ended = await openEndedBeforePark?.(on, conversation, theGate);
+    if (ended) return ended;
     const parkedAt = theGate.expect(writesEntry(KINDS.personAsked, (entry) => entry.callId === callId), { run: { state: "parked", summary: ASK_PERSON_WAITING } });
     parkedAt.catch(() => undefined);
     await on.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.personAsked, data: { callId } }), live.context);

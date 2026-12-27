@@ -6,10 +6,12 @@
 // Off unless the operator starts the server with AGENTRUN_PUSH_DEVICES=1.
 //
 // A device is one row in the store's settings (PUSH_DEVICE_SETTING), its token sealed under the server's seal key, with the
-// credential that registered it (run-caller.ts) and a mark of that credential's secret. Only that credential replaces or
-// removes it, and once it is gone (a key revoked, a server token removed or given another value) the device gets nothing
-// and another may take its row. A person a backend names under its own token (AgentRun-Caller) is no credential here: one
-// it shuts out goes on hearing until it sends the DELETE in their name.
+// credential that registered it (run-caller.ts) and a mark of that credential's secret. Only that credential replaces
+// or removes it, and once it is gone (a key revoked, a server token removed or given another value) the device gets
+// nothing and another may take its row. A push token is one app on one phone, so it has one row, the last one
+// registered, whoever did: a phone handed on hears nothing more for the person before, whose other devices stay. A
+// person a backend names under its own token (AgentRun-Caller) is no credential here: one it shuts out goes on hearing
+// until it sends the DELETE in their name.
 //
 // A device hears of every run on the server, whoever started it, but only of a question asked after it was registered: a
 // phone signed in today is not told of all that already waits.
@@ -148,20 +150,34 @@ export class Push {
       if (kept) {
         const live = this.live(kept);
         if (kept.owner !== owner && live) throw notYours();
-        // The same registration again (an app registers at each start) writes nothing.
-        if (live && kept.platform === platform && this.open(kept) === token) return;
+        // The same registration again (an app registers at each start) writes nothing, unless another holds the token too.
+        if (live && kept.platform === platform && this.open(kept) === token && (await this.holding(token)).length === 1) return;
         // A new token of a device that still hears is the same registration; a sign-in anew is a new one.
         if (await this.store.settings.replaceIf(name, kept, made(live ? kept.created_at : now))) break;
       } else {
         const add = () => this.store.settings.putIfAbsent(name, made(now), { prefix: PUSH_DEVICE_SETTING, limit: PUSH_DEVICES_LIMIT });
         if ((await add()) !== undefined) break;
-        // Full: rows whose credential is gone make room.
-        for (const row of await this.rows()) if (!this.live(row)) await this.store.settings.remove(PUSH_DEVICE_SETTING + row.id);
+        // Full: rows whose credential is gone make room, and the row this one takes over.
+        for (const row of await this.rows()) if (!this.live(row) || this.open(row) === token) await this.store.settings.remove(PUSH_DEVICE_SETTING + row.id);
         if ((await add()) !== undefined) break;
         if (!(await this.row(id))) throw full();
       }
     }
+    await this.keepLast(token);
     await this.store.flush();
+  }
+
+  /** The rows under `token`, the last registration first. */
+  private async holding(token: string): Promise<Row[]> {
+    const at = (row: Row) => `${row.updated_at} ${row.id}`;
+    return (await this.rows()).filter((row) => this.open(row) === token).sort((a, b) => (at(a) < at(b) ? 1 : -1));
+  }
+
+  /** Of the rows under `token` only the last registration stays, this call's own or not. Each registration looks after it
+   *  wrote, so of two at once the one that writes last sees both. */
+  private async keepLast(token: string): Promise<void> {
+    for (const row of (await this.holding(token)).slice(1))
+      if ((await this.row(row.id))?.updated_at === row.updated_at) await this.store.settings.remove(PUSH_DEVICE_SETTING + row.id);
   }
 
   /** DELETE: the device gone. One not there is gone already. */

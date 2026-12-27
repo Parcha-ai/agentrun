@@ -12,7 +12,7 @@ import { cutFileText } from "../dist/run-file-cut.js";
 import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, pathProblem, placeRunInputs, suffixed, Uploads, uploadTestHooks } from "../dist/uploads.js";
 import { workspaceAt } from "../dist/workspace/index.js";
 import { schemaProblems } from "./schema-support.mjs";
-import { agent, call, cookieOf, follow, runDir, runIds, scratch, serve, storeRun } from "./support.mjs";
+import { agent, call, cookieOf, FAST_BEATS, follow, runDir, runIds, scratch, serve, storeRun } from "./support.mjs";
 
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 /** A test password, not a real one. */
@@ -263,6 +263,53 @@ test("a copy that fails ends the run failed with why, its first turn never sent,
   const next = await api("POST", "/agents/unlucky/runs", { input: { content: "Hello." }, file_ids: [notes.file_id] });
   assert.equal(next.status, 202);
   await follow(api, next.body.run_id, ["completed"]);
+});
+
+test("a message sent while a run's files are still being copied waits for them: no turn starts before the copy is done, then the run reads its file and answers both", { timeout: 90_000 }, async (t) => {
+  const dir = await scratch(t);
+  // A model that reads the uploaded file once per message, and answers with what it read.
+  const reader = join(dir, "faux-reader.mjs");
+  await writeFile(reader, `const textOf = (m) => (typeof m?.content === "string" ? m.content : (m?.content ?? []).map((c) => (c.type === "text" ? c.text : "")).join(""));
+export default function reply(context, faux) {
+  const last = context.messages.at(-1);
+  if (last?.role === "toolResult") return faux.message(\`Read: \${textOf(last)}\`);
+  return faux.message(faux.toolCall("read", { path: "inputs/notes.txt" }), { stopReason: "toolUse" });
+}
+`);
+  const server = await serve(t, { faux: reader, runnerTiming: FAST_BEATS });
+  const { api, runnerBeats } = server;
+  const notes = await upload(server, "notes.txt", Buffer.from("The answer is in the notes: 42.\n"));
+  assert.equal((await api("POST", "/agents", agent("patient", { tools: ["read"] }))).status, 201);
+  // The copy starts, and is held until the test lets it go.
+  const [copying, gate] = [Promise.withResolvers(), Promise.withResolvers()];
+  uploadTestHooks.beforeCopy = () => {
+    copying.resolve();
+    return gate.promise;
+  };
+  t.after(() => {
+    uploadTestHooks.beforeCopy = undefined;
+    gate.resolve();
+  });
+  const run = await api("POST", "/agents/patient/runs", { input: { content: "Read the notes." }, file_ids: [notes.file_id] });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  await copying.promise;
+  const sent = await api("POST", `/runs/${run.body.run_id}/messages`, { content: "And say them again." });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  // Three polls of the runner with the message in and the copy still held: a turn that didn't wait would show by now.
+  for (let since = runnerBeats(), i = 0; runnerBeats() < since + 3; i++) {
+    assert.ok(i < 400, "the runner polls");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const held = (await api("GET", `/runs/${run.body.run_id}/timeline`)).body.rows;
+  assert.deepEqual(held.filter((r) => ["final_answer", "text_block", "tool_use"].includes(r.kind)), [], "no turn starts while the copy is held");
+  gate.resolve();
+  const { rows } = await follow(api, run.body.run_id, ["completed", "failed"]);
+  const read = (await api("GET", `/runs/${run.body.run_id}`)).body;
+  assert.equal(read.status, "completed", JSON.stringify(read));
+  assert.deepEqual(rows.filter((r) => r.kind === "tool_result").map((r) => r.tool_status).filter((status) => status !== "success"), [], "every read found the file");
+  assert.match(read.result.final_answer, /The answer is in the notes: 42\./, "the run read its file");
+  const said = rows.filter((r) => r.kind === "user_message").map((r) => r.text).join("\n");
+  assert.ok(said.includes("Read the notes.") && said.indexOf("And say them again.") > said.indexOf("Read the notes."), `both messages reached the run, in order: ${said}`);
 });
 
 test("a name taken already gets the next suffix, the same for the same files in the same order", async (t) => {

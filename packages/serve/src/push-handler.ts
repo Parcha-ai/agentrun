@@ -173,13 +173,14 @@ export async function receivePush(deps: PushDeps, req: IncomingMessage, segment:
     let taken = false;
     for (const event of events) {
       for (const { id, source } of (await deps.listening?.(adapter.id)) ?? []) {
-        if (adapter.takes(source, event) !== undefined) {
+        if (adapter.takes(source, event, ctx.setting) !== undefined) {
           await deps.ignored?.(id, event.key);
           continue;
         }
         taken = true;
         try {
-          fired.push(await deps.receive(id, event.key, event.text, event.attrs));
+          const { text, attrs } = adapter.told?.(source, event, ctx.setting) ?? event;
+          fired.push(await deps.receive(id, event.key, text, attrs));
         } catch (error) {
           if (!(error instanceof ApiError) || error.code !== "rate_limited") throw error;
           refused = error;

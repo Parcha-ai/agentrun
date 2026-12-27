@@ -11,6 +11,7 @@
 import type { GateAnswer, GateCall, OwnCalls } from '@parcha/agentrun-kernel';
 import type { RpcNotification } from './app-server.js';
 import { untilLogged } from './barrier.js';
+import { CallLine } from './call-line.js';
 import { codeMode, type CodeModeDeps, endedTurnSince } from './code-mode.js';
 import { CUT_CALL_TEXT, repairOutput } from './harness.js';
 import type { Drive } from '@parcha/agentrun-kernel/kernel';
@@ -50,6 +51,8 @@ export interface Child {
   readonly bridge: ExtrasBridge;
   /** Its host tool calls, one at a time, beside every other thread's. */
   readonly slot: Mutex;
+  /** Its calls wait here for their lines, in the order its model made them (harness.ts Lane.entry). */
+  readonly entry: CallLine;
   readonly code: ReturnType<typeof codeMode>;
   tail?: MachineTail;
 }
@@ -121,6 +124,18 @@ function lastTurn(lines: readonly string[], not?: ReadonlySet<string>): { id: st
   return undefined;
 }
 
+/** How each line that tells the main thread of its sub-agents (tell) begins. */
+const NOTICE = 'These sub-agents ';
+/** Whether the main thread was told of its sub-agents (tell) and no turn has begun since: a session lost right after it. */
+function noticeUnread(lines: readonly string[]): boolean {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const { type, payload } = parseLine(lines[i]!) ?? {};
+    if (type === 'event_msg' && payload?.type === 'task_started') return false;
+    if (type === 'response_item' && payload?.type === 'message' && payload.role === 'developer' && String((payload.content as { text?: string }[] | undefined)?.[0]?.text ?? '').startsWith(NOTICE)) return true;
+  }
+  return false;
+}
+
 /** The turns `lines` hold. A sub-agent started with its parent's history has the parent's in its own file, first. */
 const turnsIn = (lines: readonly string[]) => new Set(lines.flatMap((raw) => {
   const line = raw.includes('"task_started"') ? parseLine(raw) : undefined;
@@ -139,6 +154,31 @@ const lastBegan = (lines: readonly string[]) => lines.reduce((at, raw) => {
   const line = raw.includes('"task_started"') ? parseLine(raw) : undefined;
   return line?.type === 'event_msg' && line.payload?.type === 'task_started' ? (line.timestamp ?? at) : at;
 }, '');
+
+/** The ids of a sub-agent's turns that were stopped, and of their calls: each turn another came after that did not complete,
+ *  and its last one when `last` or when it ended as aborted (its parent's word on that may not have reached the log). A turn whose
+ *  call waits for an approval has no such end: the drive that parks it ends Codex before it can write one. The log may lack
+ *  the outputs of a stopped turn's calls. */
+function stoppedTurnsCalls(lines: readonly string[], last: boolean): Set<string> {
+  const stopped = new Set<string>();
+  let ids: string[] = [];
+  let completed = false;
+  let aborted = false;
+  for (const raw of lines) {
+    const id = callIdOf(raw);
+    if (id) ids.push(id);
+    const line = raw.includes('"task_started"') || raw.includes('"task_complete"') || raw.includes('"turn_aborted"') ? parseLine(raw) : undefined;
+    if (line?.type !== 'event_msg') continue;
+    if (line.payload?.type === 'task_complete') completed = true;
+    else if (line.payload?.type === 'turn_aborted') aborted = true;
+    else if (line.payload?.type === 'task_started') {
+      if (!completed) for (const one of ids) stopped.add(one);
+      [ids, completed, aborted] = [[String(line.payload.turn_id)], false, false];
+    }
+  }
+  if (last || aborted) for (const one of ids) stopped.add(one);
+  return stopped;
+}
 
 /** `ctx` for the sub-agent `id`: its live events say whose they are. */
 export const childContext = (ctx: DriveContext, id: string): DriveContext => Object.create(ctx, { live: { value: (event: object) => ctx.live({ ...event, conversation: id }) } });
@@ -241,7 +281,7 @@ export class Children {
       outsideTurn: (callId) => NESTED_CALL.test(callId),
     }).fan;
     const logged = new Set(lines.flatMap((line) => callIdOf(line) ?? []));
-    // A script in the history it was started with is its parent's: its row and its end are the parent's to say.
+    // A script or a call in the history it was started with is its parent's: its row and its end are the parent's to say.
     const inherited = (exec: string) => (record.parent === undefined ? deps.logged() : this.known.get(record.parent)?.logged)?.has(exec) ?? false;
     const own = deps.ownCalls;
     const child: Child = {
@@ -250,6 +290,7 @@ export class Children {
       logged,
       bridge,
       slot: new Mutex(),
+      entry: new CallLine((name, callId) => Boolean(bridge.get(name)) && !inherited(callId), AbortSignal.any([ctx.signal, deps.machine.signal])),
       code: codeMode({
         ctx,
         machine: deps.machine.thread!(id),
@@ -318,16 +359,18 @@ export class Children {
         journal.append(rolloutStream(record.threadId), line);
         await journal.flush();
       };
-      // The thread that gave it work interrupted its last turn, and the log lacks the ends Codex wrote for its calls: they
-      // are answered as a person's stop answers them, and none is run.
-      if ((interrupted.get(record.threadId) ?? '') > lastBegan(lines)) {
-        for (const { call, outcome } of stoppedCalls(ctx, own(danglingCalls(lines)))) await keep(settleCall(lines, call.callId, outcome).at(-1)!);
-      }
+      // The calls of its turns that were stopped, by the thread that gave it work or before it had new work, whose ends the log
+      // lacks: they are answered as a person's stop answers them, and none is run.
+      const stopped = stoppedTurnsCalls(lines, (interrupted.get(record.threadId) ?? '') > lastBegan(lines));
+      for (const id of inherited) stopped.delete(id);
+      for (const { call, outcome } of stoppedCalls(ctx, own(danglingCalls(lines)).filter((one) => stopped.has(one.callId)))) await keep(settleCall(lines, call.callId, outcome).at(-1)!);
       await resumeUnstartedCalls(ctx, child.bridge, own(danglingCalls(lines)), async (call, outcome) => keep(settleCall(lines, call.callId, outcome).at(-1)!));
-      const dangling = own(summarizeRollout(lines).dangling);
-      if (dangling.length > 0) {
+      const open = own(summarizeRollout(lines).dangling);
+      for (const over of [true, false]) {
+        const dangling = open.filter((call) => stopped.has(call.callId) === over);
+        if (dangling.length === 0) continue;
         const items: Record<string, unknown>[] = dangling.map((call) => ({ type: 'function_call_output', call_id: call.callId, output: repairOutput(ctx.state(), call) }));
-        await child.code.recoverItems(items, dangling, lines, since ?? endedTurnSince(ctx.state()), since !== undefined);
+        await child.code.recoverItems(items, dangling, lines, since ?? endedTurnSince(ctx.state()), since !== undefined && !over, stopped);
         for (const item of items) await keep(itemLine(lines, item));
       }
       const count = lostTokenCount(lines);
@@ -515,6 +558,7 @@ export class Children {
       this.deps.journal.append(rolloutStream(child.record.threadId), line);
       const callId = callIdOf(line);
       if (callId) child.logged.add(callId);
+      child.entry.wrote(line);
     }
   }
 
@@ -618,7 +662,7 @@ export class Children {
 
   /** Whether the main thread is to be told of a sub-agent's turn (tell). */
   async owes(rootLines: readonly string[]): Promise<boolean> {
-    return (await this.owed(rootLines)).turns.size > 0;
+    return noticeUnread(rootLines) || (await this.owed(rootLines)).turns.size > 0;
   }
 
   /** Tell the main thread, once, which sub-agents were cut off and which finished unread. Codex starts none of them again
@@ -630,11 +674,11 @@ export class Children {
     if (turns.size === 0) return;
     const names = (children: Child[]) => children.map((child) => child.record.agentPath).join(', ');
     const text = [
-      ...(cut.length ? [`These sub-agents were interrupted before they finished, and are not running now: ${names(cut)}. Each keeps its conversation, with the outcome of every call it had made.`] : []),
-      ...(unread.length ? [`These sub-agents finished, and their last answer did not reach you: ${names(unread)}.`] : []),
-      ...(idle.length ? [`These sub-agents are not running now, and nothing is kept of the work you last gave them: ${idle.join(', ')}. It may have run in part.`] : []),
+      ...(cut.length ? [`${NOTICE}were interrupted before they finished, and are not running now: ${names(cut)}. Each keeps its conversation, with the outcome of every call it had made.`] : []),
+      ...(unread.length ? [`${NOTICE}finished, and their last answer did not reach you: ${names(unread)}.`] : []),
+      ...(idle.length ? [`${NOTICE}are not running now, and nothing is kept of the work you last gave them: ${idle.join(', ')}. It may have run in part.`] : []),
       ...(cut.length + unread.length + idle.length ? ['To go on with one, or to ask for its answer, send it a followup_task by that name; do not spawn it again.'] : []),
-      ...(lost.length ? [`These sub-agents are not running now, and there is nothing of them to go on with: ${lost.join(', ')}. Their work may have run in part. Spawn one again if it is still needed.`] : []),
+      ...(lost.length ? [`${NOTICE}are not running now, and there is nothing of them to go on with: ${lost.join(', ')}. Their work may have run in part. Spawn one again if it is still needed.`] : []),
     ].join('\n');
     await deps.guard(deps.rpc().request('thread/inject_items', { threadId: this.root, items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] }] }));
     // In the log before it is recorded as told, so a crash between the two tells it again and never leaves it out.

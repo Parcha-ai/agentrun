@@ -17,6 +17,14 @@ import { scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { productionCliHarness } from "./production-cli-adapter.mjs";
 import { journalOf, serve } from "./support.mjs";
 
+const { withoutSecrets } = await import("../dist/secrets.js");
+const { offeredSecrets } = await import("../dist/runner/redact.js");
+// The runner's redactor holds the secrets this process's environment names. The file starts with none, so every row reads
+// the same on any machine. A launcher's own key is out of reach here: secrets.js holds it from the preload on.
+const plainEnv = withoutSecrets(process.env);
+for (const name of Object.keys(process.env)) if (!(name in plainEnv) || name.startsWith("OTEL_EXPORTER_OTLP_")) delete process.env[name];
+const heldHere = offeredSecrets(process.env).length;
+
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -28,6 +36,13 @@ const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, poll
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 after(closeOpenSessions);
 process.env.AGENTRUN_CLAUDE_AGENT_STANDIN = "1";
+
+// Counts, never a value. Skipped, not failed, where the machine holds a key of its own: the rows below pass there too.
+test("the rows of this file run with no secret held", { skip: heldHere > 0 && "this machine's environment holds a launcher key" }, () => {
+  assert.equal(offeredSecrets({ ...process.env, EXAMPLE_API_KEY: "fake-test-key" }).length > 0, true);
+  assert.equal(offeredSecrets(process.env).length, 0);
+});
+
 const TOO_LONG = "Prompt is too long";
 const API_ERROR = "API Error: 500 upstream";
 const WORDS = /Prompt is too long|No response requested\.|Reading the files now\.|API Error: 500 upstream/g;

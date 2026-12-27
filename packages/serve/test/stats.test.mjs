@@ -250,3 +250,35 @@ test("a refused fetch is a failed call in a run's metrics and in GET /v2/stats, 
   const { doc, schema } = await statsSchema(baseUrl);
   assert.deepEqual(schemaProblems(doc, schema, body), []);
 });
+
+test("a run's end counts its tokens, model requests and calls per tool, a failed call as an error, under the effort it ran at", { timeout: 60_000 }, async (t) => {
+  const { api } = await serve(t);
+  // The faux model writes report.md, reads a file that is not there, then answers: three requests, one call failed.
+  const { run_id } = await startRun(api, "counted", "Write a note, then read a missing one.", { tools: ["read", "write"], model: "faux/faux-1", thinking: "medium" });
+  const { rows } = await follow(api, run_id, ["completed"]);
+  assert.deepEqual(rows.filter((r) => r.kind === "tool_result").map((r) => [r.tool_name, r.tool_status]), [["write", "success"], ["read", "failed"]]);
+  const { analytics } = (await api("GET", "/stats?agent=counted")).body;
+  const { totals } = analytics;
+  assert.deepEqual([totals.runs, totals.runs_with_metrics, totals.requests], [1, 1, 3], JSON.stringify(totals));
+  assert.ok(totals.input > 0 && totals.output > 0, JSON.stringify(totals));
+  assert.equal(totals.tokens, totals.input + totals.output, "the faux model caches nothing");
+  assert.deepEqual(analytics.tools.map(({ tool, calls, errors }) => [tool, calls, errors]), [["read", 1, 1], ["write", 1, 0]]);
+  assert.deepEqual(analytics.by_harness_effort.map(({ harness, effort }) => [harness, effort]), [["pi", "medium"]]);
+});
+
+test("a follow-up to a completed run adds its own requests and tokens to the run's counts, which stay one run's", { timeout: 60_000 }, async (t) => {
+  const { api } = await serve(t);
+  const { run_id } = await startRun(api, "again", "Say hello.");
+  const first = await follow(api, run_id, ["completed"]);
+  const totals = async () => (await api("GET", "/stats?agent=again")).body.analytics.totals;
+  const before = await totals();
+  assert.deepEqual([before.runs, before.runs_with_metrics, before.requests], [1, 1, 1], JSON.stringify(before));
+  const sent = await api("POST", `/runs/${run_id}/messages`, { content: "Say it again." });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const { rows } = await follow(api, run_id, ["completed"], { after: first.after });
+  assert.equal(rows.filter((r) => r.kind === "final_answer").length, 1, "the follow-up was answered");
+  const after = await totals();
+  assert.deepEqual([after.runs, after.runs_with_metrics, after.requests], [1, 1, 2], JSON.stringify(after));
+  // The second request carries the first exchange too, so it adds more input than the first did.
+  assert.ok(after.input > 2 * before.input && after.output > before.output, `${JSON.stringify(before)} then ${JSON.stringify(after)}`);
+});

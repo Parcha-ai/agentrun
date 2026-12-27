@@ -236,19 +236,32 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
     await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: BROWSER_CHARGED, data });
   }
 
+  /** By tag, each session's final charge once its commit is in: whether the ledger booked it, and the time it is for (from
+   *  the session's charge before it, through its own). A tag names one session, so an entry stays true. */
+  const finals = new Map<string, { booked: Promise<boolean>; since: number; through: number }>();
+
   /** A charge on the run's one ledger, once its commit is in: one paid step of its own, owed (its time is spent at the
    *  provider, so the cap never refuses it, however the run's spend stands), settled at the charge, under its call (the
    *  one that ran it, else its session's last; none after a restart that lost it) and named by its session and time, so
    *  it is booked once whoever books it (this, or a reopen's: reopened). One that cannot be booked (its claim lost, a
-   *  write that failed) is said in the log, and booked by the next claim's reopen. */
-  function bookOnLedger(booking: PaidBooking, data: Booked): Promise<void> {
+   *  write that failed) is said in the log, and booked by the next claim's reopen. Answers whether it was booked, kept
+   *  for a session's final charge (finals), which a person's time that ends after it reads (carry). */
+  function bookOnLedger(booking: PaidBooking, data: Booked): Promise<boolean> {
     // Held at its charge (known: it was billed): a claim lost before its settle leaves it booked at that, never unknown
     // (the kernel's bookCut books an owed step at its hold). A charge of an unknown amount holds nothing.
     const owes = typeof data.usd === "number" && Number.isFinite(data.usd) && data.usd > 0 ? data.usd : 0;
     const step = paidStep(booking, data.call ?? undefined, { name: "this browser session's time", holdUsd: owes, basis: `${provider}'s session time, billed as it was charged`, by: data.charged_by, tool: BROWSER_TOOL, tag: data.tag, ...OWED.charge, ref: browserChargeRef(data) }, async () => undefined, () => data.usd).then(
-      (stepped) => void ("refused" in stepped && log(logLine("browser_spend_unbooked", { said: `a browser charge of ${data.tag} was not booked on the run's ledger (${stepped.refused.slice(0, 200)}): the next claim's reopen books it`, level: "warn" }))),
-      (error: unknown) => void log(logLine("browser_spend_unbooked", { said: `a browser charge of ${data.tag} was not booked on the run's ledger (${String((error as Error)?.message ?? error).slice(0, 200)}): the next claim's reopen books it`, level: "warn" })),
+      (stepped) => {
+        if (!("refused" in stepped)) return true;
+        log(logLine("browser_spend_unbooked", { said: `a browser charge of ${data.tag} was not booked on the run's ledger (${stepped.refused.slice(0, 200)}): the next claim's reopen books it`, level: "warn" }));
+        return false;
+      },
+      (error: unknown) => {
+        log(logLine("browser_spend_unbooked", { said: `a browser charge of ${data.tag} was not booked on the run's ledger (${String((error as Error)?.message ?? error).slice(0, 200)}): the next claim's reopen books it`, level: "warn" }));
+        return false;
+      },
     );
+    if (data.final) finals.set(data.tag, { booked: step, since: state.open(data.tag)?.at ?? -Infinity, through: Date.parse(data.at) });
     pending.add(step);
     void step.finally(() => pending.delete(step));
     return step;
@@ -542,16 +555,30 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
 
   /** The person's time on session `tag` that just ended (`seconds` of it), held at the provider's price until the session's
    *  next charge books it: the time is spent at the provider, so it is held, never refused. A free or unpriced provider's
-   *  holds nothing (an unpriced one under a cap was refused before any of it started). */
+   *  holds nothing (an unpriced one under a cap was refused before any of it started). A session's final charge books all
+   *  its time, so time that ends after it (an ask open at the run's end) holds nothing; when the ledger did not book that
+   *  charge, what the person had of its time is held, until the next claim's reopen books it. */
   function carry(tag: string, seconds: number): void {
     if (!rate || !(seconds > 0)) return;
-    // Never further back than the session's last charge, which booked the time before it.
     const to = Date.now();
-    const from = Math.max(to - seconds * 1000, state.open(tag)?.at ?? -Infinity);
+    const began = to - seconds * 1000;
+    const final = finals.get(tag);
+    // Never further back than the session's last charge, which booked the time before it.
+    if (!final) return void carryStretch(tag, Math.max(began, state.open(tag)?.at ?? -Infinity), to);
+    const kept = final.booked.then(async (booked) => {
+      if (!booked) await carryStretch(tag, Math.max(began, final.since), Math.min(to, final.through));
+    });
+    pending.add(kept);
+    void kept.finally(() => pending.delete(kept));
+  }
+
+  /** Session `tag`'s time from `from` to `to`, a person's, held as carried; settled once the ledger answered. */
+  async function carryStretch(tag: string, from: number, to: number): Promise<void> {
     if (!(to > from)) return;
     // Spent at the provider already: held on the run's ledger until a charge books it.
-    const { hold } = holdOf("a person's time in the browser", microUsd(usdOf((to - from) / 1000)), `${provider}'s session time a person used, until the session's next charge books it`, { ...OWED.personTime, tag });
+    const { hold, admitted } = holdOf("a person's time in the browser", microUsd(usdOf((to - from) / 1000)), `${provider}'s session time a person used, until the session's next charge books it`, { ...OWED.personTime, tag });
     state.move(tag, { kind: "carry", stretch: { hold, from, to } });
+    await admitted;
   }
 
   /** Once every ledger step of a charge under no call is written. */

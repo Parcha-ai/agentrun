@@ -15,6 +15,8 @@ import { isTerminalStatus } from "@/lib/run-status";
 import { type HarnessRead, type MessageCaps, messageOffer, readHarness } from "@/lib/liveRun";
 import { costOf, headerStatus, type RunGraph, usd } from "@/workflow-ui/lib/runGraph";
 import { latest } from "@/lib/viewing";
+import { pollSettled } from "@/lib/needs";
+import { wakeOf } from "@/lib/wake";
 import { useLearningSettle } from "@/lib/useLearningSettle";
 import type { ApiError, GradeBody, Run, RunFile, TimelineRow } from "@/lib/v2";
 
@@ -29,6 +31,8 @@ const failure = (e: unknown): Failure => ({ api: asApiError(e), title: refusalTi
 type Readback = "restart" | "read-and-restart" | "read-and-notify" | "restart-after-read" | "restart-during-read";
 /** How often a run with a recording still being written is read again. */
 const RECORDING_REREAD_MS = 3_000;
+/** How often a sleeping run is read, so its next turn shows by itself. */
+const SLEEPING_REREAD_MS = 5_000;
 
 /** A run from the live server: its record, its timeline followed from the cursor, its files, and stop, cancel and
  *  messages. A write's acceptance is not its effect: the page shows what the run and its timeline say afterwards.
@@ -45,7 +49,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   const [rows, setRows] = useState<TimelineRow[]>([]);
   const [files, setFiles] = useState<RunFile[]>([]);
   const [error, setError] = useState<Failure | null>(null);
-  const [busy, setBusy] = useState<"stop" | "cancel" | "archive" | null>(null);
+  const [busy, setBusy] = useState<"stop" | "cancel" | "archive" | "wake" | null>(null);
   const [followGeneration, setFollowGeneration] = useState(0);
 
   const status = useRef<string>("");
@@ -66,12 +70,13 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
     if (run && harness.state === "loading") void readHarness(v2, run).then(setHarness);
   }, [run?.revision]); // eslint-disable-line react-hooks/exhaustive-deps
   const offer = messageOffer(harness, caps);
-  const refresh = async () => {
+  // `quiet`: a read made on a clock, whose failure the next one answers.
+  const refresh = async (quiet = false): Promise<Run | undefined> => {
     const n = runReads.begin();
     try {
       const [r, f] = await Promise.all([v2.getRun(runId), v2.listFiles(runId)]);
-      if (runReads.current(n)) { setRun(r); setFiles(f.files); }
-    } catch (e) { if (runReads.current(n)) setError(failure(e)); }
+      if (runReads.current(n)) { setRun(r); setFiles(f.files); return r; }
+    } catch (e) { if (runReads.current(n) && !quiet) setError(failure(e)); }
   };
   const restartFollow = () => setFollowGeneration((n) => n + 1);
   // The holder reads the run's card after the snapshot. A computer action can report its answer and restart the
@@ -105,6 +110,17 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
     const timer = setInterval(() => { void refresh(); }, RECORDING_REREAD_MS);
     return () => clearInterval(timer);
   }, [recording, runId]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A sleeping run's timeline is final, so nothing follows it: while it sleeps the run is read again, and once it woke
+  // (also for a turn that has ended since) its timeline is followed anew.
+  const asleep = !!run && !!wakeOf(run), sleptAt = run?.ended_at;
+  useEffect(() => {
+    if (!asleep) return;
+    return pollSettled(async () => {
+      if (document.hidden) return;
+      const now = await refresh(true);
+      if (now && (now.status !== "completed" || now.ended_at !== sleptAt)) { restartFollow(); changed.current?.(); }
+    }, SLEEPING_REREAD_MS);
+  }, [asleep, sleptAt, runId]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     const ctl = new AbortController();
     setPageCost(null);
@@ -144,6 +160,12 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
       const r = await (run.archived_at ? v2.unarchiveRun(runId) : v2.archiveRun(runId));
       setRun((cur) => (cur ? { ...cur, archived_at: r.archived_at } : r)); setError(null);
     } catch (e) { setError(failure(e)); }
+    setBusy(null); void completeReadback("read-and-notify");
+  };
+  // A wake that is gone already (it woke the run, or somebody removed it) is what the person asked for: no error, and one from an earlier try goes.
+  const removeWake = async (triggerId: string) => {
+    setBusy("wake");
+    try { await v2.deleteTrigger(triggerId); setError(null); } catch (e) { setError(e instanceof ClientError && e.status === 404 ? null : failure(e)); }
     setBusy(null); void completeReadback("read-and-notify");
   };
   // A raise is taken from its answer only by reading the run again (the pause gives way), and the timeline is followed
@@ -210,7 +232,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
         costText={run.kind === "workflow" && !final && graph.data ? graphCostText(graph.data) : undefined}
         outputSchema={harness.state === "read" ? harness.outputSchema : undefined}
         rows={rows} files={files} readFile={(f) => v2.readFile(runId, f.path)} fileUrl={(path) => v2.fileUrl(runId, path)} readTrace={() => v2.runTrace(runId)} readUsage={() => v2.runUsage(runId)} readPaneFolder={() => paneFolderOf(v2, run.agent_id)} freeRequests={caps?.limits?.free_model_requests} readLearningDiff={() => v2.runLearningDiff(runId)} readLearning={() => v2.runLearning(runId)} readLearningResult={() => v2.runLearningResult(runId)} readComputer={() => v2.runComputer(runId)} onTakeOver={() => computerMove(() => v2.takeOverComputer(runId))} onHandBack={(outcome) => computerMove(() => v2.handBackComputer(runId, outcome))} readComputers={() => v2.computers()} onMessage={message} onApprove={approve} onGrade={grade}
-        actions={{ onStop: () => void act("stop"), onCancel: () => void act("cancel"), onArchive: () => void archive(), onRaiseCap: raiseCap, busy }} />
+        actions={{ onStop: () => void act("stop"), onCancel: () => void act("cancel"), onArchive: () => void archive(), onRaiseCap: raiseCap, onRemoveWake: (id) => void removeWake(id), busy }} />
     </div>
   );
 }

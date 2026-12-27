@@ -17,8 +17,19 @@ const runNode = createHarnessRunner(
 );
 ```
 
+- **Codex's own sub-agents, by option.** `subagents: { maxThreads }` lets the model start Codex's own sub-agents, at
+  most `maxThreads` at once (Codex's own default when that is left out); how deep they nest is Codex's to say. Left
+  out, there are none: the model is offered no tool for them. Each has the host's tools and works on the session's
+  model. Its requests go through the same model proxy, so a host's cap counts them with the main thread's, and its
+  calls go through the same gate, so one that needs approval waits for it. A stop ends every sub-agent with the
+  turn, and so does the main thread's turn when it fails or its answer is cut at the output limit: a sub-agent's call
+  that still waits then is not run. A session keeps them after a restart: their history is restored, and the main thread is told which were cut off
+  and can go on with them; none starts again by itself (`test/children-real.test.mjs`).
+  In `packages/serve` the run's setting turns them on, and its tool settings, not the definition's `tools` alone, decide
+  on the web tools and the browser ([Subagents](../serve/README.md#subagents)).
 - **The host's tools only.** Codex's app-server runs with its built-in tools off: no shell, no file edits, no web, no
-  images, no sub-agents. Codex's sandbox stays read-only for those built-ins, and its message describing that sandbox
+  images, and no sub-agents unless `subagents` turns them on (above).
+  Codex's sandbox stays read-only for those built-ins, and its message describing that sandbox
   is not sent, so the model is never told its files are read-only while the host's tools write them
   (`test/developer-messages.test.mjs`). A classic model is offered exactly the host's tools (and the runner's
   `submit`); a code-mode model is offered code mode's `exec` and `wait`, whose runtime has no Node modules, no process and no network, and
@@ -28,7 +39,8 @@ const runNode = createHarnessRunner(
   as text (`test/code-mode-images-taken.test.mjs`). Codex's runtime takes no
   binding of ours, so a computer run offers `computer_op` (`{op, args}`: apps, shell, files, processes, raw input)
   beside the computer's tools, and a script calls it as a nested call like any other, held to the run's gate. The proxy passes `exec` and
-  `wait` and drops the sub-agent and user-input tools Codex lists beside them; it keeps parallel tool calls off for a
+  `wait` and drops the user-input tools Codex lists beside them, and its sub-agent tools too
+  unless `subagents` is on; it keeps parallel tool calls off for a
   code-mode request. One script is live at a time: while one that yielded still runs, `exec` stays offered (the tools open
   the request, so a change there loses the provider's cache of all of it), and a script the model writes then reaches Codex
   as one that calls nothing and says to `wait` (`test/held-script-real.test.mjs`); after three in a row the model is offered
@@ -120,7 +132,8 @@ const runNode = createHarnessRunner(
   with it. The host's own words (a server's `origin`: a background command ended) stop none: they wait for the answer's
   end, and go in while a call runs or before its result goes back, else as a turn of their own at the turn's end.
   `turn/interrupt` is `door.interrupt()`. `thread/start` and `thread/fork` are refused. `thread/resume`,
-  `thread/read` and `thread/list` name the run's thread (a list of sub-agents is empty), so `codex resume --last`
+  `thread/read` and `thread/list` name the run's thread (a list of sub-agents names the run's own, and is empty
+  with them off), so `codex resume --last`
   finds it. `hooks/list` and `plugin/installed` are answered with none: the run's hooks and plugins are the
   session's. A few read-only methods pass, and every other method is refused. A client that has resumed the thread
   (or started a turn) gets every app-server notification, and app-server's requests stay the harness's to answer.

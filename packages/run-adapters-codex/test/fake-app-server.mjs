@@ -35,6 +35,8 @@
  * and, once the file `FAKE_CODEX_RELEASE` names is there, ends the turn with its item never completed;
  * `busy lines` writes a rollout line every 50 ms and says nothing, `busy item` has a command open (a `commandExecution`
  * item started, no output), each until the file `FAKE_CODEX_RELEASE` names is there, then ends the turn;
+ * with `FAKE_CODEX_SAYS_QUIET=1` those three (`idle`, `left open`, `busy ...`) write a line that is no JSON on stdout once
+ * they have said all they say before they wait: a reader of stdout that has that line has everything sent before it;
  * a `[Recovery]` message is acknowledged; `noise <text>` writes the text on stdout as a line that is no JSON (as a
  * Codex that prints a note there), then is echoed; anything else
  * is echoed. A message that starts with an `[Environment]` note is read
@@ -90,6 +92,11 @@
  *   drive answered it (Codex's rollout writer is asynchronous);
  *   `FAKE_CODEX_LAG_MS` writes it that many ms after the call was asked, the
  *   drive's answer or not (a rollout writer behind a slow disk);
+ * - `together <JSON list of {tool, args, after, line}>` makes one answer's
+ *   calls, each asked `after` ms after the one before it, their lines written
+ *   together (`line: false`: that one's never). `at` asks a call that many ms
+ *   after the answer instead, `asked: false` never, and `raw` is its line's
+ *   arguments as they stand;
  * - `escalate <command>` asks for its approval with `additionalPermissions`;
  * - `tamper shrink` / `tamper replace` truncates or replaces the rollout
  *   file mid-turn (`FAKE_CODEX_TAMPER` does it in every turn);
@@ -137,6 +144,8 @@ const send = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
 // After `thread/unsubscribe` the connection hears nothing of the thread, as app-server's subscriber does.
 let unsubscribed = false;
 const notify = (method, params) => void (unsubscribed || send({ method, params }));
+/** All said before a wait (`FAKE_CODEX_SAYS_QUIET`): stdout is read in order, so who reads this has read what came before. */
+const saidAll = () => void (process.env.FAKE_CODEX_SAYS_QUIET && process.stdout.write('stand-in: all said\n'));
 const methodLog = process.env.FAKE_CODEX_LOG;
 const frameLog = process.env.FAKE_CODEX_FRAMES;
 // `FAKE_CODEX_PID`: a file this process writes its pid to, the latest app-server's.
@@ -443,6 +452,7 @@ async function runTurn(turnId, clientId, text) {
   const patch = /^patch\s+(\S+)\s+([\s\S]*)$/.exec(trimmed);
   // `FAKE_CODEX_TAMPER=shrink|replace`: every turn tampers (a model under danger-full-access that keeps at it).
   const tamper = /^tamper\s+(shrink|replace)$/.exec(trimmed) ?? (process.env.FAKE_CODEX_TAMPER ? [null, process.env.FAKE_CODEX_TAMPER] : null);
+  const together = /^together\s+(\[[\s\S]*\])$/.exec(trimmed);
   const lag = process.env.FAKE_CODEX_LAG === '1';
   const lagMs = Number(process.env.FAKE_CODEX_LAG_MS ?? 0);
   /** The call's line now, or `lagMs` from now (the drive's answer to it does not wait for it). */
@@ -603,6 +613,7 @@ async function runTurn(turnId, clientId, text) {
       }
     }
     const deaf = /\sdeaf$/.test(trimmed);
+    saidAll();
     while (deaf || !active?.interrupted) await sleep(20);
     write('event_msg', { type: 'turn_aborted', turn_id: turnId, reason: 'interrupted' });
     active = undefined;
@@ -615,6 +626,7 @@ async function runTurn(turnId, clientId, text) {
     const id = `cmd_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
     const item = { type: 'commandExecution', id, command: 'sleep 600', cwd: thread.cwd, status: 'inProgress' };
     if (trimmed === 'busy item') notify('item/started', { threadId: thread.id, turnId, item });
+    saidAll();
     while (!existsSync(process.env.FAKE_CODEX_RELEASE ?? '')) {
       if (trimmed === 'busy lines') write('event_msg', { type: 'background_event', message: 'still working' });
       await sleep(50);
@@ -626,6 +638,7 @@ async function runTurn(turnId, clientId, text) {
     // A turn that ends with a command's item started and never completed: its end never reached the harness.
     const item = { type: 'commandExecution', id: `cmd_${randomUUID().replaceAll('-', '').slice(0, 20)}`, command: 'sleep 600', cwd: thread.cwd, status: 'inProgress' };
     notify('item/started', { threadId: thread.id, turnId, item });
+    saidAll();
     while (!existsSync(process.env.FAKE_CODEX_RELEASE ?? '')) await sleep(50);
     last = 'Done.';
     await say(turnId, last);
@@ -633,6 +646,25 @@ async function runTurn(turnId, clientId, text) {
     // A turn whose model answers nothing: its one request (with a remote model) is made, and nothing it says is shown.
     if (process.env.FAKE_CODEX_MODEL === 'remote') await stream(trimmed, () => {});
     last = '';
+  } else if (together) {
+    // One answer's calls: each asked `after` ms after the one before it, their lines written together, in the answer's
+    // order, `FAKE_CODEX_LAG_MS` after the first was asked. A call with `line: false` never gets its line.
+    const calls = JSON.parse(together[1]).map((one) => ({ ...one, args: one.args ?? {}, callId: `call_${randomUUID().replaceAll('-', '').slice(0, 20)}` }));
+    lineOf(() => { for (const one of calls) if (one.line !== false) write('response_item', { type: 'function_call', name: one.tool, arguments: one.raw ?? JSON.stringify(one.args), call_id: one.callId }); });
+    const answers = [];
+    for (const one of calls) {
+      const ask = () => request('item/tool/call', { threadId: thread.id, turnId, callId: one.callId, namespace: null, tool: one.tool, arguments: one.args });
+      if (one.asked === false) answers.push({});
+      else if (one.at !== undefined) answers.push(sleep(one.at).then(ask));
+      else {
+        await sleep(one.after ?? 0);
+        answers.push(ask());
+      }
+    }
+    for (const [at, result] of (await Promise.all(answers)).entries()) write('response_item', { type: 'function_call_output', call_id: calls[at].callId, output: result.contentItems?.map((c) => c.text).join('') ?? '' });
+    last = 'All answered.';
+    await sleep(thinkMs);
+    await say(turnId, last);
   } else if (trimmed.startsWith('[Recovery]')) {
     last = 'Recovered from the log. I will check the actual state before repeating anything.';
     await say(turnId, last);

@@ -16,9 +16,12 @@ import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { LEARNED_WORKFLOW_TOOL } from "../dist/learned-workflow.js";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import fakeUpstream from "./fixtures/faux-upstream.mjs";
+import { landWorkflows, promoteChecked, startAt } from "./learned-workflow-seed-support.mjs";
+import { specFor } from "./runner-spec-support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -157,9 +160,6 @@ test("a pi run with native web_search whose answer only mentions a search call (
 
 // A learned workflow's call node that names web_search runs its tool's effect, not the agent's binding: on a pi run whose
 // web_search is native, its search goes through the run's models as the agent's own search does, labelled web_search.
-const { specFor } = await import("./runner-spec-support.mjs");
-const { landWorkflows, promoteChecked, startAt } = await import("./learned-workflow-seed-support.mjs");
-const { LEARNED_WORKFLOW_TOOL } = await import("../dist/learned-workflow.js");
 const SEARCH_FLOW = { v: 2, name: "search-one", schemas: { In: { type: "object", properties: { q: { type: "string" } }, required: ["q"] }, Found: { type: "object" } }, input: { schemaId: "In" }, output: { schemaId: "Found", path: "found" }, root: { node: "call", label: "search", via: "tool", tool: "web_search", args: { query: "{q}" }, out: "Found", as: "found", deadline_s: 30 } };
 
 test("a learned workflow's web_search call node on a pi run with native search searches through the run's models, as the agent's own web_search does", { timeout: 60_000 }, async (t) => {

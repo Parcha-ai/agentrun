@@ -49,8 +49,8 @@ export async function runSaying({ api, data }, said, { hold = false } = {}) {
 }
 
 /** Runs `work` over a runner's store handle on the server's data (beside the running server, as a runner holds one). */
-export async function overStore({ data }, work) {
-  const store = await openSqliteStore({ dataDir: data, role: "runner" });
+export async function overStore({ data }, work, options = {}) {
+  const store = await openSqliteStore({ dataDir: data, role: "runner", ...options });
   try {
     return await work(store);
   } finally {
@@ -61,8 +61,8 @@ export async function overStore({ data }, work) {
 /** Saves `pointer` as alpha's Browserbase sign-in, as a run's save keeps it. */
 export const saved = (s, pointer) => overStore(s, (store) => saveSignIn(store, s.seal, { agentId: "alpha", provider: "browserbase", pointer }));
 
-/** Forgets alpha's Browserbase sign-in: its pointer to a tombstone, kept only for cutting. */
-export const forgotten = (s) => overStore(s, (store) => forgetSignIn(store, s.seal, { remove: async () => undefined }, "alpha", "browserbase"));
+/** Forgets alpha's Browserbase sign-in, past its vendor's settle window: its pointer to a tombstone, kept only for cutting. */
+export const forgotten = (s) => overStore(s, (store) => forgetSignIn(store, s.seal, { remove: async () => undefined }, "alpha", "browserbase"), { now: () => Date.now() + 10_001 });
 
 /** Writes `sql` with `params` on the server's store file (a row as the runner writes it), through the store's own
  *  connection (store/sqlite/connection.ts): its own BEGIN IMMEDIATE, waiting for the write lock in its worker, off this

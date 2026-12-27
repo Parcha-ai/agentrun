@@ -18,11 +18,12 @@ import { fileURLToPath } from "node:url";
 import { DaemonClient, readBackOf, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES } from "@parcha/agentrun-computer";
 import { archilWorkspace, resolveComputer, runKey } from "../dist/workspace/index.js";
 import { heldRedactorOf } from "../dist/runner/redact.js";
-import { heldCutMs, heldCutsPooled, heldCutTime, heldFilesWorkspace } from "../dist/workspace/held-files.js";
+import { heldCutsPooled, heldFilesWorkspace } from "../dist/workspace/held-files.js";
 import { apartWith } from "../dist/workspace/checks-apart.js";
 import { recordMeta, recordWords } from "../dist/workspace/synced-folder.js";
 import { computerdListening } from "../../computer/test/computerd-listening.mjs";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
+import { holdChecks } from "./fixtures/checks-held.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
@@ -564,16 +565,16 @@ describe("a synced folder against computerd in a user namespace", { skip }, () =
   });
 });
 
-/** A started run whose folder is checked for a fake value, a file of more than 128 KiB never in time while `slow.on`. */
+/** A started run whose folder is checked for a fake value, a file of more than `slow.past` bytes never in time while
+ *  `slow.on`. */
 async function checkedRun(t, { copyBounds } = {}) {
   const canary = "not-a-secret-canary-unsaved-1";
   const disk = new FakeArchilDisk();
   const root = scratch();
   const next = {};
   const computer = loopback(root, { exec: () => next.run?.(computer.plant) });
-  const slow = { on: true };
-  heldCutTime.ms = (size) => (slow.on && size > 128 * 1024 ? 1 : heldCutMs(size));
-  t.after(() => void (heldCutTime.ms = heldCutMs));
+  const slow = { on: true, past: 128 * 1024 };
+  holdChecks(t, (size) => slow.on && size > slow.past);
   const side = claim(() => computer);
   const resolved = await resolveComputer(DAYTONA, 2, KINDS, side);
   const lines = [];
@@ -620,7 +621,8 @@ test("a file that can't be checked in time costs one check, not one a command: e
 test("the run's last copy tries a file not saved once more: it lands with nothing said, or the copy says it did not; any other last copy makes no such try", { timeout: 120_000 }, async (t) => {
   for (const [how, slowly, checks, ok] of [[{ last: true }, false, 1, true], [{ last: true }, true, 1, false], [undefined, false, 0, false]]) {
     const { run, command, slow, stored } = await checkedRun(t);
-    await command((plant) => (plant.file("/workspace/big.log", "a line of a log\n".repeat(20_000)), undefined));
+    const first = await command((plant) => (plant.file("/workspace/big.log", "a line of a log\n".repeat(20_000)), undefined));
+    assert.equal(first.value?.note, UNSAVED, JSON.stringify(first));
     slow.on = slowly;
     const before = heldCutsPooled.data;
     const last = await run.final(how);
@@ -667,7 +669,8 @@ test("a release that makes the last copy itself tries the files not saved once m
   for (const [last, unsaved, checks, lands] of [[() => true, true, 1, true], [() => false, true, 0, false], [undefined, true, 0, false], [() => true, false, 0, true]]) {
     const { run, command, slow, stored } = await checkedRun(t, last ? { copyBounds: { last } } : {});
     slow.on = unsaved;
-    await command((plant) => (plant.file("/workspace/big.log", big), undefined));
+    const first = await command((plant) => (plant.file("/workspace/big.log", big), undefined));
+    assert.equal(first.value?.note, unsaved ? UNSAVED : undefined, JSON.stringify(first));
     assert.equal(stored("big.log") === undefined, unsaved);
     slow.on = false;
     const before = heldCutsPooled.data;
@@ -684,8 +687,7 @@ test("the last copy tries the smallest first: one that stands still leaves the s
   // One a command, so each check has the worker alone.
   for (const [name, lines] of [["a-big.log", 30_000], ...names.map((name) => [name, 20_000])]) await command((plant) => (plant.file(`/workspace/${name}`, "a line of a log\n".repeat(lines)), undefined));
   assert.deepEqual(names.map(stored), [undefined, undefined, undefined]);
-  slow.on = false;
-  heldCutTime.ms = (size) => (size > 400_000 ? 1 : heldCutMs(size));
+  slow.past = 400_000;
   const last = await run.final({ last: true });
   assert.equal(last.ok, false);
   assert.deepEqual([last.error.message, last.error.unsaved.paths], ["a-big.log is not saved; files deleted since are kept in the saved copy until it is", ["a-big.log"]]);
