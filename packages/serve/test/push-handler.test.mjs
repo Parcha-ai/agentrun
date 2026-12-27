@@ -16,8 +16,8 @@ import { openapiDocument } from "../dist/openapi.js";
 import { TRIGGER_ADAPTERS } from "../dist/trigger-adapters.js";
 import { schemaProblems } from "./schema-support.mjs";
 import { openSqliteStore } from "../dist/store/sqlite/store.js";
-import { agent, client, FAUX, scratch, startServe, withEnv } from "./support.mjs";
-import { firings, RUN_EXEC } from "./trigger-support.mjs";
+import { agent, client, FAUX, scratch, serve, startServe, withEnv } from "./support.mjs";
+import { firings } from "./trigger-support.mjs";
 
 const { Webhook } = createRequire(import.meta.url)("standardwebhooks");
 const sealKey = randomBytes(32);
@@ -73,8 +73,8 @@ async function post(baseUrl, path, body, { secret, headers } = {}) {
 }
 
 /** A server whose triggers live in a store of their own (createServer's store), with an api whose POST /agents also puts
- *  the agent in that store, where a trigger's row names it. Until the server opens its own store, a firing that starts a
- *  run needs the run port's insert into it: those cases wait on running the fired run on a runner. */
+ *  the agent in that store, where a trigger's row names it. A run's row is in the server's own store, never in this one: a
+ *  case whose firing starts a run uses support.mjs's serve, whose triggers, runs and runner share the server's store. */
 async function storedServe(t, options) {
   const store = await openSqliteStore({ file: join(await scratch(t), "store.sqlite"), role: "server" });
   const server = await startServe({ port: 0, faux: FAUX, drainTimeout: "5s", ...options, store });
@@ -107,31 +107,37 @@ async function signedBy(data, secret) {
   }
 }
 
-async function pingServer(t, extra = {}) {
+/** A data directory whose store holds the ping source's signing secret, and that secret. */
+async function pingData(t) {
   withEnv(t, SEAL);
   const data = join(await scratch(t), "agents");
   await mkdir(data, { recursive: true });
   const secret = `whsec_${randomBytes(32).toString("base64")}`;
   await signedBy(data, secret);
+  return { data, secret };
+}
+
+async function pingServer(t, extra = {}) {
+  const { data, secret } = await pingData(t);
   const lines = [];
   const { server, api, store } = await storedServe(t, { data, triggerAdapters: [...TRIGGER_ADAPTERS, ping], log: (line) => lines.push(line), ...extra });
   return { server, api, store, secret, lines };
 }
 
-// Its event starts a run on a runner (dispatch and command delivery): skipped until that lands (RUN_EXEC).
-test("a pushed source is one adapter: served at /v2/hooks/<its id> with no token and no edit of the server, verified with its own settings, and its event fires its trigger once", { timeout: 120_000, skip: RUN_EXEC }, async (t) => {
-  const { server, api, secret } = await pingServer(t);
+test("a pushed source is one adapter: served at /v2/hooks/<its id> with no token and no edit of the server, verified with its own settings, and its event fires its trigger once", { timeout: 120_000 }, async (t) => {
+  const { data, secret } = await pingData(t);
+  const { api, baseUrl } = await serve(t, { data, triggerAdapters: [...TRIGGER_ADAPTERS, ping] });
   assert.equal((await api("POST", "/agents", agent("pinged"))).status, 201);
   const made = await api("POST", "/triggers", { name: "pings", source: { kind: "ping", channel: "c1" }, target: { kind: "start_run", agent_id: "pinged", input: { content: "A ping." }, max_cost_usd: 0.5 } });
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const body = JSON.stringify({ events: [{ id: "evt-1", channel: "c1", text: "hello" }] });
-  const first = await post(server.baseUrl, "/hooks/ping", body, { secret });
+  const first = await post(baseUrl, "/hooks/ping", body, { secret });
   assert.equal(first.status, 202, JSON.stringify(first.body));
   assert.deepEqual(first.body.firings.map((f) => [f.by, f.status]), [["ping", "due"]]);
-  assert.equal((await post(server.baseUrl, "/hooks/ping", body, { secret })).status, 200, "the same event again is its firing");
+  assert.equal((await post(baseUrl, "/hooks/ping", body, { secret })).status, 200, "the same event again is its firing");
   const [fired] = await firings(api, made.body.id, 1);
   assert.equal(fired.status, "started", JSON.stringify(fired));
-  const wrong = await post(server.baseUrl, "/hooks/ping", body, { secret: `whsec_${randomBytes(32).toString("base64")}` });
+  const wrong = await post(baseUrl, "/hooks/ping", body, { secret: `whsec_${randomBytes(32).toString("base64")}` });
   assert.deepEqual([wrong.status, wrong.body?.error?.code], [401, "unauthenticated"], "another secret is the one 401");
 });
 
@@ -264,8 +270,7 @@ test("a signature is checked against the clock when the body has arrived, not wh
   assert.match(answer, /^HTTP\/1\.1 401 /, answer);
 });
 
-// Its events start runs on a runner (dispatch and command delivery): the case waits on that, as the one above.
-test("a trigger's own hook path takes every event its source parses from one request: each is its own firing, and the answer lists them", { timeout: 120_000, skip: RUN_EXEC }, async (t) => {
+test("a trigger's own hook path takes every event its source parses from one request: each is its own firing, and the answer lists them", { timeout: 120_000 }, async (t) => {
   // A source whose settings are a trigger's and whose request holds a list of events, each with its id.
   const pair = {
     id: "pair", label: "pair trigger", delivery: "push", owner: false, describe: '{kind: "pair"}', fires: "a pair", schemas: [],
@@ -285,11 +290,11 @@ test("a trigger's own hook path takes every event its source parses from one req
   };
   withEnv(t, SEAL);
   const data = join(await scratch(t), "agents");
-  const { server, api } = await storedServe(t, { data, triggerAdapters: [TRIGGER_ADAPTERS.find((a) => a.id === "schedule"), pair] });
+  const { api, baseUrl } = await serve(t, { data, triggerAdapters: [TRIGGER_ADAPTERS.find((a) => a.id === "schedule"), pair] });
   assert.equal((await api("POST", "/agents", agent("paired"))).status, 201);
   const made = await api("POST", "/triggers", { name: "pairs", source: { kind: "pair" }, target: { kind: "start_run", agent_id: "paired", input: { content: "A pair." }, max_cost_usd: 0.5 } });
   assert.equal(made.status, 201, JSON.stringify(made.body));
-  const res = await post(server.baseUrl, `/hooks/${made.body.id}`, JSON.stringify({ events: [{ id: "e-1", text: "one" }, { id: "e-2", text: "two" }] }), { secret: made.body.signing_secret });
+  const res = await post(baseUrl, `/hooks/${made.body.id}`, JSON.stringify({ events: [{ id: "e-1", text: "one" }, { id: "e-2", text: "two" }] }), { secret: made.body.signing_secret });
   assert.equal(res.status, 202, JSON.stringify(res.body));
   assert.deepEqual(res.body.firings?.map((f) => f.by), ["pair", "pair"], JSON.stringify(res.body));
   assert.equal((await firings(api, made.body.id, 2)).length, 2, "each event its own firing");
