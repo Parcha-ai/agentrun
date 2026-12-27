@@ -221,10 +221,16 @@ test("a run's first pin of a server whose listing check is refused pins nothing,
   assert.deepEqual((await pinFirst(revision, deps)).srv.tools.map((tool) => tool.name), ["add"]);
   assert.deepEqual(pinned, ["rev-1"]);
 
-  // Its check past its deadline: the listing is refused, so nothing is pinned or written.
-  deadline(t, 1);
+  // Its check never answers, so its deadline passes: the listing is refused, and nothing is pinned or written.
+  const post = Worker.prototype.postMessage;
+  t.after(() => (Worker.prototype.postMessage = post));
+  Worker.prototype.postMessage = function (job, ...rest) {
+    if (!job?.listed) post.call(this, job, ...rest);
+  };
+  deadline(t, 50);
   await assert.rejects(registry.pinListing("srv", revision.body.tools), (error) => error.code === "upstream_failed" && /could not be checked/.test(error.message));
   assert.equal(await pinFirst(revision, deps), undefined);
+  Worker.prototype.postMessage = post;
   listingCheck.ms = LISTING_CHECK_MS;
 
   // The granted tool holding the token across its fields: refused the same way.
