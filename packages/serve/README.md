@@ -4526,7 +4526,9 @@ An API-only server (`AGENTRUN_API_ONLY=1`), which hosts many workspaces, never r
 that brings none reads no 1Password, and its commands get no `OP_SERVICE_ACCOUNT_TOKEN`. Its runners learn it from the
 store, where the server holds it at start. A self-hosted server keeps its own token for runs that bring none.
 A message that brings a token replaces the run's from its next claim on, for its commands and its 1Password references
-alike; one that brings none keeps it. A run that ended has its token erased with its launch secrets, so a message that
+alike; one that brings none keeps it. A message with an empty one (`"onepassword_token": ""`,
+`capabilities.features.empty_run_secrets`) leaves the run with no token from its next claim on, where one that leaves
+the field out keeps it. A run that ended has its token erased with its launch secrets, so a message that
 opens it again brings the token afresh. The runner that claims the run reads the token, so while a runner of a release
 that does not know it is there, a start or a message that brings one is 503 `unavailable` and
 `capabilities.features.run_onepassword` is false.
@@ -4738,7 +4740,9 @@ a resume, a restart or a lost lease uses it again, and erased from the store by 
 in the run's saved body, its timeline, its view, a log line or an `Idempotency-Key`'s fingerprint (a retry with a new
 credential answers the first request's run), and its values are cut from whatever the run shows.
 `POST /v2/runs/{run_id}/messages` takes `mcp_auth` too: it replaces the run's credentials in the message's own write, so the turn the message starts (a
-steer into a working run from its next model request, or a follow-up that opens an ended run again) calls with them. A
+steer into a working run from its next model request, or a follow-up that opens an ended run again) calls with them.
+An empty object (`"mcp_auth": {}`, `capabilities.features.empty_run_secrets`) leaves the run with none from its next
+claim on, where a message without the field keeps what the run holds. A
 name that is not a saved per_run server is `422` at `mcp_auth.<server>`, and no run starts. A run handed no credential
 for a per_run server it calls is not offered that server's tools, and its timeline says which server was left out and
 why; the next time the run picks up work after a message hands the credential, it has them. A message that hands it

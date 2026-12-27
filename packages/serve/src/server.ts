@@ -1187,6 +1187,10 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  OP_SERVICE_ACCOUNT_TOKEN. The capabilities route answers it against the live runners' builds (runner/presence.ts
        *  runOnePasswordKnown), as run_tool_denies. */
       run_onepassword: true as boolean,
+      /** A message takes an empty `mcp_auth` (`{}`) and an empty `onepassword_token` (`""`) as none of that set
+       *  (emptyrunsecrets/1, routes/run-launch-secrets.ts messageSeal). Both together, on every profile, whatever runner
+       *  is there: the launch it leaves is one a run handed none has. */
+      empty_run_secrets: true,
       /** POST /agents/{agent_id}/runs and POST /runs take `tool_settings` (runtooldenies/1, run-tool-settings.ts): a deny
        *  per settings key for that run alone, read as if its definition denied each (an on-by-default tool it names is left
        *  out, with why; its gate refuses a named one's calls). The stored definition is never changed. The capabilities
