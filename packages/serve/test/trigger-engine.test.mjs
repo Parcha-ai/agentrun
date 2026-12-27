@@ -2091,6 +2091,100 @@ const releaseRefused = (words) => (error) => {
   return true;
 };
 
+const CANCELLED = { error: "Its owner cancelled the job.", reason: "cancelled" };
+
+test("a cancelled release that read its firing sent before the host's start wrote its run, and writes after that run, is refused run_started: the firing stays started with its run", { timeout: 30_000 }, async (t) => {
+  const reached = held();
+  const go = held();
+  const wrote = held();
+  const { triggers, id, key, told, store } = await sentFiring(t, async (write, change) => {
+    if (change.status !== "skipped") return write();
+    reached.resolve();
+    await go.promise;
+    try {
+      return await write();
+    } finally {
+      wrote.resolve();
+    }
+  });
+  const released = triggers.release(id, key, CANCELLED, (text) => text);
+  released.catch(() => {});
+  // The release holds its write; one refused before it ends the test here.
+  await Promise.race([reached.promise, released]);
+  const started = await triggers.handedStart({ trigger_id: id, firing_id: key }, "a", async (handed) => {
+    const run = await hostRun(store, key, "run-host")(handed);
+    go.resolve();
+    await wrote.promise;
+    return run;
+  });
+  assert.deepEqual(started, { run_id: "run-host", replayed: false });
+  await assert.rejects(released, runStarted("run-host"));
+  const row = await store.triggers.firing(id, key);
+  assert.deepEqual([row.status, row.runId, row.error], ["started", "run-host", null], JSON.stringify(row));
+  assert.deepEqual(told, [], "no trigger.failed");
+});
+
+test("a host start that checked its firing sent before a cancelled release wrote it, and writes its run after, is refused naming the release: no run is left, the firing stays skipped, and no trigger.failed goes out", { timeout: 30_000 }, async (t) => {
+  const reached = held();
+  const go = held();
+  const { triggers, id, key, told, store } = await sentFiring(t, async (write, change) => {
+    if (change.status !== "skipped") return write();
+    reached.resolve();
+    await go.promise;
+    return write();
+  });
+  const releasing = triggers.release(id, key, CANCELLED, (text) => text);
+  releasing.catch(() => {});
+  // The release holds its write while the host's start checks its room; one refused before it ends the test here.
+  await Promise.race([reached.promise, releasing]);
+  const start = heldStart(triggers, store, id, key, "run-host");
+  start.done.catch(() => {});
+  await until(() => start.entered, "the host's start checked its room and is writing its run");
+  go.resolve();
+  const released = await releasing;
+  assert.deepEqual([released.status, released.error?.code], ["skipped", "cancelled"], JSON.stringify(released));
+  start.writing.resolve();
+  await assert.rejects(start.done, (error) => {
+    assert.deepEqual(error?.extra?.details, { reason: "host_released" }, String(error?.stack ?? error));
+    return true;
+  });
+  assert.equal(await store.runs.get("run-host"), undefined, "no run written");
+  const row = await store.triggers.firing(id, key);
+  assert.deepEqual([row.status, row.runId, row.error?.code], ["skipped", null, "cancelled"], JSON.stringify(row));
+  assert.deepEqual(told, [], "no trigger.failed");
+});
+
+test("two releases with different reasons that both read their firing sent: the first write takes it, and the other answers the firing as that one left it", { timeout: 30_000 }, async (t) => {
+  for (const winner of ["skipped", "failed"]) await t.test(`the ${winner === "failed" ? "failed" : "cancelled"} one writes first`, async (t) => {
+    const both = held();
+    const won = held();
+    const writes = new Set();
+    const { triggers, id, key, told, store } = await sentFiring(t, async (write, change) => {
+      if (change.status !== "skipped" && change.status !== "failed") return write();
+      writes.add(change.status);
+      if (writes.size === 2) both.resolve();
+      await both.promise;
+      if (change.status !== winner) await won.promise;
+      try {
+        return await write();
+      } finally {
+        if (change.status === winner) won.resolve();
+      }
+    });
+    await store.triggers.update(id, { failuresInARow: 2 });
+    const releases = [CANCELLED, { error: "The job failed at launch.", reason: "failed" }].map((body) => triggers.release(id, key, body, (text) => text));
+    const [cancelled, failed] = await Promise.all(releases);
+    const ends = winner === "failed" ? ["failed", "host_released", "The job failed at launch."] : ["skipped", "cancelled", CANCELLED.error];
+    const first = winner === "failed" ? failed : cancelled;
+    assert.deepEqual([first.status, first.error?.code, first.error?.message], ends, JSON.stringify(first));
+    assert.deepEqual(cancelled, failed, "the same answer");
+    const row = await store.triggers.firing(id, key);
+    assert.deepEqual([row.status, row.error?.code, row.error?.message, row.runId], [...ends, null], JSON.stringify(row));
+    assert.deepEqual(told, winner === "failed" ? [key] : [], "trigger.failed for a failure alone");
+    assert.equal((await store.triggers.get(id)).failuresInARow, winner === "failed" ? 3 : 2);
+  });
+});
+
 test("two releases that land while the engine is still writing its hook's 2xx both wait for that write and answer the same 200: one fails the firing host_released, the other finds it released, with one release said and one trigger.failed", { timeout: 30_000 }, async (t) => {
   const host = await heldHost(t);
   const on = await shared(t, "2026-06-01T00:00:00Z");

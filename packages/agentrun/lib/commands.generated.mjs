@@ -6287,6 +6287,16 @@ export const COMMANDS = [
         "type": "string",
         "required": true,
         "description": "Why the host starts no run for the firing, in plain words: a failure's code or reason, never a person's data or a key."
+      },
+      {
+        "name": "reason",
+        "type": "string",
+        "enum": [
+          "failed",
+          "cancelled"
+        ],
+        "required": false,
+        "description": "What ended the host's job: `failed`, the default, or `cancelled`, which is no failure of the trigger's."
       }
     ],
     "hasBody": true,

@@ -8653,6 +8653,7 @@ export interface operations {
   releaseTriggerFiring: {
     body: {
       error: string;
+      reason?: "failed" | "cancelled";
     };
     answer: {
       key: string;

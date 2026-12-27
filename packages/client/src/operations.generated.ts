@@ -9336,6 +9336,7 @@ export type ListTriggersResponse = {
 /** The launch hook's host releases a firing it took and will start no run for (POST /triggers/{trigger_id}/firings/{firing_id}/release). */
 export type ReleaseTriggerFiringBody = {
   error: string;
+  reason?: "failed" | "cancelled";
 };
 export type ReleaseTriggerFiringResponse = {
   key: string;

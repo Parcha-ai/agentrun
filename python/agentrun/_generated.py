@@ -14877,8 +14877,12 @@ class ListTriggersResponseTriggersItemLastCheck(TypedDict):
     message: str
 
 
-class ReleaseTriggerFiringBody(TypedDict):
+class _ReleaseTriggerFiringBodyRequired(TypedDict):
     error: str
+
+
+class ReleaseTriggerFiringBody(_ReleaseTriggerFiringBodyRequired, total=False):
+    reason: Literal["failed", "cancelled"]
 
 
 class _ReleaseTriggerFiringResponseRequired(TypedDict):
