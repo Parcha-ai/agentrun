@@ -137,6 +137,23 @@ test("what happens while the run works is told once its turn is over, in one mes
   assert.equal((await told(2)).length, 2);
 });
 
+test("a pull request closed while the run works ends its wake, and is told once, after the turn", { timeout: 120_000 }, async (t) => {
+  const hold = join(await scratch(t), "go");
+  const { api, wake, send, settle, told } = await waiting(t, { hold });
+  await send("pull_request", closed());
+  await settle();
+  const { enabled, disabled } = (await api("GET", `/triggers/${wake.id}`)).body;
+  assert.deepEqual([enabled, disabled], [false, null], "over, and nobody turned it off");
+  assert.deepEqual((await api("GET", `/triggers/${wake.id}/firings`)).body.firings.map((one) => one.status), ["due"]);
+  await writeFile(hold, "");
+  await told(1);
+  await settle();
+  assert.ok((await told(2))[1].includes(`The pull request was merged: ${page}`));
+  await settle();
+  await sleep(1_500);
+  assert.equal((await told(2)).length, 2, "told once");
+});
+
 test("after its last time a wake hears nothing more, a push neither; what came before it is told once", { timeout: 180_000 }, async (t) => {
   const hold = join(await scratch(t), "go");
   const last = new Date(Date.now() + 600_000).toISOString();
