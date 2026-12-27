@@ -415,7 +415,8 @@ for (const [name, client, lives] of [["", undefined, false], [" under the client
     if (lives) {
       await until(async () => (await run()).runner === "runner-b", "the replacement holds the run", 30_000);
       over.resolve();
-      assert.match(await refused.promise, /a newer writer holds it|Session failed after a storage error/, "the lost runner's request is refused before it is sent");
+      // Three texts: the lost runner also closes its Codex now, and a request whose client went first is refused for that.
+      assert.match(await refused.promise, /a newer writer holds it|Session failed after a storage error|the client went while its request waited for room under the run's cap/, "the lost runner's request is refused before it is sent");
     }
     await until(async () => (await run()).state === "ended", "the replacement ended the run", 60_000);
     const { epoch, state } = await run();
