@@ -1,10 +1,12 @@
 // A Mode 2 start's copy of its files, slow or stopped (uploads-archil.ts place, runs-over-store.ts reserveRunId):
-//   - its limits: the copy's, and when the start has answered at the latest, inside a client's 90 s read of a start;
+//   - its limits: the copy's, counted from the placing's beginning, and when the start has answered at the latest, inside
+//     a client's 90 s read of a start;
 //   - refused at the limit in words that name the files' number and size and what to do, its steps logged with none of
 //     the files' names, no run made (so no model request, no computer, no usage);
 //   - the run's id held until what the refused copy wrote is removed: no other start of the id copies beside it, and the
 //     next one's folder holds its own files alone;
-//   - a cancel of the id stops the copy soon and makes no run, but only from the start's own workspace;
+//   - a cancel of the id stops the start soon, its disk's account still being read too, and makes no run, but only from
+//     the start's own workspace;
 //   - a request sent again under its key while the first copies, or after its caller hung up, gets the one run.
 // Over the Archil fakes (archilControlFetch and an in-memory disk per id): nothing leaves this process.
 import assert from "node:assert/strict";
@@ -191,6 +193,61 @@ for (const workspace of [undefined, "team-one"]) test(`a cancel of a start's run
   await until(async () => (await reserved(runId)).length === 0, "the id and the cancel's mark are gone");
   assert.equal(await store.runs.get(runId), undefined);
   assert.deepEqual(inputs(runId), []);
+});
+
+/** The store's reads of the server's own settings, a start's reservation aside, held until `open()`. */
+function heldSettings(t, store) {
+  const get = store.settings.get.bind(store.settings);
+  const held = { open: () => undefined, asked: 0 };
+  const gate = new Promise((resolve) => (held.open = resolve));
+  t.after(() => held.open());
+  store.settings.get = async (key, ...rest) => { if (!key.startsWith("run.")) { held.asked++; await gate; } return get(key, ...rest); };
+  return held;
+}
+
+for (const when of ["during", "before"]) test(`a start cancelled ${when} the read of its disk's account is refused soon: no run, nothing copied, its id let go`, { timeout: 20_000 }, async (t) => {
+  const { store, files, start, kept, inputs, state, lines } = await starts(t);
+  const { cancelStart } = await import("../dist/runs-over-store.js");
+  const runId = uuidv7();
+  const held = heldSettings(t, store);
+  const place = files.place;
+  if (when === "before") files.place = (id, agentId, launch, options) => place(id, agentId, launch, { ...options, signal: AbortSignal.abort(new ApiError("agent_not_runnable", "Cancelled.")) });
+  const starting = start(runId).then(() => assert.fail("started"), (error) => error);
+  if (when === "during") {
+    await until(() => held.asked > 0, "the account is being read");
+    assert.equal(await cancelStart(store, runId, undefined), true);
+  }
+  const at = Date.now();
+  assert.equal((await starting).code, "agent_not_runnable");
+  assert.ok(Date.now() - at < 5_000, "while the read still hangs");
+  assert.match(lines.at(-1), /step=run\.files\.refused .*why=cancelled in=setup/);
+  await until(async () => (await kept(runId)).length === 0, "the id is let go");
+  held.open();
+  await later(200);
+  assert.equal(await store.runs.get(runId), undefined);
+  assert.deepEqual([inputs(runId), state.puts], [[], []]);
+});
+
+test("the time a start has counts from its beginning: a read of its disk's account that hangs is refused at the limit, and a slow one leaves the copy only the rest", { timeout: 20_000 }, async (t) => {
+  const { store, files, ids, lines, inputs, state } = await starts(t, { placeTimeoutMs: 1_500 });
+  const tookLong = (error) => error.code === "upstream_failed" && /took longer than 1\.5 s/.test(error.message);
+  const held = heldSettings(t, store);
+  let at = Date.now();
+  await assert.rejects(files.place("run-hangs", "a1", { files: ids }), tookLong);
+  assert.ok(Date.now() - at < 2_300, `at the limit (${Date.now() - at} ms)`);
+  assert.match(lines.at(-1), /why=late in=setup/);
+  state.shut(); state.slow = true;
+  at = Date.now();
+  const slow = files.place("run-late", "a1", { files: ids });
+  slow.catch(() => undefined);
+  await later(1_000);
+  held.open();
+  await assert.rejects(slow, tookLong);
+  assert.ok(Date.now() - at < 2_300, `counted from the start's beginning (${Date.now() - at} ms)`);
+  assert.match(lines.at(-1), /why=late in=copy/);
+  state.open();
+  await later(200);
+  assert.deepEqual([inputs("run-hangs"), inputs("run-late")], [[], []]);
 });
 
 test("a cancel that comes just as the copy ends, before a read of it, makes no run and leaves no file", { timeout: 20_000 }, async (t) => {

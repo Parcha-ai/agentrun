@@ -96,7 +96,8 @@ export const ARCHIL_BACKOFF: Backoff = { baseMs: 1_000, capMs: 16_000, jitter: M
 /** How long an upload's write to the uploads disk (its bytes, its record) is tried, from its first try. */
 export const UPLOAD_WRITE_BUDGET_MS = 45_000;
 
-/** How long a start may spend copying its files (and making its agent's disk, when it has none) before it is refused.
+/** How long a start may spend copying its files (the reads before the copy and making its agent's disk, when it has none,
+ *  counted too) before it is refused.
  *  The most a start may name (MAX_FILES_PER_RUN of MAX_UPLOAD_BYTES, about 1 GiB) fits at 17 MB/s and above. */
 export const PLACE_TIMEOUT_MS = 65_000;
 /** How long a refused start's removal of what it wrote is tried, on ARCHIL_BACKOFF. */
@@ -614,15 +615,9 @@ export function archilUploads(options: ArchilUploadsOptions) {
     const answerBy = Date.now() + (options.placeAnswerMs ?? PLACE_ANSWER_MS);
     const ids = launch.files ?? [];
     if (!ids.length) return undefined;
-    const open = await opened();
-    if (open === undefined) return undefined;
-    const region = await runDiskRegion(store, agentId, launch.archilDisk, open, env);
-    const destination = region === open.region ? open : await accountFor(open, region);
     const timeoutMs = options.placeTimeoutMs ?? PLACE_TIMEOUT_MS;
     const signal = cancelled ? AbortSignal.any([AbortSignal.timeout(timeoutMs), cancelled]) : AbortSignal.timeout(timeoutMs);
     const deadlineAt = Date.now() + timeoutMs;
-    const secrets = destination === open ? [open.control.key()] : [open.control.key(), destination.control.key()];
-    const refused = (why: string): ApiError => new ApiError("upstream_failed", `The run's files could not be copied into its folder, so it was not started: ${secrets.reduce((text, key) => text.split(key).join("[the key]"), why)}`);
     const late = `took longer than ${timeoutMs / 1000} s`;
     /** The run's folder's parent on its disk, once the disk is resolved: what undo removes the run's folder from. */
     let runs: Workspace | undefined;
@@ -630,7 +625,7 @@ export function archilUploads(options: ArchilUploadsOptions) {
     /** The placing's step marks (step-marks.ts), said once it is done or refused: a refused start's last is
      *  run.files.refused, with the step it was in and how far its copy came. */
     const steps: string[] = [];
-    let step: "disk" | "ready" | "copy" = "disk";
+    let step: "setup" | "disk" | "ready" | "copy" = "setup";
     /** The start's files, once their records are read, and how many are copied. */
     let sent: { readonly count: number; readonly bytes: number } | undefined;
     let copied = 0;
@@ -662,6 +657,37 @@ export function archilUploads(options: ArchilUploadsOptions) {
     };
     const placingAt = stepNow();
     const took = (step: string, startedAt: number, fields?: StepFields): void => stepMarks(runId, (line) => void steps.push(line))(step, startedAt, fields);
+    /** `made`, or the signal's reason as soon as it aborts, before this is asked too. */
+    const unlessStopped = async <T>(made: Promise<T>): Promise<T> => {
+      let onAbort = (): void => undefined;
+      const stopped = new Promise<never>((_, reject) => (onAbort = () => reject(signal.reason)));
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) onAbort();
+      try {
+        return await Promise.race([made, stopped]);
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+    /** The refusal of a start whose signal aborted: its cancel's own, or the time limit's. */
+    const stoppedBy = (): unknown => {
+      sayRefused(cancelled?.aborted ? "cancelled" : "late");
+      return cancelled?.aborted ? cancelled.reason : tooLong();
+    };
+    // The accounts of the uploads disk and the run's, inside the time allowed too. Nothing is written yet.
+    const accounts = await unlessStopped((async () => {
+      const open = await opened();
+      if (open === undefined) return undefined;
+      const region = await runDiskRegion(store, agentId, launch.archilDisk, open, env);
+      return { open, destination: region === open.region ? open : await accountFor(open, region) };
+    })()).catch((error: unknown) => {
+      throw signal.aborted ? stoppedBy() : error;
+    });
+    if (accounts === undefined) return undefined;
+    const { open, destination } = accounts;
+    step = "disk";
+    const secrets = destination === open ? [open.control.key()] : [open.control.key(), destination.control.key()];
+    const refused = (why: string): ApiError => new ApiError("upstream_failed", `The run's files could not be copied into its folder, so it was not started: ${secrets.reduce((text, key) => text.split(key).join("[the key]"), why)}`);
     // All of the placing (the records read, the run's disk, the marks, the copy) is one piece of work, raced against the
     // deadline: the start answers by then whatever a call to Archil is still waiting on.
     // The start's workspace, read in its request: neither row says it before the start writes them.
@@ -754,11 +780,7 @@ export function archilUploads(options: ArchilUploadsOptions) {
       clearTimeout(timer);
     };
     try {
-      await new Promise<void>((resolve, reject) => {
-        const onAbort = () => reject(signal.reason);
-        signal.addEventListener("abort", onAbort, { once: true });
-        work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
-      });
+      await unlessStopped(work);
       // A copy that ended just as the deadline passed is late all the same: its start has been given up on.
       signal.throwIfAborted();
     } catch (error) {
@@ -768,9 +790,7 @@ export function archilUploads(options: ArchilUploadsOptions) {
         // files there, and a removal tried again for UNDO_BUDGET_MS would remove them.
         const removal = removeWritten(settling !== undefined);
         settling?.(removal);
-        sayRefused(cancelled?.aborted ? "cancelled" : "late");
-        if (cancelled?.aborted) throw cancelled.reason;
-        throw tooLong();
+        throw stoppedBy();
       }
       const given = typeof error === "object" && error !== null ? gaveUp.get(error) : undefined;
       sayRefused(given !== undefined ? "late" : "failed");
