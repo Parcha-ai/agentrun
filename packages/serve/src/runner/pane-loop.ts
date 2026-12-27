@@ -255,11 +255,17 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
     let wake: (() => void) | undefined;
     const idleMs = host.paneTimes?.idleMs ?? PANE_IDLE_MS;
     const mirrorMs = host.paneTimes?.mirrorMs ?? MIRROR_MS;
-    // A raise of the run's cap, taken by the claim once it has read the run's records (raiseOn); before that, left for it.
+    // A raise of the run's cap, taken by the claim once it has read the run's records (raiseOn): one delivered before waits
+    // for that (`read`), for a row answered "later" is not handed on again in this claim. A claim that ends first leaves it.
     let raiseOn: ((command: Command) => Promise<CommandOutcome>) | undefined;
+    let readNow: () => void = () => {};
+    const read = new Promise<void>((resolve) => (readNow = resolve));
     return {
       command: async (command) => {
-        if (command.kind === "raise") return raiseOn ? raiseOn(command) : { later: "the pane is starting: its claim takes the raise once it has read the run" };
+        if (command.kind === "raise") {
+          await read;
+          return raiseOn ? raiseOn(command) : { later: "the pane ended before it read the run: its next claim takes the raise" };
+        }
         return { refused: paneMessageRefusal(launch.pane) };
       },
       stop: async (reason) => {
@@ -376,6 +382,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             }
             return { taken: true };
           };
+          readNow();
+          // The raises that waited for this claim count from its first request.
+          await deps.delivered;
 
           // What the claim holds for the sandbox (the run's Archil keys, the sandbox's own requests) outlives it: a runner's
           // stop lets the sandbox go first (recording the folder's modes and links with those keys), then drops them. A lost
@@ -1413,7 +1422,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             if (scratchHome) await rm(scratchHome, { recursive: true, force: true }).catch(() => undefined);
           }
         };
-        const running = work();
+        const running = work().finally(readNow);
         stop.move({ type: "attach", settled: running });
         return running;
       },
