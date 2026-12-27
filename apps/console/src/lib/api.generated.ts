@@ -1340,6 +1340,18 @@ export interface components {
     pending?: {
       kind: "question";
       question: string;
+      questions?: {
+        question: string;
+        multiSelect: boolean;
+        header?: string;
+        options?: {
+          label: string;
+          description?: string;
+          preview?: string;
+          left_out?: ("description" | "preview")[];
+        }[];
+      }[];
+      question_count?: number;
       asked_at: string;
       expires_at?: string;
     } | {
@@ -2010,6 +2022,18 @@ export interface components {
     pending?: {
       kind: "question";
       question: string;
+      questions?: {
+        question: string;
+        multiSelect: boolean;
+        header?: string;
+        options?: {
+          label: string;
+          description?: string;
+          preview?: string;
+          left_out?: ("description" | "preview")[];
+        }[];
+      }[];
+      question_count?: number;
       asked_at: string;
       expires_at?: string;
     } | {
@@ -2171,6 +2195,19 @@ export interface components {
     session?: string;
     path?: string;
     usage?: components["TimelineUsage"];
+    questions?: {
+      question: string;
+      multiSelect: boolean;
+      header?: string;
+      options?: {
+        label: string;
+        description?: string;
+        preview?: string;
+        left_out?: ("description" | "preview")[];
+      }[];
+    }[];
+    first?: number;
+    of?: number;
     sandbox?: {
       policy_version: "sandbox/1";
       surface: "runner" | "computer" | "tool";

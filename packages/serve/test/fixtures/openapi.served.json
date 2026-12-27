@@ -476,6 +476,9 @@
         "RunResult.artifact",
         "RunError.details",
         "RunError.limit",
+        "TimelineRow.questions",
+        "TimelineRow.first",
+        "TimelineRow.of",
         "TimelineRow.sandbox",
         "TimelineRow.paused",
         "TimelineRow.refused",
@@ -72199,7 +72202,74 @@
                   },
                   "question": {
                     "type": "string",
-                    "description": "What it asked, at most 2000 characters."
+                    "description": "What it asked, including the offered labels."
+                  },
+                  "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "x-agentrun-serve": "choices/1",
+                    "description": "In pending, this means the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "question",
+                        "multiSelect"
+                      ],
+                      "properties": {
+                        "question": {
+                          "type": "string",
+                          "maxLength": 2000
+                        },
+                        "multiSelect": {
+                          "type": "boolean"
+                        },
+                        "header": {
+                          "type": "string",
+                          "maxLength": 60
+                        },
+                        "options": {
+                          "type": "array",
+                          "minItems": 2,
+                          "maxItems": 4,
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "label"
+                            ],
+                            "properties": {
+                              "label": {
+                                "type": "string",
+                                "maxLength": 120
+                              },
+                              "description": {
+                                "type": "string",
+                                "maxLength": 1000
+                              },
+                              "preview": {
+                                "type": "string",
+                                "maxLength": 8000
+                              },
+                              "left_out": {
+                                "type": "array",
+                                "items": {
+                                  "enum": [
+                                    "description",
+                                    "preview"
+                                  ]
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "question_count": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "On lists when questions are omitted. Read the run for all questions."
                   },
                   "asked_at": {
                     "type": "string",
@@ -74814,7 +74884,74 @@
                   },
                   "question": {
                     "type": "string",
-                    "description": "What it asked, at most 2000 characters."
+                    "description": "What it asked, including the offered labels."
+                  },
+                  "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "x-agentrun-serve": "choices/1",
+                    "description": "In pending, this means the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "question",
+                        "multiSelect"
+                      ],
+                      "properties": {
+                        "question": {
+                          "type": "string",
+                          "maxLength": 2000
+                        },
+                        "multiSelect": {
+                          "type": "boolean"
+                        },
+                        "header": {
+                          "type": "string",
+                          "maxLength": 60
+                        },
+                        "options": {
+                          "type": "array",
+                          "minItems": 2,
+                          "maxItems": 4,
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "label"
+                            ],
+                            "properties": {
+                              "label": {
+                                "type": "string",
+                                "maxLength": 120
+                              },
+                              "description": {
+                                "type": "string",
+                                "maxLength": 1000
+                              },
+                              "preview": {
+                                "type": "string",
+                                "maxLength": 8000
+                              },
+                              "left_out": {
+                                "type": "array",
+                                "items": {
+                                  "enum": [
+                                    "description",
+                                    "preview"
+                                  ]
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "question_count": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "On lists when questions are omitted. Read the run for all questions."
                   },
                   "asked_at": {
                     "type": "string",
@@ -75531,6 +75668,80 @@
           "usage": {
             "$ref": "#/components/schemas/TimelineUsage",
             "x-agentrun-serve-note": "On the `usage` row, the run's cost so far. On a paid tool's charge row (a `phase` row, \"Tool cost: monid charged $0.0260 for monid:apollo/people/match\", `tool_name` the tool, `tool_use_id` the call), that charge alone. On a browser call's `tool_use` row (`tool_name` one of the browser's tools: snapshot, run, browser_read, ...), the browser session time booked under that call: what the session ran since its last charge, and, on the session's last call, its release's charge topped up to the provider's minimum. A browser charge has no row of its own. A charge booked after the row was served (a release after the answer) is served as a change of that row, with the same `id` and its new `usage`. `requests` is 0 on every row but the usage row; `usd` is null once a charge on the row has no price, with `so_far_usd` and `unpriced` saying what is known; on the usage row, `free` says a $0 is because every model request went to a free model (\"Cost: $0 · free model over 3 model requests\"). The run's cost counts each charge once, wherever it shows: summing every row's `usage` but the usage row's gives what its paid tools charged."
+          },
+          "questions": {
+            "type": "array",
+            "minItems": 1,
+            "x-agentrun-serve": "choices/1",
+            "description": "In pending, this means the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "question",
+                "multiSelect"
+              ],
+              "properties": {
+                "question": {
+                  "type": "string",
+                  "maxLength": 2000
+                },
+                "multiSelect": {
+                  "type": "boolean"
+                },
+                "header": {
+                  "type": "string",
+                  "maxLength": 60
+                },
+                "options": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 4,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "label"
+                    ],
+                    "properties": {
+                      "label": {
+                        "type": "string",
+                        "maxLength": 120
+                      },
+                      "description": {
+                        "type": "string",
+                        "maxLength": 1000
+                      },
+                      "preview": {
+                        "type": "string",
+                        "maxLength": 8000
+                      },
+                      "left_out": {
+                        "type": "array",
+                        "items": {
+                          "enum": [
+                            "description",
+                            "preview"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "first": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Index of this waiting row's first question in the wait.",
+            "x-agentrun-serve": "choices/1"
+          },
+          "of": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Total questions in this wait.",
+            "x-agentrun-serve": "choices/1"
           },
           "sandbox": {
             "type": "object",

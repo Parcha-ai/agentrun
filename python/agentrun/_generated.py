@@ -1362,6 +1362,8 @@ __all__ = [
     "RunNativeUsageTask",
     "RunPaidCallsRefusedItem",
     "RunPending1",
+    "RunPending1QuestionsItem",
+    "RunPending1QuestionsItemOptionsItem",
     "RunPending2",
     "RunPending3",
     "RunPending3Allowance",
@@ -1408,6 +1410,8 @@ __all__ = [
     "RunSummaryNativeUsageReflectionItem",
     "RunSummaryNativeUsageTask",
     "RunSummaryPending1",
+    "RunSummaryPending1QuestionsItem",
+    "RunSummaryPending1QuestionsItemOptionsItem",
     "RunSummaryPending2",
     "RunSummaryPending3",
     "RunSummaryPending3Allowance",
@@ -1635,6 +1639,8 @@ __all__ = [
     "TimelineRowLearnedNodesItem",
     "TimelineRowLearning",
     "TimelineRowMediaJob",
+    "TimelineRowQuestionsItem",
+    "TimelineRowQuestionsItemOptionsItem",
     "TimelineRowSandbox",
     "TimelineRowTrigger",
     "TimelineUsage",
@@ -4342,7 +4348,29 @@ class _RunSummaryPending1Required(TypedDict):
 
 
 class RunSummaryPending1(_RunSummaryPending1Required, total=False):
+    questions: list[RunSummaryPending1QuestionsItem]
+    question_count: int
     expires_at: str
+
+
+class _RunSummaryPending1QuestionsItemRequired(TypedDict):
+    question: str
+    multiSelect: bool
+
+
+class RunSummaryPending1QuestionsItem(_RunSummaryPending1QuestionsItemRequired, total=False):
+    header: str
+    options: list[RunSummaryPending1QuestionsItemOptionsItem]
+
+
+class _RunSummaryPending1QuestionsItemOptionsItemRequired(TypedDict):
+    label: str
+
+
+class RunSummaryPending1QuestionsItemOptionsItem(_RunSummaryPending1QuestionsItemOptionsItemRequired, total=False):
+    description: str
+    preview: str
+    left_out: list[Literal["description", "preview"]]
 
 
 class _RunSummaryPending2Required(TypedDict):
@@ -8336,7 +8364,29 @@ class _RunPending1Required(TypedDict):
 
 
 class RunPending1(_RunPending1Required, total=False):
+    questions: list[RunPending1QuestionsItem]
+    question_count: int
     expires_at: str
+
+
+class _RunPending1QuestionsItemRequired(TypedDict):
+    question: str
+    multiSelect: bool
+
+
+class RunPending1QuestionsItem(_RunPending1QuestionsItemRequired, total=False):
+    header: str
+    options: list[RunPending1QuestionsItemOptionsItem]
+
+
+class _RunPending1QuestionsItemOptionsItemRequired(TypedDict):
+    label: str
+
+
+class RunPending1QuestionsItemOptionsItem(_RunPending1QuestionsItemOptionsItemRequired, total=False):
+    description: str
+    preview: str
+    left_out: list[Literal["description", "preview"]]
 
 
 class _RunPending2Required(TypedDict):
@@ -11274,6 +11324,9 @@ class TimelineRow(_TimelineRowRequired, total=False):
     session: str
     path: str
     usage: TimelineUsage
+    questions: list[TimelineRowQuestionsItem]
+    first: int
+    of: int
     sandbox: TimelineRowSandbox
     paused: Literal[True]
     refused: Literal[True]
@@ -11306,6 +11359,26 @@ class TimelineUsage(_TimelineUsageRequired, total=False):
     unpriced: int
     upper_bound: Literal[True]
     not_metered: int
+
+
+class _TimelineRowQuestionsItemRequired(TypedDict):
+    question: str
+    multiSelect: bool
+
+
+class TimelineRowQuestionsItem(_TimelineRowQuestionsItemRequired, total=False):
+    header: str
+    options: list[TimelineRowQuestionsItemOptionsItem]
+
+
+class _TimelineRowQuestionsItemOptionsItemRequired(TypedDict):
+    label: str
+
+
+class TimelineRowQuestionsItemOptionsItem(_TimelineRowQuestionsItemOptionsItemRequired, total=False):
+    description: str
+    preview: str
+    left_out: list[Literal["description", "preview"]]
 
 
 class _TimelineRowSandboxRequired(TypedDict):

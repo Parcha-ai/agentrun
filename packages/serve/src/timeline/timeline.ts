@@ -1,3 +1,4 @@
+import { type Question, questionsOf } from "../questions.js";
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
@@ -104,6 +105,9 @@ export type TimelineEvent = {
    *  together cut at `calls.result` characters (inputShown), the bound its output has (a grader reads a long write whole: an issue body, a note, a
    *  posted digest). Absent when `holds` withholds them whole. */
   tool_input?: Obj;
+  questions?: Question[];
+  first?: number;
+  of?: number;
   /** On a `tool_result` row of a timeline read with `calls`: the call's output whole to `calls.result` characters (its
    *  head past that), as `calls.redact` makes it, its URLs' query values elided as the preview's are; a web call's every
    *  url, its long texts cut to fit (CALL_RESULT_CHARS). */
@@ -380,6 +384,8 @@ export type TimelineOptions = {
    *  of a call's arguments where the call is first seen; a thinking block and a text block whole once settled. So a cut
    *  never falls inside what it takes out. Default: as given. */
   redact?: (text: string) => string;
+  /** A choice preview can be longer than a row's text. */
+  questionRedact?: (text: string) => string;
   /** What a thinking or text block shows while it streams, given all of it that has streamed so far: the host's redacted
    *  prefix of it. A key whose head has streamed but not its tail cannot be found yet, and one a stream wraps is found
    *  only in the whole, so the host redacts the whole stream and holds back a tail as long as a key can take; the
@@ -1108,8 +1114,14 @@ function createProjector(options: TimelineOptions) {
   /** The `tool_use` row of a call: its summary and preview from `args`, as its rows show them (argsOf), and a `calls`
    *  read's `tool_input` from `raw`, the arguments as the call came; `fields` is what differs between a stored call and
    *  a nested one. */
-  const useRow = (conv: number, rowId: string, callId: string, name: string, args: Obj, raw: Obj, fields: Partial<TimelineEvent>) =>
-    make("tool_use", conv, rowId, { summary: label(name, args), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...inputOf(args, raw), ...fields });
+  const useRow = (conv: number, rowId: string, callId: string, name: string, args: Obj, raw: Obj, fields: Partial<TimelineEvent>) => {
+    if (name === "ask_person" && raw.questions !== undefined && !withheldArgs.has(args)) {
+      const questions = questionsOf(raw, text => scrubUrls((options.questionRedact ?? redactText)(text)));
+      return make("tool_use", conv, rowId, { summary: label(name, { question: questions.map(q => q.question).join(" ") }),
+        tool_name: name, tool_use_id: callId, questions, ...(options.calls ? { tool_input: { questions } } : {}), ...fields });
+    }
+    return make("tool_use", conv, rowId, { summary: label(name, args), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...inputOf(args, raw), ...fields });
+  };
   /** A call's input preview from `args`, as its rows show them (argsOf): "[redacted]" for arguments argsOf withholds whole;
    *  else the value of the first key a preview reads (inputPreview); else, for a catalog tool's call (an MCP server's,
    *  monid's), whose arguments are its own, the arguments as compact JSON, `{}` for none, read as a `calls` read's
@@ -1340,7 +1352,11 @@ function createProjector(options: TimelineOptions) {
         blocks.forEach((block, index) => {
           const [id, name] = [str(block.id), str(block.name)];
           if (block.type !== "toolCall" || !id || !name) return;
-          const raw = obj(block.arguments) ?? {};
+          const input = obj(block.arguments) ?? {};
+          const raw = name !== "ask_person" ? input : {
+            ...(typeof input.question === "string" ? { question: input.question } : {}),
+            ...(input.questions !== undefined ? { questions: input.questions } : {}),
+          };
           const args = argsOf(raw);
           if (BROWSER_OPENERS.has(name) && !browsers.has(conv)) {
             browsers.add(conv);

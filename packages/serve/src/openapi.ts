@@ -5495,6 +5495,18 @@ const RUN_FIELDS: Record<string, Json> = {
     "x-agentrun-serve": "stoppedfor/1",
   },
 };
+const QUESTIONS = {
+  type: "array", minItems: 1, "x-agentrun-serve": "choices/1",
+  description: "In pending, this means the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
+  items: closedWith({ question: { type: "string", maxLength: 2000 }, multiSelect: { type: "boolean" } }, {
+    header: { type: "string", maxLength: 60 },
+    options: { type: "array", minItems: 2, maxItems: 4, items: closedWith({ label: { type: "string", maxLength: 120 } }, {
+      description: { type: "string", maxLength: 1000 }, preview: { type: "string", maxLength: 8000 },
+      left_out: { type: "array", items: { enum: ["description", "preview"] } },
+    }) },
+  }),
+};
+
 /** What a run waits on, one field for every kind, told apart by `kind`: a question it asked a person, or a tool call
  *  that waits for approval. */
 const PENDING: Json = {
@@ -5503,7 +5515,9 @@ const PENDING: Json = {
       type: "object", additionalProperties: false, required: ["kind", "question", "asked_at"],
       properties: {
         kind: { const: "question" },
-        question: { type: "string", description: "What it asked, at most 2000 characters." },
+        question: { type: "string", description: "What it asked, including the offered labels." },
+        questions: QUESTIONS,
+        question_count: { type: "integer", minimum: 1, description: "On lists when questions are omitted. Read the run for all questions." },
         asked_at: { type: "string", format: "date-time" },
         expires_at: { type: "string", format: "date-time", description: "When the question expires unanswered, where the backend sets it a deadline (the hosted API does). Absent where none is set, as on this server.", "x-agentrun-serve": "questionexpires/1" },
       },
@@ -6200,6 +6214,9 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   TimelineRow: {
+    questions: QUESTIONS,
+    first: { type: "integer", minimum: 0, description: "Index of this waiting row's first question in the wait.", "x-agentrun-serve": "choices/1" },
+    of: { type: "integer", minimum: 1, description: "Total questions in this wait.", "x-agentrun-serve": "choices/1" },
     sandbox: {
       ...sandboxSchema,
       description: "A runner phase. Computer requested and selected network modes come from launch and spec. Only a provider read-back supplies enforced. A tool gate decision can refuse a retry whose earlier dispatch is unknown. An observation cannot prove a denial or non-dispatch. Reports are sampled per claim.",

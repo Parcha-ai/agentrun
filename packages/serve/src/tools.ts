@@ -94,7 +94,7 @@ export const askPerson = defineTool({
     if (input.questions !== undefined) {
       fitQuestions(questions);
       const question = questionText(questions);
-      return forModel(asked(question), { details: { question, questions }, control: { terminate: true } });
+      return forModel(asked(questions.map(q => q.question).join(" ")), { details: { question, questions }, control: { terminate: true } });
     }
     const question = input.question as string;
     return forModel(asked(question), { details: { question }, control: { terminate: true } });

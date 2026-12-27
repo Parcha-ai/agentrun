@@ -593,6 +593,18 @@ export type RunSummary = {
   pending?: {
     kind: "question";
     question: string;
+    questions?: Array<{
+      question: string;
+      multiSelect: boolean;
+      header?: string;
+      options?: Array<{
+        label: string;
+        description?: string;
+        preview?: string;
+        left_out?: Array<"description" | "preview">;
+      }>;
+    }>;
+    question_count?: number;
     asked_at: string;
     expires_at?: string;
   } | {
@@ -1061,6 +1073,18 @@ export type Run = {
   pending?: {
     kind: "question";
     question: string;
+    questions?: Array<{
+      question: string;
+      multiSelect: boolean;
+      header?: string;
+      options?: Array<{
+        label: string;
+        description?: string;
+        preview?: string;
+        left_out?: Array<"description" | "preview">;
+      }>;
+    }>;
+    question_count?: number;
     asked_at: string;
     expires_at?: string;
   } | {
@@ -1589,6 +1613,19 @@ export type TimelineRow = {
   session?: string;
   path?: string;
   usage?: TimelineUsage;
+  questions?: Array<{
+    question: string;
+    multiSelect: boolean;
+    header?: string;
+    options?: Array<{
+      label: string;
+      description?: string;
+      preview?: string;
+      left_out?: Array<"description" | "preview">;
+    }>;
+  }>;
+  first?: number;
+  of?: number;
   sandbox?: {
     policy_version: "sandbox/1";
     surface: "runner" | "computer" | "tool";
