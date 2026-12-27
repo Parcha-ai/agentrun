@@ -363,17 +363,27 @@ function firstThreadLeaves(pid: number): boolean {
   return life !== undefined && (life.ended || life.exiting);
 }
 
-/** holdsIn for the process `pid`, by the threads that live on once its first one doesn't. */
+/** Whether thread `tid` of `pid`, whose table can't be read, lives on: neither ended nor on its way out, as it is now. Asked
+ *  after its table was read, so one that ended in between is not taken for one that hides its files. */
+function threadHides(pid: number, tid: string): boolean {
+  const life = lifeOf(`/proc/${pid}/task/${tid}/stat`);
+  return life !== undefined && !life.ended && !life.exiting;
+}
+
+/** holdsIn for the process `pid`, by the threads that live on once its first one doesn't: undefined also when one of those
+ *  can't be read and none is read holding `link`. */
 function holdsNow(pid: number, link: string): boolean | undefined | null {
   const own = holdsIn(`/proc/${pid}/fd`, link);
   if (own !== undefined || !firstThreadLeaves(pid)) return own;
   let read: boolean | undefined;
+  let hides = false;
   for (const tid of otherThreads(pid)) {
     const held = holdsIn(`/proc/${pid}/task/${tid}/fd`, link);
     if (held) return true;
     if (held === false) read = false;
+    else if (held === undefined && threadHides(pid, tid)) hides = true;
   }
-  return read;
+  return hides ? undefined : read;
 }
 
 /** The most a walk of /proc reads before it lets the event loop run, in milliseconds. Each read is a short system call,
@@ -478,12 +488,15 @@ async function holdersOf(
       if (!firstThreadLeaves(pid)) return void unreadable.push(pid);
     } else if (!threads) return;
     let read = held === false;
+    let hides = false;
     for (const tid of otherThreads(pid)) {
       const its = await holdsInSliced(`/proc/${pid}/task/${tid}/fd`, link, turn, () => holding(pid));
       if (its) return;
       if (its === false) read = true;
+      else if (its === undefined && threadHides(pid, tid)) hides = true;
     }
-    if (!read && !exited(pid)) unreadable.push(pid);
+    // A living thread that can't be read may hold the socket, whatever the others hold.
+    if (hides || (!read && !exited(pid))) unreadable.push(pid);
   };
   for (const pid of pids) {
     const due = turn();

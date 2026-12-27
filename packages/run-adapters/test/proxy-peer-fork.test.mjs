@@ -13,6 +13,7 @@ const UID = 1000;
 const PIN = { pid: 101, start: '100' };
 const CHILD = 102;
 const LEGACY_CHILD = 103;
+const THIRD = CHILD + 101;
 const LINK = 'socket:[92]';
 const connection = {
   socket: '91',
@@ -48,14 +49,18 @@ async function checked(t, scenario) {
   const restarted = () => scenario === 'restarted' || (scenario === 'restart-on-rescan' && scans > 1);
   // hidden: the pin and the child both hide their files (not dumpable). hidden-host: so do they, and the child is this
   // process's parent, the host.
-  const hidden = scenario === 'hidden' || scenario === 'hidden-host';
+  const hidden = ['hidden', 'hidden-host', 'hidden-thread', 'hidden-own-table'].includes(scenario);
+  // hides: beside a second thread that holds nothing, a third one of the child can't be read. It lives on, but in
+  // 'ending-first-two', where it is on its way out. In 'hidden-thread' the pin hides its files and the child's first thread
+  // has ended; in 'hidden-own-table' the pin hides its files and the child's own table reads, without the socket.
+  const hides = ['ending-hides', 'ending-first-two', 'hidden-thread', 'hidden-own-table'].includes(scenario);
   // ending: the walk reads the child holding the socket, still the pin's program; by the next look it runs another one and
   // its files can't be read. In 'ending' it is on its way out: its state is not yet a zombie's, its flags say it exits. In
   // 'ending-thread' another thread of it lives on and holds the socket; in 'ending-first' that one holds nothing; in
   // 'ending-together' it is on its way out too. In 'hiding' it lives on and hides its files. In 'ending-unrelated' it is
   // on its way out and no child of the pin. In 'ending-kept' its copy of the socket was not close-on-exec.
-  const ending = ['ending', 'ending-kept', 'ending-thread', 'ending-first', 'ending-together', 'ending-unrelated', 'hiding'].includes(scenario);
-  const threaded = ['ending-thread', 'ending-first', 'ending-together'].includes(scenario);
+  const ending = ['ending', 'ending-kept', 'ending-thread', 'ending-first', 'ending-together', 'ending-unrelated', 'ending-hides', 'ending-first-two', 'hiding'].includes(scenario);
+  const threaded = hides || ['ending-thread', 'ending-first', 'ending-together'].includes(scenario);
   let walked = false;
   let left = false;
   function owns(pid) {
@@ -73,16 +78,16 @@ async function checked(t, scenario) {
     if (path === '/proc/self/net/tcp6') return 'header\n';
     const [, , pid, entry, tid] = path.split('/');
     const child = Number(pid) === CHILD;
-    // The child's second thread, on its way out only in 'ending-together'.
-    if (entry === 'task') return `${tid} (fixture (cli)) S ${Array(5).fill('0').join(' ')} ${scenario === 'ending-together' ? 0x4 : 0} ${Array(40).fill('0').join(' ')}\n`;
+    // The child's other threads: the second one on its way out only in 'ending-together', the third in 'ending-first-two'.
+    if (entry === 'task') return `${tid} (fixture (cli)) S ${Array(5).fill('0').join(' ')} ${scenario === (Number(tid) === THIRD ? 'ending-first-two' : 'ending-together') ? 0x4 : 0} ${Array(40).fill('0').join(' ')}\n`;
     if (entry === 'stat') {
       const fields = Array(50).fill('0');
       fields[0] = 'S';
       fields[1] = scenario === 'hidden-host' && Number(pid) === process.pid ? CHILD
         : Number(pid) !== PIN.pid && !['unrelated', 'ending-unrelated'].includes(scenario) ? PIN.pid : 1;
       fields[19] = child ? 200 : PIN.start;
-      fields[9 - 3] = child && left && scenario !== 'hiding' ? String(0x400000 | 0x4) : String(0x400000);
-      fields[20 - 3] = child && threaded ? '2' : '1';
+      fields[9 - 3] = child && (left || scenario === 'hidden-thread') && scenario !== 'hiding' ? String(0x400000 | 0x4) : String(0x400000);
+      fields[20 - 3] = child && threaded ? (hides ? '3' : '2') : '1';
       for (const field of [26, 27, 28, 48, 49, 50, 51]) {
         fields[field - 3] = child && scenario === 'unreadable-layout' ? '0' : 10000 + field;
       }
@@ -120,9 +125,10 @@ async function checked(t, scenario) {
   intercept(fsp, 'readdir', async (path) => (path === '/proc' ? listed() : missing()));
   intercept(fs, 'readdirSync', (path) => {
     if (path === '/proc') return listed();
-    if (path === `/proc/${CHILD}/task` && threaded) return [String(CHILD), String(CHILD + 100)];
-    if (path.startsWith(`/proc/${CHILD}/task/`)) return scenario === 'ending-thread' ? ['8'] : scenario === 'ending-first' ? [] : missing('EACCES');
+    if (path === `/proc/${CHILD}/task` && threaded) return [String(CHILD), String(CHILD + 100), ...(hides ? [String(THIRD)] : [])];
+    if (path.startsWith(`/proc/${CHILD}/task/`)) return scenario === 'ending-thread' ? ['8'] : scenario === 'ending-first' || (hides && !path.startsWith(`/proc/${CHILD}/task/${THIRD}/`)) ? [] : missing('EACCES');
     if (path.endsWith('/fd')) {
+      if (scenario === 'hidden-own-table' && path === `/proc/${CHILD}/fd`) return [];
       if (hidden || (left && scans === 1 && path === `/proc/${CHILD}/fd`)) return missing('EACCES');
       return owns(Number(path.split('/')[2])) ? ['8'] : [];
     }
@@ -218,7 +224,8 @@ test("a child in the middle of its exec whose copy of the socket is not close-on
   }]);
 });
 
-for (const [scenario, what] of [['ending', ''], ['ending-together', ', every thread of it'], ['ending-first', ', its first thread first']]) {
+for (const [scenario, what] of [['ending', ''], ['ending-together', ', every thread of it'], ['ending-first', ', its first thread first'],
+  ['ending-first-two', ', its first thread first and another with it']]) {
   test(`a request can settle while a child that ran its program ends${what}`, async (t) => {
     const verdict = await checked(t, scenario);
     assert.deepEqual([verdict.ok, verdict.step, verdict.rescans, verdict.holders], [true, 'pinned', 1, [PIN]]);
@@ -226,7 +233,7 @@ for (const [scenario, what] of [['ending', ''], ['ending-together', ', every thr
 }
 
 for (const [scenario, what] of [['hiding', 'lives on and hides its files'], ['ending-thread', 'ends its first thread while another lives on with the socket'],
-  ['ending-kept', 'kept the socket ends']]) {
+  ['ending-hides', 'ends its first thread while another lives on and hides its files'], ['ending-kept', 'kept the socket ends']]) {
   test(`a child that runs another program and ${what} is refused at once`, async (t) => {
     const verdict = await checked(t, scenario);
     assert.deepEqual([verdict.ok, verdict.step, verdict.rescans], [false, 'pid-chain', undefined]);
@@ -252,6 +259,13 @@ test('a process that hides its files and is neither a pin nor the host is unknow
   // This process, then each parent up to PID 1, each by its pid and start time.
   assert.deepEqual(verdict.host, [{ pid: process.pid, start: PIN.start }, { pid: PIN.pid, start: PIN.start }, { pid: 1, start: PIN.start }]);
 });
+
+for (const [scenario, what] of [['hidden-thread', 'whose first thread has ended'], ['hidden-own-table', 'whose own table reads']]) {
+  test(`a process ${what} and of which a living thread hides its files is unknown as well`, async (t) => {
+    const verdict = await checked(t, scenario);
+    assert.deepEqual([verdict.ok, verdict.step, verdict.unknown], [false, 'unreadable-unknown-pid', [{ pid: CHILD, start: '200' }]]);
+  });
+}
 
 test('the host hides its files: the pin that hides its own is admitted, and no host is named', async (t) => {
   const verdict = await checked(t, 'hidden-host');
