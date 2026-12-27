@@ -107,9 +107,9 @@ const fromRunner = (submission: string | undefined): boolean => submission !== u
 
 /** A message of the runner's (a recovery's "Continue.", its nudge, a background process's end) or words of the harness's own
  *  (AttachTap.said) as a client is shown it: a notice from agentrun, never a prompt the person typed. */
-function notice(uuid: unknown, content: unknown, sessionId: unknown): Frame {
+function notice(uuid: unknown, content: unknown, sessionId: unknown, level: 'info' | 'notice' = 'info'): Frame {
   const text = typeof content === 'string' ? content : Array.isArray(content) ? content.map((block) => ((block as { type?: unknown; text?: unknown })?.type === 'text' ? String((block as { text?: unknown }).text) : '')).join('\n') : '';
-  return { type: 'system', subtype: 'informational', level: 'info', content: text, uuid, session_id: sessionId };
+  return { type: 'system', subtype: 'informational', level, content: text, uuid, session_id: sessionId };
 }
 
 /** A user message's id on the wire: its submission's id when that is a client's (a UUID, as a TUI makes), so the TUI
@@ -320,7 +320,7 @@ export class ClaudeAttachHub implements AttachTap {
   }
 
   said(words: string): void {
-    const message = notice(randomUUID(), words, this.sessionId);
+    const message = notice(randomUUID(), words, this.sessionId, 'notice');
     for (const kept of this.joining.values()) kept.push({ message });
     for (const client of this.live) this.deliver(client, { message });
   }
