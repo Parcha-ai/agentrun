@@ -90,6 +90,8 @@ that. Runs that must be kept from each other even then need servers and stores o
 1. Keep per-run users on: leave `AGENTRUN_RUN_USER` unset, and let the platform keep the image's file capabilities
    (no `no-new-privileges`, Kubernetes `allowPrivilegeEscalation` not false). The runner refuses to claim, in words,
    when it cannot switch users.
+   With `AGENTRUN_RUN_USER=same`, Grok Build and OpenCode are not offered in the image: both need a user of their own for
+   each run.
 2. Hold at most the helper's 256 slots: `AGENTRUN_MAX_RUNS` ≤ 256 (minus `AGENTRUN_RUN_SLOT_FIRST`).
 3. Set `AGENTRUN_PRIVATE_HOSTS=none` on the server and on every runner. Each process reads its own environment.
 4. Leave `AGENTRUN_MCP_ALLOW_LOOPBACK` and `AGENTRUN_WEBHOOK_PRIVATE_TARGETS` unset.

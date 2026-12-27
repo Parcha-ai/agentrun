@@ -672,6 +672,9 @@ export interface Learning {
   /** The id of the agent's newest save of any kind (a purge's host save included), undefined before its first: in one
    *  read, none of its items, so a read keyed on the newest save (learning-routes.ts statusesOf) is checked cheaply. */
   newestSave(agentId: string): Promise<string | undefined>;
+  /** The first of the saves `readAt` (version ids) a run's purge came after, undefined when none: what `save` answers
+   *  `purged` for a write read at them, asked with nothing written. A save the learning does not hold is none. */
+  purgedSince(agentId: string, readAt: readonly string[]): Promise<string | undefined>;
   /** The agent's learning as save `id` (a version id) left it, read now: a purged run's rows are gone from every
    *  version. Undefined when the agent's learning holds no such save (a reset removed it, or it never was). */
   itemsAt(agentId: string, id: string): Promise<LearningAt | undefined>;
@@ -1185,7 +1188,7 @@ export type FiringChange =
   | { readonly status?: undefined; readonly retryAt?: number | null; readonly waitsOn?: string | null; readonly reason?: string | null; readonly attempts?: number; readonly error?: { code: string; message: string } }
   | { readonly status?: undefined; readonly notified: true }
   | ({ readonly status: "sent"; readonly reason?: string | null } & (
-    | { readonly runId: string; readonly startBy?: number; readonly startByWas?: undefined; readonly holdsAt?: undefined }
+    | { readonly runId: string; readonly startBy?: number; /** Its payload stays too, for a wake its host may never deliver. */ readonly keepsPayload?: true; readonly startByWas?: undefined; readonly holdsAt?: undefined }
     | { readonly runId?: undefined; readonly startBy: number; readonly startByWas?: undefined; readonly holdsAt?: undefined }
     | { readonly runId?: undefined; readonly startBy: number; readonly startByWas: number; readonly holdsAt?: number }
   ))
@@ -1402,6 +1405,16 @@ export interface Triggers {
   /** Every due firing, and every failed one whose trigger.failed is not marked queued, oldest first; with `triggerId`,
    *  that trigger's. */
   pending(triggerId?: string): Promise<FiringRow[]>;
+  /** The firings of runs' own wakes (of run `runId`, when given) a launch hook's host took and has not delivered, its window
+   *  open or past, the soonest to close first. */
+  wakesAtHost(runId?: string): Promise<FiringRow[]>;
+  /** Those whose window ended before `now`, due again under their own key, in one write: their host is asked again, and may
+   *  still deliver them. */
+  wakesBack(now: number): Promise<void>;
+  /** Firing `key` of a wake, due or at its host, ended in `reason`'s words, and fired again as `next.key` in the same write,
+   *  for the same time and with what it carried, tried from `next.retryAt` on. False, nothing written, once it was delivered
+   *  or is over. */
+  fireAgain(triggerId: string, key: string, reason: string, next: { readonly key: string; readonly retryAt: number }): Promise<boolean>;
   /** A message_run firing's message queued for run `runId` as a command row (its body's origin names the trigger), with
    *  the firing marked sent and the trigger's streak reset, in one transaction; unless the run already holds `bound.max`
    *  untaken command rows from this trigger, read in that same transaction: then the firing is skipped with
@@ -1548,8 +1561,8 @@ export interface Runs {
   /** Writes `census` as run `runId`'s launch census in the place of a marker an end wrote (run-census.ts CensusMarker),
    *  in one statement: only while the launch's census is still exactly `over.json` and it holds no sealed secrets.
    *  "written"; "waiting" when nothing was written and the launch still holds `over.sealed` (the end that writes the
-   *  marker has not landed yet); "moved" otherwise (a message sealed secrets again, a later end or another count wrote
-   *  the census, the run is gone): a count made for one marker never replaces another census. */
+   *  marker has not landed yet), or that end landed as this looked, so another try writes; "moved" otherwise (a message
+   *  sealed secrets again, a later end or another count wrote the census, the run is gone): a count made for one marker never replaces another census. */
   recensus(runId: string, census: string, over: { readonly json: string; readonly sealed?: Uint8Array }): Promise<"written" | "waiting" | "moved">;
   /** The learning deadlines (ms) of those of `runIds` that are learning children (a check's replay run, an audit's shadow
    *  run): its launch's replay or audit `deadline_at` (run-launch.ts Replay.deadlineAt). One read for every id, projecting
@@ -2142,6 +2155,8 @@ export interface ComputerIntervalRow {
   readonly endedAt: number | null;
   /** How much of its time a claim of its run booked on the run's ledger (compute-cost.ts), in ms; 0 for none. */
   readonly bookedMs: number;
+  /** When a claim's connection to it first stood; null while none has. Absent on a row of a build that did not keep it. */
+  readonly connectedAt?: number | null;
 }
 
 /** Each computer a run made, from its create to its proven delete: how long it lived for its run, and one left running
@@ -2151,7 +2166,10 @@ export interface ComputerIntervals {
   custody?(claim: Claim, provider: string, providerId: string, from: number, to?: number, prices?: readonly OwedPrice[]): Promise<boolean | void>;
   /** The computer's row, made: a second call for the same provider and id changes nothing (a retried create answers the
    *  computer it made). */
-  opened(row: Omit<ComputerIntervalRow, "kept" | "endedAt" | "bookedMs">): Promise<void>;
+  opened(row: Omit<ComputerIntervalRow, "kept" | "endedAt" | "bookedMs" | "connectedAt">): Promise<void>;
+  /** A claim's connection to the computer stood at `at`: written only while none is, so a later one never moves it. A
+   *  computer with no row, or with one of a build that did not keep it, is left as it is. */
+  connected?(provider: string, providerId: string, at: number): Promise<void>;
   /** The computer was kept past its claim (the run's park). */
   kept(provider: string, providerId: string): Promise<void>;
   /** The provider's delete of the computer answered ok: its end, `at` (a lost one's last answer where that is what its

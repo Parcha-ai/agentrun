@@ -1435,6 +1435,7 @@ __all__ = [
     "RunSummarySdkUsage",
     "RunSummaryTrigger",
     "RunSummaryWake",
+    "RunSummaryWakeMissed",
     "RunSummaryWorkflow",
     "RunSummaryWorkflowCallsItem",
     "RunToolQuotasItem",
@@ -1442,6 +1443,7 @@ __all__ = [
     "RunTrigger",
     "RunWaiting",
     "RunWake",
+    "RunWakeMissed",
     "RunWebRanking",
     "RunWorkflow",
     "RunWorkflowCallsItem",
@@ -4005,6 +4007,7 @@ class _RunSummaryRequired(TypedDict):
 class RunSummary(_RunSummaryRequired, total=False):
     idle_paused: Literal[True]
     wake: RunSummaryWake
+    wake_missed: RunSummaryWakeMissed
     computer: RunSummaryComputer
     sdk: RunSummarySdk | RunSummarySdk2
     cli_learning: RunSummaryCliLearning
@@ -4117,6 +4120,11 @@ class RunSummaryWake(TypedDict):
     trigger_id: str
     why: str
     at: str | None
+
+
+class RunSummaryWakeMissed(TypedDict):
+    at: str
+    reason: str
 
 
 class _RunSummaryComputerRequired(TypedDict):
@@ -8003,6 +8011,7 @@ class Run(_RunRequired, total=False):
     raises: Literal["never"]
     idle_paused: Literal[True]
     wake: RunWake
+    wake_missed: RunWakeMissed
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
     after_message_id: str | None
@@ -8257,6 +8266,11 @@ class RunWake(TypedDict):
     trigger_id: str
     why: str
     at: str | None
+
+
+class RunWakeMissed(TypedDict):
+    at: str
+    reason: str
 
 
 RunWaiting = TypedDict("RunWaiting", {"for": "Literal[\"runner\"]", "ahead": "int", "message": "str"})
@@ -11613,7 +11627,7 @@ class GetRunUsageResponseBrowserSends(TypedDict):
     refused: int
 
 
-class GetRunUsageResponseComputerIntervalsItem(TypedDict):
+class _GetRunUsageResponseComputerIntervalsItemRequired(TypedDict):
     provider: str
     provider_id: str
     kind: str | None
@@ -11627,6 +11641,10 @@ class GetRunUsageResponseComputerIntervalsItem(TypedDict):
     booked_seconds: float
     attempt: int | None
     billable: bool
+
+
+class GetRunUsageResponseComputerIntervalsItem(_GetRunUsageResponseComputerIntervalsItemRequired, total=False):
+    connected_at: str | None
 
 
 class GetRunUsageResponseComputerIntervalsItemGpu(TypedDict):

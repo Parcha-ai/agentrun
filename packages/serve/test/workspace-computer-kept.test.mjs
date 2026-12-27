@@ -3206,7 +3206,7 @@ const intervalsOf = (one) => one.store.computerIntervals.forRun("run-1");
 test("a run's desktop has an interval: opened at its create by the provider's id, the create's asks null where it asked none; kept at the park; ended when the keep's end deletes it", async () => {
   const one = await server();
   const first = await one.claim(3);
-  const opened = { runId: "run-1", provider: "e2b", providerId: "c1", kind: "desktop", gpuType: null, gpuCount: null, cpus: null, memoryMb: null, diskGb: null, startedAt: T0 };
+  const opened = { runId: "run-1", provider: "e2b", providerId: "c1", kind: "desktop", gpuType: null, gpuCount: null, cpus: null, memoryMb: null, diskGb: null, startedAt: T0, connectedAt: T0 };
   assert.deepEqual(await intervalsOf(one), [{ ...opened, kept: false, endedAt: null, bookedMs: 0 }]);
   one.clock.now = T0 + 30_000;
   assert.equal(await first.park(), true);
@@ -3221,7 +3221,7 @@ test("a run's sandbox released at its end is ended at that moment; a release who
   const first = await one.claim(3, { spec: () => ({ ...SPEC(), cpus: 2, memoryMb: 4096 }) });
   one.clock.now = T0 + 90_000;
   await first.release();
-  assert.deepEqual(await intervalsOf(one), [{ runId: "run-1", provider: "docker", providerId: "c1", kind: "sandbox", gpuType: null, gpuCount: null, cpus: 2, memoryMb: 4096, diskGb: null, startedAt: T0, kept: false, endedAt: T0 + 90_000, bookedMs: 0 }]);
+  assert.deepEqual(await intervalsOf(one), [{ runId: "run-1", provider: "docker", providerId: "c1", kind: "sandbox", gpuType: null, gpuCount: null, cpus: 2, memoryMb: 4096, diskGb: null, startedAt: T0, connectedAt: T0, kept: false, endedAt: T0 + 90_000, bookedMs: 0 }]);
 
   const two = await server(SANDBOX);
   const held = await two.claim(3);
@@ -3269,7 +3269,7 @@ test("an interval that can't be written never fails the claim: it is said on the
   const held = await one.claim(3, { log: (line) => void said.push(line) });
   assert.equal(held.computer.kind, "desktop");
   assert.equal(await held.park(), true, "its park keeps it as before");
-  assert.deepEqual(said.filter(notStep), ["the computer interval of e2b c1 (run run-1) was not written: the store is down", "the computer interval of e2b c1 was not written: the store is down"]);
+  assert.deepEqual(said.filter(notStep), ["the computer interval of e2b c1 (run run-1) was not written: the store is down", "the computer interval of e2b c1's first connection was not written: the store is down", "the computer interval of e2b c1 was not written: the store is down"]);
 });
 
 // A computer's time on the run's ledger (compute-cost.ts), priced by the operator's per-resource settings: its first

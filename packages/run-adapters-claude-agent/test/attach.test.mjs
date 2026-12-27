@@ -45,6 +45,24 @@ function door({ refuse } = {}) {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const hubOn = (source = {}) => new ClaudeAttachHub({ history: async () => ({ lines: TRANSCRIPT, submissionOf: () => undefined }), open: () => false, used: () => false, ...source });
 
+test('every joined client gets harness words at notice level and runner messages at info', async () => {
+  const hub = hubOn();
+  const live = client();
+  const joining = client();
+  hub.join(live, door());
+  await tick();
+  hub.join(joining, door());
+  hub.message({ type: 'user', message: { role: 'user', content: 'Continue.' }, uuid: 'u1', session_id: 's' }, 'agentrun:continue');
+  hub.said('Conversation summarised.');
+  await tick();
+  for (const { frames } of [live, joining]) {
+    assert.deepEqual(frames.slice(1).map(({ message: m }) => [m.type, m.subtype, m.level, m.content]), [
+      ['system', 'informational', 'info', 'Continue.'],
+      ['system', 'informational', 'notice', 'Conversation summarised.'],
+    ]);
+  }
+});
+
 test('a client that joins is sent the turn as the SDK\'s messages, read from the transcript: no attachment, queue or cost line', async () => {
   const hub = hubOn();
   const one = client();

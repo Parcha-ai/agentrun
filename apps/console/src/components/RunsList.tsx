@@ -7,7 +7,7 @@ import { RunKind } from "@/components/RunKind";
 import { ScheduleChip } from "@/components/ScheduleChip";
 import { ListSkeleton } from "@/components/Skeleton";
 import { StatusBadge } from "@/components/StatusBadge";
-import { sleepWords, wakeOf } from "@/lib/wake";
+import { missedWakeOf, missedWords, sleepWords, wakeOf } from "@/lib/wake";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Banner } from "@/components/ui/banner";
 import type { RunsFilter } from "@/lib/client";
@@ -109,6 +109,7 @@ function RunsTable({ runs, agentName, onOpen }: { runs: Run[]; agentName: (id: s
               </button>
               {r.status === "completed" && r.review && <span className="mt-1 block text-small text-warning-text">{r.review.reason}</span>}
               {wakeOf(r) && <span className="mt-1 line-clamp-2 break-words text-small text-muted-foreground">{sleepWords(wakeOf(r)!)}</span>}
+              {missedWakeOf(r) && <span className="mt-1 line-clamp-2 break-words text-small text-warning-text">{missedWords(missedWakeOf(r)!)}</span>}
               {r.trigger && <span className="mt-1 flex"><ScheduleChip run={r} /></span>}
               <span className="mt-1 block font-mono text-label text-muted-foreground md:hidden">{agentName(r.agent_id)} · {when(r.created_at)}</span>
             </td>

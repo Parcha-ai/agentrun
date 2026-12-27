@@ -3224,6 +3224,19 @@ test("a pane keeps the raised cap and the ceiling when a new claim restores the 
   assert.equal(view.cost.cap_usd, 3);
 });
 
+test("a raise that reaches a terminal as it opens is taken by that opening, once, and its first request has the new cap", { timeout: 120_000 }, async (t) => {
+  const { server, requests, entries } = await paneRun(t, { idleMs: 1_500, launched: { max_cost_usd: 0.000001 } });
+  const parked = () => until(async () => { const row = await server.runs.get(RUN); return row.state === "parked" && row.runner === null; }, "the pane parked");
+  await parked();
+  const { epoch } = await server.runs.get(RUN);
+  const sent = await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 1 } });
+  await until(async () => (await server.commands(RUN, 0)).find((row) => row.id === sent.id).takenAt, "the raise taken");
+  assert.equal((await server.runs.get(RUN)).epoch, epoch + 1, "by the opening it caused");
+  await until(() => requests.length === 1, "its first request fits the new cap");
+  await parked();
+  assert.deepEqual((await entries()).filter((e) => e.kind === KINDS.raise).map((e) => [e.data.capUsd, e.data.takes]), [[1, [sent.id]]], "counted once");
+});
+
 test("a pane's model request its client stopped part way (the CLI gone mid-answer) is booked at a figure, at most its hold, never an unknown that would refuse every later request of a capped pane", { timeout: 120_000 }, async (t) => {
   // The model starts its answer and never ends it: the request is in flight until the CLI goes.
   const answer = (res) => {

@@ -25,3 +25,10 @@ export function foldCapRaiseState(entries: readonly Pick<EntryRecord, "id" | "ki
   }
   return { budget, lastRaise };
 }
+
+/** The pause the run's last raise answered, while the run has not ended since: its follow-up is the run's next turn. */
+export function answeredPauseOf(entries: readonly Pick<EntryRecord, "id" | "kind" | "data">[]): string | undefined {
+  const { budget, lastRaise } = foldCapRaiseState(entries);
+  if (budget || entries.findLastIndex((entry) => entry.kind === KINDS.end) > entries.findLastIndex((entry) => entry.kind === KINDS.raise)) return undefined;
+  return lastRaise?.pause;
+}
