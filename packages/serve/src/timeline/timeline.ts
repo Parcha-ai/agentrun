@@ -75,7 +75,10 @@ export type TimelineEvent = {
   refused?: true;
   /** `true` on the `tool_result` row of a call that was cut off before it ended: by a stop or a cancel of the run, or
    *  because the process running it ended. It may have done none or part of its work, and it did not fail by itself, though
-   *  `tool_status` stays `failed` (null on one the run's end closed). Never on a call that ended with an error of its own. */
+   *  `tool_status` stays `failed` (null on one the run's end closed). Never on a call that ended with an error of its own.
+   *  Also `true` on a `final_answer` row whose turn ended `interrupted` (stopped while the model was writing, read from
+   *  `agentrun.turn.end` or `adapter.turn_end`, never from text appearance), never on a completed turn, a host refusal
+   *  (`stop`), or a turn cut at the model's output limit (`result.cut`). */
   interrupted?: true;
   /** On the usage row, the run's cost. On a paid tool's charge row (a `phase` naming the tool), that charge alone. On a
    *  browser call's `tool_use` row, every browser charge booked under that call (BROWSER_CHARGE): its session's time
@@ -335,6 +338,11 @@ export const RUN_RESUMED = "agentrun.run_resumed";
  *  `{ key, status, ... }`. No row. The turn is over, so the next message is the person's next one, never a steer, even
  *  when the turn's last entry was a tool's result (a stop that came after it, before the next model request). */
 export const TURN_END = "adapter.turn_end";
+/** The end of a turn on a loop-recorded harness (codex, claude-agent, ACP harnesses, opencode, and module harnesses;
+ *  runner/journal-kinds.ts KINDS.turnEnd): `{ status, stop, cut?, ... }`. No row of its own; marks the open turn's
+ *  partial `final_answer` row `interrupted: true` when `status === "interrupted"` with no host refusal (`stop`) and no
+ *  output-limit cut (`cut: "length"`). */
+export const LOOP_TURN_END = "agentrun.turn.end";
 
 /** Requests a run's booking holds beside its entries (a pi run's side requests, which no answer of pi's carries: a learned
  *  workflow's nodes, a request on another model): how many, and their cost's parts as the kernel's CostParts counts them
@@ -1004,6 +1012,10 @@ function createProjector(options: TimelineOptions) {
   // its own, which its host never sees as a call); a person's message settles it. A later answer of the same turn, an
   // empty one too, takes its place, so the earlier one is a text_block then.
   const provisional = new Map<number, TimelineEvent>();
+  // Per conversation, the open turn's latest final_answer row and whether the model's output limit cut it: cleared when
+  // the turn continues, ends (LOOP_TURN_END / TURN_END), or the next user/origin input starts, so only a partial answer
+  // kept on an interrupted turn is marked `interrupted: true`.
+  const turnAnswer = new Map<number, { row: TimelineEvent; cut: boolean }>();
   /** Which user entries the server wrote (origin.ts): each shows as the server's, never as the person's. */
   const origins = originMatcher();
 
@@ -1311,6 +1323,7 @@ function createProjector(options: TimelineOptions) {
           settled.kind = "text_block";
           touch(settled);
           provisional.delete(conv);
+          turnAnswer.delete(conv);
         }
         const first = (type: string) => blocks.findIndex((block) => block.type === type);
         const thinking = scrubUrls(redactText(textOf(message, "thinking", "thinking")));
@@ -1332,6 +1345,7 @@ function createProjector(options: TimelineOptions) {
               touch(earlier);
             }
             provisional.set(conv, row);
+            turnAnswer.set(conv, { row, cut: message.stopReason === "length" });
           }
         }
         // A reply that stopped at the output its request's cap limited it to says so, with the numbers.
@@ -1522,6 +1536,7 @@ function createProjector(options: TimelineOptions) {
         touch(earlier);
       }
       provisional.delete(conv);
+      turnAnswer.delete(conv);
     } else if (message?.role === "user" && (entry.kind === "pi.user" || !entry.kind.startsWith("pi."))) {
       const author = str(obj(entry.data)?.author);
       const steer = previous.get(conv) === "pi.tool-result" && !ended.get(conv) && !cutTurns.has(conv);
@@ -1530,12 +1545,23 @@ function createProjector(options: TimelineOptions) {
       const text = redactText(textOf(message));
       add(make("user_message", conv, base, { summary: `${author ?? "You"}${steer ? " (steer)" : ""}: ${firstLine(text)}`, text: shownMessage(text, caps.text) }));
       provisional.delete(conv);
+      turnAnswer.delete(conv);
     }
     if (entry.spawns === undefined && ["pi.user", "pi.assistant", "pi.tool-result"].includes(entry.kind)) previous.set(conv, entry.kind);
     // A model request an abort cut after the round: its end mark is written only for an aborted request (not a withdrawn
     // one, nor a compaction's). The turn it would have gone on with is over.
     else if (entry.kind === REQUEST_ENDED && !unsent(entry) && !isCompaction(entry)) cutTurns.add(conv);
-    else if (entry.kind === TURN_END) ended.set(conv, true);
+    else if (entry.kind === LOOP_TURN_END || entry.kind === TURN_END) {
+      const data = obj(entry.data);
+      const answer = turnAnswer.get(conv);
+      if (answer && !answer.cut && data?.status === "interrupted" && !data.stop && data.cut !== "length") {
+        answer.row.interrupted = true;
+        touch(answer.row);
+        provisional.delete(conv);
+      }
+      turnAnswer.delete(conv);
+      if (entry.kind === TURN_END) ended.set(conv, true);
+    }
     return out;
   }
 
