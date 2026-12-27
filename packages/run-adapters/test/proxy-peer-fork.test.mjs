@@ -43,12 +43,19 @@ async function checked(t, scenario) {
   // copy is not close-on-exec either, so the child's survives its exec.
   const clearing = () => (scenario === 'clearing' || scenario === 'clearing-kept') && scans === 1;
   const inExec = () => (scenario === 'exec-window' && scans === 2) || clearing();
-  const released = () => (closeAfterLink && closed) || ((scenario === 'release' || mixed || scenario === 'clearing') && scans > 1) || (scenario === 'exec-window' && scans > 2);
-  const changed = () => closeAfterLink || scenario === 'changed' || inExec() || released();
+  const released = () => (closeAfterLink && closed) || ((scenario === 'release' || mixed || scenario === 'clearing') && scans > 1) || (scenario === 'exec-window' && scans > 2) || (ending && scans > 1);
+  const changed = () => closeAfterLink || scenario === 'changed' || inExec() || released() || left;
   const restarted = () => scenario === 'restarted' || (scenario === 'restart-on-rescan' && scans > 1);
   // hidden: the pin and the child both hide their files (not dumpable). hidden-host: so do they, and the child is this
   // process's parent, the host.
   const hidden = scenario === 'hidden' || scenario === 'hidden-host';
+  // ending: the walk reads the child holding the socket, still the pin's program; by the next look it runs another one and
+  // its files can't be read. In 'ending' it is on its way out: its state is not yet a zombie's, its flags say it exits. In
+  // 'ending-thread' another thread of it lives on. In 'hiding' it lives on and hides its files. In 'ending-unrelated' it is
+  // on its way out and no child of the pin. In 'ending-kept' its copy of the socket was not close-on-exec.
+  const ending = ['ending', 'ending-kept', 'ending-thread', 'ending-unrelated', 'hiding'].includes(scenario);
+  let walked = false;
+  let left = false;
   function owns(pid) {
     if (pid === PIN.pid) return true;
     if (pid === LEGACY_CHILD) return mixed && scans <= 6;
@@ -68,8 +75,10 @@ async function checked(t, scenario) {
       const fields = Array(50).fill('0');
       fields[0] = 'S';
       fields[1] = scenario === 'hidden-host' && Number(pid) === process.pid ? CHILD
-        : Number(pid) !== PIN.pid && scenario !== 'unrelated' ? PIN.pid : 1;
+        : Number(pid) !== PIN.pid && !['unrelated', 'ending-unrelated'].includes(scenario) ? PIN.pid : 1;
       fields[19] = child ? 200 : PIN.start;
+      fields[9 - 3] = child && left && scenario !== 'hiding' ? String(0x400000 | 0x4) : String(0x400000);
+      fields[20 - 3] = child && scenario === 'ending-thread' ? '2' : '1';
       for (const field of [26, 27, 28, 48, 49, 50, 51]) {
         fields[field - 3] = child && scenario === 'unreadable-layout' ? '0' : 10000 + field;
       }
@@ -83,7 +92,7 @@ async function checked(t, scenario) {
       return scenario === 'restarted' && child ? 'fixture restarted\0' : 'fixture parent\0';
     }
     if (entry === 'fdinfo') {
-      const marked = child ? !clearing() : scenario !== 'clearing-kept';
+      const marked = child ? !clearing() && scenario !== 'ending-kept' : scenario !== 'clearing-kept';
       return marked ? 'flags:\t02000002\n' : 'flags:\t02\n';
     }
     return missing();
@@ -92,7 +101,11 @@ async function checked(t, scenario) {
     if (pid === CHILD && scenario === 'unreadable') return missing('EACCES');
     return pid === CHILD && changed() ? '/fixture/tool' : '/fixture/cli';
   }
-  intercept(fsp, 'readFile', async (path) => contents(path));
+  intercept(fsp, 'readFile', async (path) => {
+    // The first look at the child after the walk that read it.
+    if (ending && walked && path === `/proc/${CHILD}/stat`) left = true;
+    return contents(path);
+  });
   intercept(fs, 'readFileSync', contents);
   // The walk lists /proc off the event loop (fs/promises); either listing starts a scan.
   function listed() {
@@ -104,7 +117,7 @@ async function checked(t, scenario) {
   intercept(fs, 'readdirSync', (path) => {
     if (path === '/proc') return listed();
     if (path.endsWith('/fd')) {
-      if (hidden) return missing('EACCES');
+      if (hidden || (left && scans === 1 && path === `/proc/${CHILD}/fd`)) return missing('EACCES');
       return owns(Number(path.split('/')[2])) ? ['8'] : [];
     }
     return missing();
@@ -118,6 +131,7 @@ async function checked(t, scenario) {
         scheduled = true;
         queueMicrotask(() => { closed = true; });
       }
+      if (Number(pid) === CHILD) walked = true;
       return LINK;
     }
     return missing();
@@ -195,6 +209,25 @@ test("a child in the middle of its exec whose copy of the socket is not close-on
     pid: CHILD, start: '200', imageEqual: false, layoutReadable: true, layoutEqual: true,
     cmdlineBytes: 0, allCloseOnExec: false, pinCloseOnExec: false, userNs: true, kept: true,
   }]);
+});
+
+test('a request can settle while a child that ran its program ends', async (t) => {
+  const verdict = await checked(t, 'ending');
+  assert.deepEqual([verdict.ok, verdict.step, verdict.rescans, verdict.holders], [true, 'pinned', 1, [PIN]]);
+});
+
+for (const [scenario, what] of [['hiding', 'lives on and hides its files'], ['ending-thread', 'ends its first thread while another lives on'],
+  ['ending-kept', 'kept the socket ends']]) {
+  test(`a child that runs another program and ${what} is refused at once`, async (t) => {
+    const verdict = await checked(t, scenario);
+    assert.deepEqual([verdict.ok, verdict.step, verdict.rescans], [false, 'pid-chain', undefined]);
+    assert.deepEqual(verdict.childChecks?.map(({ pid, imageEqual }) => [pid, imageEqual]), [[CHILD, false]]);
+  });
+}
+
+test('a process that is no child of the pin is refused at once, on its way out as well', async (t) => {
+  const verdict = await checked(t, 'ending-unrelated');
+  assert.deepEqual([verdict.ok, verdict.step, verdict.rescans], [false, 'pid-chain', undefined]);
 });
 
 test('another child keeps its normal settle time after the first child lets go', async (t) => {
