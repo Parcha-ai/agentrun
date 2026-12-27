@@ -144,7 +144,7 @@ export const unbookedRefusal = (name: string): string => `${name} was not sent: 
  *  sent and settled there; none outside one. */
 export const ledgerOf = (call: string): Ledger => {
   const outer = ledgers.getStore();
-  return { call, ...(outer?.call === call && outer.execution !== undefined ? { execution: outer.execution } : {}), ...(outer?.paid ? { paid: outer.paid } : {}), ...(outer?.pause ? { pause: outer.pause } : {}), ...(outer?.raises ? { raises: outer.raises } : {}), ...(outer?.refused ? { refused: outer.refused } : {}) };
+  return { call, ...(outer?.execution !== undefined && outer.call === call ? { execution: outer.execution } : {}), ...(outer?.paid ? { paid: outer.paid } : {}), ...(outer?.pause ? { pause: outer.pause } : {}), ...(outer?.raises ? { raises: outer.raises } : {}), ...(outer?.refused ? { refused: outer.refused } : {}) };
 };
 
 /** `tool` with each call's paid requests booked under it: its execute runs with the call's ledger set. */
