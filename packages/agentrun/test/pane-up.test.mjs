@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { runLocal } from "../lib/cli.mjs";
-import { endRead, paneUp, refusedMessages } from "../lib/pane.mjs";
+import { ASKED_WAIT_MAX_MS, endRead, paneUp, recordPace, refusedMessages } from "../lib/pane.mjs";
 import { scratch } from "./support.mjs";
 
 const TOKEN = "pane-up-test-token-0123456789";
@@ -280,7 +280,8 @@ test("a wait for a session says once why the run's read says it waits, and goes 
  *  route opens once `up(reads)` says so, and counts its probes. */
 async function counted(t, { answer, up }) {
   const seen = { reads: [], probes: 0 };
-  const server = createServer((_req, res) => answer(seen.reads.push(Date.now()), res));
+  // Only those: a test machine may have a program that asks every open port for its first page.
+  const server = createServer((req, res) => (req.url === "/v2/runs/run-9" ? answer(seen.reads.push(Date.now()), res) : res.writeHead(404).end()));
   server.on("upgrade", (_req, socket) => {
     seen.probes += 1;
     socket.on("error", () => {}).end(up(seen.reads) ? "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" : "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
@@ -323,6 +324,30 @@ test("a wait whose run answers the same reads it 4 times at most in 30 seconds, 
   assert.equal(code, 0, said);
   assert.ok(seen.reads.length >= 3 && seen.reads.length <= 4, `${seen.reads.length} reads in 30 s`);
   assert.ok(seen.probes >= 60, `${seen.probes} probes in 30 s`);
+});
+
+test("a 429 that asks for a day: the run is read again after five minutes, while its terminal is not up yet and once it is open", { timeout: 30_000 }, async (t) => {
+  assert.equal(ASKED_WAIT_MAX_MS, 300_000);
+  // Before the terminal is up: the wait's clock is put forward to just before the five minutes, then past them.
+  let ahead = 0;
+  const real = Date.now;
+  t.mock.method(Date, "now", () => real() + ahead);
+  const { seen, base } = await counted(t, {
+    answer: (n, res) => (n === 1 ? (limited(res, { "retry-after": "86400" }), setTimeout(() => (ahead = 290_000), 500), setTimeout(() => (seen.early = seen.reads.length, ahead = 300_000), 1_500)) : starting(res)),
+    up: (reads) => reads.length > 1,
+  });
+  const { code, said } = await waited("pane-up-limited-a-day", base);
+  assert.equal(code, 0, said);
+  assert.equal(seen.early, 1, "not read again before the five minutes are over");
+  assert.equal(seen.reads.length, 2);
+  // Once it is open: its ticks go by the pace.
+  let clock = 0;
+  const pace = recordPace(() => clock);
+  await pace.read(async () => ({ refused: { status: 429, waitMs: 86_400_000 } }));
+  clock = 299_999;
+  assert.equal(pace.due(true), false);
+  clock = 300_000;
+  assert.equal(pace.due(), true);
 });
 
 test("a read of the run that never answers holds up no probe: the wait attaches when the route opens", { timeout: 30_000 }, async (t) => {

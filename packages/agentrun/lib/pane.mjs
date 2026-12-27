@@ -40,14 +40,17 @@ export const WATCH_READ_MS = 15_000;
 /** How much sooner than that a tick may still read: timers fire a little unevenly, and three ticks are to be enough. */
 const TICK_SLACK_MS = 100;
 
+/** The longest one refusal keeps a run's record unread. A server may ask for longer: it is then asked again each time, for
+ *  only that read may say that the run has ended. */
+export const ASKED_WAIT_MAX_MS = 300_000;
+
 /** When an open terminal's ticks read its run's record. `due(anyway)`: WATCH_READ_MS have passed since the last read (or
  *  `anyway`), and any wait a 429 asked for is over. `read(get)`: one read (`get()`, a `call`), counted, its 429 kept to.
- *  `hold(ms)`: no read for so long. `held()`: the ms left of that. */
-export function recordPace() {
+ *  `hold(ms)`: no read for so long, ASKED_WAIT_MAX_MS at most. `held()`: the ms left of that. `now`: its clock. */
+export function recordPace(now = () => performance.now()) {
   let readAt = -Infinity;
   let heldTill = -Infinity;
-  const now = () => performance.now();
-  const hold = (ms) => void (heldTill = Math.max(heldTill, now() + ms));
+  const hold = (ms) => void (heldTill = Math.max(heldTill, now() + Math.min(ms, ASKED_WAIT_MAX_MS)));
   return {
     hold,
     held: () => Math.max(0, heldTill - now()),
@@ -1092,10 +1095,11 @@ export async function paneUp({ cli, target, io, runId, path, name, label, flags 
         if (said !== "unreachable") say((said = "unreachable"));
         continue;
       }
-      // 429: nothing is wrong with the run. The next read waits as long as the server asks, else the usual pause.
+      // 429: nothing is wrong with the run. The next read waits as long as the server asks, up to ASKED_WAIT_MAX_MS, else
+      // the usual pause.
       if (read.refused?.status === 429) {
         const { waitMs } = read.refused;
-        nextAt = waitMs ? Math.max(readAt + READ_MS, Date.now() + waitMs) : readAt + SAME_READ_MS;
+        nextAt = waitMs ? Math.max(readAt + READ_MS, Date.now() + Math.min(waitMs, ASKED_WAIT_MAX_MS)) : readAt + SAME_READ_MS;
         pace?.hold(nextAt - Date.now());
         continue;
       }
