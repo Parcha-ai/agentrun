@@ -38,6 +38,12 @@ export function endedReason(state: FinalRunState): string {
   return `the run ${how} before this command was taken`;
 }
 
+/** Whether a person's stop is a run's newest word, of its commands oldest first: a stop refused by the stop, with no
+ *  message after it that still stands. The one test of it, the read's (store-view.ts) and the store's. */
+export function stopHolds(commands: readonly { readonly kind: string; readonly refused?: string | null }[]): boolean {
+  return commands.findLast((command) => command.kind === "stop" || (command.kind === "steer" && !command.refused))?.refused === endedReason("stopped");
+}
+
 /** Why a person's message is withdrawn by a stop given before its turn began (run-patch.ts refuseLeftovers): it did not run,
  *  and the person may send it again. */
 export const WITHDRAWN_BY_STOP = "the run was stopped before this message was taken, so it did not run: send it again";
@@ -1740,6 +1746,13 @@ export interface Runs {
    *  cancelled from then on and takes no message. Its cost and journal stay the stop's. True when this call ended it;
    *  false for any other run, nothing written. */
   cancelStopped(runId: string): Promise<boolean>;
+  /** A person's stop of a run that waits on its spent key. Its row is final, as a stopped run's is, so no stop command
+   *  reaches it: one is written here already refused by the stop, which the read takes as stopped (store-view.ts), so no
+   *  host hands it a key on its own. `body`: the command's. Whether the run waits on its key is judged here, on the run as it stands.
+   *  True when such a stop is on it, this call's or an earlier one's (nothing written again); false where the run is over
+   *  and waits on no key; undefined where it is under way again or has a message newer than `after` (its newest steer as
+   *  the caller read it), nothing written. */
+  stopKeyWait(runId: string, body: unknown, after: number): Promise<boolean | undefined>;
   /** Wakes a parked run: its wake_at set to now on the deadlines' clock, so a runner claims it at its next poll (the
    *  claimable rule's wake branch) and its loop reads what it waits on again. True when the run was parked; a run in any
    *  other state (or none) is left as it is, false. Its claim, if one holds it while it parks, is let go as before: the
@@ -3035,9 +3048,10 @@ export class RunKeyNeeded extends Error {
 }
 
 /** The run's `after_message_id`: the id of its newest message (its newest row that names one, a steer or the deny a
- *  message declined an approval with, and was not refused), and null while the start alone has opened its turns. */
+ *  message declined an approval with), and null while the start alone has opened its turns. A refused message does not
+ *  count, save one that lowered the run's cap (`cap_fence`): that cap stays, so what was written before it is still old. */
 export function lastMessageId(commands: readonly { readonly kind: string; readonly body: unknown; readonly refused?: string | null }[]): string | null {
-  const row = commands.findLast((command) => (command.kind === "steer" || command.kind === "deny") && !command.refused && typeof (command.body as { message_id?: unknown } | null)?.message_id === "string");
+  const row = commands.findLast((command) => (command.kind === "steer" || command.kind === "deny") && (!command.refused || (command.body as { cap_fence?: unknown } | null)?.cap_fence === true) && typeof (command.body as { message_id?: unknown } | null)?.message_id === "string");
   return (row?.body as { message_id: string } | undefined)?.message_id ?? null;
 }
 
