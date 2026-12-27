@@ -862,6 +862,9 @@ export interface ModelProxyHooks {
    *  proxy asks only for a paid request on the session's model whose policy can place one (`addNote`), with that request
    *  as its client sent it (NoteRequest: its input bound and output asks, measured before the note is placed). */
   note?(model: string, request?: NoteRequest): string | undefined;
+  /** The most output a recorded answer of the session's own was billed (ModelPort.outputMost), read for a request on
+   *  the session's model. */
+  outputMost?(model: string, of: { conversation?: string; thread?: string }): number | undefined;
   /** The note `note` gave back (ModelPort.noteReturned): the request that took it left before `beforeRequest`. */
   noteReturned?(note: string): void;
   /** Whether the host judges this session's requests against a spend cap, asked once per paid request. False: the proxy
@@ -2122,6 +2125,20 @@ function downstreamOf(res: ServerResponse, stallMs: number, onStall: (reason: Er
 type MeasureLog = NonNullable<ModelProxyOptions["log"]>;
 
 /** Read the body's limits before counting or taking a note. Undefined input means the cap has no worst-case bound. */
+/** What the session's records say its model writes at most (ModelProxyHooks.outputMost): a request's least output is
+ *  taken from it until this process has read more itself. Nothing where the host or the policy cannot say. */
+function recordedOutputMost(hooks: ModelProxyHooks, policy: ProviderPolicy, body: Record<string, unknown>, model: string, conversation: string | undefined, say: (message: string, extra?: Record<string, unknown>) => void): number | undefined {
+  if (!hooks.outputMost) return undefined;
+  try {
+    const thread = policy.conversationOf?.(body);
+    const most = hooks.outputMost(model, { ...(conversation === undefined ? {} : { conversation }), ...(typeof thread === "string" ? { thread } : {}) });
+    return typeof most === "number" && Number.isSafeInteger(most) && most > 0 ? most : undefined;
+  } catch (error) {
+    say(`model proxy (${policy.id}): the recorded answers could not be read; the request's least output is its effort's`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+    return undefined;
+  }
+}
+
 function initialMeasurement({ policy, body, sent, measuring, ownModel, reasoningMost, say }: {
   policy: ProviderPolicy;
   body: Record<string, unknown>;
@@ -2274,7 +2291,7 @@ type RequestBody = { readonly body: Record<string, unknown>; readonly sent: stri
 /** Prepare the note on the same bounds that admission reads. Keep the plain request for a ticket that drops the note. */
 function prepareNote({
   policy, hooks, asked, eligible, body, sent, measuring, byteBound, inputTokensMax, inputTokensCached,
-  inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, taken, say,
+  inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, recorded, taken, say,
 }: {
   policy: ProviderPolicy;
   hooks: ModelProxyHooks;
@@ -2289,6 +2306,8 @@ function prepareNote({
   inputTokensCachedUntil: number | undefined;
   outputTokensAsked: number | undefined;
   outputTokensLeast: number | undefined;
+  /** What the request's record would keep of its size and where it was asked (NoteRequest). */
+  recorded: Pick<NoteRequest, "inputSize" | "conversation" | "thread">;
   taken: { note?: string };
   say: MeasureLog;
 }) {
@@ -2298,6 +2317,7 @@ function prepareNote({
     ...(inputTokensCached === undefined ? {} : { inputTokensCached, ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }) }),
     ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }),
     ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }),
+    ...recorded,
   });
   if (!note) return undefined;
   // Until admission takes it, the request wrapper returns the note if the request leaves.
@@ -2630,7 +2650,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const measuring = hooks.measures?.() ?? true;
     /** Only the session's own model request reads and contributes its reasoning maximum. */
     const ownModel = asked === model && host === undefined;
-    const initial = initialMeasurement({ policy, body, sent, measuring, ownModel, reasoningMost: () => reasoningMost, say });
+    const recordedMost = ownModel && measuring ? recordedOutputMost(hooks, policy, body, asked, conversation, say) : undefined;
+    const initial = initialMeasurement({ policy, body, sent, measuring, ownModel, reasoningMost: () => (recordedMost === undefined ? reasoningMost : Math.max(recordedMost, reasoningMost ?? 0)), say });
     const { byteBound, outputTokensAsked, outputTokensLeast, effort, hiddenTokens, sentOf, feeUsd } = initial;
     let inputTokensMax = initial.inputTokensMax;
     /** What set the input bound: its bytes, the provider's count, the local count, or an earlier billed request. */
@@ -2765,6 +2786,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         policy, hooks, asked, eligible: !route.free && asked === model && host === undefined && answering,
         body, sent, measuring, byteBound, inputTokensMax, inputTokensCached, inputTokensCachedUntil,
         outputTokensAsked, outputTokensLeast, taken, say,
+        recorded: { ...(inputSize === undefined ? {} : { inputSize }), ...(conversation === undefined ? {} : { conversation }), ...(billedKey === asked ? {} : { thread: billedKey.slice(asked.length + 1) }) },
       });
       if (prepared) ({ body, sent, plainPair, inputTokensMax, inputTokensMaxWithoutNote } = prepared);
       // With a note, its size is the body's as sent; a local count grows by the bytes the note adds to the bound.

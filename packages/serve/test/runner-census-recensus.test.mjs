@@ -18,13 +18,14 @@ import { recensusMain } from "../dist/recensus-command.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { metricLine } from "../dist/runner/runner-metrics.js";
 import { sealRunLaunch } from "../dist/store/seal.js";
+import { writeRecensus } from "../dist/store/sqlite/run-launch.js";
 import { CENSUS_UNSCANNED } from "../dist/store/store.js";
 import { serverRunWorkspace } from "../dist/workspace/server-run-workspace.js";
 import { runKey } from "../dist/workspace/index.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { fauxLoops, STEADY_LEASE, sleep } from "./runner-support.mjs";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
-import { onPostgres } from "./store-target.mjs";
+import { onPostgres, raw } from "./store-target.mjs";
 
 const TOOL_KEY = "fake-recensus-tool-value-0123456789";
 const OTHER_KEY = "fake-recensus-other-value-9876543210";
@@ -300,6 +301,37 @@ test("the store writes a census over a marker only while the launch holds that e
   assert.equal(await store.runs.recensus("run-9", census, { json: marker, sealed }), "moved", "no such run");
   assert.equal((await store.runs.launchWithCensus("run-1")).census, null, "nothing written");
 });
+
+// On Postgres each of the store's two statements reads the newest commits, so an end can land between them. The write is
+// driven here over a connection that lands it exactly there, on either database.
+for (const [lands, first, then] of [
+  ["the marker", "waiting", "written"],
+  ["another census", "moved", "moved"],
+])
+  test(`an end that lands ${lands} between the store's two looks: the count's write is ${first}, and the next try ${then}`, async (t) => {
+    const { store, file } = await storeOn(t);
+    await agentWithRevision(store);
+    const sealKey = randomBytes(32);
+    const sealed = sealRunLaunch(sealKey, "run-1", { keys: { TOOL_KEY } });
+    await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: {}, sealed });
+    const marker = markerOver(null, [TOOL_KEY], sealKey);
+    const landed = lands === "the marker" ? marker : JSON.stringify({ v: 1, files: {}, partial: true });
+    const census = JSON.stringify({ v: 1, files: {} });
+    const db = await raw(file);
+    t.after(() => db.close());
+    let looks = 0;
+    const tx = {
+      get: async (sql, ...params) => {
+        const row = await db.get(sql, ...params);
+        if (++looks === 1) await db.run("UPDATE run_launch SET census = ?, sealed = NULL WHERE run_id = ?", landed, "run-1");
+        return row;
+      },
+    };
+    assert.equal(await writeRecensus(tx, "run-1", census, { json: marker, sealed }), first);
+    assert.equal(looks, 2, "the end landed between the two");
+    assert.equal(await store.runs.recensus("run-1", census, { json: marker, sealed }), then);
+    assert.equal((await store.runs.launchWithCensus("run-1")).census, then === "written" ? census : landed);
+  });
 
 test("markerOver keeps the last census and every value no census counted since; a bare marker keeps nothing to recover", () => {
   const sealKey = randomBytes(32);

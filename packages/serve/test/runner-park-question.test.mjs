@@ -108,9 +108,9 @@ for (const state of ["open_turn", "idle", "timeout"]) {
     });
     const stopped = Promise.withResolvers();
     const turn = Promise.withResolvers();
-    // No message is on its way: the run's record ends on the question.
+    // No message is on its way: the run's record ends on the question, and nothing of its round is open.
     const { cutAtQuestion } = createPersonWait({
-      get askCut() { return askCut; }, stopping: false, async settlePlacing() { return {}; }, async steersTaken() {}, unreadSteers: () => [], endsOnAsk: async () => true,
+      get askCut() { return askCut; }, stopping: false, async settlePlacing() { return {}; }, async steersTaken() {}, unreadSteers: () => [], standsAtAsk: async () => ({}),
     });
     const askCut = { done() { log.push("done"); } };
     const result = cutAtQuestion({

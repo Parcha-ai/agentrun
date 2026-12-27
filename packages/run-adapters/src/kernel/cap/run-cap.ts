@@ -7,7 +7,7 @@
 // Decisions book under their own session (DECISION_SESSION), held at their worst case (decisionAsk).
 import { type RateOf, ratedSessions, runBooking, type RunSessions } from "../../run-booking.js";
 import { type AmendCharge, type AwaitingCharge, PendingCharges } from "../../reported-charge.js";
-import { modelMeter, paidMeter, type BeforeRequest, type ModelPortOptions, modelPortFor, RUNNER_RECORDS, type ServedBy, sessionSpendOf } from "../../runner.js";
+import { modelMeter, paidMeter, type BeforeRequest, type ModelPortOptions, modelPortFor, RUNNER_RECORDS, type ServedBy, sessionSpendOf, countsAtMost } from "../../runner.js";
 import type { ModelRequest, ModelTicket, SessionRecord, SessionWriter } from "../../types.js";
 import type { Refusal } from "../../runner.js";
 import { aloneRefusal, overCapEnd, SPEND_CAP_REACHED } from "./words.js";
@@ -186,7 +186,7 @@ export const TOOL_SESSION = "paid-tools";
 export function overCapOf(records: readonly SessionRecord[], othersUsd: number, capUsd: number): string | undefined {
   const read = sessionSpendOf(records);
   if (read.spentUsd === null) return undefined;
-  return overCapEnd(othersUsd + read.spentUsd, capUsd);
+  return overCapEnd(othersUsd + read.spentUsd, capUsd, countsAtMost(records));
 }
 
 export function runCap(options: RunCapOptions): RunCap {

@@ -16,6 +16,7 @@ afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.in
 
 const AT = "2036-11-18T06:02:03Z";
 const WAKE: Wake = { trigger_id: "t1", why: "Check that the old link is refused", at: AT };
+const MISSED = "2026-11-18T06:02:03Z";
 const base: Run = {
   sha: null, updated_at: "2026-11-18T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" }, learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
   run_id: "r1", agent_id: "fixer", agent_version: 2, revision: "rv2", kind: "agentic", status: "completed", state: "idle", title: "Sign-in links never die",
@@ -55,6 +56,35 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
     expect(text).not.toContain("Sleeping");
     expect(text).not.toContain("Until ");
   });
+
+  it("a wake that came to nothing is told, with when and why", () => {
+    const text = shown(run({ wake_missed: { at: MISSED, reason: "The run failed: no wake goes on with it." } }));
+    expect(text).toContain("Completed");
+    expect(text).toContain(`Its wake at ${when(MISSED)}: The run failed: no wake goes on with it.`);
+  });
+  it("one that nobody can speak for is never said not to have run", () => {
+    const text = shown(run({ wake_missed: { at: MISSED, reason: "Nobody can say whether the run heard this: the wake may have been missed." } }));
+    expect(text).toContain(`Its wake at ${when(MISSED)}: Nobody can say whether the run heard this: the wake may have been missed.`);
+    expect(text).not.toContain("didn't run");
+  });
+  it.each(["wakes_off", "http_409", "cap_spent"])("a refusal's bare code (%s) is never shown", (reason) => {
+    const text = shown(run({ wake_missed: { at: MISSED, reason } }));
+    expect(text).toContain("didn't run. It couldn't be woken.");
+    expect(text).not.toContain(reason);
+  });
+  it("one that missed a wake and has another to come says both", () => {
+    const text = shown(run({ wake: WAKE, wake_missed: { at: MISSED, reason: "wakes_off" } }));
+    expect(text).toContain("Sleeping");
+    expect(text).toContain(`Until ${when(AT)}`);
+    expect(text).toContain(`Its wake at ${when(MISSED)} didn't run.`);
+  });
+  it("a run at work again says nothing of a wake it missed", () => {
+    expect(shown(run({ wake_missed: { at: MISSED, reason: "wakes_off" }, status: "working", state: "working", ended_at: null }))).not.toContain("Its wake at");
+  });
+});
+
+it("the run page says that a person can still write to a run whose wake didn't run", () => {
+  expect(header(run({ wake_missed: { at: MISSED, reason: "wakes_off" } }))).toContain("It couldn't be woken. You can still write to it.");
 });
 
 describe("a sleeping run's page", () => {

@@ -70,7 +70,7 @@ import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, setti
 import { capacityEndMessage, createRefusal, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
 import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, RESTARTED_WORDS, waitingWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
-import { inToolCall, stopRun } from "../paid-calls.js";
+import { callExecution, inToolCall, paidCallId, stopRun } from "../paid-calls.js";
 import { archilBoxRegion, archilRegionsEnabled } from "../archil-settings.js";
 import { withArchilKey } from "./archil-key.js";
 import { cleanupProviderOptions, type JanitorDeps, keptMountRevoke } from "./computer-janitor.js";
@@ -88,7 +88,7 @@ import { byProvider, noteStart, type StartNote } from "./provider-last-start.js"
 import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter, unsized } from "../compute-cost.js";
 import { StoreLaunchMissing } from "../store/index.js";
 import { readLaunchBody } from "../run-launch.js";
-import { bounded, capKeepKeyOf, capKeepOf, deleteKept, dropKept, endKept, finishedKept, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, KEPT_METHODS, type ParkCause, type ParkedEnd, pinnedOf, readKept, restoreKept, returningWords, takeKept, untakeKept } from "./computer-kept.js";
+import { bounded, capKeepKeyOf, capKeepOf, deleteKept, dropKept, endKept, finishedKept, HANDOVER_KEEP_MS, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, KEPT_METHODS, type ParkCause, type ParkedEnd, pinnedOf, readKept, restoreKept, returningWords, takeHandedOver, takeKept, untakeKept } from "./computer-kept.js";
 import { expiryResult, keeperResult, type KeptResult, noKeptReason, provesReplacement, replacementOf, restoredResult } from "./kept-result.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
@@ -101,7 +101,8 @@ import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
 import { logLine } from "../print.js";
-import { comeBack, type Ended, type Line, lineOf, RECONNECT, type ReconnectBounds, type Renewed, type Tried, within } from "./computer-reconnect.js";
+import type { DialHandover } from "../dial-handover.js";
+import { comeBack, dialedBack, type Ended, type Line, lineOf, RECONNECT, type ReconnectBounds, type Renewed, type Tried, within } from "./computer-reconnect.js";
 import { claimHolds, type CopyLost, FINAL_SYNC_MS, fencedStore, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, finalSyncFailedLine, type LostCopy, lostWithin, type ReleaseCopyBounds, type SyncHow } from "./synced-folder.js";
 import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, redactedProviderText, reworded } from "./provider-error-words.js";
 import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
@@ -295,6 +296,9 @@ export interface ComputerForClaimDeps {
   /** How long a sandbox whose connection died is waited for before it is given up (computer-reconnect.ts). Default
    *  RECONNECT. */
   readonly reconnect?: ReconnectBounds;
+  /** This runner's part in handing a dialing computer from a runner that stops to the run's next one (dial-handover.ts).
+   *  Absent: such a computer ends with its runner's stop. */
+  readonly dialHandover?: DialHandover;
   /** How long the release waits for a last copy of a synced folder it makes itself, and how long the syncs behind a
    *  command answered early may stand still (`openStillMs`). Default releaseCopy's and earlyAnswers' (synced-folder.ts). */
   readonly releaseCopy?: ReleaseCopyBounds;
@@ -1338,6 +1342,7 @@ async function providerLaunch(
       if (await again(connected.error, async () => (released ? "nothing" : "kept"))) continue;
       throw failed(connected.error);
     }
+    await writes.connected(entry, ref.id);
     return { ...providerComputer(provider, ref, connected.value, ended, tripwire, attaches, created.value.attached), releasedOlder, startedFrom: creating.image };
   }
 }
@@ -1583,6 +1588,26 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   };
   /** The last loss no call of the run's was answered yet: the next one is, before anything runs on a new computer. */
   let untold: Cut | undefined;
+  /** How many calls each of the run's tool calls, by id, sent to each computer: counted before the send, so one whose
+   *  answer never came is among them. A tool call that sent any never hears that it did not run. */
+  const sentBy = new WeakMap<ProviderComputer, Map<string, number>>();
+  /** The run's tool calls, by execution, answered that this computer was cut off or lost while they ran. What such a call still
+   *  sends is its own cleaning up, whose answer nobody reads: for that computer alone, and no new one is started for it. */
+  const cutOn = new Map<string, ProviderComputer>();
+  const over = (held: ProviderComputer): void => {
+    const execution = callExecution();
+    if (execution !== undefined) cutOn.set(execution, held);
+  };
+  /** The answer of a tool call's step that is not sent, because `held` was lost (`why`, serve's words). It tells the run
+   *  of the loss `of`, but for a call answered already while it ran: the next tool call is told then. */
+  const unsentAnswer = (held: ProviderComputer, why: string, of?: Cut): ComputerError => {
+    const id = paidCallId();
+    if (of && !cutOn.has(callExecution() ?? "")) of.told = "lost";
+    // With no id, whether it sent something is not known.
+    const none = id !== undefined && !sentBy.get(held)?.get(id);
+    if (!none) over(held);
+    return { code: "gone", message: missing(none ? lostBeforeCallWords(why, renewal.replaces) : lostInCallWords(renewal.replaces)) };
+  };
   const cutOf = (held: ProviderComputer): Cut | undefined => (cut?.held === held ? cut : undefined);
   /** The wait for `held`, whose call answered `why`: the one going on, or a new one. */
   const recover = (held: ProviderComputer, why: ComputerError): Cut => {
@@ -1771,43 +1796,53 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
           if (state.spent) return { ok: false, error: state.spent };
           if (!back) {
             if (!lost.has(held)) return { ok: false, error: { code: "gone", message: waitingWords(held.ref.name) } };
-            waiting.told = "lost";
-            return { ok: false, error: { code: "gone", message: lostBeforeCallWords(missing(state.loss?.error.message ?? lossWords.get(held) ?? "")) } };
+            return { ok: false, error: unsentAnswer(held, state.loss?.error.message ?? lossWords.get(held) ?? "", waiting) };
           }
           if (!renewal.replaces && FOR_THE_SCREEN.test(method)) return { ok: false, error: { code: "gone", goneReason: "not_connected", message: backLookAgainWords(held.ref.name) } };
           continue;
         }
+        const cutHere = renewal.may() ? cutOn.get(callExecution() ?? "") : undefined;
+        if (cutHere && (state.loss || cutHere !== state.current)) return { ok: false, error: unsentAnswer(cutHere, state.loss?.error.message ?? lossWords.get(cutHere) ?? "") };
         if (state.loss) {
           if (!renewal.may()) return { ok: false, error: state.loss.error };
           const [why, gone] = [state.loss.error, state.current!];
           // A loss no call was answered (found between two, or after the cut call had answered) is this one's to say.
-          if (untold?.held === gone && untold.told !== "lost") {
-            untold.told = "lost";
-            return { ok: false, error: { code: "gone", message: lostBeforeCallWords(missing(why.message)) } };
-          }
-          if (!renewal.replaces) return { ok: false, error: { code: "gone", message: lostBeforeCallWords(missing(why.message)) } };
+          if (untold?.held === gone && untold.told !== "lost") return { ok: false, error: unsentAnswer(gone, why.message, untold) };
+          if (!renewal.replaces) return { ok: false, error: unsentAnswer(gone, why.message) };
           const failed = await (state.pending ?? share(renew(why, gone).finally(() => record({ type: "settled" }))));
           if (failed) return { ok: false, error: failed };
+          continue;
         }
         const held = state.current!;
         const turn = held.line.turn();
+        const id = paidCallId();
+        const sent = sentBy.get(held) ?? new Map<string, number>();
+        sentBy.set(held, sent);
+        const count = (by: 1 | -1): void => void (id !== undefined && sent.set(id, (sent.get(id) ?? 0) + by));
+        count(1);
         const answered = await held.client.call(method, params, options);
         if (answered.ok || state.spent) return answered;
         // Another call found `held` lost, or replaced it, while this one was in flight on it (a command's stdout and stderr
         // read side by side): an answer that says gone is this call's cut by the same loss, never sent again either. Any
         // other answer stands, and starts nothing.
-        if (superseded(state, held)) return answered.error.code === "gone" ? { ok: false, error: cutBy(held, answered.error) } : answered;
+        if (superseded(state, held)) {
+          if (answered.error.code !== "gone") return answered;
+          over(held);
+          return { ok: false, error: cutBy(held, answered.error) };
+        }
         if (answered.error.code !== "gone") return answered;
         if (kept) return { ok: false, error: { code: "gone", message: keptWords(held.ref.name) } };
         const going = held.line.turn() === turn ? recover(held, answered.error) : undefined;
         // Never sent: it waits with the rest, and is sent once the connection is back.
         const unsent = answered.error.goneReason === "not_connected";
+        if (unsent) count(-1);
         if (unsent && renewal.may() && refused < MAX_REFUSED) {
           refused += 1;
           continue;
         }
         // Back already on a connection made since: this call was cut with the one before.
         const said = going ? await cutAnswer(held, going, answered.error, options?.signal) : cutError();
+        if (!state.spent) over(held);
         // One never sent did not run, whatever became of the connection: it never says that it may have.
         return { ok: false, error: unsent && !state.spent && !lost.has(held) ? { code: "gone", goneReason: "not_connected", message: waitingWords(held.ref.name) } : said };
       }
@@ -1897,8 +1932,16 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
 /** The computer an earlier claim of the run kept at its park (`kept`), attached again through `provider` and connected;
  *  `refused`, the provider's words, when it refuses to attach it or reads it gone though there (a vendor's stop); or undefined when its provider no longer has it or it
  *  does not connect (one that does not is deleted). */
-async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "name">, signal: AbortSignal | undefined, ended: EndInterval, attaches?: AttachMarks, onParking?: () => void): Promise<ProviderComputer | { readonly refused: string } | undefined> {
+async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "name">, signal: AbortSignal | undefined, ended: EndInterval, attaches?: AttachMarks, onParking?: () => void, handed?: { readonly withinMs: number; readonly awayMs: () => number; readonly bounds: ReconnectBounds }): Promise<ProviderComputer | { readonly refused: string } | undefined> {
   const ref = { id: kept.id, name: kept.name };
+  // Handed over by a runner that stopped: it dials here once its daemon tries again, so it is waited for, then held to
+  // what any computer that comes back is (comeBack): the provider still has it, and it did not start again meanwhile.
+  if (handed) {
+    const { withinMs, awayMs, bounds } = handed;
+    const came = await comeBack({ reconnect: (cut) => dialedBack(provider, ref, awayMs, cut) }, { bounds: { ...bounds, withinMs }, signal: signal ?? new AbortController().signal, resume: (cut) => provider.attach({ id: ref.id }, { signal: cut }) });
+    if (came.is === "stopped") signal!.throwIfAborted();
+    if (came.is !== "back") return { refused: "error" in came ? came.error.message : "it did not dial back" };
+  }
   const found = await provider.attach({ id: ref.id }, { ...(signal ? { signal } : {}), ...(onParking ? { onParking } : {}) });
   if (!found.ok) return found.error.code === "refused" || found.error.code === "gone" || found.error.code === "not_ready" ? { refused: found.error.message } : undefined;
   const connected = await provider.connect(ref);
@@ -2272,11 +2315,22 @@ export async function computerForClaim(
    *  of the mount credential a computer taken back carries (its row's); absent, this claim's (mountDisk). */
   /** The daemon version recorded for each computer this claim took back (Kept.daemon), which its next keep carries on. */
   const daemons = new Map<string, string>();
-  let keepable: { readonly provider: ComputerProvider; readonly entry: string; readonly kind: KeptKind; readonly computer: ProviderComputer; readonly pinned: boolean; epoch: number; disk: string | undefined } | undefined;
+  let keepable: { readonly provider: ComputerProvider; readonly entry: string; readonly kind: KeptKind; readonly computer: ProviderComputer; readonly pinned: boolean; readonly dials: boolean; epoch: number; disk: string | undefined } | undefined;
   /** Whether a computer of `entry` made with `configuration` is reachable again only by this runner: its options as
    *  vendorProvider makes it (the settings' options under the configuration's). */
   const pinnedHere = (entry: ProviderEntry, configuration: { readonly options?: Readonly<Record<string, unknown>> }): boolean =>
     pinnedOf(entry, { ...settingOptions(entry.id, deps.settings ?? {}, table), ...configuration.options });
+  /** Whether it is one that dials (never this host's own). */
+  const dialsHere = (entry: ProviderEntry, configuration: { readonly options?: Readonly<Record<string, unknown>> }): boolean => entry.local !== true && pinnedHere(entry, configuration);
+  /** How long this claim waits for a computer handed over to it: a dead connection's wait, never past the row's end; and
+   *  how long the computer has been away by then, from when its runner wrote the row. */
+  const handedWait = async (record: Kept) => {
+    const bounds = deps.reconnect ?? RECONNECT;
+    const at = await storeClock();
+    const from = now();
+    const away = Math.max(0, at - (record.until - HANDOVER_KEEP_MS));
+    return { bounds, withinMs: Math.min(bounds.withinMs, Math.max(0, record.until - at)), awayMs: () => away + now() - from };
+  };
   /** A vendor's provider (or a local one's), made with the keys and the configuration the setting selected: that
    *  configuration is built by its own create() options (Orgo's Windows: { os: "windows" }), beside the keys'. */
   const vendorProvider = async (entry: ProviderEntry, keys: Readonly<Record<string, string>>, configuration: { readonly options?: Readonly<Record<string, unknown>> }): Promise<ComputerProvider> => {
@@ -2464,6 +2518,7 @@ export async function computerForClaim(
         const ended: EndInterval = (confirm) => writes.ended(entry.id, ref.id, confirm);
         const connected = await byProvider(() => provider.connect(ref));
         if (!connected.ok) throw await connectFailed(provider, ref, ended, connected.error, tripwire);
+        await writes.connected(entry.id, ref.id);
         return { ref, connected: connected.value, ended, tripwire };
       })(), startNote(entry, "sandbox", deps.signal));
       const again = providerComputer(provider, ref, connected, ended, tripwire, attaches);
@@ -2611,7 +2666,7 @@ export async function computerForClaim(
           }
           madeWith = spec;
           outcome = { ...outcome, ownKind: "sandbox" };
-          keepable = { provider, entry: entry.id, kind: "sandbox", computer: sandbox, pinned: pinnedHere(entry, configuration), epoch: launch.epoch, disk: undefined };
+          keepable = { provider, entry: entry.id, kind: "sandbox", computer: sandbox, pinned: pinnedHere(entry, configuration), dials: dialsHere(entry, configuration), epoch: launch.epoch, disk: undefined };
           made = { id: fresh.id, machine: fresh.machine };
           madeBy = entry;
           return fresh;
@@ -2647,7 +2702,7 @@ export async function computerForClaim(
       if (row) await meter?.start(entry.id, back.id, row);
       deps.inheritMount?.();
       const again = waitedFor(back.kind, taken) ? lostAware(taken, renewalOf(provider, entry, keys, () => specOf(entry, provider, kind, configuration, deps.signal, { gpu, size, image, keys, volumes }), folder, back.kind)) : taken;
-      keepable = { provider, entry: entry.id, kind: back.kind, computer: again, pinned: pinnedHere(entry, configuration), epoch: back.epoch, disk: back.disk };
+      keepable = { provider, entry: entry.id, kind: back.kind, computer: again, pinned: pinnedHere(entry, configuration), dials: dialsHere(entry, configuration), epoch: back.epoch, disk: back.disk };
       outcome = launchResult({ source: "left", kind: back.kind, reach });
       const screen = back.kind === "sandbox" ? undefined : back.kind;
       made = { id: again.id, machine: again.machine, ...(again.watch && screen ? { watch: again.watch, gone: goneOf(provider, again.id, claimLabels(launch, back.epoch), screen) } : {}) };
@@ -2741,7 +2796,8 @@ export async function computerForClaim(
         // Its row changed since this claim read it: its end began first (its keeper's at its time, or a stop's end that
         // marked it ending between its two reads of the run, run-end-computers.ts), or another claim marked it. Said as
         // a row read ending is: lapsed only once its time passed, else a new one said as any replaced one is.
-        if (!(taking = await takeKept(settings, launch.runId, record, launch.epoch, fence))) {
+        const handover = record.from === undefined ? undefined : deps.dialHandover;
+        if (!(taking = handover && fence ? await takeHandedOver(handover, launch.runId, record, fence) : await takeKept(settings, launch.runId, record, launch.epoch, fence))) {
           keptResult = expiryResult(await storeClock().then(expiredAt(record), () => true));
           return undefined;
         }
@@ -2751,7 +2807,7 @@ export async function computerForClaim(
         const provider = recordedDaemon(await vendorProvider(entry, keys, configuration), record.id, recorded);
         vendor = provider;
         const reach = reachSpec(entry, provider, record.kind, configuration);
-        const taken = await keptLaunch(provider, record, signal, (confirm) => writes.ended(entry.id, record.id, confirm), attaches, () => deps.onComputerNote?.(returningWords(record.kind)));
+        const taken = await keptLaunch(provider, record, signal, (confirm) => writes.ended(entry.id, record.id, confirm), attaches, () => deps.onComputerNote?.(returningWords(record.kind)), handover ? await handedWait(record) : undefined);
         if (!taken) signal?.throwIfAborted();
         if (!taken || "refused" in taken) {
           // The provider's words name host paths and its settings: the runner's log alone hears them.
@@ -2779,7 +2835,7 @@ export async function computerForClaim(
         // A sandbox taken back is started again when it is lost as one this claim made (lostAware): the new one is this
         // claim's, made from this claim's spec, its folder mounted.
         const again = waitedFor(record.kind, taken) ? lostAware(taken, renewalOf(provider, entry, keys, () => specOf(entry, provider, kind, configuration, deps.signal, { gpu, size, image, keys, volumes }), folder, record.kind)) : taken;
-        keepable = { provider, entry: entry.id, kind: record.kind, computer: again, pinned: pinnedHere(entry, configuration), epoch: record.epoch, disk: record.disk };
+        keepable = { provider, entry: entry.id, kind: record.kind, computer: again, pinned: pinnedHere(entry, configuration), dials: dialsHere(entry, configuration), epoch: record.epoch, disk: record.disk };
         // Use this claim's requested network even though the parked computer carries its earlier epoch.
         outcome = launchResult({ source: "kept", kind: record.kind, reach });
         const screen = record.kind === "sandbox" ? undefined : record.kind;
@@ -2801,6 +2857,8 @@ export async function computerForClaim(
             if (!paused.ok) (deps.log ?? stderrLog)(`the ${record.kind} kept for run ${launch.runId} was left running, as its pause failed: ${paused.error.message}`);
           }
           await untakeKept(settings, launch.runId, taking, fence).catch(() => false);
+          // The row names this runner's listener now: let go, so its next claim is dialed and not this one.
+          if (taking.from !== undefined) deps.dialHandover?.letGo(record.name);
           throw error;
         }
         // Never marked taking (its clock read or its take threw): its row may still be taken by a later claim.
@@ -2904,7 +2962,7 @@ export async function computerForClaim(
         const startedWith = withImage(spec, fresh.startedFrom);
         const held = !pairedRow && waitedFor(kind, fresh) ? lostAware(fresh, renewalOf(provider, entry, keys, async () => startedWith, mount?.kind, kind)) : fresh;
         launched = held;
-        if (!pairedRow && (kind === "desktop" || kind === "phone" || kind === "sandbox")) keepable = { provider, entry: entry.id, kind, computer: held, pinned: pinnedHere(entry, configuration), epoch: launch.epoch, disk: undefined };
+        if (!pairedRow && (kind === "desktop" || kind === "phone" || kind === "sandbox")) keepable = { provider, entry: entry.id, kind, computer: held, pinned: pinnedHere(entry, configuration), dials: dialsHere(entry, configuration), epoch: launch.epoch, disk: undefined };
         if (!pairedRow && (releasedOlder || journalSays || provesReplacement(keptResult))) {
           replaced = replacementOf(keptResult, kind as MadeKind, deps.mode === 2 && mount !== undefined);
         }
@@ -3126,6 +3184,8 @@ export async function computerForClaim(
   // claim's any more, is never kept: a kept one is deleted at its keep's end.
   const keepsNow = () => (computer && keepable && store.settings && !keepable.computer.lost?.() ? keepable : undefined);
   const settings = store.settings;
+  /** This runner's hand-over for what this claim would keep, where it is a machine that dials (never this host's). */
+  const handoverOf = (keeps: ReturnType<typeof keepsNow>): DialHandover | undefined => (keeps?.pinned === true && keeps.dials ? deps.dialHandover : undefined);
   /** The park's row written, once: a synced folder's delta landed first (an Archil mount's modes and links recorded; one
    *  that does not land keeps nothing), then the keep's end stamped on the store's clock (the one the claim rule's pin,
    *  every claim's take-back and every janitor judge it by: a runner whose clock is off from the store's never moves it)
@@ -3134,7 +3194,7 @@ export async function computerForClaim(
    *  Every write is under this claim (keepKept's claim, the store's fence): one that lost the run by now (its lease ran
    *  out, another claim may have parked and kept since) writes and marks nothing. No clock read, no row, a row this park
    *  may not write over, or a claim fenced: undefined, and the park keeps nothing. */
-  const keepRow = (deadline?: number): Promise<Reservation | undefined> =>
+  const keepRow = (deadline?: number, handover?: DialHandover): Promise<Reservation | undefined> =>
     closing.reserve(async () => {
       const keeps = closing.available(keepsNow());
       if (!keeps || !settings) return undefined;
@@ -3162,11 +3222,12 @@ export async function computerForClaim(
         // What is left of the deadline, reckoned now, after the awaits above, on the clock it was given on (`now`; the
         // runner's, across the run's child too). The row's `until` is on the store's clock: `at` was read just before
         // `stamped`, so a deadline D on this host's clock is at + (D - stamped) on the store's, whatever their skew.
-        const ms = deadline === undefined ? KEEP_MS : Math.min(KEEP_MS, Math.max(0, deadline - stamped));
+        const most = handover ? HANDOVER_KEEP_MS : KEEP_MS;
+        const ms = deadline === undefined ? most : Math.min(most, Math.max(0, deadline - stamped));
         const ref = keeps.computer.ref;
         const disk = resolved.folder === "archil" ? keeps.disk ?? deps.mountDisk?.() : undefined;
         const region = regionOf(keeps.entry, resolved.folder);
-        const row = await keepKept(settings, launch.runId, { provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, epoch: keeps.epoch, until: at + ms, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), ...(keeps.kind === "sandbox" ? { daemon: daemons.get(ref.id) ?? keeps.provider.version, methods: KEPT_METHODS } : {}), ...(keeps.pinned && launch.holder ? { runner: launch.holder.runner, incarnation: launch.holder.incarnation } : {}), started: launch.startedAt }, { ...(store.runners ? { runners: store.runners } : {}), ...(launch.holder ? { self: launch.holder } : {}) }, fence);
+        const row = await keepKept(settings, launch.runId, { provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, epoch: keeps.epoch, until: at + ms, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), ...(keeps.kind === "sandbox" ? { daemon: daemons.get(ref.id) ?? keeps.provider.version, methods: KEPT_METHODS } : {}), ...(handover ? { from: handover.holder } : keeps.pinned && launch.holder ? { runner: launch.holder.runner, incarnation: launch.holder.incarnation } : {}), started: launch.startedAt }, { ...(store.runners ? { runners: store.runners } : {}), ...(launch.holder ? { self: launch.holder } : {}) }, fence);
         return row ? { row, stamped, keepMs: ms } : undefined;
       } catch {
         return undefined;
@@ -3249,16 +3310,19 @@ export async function computerForClaim(
     },
     async park(cause: ParkCause): Promise<boolean> {
       // A shutdown hands the run to another runner: a computer only this one reaches is no use to that claim.
-      if (cause === "shutdown" && closing.available(keepsNow())?.pinned) {
+      // One that dials is handed over instead, where this runner does so (dial-handover.ts).
+      const handover = cause === "shutdown" ? handoverOf(closing.available(keepsNow())) : undefined;
+      if (cause === "shutdown" && closing.available(keepsNow())?.pinned && !handover) {
         await release();
         return false;
       }
       // The row keepRow wrote before the run's timeline said the keep, or written here now. None (nothing to keep, a
       // delta that did not land, no clock read, a row this park may not write over): nothing to find it by, so it goes as
       // at the run's end.
-      const kept = await keepRow();
+      const kept = await keepRow(undefined, handover);
       const keeps = closing.available(keepsNow());
-      if (!kept || !keeps || !settings) {
+      // A row an earlier keep of this claim wrote pins it to this runner, which is no use to the next one.
+      if (!kept || !keeps || !settings || (handover && !kept.row.from)) {
         await release();
         return false;
       }
@@ -3285,6 +3349,7 @@ export async function computerForClaim(
         await Promise.resolve(view?.close({ parked: cause, until: localUntil })).catch(() => undefined);
         endHold();
         await keeps.computer.close();
+        handover?.letGo(ref.name);
         // Its recordings' files on the run's disk before the claim lets its disk go: a resumed run may be another runner's.
         await Promise.all(recordings.map((one) => one.kept()));
         if (keeps.provider.capabilities().parks === "pause") {

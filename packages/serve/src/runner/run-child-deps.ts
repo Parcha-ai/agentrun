@@ -31,6 +31,8 @@ import type { HostVerdict } from "../learning-judge.js";
  *  abort and the options of the runner's own deps. */
 export interface ChildInit {
   readonly childIsolation?: "uid" | "process";
+  /** The user this process must not be: its runner's, for a harness that needs a user of its own (harness-own-user.ts). */
+  readonly notUser?: number;
   readonly testModelLoginBaseUrl?: string;
   readonly claim: Claim;
   readonly data: string;

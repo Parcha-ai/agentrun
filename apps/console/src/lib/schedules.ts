@@ -4,6 +4,7 @@ import { ClientError, type FieldIssue } from "./client";
 import { clock } from "./format";
 import { type AgentInput, fieldOfIssue, fieldStartText, inputOf } from "./inputForm";
 import type { ParameterText } from "./templatePackages";
+import { wakeReason } from "./wake";
 import type { Firing, Trigger, TriggerCreate, TriggerInput, TriggerSource, TriggerTarget } from "./v2";
 
 /** A trigger this console shows: a schedule that starts a run (isScheduleTrigger). */
@@ -347,20 +348,25 @@ export function disabledWords(t: Pick<Trigger, "disabled">, failuresToPause?: nu
   if (!off) return null;
   if (off.reason === "source_unreadable") return `Turned off: its source can't be read (${off.detail}).`;
   if (off.reason === "turned_off_by_person") return "Turned off by a person.";
+  if (off.reason === "wake_rests") return `Turned off: ${wakeReason(off.detail)}`;
   // The server's own words for the rest (its agent was archived, its connection was lost).
   if (off.reason !== "auto_paused") return `Turned off: ${off.detail}`;
   return failuresToPause ? `Turned off after ${failuresToPause} failures in a row.` : "Turned off after failures in a row.";
 }
 
-/** What came of a firing. A started one's run is linked beside it. */
-export function firingWords(f: Firing): string {
+/** Whether a trigger is a wake: a run set it on itself. */
+export const isWake = (t: Pick<Trigger, "target">) => "wake" in t.target && !!t.target.wake;
+
+/** What came of a firing. A started one's run is linked beside it. `ofWake`: its trigger is a wake, whose refusal can be
+ *  its host's bare code, which nobody is shown. */
+export function firingWords(f: Firing, ofWake = false): string {
   const why = (head: string, text: string | null | undefined) => (text ? `${head}: ${text}` : head);
   switch (f.status) {
     case "started": return "Started";
-    case "skipped": return why("Skipped", f.reason);
+    case "skipped": return why("Skipped", ofWake && f.reason ? wakeReason(f.reason) : f.reason);
     case "missed": return why(`Missed ${f.count ?? 1} ${f.count === 1 || f.count === undefined ? "time" : "times"}`, f.reason);
     case "failed": return why("Failed", f.error?.message ?? f.reason);
-    case "due": return f.retry_at ? `Due: the server was full, tries again at ${clock(f.retry_at)}` : "Due";
+    case "due": return f.retry_at ? `Due: ${ofWake ? "not woken yet" : "the server was full"}, tries again at ${clock(f.retry_at)}` : "Due";
     case "sent": return "Sent";
     default: return String(f.status);
   }
