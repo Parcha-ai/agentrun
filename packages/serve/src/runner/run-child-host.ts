@@ -12,7 +12,7 @@
 // another run's folder nor, being another uid, its memory. A slot is reaped at each run's end (every process of its uid
 // killed, its files in /tmp removed), and its folders are given back to the server's user (`own runner`), so the slot's
 // next run reaches nothing of them.
-import { type ChildProcess, execFile, spawn } from "node:child_process";
+import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
 import { constants, existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, open, readlink, rm } from "node:fs/promises";
 import type { Socket } from "node:net";
@@ -112,7 +112,7 @@ import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from 
 import { createDispatchLoop } from "./dispatch.js";
 import type { PaneAccount } from "./pane-jail.js";
 import type { PaneHost } from "./pane-drivers.js";
-import { checkCliConfinement, isWorkflowRevision, refuseHarnessOff, refuseInactiveDevice, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
+import { checkCliConfinement, isWorkflowRevision, refuseHarnessOff, refuseInactiveDevice, refuseRecipeTriggerRun, refuseSharedUser, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
 import { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib } from "./memory-claim.js";
 import { type ClaudeAgentLogin, testLoginOrigin } from "@parcha/agentrun-harness-claude";
 import { loginForRun } from "../claude-login.js";
@@ -120,6 +120,7 @@ import { harnessOfBody } from "../harness.js";
 import { agentRunLogin, LOGIN_CHANGED_SINCE_CLAIM, loginRunnerInProcess, loginTokensFor } from "../claude-login-token.js";
 import { logLine } from "../print.js";
 import { IMAGE_ENV } from "../place-offers.js";
+import { needsOwnUser } from "../harness-own-user.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { type Held, type HeldComputerAsk, type HeldEmailSend, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
@@ -307,13 +308,21 @@ export const isolationLoops = (isolation: RunIsolation, loops: number): number =
 /** The folder of the data directory where each slot's lock is (`<slot>.lock`, the server's user's alone). */
 export const slotLocks = (data: string): string => join(data, "run-slots");
 
+/** What starts a slot's lock holder so that it holds on through a stop signal sent to every process of the machine, which the
+ *  run on the slot does too: coreutils' env, where it can block signals; else nothing. */
+const HOLD_STOPS = ["/usr/bin/env", "--block-signal=TERM,INT,HUP"] as const;
+let holding: readonly string[] | undefined;
+const holdStops = (): readonly string[] =>
+  (holding ??= process.platform === "linux" && spawnSync(HOLD_STOPS[0], [HOLD_STOPS[1], "true"], { env: { PATH: "/usr/bin:/bin" } }).status === 0 ? HOLD_STOPS : []);
+
 /** Slot `slot`'s lock under `dir`, taken for as long as the process it returns lives: an exclusive flock (util-linux's
  *  flock) its holder keeps until its stdin closes, which the runner's end closes too, so a runner that dies holds no
  *  slot. Undefined when another holds it. */
 async function lockSlot(dir: string, slot: number): Promise<ChildProcess | undefined> {
   await mkdir(dir, { recursive: true, mode: 0o700 });
   // Its environment PATH alone: the holder lives as long as the slot is held, and needs none of the runner's.
-  const holder = spawn("flock", ["-n", "-E", "75", join(dir, `${slot}.lock`), "sh", "-c", "echo held; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "pipe"], env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } });
+  const [program, ...args] = [...holdStops(), "flock", "-n", "-E", "75", join(dir, `${slot}.lock`), "sh", "-c", "echo held; exec cat >/dev/null"];
+  const holder = spawn(program!, args, { stdio: ["pipe", "pipe", "pipe"], env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } });
   holder.unref();
   for (const stream of [holder.stdin, holder.stdout, holder.stderr] as unknown as { unref?: () => void }[]) stream?.unref?.();
   let said = "";
@@ -2204,6 +2213,13 @@ export { RECIPE_SIGN_IN_PERSON_ONLY } from "./harness-loops.js";
  *  sends no model key (sendsNoModelKey) reads no login at its claim: it is never handed one, so never refused for one. */
 export type ClaimPlace = { readonly stays: true } | { readonly stays: false; readonly login: ClaudeAgentLogin | undefined };
 export async function staysInRunner(deps: Pick<AdapterSpecDeps, "store" | "data" | "env" | "sealKey" | "serverFacts">, harness: string, launch: RunLaunch, runId: string, isolation: RunIsolation): Promise<ClaimPlace> {
+  const place = await claimPlaceOf(deps, harness, launch, runId, isolation);
+  // After the offer, so a harness this runner does not run is refused in those words. One that stays runs as its runner's
+  // own user, whatever user the others get.
+  await refuseSharedUser(deps, harness, launch, runId, place.stays ? "process" : isolation.kind);
+  return place;
+}
+async function claimPlaceOf(deps: Pick<AdapterSpecDeps, "store" | "data" | "env" | "sealKey" | "serverFacts">, harness: string, launch: RunLaunch, runId: string, isolation: RunIsolation): Promise<ClaimPlace> {
   // A harness this runner does not offer (harness-allow.ts): refused before its process or folder is made.
   await checkCliConfinement(deps, harness, launch, runId);
   await refuseHarnessOff(deps, harness);
@@ -3048,6 +3064,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           const reach = await mcpReachOf(deps);
           const init = {
             childIsolation: isolation.kind, harnessFolder,
+            // The user this runner is, for a harness whose run must not be it (harness-own-user.ts): its process checks its own.
+            ...(claimEnv[IMAGE_ENV] === "1" && isolation.kind === "uid" && needsOwnUser(launch.harness ?? String((revisionRow.body as { harness?: unknown } | null)?.harness ?? "")) ? { notUser: process.getuid?.() ?? -1 } : {}),
             claim, data: deps.data, signal: loopDeps.signal, where: deps.store.where, ...(traced ? { traced: true } : {}), ...(traced && content ? { content: true } : {}),
             // A learning child's deadline, its abort posted across (run-channel.ts) to the process's request gate.
             ...(loopDeps.pastDeadline ? { pastDeadline: loopDeps.pastDeadline } : {}),

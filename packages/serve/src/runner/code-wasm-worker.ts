@@ -136,6 +136,8 @@ parentPort?.on("message", (job: CodeJob) => {
 // Only the jail starts this entry as a process. Accept one job and let the parent
 // dispose of the entire process group after reading the bounded answer.
 if (!parentPort && process.argv[2] === "workflow") {
+  // As the script host does (script-host.ts): a stop signal sent to every process leaves the workflow it holds running.
+  for (const name of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(name, () => {});
   const lines = createInterface({ input: process.stdin });
   lines.once("line", async line => {
     const answer = await runJob(JSON.parse(line) as CodeJob);

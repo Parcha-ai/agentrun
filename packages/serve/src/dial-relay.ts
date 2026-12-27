@@ -36,8 +36,10 @@
 import { createServer } from "node:http";
 import type { Duplex } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
-import { ATTACH_PATH, AttachHub, type HostedDial } from "@parcha/agentrun-computer";
+import { ATTACH_PATH, AttachHub } from "@parcha/agentrun-computer";
 import { type AttachTiming, bearerOf, createAttachRoutes, denyAttach as deny, sha256Hex } from "./computer-attach.js";
+import type { RunnerDial } from "./dial-handover.js";
+import { dialHandover } from "./env-switch.js";
 import { isTokenSha256, LOOPBACK, relayCheckOf, RELAY_TOKEN_HEADER, relayProofs, runnerLiveOf } from "./live-reach.js";
 import { logLine } from "./print.js";
 import { PRESENCE_RENEW_MS, type Presence } from "./runner/presence.js";
@@ -49,7 +51,7 @@ import { dropRoute, lateWords, PAIRED_BRING_MS, PAIRED_BRING_POLL_MS, readRoute,
 /** A runner's relay: its HostedDial for its providers, the paired computers' bring and let-go, where its listener
  *  answers, and its close. */
 export interface RunnerRelay {
-  readonly dial: HostedDial;
+  readonly dial: RunnerDial;
   readonly paired: PairedRelay;
   readonly incarnation: string;
   readonly host: string;
@@ -242,7 +244,7 @@ export async function startRunnerRelay(options: RunnerRelayOptions): Promise<Run
   }
   let closing: Promise<void> | undefined;
   return {
-    dial: { url, tokens: routes.machineTokens, hub },
+    dial: { url, tokens: routes.machineTokens, hub, ...(routes.handover && dialHandover(options.env) ? { handover: routes.handover } : {}) },
     paired,
     incarnation,
     host,

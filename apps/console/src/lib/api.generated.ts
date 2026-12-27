@@ -1259,6 +1259,10 @@ export interface components {
       why: string;
       at: string | null;
     };
+    wake_missed?: {
+      at: string;
+      reason: string;
+    };
     waiting?: {
       for: "runner";
       ahead: number;
@@ -1865,6 +1869,10 @@ export interface components {
       trigger_id: string;
       why: string;
       at: string | null;
+    };
+    wake_missed?: {
+      at: string;
+      reason: string;
     };
     computer?: {
       kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
@@ -4959,6 +4967,7 @@ export interface operations {
         ended_at: string | null;
         kept: boolean;
         booked_seconds: number;
+        connected_at?: string | null;
         attempt: number | null;
         billable: boolean;
       }[] | null;

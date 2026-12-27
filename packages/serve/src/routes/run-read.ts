@@ -24,7 +24,7 @@ import { hostScopeOf, type HostScope } from "../run-launch.js";
 import { type CheckedReceipts, billableOfRead, runCostOverStore, runViewOverStore, type ViewDeps } from "../store-view.js";
 import { ID, isObject } from "../validate.js";
 import type { RunCut } from "../run-cut.js";
-import { nextWakes } from "../run-wake-view.js";
+import { runWakesOf } from "../run-wake-view.js";
 
 export type ReadSources = Sources & Required<Pick<ViewDeps, "serverSecrets" | "signIns" | "keyEnv" | "statuses" | "recordings" | "artifactFile">>;
 
@@ -134,8 +134,8 @@ export function runReadRoutes({
     return waiting ? { ...run, waiting } : run;
   }
 
-  /** The wake a completed run has still to come (run-wake-view.ts), added to this read alone, as withWaiting's. */
-  const wakeNow = async (run: Record<string, unknown>) => (await nextWakes(readSources.store, [run], runCut)).get(String(run.run_id));
+  /** The wake a completed run has still to come, and the one it missed (run-wake-view.ts), added to this read alone, as withWaiting's. */
+  const wakeNow = async (run: Record<string, unknown>) => (await runWakesOf(readSources.store, [run], runCut)).get(String(run.run_id));
 
   async function getRun(res: ServerResponse, id: string, origin: string, ended: boolean, trusted: boolean) {
     let host_scope: HostScope | undefined;
@@ -183,12 +183,12 @@ export function runReadRoutes({
       });
       // The kept bytes are shared with delegated callers. Add scope only to this response.
       const wake = wakes && (await wakeNow(JSON.parse(kept.toString()) as Record<string, unknown>));
-      return host_scope || wake ? send(res, 200, { ...JSON.parse(kept.toString()), ...(host_scope ? { host_scope } : {}), ...(wake ? { wake } : {}) }) : sendJson(res, 200, kept);
+      return host_scope || wake ? send(res, 200, { ...JSON.parse(kept.toString()), ...(host_scope ? { host_scope } : {}), ...(wake || {}) }) : sendJson(res, 200, kept);
     }
     const read = await runRead(id, origin);
     if (!read) throw new ApiError("not_found", `no run ${id}`);
     const wake = wakes && (await wakeNow(read));
-    const run = { ...(await withWaiting(read)), ...(wake ? { wake } : {}) };
+    const run = { ...(await withWaiting(read)), ...(wake || {}) };
     return send(res, 200, host_scope ? { ...run, host_scope } : run);
   }
 

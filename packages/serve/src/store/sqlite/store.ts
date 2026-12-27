@@ -519,7 +519,7 @@ async function settingsRows(db: Pick<SqliteExecutor, "all">, filter?: { readonly
 type SealedKeyRecord = { name: string; sealed: Uint8Array; updated_at: number };
 const sealedKeyOf = (r: SealedKeyRecord): SealedKeyRow => ({ name: r.name, sealed: Uint8Array.from(r.sealed), updatedAt: r.updated_at });
 type ComputerLedgerRecord = { provider: string; session_id: string; labels: string; detail: string; updated_at: number };
-type ComputerIntervalRecord = { run_id: string; provider: string; provider_id: string; kind: string | null; gpu_type: string | null; gpu_count: number | string | null; cpus: number | string | null; memory_mb: number | string | null; disk_gb: number | string | null; started_at: number | string; kept: number | string; ended_at: number | string | null; booked_ms: number | string };
+type ComputerIntervalRecord = { run_id: string; provider: string; provider_id: string; kind: string | null; gpu_type: string | null; gpu_count: number | string | null; cpus: number | string | null; memory_mb: number | string | null; disk_gb: number | string | null; started_at: number | string; kept: number | string; ended_at: number | string | null; booked_ms: number | string; connected_at: number | string | null };
 const orNull = (value: number | string | null): number | null => (value === null ? null : Number(value));
 type RunAttemptRecord = { run_id: string; epoch: number | string; turn: number | string; attempt: number | string; cause: string | null; cut: string | null; runner: string; from_state: string; journal_from: number | string; claimed_at: number | string };
 const attemptOf = (r: RunAttemptRecord): RunAttemptRow => ({
@@ -530,6 +530,7 @@ const attemptOf = (r: RunAttemptRecord): RunAttemptRow => ({
 const intervalOf = (r: ComputerIntervalRecord): ComputerIntervalRow => ({
   runId: r.run_id, provider: r.provider, providerId: r.provider_id, kind: r.kind, gpuType: r.gpu_type, gpuCount: orNull(r.gpu_count), cpus: orNull(r.cpus),
   memoryMb: orNull(r.memory_mb), diskGb: orNull(r.disk_gb), startedAt: Number(r.started_at), kept: Number(r.kept) === 1, endedAt: orNull(r.ended_at), bookedMs: Number(r.booked_ms),
+  ...(r.connected_at === null ? {} : { connectedAt: Number(r.connected_at) || null }),
 });
 type ComputerOwedRecord = { provider: string; provider_id: string; from_ms: number; to_ms: number; priced: string; run_id: string };
 const OWED_RESOURCES = new Set(["vcpu", "memory", "gpu", "disk"]);
@@ -1620,6 +1621,8 @@ class SqliteStore implements Store, LeaseStore {
       },
     };
 
+    // The triggers a run set for itself, by the server's own mark: an agent called "wake" is none. Parsed only where the text names it.
+    const ownWakes = `SELECT id FROM triggers WHERE CASE WHEN target LIKE '%"wake"%' THEN ${d.jsonText(readableJson(d, "target"), ["wake", "by"])} = 'run' ELSE FALSE END`;
     this.triggers = {
       get: async (id) => {
         const row = await db.get<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE id = ?`, id);
@@ -1752,8 +1755,9 @@ class SqliteStore implements Store, LeaseStore {
             // The host's receipt owns this clock slot. Leaving due clears its retry, wait, payload and attempts.
             const startBy = status === "sent" ? change.startBy : undefined;
             const reason = "reason" in change ? change.reason : undefined;
-            set.push(["status", status], ["retry_at", settledFiringTime(status, startBy)], ["waits_on", null], ["payload", null], ["reason", reason ?? null], ["attempts", 0]);
+            set.push(["status", status], ["retry_at", settledFiringTime(status, startBy)], ["waits_on", null], ["reason", reason ?? null], ["attempts", 0]);
             if (startBy === undefined) set.push(["attrs", null]);
+            if (startBy === undefined || !("keepsPayload" in change)) set.push(["payload", null]);
           } else if ("notified" in change) {
             set.push(["notified", 1]);
           } else {
@@ -1800,6 +1804,28 @@ class SqliteStore implements Store, LeaseStore {
           `SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE ${triggerId === undefined ? "" : "trigger_id = ? AND "}(status = 'due' OR (status = 'failed' AND (notified IS NULL OR notified = 0))) ORDER BY at, ${d.firingOrder}`,
           ...(triggerId === undefined ? [] : [triggerId]),
         )).map(firingOf),
+      wakesAtHost: async (runId) =>
+        (await db.all<FiringRecord>(
+          `SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE status = 'sent' AND retry_at IS NOT NULL AND run_id ${runId === undefined ? "IS NOT NULL" : "= ?"}
+             AND trigger_id IN (${ownWakes}) ORDER BY retry_at, ${d.firingOrder}`,
+          ...(runId === undefined ? [] : [runId]),
+        )).map(firingOf),
+      wakesBack: (clockNow) =>
+        db.write([{ sql: `UPDATE trigger_firings SET status = 'due', run_id = NULL, retry_at = NULL WHERE status = 'sent' AND retry_at < ? AND run_id IS NOT NULL
+             AND trigger_id IN (${ownWakes})`, params: [clockNow] }]).then(() => undefined),
+      fireAgain: async (triggerId, key, reason, next) =>
+        db.transaction(async (tx) => {
+          await d.lockRow(tx, "triggers", "id", triggerId);
+          const open = "trigger_id = ? AND key = ? AND (status = 'due' OR (status = 'sent' AND retry_at IS NOT NULL))";
+          const was = await tx.get<FiringRecord>(`SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE ${open}`, triggerId, key);
+          if (!was) return false;
+          await tx.run(
+            `INSERT INTO trigger_firings (trigger_id, key, by, nominal_at, status, at, retry_at, payload, attrs, shown) SELECT trigger_id, ?, by, nominal_at, 'due', ?, ?, payload, attrs, shown FROM trigger_firings WHERE ${open}`,
+            next.key, now(), next.retryAt, triggerId, key,
+          );
+          await tx.run(`UPDATE trigger_firings SET status = 'skipped', run_id = NULL, reason = ?, retry_at = NULL, waits_on = NULL, payload = NULL, attrs = NULL, attempts = 0 WHERE ${open}`, reason, triggerId, key);
+          return true;
+        }),
       message: async (firing, runId, command, bound, launchSealed) => {
         const sent = await db.transaction(async (tx) => {
           const { triggerId, key, conversation } = firing;
@@ -3541,9 +3567,12 @@ class SqliteStore implements Store, LeaseStore {
       custody: (claim, provider, id, from, to, prices) => recordCustody(db, now, claim, provider, id, from, to, prices),
       opened: async (row) => {
         await db.write([{
-          sql: "INSERT INTO computer_intervals (provider, provider_id, run_id, kind, gpu_type, gpu_count, cpus, memory_mb, disk_gb, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (provider, provider_id) DO NOTHING",
+          sql: "INSERT INTO computer_intervals (provider, provider_id, run_id, kind, gpu_type, gpu_count, cpus, memory_mb, disk_gb, started_at, connected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0) ON CONFLICT (provider, provider_id) DO NOTHING",
           params: [row.provider, row.providerId, row.runId, row.kind, row.gpuType, row.gpuCount, row.cpus, row.memoryMb, row.diskGb, row.startedAt],
         }]);
+      },
+      connected: async (provider, providerId, at) => {
+        await db.write([{ sql: "UPDATE computer_intervals SET connected_at = ? WHERE provider = ? AND provider_id = ? AND connected_at = 0", params: [at, provider, providerId] }]);
       },
       kept: async (provider, providerId) => {
         await db.write([{ sql: "UPDATE computer_intervals SET kept = 1 WHERE provider = ? AND provider_id = ?", params: [provider, providerId] }]);
@@ -3563,11 +3592,11 @@ class SqliteStore implements Store, LeaseStore {
         await db.write([{ sql: "UPDATE computer_intervals SET booked_ms = booked_ms + ? WHERE provider = ? AND provider_id = ?", params: [ms, provider, providerId] }]);
       },
       forRun: async (runId) =>
-        (await db.all<ComputerIntervalRecord>("SELECT run_id, provider, provider_id, kind, gpu_type, gpu_count, cpus, memory_mb, disk_gb, started_at, kept, ended_at, booked_ms FROM computer_intervals WHERE run_id = ? ORDER BY started_at, provider, provider_id", runId)).map(intervalOf),
+        (await db.all<ComputerIntervalRecord>("SELECT run_id, provider, provider_id, kind, gpu_type, gpu_count, cpus, memory_mb, disk_gb, started_at, kept, ended_at, booked_ms, connected_at FROM computer_intervals WHERE run_id = ? ORDER BY started_at, provider, provider_id", runId)).map(intervalOf),
       forRuns: async (runIds) => {
         const out = new Map<string, ComputerIntervalRow[]>();
         if (runIds.length === 0) return out;
-        const rows = await db.all<ComputerIntervalRecord>(`SELECT run_id, provider, provider_id, kind, gpu_type, gpu_count, cpus, memory_mb, disk_gb, started_at, kept, ended_at, booked_ms FROM computer_intervals WHERE run_id IN (${runIds.map(() => "?").join(", ")}) ORDER BY started_at, provider, provider_id`, ...runIds);
+        const rows = await db.all<ComputerIntervalRecord>(`SELECT run_id, provider, provider_id, kind, gpu_type, gpu_count, cpus, memory_mb, disk_gb, started_at, kept, ended_at, booked_ms, connected_at FROM computer_intervals WHERE run_id IN (${runIds.map(() => "?").join(", ")}) ORDER BY started_at, provider, provider_id`, ...runIds);
         for (const row of rows.map(intervalOf)) {
           const own = out.get(row.runId);
           if (own) own.push(row);
@@ -3713,6 +3742,27 @@ class SqliteStore implements Store, LeaseStore {
       },
       refuse: async (tokenSha256, words) => {
         await db.write([{ sql: "UPDATE minted_tokens SET refused = ? WHERE token_sha256 = ?", params: [words, tokenSha256] }]);
+      },
+      move: async ({ key, was, value, machine, from, to }, claim) => {
+        const stays = new Error("The computer's hand-over changed.");
+        try {
+          await db.transaction(async (tx) => {
+            const at = await underClaim(tx, claim, now);
+            const encoded = json(value);
+            const row = await tx.runCounted("UPDATE settings SET value = ?, connector_id = ?, updated_at = ? WHERE key = ? AND value = ?", encoded, nativeCommandOwner(key, encoded), at, key, json(was));
+            if (row !== 1) throw stays;
+            // An earlier relay's refusal was of the runner that let it go: it says nothing of this one.
+            const token = await tx.runCounted(
+              "UPDATE minted_tokens SET runner = ?, incarnation = ?, refused = NULL WHERE machine = ? AND run = ? AND runner = ? AND incarnation = ? AND revoked_at IS NULL AND expires_at > ?",
+              to.runner, to.incarnation, machine, claim.runId, from.runner, from.incarnation, now(),
+            );
+            if (token !== 1) throw stays;
+          });
+          return true;
+        } catch (error) {
+          if (error === stays) return false;
+          throw error;
+        }
       },
     };
 

@@ -129,12 +129,17 @@ export function attachOf(target, path, { tries = ATTACH_TRIES, backoffMs = ATTAC
   };
 }
 
+/** Whether a close of the run's socket refused the terminal: attaching again would be refused too. A failed redial
+ *  (`error`) is not one. */
+export const refusedClose = ({ code, error }) => !error && [1008, 4401, 4403].includes(code);
+
 /** What the server closes the run's socket with, said once the TUI is gone: the close frame's code and reason, or the
  *  shim's error when its redial failed. The run's end (1000) is said apart. */
-export function closedWords({ code, reason, error }) {
+export function closedWords(closed) {
+  const { code, reason, error } = closed;
   if (error) return printable(error.message).replace(/^agentrun: /, "");
   if (code === 1009) return "a message was too large for the run's connection, so the server closed it. The run goes on.";
-  if ([1008, 4401, 4403].includes(code)) return printable(reason).slice(0, 300) || "Attaching a terminal to this run was refused.";
+  if (refusedClose(closed)) return printable(reason).slice(0, 300) || "Attaching a terminal to this run was refused.";
   return `the server closed the run's connection (${code}${reason ? `: ${printable(reason).slice(0, 300)}` : ""}).`;
 }
 
@@ -308,7 +313,7 @@ export const CLAUDE = {
       return 0;
     }
     if (closed) {
-      io.stderr.write(`${say}: ${waits ? `run ${runId} ${waits}` : closedWords(closed)}\n  To attach again: ${back}\n`);
+      io.stderr.write(`${say}: ${waits ? `run ${runId} ${waits}` : closedWords(closed)}\n${!waits && refusedClose(closed) ? "" : `  To attach again: ${back}\n`}`);
       return 1;
     }
     io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId}${targetFlags(values)} --content TEXT, or the console\n  ${backgroundLine(runId, values)}\n`);

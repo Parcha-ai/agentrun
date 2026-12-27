@@ -32,6 +32,7 @@
 // still names that runner and incarnation; a stale one (its runner gone or restarted) is 503 in words, the route dropped
 // and its words kept on the row. The server's tick (every PAIRED_ROUTE_MS) compares each route with where the box's
 // socket is, and closes a socket that is in the wrong place with 1001: the box's own redial lands where its route says.
+import type { DialHandover } from "./dial-handover.js";
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
@@ -499,6 +500,11 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   const tries = pairTries(now);
   const fetches = new MinuteLimit(DAEMON_FETCHES_PER_MINUTE, undefined, now);
   const sockets = new Set<WebSocket>();
+  /** The hosted machines whose socket is in this hub, by name: the socket `letGo` closes. */
+  const machineHome = new Map<string, WebSocket>();
+  /** The machines this runner let go for the run's next one (letGo): their redial is turned away here until a claim here
+   *  takes one back, though the token's row names this runner until the next claim moves it. */
+  const letGone = new Set<string>();
   let closing = false;
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_LINE_BYTES, clientTracking: false, handleProtocols: (asked) => attachSubprotocolOf([...asked]) ?? false });
   /** The upgrades of hosted machines, made for a run or not: their answer says how long such a machine waits between two dials at most. */
@@ -664,6 +670,23 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     },
   };
 
+  /** The hand-over of a run's dialing machine between two runners (dial-handover.ts): a runner's listener alone. */
+  const handover: DialHandover | undefined = options.owner === undefined ? undefined : {
+    holder: options.owner,
+    letGo(machine) {
+      letGone.add(machine);
+      const ws = machineHome.get(machine);
+      if (ws !== undefined) closeAttach(ws, ATTACH_CLOSE.going, "its run moves to another runner");
+      log("machine_let_go", { machine });
+    },
+    async take(move, claim) {
+      if (!(await minted.move({ ...move, to: options.owner! }, claim))) return false;
+      letGone.delete(move.machine);
+      log("machine_taken_over", { run: claim.runId, machine: move.machine });
+      return true;
+    },
+  };
+
   /** Who dials the attach socket, as the hub takes it: a paired computer by its id, or a minted machine by its name (its
    *  hello must say the kind, os and arch it was minted for). `standing` reads its row again once the hub has the socket:
    *  `revoked` (its token is gone: closed with 4401 in `gone`, pair again) or, for a paired computer on a runner's
@@ -694,9 +717,12 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     field: "machine",
     event: "machine",
     gone: machineGone(row.machine),
-    // A minted machine has no route, so it never moves: good or revoked.
-    moved: machineGone(row.machine),
-    standing: async () => ((await minted.get(row.machine))?.revokedAt === null ? "good" : "revoked"),
+    moved: `${row.machine} moved to its run's next runner: its redial goes there`,
+    // Its row again: revoked, or handed to the run's next runner meanwhile (MintedTokens.move), which is a move.
+    standing: async () => {
+      const at = await minted.get(row.machine);
+      return at === undefined || at.revokedAt !== null ? "revoked" : options.owner !== undefined && (letGone.has(row.machine) || !takes(at)) ? "moved" : "good";
+    },
     seen: async () => undefined,
   });
 
@@ -901,6 +927,8 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
       const relayed = machine !== undefined && !options.owner && machine.runner !== null;
       const dialer = row !== undefined ? pairedDialer(row) : machine !== undefined && (relayed || takes(machine)) ? machineDialer(machine) : undefined;
       if (dialer === undefined) return deny("401 Unauthorized", options.machinesOnly ? MACHINE_TOKEN_REFUSED : TOKEN_REFUSED, { "www-authenticate": "Bearer" });
+      // Let go here, and its next runner has not taken it yet: 503, so its daemon dials again (a 401 would end it).
+      if (machine !== undefined && letGone.has(machine.machine)) return deny("503 Service Unavailable", `${dialOf(machine)} is moving to its run's next runner: dial again`);
       const asked = String(req.headers["sec-websocket-protocol"] ?? "").split(",").map((one) => one.trim()).filter(Boolean);
       if (attachSubprotocolOf(asked) === undefined) return deny("426 Upgrade Required", upgradeRefusal(dialer.computer, asked), { "sec-websocket-protocol": ATTACH_SUBPROTOCOL });
       // A paired computer on the server: its route says where its socket goes (no route, or a run's of the runner beside
@@ -916,6 +944,10 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
         const attach = attachSocketOf(ws, options.timing);
         const { computer, field, event } = dialer;
         options.onSocket?.(computer.id, ws);
+        if (machine !== undefined) {
+          machineHome.set(computer.id, ws);
+          ws.once("close", () => void (machineHome.get(computer.id) === ws && machineHome.delete(computer.id)));
+        }
         if (routed !== undefined) {
           home.set(computer.id, ws);
           ws.once("close", () => {
@@ -1076,7 +1108,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     await presence?.settled();
   }
 
-  return { createPairing, createEmbeddedPairing, pair, remove, upgrade, close, machineTokens, daemon, tick, relayedTo, elsewhere, runsRefused };
+  return { createPairing, createEmbeddedPairing, pair, remove, upgrade, close, machineTokens, daemon, tick, relayedTo, elsewhere, runsRefused, ...(handover ? { handover } : {}) };
 }
 
 export type AttachRoutes = ReturnType<typeof createAttachRoutes>;

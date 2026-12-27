@@ -108,6 +108,23 @@ test("two runners on one data directory never run two runs on one slot at once, 
   held.push([three, again]);
 });
 
+test("a slot stays locked while its run goes on, though a stop signal is sent to every process", { skip: process.platform !== "linux" && "reads /proc" }, async (t) => {
+  const locks = scratchDir(t, "run-slots-");
+  const children = () => readFileSync(`/proc/self/task/${process.pid}/children`, "utf8").trim().split(/\s+/).filter(Boolean).map(Number);
+  const before = new Set(children());
+  const one = new Slots(0, 1, locks);
+  const two = new Slots(0, 1, locks);
+  assert.equal(await one.take(), 0);
+  const [holder] = children().filter((pid) => !before.has(pid));
+  const tree = [holder, ...readFileSync(`/proc/${holder}/task/${holder}/children`, "utf8").trim().split(/\s+/).filter(Boolean).map(Number)];
+  for (const pid of tree) process.kill(pid, "SIGTERM");
+  await sleep(300);
+  assert.equal(await two.take(), undefined, "another runner took a slot whose run goes on");
+  await one.give(0);
+  assert.equal(await two.take(), 0);
+  await two.give(0);
+});
+
 test("Pane slots share the runner pool, return after a failed setup and retire after a failed reap", { skip: process.platform !== "linux" }, async (t) => {
   const dir = scratchDir(t, "codex-slot");
   const helper = join(dir, "helper");

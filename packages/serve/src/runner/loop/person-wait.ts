@@ -16,8 +16,10 @@ const TURN_CUT_AT_QUESTION = "the turn ended at its question to the person";
  *  (arm), the CLI's next request of its main model is held, never admitted or booked, and asks for the cut: the CLI has
  *  the answer by then, so the loop stops the turn there and reads it as ended on the question, as pi's is (the run parks
  *  on the person, or waits for them in its claim). While armed, what the model says is not on the record: pi's turn says
- *  nothing after the call either. The other calls of the same answer finish and leave it armed. Where the loop saw no main
- *  request, it cannot tell the same answer's call from a later one's: another call then disarms it, and the turn goes on. */
+ *  nothing after the call either. The other calls of the same answer finish and leave it armed. A program that asks its
+ *  model again while one of them still runs (Codex, its script given back unfinished) has that request held until they are
+ *  through (cutAtQuestion). Where the loop saw no main request, it cannot tell the same answer's call from a later one's:
+ *  another call then disarms it, and the turn goes on. */
 interface TurnCut {
   /** The turn-ending call `callId` ended on the record: the next main request cuts the turn. */
   arm(callId: string): void;
@@ -27,6 +29,10 @@ interface TurnCut {
   /** A main request while armed: held until the cut is done, then refused (TURN_CUT_AT_QUESTION), or until the turn goes
    *  on after all (goOn). Asks for the cut. */
   hold(): Promise<void>;
+  /** How long a request has been held, in ms; 0 with none. */
+  heldMs(): number;
+  /** How long, up to now, only the script the question was asked from has been open (`alone`), in ms; 0 while a call is. */
+  scriptMs(alone: boolean): number;
   /** No cut: the held request carries the person's message to the model, and is sent. */
   goOn(): void;
   /** Resolves once a held request asks for the cut. */
@@ -42,14 +48,27 @@ interface TurnCut {
  *  lands). */
 const ON_ITS_WAY_MS = 2_000;
 
+/** How often a held request's question is looked at while a call beside it still runs. */
+const BESIDE_LOOK_MS = 500;
+/** How long the end of the script a question was asked from is waited for once its calls are through: the program writes it
+ *  in its own transcript, which the record follows a moment later, or, the script given back unfinished, never does. */
+const SCRIPT_END_MS = 2_000;
+/** How long a call beside the question may keep the request held (AdapterRunSpec.besideQuestionMs): past it the turn is cut
+ *  all the same, that call stopped with it, and the run waits on its question. */
+const BESIDE_QUESTION_MS = 10 * 60_000;
+
 function turnCut(): TurnCut {
   let armedAt: string | undefined;
+  let heldAt: number | undefined;
+  let scriptAt: number | undefined;
   let ask!: () => void;
   let asked = new Promise<void>((resolve) => (ask = resolve));
   const held: { resolve(): void; reject(error: Error): void }[] = [];
   /** Unarmed for the next turn, the held requests given back. */
   const over = () => {
     armedAt = undefined;
+    heldAt = undefined;
+    scriptAt = undefined;
     asked = new Promise<void>((resolve) => (ask = resolve));
     return held.splice(0);
   };
@@ -60,7 +79,13 @@ function turnCut(): TurnCut {
     get armed() {
       return armedAt !== undefined;
     },
+    heldMs: () => (heldAt === undefined ? 0 : performance.now() - heldAt),
+    scriptMs(alone) {
+      scriptAt = alone ? (scriptAt ?? performance.now()) : undefined;
+      return scriptAt === undefined ? 0 : performance.now() - scriptAt;
+    },
     hold() {
+      heldAt ??= performance.now();
       ask();
       return new Promise<void>((resolve, reject) => held.push({ resolve, reject }));
     },
@@ -114,11 +139,13 @@ export function createPersonWait(live: {
   answerHeld(on: Harness, conversation: Conversation): (() => Promise<TurnEnd>) | undefined;
   unreadSteers(): string[];
   steersTaken(ms: number): Promise<void>;
-  /** Whether the run's record ends on a question to the person. */
-  endsOnAsk(): Promise<boolean>;
+  /** The question the turn stands at, and what of its round has no result yet (turnStandsAtAsk). */
+  standsAtAsk(): Promise<{ readonly open?: "call" | "script"; readonly calls?: readonly string[] } | undefined>;
+  /** Calls stopped with their turn, whose end the program never says: ended on the record, interrupted. */
+  endCut(calls: readonly string[]): Promise<void>;
   readonly stopping: boolean;
 }) {
-  const { options, now, said, parkingOnAsk, settlePlacing, answerHeld, unreadSteers, steersTaken, endsOnAsk, parkClaim, openEndedBeforePark } = live;
+  const { options, now, said, parkingOnAsk, settlePlacing, answerHeld, unreadSteers, steersTaken, standsAtAsk, parkClaim, openEndedBeforePark } = live;
   /** The tool hosts' holds while the run waits in its claim on the person's answer (HostLifecycle.personWait): dropped
    *  once the wait is over, whichever way it ends. */
   const waitHolds: PersonWait[] = [];
@@ -164,17 +191,26 @@ export function createPersonWait(live: {
    *  as a host done with a stopped turn settles it. The turn reads completed, ended on the question, as pi's does. Bounded
    *  as a stop is: a turn that does not settle in time fails the run in words.
    *
+   *  "held" while a call beside the question still runs: the request stays held, nothing is asked of the model, and the
+   *  loop comes back here unless a stop, a park or the claim's end came first. No longer than `besideMs`. A message the
+   *  person sends meanwhile is not in that request, made before it: it goes in the next one, once the calls are through.
+   *
    *  Undefined when the turn goes on, as pi's does: the person's message reached the CLI with its question's answer. The
    *  held request carries it to the model and is sent. One the CLI said it took only as the turn was stopped has no
    *  request that carries it: the turn is recovered, which gives the model that message, once. */
-  async function cutAtQuestion(theSession: AdapterSession, turn: Promise<unknown>, settleMs: number): Promise<TurnEnd | undefined> {
+  async function cutAtQuestion(theSession: AdapterSession, turn: Promise<unknown>, settleMs: number, besideMs = BESIDE_QUESTION_MS): Promise<TurnEnd | "held" | undefined> {
     await settlePlacing();
     await steersTaken(ON_ITS_WAY_MS);
     // The loop ends a turn that is stopping itself.
     if (live.stopping) return undefined;
-    if (!(await endsOnAsk())) {
+    const stands = await standsAtAsk();
+    if (!stands) {
       live.askCut.goOn();
       return undefined;
+    }
+    if (stands.open && live.askCut.heldMs() < besideMs && live.askCut.scriptMs(stands.open === "script") < SCRIPT_END_MS) {
+      await new Promise((resolve) => setTimeout(resolve, BESIDE_LOOK_MS));
+      return "held";
     }
     live.askCut.cutting = true;
     const settling = (async () => {
@@ -182,9 +218,11 @@ export function createPersonWait(live: {
       live.askCut.done();
       await stopped;
       await turn.catch(() => undefined);
+      // Past its bound, a call beside the question went with the turn: the round is over, and the run waits on its question.
+      if (stands.calls) await live.endCut(stands.calls);
       if (theSession.state !== "open_turn") return "ended" as const;
       await steersTaken(0);
-      if (unreadSteers().length > 0 || !(await endsOnAsk())) {
+      if (unreadSteers().length > 0 || !(await standsAtAsk())) {
         await theSession.recover();
         return "goes on" as const;
       }

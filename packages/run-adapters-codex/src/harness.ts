@@ -2033,6 +2033,9 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const ready = () => ctx.pending().filter((s) => s.kind === 'steer' && (between() || !options.waits?.(s.id)));
         let stopped = false;
         let running: Promise<void> | undefined;
+        /** A steer waits for the calls in flight to be in, before it is placed. A stopped drive leaves it there, pending: a
+         *  call that ignores its stop never holds the drive's end, and the next drive's turn has the steer. */
+        let queued = false;
         const check = () => {
           if (stopped || running || (!t.id && !t.resting)) return;
           running = (async () => {
@@ -2041,7 +2044,14 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
               // Read again after each: a request may have begun meanwhile, or ended.
               for (let s = ready()[0]; s; s = ready()[0]) {
                 if (stopped) return;
-                await invocation.fg.run(() => placeSubmissions(ctx, [s]));
+                queued = true;
+                const placed = await invocation.fg.run(async () => {
+                  queued = false;
+                  if (ctx.signal.aborted) return false;
+                  await placeSubmissions(ctx, [s]);
+                  return true;
+                });
+                if (!placed) return;
                 // Codex answers `turn/steer` once it holds the message, before the turn takes it: a stop in between drops it, so
                 // the host is told only once the turn has it (onNotification).
                 untaken.add(s.id);
@@ -2095,7 +2105,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
             answerEnds.delete(onAnswered);
             off?.();
             clearInterval(timer);
-            await running;
+            if (!(queued && ctx.signal.aborted)) await running;
           },
         };
       };
