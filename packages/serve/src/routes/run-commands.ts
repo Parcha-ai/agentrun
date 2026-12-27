@@ -266,7 +266,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         // answers the same id, the firing's. Its launch secrets ride as a message's do.
         const mode = modeOf(run);
         const { key, replayed } = await triggers.handedMessage(body.trigger_firing, run.id, (firing) =>
-          targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), handed: { admittedAt: firing.admittedAt, ...(seal ? { sealed: seal } : {}), values: handedSecretValues(secrets) }, ...(expected !== undefined ? { expectMode: expected as MessageMode } : {}) }),
+          targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), ...(firing.wake !== undefined ? { wake: firing.wake } : {}), handed: { admittedAt: firing.admittedAt, ...(seal ? { sealed: seal } : {}), values: handedSecretValues(secrets) }, ...(expected !== undefined ? { expectMode: expected as MessageMode } : {}) }),
         );
         const { status, state } = await runStatusState(run.id);
         return { status: 202, body: messageBody(run.id, key, mode, status, state), ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
