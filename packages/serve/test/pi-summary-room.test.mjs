@@ -54,16 +54,19 @@ function answer(id, item, usage, cut) {
 /** A run of `calls` (one tool call an answer, then "all done") at high effort. `summaryTokens`: what a whole summary takes
  *  in output; one asked for with less is cut at what it was given. `summaryBeside`: the turn pi sends a summary beside, by
  *  its number: `tools` gets a wait that holds that turn's call until the summary is answered. Past it, the conversation
- *  comes so near the window that pi asks for a second summary while the first is on its way. Returns the run, what each
- *  request was billed, and what the run booked. */
-async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside, capUsd }) {
+ *  comes so near the window that pi asks for a second summary while the first is on its way; `twoSummaries` makes sure of
+ *  that, the first answered once the second is asked for. Returns the run, what each request was billed, and what the run
+ *  booked. */
+async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside, twoSummaries, capUsd }) {
   const bills = [];
   let made = 0;
   let turns = 0;
+  let summariesAsked = 0;
   const fetch = async (_url, init) => {
     const body = JSON.parse(init.body);
     const summary = isSummary(body);
     if (!summary) turns += 1;
+    else if ((summariesAsked += 1) === 1 && twoSummaries) await until(() => summariesAsked > 1, "a second summary asked for beside the first", 30_000);
     const id = `r${bills.length + 1}`;
     const sent = Math.ceil(JSON.stringify([body.instructions, body.tools, body.input]).length / 3.5);
     const output = summary ? Math.min(summaryTokens, body.max_output_tokens) : 200;
@@ -127,6 +130,16 @@ test("a conversation at high effort whose summary takes 20,000 output tokens is 
   assert.ok(JSON.stringify(bills.at(-1).input).includes("THE-SUMMARY"), "the next requests carry the summary");
   near(sum(booked), sum(bills.map((bill) => bill.usd)), "what the run booked");
   assert.equal(booked.filter((usd) => Math.abs(usd - summaries[0].usd) < 1e-9).length, 1, "the summary is booked once");
+});
+
+test("a summary still on its way when the conversation comes near its window: pi asks for a second, and each is booked once at its own price", { timeout: 90_000 }, async (t) => {
+  const { row, bills, booked } = await run(t, { ...LONG, summaryBeside: undefined, twoSummaries: true });
+  const summaries = bills.filter((bill) => bill.summary);
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  assert.equal(summaries.length, 2);
+  assert.equal(booked.length, bills.length, "each request is booked once");
+  for (const { usd } of summaries) assert.equal(booked.filter((one) => Math.abs(one - usd) < 1e-9).length, 1, `the summary of ${usd} is booked once`);
+  near(sum(booked), sum(bills.map((bill) => bill.usd)), "what the run booked");
 });
 
 for (const capUsd of [0.45, 0.5]) {
