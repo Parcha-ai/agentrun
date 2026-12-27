@@ -951,7 +951,8 @@ longest its event loop was held that minute), a log record too where logs are se
 Each run's way from its create to its first model answer is said step by step, one line per awaited step as it ends:
 `event=step run=<run id> step=<dotted name> ms=<its length>`, so the step began `ms` before `at` (a point is `ms=0`). The
 server says `run.create` and `run.queued` (and, before them, for a Mode 2 start with files, `run.files.disk`,
-`run.files.ready` and `run.files.copy`, its `count` of files and the longest one `waited` for a copy slot, in ms); the
+`run.files.ready` and `run.files.copy`, its `count` of files, their `bytes` and the longest one `waited` for a copy slot,
+in ms; a refused one ends on `run.files.refused`, with `why`, the step it was `in` and how many files were `copied`); the
 runner `runner.*`, `claim.*` and `child.spawn`; the run's process `child.*` (its imports, `child.import`, and its spec's reads); its computer `computer.*`, the vendor's own create steps as
 `computer.vendor.<step>`; and its loop `loop.*`, through `loop.model.first_token` and `loop.model.response`. A line
 carries only run ids, step names, vendor labels, counts and ms, and is said with `AGENTRUN_TELEMETRY=0` too.
@@ -4243,23 +4244,28 @@ picks which one a run gets, never the model.
   way, its end kept. That mark is the SHA-256 of each pointer the run was handed (a list, one per pointer; never a
   pointer), and what a run was handed is read back by it alone: each hash matched to the agent's live pointer or a
   forgotten one (below). A run with no mark was never handed one. When any of its hashes matches no pointer that opens
-  (one under another seal key or none, one forgotten and since dropped out of the newest 32 kept, the agent's sign-ins
-  file gone), the run is hidden or withheld as above, and shown again, cut, once every one does: nothing keeps that
-  verdict, each server reads it anew. Forgetting the agent's other sign-ins never withholds it. A mark of any other
-  shape (one an older build wrote, `true` or a single hash, or a damaged one) is read as handed some sign-in no one
-  can name: the run is hidden or withheld, never served uncut, and forget waits for it while it goes. A run list's row
-  for an ended run the server has not read (from its row and `serve.json` alone) serves its error (its details too)
-  and review cut the same way, or withholds them in the same words, and withholds them when its `serve.json` is
-  damaged. Its `held_by` still names a run that holds its lease, as a held one does.
-  Never the pointer. `DELETE /v2/agents/{id}/sign-ins/{key}` forgets one: the vendor's context or profile is deleted,
-  then the pointer. A delete the vendor does not answer is said in the answer (`at_vendor: "not_deleted"`), and the
-  pointer goes all the same. It is `409 sign_in_held` while a run that was handed it is running, and for the vendor's
-  settle window after such a run ends or parks (10 seconds on Browserbase, none on Kernel), since the vendor may still
-  be saving it; `details.handed_to` names the run in both. A run parked longer than that does not hold it. The message
-  names the run, never the pointer. A forgotten pointer is still kept, sealed as it was, in the agent's sign-ins file
-  (`forgotten`), the newest 32 per agent: never listed in `sign_ins`, never served, never handed to a run, never a
-  sign-in a forget finds. It is kept only so a later server still cuts it from what a run that was handed it said: one
-  that ended before the forget, or one opened again since on a new sign-in. Archiving an agent keeps its sign-ins; this server has no route that deletes an agent.
+  (one under another seal key or none, one the server's store no longer holds), the run is hidden or withheld as above,
+  and shown again, cut, once every one does: nothing keeps that verdict, each server reads it anew. Forgetting the
+  agent's other sign-ins never withholds it. A mark of any other shape (one an older build wrote, `true` or a single
+  hash, or a damaged one) is read as handed some sign-in no one can name: the run is hidden or withheld, never served
+  uncut, and forget waits for it while it goes. A run list's row for an ended run the server has not read (from its
+  row and `serve.json` alone) serves its error (its details too) and review cut the same way, or withholds them in the
+  same words, and withholds them when its `serve.json` is damaged. Its `held_by` still names a run that holds its
+  lease, as a held one does.
+  Never the pointer. `DELETE /v2/agents/{id}/sign-ins/{key}` forgets one: the pointer leaves the agent's sign-ins
+  first, then the vendor's context or profile is deleted. A delete the vendor does not answer is said in the answer
+  (`at_vendor: "not_deleted"`), and the pointer is forgotten all the same. It is `409 sign_in_held` while a run that
+  was handed it is running, and for the vendor's settle window after such a run ends or parks (10 seconds on
+  Browserbase, none on Kernel), since the vendor may still be saving it; `details.handed_to` names the run in both. A
+  run parked longer than that does not hold it. The message names the run, never the pointer. A forgotten pointer is
+  still kept, sealed as it was, in the server's store, every one with no limit, until the agent itself is purged or
+  deleted: never listed in `sign_ins`, never served, never handed to a run, never a sign-in a forget finds. It is kept
+  only so a later server still cuts it from what a run that was handed it said: one that ended before the forget, or
+  one opened again since on a new sign-in. Archiving an agent keeps its sign-ins; `DELETE /v2/agents/{id}` ([a
+  purge](#purging-a-run-or-an-agent-made-here) of an archived agent made here, [a whole
+  delete](#deleting-an-agent-another-system-owns) of one another system owns) forgets each, deletes at its vendor the
+  object of every one whose pointer opens, those forgotten before included, then drops the pointers, and is `503
+  unavailable`, for the next `DELETE` to finish, while a settle window still holds one or a vendor's delete fails.
 
 <a id="monid"></a>
 An agent is granted [monid](https://monid.ai)'s data endpoints on one key, `MONID_API_KEY`, by name:
@@ -7315,11 +7321,13 @@ in the background, that names every file the index doesn't (those of an older se
 first; until it ends, a list reads its own files' records and those of the files the pass found unnamed, so after a
 restart on a disk whose files are all named it reads only its own. Later lists use the index. When a run is started with `file_ids`, the server copies each file into the run's folder on its disk, at
 `work/inputs/<path>` (the launch's `archil_disk`, else its agent's, made first when the agent has none), before the run
-is queued, for at most 45 s. The server copies 2 files at a time across all the runs it is starting, because Archil
+is queued, for at most 65 s. The server copies 2 files at a time across all the runs it is starting, because Archil
 resets a connection carrying more large writes at once; 20 files of 10 MiB took 11 to 14 s. A copy that fails or takes
-longer refuses the start with
-`424 upstream_failed` ("The run's files could not be copied into its folder on Archil, so it was not started: ..."). No
-run is made and what was copied is removed. The run's claim then finds its files in place and reads no upload. Files
+longer refuses the start with `424 upstream_failed`; one that took too long says how many files and how much it was. No
+run is made and what was copied is removed. While the copy runs, a cancel of the run's id (one the create named in
+`run_id`) stops it: the create is refused with `409 agent_not_runnable`, and the cancel is `404`, since there is no run.
+It stops too when the API key that sent the create is revoked (`401`), and when a caller that sent no `Idempotency-Key`
+hangs up; one that sent a key finds its run by sending the create again under it. The run's claim then finds its files in place and reads no upload. Files
 uploaded while Archil was off stay in `DIR/files/` and are not seen while it is on, and the other way round.
 
 In Mode 2, an uploaded file that no run names is deleted once it is older than `AGENTRUN_UPLOAD_RETENTION` (default
@@ -9037,9 +9045,9 @@ typical step + the least answer for the conversation waiting on it, never more t
 that stays held at its hold: a browser session's open reserve, and a pending paid step, such as a queued job whose call
 has returned and whose quoted hold is close to what it bills), leaves less than that, the run's tool gate
 refuses every call a model makes, in every conversation of the run, on every harness, before any setting or approval
-is read, with one fixed text: "Budget nearly spent: stop calling tools and answer now from what you have. Don't decline the task
-because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the
-run's budget would add." A call that
+is read, with one fixed text: "Budget nearly spent: stop calling tools and answer now from what you have. This call was
+not done. Don't decline the task because of the budget: give the most useful short answer you can, and if the full task
+needs more, say what raising the run's budget would add." A call that
 would open a child conversation is refused the same way, so no new one starts. Nothing in flight is cut: a child still
 working gets the same refusal on its next call and answers, a call a running tool makes is that tool's and runs, and
 model requests are judged by the cap as before, so the run's final answer still lands. The cap stays the last line: a

@@ -25,8 +25,11 @@ import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
 import { afterHold, holdWhile } from "../dist/runner/adapter-loop.js";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
+import { summarizeRollout } from "../../run-adapters-codex/dist/rollout.js";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { rawConversations } from "../dist/runner/journal-reader.js";
 
 // The pinned Codex, for the one row that runs it: without it here that row skips; with AGENTRUN_CODEX_REQUIRE_BINARY=1
 // (CI) it fails.
@@ -1424,11 +1427,41 @@ test("a run whose turn an attached TUI's Esc ended pauses once idle, never ended
   await until(() => askedWith(gw, "after the pause") === 1, "the message on the model", 90_000);
 });
 
-// An Esc half a second into a run's first turn, before the session's mirror of Codex's thread (every 2 s) has read a line
-// of it: the halted drive keeps what Codex wrote (its final mirror), so the next message resumes the same thread, never a
-// new one with the conversation gone.
-test("an attached TUI's Esc half a second into a run's first turn keeps its thread: the next message continues the same thread", { timeout: 240_000 }, async (t) => {
-  const { api, url, token, store, gw } = await codexServe(t);
+/** The user messages' submission ids in Codex's own rollout files, anywhere in a server's scratch. */
+function codexMessages(data) {
+  const dir = join(data, "scratch");
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { recursive: true }).filter((f) => /rollout-.*\.jsonl$/.test(String(f)))
+    // Whole lines only: the last may still be being written.
+    .flatMap((f) => [...summarizeRollout(readFileSync(join(dir, String(f)), "utf8").split("\n").slice(0, -1).filter(Boolean)).clientIds]);
+}
+
+/** The lines of Codex's rollout that the run's session holds in its mirror, read from the run's journal. */
+async function mirroredLines(store, runId) {
+  const lines = [];
+  for await (const entries of rawConversations(store.readJournal(runId), BACKGROUND_CONTEXT)) {
+    for (const { kind, data } of entries) {
+      if (kind !== "kernel.start" || data?.name !== "journal") continue;
+      for (const [name, stream] of Object.entries(data.input?.streams ?? {})) if (name.startsWith("rollout:")) lines.push(...stream.entries);
+    }
+  }
+  return lines;
+}
+
+/** Holds the mirror's timed look at Codex's rollout (every 200 ms) in a drive opened before the answer is called: in a turn
+ *  that asks for nothing, nothing else reads the file until a stop does. */
+function holdMirrorLook(t) {
+  const real = globalThis.setInterval;
+  const held = t.mock.method(globalThis, "setInterval", (run, ms, ...args) => real(ms === 200 ? () => {} : run, ms, ...args));
+  return () => held.mock.restore();
+}
+
+// An Esc early in a run's first turn, after Codex wrote the message to its rollout and before the session's mirror of
+// Codex's thread has read a line of it: the halted drive keeps what Codex wrote (its final mirror), so the next message
+// resumes the same thread, never a new one with the conversation gone.
+test("an attached TUI's Esc early in a run's first turn keeps its thread: the next message continues the same thread", { timeout: 240_000 }, async (t) => {
+  const { api, url, token, store, data } = await codexServe(t);
+  const lookAgain = holdMirrorLook(t);
   const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
   const id = run.body.run_id;
   await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000);
@@ -1439,14 +1472,17 @@ test("an attached TUI's Esc half a second into a run's first turn keeps its thre
   const started = await tui.ask("turn/start", { threadId: thread, clientUserMessageId: "tui-1", input: [{ type: "text", text: "idle" }] });
   const turnId = started.result?.turn?.id;
   assert.equal(typeof turnId, "string", JSON.stringify(started));
-  await until(() => gw.seen.length >= 1, "the turn's model request", 60_000);
-  await new Promise((r) => setTimeout(r, 500));
+  await until(() => codexMessages(data).length >= 1, "the message in Codex's rollout", 60_000);
+  lookAgain();
+  assert.deepEqual({ codex: codexMessages(data).length, mirror: (await mirroredLines(store, id)).length }, { codex: 1, mirror: 0 }, "the state to stop in: Codex wrote the message, the mirror has read no line");
   assert.deepEqual((await tui.ask("turn/interrupt", { threadId: thread, turnId })).result, {});
   await until(() => tui.got.some((m) => m.method === "turn/completed" && m.params?.turn?.status === "interrupted"), "the TUI hears its turn interrupted", 60_000);
   const next = await tui.ask("turn/start", { threadId: thread, clientUserMessageId: "tui-2", input: [{ type: "text", text: "go on after an early Esc" }] });
   assert.equal(typeof next.result?.turn?.id, "string", JSON.stringify(next));
   await until(() => completed(tui) >= 2, "the TUI hears its next turn end", 60_000);
   assert.equal((await tui.ask("thread/resume", { threadId: "any" })).result?.thread?.id, thread, "the same thread, resumed");
+  // The mirror's reader above sees lines where there are some: the 0 before the stop was no blind look.
+  assert.ok((await mirroredLines(store, id)).length > 0, "the mirror, after the stop");
   await tui.close();
 });
 

@@ -196,7 +196,7 @@ export interface PiAdapterOptions {
 
 const PROVIDER = "agentrun-session";
 
-/** The input tokens pi (the @earendil-works/pi-* packages serve pins; measured on 1.5.2, the same on 1.11.0) sends in a
+/** The input tokens pi (the @earendil-works/pi-* packages serve pins; measured on 1.5.2, the same on 1.12.0) sends in a
  *  run's first model request before the agent's own prompt: pi writes no system prompt of its own, so it is serve's (the
  *  environment line and the wrapper around the agent's instructions) and the host's code mode tool, which every run is
  *  offered, with no tool granted.
@@ -596,6 +596,9 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
       // An answer's cost is the runner's booking of its request, never pi's $0 for a model it has no price for: set on
       // the answer before pi stores it, so the answer, pi.usage and the live timeline carry it; unknown stays unknown.
       hook(GenerationTask, {
+        // What pi says of a call that was cut off leaves out that its work may go on: said in full in every request, one
+        // from before an upgrade and one pi settled with no afterTool hook (at its restart limit) alike.
+        beforeRequest: async ({ messages }) => ({ messages: messages.map(cutOffTold) }) as never,
         afterResponse: async (message, api, hookContext: Context) => {
           // A call whose arguments nest deeper than a request can carry them back (tool-input-depth.ts): its arguments
           // replaced before the answer is stored, so neither the history every later request replays nor the journal
@@ -797,6 +800,19 @@ export function refusalWords() {
       return words.size;
     },
   };
+}
+
+/** What the model reads of a call that was cut off before it reported an outcome. */
+export const CUT_OFF_TEXT = "This call was interrupted before it reported an outcome, and it is not run again by itself. What it started may still be running, or may have ended with some or all of it done. Look first (is its process still there, what is in its files, what is the state it was to change) before repeating any of it.";
+/** pi's own words for that call: one line of the block it ends a result with, after what the call had put out. */
+const PI_CUT_OFF = /^\[error\] Tool \S+ was interrupted(?: by a restart)?(?: and may have partially run| (?:once|\d+ times in a row); it is not run again)$/m;
+
+/** A message as the model is sent it: a cut-off call's result says so in CUT_OFF_TEXT, its output before that kept. */
+export function cutOffTold<M extends { readonly role: string; readonly content?: unknown }>(message: M): M {
+  if (message.role !== "toolResult" || !Array.isArray(message.content)) return message;
+  const last = message.content.at(-1) as { type?: string; text?: string } | undefined;
+  if (last?.type !== "text" || !last.text?.startsWith("<harness>\n") || !PI_CUT_OFF.test(last.text)) return message;
+  return { ...message, content: [...message.content.slice(0, -1), { ...last, text: last.text.replace(PI_CUT_OFF, `[error] ${CUT_OFF_TEXT}`) }] };
 }
 
 /** pi's output limits for a host tool, from the host's result bound: a result within it holds at most that many

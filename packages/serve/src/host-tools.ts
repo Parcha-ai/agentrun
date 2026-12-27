@@ -44,7 +44,7 @@ export type ToolResults = Map<string, { text: string; isError: boolean }>;
  *  piExecutor) has no run Harness and gives none of these three (RUN_ONLY_MEMBERS); the coding tools it runs read none.
  *  `memo` and `taskId` are a pi tool task's own, which a host tool runs in none of: they are not given here, but to a tool
  *  whose binding runs each call once (RUNS_ONCE), whose `memo` is the call's own. */
-export const HOST_API_MEMBERS = ["env", "callId", "commit", "output", "outputWindow", "retainedOutput", "diagnostic", "agent", "models", "conversationId", "snapshot", "waitForTask"] as const;
+export const HOST_API_MEMBERS = ["env", "callId", "caller", "commit", "output", "outputWindow", "retainedOutput", "diagnostic", "agent", "models", "conversationId", "snapshot", "waitForTask"] as const;
 /** The members a host tool's api gives only on a run's Harness: a remote executor's api has none of them. */
 export const RUN_ONLY_MEMBERS = ["conversationId", "snapshot", "waitForTask"] as const;
 type HostApi = Pick<ToolExecutionApi, (typeof HOST_API_MEMBERS)[number]> & Partial<Pick<ToolExecutionApi, "memo">>;
@@ -129,6 +129,8 @@ export function hostToolOf(name: string, tool: ToolRegistration, ctx: HostToolCt
       // The call's id and the run's store, as pi's: a paid call marks and books its charge there.
       const api = hostApi({
         env, callId,
+        // The harness's model made the call, so pi's bash reads no long output back from its file for a program.
+        caller: "model",
         commit: ctx.commit,
         output: (chunk) => out.push(chunk), outputWindow: undefined, retainedOutput: () => out.retained(),
         diagnostic: (note) => void notes.push(note.message),

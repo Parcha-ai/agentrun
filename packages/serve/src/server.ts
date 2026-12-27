@@ -162,7 +162,7 @@ import { usageRoute } from "./routes/usage.js";
 import { heldAccess } from "./runner/login-egress.js";
 import { sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, modelLoginKnown, offersRunnersRun, operatorSystemKnown, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { archiveRun, cancel, heldEgressOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
+import { archiveRun, cancel, cancelStart, heldEgressOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
 import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, statusOverStore, viewOverStore, withheldOverStore } from "./store-view.js";
@@ -2714,7 +2714,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     pinFirst,
     pinPaneMcp,
     readyFiles: async (ids) => (await uploadsHere()).readyFiles(ids as string[]),
-    files: { hold: (runId, ids) => uploads.hold(runId, ids), release: (runId) => uploads.release(runId), place: (runId, agentId, launch) => archilFiles.place(runId, agentId, launch) },
+    files: { hold: (runId, ids) => uploads.hold(runId, ids), release: (runId) => uploads.release(runId), place: (runId, agentId, launch, options) => archilFiles.place(runId, agentId, launch, options) },
     fallbackPlace: (kind, tools) => fallbackPlace(kind, tools),
     // The run's Archil disk for its launch record (run-launch.ts archilDisk): the body's, else its agent's when it has one.
     // A disk the body names is read at Archil once, before the run is made (archil-routes.ts checkLaunchDisk): one that is
@@ -4087,6 +4087,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     byServerToken,
     store, runnerApart: options.runnerApart === true, agents, harnesses, log, bodyOf: runStartBody, handedBy, handedLaunchSecrets, startSeal, carriedOf,
     runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
+    stillOpens: (req) => { const key = keyUsed.get(req); return key === undefined || apiKeys.has(key); },
     linkOrigin, viewDepsFor, settings,
     toolGateFor: (body) => harnessOf(env, harnessOfBody(body ?? {}))?.promises?.tool_gate,
     learning, turnSwitch: runSwitches.turn_budget_v1, needRunnableAgent, triggers, targets, startRunOf,
@@ -4668,7 +4669,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A scoped request (workspace-scope.ts) reads another workspace's run or agent as a missing one, before its purge or
     // anything else of it is said.
     if (id && ID.test(id) && workspaceNow() !== undefined) {
-      if (found.pattern.source.startsWith("^\\/runs\\/([^/]+)") && (await runOutOfScope(id))) throw new ApiError("not_found", `no run ${id}`);
+      // A cancel of an id with no run yet stops the start in this workspace that holds it (cancelStart), then is read again.
+      if (found.pattern.source.startsWith("^\\/runs\\/([^/]+)") && (await runOutOfScope(id)) && !(found.name === "cancelRun" && (await cancelStart(store, id, workspaceNow())) && !(await runOutOfScope(id)))) throw new ApiError("not_found", `no run ${id}`);
       if (found.pattern.source.startsWith("^\\/agents\\/([^/]+)") && (await agentOutOfScope(id))) throw new ApiError("not_found", `no agent ${id}`);
       if (found.pattern.source.startsWith("^\\/triggers\\/([^/]+)") && (await triggerOutOfScope(id))) throw new ApiError("not_found", `no trigger ${id}`);
     }

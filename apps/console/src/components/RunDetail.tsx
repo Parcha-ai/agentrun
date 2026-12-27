@@ -23,7 +23,7 @@ import { Timeline, Working } from "@/components/Timeline";
 import { tabPanelProps, Tabs } from "@/components/ui/tabs";
 import { APPROVAL_ROW, approvalOf } from "@/lib/approval";
 import { askedAt, askOf, computerRefusal } from "@/lib/computerAsk";
-import { runEnded } from "@/lib/format";
+import { capDollars, chargeWords, runEnded } from "@/lib/format";
 import { wakeOf } from "@/lib/wake";
 import { stepCall, videoSteps } from "@/lib/runVideo";
 import { callSpanIds } from "@/lib/trace";
@@ -161,6 +161,18 @@ function beforeAnswer(run: Pick<Run, "status" | "state" | "pending" | "pane">, v
   if (run.status === "input_required") return { title: "Stopped", note: `Stopped before it wrote an answer.${view.canMessage ? " Send a message below to continue it." : ""}`, spin: false };
   if (run.status === "paused") return { title: "Paused", note: "No new step starts until it's resumed. The answer appears here when it finishes.", spin: false };
   return { title: "Writing the answer", note: "The answer appears here when the run finishes. Follow it on the timeline.", spin: view.live };
+}
+
+/** What the Report says of a completed run that wound down for its spend cap (`stopped_for`) and wrote no answer:
+ *  to its last message, when `earlier` (an earlier one was answered: the server then sends no final answer, though the
+ *  timeline holds one). Each figure only as served and above zero, worded as the run header words it: one missing is left out, an estimate stays
+ *  one ("about"), and a cost known only in part is not what was spent. */
+function endedAtCap(cost: Run["cost"] | undefined, earlier: boolean): string {
+  const known = (usd: number | null | undefined): usd is number => typeof usd === "number" && Number.isFinite(usd) && usd > 0;
+  const cap = known(cost?.cap_usd) ? `${capDollars(cost.cap_usd)} ` : "";
+  const about = cost?.basis === "estimate" && !cost.upper_bound ? "about " : "";
+  const spent = cost && known(cost.usd) ? `, having spent ${about}${chargeWords(cost)}` : "";
+  return `This run stopped for its ${cap}spend cap before it answered${earlier ? " the last message" : ""}${spent}.`;
 }
 
 /** The run page: Report / Timeline / Files tabs over AgentRun Server's run, timeline and files. */
@@ -391,6 +403,9 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           {/* What learning did on the run, in the server's one line (its learning receipt): none until the run settles. */}
           {tab === "report" && run.learning_receipt?.text && <p className="text-small text-muted-foreground" aria-label="What learning did">{run.learning_receipt.text}</p>}
           {tab === "report" && !run.result && !view.final && <Working {...beforeAnswer(run, view)} />}
+          {tab === "report" && run.status === "completed" && run.stopped_for === "budget" && !(run.result ? run.result.final_answer : rootAnswer(run, rows))?.trim() && !run.result?.output && (
+            <p className="text-body">{endedAtCap(run.cost, rows.some((r) => r.kind === "final_answer" && !r.parent_tool_use_id && Boolean(r.text?.trim())))}</p>
+          )}
           {tab === "report" && view.final && !rootAnswer(run, rows)?.trim() && !run.result?.output && run.status !== "failed" && run.status !== "cancelled" && !run.review && (
             <p className="font-mono text-body text-muted-foreground">{NO_ANSWER}{view.canMessage ? " Send a follow-up below to ask for one." : ""}</p>
           )}

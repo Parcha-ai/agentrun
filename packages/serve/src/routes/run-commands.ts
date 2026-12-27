@@ -15,13 +15,14 @@ import type { ModelKeyTarget } from "../run-model-key.js";
 import { SAID_MAX } from "../learning.js";
 import type { BesideRunner } from "../runner/presence.js";
 import type { RunMoment, State, Status } from "../run-view.js";
-import { approve, archiveRun, cancel, type EndRequest, heldEgressOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
+import { approve, archiveRun, cancel, cancelStart, type EndRequest, heldEgressOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
 import { CommandRaced, type LaunchSealed, type Store } from "../store/index.js";
 import { staleTurn } from "../turn-budget.js";
 import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
 import { RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED } from "../run-wakes.js";
 import { ID, type Json, unknownFields } from "../validate.js";
+import { workspaceNow } from "../workspace-scope.js";
 
 export const MAX_MESSAGE = 20_000;
 /** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
@@ -32,7 +33,7 @@ const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's ho
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
 
 interface RunCommandDeps<Handed> extends MessageGuards {
-  readonly store: RunsStore & Pick<Store, "agents" | "runners" | "mutationReceipt" | "fenceMessage" | "toolAdmissions">;
+  readonly store: RunsStore & Pick<Store, "agents" | "runners" | "mutationReceipt" | "fenceMessage" | "toolAdmissions" | "settings">;
   readonly beside: BesideRunner;
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
   apiOnly(): boolean | undefined;
@@ -141,7 +142,12 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   }
 
   async function cancelRun(req: IncomingMessage, res: ServerResponse, url: URL, id: string) {
-    const run = await needRun(id);
+    const run = await needRun(id).catch(async (error: unknown) => {
+      // No run yet: a start under this id that is still copying its files stops, and makes none. Read again after, for a
+      // start that made its run meanwhile.
+      if (!(error instanceof ApiError) || error.code !== "not_found" || !ID.test(id) || !(await cancelStart(store, id, workspaceNow()))) throw error;
+      return needRun(id);
+    });
     return endOnce(req, res, url, run, "cancel", async (request) => {
       const { requested, replayed } = await cancel(store, run, request);
       if (!replayed) await triggers.restWakes(run.agentId, run.id, WAKE_CANCELLED);

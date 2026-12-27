@@ -14,7 +14,7 @@ const read = AppServer.prototype.read;
 AppServer.prototype.read = function () {
   const tell = this.options.onNotification;
   const kids = new Set();
-  const begun = new Set();
+  const begun = new Map();
   let main;
   let parked;
   const hear = (n) => {
@@ -26,24 +26,32 @@ AppServer.prototype.read = function () {
     if (late.on && kids.has(threadId) && parked?.id !== threadId) return void late.held.push(() => tell(n));
     tell(n);
   };
+  /** The turn is told: the call may be too, at once or at `go()`. */
+  const letGo = () => {
+    const { after } = parked;
+    late.go = () => {
+      parked = undefined;
+      after.forEach(hear);
+    };
+    if (!late.kept) late.go();
+  };
   this.options = { ...this.options, onNotification: (n) => {
     const { item, threadId } = n.params ?? {};
     if (late.first && n.method === 'item/started' && item?.type === 'subAgentActivity' && item.kind === late.first) {
       late.first = undefined;
-      if (!begun.has(item.agentThreadId)) return void (parked = { id: item.agentThreadId, after: [n] });
+      // The turn it starts may be told before it: the sub-agent's first for a spawn, its second for work given again.
+      const told = (begun.get(item.agentThreadId) ?? 0) > (item.kind === 'started' ? 0 : 1);
+      if (!told || late.kept) parked = { id: item.agentThreadId, after: [n] };
+      if (told && late.kept) {
+        for (const one of late.held.splice(0)) one();
+        letGo();
+      }
+      if (parked) return;
     }
     if (parked && threadId !== parked.id) return void parked.after.push(n);
     hear(n);
-    if (n.method === 'turn/started') begun.add(threadId);
-    if (n.method === 'turn/completed') begun.delete(threadId);
-    if (parked && n.method === 'turn/started') {
-      const { after } = parked;
-      late.go = () => {
-        parked = undefined;
-        after.forEach(hear);
-      };
-      if (!late.kept) late.go();
-    }
+    if (n.method === 'turn/started') begun.set(threadId, (begun.get(threadId) ?? 0) + 1);
+    if (parked && n.method === 'turn/started') letGo();
   } };
   return read.call(this);
 };
@@ -542,7 +550,7 @@ for (const model of [CODE, CLASSIC]) test(`${model}: work given again whose turn
   const first = new AbortController();
   const a = await w.open_(first.signal);
   await a.send('go');
-  await until(() => late.go && children(w).length === 2);
+  await until(() => late.go && children(w).length === 2).catch((error) => assert.fail(`${error.message}; the call ${late.go ? 'came' : 'did not come'} after its turn, sub-agent requests: ${children(w).length}, heard: ${late.order.join(', ')}`));
   const { id } = w.children().get('child_a');
   /** The turns begun in the log: the sub-agent's (`its`), or the main thread's. */
   const starts = async (its) => (await w.store.read('s1')).flatMap(({ data }) => Object.entries(data?.input?.streams ?? {})).filter(([name]) => name.startsWith('rollout:') && name.endsWith(id) === its).flatMap(([, { entries }]) => entries).filter((one) => one.data.includes('"task_started"')).length;

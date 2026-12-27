@@ -22,6 +22,7 @@ import { ALL, FLAGS, MAX_PAGES, REQUEST_MS, START_ANSWER_MS, START_MS, WAIT, bac
 import { guarded, refusalExit } from "./login.mjs";
 import { LOCAL } from "./local.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
+import { noAgentThere, refusalOf } from "./pane.mjs";
 import { apiBase, checkedBase, consoleOf, entitlementLine } from "./target.mjs";
 
 /** Names of removed commands, and pi's, removed and built in again. An older CLI installed agentrun-NAME programs for them,
@@ -453,7 +454,8 @@ const RESTART_STEP_MS = 5_000;
  *  turned away with, nothing read, while too many are under way or the server is behind. */
 const RESTART_REASONS = new Map([["server_unavailable", 503], ["loop_behind", 503], ["server_busy", 503], ["caller_busy", 429]]);
 
-/** One request: `{ response, bytes }`, `{ code }` once it was refused (its error on stderr), or `{ late: true }` once
+/** One request: `{ response, bytes }`, `{ code, status, resent }` once it was refused (its error on stderr; `resent` when
+ *  it had been sent again after a restart's or a gateway's 5xx, so an earlier try may have been taken), or `{ late: true }` once
  *  `signal`, when given, ended it first. A server restarting, or too busy for a read, is waited out as
  *  RESTART_BUDGET_MS says, nothing printed until its last answer. With `retryable`, a refusal to send again
  *  (retryAfterOf) is `{ retryAfterMs, response, bytes }` instead, nothing printed: the caller sends it again or refuses
@@ -482,7 +484,7 @@ async function request(client, { method, path, headers, body, type, signal, retr
         }
       }
       const again = retryable ? retryAfterOf(response, bytes) : undefined;
-      return again === undefined ? { code: client.refused(response, bytes) } : { retryAfterMs: again, response, bytes };
+      return again === undefined ? { code: client.refused(response, bytes), status: response.status, resent: since !== undefined } : { retryAfterMs: again, response, bytes };
     } catch (error) {
       if (signal?.aborted) return { late: true };
       if (retryable) return { dropped: error };
@@ -857,7 +859,7 @@ async function command(entry, argv, env, io) {
   if (values.all) return listAll(client, req, entry);
   if (entry.operationId === "stopRun") return stopAndSettle(client, req, args[0]);
   if (entry.operationId === "listWorkspaceDiskFiles") return diskListed(client, req);
-  if (!waits && starting) return keyedStart(client, req);
+  if (!waits && starting) return keyedStart(client, req, { say: "agentrun runs start", flags: targetFlags(values) });
   if (!waits && entry.operationId === "applyTemplate") return appliedTemplate(client, req, values, args[0]);
   if (!waits && entry.operationId === "sendMessage") {
     const sent = await sendMessage(client, req, args[0]);
@@ -871,7 +873,7 @@ async function command(entry, argv, env, io) {
     return code;
   }
   if (entry.operationId === "sendMessage") return messageAndWait(client, req, args[0], timeout);
-  return startAndWait(client, req, args[0], timeout);
+  return startAndWait(client, req, args[0], timeout, undefined, { say: "agentrun runs start", flags: targetFlags(values) });
 }
 
 const IDEMPOTENCY_KEY = "Idempotency-Key";
@@ -938,13 +940,35 @@ function grantLine(applied, sent, values) {
 /** The line a failed start ends with: its key, to send it again with and get the run it may have made, never a second. */
 const keyLine = (key) => `This start's Idempotency-Key is ${key}: send it again with --idempotency-key ${key} to get the run it may have started rather than a second one.`;
 
+/** How long a start already refused waits to learn whether its agent is there (sayNoAgent). */
+const AGENT_READ_MS = 10_000;
+
+/** After a start (`req`, POST /agents/{agent_id}/runs) the server answered 404, its error already on stderr: whether its
+ *  agent is there, asked once (GET /agents/{agent_id}, never sent again, AGENT_READ_MS at most, or `within` ms), and one line
+ *  when it is not (noAgentThere). `from` is the command it is said for: `{ say, flags }`, flags targetFlags'. True when it
+ *  said so: no run was started, so the caller leaves its keyLine out. Nothing is said when the agent is there, or when the read gives no answer to that: refused for another reason (a key that may
+ *  not read agents), late or cut off. Only for a start sent once: after a second try the first may have been taken. */
+async function sayNoAgent(client, req, { say, flags }, within = AGENT_READ_MS) {
+  const path = /^\/agents\/([^/?]+)(?=\/runs(?:\?|$))/.exec(req.path);
+  if (!path) return false;
+  let refused;
+  const quiet = { ...client, refused: (response, bytes) => ((refused = refusalOf(response, bytes)), 1) };
+  await request(quiet, { method: "GET", path: path[0], headers: {}, retryable: true, signal: AbortSignal.timeout(timerMs(Math.max(1, Math.min(AGENT_READ_MS, within)))) });
+  const none = refused && noAgentThere(decodeURIComponent(path[1]), refused);
+  if (none) client.io.stderr.write(`${say}: ${none} \`agentrun agents list${flags}\` shows the ids: give one of them instead.\n`);
+  return Boolean(none);
+}
+
 /** `runs start` without --wait: the start sent as `send` sends it (a gateway's 5xx or a server restarting waited out
- *  under its key, as request does for a keyed request), and a start that fails ends with its key (keyLine) on stderr. */
-async function keyedStart(client, req) {
+ *  under its key, as request does for a keyed request), and a start that fails ends with its key (keyLine) on stderr. A
+ *  404 whose agent is not there says that in the key's place (sayNoAgent, `from`). */
+async function keyedStart(client, req, from) {
   const key = req.headers[IDEMPOTENCY_KEY];
   try {
-    const code = await send(client, req);
-    if (code !== 0 && key !== undefined) client.io.stderr.write(`${keyLine(key)}\n`);
+    const { response, bytes, code, status, resent } = await request(client, req);
+    if (code === undefined) return printed(client, req, response, bytes);
+    const none = status === 404 && !resent && (await sayNoAgent(client, req, from));
+    if (key !== undefined && !none) client.io.stderr.write(`${keyLine(key)}\n`);
     return code;
   } catch (error) {
     if (error instanceof Exit && key !== undefined) error.message = `${error.message}\n${keyLine(key)}`;
@@ -1056,8 +1080,8 @@ async function stopAndSettle(client, req, runId) {
  *  answer (no server reached, a failed TLS handshake) it is exit 3 at once; after one, it gives up naming the key. The key is
  *  --idempotency-key's, else one made once for this command; a trigger firing's start (`trigger_firing` in the body)
  *  gets none made, the firing being its key (createRun refuses one with it, 422, and a key given is sent as given).
- *  `waiting`: waitRun's options (`turnEnd`). */
-async function startAndWait(client, req, agentId, timeout, waiting) {
+ *  `waiting`: waitRun's options (`turnEnd`). A 404 to the first try says, in the key's place, when the agent is not there (sayNoAgent, `from`). */
+async function startAndWait(client, req, agentId, timeout, waiting, from) {
   const { io } = client;
   const began = Date.now();
   const bound = timeout ?? START_MS;
@@ -1123,7 +1147,8 @@ async function startAndWait(client, req, agentId, timeout, waiting) {
       continue;
     }
     if (started.code !== undefined) {
-      if (key !== undefined) io.stderr.write(`${keyLine(key)}\n`);
+      const none = started.status === 404 && tries === 1 && (await sayNoAgent(client, req, from, timeout === undefined ? undefined : deadline - Date.now()));
+      if (key !== undefined && !none) io.stderr.write(`${keyLine(key)}\n`);
       return started.code;
     }
     const run = jsonOf(started.bytes)?.value;
@@ -1167,8 +1192,9 @@ async function local(entry, argv, env, io) {
   // An entry that passes its trailing arguments to a program of its own (`codex -- ARGS`) takes any number.
   if (!entry.restArgs && args.length !== count && !(entry.argsOptional && args.length === 0)) throw usageError(`${helpOf(entry, entry.help)}\n\n${usageOf(entry)} takes ${count || "no"} argument${count === 1 ? "" : "s"}, given ${args.length}.`);
   // startAndWait, keyedStart and uploaded are `runs start` (with --wait or not) and --attach's upload, for a command that
-  // starts runs of its own (team run): the same paths, never a copy of them.
-  const cli = { fail: (code, message) => new Exit(code, message), baseOf, targetOf, localToken, clientOf, request, privateFile, alive, BAD_HEADER, startAndWait, keyedStart, uploaded };
+  // starts runs of its own (team run): the same paths, never a copy of them, their words naming that command (`from`).
+  const from = { say: `agentrun ${entry.command.join(" ")}`, flags: targetFlags(values) };
+  const cli = { fail: (code, message) => new Exit(code, message), baseOf, targetOf, localToken, clientOf, request, privateFile, alive, BAD_HEADER, startAndWait: (client, req, agentId, timeout, waiting) => startAndWait(client, req, agentId, timeout, waiting, from), keyedStart: (client, req) => keyedStart(client, req, from), uploaded };
   return entry.run({ values, args, env, io, cli });
 }
 
