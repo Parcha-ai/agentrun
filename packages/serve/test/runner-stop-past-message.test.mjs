@@ -86,3 +86,14 @@ test("a stop that keeps the run's computer, behind a message the loop never answ
   await wait(1_000);
   assert.deepEqual(run.seen, ["steer first", `stop ${row.id}`, "computer_release"]);
 });
+
+test("a stop behind the owner's release, which the loop still has and which went past a message it can't take: the loop is told, once", async (t) => {
+  const run = await open(t, (row) => (row.kind === "steer" ? Promise.reject(new Error("not now")) : new Promise(() => {})));
+  await run.send("steer", { text: "first" });
+  await run.send("computer_release");
+  await until(() => run.seen.includes("computer_release"), "the release handed on", 8_000);
+  const row = await run.send("stop");
+  await until(() => run.seen.includes(`stop ${row.id}`), "the stop handed on", 8_000);
+  await wait(1_000);
+  assert.deepEqual(run.seen.filter((one) => one !== "steer first"), ["computer_release", `stop ${row.id}`]);
+});

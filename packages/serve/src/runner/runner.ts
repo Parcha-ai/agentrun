@@ -1412,10 +1412,13 @@ export function startRunner(options: RunnerOptions): Runner {
           // handed on once (held.passed), the cursor still before the blocked row; the message itself is never handed on.
           if (blocked) {
             if (!PASSES_A_BLOCKED_ROW.has(row.kind) || held.passed.has(row.id)) continue;
+            held.handedAt = performance.now();
             try {
               await handPast(held, row);
             } catch (error) {
               if (isFenced(error) || held.fence.state.sealed || shutdown.killed) throw error;
+            } finally {
+              held.handedAt = undefined;
             }
             continue;
           }
