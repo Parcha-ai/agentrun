@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
+import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { agent, FAUX, follow, scratch, serve, startInProcessRunner } from "./support.mjs";
 
 const { agentFolder, runFolder, scratchFolder } = await import("../dist/workspace/paths.js");
@@ -252,3 +253,75 @@ test("as a slot's own user: a run that ends as usual gives its slot back to the 
   assert.equal(helper.asked().filter((call) => call.startsWith("run 0 ")).length, 2, helper.asked().join(" | "));
   assert.deepEqual(lines.filter((line) => line.includes("is retired")), []);
 });
+
+/** A server with no runner yet, for a run that stays in its runner: on Pi, or on Claude Code's CLI (the pinned one,
+ *  against a fake model endpoint on loopback). `ran` runs `body` with a runner beside the server. */
+async function inRunner(t, kind) {
+  let options = { faux: FAUX };
+  let definition = agent(AGENT);
+  if (kind === "a CLI run") {
+    const fake = await fakeAnthropic({ reply: () => ({ text: "Claude answered." }) });
+    const saved = { ...process.env };
+    t.after(async () => {
+      for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+      Object.assign(process.env, saved);
+      await fake.close();
+    });
+    delete process.env.AGENT_MODEL_BASE_URL;
+    Object.assign(process.env, { ANTHROPIC_API_KEY: `not-a-secret-${"anthropic"}`, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: "anthropic/claude-sonnet-5-5" });
+    options = { faux: undefined };
+    definition = agent(AGENT, { harness: "claude-agent", model: "anthropic/claude-sonnet-5-5" });
+  }
+  const server = await serve(t, { ...options, runner: false });
+  assert.equal((await server.api("POST", "/agents", definition)).status, 201);
+  const { released, onEvent } = releases();
+  return {
+    server,
+    released,
+    async ran(body) {
+      const close = await startInProcessRunner(server.data, { ...options, mcpOwn: server.own, onEvent });
+      try {
+        await body();
+      } finally {
+        await close();
+      }
+    },
+  };
+}
+
+/** A run's scratch folders a link may be at, and a file behind it where the run's sweeps would reach. */
+const SCRATCH = {
+  "the agent's scratch folder": (data, runId) => [dirname(scratchFolder(data, AGENT, runId)), join(runId, "harness", "0", "kept")],
+  "the run's scratch folder": (data, runId) => [scratchFolder(data, AGENT, runId), join("harness", "0", "kept")],
+};
+
+for (const kind of ["a Pi run", "a CLI run"]) {
+  for (const [what, place] of Object.entries(SCRATCH)) {
+    test(`in its runner: ${kind} with a link at ${what} is refused at its start, what is behind the link unchanged after its end too`, { timeout: 120_000 }, async (t) => {
+      const { server, released, ran } = await inRunner(t, kind);
+      const runId = await start(server.api);
+      const [at, file] = place(server.data, runId);
+      const { target } = await linked(t, at);
+      mkdirSync(dirname(join(target, file)), { recursive: true });
+      writeFileSync(join(target, file), "kept\n");
+      const before = held(target);
+      await ran(async () => {
+        await refused(server, runId, relative(server.data, at), { target, before });
+        await until(() => released.has(runId), () => "the run was never let go");
+      });
+      assert.deepEqual(held(target), before, "unchanged once the run has ended and its runner has closed");
+    });
+  }
+
+  test(`in its runner: ${kind} with no link runs as before, its scratch folder swept at its end`, { timeout: 120_000 }, async (t) => {
+    const { server, released, ran } = await inRunner(t, kind);
+    const runId = await start(server.api);
+    await ran(async () => {
+      await follow(server.api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
+      const { body: run } = await server.api("GET", `/runs/${runId}`);
+      assert.equal(run.status, "completed", JSON.stringify(run));
+      await until(() => released.has(runId), () => "the run was never let go");
+      assert.equal(existsSync(scratchFolder(server.data, AGENT, runId)), false, "swept at the run's end");
+    });
+  });
+}
