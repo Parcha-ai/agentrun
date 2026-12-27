@@ -1606,6 +1606,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         fan: typeof bridge;
         code: ReturnType<typeof codeMode>;
         slot: Mutex;
+        /** Where a thread's calls stand, in the order Codex asked for them, until each has its line and takes the slot. */
+        entry: Mutex;
         barrier(callId: string): Promise<boolean>;
         read(): void;
         /** Whether the turn that made the call was interrupted: a call still waiting for its slot is not run. */
@@ -1624,26 +1626,36 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // host's gate, every fresh call's line goes in first too: a park seals the run's log, and a resume settles a
         // parked call only from its line (a replay-safe call whose line lags is still asked, as before). A script's nested
         // call has no line of its own: code mode tied it to its script's line before this, or declined it (code-mode.ts admit).
+        const nested = NESTED_CALL.test(callId);
         const fresh = Boolean(callId) && !ctx.isMemoized(toolKey(callId));
-        const inLog = fresh && !NESTED_CALL.test(callId) && (tool?.replay === 'never' || options.gate) ? await lane.barrier(callId) : true;
-        if (tool?.replay === 'never' && !inLog) {
-          return { contentItems: [{ type: 'inputText', text: LAGGING_RESULT }], success: false };
-        }
-        lane.read();
-        lane.before?.(callId, String(p.tool));
-        // Tracked for the invocation: a re-attach waits for it, so the next drive reads its real outcome.
-        // A script's replay-safe call runs beside its siblings, a few at a time; every other call takes the one app tool slot.
-        const fans = NESTED_CALL.test(callId) && tool?.replay === 'safe';
         // A nested call of a script that ended while the call waited for its slot is not run (code-mode.ts endedScript).
         const call = (via: typeof bridge) => (lane.cut?.(p.turnId) ? notRun(callId, String(p.tool), p.arguments ?? {}, CUT_CALL_TEXT) : lane.code.endedScript(callId) ? notRun(callId, String(p.tool), p.arguments ?? {}) : via.call(String(p.tool), p.arguments ?? {}, callId));
-        // The call's transcript entry is in the log before its intent, as the one slot's calls have it: a recovery reads which
-        // turn's script made a call from that order. Calls arriving together share the commit.
-        const run = fans
-          ? invocation.nested.run(async () => {
-              await journal.flush();
-              return call(lane.fan);
-            })
-          : lane.slot.run(() => call(lane.bridge));
+        // It looks for its line from now on, beside its siblings: calls whose lines never come wait out one bound together.
+        const looked = fresh && !nested && (tool?.replay === 'never' || options.gate) ? lane.barrier(callId) : Promise.resolve(true);
+        looked.catch(() => {}); // Read in its turn, below.
+        /** The call's line, its transcript entry, and its place in the slot. Undefined: its line never came, and it is not run. */
+        const enter = async (): Promise<{ run: Promise<ToolResult> } | undefined> => {
+          const inLog = await looked;
+          if (tool?.replay === 'never' && !inLog) return undefined;
+          lane.read();
+          lane.before?.(callId, String(p.tool));
+          // A script's replay-safe call runs beside its siblings, a few at a time; every other call takes the one app tool slot.
+          // The call's transcript entry is in the log before its intent, as the one slot's calls have it: a recovery reads which
+          // turn's script made a call from that order. Calls arriving together share the commit.
+          const run = nested && tool?.replay === 'safe'
+            ? invocation.nested.run(async () => {
+                await journal.flush();
+                return call(lane.fan);
+              })
+            : lane.slot.run(() => call(lane.bridge));
+          return { run };
+        };
+        // The calls of one answer take the slot in the order Codex asked for them, not in the order their looks came back.
+        // A script's call has no line to wait for, and its script may be what the calls in line wait behind.
+        const entered = await (nested ? enter() : lane.entry.run(enter));
+        if (!entered) return { contentItems: [{ type: 'inputText', text: LAGGING_RESULT }], success: false };
+        // Tracked for the invocation: a re-attach waits for it, so the next drive reads its real outcome.
+        const { run } = entered;
         invocation.inflight.add(run);
         void run.then(
           () => invocation.inflight.delete(run),
@@ -1657,6 +1669,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         fan: fanBridge,
         code,
         slot: invocation.fg,
+        entry: new Mutex(),
         barrier,
         read: () => mirror(),
         before: (callId, name) => {
@@ -1746,7 +1759,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
        *  built-ins are off, so nothing of its own is approved). */
       const childAnswer = async (from: Children, id: string, req: RpcServerRequest): Promise<unknown> => {
         const child = await guard(from.ready(id));
-        const lane: Lane = { bridge: child.bridge, fan: child.bridge, code: child.code, slot: child.slot, barrier: (callId) => from.barrier(child, callId), read: () => mirrorChildren(), cut: (turn) => from.cut(turn) };
+        const lane: Lane = { bridge: child.bridge, fan: child.bridge, code: child.code, slot: child.slot, entry: child.entry, barrier: (callId) => from.barrier(child, callId), read: () => mirrorChildren(), cut: (turn) => from.cut(turn) };
         return child.code.request((r: RpcServerRequest) => (r.method === 'item/tool/call' ? hostCall(r.params ?? {}, lane) : onRequest(r)))(req);
       };
       const handlers: AppServerOptions = {

@@ -92,6 +92,9 @@
  *   drive answered it (Codex's rollout writer is asynchronous);
  *   `FAKE_CODEX_LAG_MS` writes it that many ms after the call was asked, the
  *   drive's answer or not (a rollout writer behind a slow disk);
+ * - `together <JSON list of {tool, args, after, line}>` makes one answer's
+ *   calls, each asked `after` ms after the one before it, their lines written
+ *   together (`line: false`: that one's never);
  * - `escalate <command>` asks for its approval with `additionalPermissions`;
  * - `tamper shrink` / `tamper replace` truncates or replaces the rollout
  *   file mid-turn (`FAKE_CODEX_TAMPER` does it in every turn);
@@ -447,6 +450,7 @@ async function runTurn(turnId, clientId, text) {
   const patch = /^patch\s+(\S+)\s+([\s\S]*)$/.exec(trimmed);
   // `FAKE_CODEX_TAMPER=shrink|replace`: every turn tampers (a model under danger-full-access that keeps at it).
   const tamper = /^tamper\s+(shrink|replace)$/.exec(trimmed) ?? (process.env.FAKE_CODEX_TAMPER ? [null, process.env.FAKE_CODEX_TAMPER] : null);
+  const together = /^together\s+(\[[\s\S]*\])$/.exec(trimmed);
   const lag = process.env.FAKE_CODEX_LAG === '1';
   const lagMs = Number(process.env.FAKE_CODEX_LAG_MS ?? 0);
   /** The call's line now, or `lagMs` from now (the drive's answer to it does not wait for it). */
@@ -640,6 +644,20 @@ async function runTurn(turnId, clientId, text) {
     // A turn whose model answers nothing: its one request (with a remote model) is made, and nothing it says is shown.
     if (process.env.FAKE_CODEX_MODEL === 'remote') await stream(trimmed, () => {});
     last = '';
+  } else if (together) {
+    // One answer's calls: each asked `after` ms after the one before it, their lines written together, in the answer's
+    // order, `FAKE_CODEX_LAG_MS` after the first was asked. A call with `line: false` never gets its line.
+    const calls = JSON.parse(together[1]).map((one) => ({ ...one, args: one.args ?? {}, callId: `call_${randomUUID().replaceAll('-', '').slice(0, 20)}` }));
+    lineOf(() => { for (const one of calls) if (one.line !== false) write('response_item', { type: 'function_call', name: one.tool, arguments: JSON.stringify(one.args), call_id: one.callId }); });
+    const answers = [];
+    for (const one of calls) {
+      await sleep(one.after ?? 0);
+      answers.push(request('item/tool/call', { threadId: thread.id, turnId, callId: one.callId, namespace: null, tool: one.tool, arguments: one.args }));
+    }
+    for (const [at, result] of (await Promise.all(answers)).entries()) write('response_item', { type: 'function_call_output', call_id: calls[at].callId, output: result.contentItems?.map((c) => c.text).join('') ?? '' });
+    last = 'All answered.';
+    await sleep(thinkMs);
+    await say(turnId, last);
   } else if (trimmed.startsWith('[Recovery]')) {
     last = 'Recovered from the log. I will check the actual state before repeating anything.';
     await say(turnId, last);

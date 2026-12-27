@@ -50,6 +50,8 @@ export interface Child {
   readonly bridge: ExtrasBridge;
   /** Its host tool calls, one at a time, beside every other thread's. */
   readonly slot: Mutex;
+  /** Its calls wait here for their lines, in the order it asked for them (harness.ts Lane.entry). */
+  readonly entry: Mutex;
   readonly code: ReturnType<typeof codeMode>;
   tail?: MachineTail;
 }
@@ -287,6 +289,7 @@ export class Children {
       logged,
       bridge,
       slot: new Mutex(),
+      entry: new Mutex(),
       code: codeMode({
         ctx,
         machine: deps.machine.thread!(id),

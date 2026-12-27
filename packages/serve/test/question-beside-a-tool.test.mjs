@@ -48,8 +48,9 @@ const late = (name) => {
 
 /** A run whose first answer makes the calls of `round`. `approval`: its writes ask a person first. `cap`: the run's cap is
  *  spent once that answer is in. `lose`: its runner can be lost (a short lease). `hang`: the first runner's writes never
- *  end; `paid`: after a paid request its provider charged. `then`: what the second request gets. `origin`: what started the run, when no person did. */
-async function open(t, harness, round, { approval = false, cap = false, lose = false, hang = false, paid = false, then, origin } = {}) {
+ *  end; `paid`: after a paid request its provider charged. `then`: what the second request gets. `origin`: what started the run, when no person did.
+ *  `held`: for a call's tool, what the first runner's gate waits for before it is asked about that call. */
+async function open(t, harness, round, { approval = false, cap = false, lose = false, hang = false, paid = false, then, origin, held: waitsFor } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "question-beside-"));
   const opened = await stores({ runners: 2, t });
   const { server } = opened;
@@ -77,7 +78,8 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
       computerForClaim: async () => ({ release: async () => {} }),
     };
     const createLoop = createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === harness ? createAdapterLoop(async (claim, run) => {
-      const made = await program.spec(given, run, deps, claim);
+      const plain = await program.spec(given, run, deps, claim);
+      const made = !waitsFor || n > 0 ? plain : { ...plain, gate: Object.assign(async (call, ...rest) => (await waitsFor[call.tool]?.(server), plain.gate(call, ...rest)), plain.gate) };
       const spec = !hang || n > 0 ? made : { ...made, session: { ...made.session, tools: made.session.tools.map((tool) => (tool.name === "write" ? { ...tool, call: async () => {
         if (paid) await paidRequest(parallelSearchFee(10), async () => ({ billed: true }));
         return new Promise((resolve) => hung.push(() => resolve({ text: "let go" })));
@@ -236,7 +238,7 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a question be
   if (harness === "pi") for (const [decide, wrote] of [["approve", WROTE], ["deny", "write:failed"]]) test(`the question's result not written when the other call's approval parks the run (${decide}): the question stands once, the answer is asked once`, { timeout: 120_000 }, async (t) => {
     const ask = late(`ask-${decide}`);
     t.after(ask.end);
-    const run = await open(t, harness, [`ask-${decide}`, "write-1"], { approval: true });
+    const run = await open(t, harness, [`ask-${decide}`, "write-1"], { approval: true, held: { write: () => until(() => ask.begun(), "the question begun") } });
     await until(async () => ask.begun() && (await run.now()).view.pending?.kind === "approval", "the approval asked, the question begun");
     await new Promise((resolve) => setTimeout(resolve, 2_000));
     ask.end();
@@ -245,6 +247,15 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a question be
     await run.decide(decide);
     await new Promise((resolve) => setTimeout(resolve, 1_500));
     await answered(run, `Which ask-${decide}?`, [ASKED, wrote]);
+  });
+  if (harness === "pi") for (const [decide, wrote] of [["approve", WROTE], ["deny", "write:failed"]]) test(`the question not begun when the other call's approval parks the run (${decide}): the approval first, then the question stands, the answer is asked once`, { timeout: 120_000 }, async (t) => {
+    const approvalAsked = async (server) => (await journalRecords(server.readJournal(RUN), ctx)).entries.some((one) => one.kind === "agentrun.ask");
+    const run = await open(t, harness, ["ask-1", "write-1"], { approval: true, held: { ask_person: (server) => until(() => approvalAsked(server), "the approval asked") } });
+    const parked = await run.look("at the approval");
+    assert.deepEqual([parked.state, parked.pending, parked.sent, parked.calls], ["parked", "approval", 1, []]);
+    await run.decide(decide);
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    await answered(run, QUESTION.alone, [ASKED, wrote]);
   });
   test("the question's result not written when its runner is lost: the question stands once, the answer is asked once", { timeout: 120_000 }, async (t) => {
     const name = `ask-lost-${harness}`;
