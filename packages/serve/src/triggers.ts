@@ -47,7 +47,7 @@ import { API_ONLY_ENV } from "./env-switch.js";
 import { MAX_EVERY_S } from "./trigger-schedule.js";
 import { shownReason } from "./run-wake-view.js";
 import type { RunCut } from "./run-cut.js";
-import { OFF_BY_PERSON, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, wakeToldWith } from "./run-wakes.js";
+import { OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, wakeToldWith } from "./run-wakes.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { GivenSecret } from "./trigger-signatures.js";
 import { ID, IDEMPOTENCY_TTL_S, isObject, type Json, unknownFields } from "./validate.js";
@@ -1728,8 +1728,18 @@ export class Triggers {
     const skip = async (firings: readonly FiringRow[], reason: string) => {
       for (const f of firings) await this.store.triggers.settle(f.triggerId, f.key, { status: "skipped", reason });
     };
-    await skip(all.filter((f) => now > untilOf(f)), WAKE_KEPT_TOO_LONG);
-    const due = all.filter((f) => now <= untilOf(f));
+    // One a person or a stop turned off, the write that turns it off kept and its due firings not dropped (dropDue). Told by
+    // its reason: a wake at its last time reads off too, with none, and is told.
+    const offWith = (f: FiringRow) => {
+      const { disabled } = rows.get(f.triggerId)!;
+      const why = offReason(disabled);
+      return why === REMOVED_BY_PERSON ? WAKE_REMOVED : why === OFF_BY_PERSON ? WAKE_TURNED_OFF : why === WAKE_RESTS ? String((disabled as { detail?: unknown }).detail) : undefined;
+    };
+    for (const f of all) if (offWith(f) !== undefined) await skip([f], offWith(f)!);
+    if (offWith(own) !== undefined) return;
+    const on = all.filter((f) => offWith(f) === undefined);
+    await skip(on.filter((f) => now > untilOf(f)), WAKE_KEPT_TOO_LONG);
+    const due = on.filter((f) => now <= untilOf(f));
     if (due.length === 0) return;
     const rest = async (detail: string) => {
       for (const id of new Set(due.map((f) => f.triggerId))) {

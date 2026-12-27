@@ -7,8 +7,9 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
-import { WAKE_WORDS } from "../dist/run-wakes.js";
+import { RUN_STOPPED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_WORDS } from "../dist/run-wakes.js";
 import { isMessageRow } from "../dist/timeline/index.js";
+import { Triggers } from "../dist/triggers.js";
 import { fakeDesktopProvider } from "./computer-live-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
@@ -62,6 +63,8 @@ async function spent(api, run) {
   return said;
 }
 const wakesOf = async (api, run) => (await api("GET", "/triggers")).body.triggers.filter((one) => one.target.run_id === run);
+/** The key the store holds run `run`'s stop under, sent with the Idempotency-Key `sent`. */
+const stopKey = (run, sent) => `idk_${createHash("sha256").update(`/runs/${run}/stop\n${sent}`).digest("hex").slice(0, 32)}`;
 /** The messages run `id` was given, once it has completed holding `n` of them. */
 async function messages(api, id, n) {
   const { rows } = await follow(api, id, ["completed"], { deadlineMs: 60_000, done: (all) => all.filter(isMessageRow).length >= n });
@@ -233,8 +236,7 @@ test("a stop sent again with its key ends the wakes the first try left when it b
   await until(async () => (await wakesOf(api, run)).length === 1, 60_000, "the run set its wake");
   const [first] = await wakesOf(api, run);
   // The first try broke off once its stop was written, before the wakes were ended: the store holds the command under its key.
-  const key = `idk_${createHash("sha256").update(`/runs/${run}/stop\nstop-1`).digest("hex").slice(0, 32)}`;
-  await store.command(run, { kind: "stop", body: { key } });
+  await store.command(run, { kind: "stop", body: { key: stopKey(run, "stop-1") } });
   await until(async () => (await store.runs.get(run)).state === "stopped", 30_000, "the run is stopped");
   assert.equal((await store.triggers.get(first.id)).disabled, null, "the first try left the wake");
   // A person goes on with the run, and it has a new wake.
@@ -247,6 +249,79 @@ test("a stop sent again with its key ends the wakes the first try left when it b
   assert.equal((await store.triggers.get(first.id)).disabled?.reason, "wake_rests", "the wake the stop was sent for");
   assert.equal((await store.triggers.get("trg-later")).disabled, null, "the wake set since stays");
 });
+
+/** A run at work with a wake every ten minutes whose first time waits for the turn's end, and a server whose store takes the
+ *  write that turns a wake off and not the one that drops the time that waits. `release` ends the turn. */
+async function waitsAtWork(t) {
+  const { api, store, on } = await server(t);
+  const file = join(await scratch(t), "release");
+  const run = await asleep(api, "worker", [["wake", { action: "set", reason: NOTE, every_s: 600 }]], { hold: file });
+  await until(async () => (await wakesOf(api, run)).length === 1, 60_000, "the run set its wake");
+  const [{ id }] = await wakesOf(api, run);
+  await on(615);
+  await until(async () => (await store.triggers.pending(id)).some((firing) => firing.waitsOn !== null), 30_000, "the wake waits for the turn's end");
+  const [{ key }] = await store.triggers.pending(id);
+  const over = (target, own) => new Proxy(target, { get: (of, name) => own[name] ?? (typeof of[name] === "function" ? of[name].bind(of) : of[name]) });
+  const gone = over(store, { triggers: over(store.triggers, { settle: async () => assert.fail("the store went away") }) });
+  const broken = new Triggers({ store: gone, clock: fakeClock(new Date().toISOString()), wakes: true, settings: () => undefined, targetIssues: async () => [], say: () => {} });
+  t.after(() => broken.close());
+  const breaksOff = async (end) => {
+    await assert.rejects(end(broken), /the store went away/);
+    const { enabled, disabled } = await store.triggers.get(id);
+    assert.deepEqual([enabled, disabled !== null, (await store.triggers.firing(id, key)).status], [false, true, "due"], "off, its time still due");
+  };
+  const settled = async () => {
+    await on(5);
+    await until(async () => (await store.triggers.firing(id, key)).status !== "due", 30_000, "the time that waited is settled");
+    const { status, reason } = await store.triggers.firing(id, key);
+    return [status, reason];
+  };
+  return { api, store, on, run, id, breaksOff, settled, release: () => writeFile(file, "") };
+}
+
+for (const [what, end, words] of [
+  ["stopped", (engine, run) => engine.restWakes("worker", run, RUN_STOPPED), RUN_STOPPED],
+  ["turned off", (engine, _run, wake) => engine.update(wake, { enabled: false }), WAKE_TURNED_OFF],
+  ["removed", (engine, _run, wake) => engine.remove(wake), WAKE_REMOVED],
+]) {
+  test(`a wake that waits for its run's turn and is ${what}, the request broken off once the wake is off, is not told when the run completes later`, { timeout: 180_000 }, async (t) => {
+    const { api, store, run, id, breaksOff, settled, release } = await waitsAtWork(t);
+    if (what === "stopped") await store.command(run, { kind: "stop", body: { key: stopKey(run, "stop-1") } });
+    await breaksOff((engine) => end(engine, run, id));
+    let given = 1;
+    if (what === "stopped") {
+      const again = await api("POST", `/runs/${run}/stop`, {}, { "idempotency-key": "stop-1" });
+      assert.deepEqual([again.status, again.headers.get("idempotent-replayed")], [200, "true"], JSON.stringify(again.body));
+      await until(async () => (await store.runs.get(run)).state === "stopped", 30_000, "the run is stopped");
+      assert.ok((await api("POST", `/runs/${run}/messages`, { content: "Go on." })).status < 300);
+      given = 2;
+    } else await release();
+    await messages(api, run, given);
+    assert.deepEqual(await settled(), ["skipped", words]);
+    assert.equal((await messages(api, run, given)).length, given, "the run is told nothing");
+  });
+}
+
+for (const [when, looked] of [["after the server looked at it", true], ["before the server looked at it", false]]) {
+  test(`a wake turned off in a request that broke off and on again ${when} is told ${looked ? "at its next time, once" : "of the time that waited, once, and then at its next time"}`, { timeout: 180_000 }, async (t) => {
+    const { api, store, on, run, id, breaksOff, settled, release } = await waitsAtWork(t);
+    await breaksOff((engine) => engine.update(id, { enabled: false }));
+    const turnOn = async () => assert.equal((await api("PATCH", `/triggers/${id}`, { enabled: true })).status, 200);
+    if (!looked) await turnOn();
+    await release();
+    await messages(api, run, 1);
+    assert.deepEqual(await settled(), looked ? ["skipped", WAKE_TURNED_OFF] : ["sent", null]);
+    if (looked) await turnOn();
+    const before = looked ? 1 : 2;
+    assert.equal((await messages(api, run, before)).length, before);
+    await on(615);
+    assert.equal((await messages(api, run, before + 1)).length, before + 1);
+    await on(5);
+    await sleep(1_500);
+    assert.equal((await messages(api, run, before + 1)).length, before + 1, "once");
+    assert.equal((await store.triggers.get(id)).enabled, true);
+  });
+}
 
 test("no body makes or changes a wake: its mark, its reason and its run are the server's", { timeout: 120_000 }, async (t) => {
   const { api } = await server(t);
