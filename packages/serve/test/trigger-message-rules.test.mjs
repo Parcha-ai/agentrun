@@ -11,8 +11,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { verify as hookRefusal } from "../dist/standard-webhooks.js";
-import { asOwner, follow, runDir, scratch, serve, withEnv } from "./support.mjs";
-import { MESSAGE_RUN, firings, made } from "./trigger-support.mjs";
+import { raw } from "./store-target.mjs";
+import { asOwner, follow, scratch, serve, withEnv } from "./support.mjs";
+import { firings, made } from "./trigger-support.mjs";
 
 const { Webhook } = createRequire(import.meta.url)("standardwebhooks");
 const SEAL = { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") };
@@ -24,7 +25,7 @@ async function post(baseUrl, triggerId, body, secret, id = `msg_${randomBytes(8)
   return { status: res.status, body: await res.json().catch(() => null) };
 }
 
-test("a message_run target must be a capped run: refused at create and at PATCH on target.run_id, and a firing to a run whose cap is gone fails, sending nothing", { timeout: 180_000, skip: MESSAGE_RUN }, async (t) => {
+test("a message_run target must be a capped run: refused at create and at PATCH on target.run_id, and a firing to a run whose cap is gone fails, sending nothing", { timeout: 180_000 }, async (t) => {
   withEnv(t, SEAL);
   const data = join(await scratch(t), "agents");
   const first = await serve(t, { data });
@@ -42,10 +43,16 @@ test("a message_run target must be a capped run: refused at create and at PATCH 
   assert.deepEqual([patched.status, patched.body.error.fields.map((f) => f.field)], [422, ["target.run_id"]]);
   await first.close();
   // The cap gone from the run's record (nothing removes one today): the firing is refused, never an uncapped turn.
-  const file = join(runDir(data, capped.run_id), "serve.json");
-  const meta = JSON.parse(await readFile(file, "utf8"));
-  delete meta.max_cost_usd;
-  await writeFile(file, JSON.stringify(meta));
+  const db = await raw(join(data, "store.sqlite"));
+  try {
+    const { body } = await db.get("SELECT body FROM run_launch WHERE run_id = ?", capped.run_id);
+    const launch = JSON.parse(String(body));
+    assert.equal(launch.max_cost_usd, 1, "the run's record holds its cap");
+    delete launch.max_cost_usd;
+    assert.equal((await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify(launch), capped.run_id)).changes, 1);
+  } finally {
+    await db.close();
+  }
   const second = await serve(t, { data });
   assert.equal((await post(second.baseUrl, id, "{}", secret)).status, 202);
   const [failed] = await firings(second.api, id, 1);

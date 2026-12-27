@@ -5367,12 +5367,13 @@ and what the run learns reads it as the trigger's. A trigger renamed renames the
 not kept yet.
 
 A trigger's target may also be `{kind: "message_run", run_id, input: {content}}`, with a webhook or a schedule source:
-each firing sends its input to that run as `POST /v2/runs/{id}/messages` would (a steer, or a follow-up that opens a
-completed run again), under its own cap. The run must have a cap (`422` on `target.run_id` otherwise, and a firing to a
-run that has none fails), and a firing never answers a run that waits on its person (a question, an approval, its
-cap): it is `skipped`, "The run is waiting on a person.", and the run still waits. The firing's key is the message's id in the run's store, which takes
-one message per id; a firing driven again after a restart first looks for it there, so it sends the message once and
-never opens a completed run again for one it already has. A firing to a run that is working waits for it (tried every
+each firing sends its input to that run as a message, under the run's own cap. A firing to a run that has already
+ended when it is read is `failed` (`not_continuable`, for a completed run "This run is finished. Start a new run of the agent."): this server's
+own firing doesn't open it again. The run must have a cap (`422` on `target.run_id` otherwise, and a firing to a run
+that has none fails), and a firing never answers a run that waits on its person (a question, an approval, its cap): it
+is `skipped`, "The run is waiting on a person.", and the run still waits. The firing's key is the message's id in the
+run's store, which takes one message per id; a firing driven again after a restart first looks for it there, so it
+sends the message once. A firing to a run that is working waits for it (tried every
 5 s), and a trigger holds at most 20 firings due: past them a webhook event and a run now answer `429 rate_limited`
 with `Retry-After: 30`, recording nothing, and a schedule's time is `skipped`.
 
