@@ -304,15 +304,16 @@ export const CLAUDE = {
     }
     if (capLine) io.stderr.write(`${capLine}\n`);
     const back = againCommand(say, values, runId, agent);
+    // A person who left with a message typed here gets one read too: the run may have refused it since the last one.
     // A session closed for good: a run that waits at its cap when its read says so (read for its words alone,
     // END_READ_MS), whose session the server may close as a run's end; else the run's end, by its read or that close.
     const endRead = async () => (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer;
     const runEnded = closed?.code === 1000 && closed.reason === "the run ended";
-    let read = closed && (await endRead());
+    let read = (closed || (!ended && shim.typedHere)) && (await endRead());
     for (const until = Date.now() + END_WRITTEN_MS; runEnded && !endOf(read) && !atCap(read, runId, "") && Date.now() < until; read = (await endRead()) ?? read) await sleep(250);
     const waits = atCap(read, runId, targetFlags(values));
     for (const line of shim.refusedHere(ended?.refused ?? read?.refused_messages)) io.stderr.write(`${say}: ${line}\n`);
-    if (closed && !waits) {
+    if (!waits) {
       const status = endOf(read);
       if (status || runEnded) ended = { status };
     }
