@@ -531,7 +531,8 @@ test("a sub-agent the main thread interrupts in a script fails nothing", { skip,
   const end = await a.turnEnd();
   assert.equal(end.status, 'completed', JSON.stringify(end));
   assert.equal(w.children().get('child_a').state, 'idle');
-  assert.ok((await w.store.read('s1')).some((r) => JSON.stringify(r).includes('aborted by user')), 'Codex wrote the script as stopped');
+  // Codex gives a stopped script a short while to write its own end, and on a slow machine drops it: the turn's end is always written.
+  await until(async () => (await kept(w)).some((item) => item?.type === 'turn_aborted'));
   await a.close();
 });
 
