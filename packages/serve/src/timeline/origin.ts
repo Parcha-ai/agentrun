@@ -23,8 +23,10 @@ export type MessageOrigin =
   | { kind: "server"; reason: ServerReason }
   | { kind: "server"; reason: "approval_declined"; said: string }
   | { kind: "trigger"; trigger_id: string; source: TriggerSource; owner: boolean };
-type ServerReason = "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue" | "background_ended";
-const REASONS: ReadonlySet<string> = new Set<ServerReason>(["cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended"]);
+/** Why the server writes a message of its own (above), but for a declined approval's, which holds the person's words. */
+export const SERVER_REASONS = ["cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended"] as const;
+type ServerReason = (typeof SERVER_REASONS)[number];
+const REASONS: ReadonlySet<string> = new Set(SERVER_REASONS);
 const SOURCES: ReadonlySet<string> = new Set(TRIGGER_SOURCES);
 
 /** An entry kind that names the origin of the next user entry in its conversation whose text is exactly `text`: written

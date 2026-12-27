@@ -5049,7 +5049,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const summary = cause === "idle" ? kept.replace(/ while you decide\.$/, ".") : kept;
     const keep = specNow?.keep;
     if (keep && !(await keep(undefined, on).catch(() => false))) return;
-    parkedNow = await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: Date.now() } as unknown as JsonValue }), context).then(() => cause, () => undefined);
+    parkedNow = await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: Date.now(), tells: "computer_held" satisfies HostStep } as unknown as JsonValue }), context).then(() => cause, () => undefined);
   }
 
   /** At a park to collect a fal job's output (FalDelivery.finish answered a wake): whether the run's computer is kept for
