@@ -114,7 +114,8 @@ export function createTurnMessages(live: {
     if (commandId !== undefined) theGate.expect(writesCliMessage(origin, requestId), { take: [commandId] }).catch(() => undefined);
     // Waited on before it is placed: the model may take it before steer() resolves.
     const took = modelTook(steerId);
-    const placing = theSession.steer!(text, steerId, "steer", origin ? { origin } : undefined);
+    // Called at once, inside an async function: what steer() throws at once is a failed placing, as what its promise rejects is.
+    const placing = (async () => theSession.steer!(text, steerId, "steer", origin ? { origin } : undefined))();
     try {
       // A resumed turn's CLI starts once its asked call is answered (`askOpen`), and the answer is delivered after this
       // row: waited on here, the two would wait for each other. A placing that fails is tried again as the turn ends

@@ -56,6 +56,7 @@ import { AGENTS_DIR } from "./workspace/paths.js";
 import { inputIssues, inputSchemaOf, isObject, type Json, MODEL_REF } from "./validate.js";
 import { RUN_FILE_CUT_MAX } from "./run-files.js";
 import { errLine } from "./line-out.js";
+import { spokenAnswer, spokenProblems } from "./template-eval-spoken.js";
 import { ON_DATA_WITH_SERVER } from "./template-eval-words.js";
 import { PATTERN_MS, PatternTimeout, testPattern } from "./pattern-bound.js";
 
@@ -282,7 +283,9 @@ function fixtureOf(text: string, name: string, at: string, bad: (message: string
           if (problem) bad(`${at}: tools.${tool}.answers[${i}].when${j}.${key}: ${problem}`);
         }
       }
+      for (const problem of spokenProblems(answer.result, `${at}: tools.${tool}.answers[${i}].result`)) bad(problem);
     }
+    if (isObject(spec.default)) for (const problem of spokenProblems(spec.default, `${at}: tools.${tool}.default`)) bad(problem);
     tools[tool] = { description: spec.description as string, input: spec.input as Json, answers: answers as Answer[], ...(isObject(spec.default) ? { default: spec.default } : {}), ...(isObject(spec.search) ? { search: spec.search as FakeSearch } : {}) };
   }
   return { server: value.server, description: value.description, tools };
@@ -1398,7 +1401,9 @@ export function verdictOf(answer: string): { pass: boolean; reason: string } | u
 
 // ---- the fakes -------------------------------------------------------------------------------------------------------
 
-export type Fake = { name: string; url: string; calls: ToolCall[]; close: () => Promise<void> };
+/** `texts`: the text each job of the run was sent, by its request id, which a result's $spoken marker speaks. It and
+ *  `calls` are one run's, emptied before the next. */
+export type Fake = { name: string; url: string; calls: ToolCall[]; texts: Map<string, string>; close: () => Promise<void> };
 
 /** A fake MCP server for `fixture` on loopback, Streamable HTTP through the official SDK, one stateless server per
  *  request; every tool call is recorded (its gate name and arguments) and answered from the fixture as it is written, so
@@ -1408,13 +1413,14 @@ export async function startFake(name: string, fixture: McpFixture): Promise<Fake
     throw new Error(`a case with an mcp fixture needs @modelcontextprotocol/server installed beside agentrun-serve: ${(error as Error).message}`);
   });
   const calls: ToolCall[] = [];
+  const texts = new Map<string, string>();
   const factory = () => {
     const server = new McpServer({ name: `fake-${name}`, version: "1.0.0" });
     for (const [tool, spec] of Object.entries(fixture.tools)) {
       server.registerTool(tool, { description: spec.description, inputSchema: fromJsonSchema(spec.input as Parameters<typeof fromJsonSchema>[0]) }, (args: unknown) => {
         const given = isObject(args) ? args : {};
         calls.push({ tool: mcpToolName(name, tool), arguments: given });
-        return fakeAnswer(fixture, tool, given) as never;
+        return spokenAnswer(fakeAnswer(fixture, tool, given), given, texts, `The fake ${fixture.server}'s ${tool}`) as never;
       });
     }
     return server;
@@ -1438,7 +1444,7 @@ export async function startFake(name: string, fixture: McpFixture): Promise<Fake
   });
   await new Promise<void>((resolve) => http.listen(0, LOOPBACK, resolve));
   const { port } = http.address() as { port: number };
-  return { name, url: `http://${LOOPBACK}:${port}/mcp`, calls, close: () => new Promise<void>((resolve) => (http.close(() => resolve()), http.closeAllConnections())) };
+  return { name, url: `http://${LOOPBACK}:${port}/mcp`, calls, texts, close: () => new Promise<void>((resolve) => (http.close(() => resolve()), http.closeAllConnections())) };
 }
 
 async function bytesOf(req: IncomingMessage): Promise<Buffer> {
@@ -2085,7 +2091,10 @@ async function runCase(ctx: Ctx, one: EvalCase): Promise<CaseResult> {
     for (const layout of layouts) {
       for (let n = 1; n <= total; n++) {
         options.signal?.throwIfAborted();
-        for (const fake of fakes) fake.calls.length = 0;
+        for (const fake of fakes) {
+          fake.calls.length = 0;
+          fake.texts.clear();
+        }
         const result = layout ? await mailRun(ctx, one, n, fakes, layout) : one.feed ? await feedRun(ctx, one, n, fakes) : await runOnce(ctx, one, n, fakes);
         log(`case ${one.name} run ${n}${layout ? ` (${layout})` : ""}: ${result.status}, ${result.pass ? "pass" : "FAIL"}${result.cost_usd === null ? "" : ` (${usd(result.cost_usd)})`}`);
         runs.push(result);

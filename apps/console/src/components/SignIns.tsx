@@ -65,10 +65,10 @@ export function SignIns({ agent, v2, onAgent, poll, refresh }: { agent: Agent; v
         setSaid({ tone: "warn", text: `${known ? `${known.text} ` : "Forgotten. "}The agent couldn't be read again.` });
       }
     } catch (e) {
-      // serve names the run in `held_by` (its save lease) or `handed_to` (a run it was handed that is still going).
+      // serve names the run in `held_by` (its save lease) or `handed_to` (a run it was handed that is still going, or that ended or parked within the vendor's settle window).
       const held = e instanceof ClientError && e.code === "sign_in_held" ? ((e.details?.held_by ?? e.details?.handed_to) as string | undefined) : undefined;
       setSaid(e instanceof ClientError && e.code === "sign_in_held"
-        ? { tone: "warn", text: "A run is using this sign-in; you can forget it when that run ends.", ...(held ? { run: held } : {}) }
+        ? { tone: "warn", text: "A run is using this sign-in or has just used it: try again shortly after the run ends or pauses.", ...(held ? { run: held } : {}) }
         : { tone: "error", text: `Not forgotten: ${problemOf(e)}` });
       setAsking(null);
     } finally { setBusy(false); }
@@ -77,7 +77,7 @@ export function SignIns({ agent, v2, onAgent, poll, refresh }: { agent: Agent; v
   const forgetButton = ({ key, items }: { key: string; items: SignIn[] }) => {
     const label = items.length === 1 ? `Forget the ${vendor(items[0].provider)} sign-in` : `Forget the saved sign-ins for ${names(items.map((s) => vendor(s.provider)))}`;
     const held = items.some((s) => s.state === "held");
-    return <Button size="sm" variant="ghost" disabled={busy || held} aria-label={label} title={held ? "A run is using it: forget it once that run ends." : undefined}
+    return <Button size="sm" variant="ghost" disabled={busy || held} aria-label={label} title={held ? "A run is using it or has just used it: forget it shortly after that run ends or pauses." : undefined}
       onClick={() => { setSaid(null); setAsking(key); }}>Forget</Button>;
   };
 

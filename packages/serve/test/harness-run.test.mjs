@@ -58,8 +58,9 @@ test("one turn of three paid requests costs their sum, once: never twice", { tim
 });
 
 // A runner's crash is its process's (support.mjs crashRunner: runner.ts kill, nothing released, no write of its loops
-// lands), and a lease short enough that the next runner takes the run up within the case.
-const CRASHABLE = { leaseMs: 1_500, renewEveryMs: 300, stopMarginMs: 300, pollMs: 20, commandPollMs: 30 };
+// lands), and a lease short enough that the next runner takes the run up within the case, and long enough that a slow
+// write of the store, which the lease's renewal waits behind, never loses the live runner's claim: that cuts one request more.
+const CRASHABLE = { leaseMs: 4_000, renewEveryMs: 300, stopMarginMs: 300, pollMs: 20, commandPollMs: 30 };
 
 test("a run whose runner dies mid-turn after a paid request resumes on the next runner and finishes; each paid request counted once; its timeline says it was taken over", { timeout: 90_000 }, async (t) => {
   const lines = [];
@@ -367,11 +368,11 @@ for (const harness of ["claude-agent", "codex", "opencode"]) {
   });
 }
 
-test("capabilities say which harnesses run each tool: the file tools, bash and the background tools (in a box), ask_person, the web tools, the email tools, calendar_events, the browser, fal and the three host tools over a run's own tools on every harness, the rest on pi", async (t) => {
+test("capabilities say which harnesses run each tool: the file tools, bash and the background tools (in a box), ask_person, the web tools, the email tools, calendar_events, wake, the browser, fal and the three host tools over a run's own tools on every harness, the rest on pi", async (t) => {
   const { api } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS) });
   const tools = Object.fromEntries((await api("GET", "/capabilities")).body.tools.map((tool) => [tool.name, tool.harnesses]));
   const every = ["pi", "claude-agent", "codex", "opencode"];
-  const hosted = ["read", "write", "edit", "bash", "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list", "ask_person", "web_fetch", "web_search", "web_save", "fal", "email_search", "email_read", "email_draft", "email_send", "email_file", "calendar_events", "browser", "tools_search", "tools_call", "codemode"];
+  const hosted = ["read", "write", "edit", "bash", "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list", "ask_person", "web_fetch", "web_search", "web_save", "fal", "email_search", "email_read", "email_draft", "email_send", "email_file", "calendar_events", "wake", "browser", "tools_search", "tools_call", "codemode"];
   for (const name of hosted) assert.deepEqual(tools[name], every, name);
   for (const [name, harnesses] of Object.entries(tools)) if (!hosted.includes(name)) assert.deepEqual(harnesses, ["pi"], name);
 });

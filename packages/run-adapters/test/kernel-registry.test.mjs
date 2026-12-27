@@ -132,6 +132,17 @@ test("bash is bounded: no timeout runs at the default, more than the hands' ceil
   assert.match(words.description, /at most 295 s; for longer work use bash_background\.$/);
 });
 
+test("on a computer, bash's description says a program the command leaves running is ended with it; with another shell it does not", () => {
+  const bashOf = (shell) => hostToolDefs({ maxExecS: 295, shell }).find((tool) => tool.name === "bash");
+  const start = "Execute a bash command in the current working directory. Returns combined stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.";
+  const leftRunning = " A program the command leaves running (with &, nohup or setsid) is ended with it: start one that should keep running, such as a server, with bash_background.";
+  const bounded = ` Each command is stopped after ${BASH_DEFAULT_TIMEOUT_S} s by default, at most 295 s`;
+  assert.equal(bashOf("local").description, `${start}${bounded}.`);
+  assert.equal(bashOf("none"), undefined);
+  for (const shell of ["local", "none"]) assert.doesNotMatch(JSON.stringify(hostToolDefs({ maxExecS: 295, shell })), /leaves running|bash_background/);
+  assert.equal(bashOf("computer").description, `${start}${leftRunning}${bounded}; for longer work use bash_background.`);
+});
+
 test("a failure is an answer, its words apart from the output: a timed-out bash keeps what it printed first, then the timeout and the cap's words", async () => {
   // bash's own run over the hands, as a host gives it: the output as text, a timeout as the answer's error.
   const run = async (args, call) => {
@@ -170,7 +181,7 @@ test("the background tools run on the computer's processes: start, read, write s
   t.after(() => hands.processes.reap());
   const call = (name, args) => registry().invoke(name, args, { hands });
   const started = await call("bash_background", { command: "echo hello; read line; echo got $line" });
-  assert.match(started.text, /^Started background process 1 \(process group \d+\)\. Its output goes to background\/1\/output\.log in work\/: read it with bash_output \{"id": "1"\}, write its stdin with bash_input, end it with bash_signal\.$/);
+  assert.match(started.text, /^Started background process 1 \(process group \d+\)\. Its output goes to background\/1\/output\.log in work\/: read it with bash_output \{"id": "1"\}, write its stdin with bash_input, end it with bash_signal\. It is ended when this run ends: say so to a person who expects it to stay\.$/);
   assert.equal(started.details.id, "1");
   await until(async () => (await call("bash_output", { id: "1" })).text.includes("hello"), "the first line");
   const sent = await call("bash_input", { id: "1", text: "there\n" });

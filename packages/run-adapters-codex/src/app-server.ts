@@ -63,6 +63,16 @@ export function wellFormed<T>(value: T): T {
   return JSON.parse(text.replace(LONE_SURROGATE_ESCAPE, '$1\\ufffd')) as T;
 }
 
+/** What `p` settles to, or what `late` gives once `ms` pass. The timer is cleared as soon as the wait is over, also when `p` rejects. */
+export async function within<T, L>(p: Promise<T>, ms: number, late: () => L): Promise<T | L> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([p, new Promise<void>((r) => (timer = setTimeout(r, ms))).then(late)]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export interface AppServerOptions {
   onNotification?: (n: RpcNotification) => void;
   onRequest?: (r: RpcServerRequest) => Promise<unknown>;
@@ -100,7 +110,7 @@ export class AppServer {
         else if (typeof msg.method === 'string') this.options.onNotification?.(msg as RpcNotification);
       }
     } catch {}
-    const exit = await Promise.race([this.proc.exited, new Promise<undefined>((r) => setTimeout(r, 1000, undefined))]);
+    const exit = await within(this.proc.exited, 1000, () => undefined);
     const how = exit ? (exit.signal ?? `code ${exit.code}`) : 'stdout closed';
     const err = new Error(`codex app-server exited (${how}): ${this.proc.stderrTail().trim().slice(-800)}`);
     this.closedWith = err;

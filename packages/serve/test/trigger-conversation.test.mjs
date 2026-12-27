@@ -8,9 +8,10 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ApiError } from "../dist/errors.js";
+import { openStore } from "../dist/store/index.js";
 import { webhook } from "../dist/trigger-webhook.js";
 import { follow, scratch, serve, withEnv } from "./support.mjs";
-import { firings, hookServer, made, until } from "./trigger-support.mjs";
+import { fakeClock, firings, hookServer, keyOf, made, until } from "./trigger-support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
 
 const { Webhook } = createRequire(import.meta.url)("standardwebhooks");
@@ -94,6 +95,84 @@ test("demo: a webhook trigger's conversation is one run per thread: the first ev
   assert.deepEqual([after.status, after.run_id], ["sent", runId], JSON.stringify(after));
   await follow(second.api, runId, ["completed"], { done: (rows) => rows.some((r) => r.origin === "trigger" && /Still there\?/.test(JSON.stringify(r))) });
   assert.equal((await second.api("GET", "/agents/threads/runs")).body.runs.length, 1, "still one run");
+});
+
+test("a webhook keeps its newest 200 settled firings and any older firing still due", async (t) => {
+  withEnv(t, SEAL);
+  const clock = fakeClock(new Date().toISOString());
+  const { api, baseUrl, store } = await serve(t, { triggerClock: clock });
+  await made(api, "history");
+  for (const withDue of [false, true]) {
+    const created = await api("POST", "/triggers", { ...conversational("history"), name: withDue ? "pending" : "settled" });
+    assert.equal(created.status, 201);
+    const { id, signing_secret: secret } = created.body;
+    const row = (event, status) => ({ key: keyOf("webhook", id, event), by: "webhook", nominalAt: clock.now(), status });
+    const due = row("pending", "due");
+    const skipped = Array.from({ length: 200 }, (_, i) => row(String(i), "skipped"));
+    await store.triggers.record(id, [...(withDue ? [due] : []), ...skipped]);
+
+    const event = { conversation: THREAD, opens: false, text: "Follow up" };
+    const latest = await post(baseUrl, id, event, secret, "latest");
+    assert.equal(latest.body.status, "skipped");
+    const list = async () => (await api("GET", `/triggers/${id}/firings`)).body.firings;
+    const history = await list();
+    assert.equal(history.filter((f) => f.status === "skipped").length, 200);
+    assert.equal(history[0].key, latest.body.key);
+    assert.ok(!history.some((f) => f.key === skipped[0].key));
+    if (withDue) assert.ok(history.some((f) => f.key === due.key && f.status === "due"));
+
+    const replay = await post(baseUrl, id, event, secret, "0");
+    assert.equal(replay.replayed, "true");
+    assert.deepEqual(await list(), history);
+  }
+});
+
+test("a failed history prune warns, the webhook starts its run once and the next firing trims the history", async (t) => {
+  withEnv(t, SEAL);
+  const lines = [];
+  const clock = fakeClock(new Date().toISOString());
+  let atPrune;
+  const { api, baseUrl, store } = await serve(t, {
+    triggerClock: clock, runner: false, log: (line) => lines.push(line),
+    async openStore(config) {
+      const opened = await openStore(config);
+      t.mock.method(opened.triggers, "prune", async (id) => {
+        atPrune = await opened.triggers.firing(id, keyOf("webhook", id, "open"));
+        throw new Error("history write failed");
+      }, { times: 1 });
+      return opened;
+    },
+  });
+  await made(api, "history");
+  const created = await api("POST", "/triggers", conversational("history"));
+  assert.equal(created.status, 201);
+  const { id, signing_secret: secret } = created.body;
+  const due = keyOf("webhook", id, "pending");
+  await store.triggers.record(id, [
+    { key: due, by: "webhook", nominalAt: clock.now(), status: "due" },
+    ...Array.from({ length: 200 }, (_, i) => ({ key: keyOf("webhook", id, String(i)), by: "webhook", nominalAt: clock.now(), status: "skipped" })),
+  ]);
+
+  const event = { conversation: THREAD, text: "Hello" };
+  const opened = await post(baseUrl, id, event, secret, "open");
+  assert.equal(atPrune?.status, "due");
+  assert.equal(opened.status, 202);
+  assert.equal(opened.body.key, atPrune.key);
+  assert.ok(lines.some((line) => line.includes("condition=triggers_unwritable") && line.includes(`trigger=${id}`) && line.includes("level=warn")));
+  const start = await settled(api, id, opened.body.key);
+  assert.equal(start.status, "started");
+  const history = async () => (await api("GET", `/triggers/${id}/firings`)).body.firings;
+  assert.equal((await history()).length, 202);
+
+  const next = await post(baseUrl, id, { conversation: "other", opens: false, text: "Follow up" }, secret);
+  assert.equal(next.body.status, "skipped");
+  const shown = await history();
+  assert.equal(shown.filter((f) => f.status !== "due").length, 200);
+  assert.ok(shown.some((f) => f.key === due && f.status === "due"));
+  assert.equal(shown[0].key, next.body.key);
+  const replay = await post(baseUrl, id, event, secret, "open");
+  assert.deepEqual([replay.replayed, replay.body.run_id], ["true", start.run_id]);
+  assert.equal((await api("GET", "/agents/history/runs")).body.runs.length, 1);
 });
 
 test("a conversation trigger's body: its conversation and opens read, its text what the run is told, its other short fields named as attrs; a bad conversation, opens or text is refused naming the field", () => {

@@ -9,6 +9,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { addressForms } from "../dist/calendar/address.js";
 import { redactLearned, redactSecrets } from "../dist/redact/secrets.js";
+import { CALL_RESULT_CHARS } from "../dist/timeline/index.js";
+import { cut } from "../dist/timeline/util.js";
 import { adversarial, BACKSLASH, BOM, CUT_KEY, DENSE, ENTRIES, fill, SHY, short, SIZE, WORK_PARTS, workPartName, ZWSP } from "./fixtures/redact-work.mjs";
 
 /** A held value of 64 characters in no secret's shape. */
@@ -22,6 +24,19 @@ const fakePem = (count) => {
   const lines = Array.from({ length: count }, (_, i) => `${String(i).padStart(4, "0")}${body.slice(i % 32, (i % 32) + 60)}`);
   return { lines, pem: [`-----BEGIN ${"PRIVATE KEY"}-----`, ...lines, `-----END ${"PRIVATE KEY"}-----`].join("\n") };
 };
+
+/** How the rows of an escape's tail write a text: `u`, a character as JSON's escape of `level` backslashes; `spelled`, a
+ *  value whose tenth character is one; `prose`, `rest` right after a Python escape in prose; `list`, two strings side
+ *  by side that an apostrophe opens, inside a JSON string. */
+const TAILS = (() => {
+  const u = (char, level) => `${BACKSLASH.repeat(level)}u${char.charCodeAt(0).toString(16).padStart(4, "0")}`;
+  return {
+    u,
+    spelled: (level, value = P24[1]) => `${value.slice(0, 9)}${u(value[9], level)}${value.slice(10)}`,
+    prose: (level, rest) => `x ${P24[0]}${BACKSLASH.repeat(level)}x41${rest} y`,
+    list: (first, second) => `{"a": "{'a': '${first}' '${second}'}"}`,
+  };
+})();
 
 /** Each case: the text, the held values, what no entry point shows (`hides`), and where an entry point's contract fixes
  *  its answer, that answer (`exact`). `entries` narrows a case to the entry points whose contract it is. */
@@ -1097,25 +1112,71 @@ const CASES = [
       ["holding a literal \\x41, a character before it written as a \\u escape in prose", `${H}${B}x41${R}`, `x ${B}u00${H.charCodeAt(0).toString(16)}${H.slice(1)}${B}x41${R} y`],
     ].map(([what, value, text, shown]) => ({ name: `one family's view: a held value ${what}${shown ? "" : " withholds the text"}`, text, values: [value], hides: [H.slice(0, 8), R.slice(0, 8)], exact: shown ? Object.fromEntries(Object.keys(ENTRIES).map((name) => [name, shown])) : all }));
   })(),
-  // A known gap, pinned (#4283). A held value with no backslash of its own that starts inside a Python escape's tail: right
-  // after a broken "\x4" (the value starts with a hex digit) or after a bare backslash (it starts with "x" and two hex
-  // digits), and has another of its characters written as a \u escape. The view through Python's escapes reads the
-  // escape whole ("A"), taking the value's first characters with it; the view of JSON's escapes alone, which would read
-  // the "\x" as itself, is read only where the text has no Python escape or a held value has a backslash of its own:
-  // reading it for every held value is past WORK, as is reading it where a value starts with a tail character (every
-  // value's hex and base64 forms do). So each of these shows as it came. After a complete escape ("\x04" then "1Yk9..."),
-  // the same value is withheld: the gap is only a value whose start an escape's tail swallows.
+  // A held value that starts inside a Python escape's tail and has another of its characters written as one of JSON's
+  // escapes: the view of Python's escapes reads the escape whole and the value's first characters with it, so holds reads
+  // each such escape's tail again, and the text after it, as JSON's escapes alone read them. Each withholds the text on
+  // every entry point, as the control does, whose value stands after an escape that ends before it.
   ...(() => {
     const [H, R] = P24;
     const B = String.fromCharCode(92);
     const all = (shown) => Object.fromEntries(Object.keys(ENTRIES).map((name) => [name, shown]));
-    const spelled = `${R.slice(0, 9)}${B}u00${R.charCodeAt(9).toString(16)}${R.slice(10)}`;
+    const { u, spelled, prose, list } = TAILS;
+    const hidden = (what, text, value) => ({ name: `an escape's tail: a held value that starts in it, ${what}, withholds the text`, text, values: [value], hides: [H.slice(0, 8), R.slice(0, 8)], exact: all("[redacted]") });
+    const control = (what, text, value) => ({ ...hidden(what, text, value), name: `an escape's tail: ${what}, withholds the text (control)` });
+    const kept = (what, text, value) => ({ name: `an escape's tail: ${what}, shows as it came`, text, values: [value], hides: [], exact: all(text) });
+    const joined = `hold-${R}`;
+    const id = "1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d";
+    const hex = Buffer.from(H).toString("hex");
+    const base64 = Buffer.from(joined).toString("base64");
     return [
-      ...[`1${R}`, `x41${R}`].map((value) => {
-        const text = `x ${H}${B}x41${spelled} y`;
-        return { name: `one family's view: a held value starting inside the tail of a \\x41 before it (${value.slice(0, value.length - R.length)}), a character in it written as a \\u escape in prose, shows as it came (known gap, #4283)`, text, values: [value], hides: [], exact: all(text) };
-      }),
-      { name: "one family's view: a held value starting with a hex digit right after a complete \\x04, a character in it written as a \\u escape in prose, withholds the text (control, #4283)", text: `x ${H}${B}x041${spelled} y`, values: [`1${R}`], hides: [R.slice(0, 8)], exact: all("[redacted]") },
+      hidden("at its last digit", prose(1, spelled(1)), `1${R}`),
+      hidden("at its first character after the backslash", prose(1, spelled(1)), `x41${R}`),
+      control("a held value right after an escape that ends before it", `x ${H}${B}x041${spelled(1)} y`, `1${R}`),
+      hidden("at its first digit", prose(1, spelled(1)), `41${R}`),
+      control("a held value that starts right after the escape", prose(1, spelled(1)), R),
+      // Two levels, and a string an apostrophe opens, in one string and in two put side by side.
+      ...[`1${R}`, `41${R}`, `x41${R}`].flatMap((value, i) => [
+        hidden(`at two levels (${i + 1})`, prose(2, spelled(2)), value),
+        hidden(`in strings an apostrophe opens, inside a JSON string (${i + 1})`, list(`${H}${B}${B}x41`, spelled(2)), value),
+      ]),
+      control("a held value in a string an apostrophe opens", `{'a': '${H}${B}x41${spelled(1)}'}`, `1${R}`),
+      control("a held value in a string an apostrophe opens, inside a JSON string", `{"a": "{'a': '${H}${B}${B}x41${spelled(2)}'}"}`, `1${R}`),
+      // The other kind of escape: an apostrophe with a backslash before it.
+      hidden("at the backslash of an escaped apostrophe", list(`${H}${B}${B}'${R.slice(0, 4)}`, spelled(2).slice(4)), `${B}'${R}`),
+      control("a held value that starts at an escaped apostrophe", `x ${H}${B}'${spelled(1)} y`, `'${R}`),
+      control("a held value that starts at an escaped apostrophe, at two levels", `x ${H}${B}${B}'${spelled(2)} y`, `'${R}`),
+      // The needles of a held value other than itself.
+      { ...hidden("written in hex", `x ${H}${B}x4${spelled(1, hex)} y`, H), hides: [H.slice(0, 8), hex.slice(1, 9)] },
+      { ...hidden("written in base64", `x ${H}${B}x4${spelled(1, base64)} y`, joined), hides: [H.slice(0, 8), base64.slice(1, 9)] },
+      { ...hidden("an identifier in capitals", `x ${H}${B}x4${spelled(1, id.toUpperCase())} y`, id), hides: [H.slice(0, 8), id.slice(1, 8).toUpperCase()] },
+      { ...hidden("an identifier in capitals with no separators", `x ${H}${B}x4${spelled(1, id.replaceAll("-", "").toUpperCase())} y`, id), hides: [H.slice(0, 8), id.slice(1, 8).toUpperCase()] },
+      // Several escapes in a row, of either family, before the value's start and across it.
+      hidden("several escapes before it", prose(1, `${B}x42${B}x41${spelled(1)}`), `1${R}`),
+      { ...hidden("each of its other characters an escape", prose(1, [...R].map((char) => u(char, 1)).join("")), `1${R}`), hides: [H.slice(0, 8), u(R[0], 1)] },
+      control("a held value that runs through several escapes", prose(1, `${B}x42${B}x43${spelled(1)}`), `1${B}x42${B}x43${R}`),
+      hidden("running through several escapes", list(`${H}${B}${B}x41${B}${B}x42`, `${B}${B}x43${spelled(2)}`), `1${B}x42${B}x43${R}`),
+      // A held value that itself holds a quote, a backslash or a line break, inside it and as its last character.
+      ...[["a quote", '"', `${B}${B}${B}"`], ["a backslash", B, B.repeat(4)], ["a line break", "\n", `${B}${B}n`]].flatMap(([what, char, written]) => [
+        hidden(`${what} in it`, list(`${H}${B}${B}x41`, `${spelled(2)}${written}${H}`), `1${R}${char}${H}`),
+        hidden(`${what} at its end`, list(`${H}${B}${B}x41`, `${spelled(2)}${written}`), `1${R}${char}`),
+        control(`a held value with ${what} in it, in prose`, prose(1, `${spelled(1)}${written.slice(written.length / 2)}${H}`), `1${R}${char}${H}`),
+      ]),
+      hidden("a slash in it, escaped", prose(1, `${R}${B}/${H}`), `1${R}/${H}`),
+      // The text's end.
+      hidden("ending with the text", `x ${H}${B}x41${spelled(1)}`, `1${R}`),
+      hidden("ending with the text in an escape", `x ${H}${B}x41${R.slice(0, -1)}${u(R.at(-1), 1)}`, `1${R}`),
+      kept("a held value whose last escape is cut short by the text's end", `x ${H}${B}x41${R.slice(0, -1)}${u(R.at(-1), 1).slice(0, -1)}`, `1${R}`),
+      ...["", "x", "x4"].map((tail) => kept(`an escape cut short after ${tail.length} characters by the text's end`, `x ${u(H[0], 1)}${H.slice(1)}${B}x41 ${B}${tail}`, `x41${R}`)),
+      // No held value there, a part of one, and one that starts elsewhere.
+      kept("escapes with no held value near", `x ${H}${B}x41${B}x42 ${u("e", 1)} ${B}' y`, `1${R}`),
+      kept("only a part of a held value", prose(1, spelled(1).slice(0, 14)), `1${R}`),
+      kept("only a part of a held value, at two levels", list(`${H}${B}${B}x41`, spelled(2).slice(0, 15)), `1${R}`),
+      kept("a held value but its last character", prose(1, spelled(1).slice(0, -1)), `1${R}`),
+      kept("a held value whose first character is another", prose(1, spelled(1)), `2${R}`),
+      kept("a held value whose first character is another, at two levels", list(`${H}${B}${B}x41`, spelled(2)), `2${R}`),
+      kept("a held value that starts one character later", prose(1, spelled(1)), `1${R.slice(1)}`),
+      kept("a held value that starts one character later, at two levels", prose(2, spelled(2)), `1${R.slice(1)}`),
+      { name: "an escape's tail: a held value that starts in it and is written as it is is cut in place (control)", text: prose(1, R), values: [`1${R}`], hides: [R.slice(0, 8)], exact: all(`x ${H}${B}x4[redacted] y`) },
     ];
   })(),
   // A held value that holds a "," or a ":", split there by JSON: a login written as a name and its value, two halves
@@ -1449,6 +1510,110 @@ for (const c of CASES) {
     assert.deepEqual(problems, []);
   });
 }
+
+test("an escape's tail: what comes out, put through again, comes out as it is", () => {
+  const problems = [];
+  for (const c of CASES.filter((one) => one.name.startsWith("an escape's tail"))) {
+    for (const [name, entry] of Object.entries(ENTRIES)) {
+      const once = entry(c.text, c.values);
+      if (once !== c.exact[name]) problems.push(`${c.name}: ${name} answers ${short(once)}`);
+      if (entry(once, c.values) !== once) problems.push(`${c.name}: ${name} answers ${short(entry(once, c.values))} the second time`);
+    }
+  }
+  assert.deepEqual(problems, []);
+});
+
+// Every offset around an edge, not one: the escape, each of the value's characters and the escape in it lie across it
+// in turn. `split`: a space in the value's text too, so that a piece's edge falls inside it.
+const PIECE = 8192;
+/** What a text read in pieces of at most `limit` characters, each ending after its last space, shows of a value held
+ *  from `start` to `end`: the piece it is in withheld, or the whole text where a piece's edge splits it. No piece is read
+ *  past `enough` characters of the text as it came, and what shows no more than that then ends in "...". */
+const inPiecesOf = (text, start, end, limit, enough = text.length) => {
+  const out = [];
+  let from = 0;
+  while (from < text.length && from <= enough) {
+    const to = text.length - from <= limit ? text.length : text.lastIndexOf(" ", from + limit - 1) + 1;
+    if (from < end && start < to) {
+      if (start < from || end > to) return "[redacted]";
+      out.push("[redacted]");
+    } else out.push(text.slice(from, to));
+    from = to;
+  }
+  const shown = out.join("");
+  return from < text.length && shown.length <= enough ? `${shown}...` : shown;
+};
+for (const split of [false, true]) {
+  const [H, R] = P24;
+  const value = `1${R}`;
+  const body = TAILS.spelled(1);
+  const held = `${H}${BACKSLASH}x41${split ? `${body.slice(0, 5)} ${body.slice(5)}` : body}`;
+  const textAt = (edge, offset, after) => {
+    const before = `${fill("word ", edge + offset - 1)} `;
+    // The value starts at the escape's last digit.
+    return { text: `${before}${held}${after}`, start: before.length + H.length + 3, end: before.length + held.length };
+  };
+  const offsets = Array.from({ length: held.length + 21 }, (_, i) => i - held.length - 10);
+  const what = split ? ", split by a space," : "";
+
+  test(`an escape's tail: a held value${what} at every offset around a piece's edge is withheld`, () => {
+    const problems = [];
+    for (const offset of offsets) {
+      const { text, start, end } = textAt(PIECE, offset, " words after it");
+      const shown = inPiecesOf(text, start, end, PIECE);
+      for (const name of ["redactedAnswer", "redactedCall"]) {
+        const out = ENTRIES[name](text, [value]);
+        if (out !== shown) problems.push(`${name} at ${offset}: ${short(out.slice(-60))}, not ${short(shown.slice(-60))}`);
+        if (ENTRIES[name](out, [value]) !== out) problems.push(`${name} at ${offset}: not the same the second time`);
+      }
+      const whole = ENTRIES.runFile(text, [value]);
+      if (whole !== "[redacted]") problems.push(`runFile at ${offset}: ${short(whole.slice(-60))}`);
+    }
+    assert.deepEqual(problems, []);
+  });
+
+  test(`an escape's tail: a held value${what} at every offset around a cut is withheld`, () => {
+    const problems = [];
+    for (const offset of offsets) {
+      // A row's head: cut from a text read whole.
+      const row = textAt(200, offset, " words after it");
+      for (const name of ["redacted", "redactSecrets"]) {
+        const out = ENTRIES[name](row.text, [value]);
+        if (out !== "[redacted]") problems.push(`${name} at ${offset}: ${short(out)}`);
+      }
+      // A call's result, cut to what a reader is shown.
+      const call = textAt(CALL_RESULT_CHARS, offset, fill(" words after it", PIECE));
+      const shown = cut(inPiecesOf(call.text, call.start, call.end, PIECE, CALL_RESULT_CHARS), CALL_RESULT_CHARS);
+      const out = ENTRIES.redactedCall(call.text, [value]);
+      if (out !== shown) problems.push(`redactedCall at ${offset}: ${out.length} characters, ${short(out.slice(-60))}, not ${shown.length}, ${short(shown.slice(-60))}`);
+    }
+    assert.deepEqual(problems, []);
+  });
+}
+
+test("an escape's tail: a text read in pieces that is withheld whole for the rest of it stays so", () => {
+  const [H, R] = P24;
+  const { u, spelled } = TAILS;
+  const value = `1${R}`;
+  const B = BACKSLASH;
+  const text = (rest) => `${fill("word ", PIECE - 200)} ${H}${B}x41${spelled(1)} ${fill("word ", 300)} ${rest}`;
+  const problems = [];
+  // An escape further on that the text read as one stands for the whole of: withheld before this spelling was read too.
+  for (const rest of [`${u("q", 2)} end`, `${B}${B}x21 end`, `${B}" end`]) {
+    for (const name of ["redactedAnswer", "redactedCall"]) {
+      const out = ENTRIES[name](text(rest), [value]);
+      if (out !== "[redacted]") problems.push(`${name}, ${short(rest)}: ${short(out.slice(-60))}`);
+    }
+  }
+  // Without one, only the piece that holds the value is withheld.
+  const came = text("end");
+  const shown = `[redacted]${came.slice(came.lastIndexOf(" ", PIECE - 1) + 1)}`;
+  for (const name of ["redactedAnswer", "redactedCall"]) {
+    const out = ENTRIES[name](came, [value]);
+    if (out !== shown) problems.push(`${name}: ${short(out.slice(-60))}, not ${short(shown.slice(-60))}`);
+  }
+  assert.deepEqual(problems, []);
+});
 
 test("valueLeft: a held value only a view finds, wholly inside a cut in place, is not left; split by a cut's edge, it is", async () => {
   // New with valueLeft (redact/secrets.ts): imported where it is read, so the cases above still run on a build without it.

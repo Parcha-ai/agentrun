@@ -211,7 +211,7 @@ async function cutRunFile(store: RunReadsStore, runId: string, workspace: Worksp
     // The run's end erased what its caller handed it: where those sat in this file is its census's to say. Read here, the
     // one read that cuts by it; the cut names it by digest, so a census written since withholds this answer and the cut
     // read again after it (underCut) builds it anew.
-    const census = await store.runs.launch(runId).then((row) => row.census, () => null);
+    const census = await store.runs.launchWithCensus(runId).then((row) => row.census, () => null);
     if (res.destroyed) return;
     if (census === null || censusDigest(census) !== cut.censusDigest) return { withheld: WITHHELD_UNCOUNTED };
     const held = censusCut(census, rel, bytes, text, deps.sealKey);

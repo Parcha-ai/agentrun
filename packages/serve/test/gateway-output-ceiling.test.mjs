@@ -42,6 +42,13 @@ test("a token plan's own output limit does not cut the model on the gateway", as
   assert.equal(gatewayOutputCeiling(catalog, "fireworks/kimi-k2.7-code", undefined), GATEWAY_OUTPUT);
 });
 
+test("Gemini 4 Argon and Carbon keep 32,768 in every id form", async () => {
+  const catalog = await catalogPrices();
+  for (const id of ["gemini-4-argon", "google/gemini-4-argon", "agent-model/gemini-4-argon", "gemini-4-carbon", "google/gemini-4-carbon", "agent-model/google/gemini-4-carbon"]) {
+    assert.equal(gatewayOutputCeiling(catalog, id, undefined), 32_768, id);
+  }
+});
+
 test("the cap holds a Qwen request at 16,384 output tokens", async () => {
   const capModel = capModelOf(await routeOf(undefined, { ...process.env, ...gatewayEnv("http://127.0.0.1:9/v1", "cerebras/qwen-3.8-27b") }, "default", PI_WIRES));
   assert.deepEqual([capModel.outputCeiling, capModel.baseCeiling], [QWEN, undefined]);
