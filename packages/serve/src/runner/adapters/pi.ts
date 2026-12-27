@@ -43,7 +43,7 @@ export interface PiRun {
   readonly registry: Registry;
   /** The Harness reads its models through this (HarnessOptions.models as a function): the adapter sets them at open. */
   setModels(models: Models): void;
-  /** Whether the next summary goes up to the last answer, as after a request the model refused as too long. The Harness
+  /** Whether the next summary goes up to the last answer, as after a request refused as too long. The Harness
    *  reads it as pi picks what to summarise (HarnessOptions.settings as a function). */
   summariseAll?(all: boolean): void;
 }
@@ -616,7 +616,8 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           // replaced before the answer is stored, so neither the history every later request replays nor the journal
           // holds them, and that call alone fails (beforeTool, afterTool).
           omitNestedArguments(message);
-          // After a request the model refuses as too long, pi summarises up to its last answer, and goes on.
+          // After a request refused as too long, by the model or before it is sent (its input fills the window), pi
+          // summarises up to its last answer, and goes on.
           if (message.stopReason === "error" && isContextOverflow(message)) summariseAll(api.conversationId, true);
           Object.assign(message, { agentrunRequestOutcome: sessionRequestOutcome(message) });
           // The turn's facts, for its calls' results: the input its request held (cached input included), the answer's
