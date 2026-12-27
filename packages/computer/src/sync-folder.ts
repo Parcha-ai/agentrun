@@ -35,7 +35,7 @@ import { type ByteBudget, type Release, SYNC_WINDOW_BYTES, syncBudget } from "./
 import { type TarEntry, tarStream, untarPieces } from "./tar.js";
 
 /** The most entries (files, directories and links) a synced folder holds: over it, a sync fails, kind limit. */
-export const SYNC_MAX_ENTRIES = 200_000;
+export const SYNC_MAX_ENTRIES = 150_000;
 /** The most bytes a synced folder's files hold together: over it, a sync fails, kind limit. */
 export const SYNC_MAX_BYTES = 2 * 1024 ** 3;
 /** How many pulls (files.read or tar.pull) are in flight at once, and how many puts: computerd's MaxPulls is 8. */
