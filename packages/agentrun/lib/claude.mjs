@@ -296,8 +296,11 @@ export const CLAUDE = {
     }
     // A row of our own: a killed TUI leaves the cursor where it was, in its input box.
     if (signal && terminal) {
+      // The cursor kept: leaving the other screen, when none is open, returns to the last one kept.
+      io.stdout.write("\x1b7");
       terminal.restore();
-      io.stdout.write("\r\n\x1b[J");
+      // Claude Code's own modes off and its title cleared, then the new row.
+      io.stdout.write("\x1b[>4m\x1b[?2031l\x1b[?1016l\x1b[?7h\x1b]0;\x07\r\n\x1b[J");
     }
     if (capLine) io.stderr.write(`${capLine}\n`);
     const back = againCommand(say, values, runId, agent);

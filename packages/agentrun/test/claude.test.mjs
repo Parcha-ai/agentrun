@@ -237,7 +237,7 @@ test("left on a terminal: its modes are put back, and the CLI's lines start on a
   job.stdout.on("data", (chunk) => (shown += chunk));
   const [code] = await once(job, "close");
   assert.equal(code, 0, shown);
-  assert.match(shown, /\x1b\[\?1049l[^\n]*\x1b\]0;\x07\r*\n\x1b\[Jagentrun claude: run run-7 holds a short while/);
+  assert.match(shown, /\x1b7\x1b\[<u\x1b\[\?1049l[^\n]*\x1b\[>4m\x1b\[\?2031l\x1b\[\?1016l\x1b\[\?7h\x1b\]0;\x07\r*\n\x1b\[Jagentrun claude: run run-7 holds a short while/);
   assert.doesNotMatch(shown, /claude --cloud/);
 });
 

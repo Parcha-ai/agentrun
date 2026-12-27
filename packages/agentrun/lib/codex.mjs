@@ -191,9 +191,8 @@ export function leaveRoom(out, args, sock, ownHome) {
 
 /** What a Codex a signal ended leaves on the terminal, undone: Codex 0.172 puts nothing back on SIGTERM, SIGHUP or SIGINT.
  *  Its keyboard flags popped on its own screen (each screen keeps its own), that screen left, any flags pushed before it
- *  popped, the cursor shown, mouse, focus and bracketed paste reports off, colors reset. For Claude Code, killed: its key,
- *  color-scheme and pixel-mouse reports off, line wrap on, the window title cleared. */
-const SCREEN_BACK = "\x1b[<u\x1b[?1049l\x1b[<u\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[0m\x1b[>4m\x1b[?2031l\x1b[?1016l\x1b[?7h\x1b]0;\x07";
+ *  popped, the cursor shown, mouse, focus and bracketed paste reports off, colors reset. */
+const SCREEN_BACK = "\x1b[<u\x1b[?1049l\x1b[<u\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[0m";
 
 /** The terminal as the TUI found it, where stdin is one: its tty mode (`stty -g`). `restore()` after a Codex a signal ended:
  *  the mode back (Codex leaves it raw, which runs each later line into the next) and SCREEN_BACK written to `out`.
