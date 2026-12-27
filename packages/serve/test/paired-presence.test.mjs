@@ -38,8 +38,9 @@ function ends(t) {
 }
 
 /** Two servers over one store, their dials sent to `next.to`, else to each in turn; `sockets` counts each one's dials.
- *  `onActions` is what the computer does with a run's input before it answers. */
-async function pair(t, onActions) {
+ *  `onActions` is what the computer does with a run's input before it answers; `onPersonStop` is told each run a Stop
+ *  pressed at the computer stops. */
+async function pair(t, onActions, onPersonStop) {
   const after = ends(t);
   const store = await openSqliteStore({ file: join(await scratch(t), "store.sqlite") });
   after(() => store.close());
@@ -48,7 +49,7 @@ async function pair(t, onActions) {
   const servers = Object.fromEntries(names.map((name) => {
     const hub = new AttachHub();
     const presence = new PairedPresence(store.settings, name);
-    const routes = createAttachRoutes({ store, hub, runnerApart: true, presence, relay: { runners: store.runners, reach: liveReachOf({}, sealKey) } });
+    const routes = createAttachRoutes({ store, hub, runnerApart: true, presence, relay: { runners: store.runners, reach: liveReachOf({}, sealKey) }, onPersonStop });
     let tick = Promise.resolve();
     const ticks = setInterval(() => void (tick = tick.then(() => routes.tick())), 50);
     let closed;
@@ -138,6 +139,61 @@ test("a run takes a paired computer whichever server its dials land on: its rout
   watching = false;
   await watch;
   assert.deepEqual(notes, [], "no server called it missing");
+});
+
+test("Stop pressed at a computer whose run moved to a runner reached through the other server stops that run once, a stop that fails tried again; the runner's hub knows it as stopped, and the run's route says so", { timeout: 60_000 }, async (t) => {
+  const stops = [];
+  const all = await pair(t, undefined, async (run, held) => {
+    stops.push([run, held]);
+    if (stops.length === 1) throw new Error("the store did not answer");
+  });
+  const { store, a, b, next, computer, driver } = all;
+  const first = await runnerOf(all, "runner-a");
+  const second = await runnerOf(all, "runner-b");
+  next.to = "a";
+  driver.start();
+  const take = async (relay, runner) => assert.equal((await takeRoute({ settings: store.settings, runners: store.runners }, computer, { runner, incarnation: relay.incarnation, run: "run-1", until: Date.now() + 3_600_000 })).taken, true);
+  await take(first, "runner-a");
+  await until("the first runner has the computer", () => first.dial.hub.online(computer));
+  next.to = "b";
+  await take(second, "runner-b");
+  await until("the second runner has it, through b", () => second.dial.hub.online(computer) && b.routes.relayedTo(computer) === "runner-b");
+  driver.pressStop();
+  await until("the run is stopped", () => stops.length === 2);
+  assert.deepEqual(stops, [["run-1", true], ["run-1", true]]);
+  await until("the runner's hub has it stopped", () => second.dial.hub.stopped(computer) && !second.dial.hub.online(computer));
+  await until("the route says why", async () => /pressed Stop there/.test((await readRoute(store.settings, computer)).refused ?? ""));
+  await until("no server has it", async () => (await a.routes.elsewhere(computer)) === undefined && b.routes.relayedTo(computer) === undefined);
+  assert.equal(stops.length, 2);
+});
+
+test("Stop pressed while the run is between two runners: its first runner gone and its route dropped, the Stop still names that run, as one that no longer holds the computer; with no run it names none", { timeout: 60_000 }, async (t) => {
+  const stops = [];
+  const all = await pair(t, undefined, async (run, held) => void stops.push([run, held]));
+  const { store, a, next, computer, driver } = all;
+  next.to = "a";
+  driver.start();
+  await until("the computer on a", () => a.hub.online(computer));
+  // The route of a runner that is not running: the box is moved for it, its dial is refused, and it comes back to the hub.
+  const { seen } = await seeRoute(store.settings, computer);
+  assert.equal(await replaceRoute(store.settings, computer, seen, { runner: "runner-gone", incarnation: "inc-1", run: "run-1", until: Date.now() + 3_600_000, refused: null }), true);
+  await until("the route is dropped, and the computer is back on a", async () => (await readRoute(store.settings, computer)).runner === null && a.hub.online(computer));
+  driver.pressStop();
+  await until("the run is stopped", () => stops.length === 1);
+  assert.deepEqual(stops, [["run-1", false]]);
+  await until("a let it go", () => !a.hub.online(computer));
+
+  driver.start();
+  await until("the person allowed it again", () => a.hub.online(computer) && !a.hub.stopped(computer));
+  driver.stop();
+  await until("it quit", () => !a.hub.online(computer));
+  await until("its note is gone", async () => (await store.settings.get(`paired_route:${computer}`)) === undefined);
+  driver.start();
+  await until("attached with no note", () => a.hub.online(computer));
+  driver.pressStop();
+  await until("it stopped", () => a.hub.stopped(computer));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(stops.length, 1, "no run to stop");
 });
 
 test("a paired computer removed through one server is closed on the other, and its driver stops", { timeout: 60_000 }, async (t) => {

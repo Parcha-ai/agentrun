@@ -40,7 +40,8 @@ export const PAIRED_BRING_POLL_MS = 500;
 const ROUTE_TRIES = 5;
 
 /** A paired computer's route: the runner whose hub holds the box for `run` (and that runner's incarnation), the hold's
- *  end (ms), and the server's note of why a route was refused or dropped. All null: no route, the server's hub. */
+ *  end (ms), and the server's note of why a route was refused or dropped. All null: no route, the server's hub. A note
+ *  with a run and no runner: the route was dropped as its runner went, and that run has not taken the box again yet. */
 export type Route = {
   readonly runner: string | null;
   readonly incarnation: string | null;
@@ -74,9 +75,9 @@ export function routeOf(value: unknown): Route {
   const runner = text(row.runner);
   const incarnation = text(row.incarnation);
   const refused = text(row.refused);
-  // A route names its runner, its incarnation and its run together, or none of them.
+  // A route names its runner, its incarnation and its run together; a note alone may name the run it was dropped from.
   const run = text(row.run);
-  if (runner === null || incarnation === null || run === null) return { ...EMPTY_ROUTE, refused };
+  if (runner === null || incarnation === null || run === null) return { ...EMPTY_ROUTE, run: refused === null ? null : run, refused };
   const until = typeof row.until === "number" && Number.isFinite(row.until) ? row.until : null;
   return { runner, incarnation, run, until, refused };
 }
