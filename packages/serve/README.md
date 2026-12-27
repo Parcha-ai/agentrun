@@ -5408,43 +5408,35 @@ with `Retry-After: 30`, recording nothing, and a schedule's time is `skipped`.
 
 #### Runs that wake themselves: `AGENTRUN_RUN_WAKES=1`
 
-Off by default. On, two things change:
-
-- **A trigger's message opens a completed run again.** A `message_run` firing to a completed run starts that run's next
-  turn, in the same run and under the same cap, once per firing also when the server dies in between. A run a person
-  stopped is not opened: the firing is `skipped`. Off, it is `failed` (`not_continuable`), as above.
-- **A run may set a wake on itself** with the tool `wake`, granted by name in an agent's `tools`, on every harness. It
-  ends its turn, reads `completed`, and goes on by itself when the wake comes. Each wake is a turn of the run, paid under
-  its cap; a run with no cap can set none.
+Off by default. A run that has to wait sets a wake and ends its turn. When the wake comes, the same run goes on. Give the
+agent the tool `wake`; the run then calls it itself, on every harness:
 
 ```json
 { "action": "set", "reason": "Look whether the export is done.", "in_s": 3600 }
-{ "action": "set", "reason": "Mend what the review asks.", "pull_request": { "repository": "acme/widgets", "number": 12 } }
 ```
 
-A wake comes once (`in_s`, `at`), again and again (`every_s`, `cron` with `timezone`), or when something happens on a
-pull request. `until` ends the last two. A run has at most 5 wakes at once, each 60 s or more away and none more than 30
-days ahead. `list` shows its own and `remove` takes one back.
+While it sleeps, the run reads `completed`, with `wake: {trigger_id, why, at}` beside it, and makes no model call. The
+console shows it as Sleeping, with why and until when, and a person can remove the wake there. Each wake is a turn under
+the run's own spend cap; a run with no cap can set none.
 
-- **What the run reads** is a sentence of the server's. Its own reason and what an event names stand in a block marked
-  untrusted, so words it copied from elsewhere never come back to it as a person's. Wakes due together are one message.
-- **What a person sees.** A completed run that will wake has `wake: {trigger_id, why, at}` in `GET /v2/runs/{id}` and in
-  the runs lists (`at` null: it waits for its pull request), and the console shows it as Sleeping. The wake is a row of
-  `GET /v2/triggers`: `PATCH` turns it on or off or renames it, `DELETE /v2/triggers/{trigger_id}` removes it, and the
-  run sets none like it until a person writes to it again.
-- **When it never comes.** Stopping, cancelling or archiving the run puts its wakes to rest, and deleting the run deletes
-  them. A wake due while the run works waits for the end of its turn.
-- **A pull request** needs a GitHub App connected here, and a run in no workspace. The run hears of a review (by a
-  person the repository trusts, or by another App), of a check that failed on the newest commit, and of the merge or the
-  close, which is the last. What comes within 30 s is one message, of names and links only. It hears nothing of a push,
-  of a check of an older commit, of a cancelled check, or of reviews by this server's own App. GitHub sends no event for
-  a new conflict or for all checks having passed, and it names no pull request on a check of a fork's: a run that needs
-  those sets a time too. Issue comments and commit statuses do not wake it either.
-- **An App connected before the switch was on** hears of no review and no check. On GitHub, give it Checks: read and
-  subscribe it to "Pull request review" and "Check run". Connect GitHub asks for both while the switch is on.
+**Other wakes.** `at` for a date-time, `every_s` or `cron` for again and again, `pull_request` for a review, a failed
+check, the merge or the close of a pull request. A run has at most 5 wakes, each 60 s to 30 days away.
+
+**What ends a wake.** Stopping, cancelling, archiving or deleting the run. After a person removes one, the run sets none
+like it until a person writes to it again.
+
+For whoever runs the server:
+
 - **Turning it on and off.** Turn it on once every server and runner of the store runs this version, and off before you
-  go back to an older one. Off, the wakes stay in the store as they are: nothing fires and nothing is lost, and what came
-  due meanwhile comes once when it is on again.
+  go back to an older one. Off, the wakes stay in the store, and what came due meanwhile comes once when it is on again.
+- **Triggers.** A wake is a row of `GET /v2/triggers`. While the switch is on, any `message_run` trigger also opens a
+  completed run again, once per firing. It never opens a run a person stopped: that firing is `skipped`.
+- **Pull requests** need a GitHub App connected here and a run in no workspace. An App connected before the switch was on
+  needs Checks: read and the events "Pull request review" and "Check run" added on GitHub. The run hears
+  nothing of a new conflict, of all checks having passed, or of a check of a fork's, so it sets a time too when it
+  waits for one of them.
+- **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
+  untrusted, so they never pass for a person's words.
 
 #### Conversations: one run per sender thread
 
