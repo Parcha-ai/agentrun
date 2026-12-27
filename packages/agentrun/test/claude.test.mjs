@@ -27,9 +27,9 @@ const quiet = { stderr: { write: () => true } };
  *  of the env it was given for that (`<itself>.ran`); or writes what
  *  it was launched with (SAW, once its signal handlers are in place), writes in its temp folder as the TUI does
  *  ($TMPDIR/claude-<uid>), stays FAKE_STAY_MS (FAKE_LEAVES: having left its session at once), and on SIGTERM or SIGHUP
- *  writes there again a moment before it exits. */
+ *  prints the resume hint Claude Code prints and writes there again a moment before it exits. */
 const FAKE_CLAUDE = `#!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { connect as connectTls } from "node:tls";
@@ -42,7 +42,7 @@ if (args[0] === "--version") {
 }
 // Its signal handlers first: SAW, written after them, says it is ready. FAKE_HANG: it takes no SIGTERM (a TUI that hangs).
 if (process.env.FAKE_HANG) process.on("SIGTERM", () => {});
-else for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => setTimeout(() => (mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true }), writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/at-exit", "x"), process.exit(0)), 300));
+else for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => (writeSync(1, "Resume this session with:\\nclaude --cloud " + args[1] + "\\n"), setTimeout(() => (mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true }), writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/at-exit", "x"), process.exit(0)), 300)));
 mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true });
 writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/telemetry", "x");
 writeFileSync(process.env.SAW, JSON.stringify({ args, self: process.argv[1], cwd: process.cwd(), env: process.env, pid: process.pid }));
@@ -224,6 +224,21 @@ test("left while its program goes on (Claude Code's own agents screen, whose ses
   assert.ok(Date.now() - at < 30_000, "not waited out");
   assert.throws(() => process.kill(saw().pid, 0), "the program is gone");
   assert.match(out.err, /holds a short while for a client, then ends; its conversation is kept\. To attach again meanwhile: agentrun claude --run run-7/);
+  assert.doesNotMatch(out.out + out.err, /claude --cloud/, "no way back that cannot reach the run");
+});
+
+test("left on a terminal: its modes are put back, and the CLI's lines start on a cleared row of their own", { timeout: 60_000, skip: process.platform !== "linux" && "util-linux script" }, async (t) => {
+  const { dir, claude, env } = setUp("claude-left-terminal");
+  const { base } = await standIn(t);
+  const command = [process.execPath, BIN, "claude", "--agent", "coder", "--base-url", base, "--claude", claude].map((word) => `'${word}'`).join(" ");
+  const job = spawn("script", ["-qec", command, "/dev/null"], { cwd: dir, env: { ...env, FAKE_LEAVES: "1", FAKE_STAY_MS: "50000" }, stdio: ["pipe", "pipe", "inherit"] });
+  t.after(() => job.kill("SIGKILL"));
+  let shown = "";
+  job.stdout.on("data", (chunk) => (shown += chunk));
+  const [code] = await once(job, "close");
+  assert.equal(code, 0, shown);
+  assert.match(shown, /\x1b\[\?1049l[^\n]*\x1b\]0;\x07\r*\n\x1b\[Jagentrun claude: run run-7 holds a short while/);
+  assert.doesNotMatch(shown, /claude --cloud/);
 });
 
 test("in a GitHub checkout on a server of one's own, the TUI is launched on the model of the repo's agent, one bound to it or one made now, with no read of the agent for it", { timeout: 60_000 }, async (t) => {
@@ -511,6 +526,7 @@ test("the run's end closes the TUI and says so; a message too large for the run'
   assert.equal(out.code, 0, out.err);
   assert.ok(Date.now() - started < 20_000, "closed at the run's end, not left");
   assert.match(out.err, /agentrun claude: run run-7 ended \(cancelled\): its Claude Code session with it\n$/);
+  assert.doesNotMatch(out.out + out.err, /claude --cloud/);
   assert.deepEqual(readdirSync(join(dir, "tmp")), [], "the launch folder removed once the TUI exited, after its last write");
 
   const big = await standIn(t, { closeWith: { code: 1009, reason: "", afterMs: 300 } });
@@ -533,7 +549,7 @@ test("the run's end closes the TUI and says so; a message too large for the run'
     if (code) assert.match((await cli(env, ["claude", "--run", "run-7", "--base-url", gone.base, "--claude", claude], { cwd: dir })).err, /Run run-7 is paused at its cap\. To go on: agentrun runs raise-cap run-7 --max-cost-usd 5/);
   }
 
-  // A TUI that takes no SIGTERM is made to end (a SIGKILL after 5 s): the run's end never leaves the command waiting. The
+  // A TUI that takes no SIGTERM is ended all the same: the run's end never leaves the command waiting. The
   // run ends only once the TUI's handler that ignores SIGTERM is in place (it wrote its own SAW), so the SIGTERM alone
   // can never end it.
   const hungSaw = join(dir, "hung-saw.json");

@@ -2143,7 +2143,7 @@ test("the terminal kept for a Codex a signal ends: its tty mode read before, put
   kept.restore();
   assert.deepEqual(calls.at(-1), ["stty", "500:5:bf:8a3b:3:1c:7f:15:4:0:1:0:11:13:1a:0:12:f:17:16:0:0:0"]);
   assert.ok(written.indexOf("\x1b[<u") < written.indexOf("\x1b[?1049l"), "the keyboard flags on Codex's screen popped before it is left");
-  for (const mode of ["\x1b[?1049l", "\x1b[?25h", "\x1b[?2004l", "\x1b[?1000l", "\x1b[?1006l", "\x1b[0m"]) assert.ok(written.includes(mode), JSON.stringify(mode));
+  for (const mode of ["\x1b[?1049l", "\x1b[?25h", "\x1b[?2004l", "\x1b[?1000l", "\x1b[?1006l", "\x1b[0m", "\x1b[>4m", "\x1b[?2031l", "\x1b[?1016l", "\x1b[?7h", "\x1b]0;\x07"]) assert.ok(written.includes(mode), JSON.stringify(mode));
 });
 
 test("the TUI's config puts Codex on its own screen: the person's [tui] table kept, their alternate_screen replaced", async () => {

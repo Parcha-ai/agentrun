@@ -16,7 +16,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
-import { childSignals, endChild, endedFirst, keptTerminal, QUIET, signalled, startingSignals, textMessages } from "./codex.mjs";
+import { childSignals, endedFirst, keptTerminal, QUIET, signalled, startingSignals, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
 import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, cancelUnattached, CLOSE_MS, endOf, goOn, ID, paneUp, probe, recordPace, REFUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, WATCH_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
@@ -250,7 +250,8 @@ export const CLAUDE = {
     let closed;
     let left = false;
     let exited = false;
-    const close = () => endChild(tui);
+    // A SIGKILL: at any end it can handle, Claude Code prints `claude --cloud <session>`, which cannot reach the run.
+    const close = () => tui.kill("SIGKILL");
     shim.closed.then((how) => !exited && !ended && (how.left ? (left = true) : (closed = how), close()));
     // Each watching read has WATCH_MS, and any still out when the TUI exits is dropped: a server gone quiet never holds
     // the shell.
@@ -293,7 +294,11 @@ export const CLAUDE = {
       if (signal && signals.by !== "SIGHUP") terminal?.restore();
       return signalled(signals.by);
     }
-    if (signal) terminal?.restore();
+    // A row of our own: a killed TUI leaves the cursor where it was, in its input box.
+    if (signal && terminal) {
+      terminal.restore();
+      io.stdout.write("\r\n\x1b[J");
+    }
     if (capLine) io.stderr.write(`${capLine}\n`);
     const back = againCommand(say, values, runId, agent);
     // A session closed for good: a run that waits at its cap when its read says so (read for its words alone,
