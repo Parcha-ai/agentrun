@@ -58,8 +58,9 @@ test("one turn of three paid requests costs their sum, once: never twice", { tim
 });
 
 // A runner's crash is its process's (support.mjs crashRunner: runner.ts kill, nothing released, no write of its loops
-// lands), and a lease short enough that the next runner takes the run up within the case.
-const CRASHABLE = { leaseMs: 1_500, renewEveryMs: 300, stopMarginMs: 300, pollMs: 20, commandPollMs: 30 };
+// lands), and a lease short enough that the next runner takes the run up within the case, and long enough that a slow
+// write of the store, which the lease's renewal waits behind, never loses the live runner's claim: that cuts one request more.
+const CRASHABLE = { leaseMs: 4_000, renewEveryMs: 300, stopMarginMs: 300, pollMs: 20, commandPollMs: 30 };
 
 test("a run whose runner dies mid-turn after a paid request resumes on the next runner and finishes; each paid request counted once; its timeline says it was taken over", { timeout: 90_000 }, async (t) => {
   const lines = [];

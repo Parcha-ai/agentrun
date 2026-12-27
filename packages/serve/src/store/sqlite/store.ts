@@ -76,7 +76,7 @@ import { createRunIn } from "../run-create.js";
 import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, waitForNewRunner } from "../new-runner-wait.js";
 import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, nameUnanswered, recordLedger, refuseLeftovers, refuseMovedOn, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
-import { readableJson,readLaunch, readLearningStarts, readSeededBefore, readUsageMetadata, rewriteLaunch, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
+import { readableJson, readLaunch, readLaunchWithCensus, readLaunchWithCensusDigest, readLearningStarts, readSeededBefore, readUsageMetadata, rewriteLaunch, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
 import { fenced, transitionRunIn } from "../run-transition.js";
 import { mcpRecordKeys } from "../mcp-record-keys.js";
@@ -1835,7 +1835,7 @@ class SqliteStore implements Store, LeaseStore {
       // started nor taken by the host with no run) is free once no earlier event of its conversation is due; any other
       // waiter once its trigger has room, and never while an earlier event of its conversation is due.
       waiting: async (clockNow) =>
-        (await db.all<FiringRecord & { free: number | boolean }>(
+        (await db.all<FiringRecord & { free: number | boolean; parked: number | boolean }>(
           `SELECT ${FIRING_COLUMNS.split(", ").map((c) => `f.${c}`).join(", ")},
              (NOT EXISTS (SELECT 1 FROM trigger_firings e WHERE ${earlierInConversation("e", "f", d)})
                AND CASE WHEN substr(f.waits_on, 1, 5) = 'turn:' THEN NOT EXISTS (SELECT 1 FROM runs w WHERE w.id = substr(f.waits_on, 6) AND w.state NOT IN (${FINAL_SQL}))
@@ -1843,12 +1843,13 @@ class SqliteStore implements Store, LeaseStore {
                        AND (h.status = 'started' OR (h.status = 'sent' AND h.run_id IS NULL))))
                  OR t.max_active_runs IS NULL OR (SELECT COUNT(*) FROM runs r WHERE ${roomRun("r", "f.trigger_id")})
                    + (SELECT COUNT(*) FROM trigger_firings s WHERE s.trigger_id = f.trigger_id AND ${holdsRoom("s")})
-                   + (SELECT COUNT(DISTINCT s.run_id) FROM trigger_firings s WHERE s.trigger_id = f.trigger_id AND ${reopensRun("s")}) < t.max_active_runs) END) AS free
+                   + (SELECT COUNT(DISTINCT s.run_id) FROM trigger_firings s WHERE s.trigger_id = f.trigger_id AND ${reopensRun("s")}) < t.max_active_runs) END) AS free,
+             (substr(f.waits_on, 1, 5) = 'turn:' AND EXISTS (SELECT 1 FROM runs p WHERE p.id = substr(f.waits_on, 6) AND p.state = 'parked')) AS parked
            FROM trigger_firings f JOIN triggers t ON t.id = f.trigger_id
            WHERE f.status = 'due' AND f.waits_on IS NOT NULL ORDER BY f.at, f.${d.firingOrder}`,
           clockNow, clockNow,
         // A comparison reads 1 on SQLite and true on Postgres.
-        )).map((r) => ({ ...firingOf(r), free: r.free === 1 || r.free === true })),
+        )).map((r) => ({ ...firingOf(r), free: r.free === 1 || r.free === true, parked: r.parked === 1 || r.parked === true })),
       ahead: async (triggerId, key) =>
         (await db.get<{ key: string }>(
           `SELECT e.key FROM trigger_firings f JOIN trigger_firings e ON ${earlierInConversation("e", "f", d)}
@@ -2176,6 +2177,8 @@ class SqliteStore implements Store, LeaseStore {
         return row.fetch_group !== null ? { name: row.fetch_group, by: "group" as const } : null;
       },
       launch: (runId) => readLaunch(db, runId),
+      launchWithCensus: (runId) => readLaunchWithCensus(db, runId),
+      launchWithCensusDigest: (runId) => readLaunchWithCensusDigest(db, d, runId),
       livePane: async (agentId) => (await panesOf(db, agentId)).find((one) => !one.stopping)?.runId,
       livePanes: async (agentId) => (await panesOf(db, agentId)).map(({ legacy: _, ...one }) => one),
       reseedLearning: (runId, learning, epoch) => db.transaction((tx) => writeLaunchLearning(tx, runId, learning, epoch, d.shareLock, clock())),

@@ -5032,7 +5032,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/agents/{agent_id}/sign-ins/{key}": {
     delete: {
       operationId: "forgetSignIn", tags: ["agents"], summary: "Forget one of the agent's saved sign-ins",
-      description: "Deletes the browser vendor's object the sign-in points to (a Browserbase context, a Kernel profile), then the sealed pointer this server kept; GET /agents/{agent_id} lists it no more, and the agent's next run with the browser starts signed out, on a new one. Best effort at the vendor: a delete it does not answer, or refuses, is said in `removed[].message` (`at_vendor: not_deleted`), and the pointer is forgotten all the same. 404 for a key the agent has no sign-in under; 409 `sign_in_held` while a run that was handed it is running, and for the browser vendor's settle window after such a run ends or parks (10 seconds on Browserbase, none on Kernel), since the vendor may still be saving it (`details.handed_to` in both). A run parked longer than that does not hold it. The message names the run, never the pointer.",
+      description: "Moves the sealed pointer this server kept out of the agent's sign-ins, then deletes the browser vendor's object it points to (a Browserbase context, a Kernel profile); GET /agents/{agent_id} lists it no more, and the agent's next run with the browser starts signed out, on a new one. Best effort at the vendor: a delete it does not answer, or refuses, is said in `removed[].message` (`at_vendor: not_deleted`), and the pointer is forgotten all the same. 404 for a key the agent has no sign-in under; 409 `sign_in_held` while a run that was handed it is running, and for the browser vendor's settle window after such a run ends or parks (10 seconds on Browserbase, none on Kernel), since the vendor may still be saving it (`details.handed_to` in both). A run parked longer than that does not hold it. The message names the run, never the pointer.",
       parameters: [ref("parameters/AgentId"), { name: "key", in: "path", required: true, description: "The sign-in's key, as GET /agents/{agent_id} lists it (`default`).", schema: { type: "string" } }],
       responses: {
         "200": json({ type: "object", additionalProperties: false, required: ["key", "removed"], properties: { key: { type: "string" }, removed: { type: "array", items: { type: "object", additionalProperties: false, required: ["provider", "at_vendor"], properties: { provider: { type: "string" }, at_vendor: { enum: ["deleted", "not_deleted"] }, message: { type: "string" } } } } } }, "Forgotten: what was deleted at each vendor."),
@@ -6243,6 +6243,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       const: true,
       description: "On the `tool_result` row of a call that was cut off before it ended: the run was stopped or cancelled, or the process running it ended. The call may have done none or part of its work, and it did not fail by itself. Its `summary` ends \"interrupted\", with what it had put out in `tool_result_preview`. Its `tool_status` stays `failed`, or is null on one the run's end closed: a client shows it apart from a call that ran and failed. Never on a call that ended with an error of its own, nor beside `refused`. Absent on every other row.",
       "x-agentrun-serve": "interrupted/1",
+    },
+    reason: {
+      enum: [...FAILURE_CAUSES],
+      description: "On the `error` row of the turn a coding agent's run failed in (every harness but pi, whose row is its model's own answer): the class of its failure, the one the run's own error carries as `details.reason`, so a client can word the row without reading the harness's own words in it. Absent on every other row, on an error the run went on from, on a run whose error has a code or a reason of its own instead (`moderated`, `spend_cap_reached`, `output_limit`), and on a run an earlier version ended.",
+      "x-agentrun-serve": "errorrowreason/1",
     },
     turn_error: {
       const: true,

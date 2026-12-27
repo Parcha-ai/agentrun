@@ -211,7 +211,7 @@ test("an API-only server purges one ended run of an agent its deploy made, with 
   assert.equal((await server.store.agents.get(agent)).archivedAt, null, "and not archived");
 });
 
-test("on an API-only server a template's schedule is never on the triggers' own clock, so its time passing starts no run; on the whole server it does", { timeout: 60_000 }, async (t) => {
+test("on an API-only server a template's schedule is never on the triggers' own clock, so its time passing starts no run; on the whole server it fires", { timeout: 60_000 }, async (t) => {
   const apiOnlyClock = fakeClock("2026-06-01T08:00:00Z");
   const wholeClock = fakeClock("2026-06-01T08:00:00Z");
   const apiOnly = await deployServer(t, { apiOnly: true, triggerClock: apiOnlyClock }, NO_MAIL);

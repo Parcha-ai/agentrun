@@ -79,13 +79,15 @@ const policy = {
 };
 
 /** A proxy for one session: `mode` enforce unless asked; every line it logs, as raw text; every request it sent on (when,
- *  and its headers); when each peer line was logged; when the provider's credential was read. `own`: the policy, when not
- *  the test's. `answerMs`: how long the provider takes to answer. */
+ *  and its headers); when each peer line was logged; when the provider's credential was read; the requests put to the
+ *  host's booking (`admitted`, `settled`). `own`: the policy, when not the test's. `answerMs`: how long the provider takes to answer. */
 async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a', peers, policy: own = policy, answerMs = 0, onRefused, onPeerLine } = {}) {
   const sent = [];
   const logs = [];
   const peerAt = [];
   const credentialAt = [];
+  const admitted = [];
+  const settled = [];
   const p = await startModelProxy({
     policy: own, model: 'session-model', origin: 'https://provider.invalid', price: () => 0,
     credential: () => (credentialAt.push(Date.now()), PROVIDER),
@@ -96,7 +98,7 @@ async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a',
         onPeerLine?.();
       }
     },
-    hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
+    hooks: { beforeRequest: async (request) => (admitted.push(request), {}), afterRequest: async (usage) => void settled.push(usage) },
     fetch: async (url, init) => {
       sent.push({ at: Date.now(), url: String(url), headers: { ...(init?.headers ?? {}) } });
       if (answerMs > 0) await new Promise((resolve) => setTimeout(resolve, answerMs));
@@ -107,7 +109,7 @@ async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a',
   }, key);
   t.after(() => p.close());
   const peerLines = () => logs.filter((line) => line.includes('model_proxy.peer')).map((line) => JSON.parse(line));
-  return { p, sent, logs, peerLines, peerAt, credentialAt, port: Number(new URL(p.url).port) };
+  return { p, sent, logs, peerLines, peerAt, credentialAt, admitted, settled, port: Number(new URL(p.url).port) };
 }
 
 /** A node caller: waits for a line on stdin, then asks the proxy with `key`, reads the whole answer, prints the status and
@@ -253,6 +255,30 @@ test("a process the host names by a promise (the harness a wrapper it started fo
   assert.equal(await status(outsider), '403');
   assert.equal(none.sent.length, 0);
 });
+
+for (const gone of ['the proxy closes', 'its client leaves']) {
+  test(`${gone} while the check runs: the provider's credential is never read, nothing is sent, and nothing is booked or held`, { skip }, async (t) => {
+    const read = Promise.withResolvers();
+    const judged = Promise.withResolvers();
+    const own = { ...policy, apply: (body) => (read.resolve(), policy.apply(body)) };
+    const { p, sent, peerLines, credentialAt, admitted, settled } = await proxyFor(t, { policy: own, onPeerLine: judged.resolve });
+    // The session's own process asks, as an agent that runs in the host's process does.
+    let tell;
+    p.admitProcess(new Promise((resolve) => (tell = resolve)));
+    const client = new AbortController();
+    const asked = fetch(`${p.url}/v1/test`, { method: 'POST', signal: client.signal, headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' }, body: '{}' }).then((r) => r.status, () => 'none');
+    // The proxy has the whole request, and its check waits for the process it may come from.
+    await read.promise;
+    if (gone === 'the proxy closes') await p.close();
+    else client.abort();
+    assert.equal(await asked, 'none', 'no answer came');
+    tell(process.pid);
+    await judged.promise;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(peerLines().map(([, line]) => [line.verdict, line.reason]), [['refused', 'inode-not-found']], 'its connection is gone, so it has no caller');
+    assert.deepEqual([credentialAt.length, sent.length, admitted.length, settled.length], [0, 0, 0, 0]);
+  });
+}
 
 test("another process of the same user, with the session's key, is refused, nothing is sent, and one line says why without the key", { skip: skipPy }, async (t) => {
   const { p, port, sent, logs, peerLines } = await proxyFor(t);

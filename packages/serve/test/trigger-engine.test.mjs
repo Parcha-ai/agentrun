@@ -12,6 +12,7 @@ import { mintSecret } from "../dist/standard-webhooks.js";
 import { withHeldFiles } from "../dist/runs-over-store.js";
 import { FiringMoved, StoreConstraint, StoreLaunchMissing } from "../dist/store/store.js";
 import { BEHIND_OPENER, conversationState, firingKey, Triggers } from "../dist/triggers.js";
+import { stranger } from "./fixtures/stranger.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { fakeClock, onlyLooks } from "./trigger-support.mjs";
 
@@ -2601,6 +2602,7 @@ test("after a restart with a conversation's opener still due, a reply waits behi
 test("with a launch hook, an opener its host took with no run yet holds its conversation: a reply waits and a second opener starts no second run; both are handed to the host as messages to the run it starts, never sent here", async (t) => {
   const posts = [];
   const host = createServer((req, res) => {
+    if (stranger(req, res)) return;
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => (posts.push(JSON.parse(Buffer.concat(chunks).toString("utf8") || "null")), res.writeHead(req.method === "POST" ? 200 : 404).end()));

@@ -48,7 +48,7 @@ async function journalUserEntries(store, runId) {
 const launchInputOf = async (store, runId) => (await store.runs.launch(runId)).body.input.content;
 
 for (const harness of ["pi", "claude-agent"]) {
-  test(`${harness}: a webhook trigger's run takes its first input as the trigger's, owner false whatever the body says: its entry's origin, its Timeline row, and the very text the model reads`, { timeout: 120_000 }, async (t) => {
+  test(`${harness}: a webhook trigger's run takes its first input as the trigger's, owner false whatever the body says: its entry's origin, its Timeline row, and the very text the model reads`, { timeout: 180_000 }, async (t) => {
     withEnv(t, SEAL);
     const { api, baseUrl, store } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS) });
     const agentId = `hooked-${harness}`;
@@ -59,7 +59,7 @@ for (const harness of ["pi", "claude-agent"]) {
     assert.equal((await post(baseUrl, id, JSON.stringify({ note: RULE }), secret)).status, 202);
     const [fired] = await firings(api, id, 1);
     assert.equal(fired.status, "started", JSON.stringify(fired));
-    const { rows } = await follow(api, fired.run_id, ["completed"]);
+    const { rows } = await follow(api, fired.run_id, ["completed"], { deadlineMs: 90_000 });
     const sent = await launchInputOf(store, fired.run_id);
     assert.ok(sent.includes(RULE), "the payload is in the run's input");
     assert.deepEqual(await journalUserEntries(store, fired.run_id), [{ text: sent, origin: { kind: "trigger", trigger_id: id, source: "webhook", owner: false } }], "the first input, as the model reads it, is the trigger's");

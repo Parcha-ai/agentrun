@@ -732,7 +732,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           // next turn's model never saw, so carrying it never sends it twice.
           const folded = drive.state();
           const rollout = await resumedRollout(new NativeJournal(drive), spec.withdrawable);
-          const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout).clientIds).map((s) => s.id);
+          const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout)).map((s) => s.id);
           // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
           if (options.stopped) await answerStoppedCalls(drive, rollout);
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
@@ -740,6 +740,11 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           // Its input is carried into the next message, under that message's id: no client's turn starts under its own. A
           // client whose send is still queued (not yet in the log) waits on.
           hub?.drop((id) => !drive.state().submissions.some((s) => s.id === id));
+        },
+        async stopCalls() {
+          if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no open turn");
+          await ready();
+          await answerStoppedCalls(drive, await resumedRollout(new NativeJournal(drive), spec.withdrawable));
         },
         turnEnd: session.turnEnd,
         owedTurn() {

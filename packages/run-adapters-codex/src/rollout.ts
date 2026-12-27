@@ -70,6 +70,9 @@ export interface RolloutSummary {
   dangling: RolloutCall[];
   /** The `client_id` of every user message (the harness sends submission ids). */
   clientIds: Set<string>;
+  /** The user messages with no line that says whose they are (`client_id`), which Codex writes right after a message a
+   *  client sent: those it writes by itself, and one whose naming line a crash kept out of the log. */
+  unnamed: { line: number; text: string }[];
   /** Turns started (`task_started`) and ended (`task_complete` or `turn_aborted`). */
   turnsStarted: number;
   turnsEnded: number;
@@ -101,6 +104,7 @@ export function summarizeRollout(lines: readonly string[]): RolloutSummary {
   const calls: RolloutCall[] = [];
   const outputs = new Set<string>();
   const clientIds = new Set<string>();
+  const unnamed: RolloutSummary['unnamed'] = [];
   let threadId: string | undefined;
   let started = 0;
   let ended = 0;
@@ -121,6 +125,8 @@ export function summarizeRollout(lines: readonly string[]): RolloutSummary {
         calls.push({ callId: p.call_id, name: String(p.name ?? ''), type: p.type, arguments: String(p.arguments ?? p.input ?? ''), ...(typeof p.namespace === 'string' ? { namespace: p.namespace } : {}), answered: false, line: i });
       } else if ((p.type === 'function_call_output' || p.type === 'custom_tool_call_output') && typeof p.call_id === 'string') {
         outputs.add(p.call_id);
+      } else if (p.type === 'message' && p.role === 'user' && Array.isArray(p.content)) {
+        unnamed.push({ line: i, text: p.content.map((part: { text?: unknown }) => (typeof part?.text === 'string' ? part.text : '')).join('') });
       }
     } else if (line.type === 'event_msg') {
       if (p.type === 'task_started') {
@@ -140,6 +146,7 @@ export function summarizeRollout(lines: readonly string[]): RolloutSummary {
         lastAgentMessage = undefined;
       } else if (p.type === 'item_completed') {
         const item = (p as { item?: { type?: unknown; client_id?: unknown } }).item;
+        if (item?.type === 'UserMessage') unnamed.pop();
         if (item?.type === 'UserMessage' && typeof item.client_id === 'string') {
           clientIds.add(item.client_id);
           lastTurnClientIds.add(item.client_id);
@@ -153,6 +160,7 @@ export function summarizeRollout(lines: readonly string[]): RolloutSummary {
     calls,
     dangling: calls.filter((c) => !c.answered),
     clientIds,
+    unnamed,
     turnsStarted: started,
     turnsEnded: ended,
     idle,

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { mock, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
@@ -8,6 +11,7 @@ import { MEDIA_MAX_CALLS } from "../dist/runner/media-failure.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { runEntries } from "../dist/store-reads/journal.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { agentFolder } from "../dist/workspace/paths.js";
 import { agent, answered, follow, serve, withEnv } from "./support.mjs";
 import { scriptJailPath } from "./script-jail-support.mjs";
 
@@ -50,7 +54,7 @@ async function start(t, code, options = {}, { price = 0.125, status = "completed
   // No row says the program's input, fal's answer, a request id, a file's reference or URL. A job's model is shown as the
   // program named it (the unknown-model case names "demo/nope-private"), so only the input's own "private" is looked for.
   assert.doesNotMatch(JSON.stringify(rows), /(?<!nope-)private|request-\d|result-\d|fal\.media|field required|data:/);
-  return { run, pages, end, rows, api, runId: body.run_id };
+  return { run, pages, end, rows, api, store, runId: body.run_id };
 }
 
 /** Each media job's row (its `tool_use`), as `media_job` says it. */
@@ -66,6 +70,26 @@ test("a capped media program returns its result through the run API without a mo
   assert.equal(run.cost.usd, 0);
   assert.equal(run.cost.tokens?.requests ?? 0, 0);
   assert.deepEqual(run.result.output, { frames: 72 });
+});
+
+test("a media program whose runs folder is a link ends the run at its claim, in those words", async t => {
+  const data = mkdtempSync(join(tmpdir(), "media-links-"));
+  const target = mkdtempSync(join(tmpdir(), "media-target-"));
+  t.after(() => { for (const dir of [data, target]) rmSync(dir, { recursive: true, force: true }); });
+  writeFileSync(join(target, "kept"), "kept\n");
+  chmodSync(target, 0o751);
+  mkdirSync(agentFolder(data, "frames"), { recursive: true });
+  symlinkSync(target, join(agentFolder(data, "frames"), "runs"));
+  const { run, runId, store } = await start(t, "return { frames: 24 * 3 }", { data }, { status: "failed" });
+  assert.match(run.error.message, /^disk\/agents\/frames-[0-9a-f]{16}\/runs is a symbolic link, and a run's folder is never made through one$/);
+  assert.ok(!JSON.stringify(run).includes(target), "the words name the link, not where it points");
+  assert.deepEqual(run.error.details, { reason: "platform" });
+  assert.deepEqual(readdirSync(target), ["kept"], "nothing made where the link points");
+  assert.equal(statSync(target).mode & 0o7777, 0o751, "no mode changed where the link points");
+  assert.equal(readFileSync(join(target, "kept"), "utf8"), "kept\n");
+  assert.equal(run.cost.usd, 0);
+  assert.equal((await store.runAttempts.forRun(runId)).length, 1, "claimed once");
+  assert.ok(!(await store.claim(runId, "runner-after")), "final: no claim takes it again");
 });
 
 test("strict confinement runs a Codex agent's media program without starting the CLI", async t => {

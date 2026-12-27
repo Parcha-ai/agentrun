@@ -352,19 +352,37 @@ export function adbCli(path = "adb", { port: given, env }: { port?: number; env?
 			child.stdin?.end(input ?? "");
 		});
 	let started: Promise<Result<AdbResult>> | undefined;
-	/** The adb server, started once: a failed start is tried again by the next request. */
-	const serverUp = async (timeoutMs: number): Promise<Result<void>> => {
-		started ??= run(["start-server"], { timeoutMs });
-		const start = await started;
+	/** The adb server, started once: a failed start is tried again by the next request. The start it answers with is the
+	 *  one a request went to, for forgetEnded. */
+	const serverUp = async (timeoutMs: number): Promise<Result<typeof started>> => {
+		const used = (started ??= run(["start-server"], { timeoutMs }));
+		const start = await used;
 		if (!start.ok || start.value.exitCode !== 0) {
 			started = undefined;
 			picked = undefined; // Another program may have taken the port meanwhile: the next start picks again.
 			return start.ok ? vendorFail("phone-harness",`adb start-server failed: ${start.value.stderr.trim().split("\n")[0] || `exit code ${start.value.exitCode}`}`) : start;
 		}
-		return ok(undefined);
+		return ok(used);
+	};
+	/**
+	 * Whether a request that failed with `error` found no adb server: it can end while its host lives (a stop signal sent
+	 * to every process there). The start `used` is forgotten then, so the next request starts a server; one that another
+	 * request started meanwhile stays.
+	 */
+	const forgetEnded = (error: Error, used: typeof started): boolean => {
+		if ((error as NodeJS.ErrnoException).code !== "ECONNREFUSED") return false;
+		if (started === used) started = undefined;
+		return true;
 	};
 	const frame = (request: string) => `${Buffer.byteLength(request).toString(16).padStart(4, "0")}${request}`;
-	const server: AdbTransport["server"] = async (service, { timeoutMs, transport }) => {
+	const server: AdbTransport["server"] = async (service, options) => {
+		let unsent = false;
+		const answer = await ask(service, options, () => (unsent = true));
+		// A server that had ended was sent nothing, so the request is made once more, to a new one. Not one for a phone: a
+		// new server gives its transport ids anew.
+		return unsent && options.transport === undefined ? ask(service, options) : answer;
+	};
+	const ask = async (service: string, { timeoutMs, transport }: Parameters<AdbTransport["server"]>[1], ended?: () => void): Promise<Result<string>> => {
 		const what = serviceWords(service);
 		const up = await serverUp(timeoutMs);
 		if (!up.ok) return up;
@@ -393,7 +411,10 @@ export function adbCli(path = "adb", { port: given, env }: { port?: number; env?
 				bound = true;
 				socket.write(frame(service));
 			});
-			socket.on("error", (error) => done(vendorFail("phone-harness",`the adb server on 127.0.0.1:${port} could not be reached for ${what}: ${error.message}`)));
+			socket.on("error", (error) => {
+				if (forgetEnded(error, up.value)) ended?.();
+				done(vendorFail("phone-harness",`the adb server on 127.0.0.1:${port} could not be reached for ${what}: ${error.message}`));
+			});
 			socket.on("close", () => {
 				if (!bound) return done(vendorFail("phone-harness",`the adb server closed host:transport-id:${transport} before it answered`));
 				// A phone's service answers OKAY and then its output, with no length: the output is what follows.
@@ -451,7 +472,10 @@ export function adbCli(path = "adb", { port: given, env }: { port?: number; env?
 					return done(ok(socket));
 				}
 			};
-			const onError = (error: Error) => done(vendorFail("phone-harness",`the adb server on 127.0.0.1:${port} could not be reached for ${what}: ${error.message}`));
+			const onError = (error: Error) => {
+				forgetEnded(error, up.value);
+				done(vendorFail("phone-harness",`the adb server on 127.0.0.1:${port} could not be reached for ${what}: ${error.message}`));
+			};
 			const onClose = () => done(buffer.length >= 4 ? refused(buffer, asking === service ? what : asking) : vendorFail("phone-harness",`the adb server closed ${asking === service ? what : asking} before it answered`));
 			const timer = setTimeout(() => done(fail("timeout", `the adb server did not answer ${what} within ${timeoutMs / 1000} s`)), timeoutMs);
 			socket.on("connect", () => socket.write(frame(asking)));

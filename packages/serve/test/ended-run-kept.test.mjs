@@ -8,12 +8,16 @@ import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { end, seedRun as endedRun, served, workOf } from "./read-work.mjs";
 import { storeOn } from "./store-helpers.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { follow, serve, startRun } from "./support.mjs";
 
 const { KeptAnswers, keptBudget } = await import("../dist/kept-answers.js");
 const { forgetServed } = await import("../dist/store-view.js");
+const { KINDS } = await import("../dist/runner/journal-kinds.js");
 
 const ROOT = 1;
 // Plain words no secret shape takes, so only a value the server holds cuts them: fake canaries, never a key.
@@ -270,4 +274,89 @@ test("trusted polls reuse an ended run without putting its scope into the shared
   const delegated = await api("GET", path, undefined, { "agentrun-caller": "reader" });
   assert.equal(delegated.status, 200);
   assert.equal(Object.hasOwn(delegated.body, "host_scope"), false);
+});
+
+const PAID = 9001;
+let rounds = 0;
+/** Writes records of ended run `id`'s paid-tools session, which `open` starts, as a round that leaves the run's end as it
+ *  was does: the run opened again, the records written under the new claim, and the run ended again at the same end time
+ *  and the same cost. `records` are [kind, data]. */
+async function lateRecords(store, id, records, { open = false } = {}) {
+  const { endedAt, costUsd, summary } = await store.runs.get(id);
+  const steer = await store.runs.reopen(id, { kind: "steer", body: { text: "Again.", message_id: `m-${++rounds}` } });
+  const claim = await store.claim(id, "runner-late", { leaseMs: 600_000 });
+  const journal = store.journal(claim);
+  const writes = [];
+  const entry = async (conversationId, kind, data) => writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+  if (open) {
+    writes.push({ type: "conversation", value: { id: PAID } });
+    await entry(ROOT, KINDS.sessionKey, { key: TOOL_SESSION, conversation: PAID });
+  }
+  for (const [kind, data] of records) await entry(PAID, kind, data);
+  await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  await store.runs.update(claim, { state: "ended", outcome: "completed", summary, costUsd, endedAt }, { take: [steer.id] });
+  const run = await store.runs.get(id);
+  assert.deepEqual([run.state, run.endedAt, run.costUsd], ["ended", endedAt, costUsd], "the run's end stands as it was");
+}
+/** Paid call `turn`: its request and its booking at `usd` (null: of no known cost). `key`: the receipt a later
+ *  correction names, where the booking is the most it can cost. */
+const paidCall = (turn, usd, key) => [
+  [RUNNER_RECORDS.request, { turn, model: "paid:search" }],
+  [RUNNER_RECORDS.turn, { turn, usd, ...(key ? { awaitingCharge: { key, ceilingUsd: usd } } : {}) }],
+];
+// A window that holds every run here and does not move between two reads.
+const BY_METER = "/usage?group_by=meter&from=2000-01-01&to=2100-01-01";
+const byMeter = async (api) => JSON.parse(await get(api, BY_METER));
+/** The answer's lines as {name: dollars}, to six places. */
+const dollars = (answer) => Object.fromEntries(answer.lines.map((line) => [line.meter, Number(line.usd.toFixed(6))]));
+const addsUp = (answer) => {
+  assert.ok(answer.lines.every((line) => line.usd >= 0), `a line below zero: ${JSON.stringify(answer.lines)}`);
+  assert.equal(answer.lines.reduce((sum, line) => sum + line.usd, 0).toFixed(6), answer.total_usd.toFixed(6), "the lines add up to the total");
+};
+
+test("/usage: a paid call booked after an ended run's end is in the next answer, in its own line", async (t) => {
+  await serverStoreOnTarget();
+  const { api, store } = await served(t, { runner: false });
+  const id = await endedRun(store, "run-late-charge");
+  assert.deepEqual(dollars(await byMeter(api)), { tokens: 0.01 });
+  await lateRecords(store, id, paidCall(1, 0.004), { open: true });
+  const after = await byMeter(api);
+  assert.deepEqual(dollars(after), { tokens: 0.006, tools: 0.004 });
+  addsUp(after);
+});
+
+test("/usage: an ended run's charge corrected to zero after it was read leaves the lines of what is left", async (t) => {
+  await serverStoreOnTarget();
+  const { api, store } = await served(t, { runner: false });
+  const id = await endedRun(store, "run-corrected");
+  await lateRecords(store, id, [...paidCall(1, 0.004, "receipt-1"), ...paidCall(2, 0.002)], { open: true });
+  assert.deepEqual(dollars(await byMeter(api)), { tokens: 0.004, tools: 0.006 });
+  await lateRecords(store, id, [["runner.charge", { turn: 1, key: "receipt-1", usd: 0 }]]);
+  const after = await byMeter(api);
+  assert.deepEqual(dollars(after), { tokens: 0.008, tools: 0.002 });
+  addsUp(after);
+});
+
+test("/usage: an ended run that did not change is answered from what is kept, its journal not read", async (t) => {
+  await serverStoreOnTarget();
+  const { api, store } = await served(t, { runner: false });
+  await endedRun(store, "run-unchanged");
+  let first;
+  const built = await workOf(store, async () => (first = await get(api, BY_METER)));
+  assert.ok(built.journals > 0, "the first answer is read from the journal");
+  const again = await workOf(store, async () => assert.equal(await get(api, BY_METER), first));
+  assert.equal(again.journals, 0);
+});
+
+test("/usage: a cost that became unknown after an ended run's end shows as unknown", async (t) => {
+  await serverStoreOnTarget();
+  const { api, store } = await served(t, { runner: false });
+  const id = await endedRun(store, "run-unknown");
+  await lateRecords(store, id, paidCall(1, 0.004), { open: true });
+  const before = await byMeter(api);
+  assert.deepEqual(before.lines.map((line) => line.unpriced_runs), [0, 0]);
+  await lateRecords(store, id, paidCall(2, null));
+  const after = await byMeter(api);
+  // As a server that kept nothing answers it: the tools line unknown with its known part, and so the rest.
+  assert.deepEqual(after.lines.map((line) => [line.meter, line.usd, line.unpriced_runs]), [["tokens", 0, 1], ["tools", 0.004, 1]]);
 });

@@ -47,10 +47,10 @@ export class CallLine {
     this.due.set(p.call_id, { arrived, arrive });
   }
 
-  /** `goIn`, in the call's turn: once `looked` (the look for its own line) is over and the calls before it have gone in. */
-  enter<T>(callId: string, looked: Promise<unknown>, goIn: () => Promise<T>): Promise<T> {
+  /** `goIn`, in the call's turn: once `look` has read the rollout and the calls before it have gone in. */
+  enter<T>(callId: string, look: () => Promise<unknown>, goIn: () => Promise<T>): Promise<T> {
     let going: Promise<T> | undefined;
-    const enter = () => (going ??= looked.then(() => this.before(callId)).then(goIn).finally(() => {
+    const enter = () => (going ??= look().then(() => this.before(callId)).then(goIn).finally(() => {
       this.gone.add(callId);
       this.due.delete(callId);
       this.asked.delete(callId);
