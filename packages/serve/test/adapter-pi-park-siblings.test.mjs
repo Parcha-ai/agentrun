@@ -32,8 +32,10 @@ const resultsOf = (body) => Object.fromEntries((body.messages ?? []).flatMap((me
 /** A runner over one queued pi run whose first answer calls slow and note at once, its park's bound `parkSiblingsMs`.
  *  slow runs until the test lets it go or its signal aborts. `gated`: slow's start waits until the test calls
  *  `startSlow()` (after note's park has begun to wait, as a loaded machine can start it), never on a timer; an abort that
- *  came before slow started is still read as its cut. `askedAt`: when the model was asked for that answer, which comes
- *  before the answer, so before the park and its wait: the one clock a cut at the bound is measured from. */
+ *  came before slow started is still read as its cut. `waitBegan`: resolved as the park's wait reads its bound, which is
+ *  how it begins (siblingsSettled); what follows it with no timer between runs before that bound can pass. `askedAt`:
+ *  when the model was asked for that answer, which comes before the answer, so before the park and its wait: the one
+ *  clock a cut at the bound is measured from. */
 async function siblings(t, parkSiblingsMs, { late = false, gated = false } = {}) {
   const opened = await stores({ runners: 1 });
   await queue(opened.server, "run-1");
@@ -50,7 +52,9 @@ async function siblings(t, parkSiblingsMs, { late = false, gated = false } = {})
   // store can hold either past note's ask), which would seal the claim with slow unstarted and leave nothing to wait for.
   let entered = () => {};
   const slowEntered = new Promise((resolve) => (entered = resolve));
-  const slow = { starts: 0, cutAt: undefined };
+  let began = () => {};
+  const waitBegan = new Promise((resolve) => (began = resolve));
+  const slow = { starts: 0, cutAt: undefined, abortedAtStart: undefined };
   const tools = {
     slow: {
       name: "slow", replaySafe: false, ask: false,
@@ -58,6 +62,7 @@ async function siblings(t, parkSiblingsMs, { late = false, gated = false } = {})
         entered();
         await slowMayStart;
         slow.starts += 1;
+        slow.abortedAtStart = signal?.aborted;
         started(Date.now());
         // An abort before this line (the park's bound passed before slow started) fires no listener: read it here.
         const aborted = new Promise((_, reject) => {
@@ -85,7 +90,10 @@ async function siblings(t, parkSiblingsMs, { late = false, gated = false } = {})
     const spec = await base(claim, run);
     return {
       ...spec,
-      parkSiblingsMs,
+      get parkSiblingsMs() {
+        began();
+        return parkSiblingsMs;
+      },
       gate: async (call, how) => {
         if (call.tool === "late") return (await lateAllowed, "allow");
         if (call.tool === "note") await within(slowEntered, "slow's run began before note was asked", 15_000);
@@ -107,7 +115,7 @@ async function siblings(t, parkSiblingsMs, { late = false, gated = false } = {})
   };
   const runner = startRunner({ store: opened.runners[0], createLoop, name: "runner-a", ...TIMING });
   t.after(() => runner.close());
-  return { server: opened.server, running, slow, requests, askedAt, letGo, allowLate, claims, startSlow };
+  return { server: opened.server, running, slow, requests, askedAt, letGo, allowLate, claims, startSlow, waitBegan };
 }
 
 /** The parking claim's start() settles and leaves no abort listener on its signal, whichever way its wait ended. */
@@ -121,15 +129,15 @@ async function leavesNoListener(claims, how) {
 
 // slow may start before note's park begins to wait or, on a loaded machine, after: the park's bound runs from its own
 // start, so the cut is measured from the model's ask for the answer (askedAt), which comes before both. The late start is
-// an explicit gate, so no assertion rests on how fast a timer or a runner is: "parked" opens it once the run reads parked
-// (slow may then start before the bound or after), "bound" only once the bound has passed and the claim let go, so slow
-// always starts on a signal already aborted (the case the CI runner hit: the abort comes before slow's listener).
+// an explicit gate, so no assertion rests on how fast a timer or a runner is: "parked" opens it as the park's wait begins
+// (slow then starts inside the wait, its signal not aborted yet, and the bound must still cut it), "bound" only once the
+// bound has passed and the claim let go, so slow always starts on a signal already aborted (the case the CI runner hit: the abort comes before slow's listener).
 const LATE = { parked: " (it starts late, after the park's wait began)", bound: " (it starts only after the park's bound passed, its signal already aborted)" };
 for (const late of [undefined, "parked", "bound"]) {
   test(`pi: a call beside the parked one that outlasts the park's bound is cut at the bound, and once the parked call is answered the model reads it interrupted${late ? LATE[late] : ""}`, { timeout: 120_000 }, async (t) => {
     const bound = 300;
-    const { server, running, slow, requests, askedAt, claims, startSlow } = await siblings(t, bound, { gated: late !== undefined });
-    if (late === "parked") await until(async () => (await server.runs.get("run-1")).state === "parked", "note's ask landed before slow started", 15_000);
+    const { server, running, slow, requests, askedAt, claims, startSlow, waitBegan } = await siblings(t, bound, { gated: late !== undefined });
+    if (late === "parked") await within(waitBegan, "the park's wait began before slow started", 15_000);
     if (late === "bound") {
       await until(async () => {
         const now = await server.runs.get("run-1");
@@ -138,6 +146,7 @@ for (const late of [undefined, "parked", "bound"]) {
     }
     if (late) startSlow();
     await within(running, "slow started", 15_000);
+    if (late) assert.equal(slow.abortedAtStart, late === "bound", "slow started inside the park's wait (parked) or after its bound cut it (bound)");
     assert.equal(askedAt.length, 1, "one answer asked for: slow and note");
     const answeredBy = askedAt[0];
     const parked = await until(async () => {

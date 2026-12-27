@@ -13,6 +13,8 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { closeOpenSessions, MODEL, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
+import { timelineOf, REQUEST_STARTED, REQUEST_ENDED } from "../dist/timeline/index.js";
+import { assistant, custom, user } from "./timeline-lib-support.mjs";
 
 after(closeOpenSessions);
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
@@ -147,8 +149,6 @@ test("a guard: pi on a paid model is unchanged: a request cut mid-answer leaves 
 
 // The usage row from a pi run's entries alone (timelineOf): a free request's end mark (`free`) counts it at $0 whether its
 // answer was cut (pi's "aborted" entry, written before or after the end) or never came.
-const { timelineOf, REQUEST_STARTED, REQUEST_ENDED } = await import("../dist/timeline/index.js");
-const { assistant, custom, user } = await import("./timeline-lib-support.mjs");
 const usageRow = (entries, settled = true) => timelineOf(entries, { settled }).find((row) => row.kind === "usage")?.usage;
 const started = () => custom(REQUEST_STARTED, {});
 const freeEnd = () => custom(REQUEST_ENDED, { free: true });
