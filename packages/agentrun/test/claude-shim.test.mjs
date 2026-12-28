@@ -753,6 +753,15 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
     ["key", "Enter"],
     ["wait", "after the cut[\\s\\S]*Bash\\(npm test\\)"],
     ["sleep", 1500],
+    // A turn holds at its call and takes the next message typed: the answer names it.
+    ["type", "one to hold at its call"],
+    ["key", "Enter"],
+    ["wait", "one to hold at its call[\\s\\S]*Bash\\(npm test\\)"],
+    ["type", "typed while it works"],
+    ["key", "Enter"],
+    ["wait", "one to hold at its call[\\s\\S]*All 12 tests pass"],
+    ["sleep", 1500],
+    ["cap", "taken"],
     ["key", "C-c"],
     ["sleep", 300],
     ["key", "C-c"],
@@ -782,8 +791,10 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.match(out.caps.end, /Couldn't send your message.{1,3}agentrun: a new conversation is a new run/);
   assert.match(out.caps.end, /❯ please run the tests/);
   const users = out.got.filter((frame) => frame.event?.type === "user").map((frame) => frame.event.message.content);
-  assert.deepEqual(users, ["hello from the tui", "hello after the pause", "please refuse this one", "another turn", "one to cut short", "after the cut"]);
+  assert.deepEqual(users, ["hello from the tui", "hello after the pause", "please refuse this one", "another turn", "one to cut short", "after the cut", "one to hold at its call", "typed while it works"]);
   assert.doesNotMatch(out.caps.stopped, /Interrupted/, "not before the run reads idle");
+  assert.match(out.caps.taken, /❯ one to hold at its call[\s\S]*❯ typed while it works[\s\S]*All 12 tests pass/, "drawn above the answer that took it, not under it");
+  assert.equal(out.caps.taken.match(/❯ typed while it works/g).length, 1, "once");
   assert.ok(out.got.some((frame) => frame.event?.type === "control_request" && frame.event.request.subtype === "interrupt"), "Esc sent an interrupt");
   assert.deepEqual(out.closed, { left: true }, "two Ctrl-C: the person left");
   // On a Linux desktop the TUI asks `gsettings` whether the person wants less animation, and that program keeps this cache.
@@ -1192,6 +1203,26 @@ test("an ended run that a message from elsewhere woke is dialed again, and all o
   assert.deepEqual(await drawn(), [["user", "one more"], ["assistant", "Done too."]]);
 });
 
+test("a line cut and back: each answer names the message it took, one the terminal had before the cut too, and the first history of all goes out unchanged", async (t) => {
+  const first = [userSaid("u-1", "one"), modelSaid("a-1", "first"), userSaid("u-had", "typed before the cut")];
+  const hub = standIn({ history: first, open: true });
+  const { events } = await shimOf(t, hub);
+  const call = { type: "assistant", uuid: "a-call", message: { id: "msg-call", role: "assistant", content: [{ type: "tool_use", id: "t-1", name: "mcp__hands__bash", input: { command: "ls" } }] } };
+  const result = userSaid("u-result", [{ type: "tool_result", tool_use_id: "t-1", content: "a.ts" }]);
+  hub.history = { history: [...first, modelSaid("a-had", "to the one before the cut"), userSaid("u-2", "two"), call, result, modelSaid("a-2", "second"), userSaid("u-3", "three"), modelSaid("a-3", "third")], open: false };
+  hub.drop(1006);
+  const messages = async () => (await events("limit=500&sort_order=asc")).data.map((event) => event.payload).filter((payload) => payload.type === "user" || payload.type === "assistant");
+  for (const end = Date.now() + 3_000; (await messages()).length < 10 && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual((await messages()).map((payload) => [payload.uuid, payload.user_message_uuid, payload.user_message_uuids]), [
+    ...["u-1", "a-1", "u-had"].map((uuid) => [uuid, undefined, undefined]),
+    ["a-had", "u-had", ["u-had"]],
+    ["u-2", undefined, undefined],
+    ["a-call", "u-2", ["u-2"]],
+    ...["u-result", "a-2", "u-3"].map((uuid) => [uuid, undefined, undefined]),
+    ["a-3", "u-3", ["u-3"]],
+  ]);
+});
+
 test("a paused run that went on without this terminal: its end or its question is said; what was typed for the wake goes on with the ended run, and never answers a question it was not typed for", async (t) => {
   const { run, shim, notices, drawn, type } = await sessionLost(t, { ended: "completed", answer: "Done elsewhere." });
   run.leave(1000, "the run is paused");
@@ -1276,8 +1307,13 @@ test("the run refuses later a message sent without a session: it is named by its
 
 test("a turn that ended while the line was cut: its answer is shown from the run's read, once, before the words on the end; one drawn before the cut is not shown again", async (t) => {
   const { run, hub, shim, shown, drawn, type } = await sessionLost(t, { ended: "completed", answer: "All 12 pass.\n" });
+  const before = type("typed-0", "run them");
+  await until(() => hub.got.length === 1);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await before).status, 200);
   run.leave();
   await until(() => shim.paused);
+  assert.deepEqual((await shown())[0].user_message_uuids, ["typed-0"], "drawn above the answer, not under it");
   assert.deepEqual((await shown()).map((payload) => payload.message?.content[0].text ?? payload.content ?? payload.type), ["All 12 pass.", ENDED, "result"]);
   run.back(modelSaid("reply-1", "All 12 pass."), userSaid("copy-1", "thanks"), modelSaid("reply-2", "Any time."));
   await type("typed-1", "thanks");

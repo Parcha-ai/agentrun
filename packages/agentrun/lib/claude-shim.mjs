@@ -371,7 +371,16 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       lost = undefined;
       if (typeof frame.error === "string") return started ? note(frame.error) : settleFirst.reject(new Error(frame.error));
       if (frame.truncated === true) note("agentrun: only the latest part of this run's conversation is shown");
-      for (const message of frame.history) serve(message);
+      // The TUI keeps a person's message back until an answer names it, or its turn ends: one answered while the line was
+      // cut, typed here or not, would be drawn under that answer.
+      let taken = [];
+      for (const message of frame.history) {
+        const text = message?.type === "user" && !toolOutput(message);
+        if (text && started && typeof message.uuid === "string") taken.push(message.uuid);
+        const names = message?.type === "assistant" && taken.length > 0;
+        serve(names ? { ...message, user_message_uuid: taken.at(-1), user_message_uuids: taken } : message);
+        if (names) taken = [];
+      }
       if (frame.open === false && last !== "result") idle();
       started = true;
       paused = false;
@@ -402,10 +411,11 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     const asks = now.asks !== undefined && now.id !== answered;
     const over = now.ended === "stopped" ? "was stopped from outside this terminal" : "ended while this terminal was away";
     const words = asks ? `the run asks you: ${now.asks} Your next message here is the answer.` : now.ended ? `the run ${over}. Its conversation is kept, and your next message here goes on with it.` : now.waits && `the run ${now.waits}`;
-    // The answer this terminal was not there for, as the run's read has it (without the spaces around it).
+    // The answer this terminal was not there for, as the run's read has it (without the spaces around it). It names what
+    // was typed here, so that a message sent before the cut is drawn above it.
     const text = now.ended && now.answer?.trim();
     if (text && text !== said) {
-      serve({ type: "assistant", message: { id: randomUUID(), role: "assistant", content: [{ type: "text", text }] }, uuid: randomUUID() });
+      serve({ type: "assistant", message: { id: randomUUID(), role: "assistant", content: [{ type: "text", text }] }, uuid: randomUUID(), user_message_uuids: [...typed.keys()] });
       here.push({ type: "assistant", text });
     }
     if (words && words !== away?.words) note(`agentrun: ${words}`), idle();
