@@ -75,6 +75,7 @@ function dial() {
       if (process.env.AT && message.params.message.startsWith(process.env.AT) && !log.some((event) => event.typed)) {
         note({ typed: true });
         for (const [n, input] of JSON.parse(process.env.INPUTS).entries()) send({ id: "words" + n, method: "turn/start", params: { threadId: "t1", clientUserMessageId: "mine-" + n, input } });
+        if (process.env.LEAVE) setTimeout(() => process.exit(0), 300);
       }
       if (process.env.ENTER) send({ id: "enter", method: "turn/start", params: {} });
       if (process.env.QUIT) setTimeout(() => process.exit(0), 100);
@@ -127,7 +128,7 @@ const closeFrame = (code, reason) => serverFrame(8, Buffer.concat([Buffer.from([
  *  `awayMs`, then is up again. `then`: what an upgrade gets while it is away, in place of the 404 ({ status, message }).
  *  `readAway`: the run's read while it is away, or that of the nth such read. `silent`: methods it never answers. `ask`: a question it asks the TUI.
  *  `paused`: from the drop the run is paused idle, its read saying so and its attach not up, until an attach that asks to
- *  wake it. `take(n)`: the answer to the nth message posted ({ status, body }; undefined: the connection drops), a 202
+ *  wake it. `take(n)`: the answer to the nth message posted ({ status, body, afterMs }; undefined: the connection drops), a 202
  *  bringing the session back (`tookAtFirst`: the first does, answered or not). `refused(n, over)`: the `refused_messages` of its nth read, `over` once the session went. */
 async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", then, readAway, silent = [], ask = false, dropBeforeResume = false, paused = false, pings, flood, refused, take, tookAtFirst = false } = {}) {
   const seen = { upgrades: [], requests: [], answers: [], whilePaused: [], posts: [], reads: 0, readsAway: 0 };
@@ -150,7 +151,7 @@ async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", t
         const answer = take(seen.posts.length);
         took = tookAtFirst || answer?.status === 202;
         if (!answer) return req.socket.destroy();
-        res.writeHead(answer.status, { "content-type": "application/json" }).end(JSON.stringify(answer.body ?? { run_id: "run-7", message_id: "m-1" }));
+        setTimeout(() => res.writeHead(answer.status, { "content-type": "application/json" }).end(JSON.stringify(answer.body ?? { run_id: "run-7", message_id: "m-1" })), answer.afterMs ?? 0).unref();
       });
     }
     res.writeHead(404).end();
@@ -429,6 +430,24 @@ test("a message whose reply is lost, the session back meanwhile: sent again unde
   assert.equal(got.find((message) => message.method === "item/completed")?.params.item.clientId, "mine-0");
   assert.ok(events.findIndex((event) => event.got?.method === "item/completed") < events.findIndex((event) => event.closed), "said back on the connection it was typed on");
   assert.equal(seen.requests.filter((method) => method === "turn/start").length, 0);
+});
+
+test("Codex left with a message on its way: the send under way gets a moment for its answer and there is no other; one the run may not have is said after Codex", { timeout: 90_000 }, async (t) => {
+  const moved = { status: 409, body: { error: { code: "question_moved_on", message: "The run asks something else now." } }, afterMs: 1_000 };
+  const cases = [
+    ["no answer", { status: 202, afterMs: 60_000 }, /agentrun codex: your last message: Not confirmed: no answer came/],
+    ["lost", undefined, /your last message: Not confirmed/],
+    ["refused late", moved, /your last message: Not sent: The run asks something else now\./],
+    ["taken late", { status: 202, afterMs: 1_000 }, undefined],
+  ];
+  await Promise.all(cases.map(async ([name, answer, said]) => {
+    const { out, seen, ms } = await attach(t, `left-${name.replaceAll(" ", "-")}`, { awayMs: 60_000, readAway: ASKS, take: () => answer }, { AT: SAY_ASKS, INPUTS: JSON.stringify([words("red it is")]), LEAVE: "1" });
+    assert.equal(out.code, 0, `${name}: ${out.err}`);
+    assert.equal(seen.posts.length, 1, `${name}: sent once`);
+    if (said) assert.match(out.err, said, name);
+    else assert.doesNotMatch(out.err, /your last message/, name);
+    assert.ok(ms < 15_000, `${name}: ${ms} ms`);
+  }));
 });
 
 test("a run that waits for a yes: the TUI is told where, and a message typed is not sent; left while the run is finished, it is told as ended", { timeout: 60_000 }, async (t) => {

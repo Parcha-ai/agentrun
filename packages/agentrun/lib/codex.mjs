@@ -218,6 +218,8 @@ const POST_MS = 15_000;
 /** How often it is sent, under one key, while no answer comes, and the wait between. */
 const POSTS = 3;
 const POST_AGAIN_MS = 1_000;
+/** How long one still out when Codex is left has for its answer. */
+const POST_LEFT_MS = 3_000;
 
 /** `child` asked to end (`signal`), then made to after `killMs`: a TUI that hangs, or takes no SIGTERM, never holds this
  *  command and its folder. */
@@ -431,17 +433,20 @@ const UNSURE = "Not confirmed: no answer came, and the run may have it. Look bef
 const unsaid = (refused) => refused.status >= 500 || refused.status === 408 || refused.code === "idempotency_in_progress";
 
 /** Hands a message typed in the TUI to a run with no session (codex-gap.mjs `post`; `takes`, waitsFor's). While no answer
- *  says whether the run has it, it is sent again under the same key, so the run has it once. */
+ *  says whether the run has it, it is sent again under the same key, so the run has it once. Once Codex is left (`left`),
+ *  the send under way has POST_LEFT_MS more, and there is no other. */
 export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS }) {
-  return async (content, { at }, key) => {
-    const send = () => call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(at ? { question_asked_at: at } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.timeout(POST_MS) }).catch(() => ({}));
+  return async (content, { at }, key, left) => {
+    const late = new AbortController();
+    left?.addEventListener("abort", () => setTimeout(() => late.abort(), POST_LEFT_MS).unref(), { once: true });
+    const send = () => call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(at ? { question_asked_at: at } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.any([late.signal, AbortSignal.timeout(POST_MS)]) }).catch(() => ({}));
     for (let n = 1; ; n++) {
       const { answer, refused } = await send();
       if (answer) return undefined;
       // Turned away for its rate after a try with no answer: that says nothing of the first.
       if (refused && !unsaid(refused) && !(refused.status === 429 && n > 1)) return { words: `Not sent: ${printable(refused.message).slice(0, 300)}` };
-      if (n === POSTS) return { words: UNSURE, unsure: true };
-      await sleep(againMs);
+      if (n < POSTS) await sleep(againMs, undefined, { signal: left }).catch(() => {});
+      if (n === POSTS || left?.aborted) return { words: UNSURE, unsure: true };
     }
   };
 }
@@ -687,6 +692,9 @@ export const CODEX = {
       reads.abort();
       // Codex gave up on a lost connection before a watching read came: a run paused meanwhile is told as one.
       if (!paused && code !== 0 && !signals.by && !ended && refusedWith === undefined) paused = (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer?.idle_paused === true;
+      // Left with a message on its way: settled before anything is said of the run, and said if the run may not have it.
+      const typed = signals.by ? undefined : await gaps.left();
+      if (typed) unsaid.push(`agentrun codex: your last message: ${typed}`);
       // Left while the run was finished: told as ended.
       if (gaps.waits()?.ended) ended ??= { status: "completed" };
       if (!paused || signals.by || ended || refusedWith !== undefined) {

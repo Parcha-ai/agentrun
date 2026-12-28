@@ -166,12 +166,13 @@ function pass(to, from, bytes) {
 /** The gaps of one TUI. `dialSession(signal)`: one dial of the run's session, `"up"`, `"away"` (dial again), `"over"`
  *  (the run ended or the attach is refused; the caller closes the TUI), or what the run waits for (dial again):
  *  `{ words, takes }`, its words for the TUI and, when the next message typed is what it waits for, `takes`, handed to
- *  `post(text, takes, key)`, which resolves to undefined, or to why the run did not take it: `{ words, unsure }`, `unsure`
+ *  `post(text, takes, key, signal)` (`signal`: the TUI is gone), which resolves to undefined, or to why the run did not take it: `{ words, unsure }`, `unsure`
  *  when it may have. `over(code, reason)`: whether a close
  *  the server sent is one the TUI is to be given (a refusal, a pause). `atEnd(code, reason)`: at a close for the run's end,
  *  a promise of whether the run goes on from a next message (false: the caller closes the TUI); undefined at any other.
  *  `holds()`: whether a TUI with its conversation is here to be told of it. `waits()`: the
- *  `takes` of the run now, if any. `say(message)`: a plain line in the conversation on
+ *  `takes` of the run now, if any. `left()`: for a TUI that has gone, why the run may not have its last message, once that
+ *  is settled; undefined when it has it, or the TUI was told. `say(message)`: a plain line in the conversation on
  *  screen, false when there is none to write it to now. `link(local, remote)` joins the TUI's socket to the
  *  server's, past the handshake the caller sent: `dropped()` once the server's side has closed, `gone()` once the TUI's
  *  has. */
@@ -182,6 +183,8 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ra
   let waits;
   // The message the run may have, and its key: typed again before the session is back, it goes under the same one.
   let sent;
+  // The message on its way, if any: resolves to why the run may not have it when no TUI is there to be told.
+  let typed;
   const sayers = new Set();
   const holders = new Set();
   const link = (local, remote) => {
@@ -243,10 +246,10 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ra
       if (text === undefined || !text.trim()) return refuse(id, -32600, WORDS_ONLY);
       const { takes } = waits;
       if (sent?.text !== text || sent.at !== takes.at) sent = { text, at: takes.at, key: randomUUID() };
-      posting = post(text, takes, sent.key).then((why) => {
+      typed = posting = post(text, takes, sent.key, stop.signal).then((why) => {
         posting = undefined;
         if (!why?.unsure) sent = undefined;
-        if (why) return refuse(id, -32600, why.words);
+        if (why) return stop.signal.aborted ? why.words : refuse(id, -32600, why.words);
         waits = undefined;
         n = 0;
         for (const message of taken({ id, method, params })) tell(message);
@@ -345,7 +348,7 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ra
     };
   };
   /** For a TUI started anew: nothing is said of a gap another one was in. */
-  const fresh = () => void ((away = false), (waits = undefined));
+  const fresh = () => void ((away = false), (waits = undefined), (typed = undefined));
   const say = (message) => [...sayers].some((one) => one(message));
-  return { link, fresh, say, holds: () => [...holders].some((one) => one()), waits: () => waits?.takes };
+  return { link, fresh, say, holds: () => [...holders].some((one) => one()), waits: () => waits?.takes, left: () => typed };
 }
