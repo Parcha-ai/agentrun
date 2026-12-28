@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test as nodeTest } from "node:test";
 import { Connection, openSqliteStore, StoreAwaitsServer, StoreDeadline } from "../dist/store/index.js";
 import { storeSchemaReport } from "../dist/store/store-schema.js";
-import { sqliteOnly } from "./store-target.mjs";
+import { raw, sqliteOnly } from "./store-target.mjs";
 
 const test = (name, run) => nodeTest(name, sqliteOnly("SQLite learning upgrade"), run);
 const clock = () => 1_750_000_000_000;
@@ -251,10 +251,12 @@ function watchUpgrade(t, file, { interrupt = false, deadlineMs = 1_800_000, onCo
             assert.equal(options.deadlineMs, deadlineMs, "use the startup budget for the whole rebuild");
             // A competing writer with no busy wait cannot enter between
             // this preflight and either copy.
-            edit(file, (db) => {
-              db.exec("PRAGMA busy_timeout = 0");
-              assert.throws(() => db.exec("BEGIN IMMEDIATE"), /locked/);
-            });
+            const other = await raw(file, { timeout: 0 });
+            try {
+              await assert.rejects(other.exec("BEGIN IMMEDIATE"), /locked/);
+            } finally {
+              await other.close();
+            }
             trace.push("preflight");
           }
           if (sql === "PRAGMA foreign_key_check") {
