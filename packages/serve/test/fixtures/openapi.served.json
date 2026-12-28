@@ -67289,7 +67289,7 @@
           "output_schema": {
             "$ref": "#/components/schemas/JsonObject",
             "description": "A JSON Schema for a run's `result.output`.",
-            "x-agentrun-serve-note": "An agentic definition's alone (a workflow's output is its workflow's): the JSON Schema its final answer's json block meets (its last fenced one, or the whole answer when it is one JSON object), at most 64 KiB, refused at save when it does not compile. A completed run's result.output is that block's value when it meets the schema, else null. An edit that leaves the field out keeps the agent's. A template's answer schema (its manifest's `output`) is set here at apply. Over 32 KiB, a scheduled run is handed only the fields the producing run's schema names in `x-carried`; carried arrays lose entries from the front until they fit, and the run is told how many. A save refuses an `x-carried` that is not unique root property names. `x-artifact` names the string field holding the run's main artifact (`result.artifact`), a root property or one under object properties named with dots (`film.path`): a Markdown string is the report, any other string a run file's path; a save refuses one that names no string property."
+            "x-agentrun-serve-note": "An agentic definition's alone (a workflow's output is its workflow's): the JSON Schema its final answer's json block meets (its last fenced one, or the whole answer when it is one JSON object), at most 64 KiB, refused at save when it does not compile. A completed run's result.output is that block's value when it meets the schema, else null. An edit that leaves the field out keeps the agent's. A template's answer schema (its manifest's `output`) is set here at apply. Over 32 KiB, a scheduled run is handed only the fields the producing run's schema names in `x-carried`; carried arrays lose entries from the front until they fit, and the run is told how many. A save refuses an `x-carried` that is not unique root property names. `x-artifact` names the string field holding the run's main artifact (`result.artifact`), a root property or one under object properties named with dots (`film.path`): a Markdown string is the report, any other string a run file's path; a save refuses one that names no string property. `x-landed` names the outside call a run is for (`{any_of: [{tool, args?}], unless}`): a run whose agent is granted one of those tools (its server not connected included) that ends completed or failed with no successful call to it, holding those exact arguments, has `review.kind` `not_landed` and `unless` as its reason. A save refuses any other shape."
           },
           "workflow": {
             "$ref": "#/components/schemas/JsonObject",
@@ -72787,18 +72787,18 @@
                       "string",
                       "null"
                     ],
-                    "description": "The escalation's kind, as its escalate node names it (`coi_review`, say)."
+                    "description": "The escalation's kind, as its escalate node names it (`coi_review`, say); `not_landed` on an agentic run whose `x-landed` call never landed."
                   },
                   "node": {
                     "type": [
                       "string",
                       "null"
                     ],
-                    "description": "The label of the node the run escalated at."
+                    "description": "The label of the node the run escalated at; null on an agentic run."
                   },
                   "reason": {
                     "type": "string",
-                    "description": "The escalation's summary: what the person is to look at."
+                    "description": "The escalation's summary: what the person is to look at. For `not_landed`, the schema's `x-landed.unless`."
                   },
                   "at": {
                     "type": "string",
@@ -72811,7 +72811,7 @@
                 "type": "null"
               }
             ],
-            "description": "Set when a workflow run escalated: it completed, and waits for a person to review it. Like every workflow run, it takes no messages (501 unsupported_here).",
+            "description": "Set when a run completed and waits for a person to review it (a workflow run that escalated, or an agentic run whose `output_schema` names a call in `x-landed` that never landed), and on a failed agentic run whose call never landed, which stays failed. A workflow run takes no messages (501 unsupported_here); an agentic one takes them as it would without a review, and a call that then lands clears it.",
             "x-agentrun-serve": "review/1"
           },
           "pending": {
@@ -75539,18 +75539,18 @@
                       "string",
                       "null"
                     ],
-                    "description": "The escalation's kind, as its escalate node names it (`coi_review`, say)."
+                    "description": "The escalation's kind, as its escalate node names it (`coi_review`, say); `not_landed` on an agentic run whose `x-landed` call never landed."
                   },
                   "node": {
                     "type": [
                       "string",
                       "null"
                     ],
-                    "description": "The label of the node the run escalated at."
+                    "description": "The label of the node the run escalated at; null on an agentic run."
                   },
                   "reason": {
                     "type": "string",
-                    "description": "The escalation's summary: what the person is to look at."
+                    "description": "The escalation's summary: what the person is to look at. For `not_landed`, the schema's `x-landed.unless`."
                   },
                   "at": {
                     "type": "string",
@@ -75563,7 +75563,7 @@
                 "type": "null"
               }
             ],
-            "description": "Set when a workflow run escalated: it completed, and waits for a person to review it. Like every workflow run, it takes no messages (501 unsupported_here).",
+            "description": "Set when a run completed and waits for a person to review it (a workflow run that escalated, or an agentic run whose `output_schema` names a call in `x-landed` that never landed), and on a failed agentic run whose call never landed, which stays failed. A workflow run takes no messages (501 unsupported_here); an agentic one takes them as it would without a review, and a call that then lands clears it.",
             "x-agentrun-serve": "review/1"
           },
           "pending": {
