@@ -150,6 +150,8 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
       const no = messageAnswers.shift();
       // `lost`: no answer at all.
       if (no?.lost) return void req.socket.destroy();
+      // `passedOn`: taken, as words that came after another's answer.
+      if (no?.passedOn) return json(202, { message_id: "message-1", run_id: "run-7", mode: "follow_up", passed_on: true });
       return no ? json(no.status, { error: { code: "refused", message: no.message, ...no.error } }) : json(202, { message_id: "message-1", run_id: "run-7" });
     }
     // `cancelAfterMs`: a cancel answered that late (seen.cancelAnswered, when).
@@ -650,13 +652,53 @@ test("a run that asks, or has ended, while its session is gone: the TUI stays an
     return readFileSync(join(dir, "said"), "utf8");
   };
   const [question, moved, ended] = await Promise.all([
-    said("asks", asks, "agentrun: the run asks you: Which color? Your next message here is the answer.", { question_asked_at: "2026-01-01T00:00:00.000Z" }),
-    said("moved", asks, "agentrun: the run asks you: Which color?", { question_asked_at: "2026-01-01T00:00:00.000Z" }, [{ status: 412, message: "Not sent: the run waits on another question" }]),
+    said("asks", asks, "agentrun: the run asks you: Which color? Your next message here is the answer.", { question_asked_at: "2026-01-01T00:00:00.000Z", if_answered: "pass_on" }),
+    said("moved", asks, "agentrun: the run asks you: Which color?", { question_asked_at: "2026-01-01T00:00:00.000Z", if_answered: "pass_on" }, [{ status: 412, message: "Not sent: the run waits on another question" }]),
     said("ended", { status: "completed", result: { final_answer: "All 12 pass." } }, "All 12 pass.", {}, [{ status: 402, message: "this run's budget is spent" }]),
   ]);
   assert.match(question, /^HTTP\/1\.1 200/);
   assert.match(moved, /your message was not sent: the run has gone on meanwhile/);
   assert.match(ended, /this run's budget is spent/);
+});
+
+test("an answer that came after another's is passed on and said so; a server that knows no if_answered gets it once more, still naming its question, and no other refusal is sent again", { timeout: 90_000 }, async (t) => {
+  const at = "2026-01-01T00:00:00.000Z";
+  const asks = { status: "input_required", pending: { kind: "question", question: "Which color?", asked_at: at } };
+  const unknown = (...fields) => ({ status: 422, message: "The request is not valid.", error: { code: "input_invalid", fields: fields.map((field) => ({ field, reason: "not_allowed", message: `The body keeps no field ${field}.` })) } });
+  const typed = async (name, messageAnswers, posts) => {
+    const { dir, claude, env } = setUp(`claude-late-${name}`);
+    const { base, seen } = await standIn(t, { first: "running", closeWith: { code: 1012, reason: "restarting", afterMs: 0, once: env.SAW }, endsWith: asks, messageAnswers });
+    const reads = join(dir, "reads.txt");
+    const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_READS: reads, FAKE_SENDS: join(dir, "sent"), FAKE_SENDS_AFTER: "agentrun: the run", FAKE_SAID: join(dir, "said"), FAKE_STAY_MS: "60000" }, stdio: "ignore" });
+    const closed = once(job, "close");
+    t.after(() => job.kill("SIGKILL"));
+    await until(() => existsSync(join(dir, "said")) && seen.messages.length >= posts, 45_000);
+    await sleep(1_200);
+    job.kill("SIGTERM");
+    await closed;
+    return { posted: seen.messages, said: readFileSync(join(dir, "said"), "utf8"), shown: readFileSync(reads, "utf8") };
+  };
+  const sentence = "agentrun: Somebody answered first. Your words were passed on.";
+  const sent = { key: "typed-1", content: "fix the tests", question_asked_at: at, if_answered: "pass_on" };
+  const again = { key: "typed-1-2", content: "fix the tests", question_asked_at: at };
+  const [passed, older, moved, other, two] = await Promise.all([
+    typed("passed", [{ passedOn: true }], 1),
+    typed("older", [unknown("if_answered")], 2),
+    typed("older-moved", [unknown("if_answered"), { status: 412, message: "Not sent: the run waits on another question" }], 2),
+    typed("other", [unknown("content")], 1),
+    typed("two", [unknown("if_answered", "question_asked_at")], 1),
+  ]);
+  assert.deepEqual(passed.posted, [sent]);
+  assert.equal(times(passed.shown, sentence), 1, passed.shown);
+  assert.deepEqual(older.posted, [sent, again]);
+  assert.match(older.said, /^HTTP\/1\.1 200/);
+  assert.doesNotMatch(older.shown, /Somebody answered first/);
+  assert.deepEqual(moved.posted, [sent, again]);
+  assert.match(moved.said, /your message was not sent: the run has gone on meanwhile/);
+  for (const refused of [other, two]) {
+    assert.deepEqual(refused.posted, [sent]);
+    assert.match(refused.said, /The request is not valid\./);
+  }
 });
 
 /** A refusal that is for now only, naming its wait. */

@@ -242,6 +242,21 @@ export async function call(cli, target, io, method, path, value, { signal, heade
   return code !== undefined ? { refused: said } : { answer: parsed(bytes) };
 }
 
+/** What a terminal says when its answer came after another's and was passed on as a message. */
+export const PASSED_ON = "Somebody answered first. Your words were passed on.";
+
+/** A terminal's message, sent by `send(body, key)` (call's answer) as the answer to the question asked at `at`; with no
+ *  `at`, a plain message. An answer that came after another's is passed on (`if_answered`). A server that knows no
+ *  `if_answered` refuses that field alone: then the message goes once more without it, under a key of its own, still
+ *  naming its question, never as a plain message, which would answer the run's next one. */
+export async function sendToQuestion(send, content, at, key) {
+  if (!at) return send({ content }, key);
+  const said = await send({ content, question_asked_at: at, if_answered: "pass_on" }, key);
+  const { status, fields } = said?.refused ?? {};
+  const unknown = status === 422 && fields?.length === 1 && fields[0]?.field === "if_answered";
+  return unknown ? send({ content, question_asked_at: at }, `${key}-2`) : said;
+}
+
 /** A refusal that is for now only (`retryable: true` with a wait), else undefined: `about`, the wait in words; for one of
  *  10 minutes at most, which a terminal keeps a message through, also `ms` and `sentence`, what the person is told. */
 export function notYet(refused) {

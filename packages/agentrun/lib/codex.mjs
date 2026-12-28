@@ -30,7 +30,7 @@ import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
 import { PinError, cacheOf, socketIn } from "./pin.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, dial, endOf, END_READ_MS, endRead, goOn, ID, notYet, paneUp, PAUSED_WORDS, pausedWait, probe, QUIET, recordPace, REFUSED, refusedMessages, RUN_PAUSED, sayCapKept, signalled, silentMsOf, startingSignals, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, dial, endOf, END_READ_MS, endRead, goOn, ID, notYet, paneUp, PASSED_ON, PAUSED_WORDS, pausedWait, probe, QUIET, recordPace, REFUSED, refusedMessages, RUN_PAUSED, sayCapKept, sendToQuestion, signalled, silentMsOf, startingSignals, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
 export { QUIET, signalled, startingSignals };
 
 /** `text` with no terminal control in it: escape sequences (CSI, OSC, DCS and the rest) and every C0 and C1 control but a
@@ -415,7 +415,8 @@ const UNSURE = "Not confirmed: no answer came, and the run may have it. Look bef
 const unsaid = (refused) => refused.status >= 500 || refused.status === 408 || refused.code === "idempotency_in_progress";
 
 /** Hands a message typed in the TUI to a run with no session (codex-gap.mjs `post`; `takes`, waitsFor's). While no answer
- *  says whether the run has it, it is sent again under the same key, so the run has it once. Once Codex is left (`left`),
+ *  says whether the run has it, it is sent again under the same key, so the run has it once. `{ passedOn }`: the run has it,
+ *  as a message after another's answer. Once Codex is left (`left`),
  *  the send under way has POST_LEFT_MS more, and there is no other. */
 export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS }) {
   const unconfirmed = new Set(); // the keys of messages left not confirmed
@@ -425,12 +426,13 @@ export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS })
     const onLeave = () => {
       timer = setTimeout(() => late.abort(), POST_LEFT_MS).unref();
     };
-    const send = () => call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(at ? { question_asked_at: at } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.any([late.signal, AbortSignal.timeout(POST_MS)]) }).catch(() => ({}));
+    const post = (body, under) => call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, body, { headers: { "idempotency-key": under }, signal: AbortSignal.any([late.signal, AbortSignal.timeout(POST_MS)]) });
+    const send = () => sendToQuestion(post, content, at, key).catch(() => ({}));
     left?.addEventListener("abort", onLeave, { once: true });
     try {
       for (let n = 1; ; n++) {
         const { answer, refused } = await send();
-        if (answer) return undefined;
+        if (answer) return answer.passed_on ? { words: PASSED_ON, passedOn: true } : undefined;
         // A temporary refusal cannot settle an earlier send. Give the terminal back at once for a named wait.
         const again = unconfirmed.has(key);
         const later = (n === 1 || again) && refused?.code !== "idempotency_in_progress" ? notYet(refused) : undefined;

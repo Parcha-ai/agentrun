@@ -18,7 +18,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
 import { childSignals, endedFirst, keptTerminal, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, endOf, goOn, ID, notYet, paneUp, probe, QUIET, recordPace, REFUSED, sayCapKept, signalled, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, endOf, goOn, ID, notYet, paneUp, probe, QUIET, recordPace, REFUSED, sayCapKept, sendToQuestion, signalled, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
 
 /** The ends a message goes on from, with the conversation as it was. */
@@ -248,8 +248,9 @@ export const CLAUDE = {
         return { waits: waitingOn(run?.pending, (tool) => printable(String(tool ?? "")).slice(0, 100)) };
       };
       const post = async (content, key, was) => {
-        const said = await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(was.at ? { question_asked_at: was.at } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.timeout(POST_MS) }).catch(() => undefined);
-        if (said?.answer) return { id: said.answer.message_id };
+        const send = (body, under) => call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, body, { headers: { "idempotency-key": under }, signal: AbortSignal.timeout(POST_MS) });
+        const said = await sendToQuestion(send, content, was.at, key).catch(() => undefined);
+        if (said?.answer) return { id: said.answer.message_id, ...(said.answer.passed_on ? { passedOn: true } : {}) };
         // The run is past the question the person saw: these words never answer another.
         if (said?.refused?.status === 412) return { moved: true };
         const later = notYet(said?.refused);

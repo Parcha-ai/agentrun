@@ -16,7 +16,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { attachOf, refusal, refusedClose } from "./claude.mjs";
 import { endedFirst } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, call, endOf, endRead, goOn, ID, notYet, paneUp, PAUSED_POLL_MS, QUIET, READY_MS, REFUSED, refusedMessages, sayCapKept, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, call, endOf, endRead, goOn, ID, notYet, paneUp, PASSED_ON, PAUSED_POLL_MS, QUIET, READY_MS, REFUSED, refusedMessages, sayCapKept, sendToQuestion, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
 
 /** The model of the agent this command makes on AgentRun cloud when there is none to run, by its provider there: the
  *  cloud takes no bare id on pi. Any other server's own model is the one its agents are made on: it may reach no other. */
@@ -165,9 +165,9 @@ export const PI = {
     // A message of the TUI's to the run without its session: undefined once taken, else why not. `send` keeps its key, so the
     // same one sent again after a lost answer is still one message.
     const sendOnce = async (send, signal, again) => {
-      const body = { content: send.text, ...(send.asked ? { question_asked_at: send.asked } : {}) };
-      const said = await call(cli, target, QUIET, "POST", `/runs/${encodeURIComponent(runId)}/messages`, body, { headers: { "Idempotency-Key": send.key }, signal: AbortSignal.any([signal, AbortSignal.timeout(postMs)]) }).catch(() => undefined);
-      if (said?.answer) return;
+      const post = (body, key) => call(cli, target, QUIET, "POST", `/runs/${encodeURIComponent(runId)}/messages`, body, { headers: { "Idempotency-Key": key }, signal: AbortSignal.any([signal, AbortSignal.timeout(postMs)]) });
+      const said = await sendToQuestion(post, send.text, send.asked, send.key).catch(() => undefined);
+      if (said?.answer) return void (said.answer.passed_on && pausing?.told(`agentrun: ${PASSED_ON}`));
       const { status, code, message } = said?.refused ?? {};
       const later = notYet(said?.refused);
       // For now only. One sent again after a lost answer keeps its key: this says nothing of the first try.

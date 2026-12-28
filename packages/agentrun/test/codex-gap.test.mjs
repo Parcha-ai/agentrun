@@ -351,7 +351,7 @@ for (const [name, readAway, drop, notice, at] of [["asks a question", ASKS, "clo
     const { out, seen, notices, got, events } = await attach(t, `waits-${name.split(" ")[0]}`, { drop, awayMs: 60_000, readAway, take: () => TOOK }, { AT: notice, INPUTS: JSON.stringify([words("red it is")]) });
     assert.equal(out.code, 0, out.err);
     const [{ key, ...post }, ...more] = seen.posts;
-    assert.deepEqual([post, more], [{ content: "red it is", ...(at ? { question_asked_at: at } : {}) }, []]);
+    assert.deepEqual([post, more], [{ content: "red it is", ...(at ? { question_asked_at: at, if_answered: "pass_on" } : {}) }, []]);
     assert.ok(key, "under a key of its own");
     assert.deepEqual(notices, drop === ENDED ? [notice, SAY_BACK] : [SAY_AWAY, notice, SAY_BACK]);
     const back = got.find((message) => message.method === "item/completed")?.params;
@@ -367,6 +367,42 @@ test("a message the run did not take goes back into its box with the run's words
   assert.equal(no.seen.posts.length, 1, "a picture is not sent");
   assert.deepEqual(no.answer("words0").error, { code: -32600, message: "Not sent: The run asks something else now." });
   assert.equal(no.answer("words1").error.code, -32600);
+});
+
+test("an answer that came after another's is in the run, and the TUI says it was passed on", { timeout: 60_000 }, async (t) => {
+  const passed = { status: 202, body: { run_id: "run-7", message_id: "m-1", mode: "follow_up", passed_on: true } };
+  const { seen, notices, got } = await attach(t, "waits-passed", { awayMs: 60_000, readAway: ASKS, take: () => passed }, { AT: SAY_ASKS, INPUTS: JSON.stringify([words("red")]) });
+  assert.equal(seen.posts.length, 1);
+  assert.ok(notices.includes("agentrun: Somebody answered first. Your words were passed on."), JSON.stringify(notices));
+  assert.ok(got.find((message) => message.id === "words0").result, "taken, never back in its box");
+});
+
+test("words a newer question turns away go back into their box", { timeout: 60_000 }, async (t) => {
+  const moved = { status: 412, body: { error: { code: "precondition_failed", message: "Not sent: the run waits on another question." } } };
+  const { seen, answer } = await attach(t, "waits-moved", { awayMs: 5_000, readAway: ASKS, take: () => moved }, { AT: SAY_ASKS, INPUTS: JSON.stringify([words("red")]) });
+  assert.equal(seen.posts.length, 1);
+  assert.deepEqual(answer("words0").error, { code: -32600, message: "Not sent: Not sent: the run waits on another question." });
+});
+
+test("a server that knows no if_answered gets the answer once more, still naming its question, and no other refusal is sent again", async () => {
+  const target = { base: "http://127.0.0.1:1/v2", token: TOKEN };
+  const typed = async (at, ...answers) => {
+    const sent = [];
+    const request = async (client, { headers, body }) => {
+      sent.push({ key: headers["idempotency-key"], ...JSON.parse(body) });
+      const answer = answers[sent.length - 1];
+      return answer ? { code: client.refused({ status: answer.status, headers: { get: () => null } }, Buffer.from(JSON.stringify(answer.body))) } : { bytes: Buffer.from("{}") };
+    };
+    const why = await messagePost({ cli: { clientOf: () => ({}), request }, target, io: {}, runId: "run-7", againMs: 1 })("red", at ? { at } : {}, "k1");
+    return [why?.words, sent];
+  };
+  const no = (...fields) => ({ status: 422, body: { error: { code: "input_invalid", message: "No.", fields: fields.map((field) => ({ field, reason: "not_allowed" })) } } });
+  const named = { key: "k1", content: "red", question_asked_at: ASKED_AT, if_answered: "pass_on" };
+  const again = { key: "k1-2", content: "red", question_asked_at: ASKED_AT };
+  assert.deepEqual(await typed(ASKED_AT, no("if_answered")), [undefined, [named, again]]);
+  assert.deepEqual(await typed(ASKED_AT, no("if_answered"), no("content")), ["Not sent: No.", [named, again]]);
+  for (const refusal of [no("content"), no("if_answered", "question_asked_at"), no(), { status: 412, body: { error: { code: "precondition_failed", message: "No." } } }]) assert.deepEqual(await typed(ASKED_AT, refusal), ["Not sent: No.", [named]]);
+  assert.deepEqual(await typed(undefined, no("if_answered")), ["Not sent: No.", [{ key: "k1", content: "red" }]]);
 });
 
 const busy = (retry_after_ms) => ({ status: 503, body: { error: { code: "unavailable", message: "The server is busy.", retryable: true, retry_after_ms } } });

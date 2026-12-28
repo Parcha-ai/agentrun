@@ -249,10 +249,13 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ra
       typed = posting = post(text, takes, sent.key, stop.signal).then((why) => {
         posting = undefined;
         if (!why?.unsure) sent = undefined;
-        if (why) return stop.signal.aborted ? why.words : refuse(id, -32600, why.words);
+        if (why && !why.passedOn) return stop.signal.aborted ? why.words : refuse(id, -32600, why.words);
         waits = undefined;
         n = 0;
         for (const message of taken({ id, method, params })) tell(message);
+        // Passed on after another's answer: it is in, and the TUI says so. Left meanwhile, the last line does.
+        if (why && stop.signal.aborted) return why.words;
+        if (why) note("Started", `agentrun: ${why.words}`);
       });
       await posting;
     };

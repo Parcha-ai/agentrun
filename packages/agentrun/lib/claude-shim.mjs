@@ -17,7 +17,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { createSecureContext } from "node:tls";
 import { printable } from "./follow.mjs";
-import { PAUSED_WORDS, RUN_PAUSED, silentMsOf } from "./pane.mjs";
+import { PASSED_ON, PAUSED_WORDS, RUN_PAUSED, silentMsOf } from "./pane.mjs";
 import { TEXT_ONLY } from "./run-line.mjs";
 
 /** The domains the TUI calls (api.anthropic.com, platform.claude.com, claude.ai and the like): the CA may sign for them
@@ -261,7 +261,8 @@ const RENAME_MS = 50;
  * `{ ended, answer }` (an end a message goes on from, "completed" or "stopped", and the run's last answer), `{ over: true }`
  * (nothing more comes: final) or `{}` (its session is not up yet). The TUI stays through all but `over`, and through `cap`
  * only where the run was paused before it. `post(text, key, was)` sends the run a message without a session, as the answer
- * to the question `was` (`state`'s answer) names, or to go on after its end: `{ id }`, `{ moved: true }` when the run
+ * to the question `was` (`state`'s answer) names, or to go on after its end: `{ id }` (`passedOn` when another answered
+ * first), `{ moved: true }` when the run
  * no longer waits on that question, or `{ refused }` in words, with `unsure` when no answer came and the run may have the
  * message (`words`: what the server did say), or with pane.mjs notYet's fields when it is refused for now: with `ms`, the
  * message is kept that long and sent once more. The same key twice is one message.
@@ -695,6 +696,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       return `agentrun: ${refused ?? `your message was not sent${again ? " a second time: the run has gone on meanwhile, maybe with it" : ": the run has gone on meanwhile, or could not be read"}. See where it is now, then send it again`}`;
     }
     if (id) typed.set(id, firstWords(payload.message?.content));
+    if (sent.passedOn) note(`agentrun: ${PASSED_ON}`);
     here.push({ type: "user", text: text.trim() });
     wake?.(false);
     return undefined;

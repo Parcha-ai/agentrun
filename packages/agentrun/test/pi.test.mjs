@@ -814,7 +814,56 @@ test("a question read while the connection is still open: the foot waits for the
   assert.match(await run.term.screen(), /waiting for your answer/);
   say(run, "8080");
   await until(() => stand.seen.messages.length === 1, "the answer");
-  assert.deepEqual(stand.seen.messages[0].body, { content: "8080", question_asked_at: PORT.asked_at });
+  assert.deepEqual(stand.seen.messages[0].body, { content: "8080", question_asked_at: PORT.asked_at, if_answered: "pass_on" });
+});
+
+/** A run that asks while its session is gone, `words` answered to it: its POSTs answered by `answers` in turn. */
+async function answeredToQuestion(t, answers) {
+  let asked = false;
+  const stand = await standIn(t, {
+    answers: () => (asked ? 404 : undefined),
+    history: withMessages,
+    onMessage: (_entry, { json, run }) => {
+      const [status, body] = answers[stand.seen.messages.length - 1];
+      if (status === 202) {
+        run.status = "running";
+        delete run.pending;
+        asked = false;
+      }
+      return json(status, body);
+    },
+  });
+  const run = joined(t, stand);
+  await drawn(run);
+  asked = true;
+  Object.assign(stand.run, { status: "input_required", pending: PORT });
+  await shows(run, "Which port?", 20_000);
+  await sleep(300);
+  say(run, "8080");
+  return { stand, run };
+}
+const invalid = (field) => [422, { error: { code: "input_invalid", message: "The request is not valid.", fields: [{ field, reason: "not_allowed" }] } }];
+
+test("an answer that came after another's is said to be passed on; a server that knows no if_answered gets it once more, still naming its question", { timeout: 60_000 }, async (t) => {
+  const passed = await answeredToQuestion(t, [[202, { message_id: "m-1", mode: "follow_up", passed_on: true }]]);
+  await until(async () => (await onOneLine(passed.run)).includes("Somebody answered first. Your words were passed on."), "the sentence", 25_000);
+  assert.equal(passed.stand.seen.messages.length, 1);
+
+  const older = await answeredToQuestion(t, [invalid("if_answered"), [202, { message_id: "m-1" }]]);
+  await until(() => older.stand.seen.messages.length === 2, "sent once more");
+  const [first, second] = older.stand.seen.messages;
+  assert.deepEqual(second.body, { content: "8080", question_asked_at: PORT.asked_at });
+  assert.equal(second.key, `${first.key}-2`);
+});
+
+test("an answer a newer question turns away keeps its words in the editor; no other refusal is sent again", { timeout: 60_000 }, async (t) => {
+  for (const refusal of [[412, { error: { code: "precondition_failed", message: "Not sent: the run waits on another question." } }], invalid("content")]) {
+    const { stand, run } = await answeredToQuestion(t, [refusal]);
+    await shows(run, refusal[1].error.message, 25_000);
+    await sleep(500);
+    assert.equal(stand.seen.messages.length, 1);
+    assert.match(await run.term.screen(), /8080/);
+  }
 });
 
 test("left on a question or on an ended run: stderr says which", { timeout: 60_000 }, async (t) => {
