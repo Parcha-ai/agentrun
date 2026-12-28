@@ -1238,7 +1238,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     get gate() { return gate; },
     get root() { return root; },
     get context() { return context; },
-    get leftForNextTurn() { return leftForNextTurn; },
+    // An earlier steer still waiting for placement must reach the next claim before a new answer.
+    get leftForNextTurn() { return leftForNextTurn || hasWaitingSteers(); },
     get reopen() { return reopen; },
     set reopen(value) { reopen = value; },
     get waitTurn() { return waitTurn; },
@@ -1715,7 +1716,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     return rest.length ? [...groups, rest] : groups;
   };
 
-  const { inOrder: placeSteer, place: placeInSession } = orderedSteers({
+  const { inOrder: placeSteer, place: placeInSession, hasWaiting: hasWaitingSteers } = orderedSteers({
     placeNext: (command) => placeNext(command),
     canPlace: () => !loopStop.snapshot.reason && !deps.signal.aborted && !turnsOver && !askParking && !!gate && !gate.sealed,
     track: (work) => void placed(work),
@@ -1897,6 +1898,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       try {
         await theSession.steer!(text, requestId, followUp ? "followUp" : "steer", origin ? { origin } : undefined);
       } catch (error) {
+        // A placement can outlast the wait for it at the end of the asking turn. Once the run waits
+        // for an answer, leave this row untaken. Its next message starts the answer turn with send.
+        if (waitTurn && !waitTurn.sent) return { later: "the turn ended on a question before the steer was placed" };
         return steerFailure(theGate, error);
       }
       // The turn's end waits for this message, including an answer to a question (answerHeld).

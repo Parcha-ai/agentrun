@@ -41,7 +41,7 @@ export function steerFailure(theGate: Gate, error: unknown): CommandOutcome {
 
 const STEER_WAITS_MS = [100, 200];
 type Attempt = () => Promise<CommandOutcome>;
-type Place = (attempt: Attempt, askOpen?: boolean) => Promise<CommandOutcome>;
+type Place = (attempt: Attempt) => Promise<CommandOutcome>;
 
 /** Only a prepared steer can be repeated. It keeps the same session, id and gate expectation across rounds.
  *  Later rows wait unprepared, so each still decides how to enter the turn when it reaches the front. */
@@ -96,16 +96,11 @@ export function orderedSteers(live: {
   }
 
   // Answer as soon as the loop holds a failed placement. A stop or approval behind it must reach the loop.
-  const place: Place = async (attempt, askOpen) => {
-    if (askOpen && !running) {
-      retry = attempt;
-      start(0);
-    } else {
-      const outcome = await attempt();
-      if (!("refused" in outcome)) return outcome;
-      retry = attempt;
-      if (!running) start(1);
-    }
+  const place: Place = async (attempt) => {
+    const outcome = await attempt();
+    if (!("refused" in outcome)) return outcome;
+    retry = attempt;
+    if (!running) start(1);
     return { taken: true };
   };
 
@@ -118,7 +113,7 @@ export function orderedSteers(live: {
     return { taken: true };
   }
 
-  return { inOrder, place };
+  return { inOrder, place, hasWaiting: () => retry !== undefined || behind.length > 0 || leftForClaim };
 }
 
 export function writesCliMessage(origin: MessageOrigin | undefined, requestId: string) {
@@ -201,9 +196,9 @@ export function createTurnMessages(live: {
       if (live.stopped || live.turnsOver) return deferUntilRunEnd();
       const placing = (async () => theSession.steer!(text, steerId, "steer", origin ? { origin } : undefined))();
       try {
-        // The approval a resumed CLI waits for comes after this row. The queue waits off the delivery path.
-        // Without a queue, cliSteerAnswered handles an unread message at the turn's end.
-        if (askOpen && !place) placing.catch(() => undefined);
+        // A resumed CLI can wait for approval before acknowledging any steer. Hand it all waiting
+        // messages before the approval arrives. cliSteerAnswered places any unread ones again at turn end.
+        if (askOpen) placing.catch(() => undefined);
         else await placing;
       } catch (error) {
         return steerFailure(theGate, error);
@@ -216,7 +211,7 @@ export function createTurnMessages(live: {
       steeredIn.push(steerId);
       return { taken: true };
     };
-    return place ? place(attempt, askOpen) : attempt();
+    return place ? place(attempt) : attempt();
   };
 
   /** The end of the turn that answers a CLI's steer (steerCli): the turn in flight, or the next one its session started for
