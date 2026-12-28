@@ -26,6 +26,8 @@ const PAGES = {
   "/short": doc("Short", `<p>All of it.</p>`),
   // A page that asks for more a moment after its end comes into view, each time.
   "/feed": doc("Feed", `<div id="feed" style="height:3000px"></div><script>let busy=false;addEventListener("scroll",()=>{if(busy||innerHeight+scrollY<document.documentElement.scrollHeight-10)return;busy=true;setTimeout(async()=>{await fetch("/more");feed.style.height=feed.offsetHeight+1000+"px";busy=false},150)})</script>`),
+  // The same page with slow frames: it hears of a scroll at its next one.
+  "/slow-feed": doc("Slow feed", `<div id="feed" style="height:3000px"></div><script>const slow=()=>{for(const end=performance.now()+400;performance.now()<end;);requestAnimationFrame(slow)};requestAnimationFrame(slow);let busy=false;addEventListener("scroll",()=>{if(busy||innerHeight+scrollY<document.documentElement.scrollHeight-10)return;busy=true;setTimeout(async()=>{await fetch("/more");feed.style.height=feed.offsetHeight+1000+"px";busy=false},150)})</script>`),
   // An app's shell: the document does not scroll; a list beside a larger main panel.
   "/app": doc("App", `<div style="display:flex;height:100%"><div id="side" style="width:200px;overflow:auto"><button>Item</button><div style="height:4000px"></div></div><div id="main" aria-label="Results" style="flex:1;overflow:auto"><button>Result</button><div style="height:6000px"></div></div></div>`, SHELL),
   // A chat kept at its newest message: its scrollTop counts down from 0 at its bottom.
@@ -103,8 +105,10 @@ test("a real Chrome: scroll moves a screen, to the bottom and to the top, with n
 
 test("a real Chrome: bottom goes to a growing page's bottom once and says the page grew", OPTIONS, async (t) => {
   const { run, goto } = await open(t);
-  await goto("/feed");
-  assert.match(await run({ op: "scroll", to: "bottom" }), /the page is now \d+ px down, 1000 px more below; the page grew by 1000 px$/);
+  for (const page of ["/feed", "/slow-feed"]) {
+    await goto(page);
+    assert.match(await run({ op: "scroll", to: "bottom" }), /the page is now \d+ px down, 1000 px more below; the page grew by 1000 px$/, page);
+  }
 });
 
 test("a real Chrome: an id scrolls the panel that holds it; with none, a document that does not scroll leaves it to the main panel, a frame's and a reversed one's too", OPTIONS, async (t) => {

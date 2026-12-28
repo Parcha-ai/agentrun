@@ -14,6 +14,8 @@ const PROBE_MS = 1_000;
 /** A page that loads more as it is scrolled often asks for it a moment later: what counts as quiet after a scroll. */
 const SCROLL_QUIET_MS = 300;
 const SCROLL_SETTLE_MS = 3_000;
+/** How long a page has to hear of its scroll: one that draws no frames (a tab behind another) never does. */
+const HEARD_MS = 1_000;
 const LOAD_SETTLE_MS = 3_000;
 
 /** A tab's blank starting page, the browser's own new-tab page included: back never lands on it. */
@@ -143,11 +145,21 @@ const PLACE_JS = `function(){${PLACE}
   return this.isConnected ? place() : null;
 }`;
 /** Moves the scroller once, at once whatever the page's smooth scrolling says: about a screen, or to its top or bottom as
- *  they are now. */
-const SCROLL_JS = `function(to){${PLACE}
+ *  they are now. The page hears of it at its next frame (waited for at most HEARD_MS), and what it does a moment
+ *  later runs on its own timers: a slow page is late with both, so the quiet's length is waited out on the page's clock. */
+const SCROLL_JS = `async function(to){${PLACE}
   const from = place(), screen = Math.max(1, Math.round(Math.min(this.clientHeight, w.innerHeight) * 0.9));
   const top = { down: from.top + screen, up: from.top - screen, top: 0, bottom: from.height - from.view }[to];
+  let done;
+  const heard = new Promise((resolve) => { done = resolve; });
+  w.addEventListener('scroll', done, { capture: true, once: true });
   this.scrollTo({ top: top + lo, behavior: 'instant' });
+  if (Math.abs(place().top - from.top) >= 1) {
+    setTimeout(done, ${HEARD_MS});
+    await heard;
+    await new Promise((resolve) => setTimeout(resolve, ${SCROLL_QUIET_MS}));
+  }
+  w.removeEventListener('scroll', done, { capture: true });
   const label = (this.getAttribute('aria-label') || this.id || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
   return { from, at: place(), panel: root && !w.frameElement ? null : (root ? 'frame' : this.tagName.toLowerCase()) + (label ? ' ' + JSON.stringify(label) : '') };
 }`;
@@ -163,7 +175,7 @@ const placeWords = ({ top, height, view }: Place): string => {
 export async function scroll({ page, ax }: Driven, { to, id }: { to: (typeof SCROLL_TO)[number]; id?: string }, node: number | undefined): Promise<string> {
   const held: string[] = [];
   const on = async (objectId: string, fn: string, argument: unknown, returnByValue: boolean) => {
-    const answer = await page.cdp("Runtime.callFunctionOn", { objectId, functionDeclaration: fn, arguments: [{ value: argument }], returnByValue });
+    const answer = await page.cdp("Runtime.callFunctionOn", { objectId, functionDeclaration: fn, arguments: [{ value: argument }], returnByValue, awaitPromise: true });
     if (answer.exceptionDetails) throw new Error(`scroll failed: ${String(answer.exceptionDetails.exception?.description ?? answer.exceptionDetails.text).split("\n")[0]}`);
     return answer.result;
   };
@@ -181,8 +193,9 @@ export async function scroll({ page, ax }: Driven, { to, id }: { to: (typeof SCR
       scroller = handle(await on(element, SCROLLER_JS, true, false));
     }
     if (!scroller) return `[ok] ${said} -> nothing moved: ${id ? "nothing that holds this element scrolls" : "nothing on this page scrolls"}`;
+    const since = Date.now();
     const { from, at, panel } = (await on(scroller, SCROLL_JS, to, true)).value as { from: Place; at: Place; panel: string | null };
-    await ax.settle({ capMs: SCROLL_SETTLE_MS, quietMs: SCROLL_QUIET_MS });
+    await ax.settle({ capMs: SCROLL_SETTLE_MS, quietMs: SCROLL_QUIET_MS, since });
     const what = panel ? "panel" : "page";
     const moved = Math.abs(at.top - from.top) >= 1;
     const now = await on(scroller, PLACE_JS, undefined, true).then((result) => result.value as Place | null, (error: unknown) => {
