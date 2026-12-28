@@ -30,8 +30,8 @@ const PAGES = {
   "/feed": doc("Feed", `<div id="feed" style="height:3000px"></div><script>let busy=false;addEventListener("scroll",()=>{if(busy||innerHeight+scrollY<document.documentElement.scrollHeight-10)return;busy=true;setTimeout(async()=>{await fetch("/more");feed.style.height=feed.offsetHeight+1000+"px";busy=false},150)})</script>`),
   // The same page with slow frames: it hears of a scroll at its next one.
   "/slow-feed": doc("Slow feed", `<div id="feed" style="height:3000px"></div><script>const slow=()=>{for(const end=performance.now()+400;performance.now()<end;);requestAnimationFrame(slow)};requestAnimationFrame(slow);let busy=false;addEventListener("scroll",()=>{if(busy||innerHeight+scrollY<document.documentElement.scrollHeight-10)return;busy=true;setTimeout(async()=>{await fetch("/more");feed.style.height=feed.offsetHeight+1000+"px";busy=false},150)})</script>`),
-  // A page that opens a dialog as it is scrolled.
-  "/asks": doc("Asks", `<div style="height:3000px"></div><script>addEventListener("scroll",()=>alert("Seen"),{once:true})</script>`),
+  // A page that opens a dialog as it is scrolled, and tells its server once it has loaded.
+  "/asks": doc("Asks", `<div style="height:3000px"></div><script>addEventListener("scroll",()=>alert("Seen"),{once:true});addEventListener("load",()=>fetch("/shown",{method:"POST"}))</script>`),
   // An app's shell: the document does not scroll; a list beside a larger main panel.
   "/app": doc("App", `<div style="display:flex;height:100%"><div id="side" style="width:200px;overflow:auto"><button>Item</button><div style="height:4000px"></div></div><div id="main" aria-label="Results" style="flex:1;overflow:auto"><button>Result</button><div style="height:6000px"></div></div></div>`, SHELL),
   // A chat kept at its newest message: its scrollTop counts down from 0 at its bottom.
@@ -49,8 +49,8 @@ async function site(t) {
   const server = http.createServer((req, res) => {
     const { pathname } = new URL(req.url, "http://x");
     res.setHeader("content-type", "text/html");
+    if (req.method === "POST") posts.push(pathname);
     if (pathname.startsWith("/sent")) {
-      if (req.method === "POST") posts.push(pathname);
       if (pathname === "/sent-unkept") res.setHeader("cache-control", "no-store");
       return res.end(doc("Sent", `<h1>Sent once</h1><a href="/two">Two</a>`));
     }
@@ -117,7 +117,8 @@ test("a real Chrome: bottom goes to a growing page's bottom once and says the pa
 });
 
 test("a real Chrome: a page the driver has just come to may open a dialog as it is scrolled", OPTIONS, async (t) => {
-  const { run } = await open(t, "/asks");
+  const { run, posts } = await open(t, "/asks");
+  while (!posts.includes("/shown")) await new Promise((resolve) => setTimeout(resolve, 20));
   const from = Date.now();
   assert.match(await run({ op: "scroll", to: "bottom" }), /the page is now at the bottom, \d{4} px down; the page did not grow/);
   assert.ok(Date.now() - from < 15_000, `the dialog held it ${Date.now() - from} ms`);
