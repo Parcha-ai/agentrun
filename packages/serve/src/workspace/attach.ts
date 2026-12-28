@@ -222,6 +222,8 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
   const { copied } = options;
   /** `call`, for a step that may still wait once what it is part of was answered (`unread`, aborted then). */
   const callUntil = (unread: AbortSignal): typeof call => (method, params, asked) => readUntil(unread, () => call(method, params, asked));
+  /** `call`, for a step whose failure is dropped. */
+  const unread = callUntil(UNREAD);
   /** One log line for what failed behind an answer that had gone out. */
   const say = (event: string, code: string): void => {
     try {
@@ -338,7 +340,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       await synced(tempRel, "file");
       if (mode !== undefined && mode !== 0o600) await value(call("files.write", { path: temp, data: "", offset: written, mode }), rel);
     } catch (error) {
-      await call("files.remove", { path: temp }).catch(() => undefined);
+      await unread("files.remove", { path: temp }).catch(() => undefined);
       throw error;
     }
     return temp;
@@ -410,7 +412,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       try {
         await value(call("files.move", { from: temp, to: abs, overwrite: true }), rel);
       } catch (error) {
-        await call("files.remove", { path: temp }).catch(() => undefined);
+        await unread("files.remove", { path: temp }).catch(() => undefined);
         throw error;
       }
       await synced(rel);
@@ -426,11 +428,11 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       // A move without overwrite never replaces (computerd renames with RENAME_NOREPLACE, or links a file where it
       // cannot): a file that lands at the path after the check answers "exists", and is kept.
       const moved = await call("files.move", { from: temp, to: abs }).catch(async (error: unknown) => {
-        await call("files.remove", { path: temp }).catch(() => undefined);
+        await unread("files.remove", { path: temp }).catch(() => undefined);
         throw error;
       });
       if (!moved.ok) {
-        await call("files.remove", { path: temp }).catch(() => undefined);
+        await unread("files.remove", { path: temp }).catch(() => undefined);
         if (moved.error.code === "exists") return false;
         await value(Promise.resolve(moved), rel);
       }
@@ -529,7 +531,8 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       const { stdin } = options;
       const over = new AbortController();
       const step = callUntil(over.signal);
-      const unread = callUntil(UNREAD);
+      // Once the process is sent KILL, a failed write of its input is dropped (feed).
+      const killSent = new AbortController();
       // The start's own answer waits for the folder's sync. In a copied folder where a command was answered early that may
       // take minutes, with the program running: its id and its age come first then (LandedOptions), and its limit counts
       // from its start. The start's answer is waited for with the output below, so a sync that failed still fails the call.
@@ -540,7 +543,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       const feed = async (bytes: Uint8Array): Promise<void> => {
         const parts = chunks(bytes);
         for (const [i, part] of parts.entries()) {
-          const wrote = await step("process.write", { id, data: base64(part), ...(i === parts.length - 1 ? { close: true } : {}) });
+          const wrote = await callUntil(killSent.signal)("process.write", { id, data: base64(part), ...(i === parts.length - 1 ? { close: true } : {}) });
           if (wrote.ok) continue;
           // computerd answers invalid once the program closed its stdin or ended (EPIPE, EIO, a closed file, "has ended",
           // "stdin is closed"): the program answers as it ended. Its catch-all for any other error of the write is
@@ -560,7 +563,10 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       let timedOut = false;
       let aborted = false;
       let truncated = false;
-      const kill = (): void => void unread("process.signal", { id, signal: "KILL" }).catch(() => undefined);
+      const kill = (): void => {
+        killSent.abort();
+        void unread("process.signal", { id, signal: "KILL" }).catch(() => undefined);
+      };
       // The calls that end the process and see it ended answer once the folder is synced, which may take minutes. So a
       // process the deadline ended in a copied folder is waited for EXEC_LATE_MS, then the answer goes without it: the
       // KILL and the sync go on behind it (waitBehind). In any other folder, which has no last sync before the run's end,

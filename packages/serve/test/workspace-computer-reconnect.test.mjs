@@ -1886,6 +1886,39 @@ test("a command answered at its limit, its KILL the first to find its computer l
   await answer.release();
 });
 
+test("a command answered at its limit, its KILL the first to find its computer lost, and a write of its input failing by the same loss before its answer: the write does not count as telling it, and the next call is told, once", { timeout: 60_000 }, async (t) => {
+  const one = await claim(t);
+  const { seen, answer, call, client, machine } = one;
+  const input = gate();
+  let failed = 0;
+  machine.hold = (method) => (method === "process.read" ? new Promise(() => {}) : method === "process.write" ? input.shut.then(() => void (failed += 1)) : undefined);
+  goneAt(machine, "process.signal");
+  goneAt(machine, "process.write");
+  const command = copiedShell(one, "command", client, { timeoutMs: 100, stdin: Buffer.from("text") });
+  await until(() => !machine.up);
+  await pause(20);
+  input.open();
+  await until(() => failed === 1);
+  assert.equal((await command).timedOut, true);
+  await tells(call(...START), NOT_RUN);
+  assert.equal((await call(...START)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  await answer.release();
+});
+
+for (const [what, refused, write] of [["a write that failed", ["files.write", "invalid"], (files) => assert.rejects(files.write("one.txt", "text"), (error) => !/lost/.test(error.message))], ["a new file found there already", ["files.move", "exists"], async (files) => assert.equal(await files.writeNew("one.txt", "text"), false)]]) test(`${what}, its computer found lost only by the removal of its temporary file: it answers as it would, and the next call is told, once`, async (t) => {
+  const one = await claim(t);
+  const { seen, answer, call, client, machine } = one;
+  machine.computer.overrides[refused[0]] = { result: err(refused[1]) };
+  goneAt(machine, "files.remove");
+  await one.as("command", () => write(attachedWorkspace(localWorkspace(one.root), { id: "c", client, readBack: async () => ok({}) })));
+  assert.equal(machine.up, false);
+  await tells(call(...START), NOT_RUN);
+  assert.equal((await call(...START)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  await answer.release();
+});
+
 test("two steps of one call at once, one never sent: the call still counts as one that sent something", async (t) => {
   const { answer, call, machine } = await claim(t);
   const [start] = await Promise.all([call(...START, undefined, "command")]);
