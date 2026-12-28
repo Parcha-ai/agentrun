@@ -284,10 +284,10 @@ test("a run with no session to dial again is read for why: one that waits for an
   assert.equal(await within(atCap.code), 1, atCap.err());
   assert.match(atCap.err(), /^agentrun pi: run run-7 is paused at its cap\. To go on: agentrun runs raise-cap run-7 --max-cost-usd 0\.18 --base-url http:\S+, then attach again\.$/m);
 
-  const over = await standIn(t, { agents: { box: SANDBOX }, answers: [101, gone], status: "completed" });
+  const over = await standIn(t, { agents: { box: SANDBOX }, answers: [101, gone], status: "failed" });
   const ended = pi(t, ["--run", "run-7", "--base-url", over.base]);
   assert.equal(await within(ended.code), 0, ended.err());
-  assert.match(ended.err(), /^agentrun pi: run run-7 ended \(completed\): its pi session with it$/m);
+  assert.match(ended.err(), /^agentrun pi: run run-7 ended \(failed\): its pi session with it$/m);
 });
 
 const PAUSED = { code: 1000, reason: "the run is paused" };
@@ -706,5 +706,5 @@ test("leaving while a line waits during reconnect reports unsent on stderr", { t
   await until(async () => (await run.term.screen()).includes("Reconnecting: your message is sent once the run is back."), "the waiting notice");
   run.term.type("\x04");
   assert.equal(await within(run.code), 0, run.err());
-  assert.match(run.err(), /^agentrun pi: your last message was not sent\.$/m);
+  assert.match(run.err(), /^agentrun pi: your last message was not sent/m);
 });

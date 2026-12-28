@@ -27,6 +27,21 @@ export const CWD = "/workspace";
 
 /** The words for a command the run takes from no terminal (the hub's NOT_OFFERED), said here without asking the run. */
 export const NOT_OFFERED = "agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc";
+const COMPLETED_NOTICE = "agentrun: the run ended while this terminal was away. Its conversation is kept, and your next message here goes on with it.";
+
+/** What parks the TUI instead of dialing or ending: idle pause, a completed run, or a pending question. */
+export function parkOf(answer) {
+  if (answer?.idle_paused === true) return { park: "paused" };
+  if (answer?.status === "completed") {
+    const text = typeof answer.result?.final_answer === "string" ? answer.result.final_answer : undefined;
+    return { park: "completed", notice: COMPLETED_NOTICE, ...(text ? { answer: text } : {}) };
+  }
+  if (answer?.pending?.kind === "question") {
+    const question = inert(String(answer.pending.question ?? "")).trim();
+    return { park: "question", id: answer.pending.asked_at ?? question, at: answer.pending.asked_at, notice: `agentrun: the run asks you: ${question} Your next message here is the answer.` };
+  }
+  return undefined;
+}
 /** The words for one that would open, fork, name or export a conversation (the hub's NEW_RUN): a run is one conversation. */
 export const NEW_RUN = "agentrun: a new conversation is a new run: start one with agentrun pi";
 /** pi's built-in commands on a conversation of its own (pi 1.12.0's slash commands), refused in NEW_RUN's words as the hub
@@ -243,8 +258,7 @@ export class PiScreen {
     this.send = send;
     this.quit = quit;
     this.wake = wake;
-    /** Whether the run is paused and nothing has woken it, and the message typed meanwhile, sent once it is back. */
-    this.asleep = false;
+    /** The message typed while attaching, waking, or reconnecting, sent once the run is back. */
     this.queued = undefined;
     /** How many background commands the run has, as it last said. */
     this.background = 0;
@@ -273,6 +287,11 @@ export class PiScreen {
     this.attached = false;
     this.working = false;
     this.expanded = false;
+    this.park = undefined;
+    this.parkId = undefined;
+    this.blocked = false;
+    this.sending = false;
+    this.lastAnswer = "";
     /** The tool calls drawn that have no result yet, by call id. */
     this.tools = new Map();
     /** The errors said since the last history was drawn, said again under the next. */
@@ -341,8 +360,14 @@ export class PiScreen {
     this.ui.requestRender();
   }
 
+  get asleep() { return this.park !== undefined; }
+  restore(text) { if (text) this.editor.setText([text, this.editor.getText()].filter(Boolean).join("\n")), this.ui.requestRender(); }
+
   /** The link's state: attaching, attached, reconnecting (the run away), or a phase the dial says. */
-  setLink(link) {
+  setLink(link, { blocked = false, sent = false } = {}) {
+    this.blocked = blocked;
+    if (sent) this.sending = false;
+    if (blocked && this.queued) this.restore(this.queued.text), (this.queued = undefined);
     this.link = inert(String(link));
     this.drawFooter();
   }
@@ -365,39 +390,58 @@ export class PiScreen {
     this.setLink(why);
   }
 
-  /** The run paused: the chat stays, and a message still waiting for it goes back to the editor. */
-  pause() {
-    this.asleep = true;
+  /** The run paused, completed, or asks a question: the chat stays, and a queued message goes back or goes on. */
+  pause(mode = "paused", { id = mode, at, notice, answer } = {}) {
+    const reply = answer?.trim();
+    if (reply && reply !== this.lastAnswer) this.addMessage({ role: "assistant", content: [{ type: "text", text: reply }] });
+    if (mode === "completed" && this.queued) {
+      const queued = this.queued;
+      this.queued = undefined;
+      this.parkId = id;
+      this.sending = true;
+      if (notice) this.say(notice);
+      return queued;
+    }
+    const same = this.parkId === id;
+    this.park = { mode, id, at };
+    this.parkId = id;
     this.working = false;
+    this.sending = false;
     this.pending.clear();
-    if (this.queued) this.editor.setText([this.queued.text, this.editor.getText()].filter(Boolean).join("\n"));
+    if (this.queued) this.restore(this.queued.text);
     this.queued = undefined;
     this.background = 0;
-    this.detached(PAUSED_LINK);
+    this.detached(mode === "paused" ? PAUSED_LINK : mode === "completed" ? "ended, send a message to continue" : "waiting for your answer");
+    if (!same && notice) this.say(notice);
     this.drawStatus();
   }
 
   submit(text, followUp) {
     const asked = commandFor(text, { working: this.working, followUp });
     // Paused: Enter wakes the run, and a message goes to it once it is back.
-    if (this.asleep && (!asked || asked.send)) {
+    if (this.park?.mode === "paused" && (!asked || asked.send)) {
       if (asked) {
         this.editor.addToHistory?.(text.trim());
         this.queued = { text, followUp };
         this.say("Waking the run: your message is sent once it is back.");
       }
-      return this.wake();
+      return this.wake(true);
+    }
+    // Completed or waiting on a question: a message goes out through POST /runs/{id}/messages.
+    if (this.park && asked?.send) {
+      this.editor.addToHistory?.(text.trim());
+      this.sending = true;
+      return this.wake({ text: asked.send.message, raw: text, park: this.park.mode, id: this.park.id, at: this.park.at });
     }
     if (!asked) return;
     this.editor.addToHistory?.(text.trim());
     if (asked.local === "quit") return this.quit("quit");
     if (asked.local === "help") return this.say(HELP);
     if (asked.refused) return this.say(asked.refused, "warning");
-    // Before the first attach nothing can be on the run already: the message goes once the history is drawn, which clears
-    // the chat and any line said here.
-    if (!this.attached && !this.queued) {
+    // Before the first attach or while reconnecting: one line waits and goes in once the history is drawn.
+    if (!this.synced && !this.queued && !this.blocked && !this.sending) {
       this.queued = { text, followUp };
-      return this.say("Attaching: your message is sent once the run is there.");
+      return this.say(this.attached ? "Reconnecting: your message is sent once the run is back." : "Attaching: your message is sent once the run is there.");
     }
     if (!this.synced) {
       this.editor.setText(text);
@@ -431,6 +475,8 @@ export class PiScreen {
     this.tools.clear();
     this.synced = true;
     this.attached = true;
+    this.park = this.parkId = undefined;
+    this.blocked = this.sending = false;
     this.working = frame.open === true;
     this.model = typeof frame.model === "string" ? frame.model : undefined;
     // The run says its background commands after a history when it has any; an older server never does.
@@ -465,6 +511,8 @@ export class PiScreen {
       }
       case "assistant": {
         this.chat.addChild(new P.AssistantMessageComponent(message, false, this.md));
+        const reply = message.content.filter((part) => part.type === "text" && typeof part.text === "string").map((part) => part.text).join("").trim();
+        if (reply) this.lastAnswer = reply;
         const failed = message.stopReason === "aborted" || message.stopReason === "error";
         for (const part of message.content) {
           if (part.type !== "toolCall") continue;
@@ -560,31 +608,41 @@ export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal
     waiting.set(ack, resolve);
     socket.send(JSON.stringify({ event: command, ack }));
   });
-  const screen = new PiScreen({ terminal, send, runId, quit: (why) => finished({ left: why }), wake: () => wake(true) });
+  const screen = new PiScreen({ terminal, send, runId, quit: (why) => finished({ left: why }), wake: (asked) => wake(asked) });
   let leaving = false;
   const off = new AbortController();
-  /** While paused: the promise of what wakes it (true: Enter, whose dial asks the server to), and its resolver. */
+  /** While parked: the promise of what wakes it (true: Enter to wake, object: message to POST, false: woken elsewhere). */
   let parked;
+  let carried;
   /** Enter's dial is out: a read may still say paused. */
   let waking = false;
   /** Lets go of the open socket, as of one closed for a pause. */
   let drop;
   /** Counts pauses, wakes and connections: a read begun before the latest says nothing. */
   let turn = 0;
-  const pause = () => {
-    if (parked || waking || leaving) return;
+  const pause = (mode = "paused", info = {}) => {
+    if (waking || leaving) return;
+    if (parked && screen.park?.mode === mode && screen.parkId === (info.id ?? mode) && !info.answer) return;
     turn++;
-    let resolve;
-    parked = { promise: new Promise((settle) => (resolve = settle)) };
-    parked.resolve = resolve;
-    screen.pause();
+    const queued = screen.pause(mode, info);
+    if (queued) {
+      const send = { text: queued.text.trim(), raw: queued.text, park: mode, id: info.id ?? mode, at: info.at };
+      if (parked) wake(send);
+      else carried = send;
+      return void drop?.();
+    }
+    if (!parked) {
+      let resolve;
+      parked = { promise: new Promise((settle) => (resolve = settle)) };
+      parked.resolve = resolve;
+    }
     drop?.();
   };
   const wake = (asked) => {
     if (!parked) return;
     turn++;
-    screen.asleep = false;
-    screen.setLink(asked ? "waking" : "reconnecting");
+    screen.park = undefined;
+    screen.setLink(asked === true ? "waking" : asked ? "sending" : "reconnecting");
     parked.resolve(asked);
   };
   pausing?.({
@@ -593,8 +651,9 @@ export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal
     looking: () => {
       const at = turn;
       return (answer) => {
-        if (at !== turn) return;
-        if (answer?.idle_paused === true) pause();
+        if (at !== turn || screen.sending) return;
+        const to = parkOf(answer);
+        if (to && (to.park !== "completed" || !screen.synced)) pause(to.park, to);
         else if (wokenOf(answer)) wake(false);
       };
     },
@@ -624,23 +683,26 @@ export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal
 
   const dial = async () => {
     for (let delay = redialMs; !leaving; ) {
-      const asked = parked ? await parked.promise : false;
+      const asked = carried ?? (parked ? await parked.promise : false);
+      carried = undefined;
       if (leaving) return;
       parked = undefined;
-      waking = asked;
+      waking = asked === true;
       let ws;
       try {
-        ws = await attach({ say: (phase) => screen.asleep || screen.setLink(phase), signal: off.signal, wake: asked });
+        ws = await attach({ say: (phase, opts) => screen.asleep || screen.setLink(phase, opts), signal: off.signal, wake: asked === true, send: typeof asked === "object" ? asked : undefined });
       } catch (error) {
         return void finished({ failed: error });
       }
       waking = false;
       // A leave while it dialed: the new socket goes too, and nothing holds the process open.
-      if (leaving) return void ws?.close(1000);
-      // Paused, as the dial found it or a read did meanwhile.
-      if (!ws || parked) {
-        ws?.close(1000);
-        pause();
+      if (leaving) return void ws?.close?.(1000);
+      // Parked (paused, completed, or pending question), as the dial found it or a read did meanwhile.
+      if (!ws || ws.park || parked) {
+        ws?.close?.(1000);
+        if (ws?.restore) screen.restore(ws.restore);
+        if (ws?.say) screen.say(ws.say, ws.kind ?? "error");
+        pause(ws?.park ?? "paused", ws ?? {});
         continue;
       }
       turn++;
@@ -685,5 +747,5 @@ export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal
   for (const [signal, onSignal] of signals) process.off(signal, onSignal);
   socket?.close(1000);
   await screen.stop();
-  return { ...result, ...(result.left && screen.asleep ? { paused: true } : {}), ...(screen.queued ? { unsent: true } : {}) };
+  return { ...result, ...(result.left && screen.park?.mode === "paused" ? { paused: true } : {}), ...(screen.queued || screen.sending ? { unsent: true } : {}) };
 }
