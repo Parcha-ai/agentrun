@@ -3,7 +3,7 @@
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { dirname } from 'node:path';
-import { type CapCut, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, type OwnCalls, withdrawnSince } from '@parcha/agentrun-kernel';
+import { type CapCut, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, type OwnCalls, startsOver, withdrawnSince } from '@parcha/agentrun-kernel';
 import { type DriveContext, EffectFailure, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP } from './host/kernel.js';
 import {
   type AcquireMachine,
@@ -108,6 +108,9 @@ import { PAYER_STREAM, payerAt, type PayerRecord, type SessionPayer } from './pa
 /** The run's log line when a resume starts a new Codex thread because instructions its thread started with were withdrawn. */
 export const CONVERSATION_RESTARTED = 'This turn starts a new Codex conversation, given the conversation so far as a note: part of the instructions the earlier conversation started with was withdrawn since, and Codex would have gone on sending it.';
 
+/** The same line when the session's agent was changed since the thread started (SessionSpec.conversation). */
+export const CONVERSATION_CHANGED = 'This turn starts a new Codex conversation, given the conversation so far as a note: the agent\'s instructions or tools were changed since the earlier one started, and Codex would have gone on with the old ones.';
+
 export interface CodexHarnessOptions {
   /** What the host has to say to the model with the session's next message (SessionIO.hostNotes). */
   hostNotes?: HostNotes;
@@ -151,6 +154,8 @@ export interface CodexHarnessOptions {
    *  on every resume, so a thread started with a digest missing here is not resumed: a new thread starts, and the run is
    *  told so (a `notice`). */
   withdrawable?: readonly string[];
+  /** What this launch's agent is told, by name (SessionSpec.conversation): a thread started under another is not resumed. */
+  conversation?: string;
   /** Replace Codex's own base instructions (they describe its built-in tools). */
   baseInstructions?: string;
   /** Reasoning effort per turn. Default Codex's. */
@@ -901,8 +906,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // developer instructions), so a new thread starts, given the earlier turns as a note, and the run's log says so.
       const paid = options.payer && payerAt(options.payer, journal.records<PayerRecord>(PAYER_STREAM).map((r) => r.data), thread?.threadId, restored);
       if (paid) journal.append(PAYER_STREAM, paid);
-      const restart = resumable !== undefined && withdrawnSince(resumable.withdrawable, options.withdrawable);
-      if (restart) ctx.live({ type: 'notice', text: CONVERSATION_RESTARTED });
+      const restart = resumable !== undefined && startsOver(resumable, options);
+      if (restart) ctx.live({ type: 'notice', text: withdrawnSince(resumable.withdrawable, options.withdrawable) ? CONVERSATION_RESTARTED : CONVERSATION_CHANGED });
       const resume = restart ? undefined : resumable;
       // Settled before Codex starts (below): a host call the rollout left with no output gets one.
       let lines = resume ? restored : [];
@@ -1871,7 +1876,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         threadId = id;
         children?.setRoot(id);
         context = contextNote(ctx.state());
-        journal.append(THREAD_STREAM, { threadId, path, ...(context ? { note: true as const } : {}), ...(options.withdrawable ? { withdrawable: [...options.withdrawable] } : {}) } satisfies ThreadRecord, { id: `thread:${threadId}` });
+        journal.append(THREAD_STREAM, { threadId, path, ...(context ? { note: true as const } : {}), ...(options.withdrawable ? { withdrawable: [...options.withdrawable] } : {}), ...(options.conversation !== undefined ? { conversation: options.conversation } : {}) } satisfies ThreadRecord, { id: `thread:${threadId}` });
         tail = await machine.tail('codex-home', path, { offset: 0 });
       }
       stream = rolloutStream(threadId);

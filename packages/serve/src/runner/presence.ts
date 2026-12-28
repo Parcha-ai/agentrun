@@ -340,6 +340,22 @@ export async function refuseLowerCapWhileEarlierRunner(runners: Pick<Runners, "l
   await refuseWhileEarlierRunner(runners, build, compatible, "max_cost_usd", LOWER_CAP_FLOOR, "it would run the turn under the run's old cap");
 }
 
+/** The first release whose runner goes on with a run on another version of its agent (revisionmove/1): one before it takes
+ *  the version and leaves a harness's conversation on the instructions and tools it began with. Set past
+ *  the newest release as the change lands, by LOWER_CAP_FLOOR's rule. */
+export const REVISION_MOVE_FLOOR = "0.1.0-beta.1550";
+const knowsRevisionMove = (beside: BesideRunner | undefined) => (version: string | null, server: string, row: RunnerRow): boolean =>
+  knowsSince(REVISION_MOVE_FLOOR, version, server) || (beside !== undefined && version === server && row.runner === beside.runner && row.incarnation === beside.incarnation);
+/** Refuses a message sent with `revision` while a runner that does not know it is there. 503 `unavailable`, retryable:
+ *  nothing is written. */
+export async function refuseRevisionMoveWhileEarlierRunner(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsRevisionMove(beside), "revision", REVISION_MOVE_FLOOR, "it could go on with the instructions of the version the run was on");
+}
+/** features.messages.revision (GET /capabilities): true while such a message is not refused for a runner there. */
+export async function revisionMoveKnown(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsRevisionMove(beside)(row.version, build, row));
+}
+
 /** Refuses a message sent with `expect_mode` while a runner that does not know it (knowsExpectMode) is there, by
  *  refuseLearnWhileEarlierRunner's rule: such a runner's end would open a completed run again for a steer its host held
  *  no turn for. 503 `unavailable`, retryable: nothing is written. */

@@ -220,6 +220,10 @@ export interface SessionSpec {
    *  system prompt of its own. Such a harness records these digests when it starts a thread, and starts a new thread
    *  (`withdrawnSince`) when one of them is missing from this list. */
   withdrawable?: readonly string[];
+  /** Names what the session's agent is told, once the host changed its instructions or tools for good (a run's move to
+   *  another version of its agent). Absent until then. A harness that keeps those in the thread records it when it starts
+   *  one, and starts a new thread (`startsOver`) once it differs. */
+  conversation?: string;
   /** Exactly these tools (a run's remote MCP tools among them, as host tools); the harness's own stay off. */
   tools: HostTool[];
   context: "fresh" | "fork";
@@ -536,6 +540,11 @@ export function withdrawnSince(started: readonly string[] | undefined, now: read
   if (now === undefined) return false;
   return started === undefined ? now.length === 0 : started.some((digest) => !now.includes(digest));
 }
+
+/** Whether a harness that keeps a thread's first instructions and tools starts a new one in place of the thread `started`
+ *  records: what it holds was withdrawn (`withdrawnSince`), or the session's agent was changed since. */
+export const startsOver = (started: Pick<SessionSpec, "withdrawable" | "conversation">, now: Pick<SessionSpec, "withdrawable" | "conversation">): boolean =>
+  started.conversation !== now.conversation || withdrawnSince(started.withdrawable, now.withdrawable);
 
 export const hostedTool = (io: Pick<SessionIO, "hostTool">, tool: HostTool): HostTool => (io.hostTool ? io.hostTool(tool) : tool);
 

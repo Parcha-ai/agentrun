@@ -1540,6 +1540,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     ...(launch?.toolSettings && Object.keys(launch.toolSettings).length ? { tool_settings: Object.fromEntries(Object.keys(launch.toolSettings).map((key) => [key, { permission: "deny" }])) } : {}),
     // That Jev ranks nothing for its web tools, and why, where its model login says so; absent for any other run.
     ...(webRankingOf(launch) ? { web_ranking: webRankingOf(launch) } : {}),
+    // Each version of its agent it went on with, in order; absent for a run that stayed on its first.
+    ...(launch?.revisionMoves ? { revision_moves: launch.revisionMoves.map((one) => ({ from: one.from, to: one.to, after_turn: one.afterTurn, message_id: one.messageId, at: new Date(one.at).toISOString() })) } : {}),
     // Which payer its turns ran on, where its start put it on its host's model login; absent for any other run.
     ...(modelPayerOf(launch) ? { model_payer: modelPayerOf(launch) } : {}),
     // Where the plan its host's model login is on stands; absent until a turn's end said.
