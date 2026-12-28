@@ -424,6 +424,8 @@ test("a message after a question with choices says so on its row, however it is 
     ["one question, its time named", [{ questions: [one] }], true, 1],
     ["several", [{ questions: [one, plain] }], false, 2],
     ["several calls, one of them with choices", [plain, { questions: [one] }], false, 2],
+    ["a list with no choices", [{ questions: [plain] }], false, 1],
+    ["a list whose choices can't be used", [{ questions: [{ ...one, options: [{ label: "Move" }, { label: "Move" }] }] }], false, 1],
     ["a plain question", [plain], false, undefined],
     ["plain questions", [plain, plain], true, undefined],
   ]) {

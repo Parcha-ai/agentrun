@@ -80,8 +80,8 @@ export function servedTimelineRows(deps: ServedTimelineDeps, store: Store, runId
 const isMessage = (row: TimelineEvent): boolean => isMessageRow(row) && (row.kind === "user_message" || row.origin === "trigger");
 
 /** Each message with what its command and its place say of it: the answers picked, linked by the command request, never by
- *  message text (two identical messages can have different answers); and `of`, on each that follows a question with
- *  choices (afterChoices) and on each sent with answers, whether or not those can be shown. A message taken again after a
+ *  message text (two identical messages can have different answers); and `of`, on each that follows questions asked as a
+ *  list (afterChoices) and on each sent with answers, whether or not those can be shown. A message taken again after a
  *  lost runner is the same message, so it says the same. */
 function withQuestionAnswers(rows: TimelineEvent[], commands: readonly Command[], records: JournalRecords, values: readonly string[]) {
   const { marked, asked } = afterChoices(rows);
@@ -123,13 +123,13 @@ function withQuestionAnswers(rows: TimelineEvent[], commands: readonly Command[]
 /** What an agent does next: a row of these after its question says it went on. */
 const WENT_ON: ReadonlySet<TimelineEvent["kind"]> = new Set(["thinking", "text_block", "tool_use", "final_answer"]);
 
-/** `marked`: the messages that stand after a question with choices and before the agent went on, each with how many
+/** `marked`: the messages that stand after questions asked as a list and before the agent went on, each with how many
  *  questions the round asked. By place in the whole timeline, so it holds whichever way a message came and whatever the
  *  server knew when it was written. The question's own call opens it, so a message sent while another call of the round
  *  still runs is there too; so does its waiting row, for a program that called on from a script before the round ended.
  *  Words or a call of the asking conversation in another round close it. A row that names no round (a program's words
  *  beside its call) does so only once a message came: until then the run still waits.
- *  `asked`: each message's newest question with choices before it, open or not. */
+ *  `asked`: each message's newest such list before it, open or not. */
 function afterChoices(rows: readonly TimelineEvent[]): { marked: Map<TimelineEvent, number>; asked: Map<TimelineEvent, number> } {
   const marked = new Map<TimelineEvent, number>();
   const asked = new Map<TimelineEvent, number>();
@@ -161,7 +161,8 @@ function afterChoices(rows: readonly TimelineEvent[]): { marked: Map<TimelineEve
   return { marked, asked };
 }
 
-/** How many questions a round's calls ask, when one of them offers choices. */
+/** How many questions a round's calls ask, when one of them asks as a list. The waiting row's own rule (withAsks): choices
+ *  that could not be used are left out of a question, and it is asked as a list all the same. */
 const choicesOf = (uses: readonly TimelineEvent[]): number | undefined =>
   uses.some((use) => use.questions?.length) ? uses.reduce((sum, use) => sum + (use.questions?.length || 1), 0) : undefined;
 
