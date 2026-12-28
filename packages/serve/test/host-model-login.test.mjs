@@ -11,9 +11,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createServer, request as forward } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -1158,6 +1159,49 @@ function fileHolders(dir, tokens) {
   walk(dir);
   return found;
 }
+
+/** A folder with a planted token in a file that stays (`kept`) and a file (`staged`) on which `lstat`, when a walk
+ *  comes to it after the listing, does `then` first. */
+function walkedFolder(t, then) {
+  const dir = mkdtempSync(join(tmpdir(), "login-walk-"));
+  const token = marker("planted");
+  const staged = join(dir, "staged");
+  writeFileSync(join(dir, "kept"), token);
+  writeFileSync(staged, "staging");
+  const real = fs.lstatSync;
+  const mocked = t.mock.method(fs, "lstatSync", (path, options) => {
+    if (path === staged) then(path);
+    return real(path, options);
+  });
+  syncBuiltinESMExports();
+  t.after(async () => {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+    await rm(dir, { recursive: true, force: true });
+  });
+  return { dir, token };
+}
+
+for (const [walk, found, expected] of [
+  ["filesText", (dir) => filesText(dir), (token) => token],
+  ["fileHolders", (dir, token) => fileHolders(dir, [token]), () => ["kept"]],
+]) test(`a walk of the server's folder (${walk}) passes over a file gone since its listing, and still finds a token in one that stays`, (t) => {
+  let gone = 0;
+  const { dir, token } = walkedFolder(t, (path) => {
+    fs.unlinkSync(path);
+    gone++;
+  });
+  assert.deepEqual(found(dir, token), expected(token));
+  assert.equal(gone, 1, "the file went under the walk");
+});
+
+test("a walk of the server's folder fails on any error but a file that is gone", (t) => {
+  const { dir, token } = walkedFolder(t, () => {
+    throw Object.assign(new Error("made up"), { code: "EIO" });
+  });
+  assert.throws(() => filesText(dir), { code: "EIO" });
+  assert.throws(() => fileHolders(dir, [token]), { code: "EIO" });
+});
 
 /** The forms a model's words could carry `token` in. Each is the whole of the model's text, as a script of replies. */
 const printed = {
