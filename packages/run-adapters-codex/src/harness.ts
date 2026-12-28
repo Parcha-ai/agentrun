@@ -2175,7 +2175,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           if (owed.length) {
             text += `\n\nMessages that may not have reached you before the interruption:\n${owed.map((s) => quote(s.text ?? '')).join('\n')}`;
           }
-          text = await code.resumeTurn(note, owed);
+          text = await code.resumeTurn(note, owed, lines);
           if (resume) await code.tellCutOff(lines);
           if (resume) await children?.tell(lines, synced);
           const n = transcriptOf(ctx.state()).filter((r) => r.data.type === 'message' && r.data.role === 'user').length;
