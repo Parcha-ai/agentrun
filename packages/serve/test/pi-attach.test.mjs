@@ -594,35 +594,39 @@ test("a request the provider refused for its length reaches a client in plain wo
   assert.equal(root.store[0].model[0].errorMessage, long, "the journal keeps the provider's words");
 });
 
-const CAP_WORDS = "The run reached its spend cap, so this request was not sent.";
+const CAP_PAUSED = "Paused at the run's cap.";
+const CAP_STOPPED = "The run's cap stopped this request.";
 
 test("a request refused at the run's spend cap reaches a client in plain words, in the history and live", async (t) => {
   const failed = (id, errorMessage) => ({ id, kind: "pi.assistant", model: [{ role: "assistant", content: [], stopReason: "error", errorMessage }] });
-  const cap = '400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached (out of budget): Not sent: this run has spent $0.44 of its $1 cap."}}';
-  const root = fakeRoot({ store: [failed(1, cap)], first: { entries: [], before: 1, docs: {} } });
+  const room = '400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached (out of budget): Not sent: this run has spent $0.44 of its $1 cap."}}';
+  const bare = '400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached: Not sent: the next model request has no price here."}}';
+  const root = fakeRoot({ store: [failed(1, room), failed(2, bare)], first: { entries: [], before: 2, docs: {} } });
   const hub = await piAttachHub(root, ctx);
   t.after(() => hub.close());
   const one = client();
   hub.attach(one, door());
   await until(() => one.frames.length === 1, "the history");
-  assert.deepEqual(one.frames[0].history.map((message) => message.errorMessage), [CAP_WORDS]);
-  await root.emit({ entries: [failed(2, cap)], docs: {} });
-  assert.deepEqual(one.events().filter((event) => event.type === "message_end").map((event) => event.message.errorMessage), [CAP_WORDS]);
+  assert.deepEqual(one.frames[0].history.map((message) => message.errorMessage), [CAP_PAUSED, CAP_STOPPED]);
+  await root.emit({ entries: [failed(3, room), failed(4, bare)], docs: {} });
+  assert.deepEqual(one.events().filter((event) => event.type === "message_end").map((event) => event.message.errorMessage), [CAP_PAUSED, CAP_STOPPED]);
 });
 
 test("a spend-cap refusal as a stream error, where the JSON is the whole text, reaches a client in plain words", async (t) => {
   const failed = (id, errorMessage) => ({ id, kind: "pi.assistant", model: [{ role: "assistant", content: [], stopReason: "error", errorMessage }] });
-  const wrapped = '{"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached: Not sent: the run reached its cap."}}';
-  const bare = '{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached: Not sent: the run reached its cap."}';
-  const root = fakeRoot({ store: [failed(1, wrapped)], first: { entries: [], before: 1, docs: {} } });
+  const roomWrapped = '{"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached (out of budget): Not sent: this run has spent $0.44 of its $1 cap."}}';
+  const bareWrapped = '{"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached: Not sent: the next model request has no price here."}}';
+  const roomBare = '{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached (out of budget): Not sent: this run has spent $0.44 of its $1 cap."}';
+  const bareBare = '{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached: Not sent: the next model request has no price here."}';
+  const root = fakeRoot({ store: [failed(1, roomWrapped), failed(2, bareWrapped)], first: { entries: [], before: 2, docs: {} } });
   const hub = await piAttachHub(root, ctx);
   t.after(() => hub.close());
   const one = client();
   hub.attach(one, door());
   await until(() => one.frames.length === 1, "the history");
-  assert.deepEqual(one.frames[0].history.map((message) => message.errorMessage), [CAP_WORDS]);
-  await root.emit({ entries: [failed(2, bare)], docs: {} });
-  assert.deepEqual(one.events().filter((event) => event.type === "message_end").map((event) => event.message.errorMessage), [CAP_WORDS]);
+  assert.deepEqual(one.frames[0].history.map((message) => message.errorMessage), [CAP_PAUSED, CAP_STOPPED]);
+  await root.emit({ entries: [failed(3, roomBare), failed(4, bareBare)], docs: {} });
+  assert.deepEqual(one.events().filter((event) => event.type === "message_end").map((event) => event.message.errorMessage), [CAP_PAUSED, CAP_STOPPED]);
 });
 
 test("another proxy refusal code and a provider error mentioning a cap reach a client unchanged", async (t) => {
