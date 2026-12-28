@@ -95,6 +95,7 @@ import { HOOK_BODY_MS } from "./push-handler.js";
 import { CATCHUP_WINDOW_S, CONVERSATION_KEPT_MS, CONVERSATIONS_KEPT, DUE_KEPT, MAX_ACTIVE_RUNS, SEEN_KEPT, FAILURES_TO_PAUSE, FIRING_STATUSES, HISTORY_KEPT, MAX_EVERY_S, RELEASE_REASONS, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS } from "./triggers.js";
 import { BODY_FIELDS, MEDIA_REQUIRED } from "./body-fields.js";
 import { DEFINITION_FIELDS, EXTERNAL_NAME, MODEL_REF, RUN_ID_AHEAD_MS } from "./validate.js";
+import { CONNECTION_DAYS_MAX, CONNECTION_ENDED, CONNECTION_GATHER_LONG_MS, CONNECTION_TURNS, NAME_PATTERN, REF_PATTERN } from "./wake-connection.js";
 import { CHECKS_HANDED, HANDED_KEY_MAX } from "./wake-pull-request.js";
 import { UUIDV7 } from "./ids.js";
 import { CATEGORIES, COMPUTER_ENTRIES, GRADER_TYPES, MODEL_TIERS, NOT_GRANTED } from "./templates.js";
@@ -2088,7 +2089,7 @@ const DATE_TIME = { type: "string", format: "date-time" };
 /** A trigger's source, as `adapters` give it. */
 const sourceSchemaOf = (adapters: readonly TriggerAdapter[]) => ({
   oneOf: adapters.flatMap((a) => a.schemas),
-  description: `When it fires: ${adapters.map((a) => a.fires).join(", or ")}. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one \`missed\` firing with their count, and the schedule goes on from now.`,
+  description: `When it fires: ${adapters.flatMap((a) => (a.fires ? [a.fires] : [])).join(", or ")}. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one \`missed\` firing with their count, and the schedule goes on from now.`,
 });
 const TRIGGER_SOURCE = sourceSchemaOf(TRIGGER_ADAPTERS);
 /** A trigger's source as the server holds and sends it: each adapter's sent shapes (a cron line's zone and an interval's
@@ -3749,6 +3750,23 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       }) } } },
       responses: { "200": json(closed({ taken: { type: "boolean", description: "True: kept for the run's wake, or kept before under this key. False: the run has no live wake for this pull request now, or the event is no news." } }), "Read; the same event need not be sent again."), ...errors(401, 403, 404, 422, 429, 500) },
       "x-agentrun-serve": "runwake/2",
+    },
+  },
+  "/runs/{run_id}/wake-events": {
+    post: {
+      operationId: "handWakeEvent", tags: ["runs"], summary: "The launch hook's host hands over what happened at a connection a run waits on",
+      description: `On a server with a launch hook, a run of a workspace that sets a wake on an event at a connection (its \`wake\` tool) has it claimed by the hook's host: the server POSTs \`{"kind": "connection", "event_id", "run_id", "agent_id", "labels", "workspace", "wake", "name", "event", "thread"?, "until"}\`, signed as its firings are, and waits 10 s at most. \`name\` is the connection's, \`thread\` the one conversation it waits for, \`until\` its last day, ${CONNECTION_DAYS_MAX} days ahead at most. The host answers 200 \`{"claimed": true}\`, the same for the same wake asked again, or \`{"unavailable": "<code>"}\` (\`no_connection\`, \`no_access\`, \`unknown_event\`, \`no_thread\`, \`try_later\`); any other answer sets no wake. The claim ends with the wake: GET /triggers/{trigger_id} then answers 404 or \`enabled: false\`.\n\nWhat happens there then comes here, with \`wake\` as the ask named it. The run is told the event's name, its time and its id, and reads the rest itself; a body with any other field is refused. Events are gathered for a minute, or for ${CONNECTION_GATHER_LONG_MS / 60_000} once they alone began ${CONNECTION_TURNS} turns in a row, and told in one turn. \`${CONNECTION_ENDED}\` is the last thing the wake brings. Send an event again, under the same key, when this answers 5xx or not at all. Taken only from a server token that names no person.`,
+      parameters: [ref("parameters/RunId")],
+      requestBody: { required: true, content: { "application/json": { schema: closedWith({
+        key: { type: "string", minLength: 1, maxLength: HANDED_KEY_MAX, pattern: "^[!-~]+$", description: "Names the event, the same each time it is sent: a wake takes a key once." },
+        wake: { type: "string", pattern: "^trg_[0-9a-f]{24}$", description: "The wake, as the ask named it." },
+        event: { type: "string", pattern: NAME_PATTERN, description: `What happened. \`${CONNECTION_ENDED}\`: the connection is gone.` },
+        at: { ...DATE_TIME, description: "When it happened." },
+      }, {
+        ref: { type: "string", pattern: REF_PATTERN, description: `The id of what it is about. One of another shape is left out.` },
+      }) } } },
+      responses: { "200": json(closed({ taken: { type: "boolean", description: "True: this run has this wake, and has the event, now or before under this key; past what a wake holds the run is told that there may be more. False: the run has no such wake now." } }), "Read; the same event need not be sent again."), ...errors(401, 403, 404, 422, 429, 500) },
+      "x-agentrun-serve": "runwake/3",
     },
   },
   "/runs/{run_id}/pause": {

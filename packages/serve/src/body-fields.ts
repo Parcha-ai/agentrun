@@ -95,6 +95,7 @@ export const BODY_FIELDS = {
   createTrigger: TRIGGER_FIELDS,
   updateTrigger: TRIGGER_FIELDS,
   handPullRequestEvent: ["key", "pull_request", "event", "body"],
+  handWakeEvent: ["key", "wake", "event", "at", "ref"],
   releaseTriggerFiring: ["error", "reason"],
   // Stream's secret, given to a trigger whose sender makes it (server.ts setTriggerSecret).
   setTriggerSecret: ["secret"],
