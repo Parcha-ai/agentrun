@@ -569,5 +569,6 @@ function errorOf(error: unknown): { code: number; message: string; data?: unknow
   if (error instanceof Refused) return { code: error.code, message: error.message };
   if (error instanceof RpcError) return { code: error.code, message: error.said, ...(error.data === undefined ? {} : { data: error.data }) };
   const envelope = (error as { envelope?: unknown } | null)?.envelope;
-  return { code: -32000, message: `agentrun: ${String((error as Error)?.message ?? error).slice(0, 300)}`, ...(typeof envelope === "object" && envelope !== null ? { data: envelope } : {}) };
+  const said = String((error as Error)?.message ?? error).slice(0, 300);
+  return { code: -32000, message: said.startsWith("agentrun: ") ? said : `agentrun: ${said}`, ...(typeof envelope === "object" && envelope !== null ? { data: envelope } : {}) };
 }

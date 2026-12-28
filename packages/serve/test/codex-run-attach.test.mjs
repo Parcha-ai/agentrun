@@ -1323,7 +1323,7 @@ test("a joined terminal sees the message limit before the refusal and can send a
   const before = tui.got.length;
   const refused = await send("some words ".repeat(2_000));
   assert.ok(refused.error, JSON.stringify(refused).slice(0, 300));
-  assert.match(refused.error.message, /a message is at most 20000 characters/);
+  assert.match(refused.error.message, /^agentrun: a message is at most 20000 characters$/);
   assert.equal(server.gw.seen.length, 1, "only the initial turn reached the model");
   assert.deepEqual(tui.got.slice(before).map((m) => m.method ?? m.id), ["warning", refused.id]);
   assert.equal(tui.got[before].params.message, refused.error.message);
