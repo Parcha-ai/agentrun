@@ -2,7 +2,7 @@
 name: code-review
 display_name: "Code review: ${parameters.owner}/${parameters.repo}"
 version: 0.5.0
-description: Reviews a pull request on its own read-only checkout, decides itself how deep to go, gives a risky change a second reviewer, posts one COMMENT review and answers with the findings as JSON.
+description: Reviews a pull request on its own read-only checkout, decides itself how deep to go, has a second reviewer look at every new pull request, posts one COMMENT review and answers with the findings as JSON.
 license: Apache-2.0
 author: { name: Parcha Labs }
 repository: https://github.com/Parcha-ai/agentrun

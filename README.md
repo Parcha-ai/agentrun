@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="#case-studies">Our code review bill went up 36x this year. Now a review costs us 18 cents. See how ↓</a>
+  <a href="#case-studies">Our code review bill went up 36x this year. Now a review costs us 18 cents (version 0.4.0). See how ↓</a>
 </p>
 
 <p align="center">
@@ -50,12 +50,12 @@ tokens with every run.
 ## Case studies
 
 <p align="center">
-  <a href="docs/case-studies/code-review.md"><img alt="1.6x the real bugs Greptile caught" src="docs/assets/case-studies/case-code-review.png" width="49%"></a>
+  <a href="docs/case-studies/code-review.md"><img alt="1.6x the real bugs Greptile caught (version 0.4.0)" src="docs/assets/case-studies/case-code-review.png" width="49%"></a>
   <a href="docs/case-studies/merchant-classification.md"><img alt="7x cheaper once it learned the job" src="docs/assets/case-studies/case-merchant-codes.png" width="49%"></a>
 </p>
 
 **Code review.** Greptile started charging a dollar a review in March, then our agents took off, and our bill went
-from $180 a month to $6,451. So we built our own reviewer on a cheap model and tuned it on our own PRs. It costs 18 cents a review, and on 30 PRs
+from $180 a month to $6,451. So we built our own reviewer on a cheap model and tuned it on our own PRs. Version 0.4.0 costs 18 cents a review, and on 30 PRs
 it had never seen it caught 1.6x the real bugs Greptile did. [How we built it](docs/case-studies/code-review.md) · [Tune one on your repo](docs/tutorials/tune-a-template.md)
 
 **Merchant codes.** We let Opus figure out how to classify merchants, then handed what it learned to a cheap model.
@@ -342,7 +342,7 @@ until you tick each MCP tool yourself.
 | Template | What it does |
 | --- | --- |
 | `agent-scout` | Reads a GitHub repository on a read-only checkout and suggests up to five agents its app could call, each with the lines of code that show why. The **Suggested agents** page shows them: Create opens a pull request that adds the agent and a client to your repository; Discard hides it for good |
-| `code-review` | Reviews a pull request (or a pasted diff) for real bugs, gives a risky change a second reviewer where the harness allows one, posts one comment review and returns the findings as JSON. A re-review says which open findings are fixed. It sets up its own GitHub trigger |
+| `code-review` | Reviews a pull request (or a pasted diff) for real bugs, reviews every new pull request twice where the harness allows a helper, posts one comment review and returns the findings as JSON. A re-review says which open findings are fixed. It sets up its own GitHub trigger |
 | `code-review-composio` | A code review for a server that reaches GitHub through Composio: eight reviewers, no checkout or shell. It posts one COMMENT review with a comment on each finding's line, and sets up its own Composio trigger on each new pull request |
 | `kyb` | Due diligence on one company: registries, owners, sanctions lists, dated adverse media, and a verdict with every claim cited |
 | `market-monitor` | Every Monday, a digest of what changed at the companies you watch, each item dated and linked |
