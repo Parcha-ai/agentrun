@@ -14,7 +14,7 @@ import { fakeDesktopProvider } from "./computer-live-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
-import { armed, fakeClock, firings, until } from "./trigger-support.mjs";
+import { armed, fakeClock, firings, LOOK_MS, until } from "./trigger-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { killed, processOn } from "./webhook-support.mjs";
@@ -35,9 +35,10 @@ async function server(t, options = {}) {
   const { api, store } = await serve(t, { triggerClock: clock, faux: FAUX_WAKE, harnessTable: fauxTable(FAUX_WAKE), childRuns: {}, ...options });
   // A run's wake is set by its runner, on the machine's clock: time goes on from there, however long the run took to start,
   // and only once the timer is armed, since a look under way would miss it.
-  const on = async (seconds) => {
+  // When checking for no second message, only the next periodic look may be armed.
+  const on = async (seconds, { idle = false } = {}) => {
     const at = Math.max(clock.now(), Date.now()) + seconds * 1000;
-    await armed(clock, at, 30_000);
+    await armed(clock, idle ? clock.now() + LOOK_MS : at, 30_000);
     clock.to(new Date(at).toISOString());
   };
   return { api, store, clock, on };
@@ -329,7 +330,7 @@ for (const [what, end, words] of [
     await on(615);
     const last = (await messages(api, run, given + 1)).at(-1);
     assert.ok(last.includes("(Wake trg-other, ") && !last.includes(id), last);
-    await on(5);
+    await on(5, { idle: true });
     await sleep(1_500);
     assert.equal((await messages(api, run, given + 1)).length, given + 1, "one turn");
     assert.equal(requests(), asked + 1, "of one request");
@@ -352,7 +353,7 @@ for (const [when, looked] of [["after the server looked at it", true], ["before 
     assert.equal((await messages(api, run, before)).length, before);
     await on(615);
     assert.equal((await messages(api, run, before + 1)).length, before + 1);
-    await on(5);
+    await on(5, { idle: true });
     await sleep(1_500);
     assert.equal((await messages(api, run, before + 1)).length, before + 1, "once");
     assert.equal((await store.triggers.get(id)).enabled, true);
