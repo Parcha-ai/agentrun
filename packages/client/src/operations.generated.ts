@@ -525,6 +525,7 @@ export type RunSummary = {
   created_at: Timestamp;
   ended_at: Timestamp | null;
   cost: Cost;
+  agent_name?: string;
   idle_paused?: true;
   wake?: {
     trigger_id: string;
@@ -1073,6 +1074,12 @@ export type Run = {
       message_id: string;
       at: string;
     };
+    moves?: Array<{
+      to: "model_key" | "host_login";
+      after_turn: string;
+      message_id: string;
+      at: string;
+    }>;
   };
   plan_limit?: {
     limit?: string;
@@ -1465,7 +1472,7 @@ export type RunCreateInline = {
   egress?: "open";
   model_access?: {
     kind: "host_login";
-    provider: "claude";
+    provider: "claude" | "chatgpt";
     connection_id: string;
     generation: number;
   };
@@ -1548,7 +1555,7 @@ export type MessageCreate = {
     kind: "model_key";
   } | {
     kind: "host_login";
-    provider: "claude";
+    provider: "claude" | "chatgpt";
     connection_id: string;
     generation: number;
   };
@@ -1584,7 +1591,7 @@ export type QuestionAnswerCreate = {
     kind: "model_key";
   } | {
     kind: "host_login";
-    provider: "claude";
+    provider: "claude" | "chatgpt";
     connection_id: string;
     generation: number;
   };
@@ -1649,7 +1656,7 @@ export type RunCreate = {
   egress?: "open";
   model_access?: {
     kind: "host_login";
-    provider: "claude";
+    provider: "claude" | "chatgpt";
     connection_id: string;
     generation: number;
   };
@@ -1863,6 +1870,10 @@ export type TimelineRow = {
   };
   computer_calls_dropped?: number;
   tool_input?: Record<string, unknown>;
+  tool_result_cut?: {
+    kept: number;
+    whole: number;
+  };
   tool_result_text?: string | null;
   learning?: {
     state: "seeded" | "reflecting" | "merged" | "dropped";
@@ -2127,6 +2138,7 @@ export type Features = {
     kill: boolean;
     pause_workflow_runs?: boolean;
     graph?: boolean;
+    recordings?: boolean;
     list?: boolean;
     kinds?: Array<"agentic" | "workflow">;
   };
@@ -2192,6 +2204,7 @@ export type Features = {
   model_login?: boolean;
   model_login_move?: boolean;
   model_login_generation?: boolean;
+  model_login_providers?: Array<"claude" | "chatgpt">;
   model_login_store?: boolean;
   operator_system?: boolean;
   egress_open?: boolean;
@@ -7062,6 +7075,26 @@ export interface CancelRunParams {
 }
 export type CancelRunResponse = CancelResult;
 
+/** What a run changed in files, step by step (GET /runs/{run_id}/changes). */
+export type GetRunChangesResponse = {
+  run_id: Id;
+  files: Array<{
+    path: string;
+    added: number | null;
+    removed: number | null;
+    steps: Array<{
+      tool_use_id: string;
+      added: number | null;
+      removed: number | null;
+      whole: boolean;
+      patch?: string;
+    }>;
+  }>;
+  partial: boolean;
+  more: number;
+  final: boolean;
+};
+
 /** Send a run's computer one protocol call (POST /runs/{run_id}/computer/call). */
 export type CallRunComputerBody = {
   method: "apps.install" | "apps.launch" | "apps.list" | "apps.terminate" | "deadline.extend" | "exec.run" | "files.list" | "files.mkdir" | "files.move" | "files.read" | "files.remove" | "files.stat" | "files.write" | "hello" | "input.actions" | "mount.sync" | "ping" | "process.list" | "process.read" | "process.resize" | "process.signal" | "process.start" | "process.wait" | "process.write" | "screen.read" | "screen.shot" | "screen.watch" | "tar.pull.begin" | "tar.pull.end" | "tar.pull.read" | "tar.push.begin" | "tar.push.end" | "tar.push.write" | "ui.act" | "ui.observe";
@@ -7490,6 +7523,21 @@ export interface ReadRunFileParams {
   cut?: "run";
   Range?: string;
 }
+
+/** A run's computer, by kind, and the videos recorded of it (GET /runs/{run_id}/recordings). */
+export type ListRunRecordingsResponse = {
+  run_id: string;
+  computer: {
+    kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
+  } | null;
+  recordings: Array<{
+    path: string;
+    computer: string;
+    seconds: number;
+    bytes: number;
+    finished: boolean;
+  }>;
+};
 
 /** Resume a paused workflow run (POST /runs/{run_id}/resume). */
 export interface ResumeRunParams {
@@ -10383,6 +10431,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   answerApproval: {"method":"POST","path":"/runs/{run_id}/approvals/{approval_id}","pathParams":["run_id","approval_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"none","secret":false,"publicFields":[],"tagged":false},
   archiveRun: {"method":"POST","path":"/runs/{run_id}/archive","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   cancelRun: {"method":"POST","path":"/runs/{run_id}/cancel","pathParams":["run_id"],"multiSegment":[],"query":["last_message_id"],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getRunChanges: {"method":"GET","path":"/runs/{run_id}/changes","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   callRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/call","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   releaseRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/release","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createInlineRun: {"method":"POST","path":"/runs","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10404,6 +10453,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   pauseRun: {"method":"POST","path":"/runs/{run_id}/pause","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   raiseRunCap: {"method":"PATCH","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   readRunFile: {"method":"GET","path":"/runs/{run_id}/files/{path}","pathParams":["run_id","path"],"multiSegment":["path"],"query":["download","cut"],"headers":["Range"],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
+  listRunRecordings: {"method":"GET","path":"/runs/{run_id}/recordings","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   resumeRun: {"method":"POST","path":"/runs/{run_id}/resume","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listRunRollouts: {"method":"GET","path":"/runs/{run_id}/rollouts","pathParams":["run_id"],"multiSegment":[],"query":["after","limit"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10840,6 +10890,8 @@ export function resources(call: Call) {
       archive: (runId: string, options?: RequestOptions): Promise<ArchiveRunResponse> => call("archiveRun", [runId], undefined, undefined, options),
       /** End the run (POST /runs/{run_id}/cancel). Its second argument may be the options, as it was before it took parameters. */
       cancel: (runId: string, params?: CancelRunParams | RequestOptions, options?: RequestOptions): Promise<CancelRunResponse> => call("cancelRun", [runId], undefined, ...paramsOrOptions(params, options, ["last_message_id","Idempotency-Key"])),
+      /** What a run changed in files, step by step (GET /runs/{run_id}/changes). */
+      changes: (runId: string, options?: RequestOptions): Promise<GetRunChangesResponse> => call("getRunChanges", [runId], undefined, undefined, options),
       /** Send a run's computer one protocol call (POST /runs/{run_id}/computer/call). */
       computerCall: (runId: string, body: CallRunComputerBody, options?: RequestOptions): Promise<CallRunComputerResponse> => call("callRunComputer", [runId], body, undefined, options),
       /** Let a held run's computer go (POST /runs/{run_id}/computer/release). */
@@ -10876,6 +10928,8 @@ export function resources(call: Call) {
       raiseCap: (runId: string, body: RaiseRunCapBody, options?: RequestOptions): Promise<RaiseRunCapResponse> => call("raiseRunCap", [runId], body, undefined, options),
       /** One file's raw bytes (GET /runs/{run_id}/files/{path}). */
       readFile: <S extends boolean = false>(runId: string, path: string, params?: ReadRunFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readRunFile", [runId, path], undefined, params, options),
+      /** A run's computer, by kind, and the videos recorded of it (GET /runs/{run_id}/recordings). */
+      recordings: (runId: string, options?: RequestOptions): Promise<ListRunRecordingsResponse> => call("listRunRecordings", [runId], undefined, undefined, options),
       /** Resume a paused workflow run (POST /runs/{run_id}/resume). Its second argument may be the options, as it was before it took parameters. */
       resume: (runId: string, params?: ResumeRunParams | RequestOptions, options?: RequestOptions): Promise<ResumeRunResponse> => call("resumeRun", [runId], undefined, ...paramsOrOptions(params, options, ["Idempotency-Key"])),
       /** EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece (GET /runs/{run_id}/rollouts). */

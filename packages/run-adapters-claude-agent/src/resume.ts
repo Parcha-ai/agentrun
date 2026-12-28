@@ -7,6 +7,7 @@
 // the result the journal holds, never run again. A call cut off is left as before: the CLI answers it
 // "[Tool call interrupted]", and the recovery note says what the log knows of it.
 import type { GateAnswer, GateCall } from '@parcha/agentrun-kernel';
+import { EDIT_HUNKS_META } from './attach.js';
 import { askGate, type CallOutcome, type DanglingCall, resumeUnstartedCalls, stoppedCalls, type ToolBridge, unstartedCalls } from './host/process.js';
 import type { DriveContext } from './host/kernel.js';
 import { uuidFrom } from './ids.js';
@@ -144,6 +145,7 @@ export function resultLine(lines: readonly TranscriptLine[], call: DanglingCall,
     ...(child === undefined ? {} : { agentId: child }),
     ...session,
     type: 'user',
+    ...(outcome.hunks ? { mcpMeta: { _meta: { [EDIT_HUNKS_META]: outcome.hunks } } } : {}),
     message: { role: 'user', content: [{ tool_use_id: call.callId, type: 'tool_result', content: [{ type: 'text', text: outcome.text }], ...(outcome.isError ? { is_error: true } : {}) }] },
     uuid: uuidFrom(`result:${call.callId}`),
     timestamp: new Date().toISOString(),
@@ -172,11 +174,17 @@ export async function resumeDanglingCalls(ctx: DriveContext, bridge: ToolBridge,
  * answered as stopped, so the next turn's CLI starts past it and runs none (stoppedCalls). A WebSearch that never
  * started is one too; one that had is left to the CLI, which never runs it again.
  */
-export async function answerStoppedCalls(ctx: Pick<DriveContext, 'state'>, store: JournalSessionStore, child?: string): Promise<void> {
+export async function answerStoppedCalls(ctx: Pick<DriveContext, 'state'>, store: JournalSessionStore, child?: string): Promise<TranscriptLine[]> {
   const [calls, searches] = [danglingCalls(store.lines(child), child), danglingSearches(store.lines(child), child)];
   const answers = stoppedCalls(ctx, [...calls, ...unstartedCalls(ctx, searches)]);
-  for (const { call, outcome } of answers) store.extend(resultLine(store.lines(child), call, outcome, child), child);
-  if (answers.length > 0) await store.flush();
+  const lines: TranscriptLine[] = [];
+  for (const { call, outcome } of answers) {
+    const line = resultLine(store.lines(child), call, outcome, child);
+    store.extend(line, child);
+    lines.push(line);
+  }
+  if (lines.length > 0) await store.flush();
+  return lines;
 }
 
 /** The tool uses whose result the transcript holds, by id: what the model reads when the CLI loads it. A compaction

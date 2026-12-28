@@ -434,16 +434,51 @@ const CASES = [
   })(),
   // A private key block with no held value to cut it by, across the edge of an answer's or a call's result's first
   // piece: the piece ends before its BEGIN line, so the block is read whole in the next piece and cut whole, and the
-  // text after it shows. A block longer than a piece is read as one run and shown as "[redacted]".
+  // text after it shows. A block longer than a piece is read as one run and shown as "[redacted]". A block with no END
+  // line, or one out of reach, ends where its body's lines do, there too.
   ...(() => {
     const label = ["RSA", "PRIVATE", "KEY"].join(" ");
     const block = (size) => {
       const body = Buffer.from(Array.from({ length: size }, (_, i) => (i * 7919 + 13) % 256)).toString("base64").match(/.{1,64}/g);
-      return { body, pem: [`-----BEGIN ${label}-----`, ...body, `-----END ${label}-----`].join("\n") };
+      const cutShort = [`-----BEGIN ${label}-----`, ...body].join("\n");
+      return { body, cutShort, pem: `${cutShort}\n-----END ${label}-----` };
     };
     const after = " the words after it.".repeat(600);
     const both = (shown) => ({ redactedAnswer: shown, redactedCall: shown });
+    const inString = (text) => JSON.stringify({ text });
     return [
+      ...[[1190, "a key's block with no END line"], [100, "a key's block cut short after two lines", 4020], [9000, "a block longer than a piece, with no END line"]].map(([size, what, lead = 3500]) => {
+        const { body, cutShort } = block(size);
+        return {
+          name: `${what}, no value held, across the edge of an answer's first piece is cut through its last line; the text after it shows`,
+          text: `${"y ".repeat(lead)}${cutShort}\n${after}`,
+          values: [CUT_KEY],
+          hides: body.map((line) => line.slice(0, 16)),
+          exact: both(`${"y ".repeat(lead)}[redacted]\n${after}`),
+        };
+      }),
+      (() => {
+        const { body, pem } = block(13_000);
+        return {
+          name: "a block whose END line is out of reach, no value held, across the edge of an answer's first piece is cut through its last line; its END line and the text after it show",
+          text: `${"y ".repeat(3500)}${pem}\n${after}`,
+          values: [CUT_KEY],
+          hides: body.map((line) => line.slice(0, 16)),
+          exact: both(`${"y ".repeat(3500)}[redacted]\n-----END ${label}-----\n${after}`),
+        };
+      })(),
+      // In a JSON string the line breaks are no whitespace: the last one before the second block is inside the first
+      // block's own BEGIN line, where no piece may end. (The line break between the two goes with the first one's lines.)
+      (() => {
+        const [first, second] = [block(700), block(1190)];
+        return {
+          name: "two key blocks in a row in a JSON string, the first with no END line, no value held, the second across the edge of an answer's first piece, are both cut whole; the text after them shows",
+          text: inString(`${"y ".repeat(3400)}${first.cutShort}\n${second.pem}\n${after}`),
+          values: [CUT_KEY],
+          hides: [...first.body, ...second.body].map((line) => line.slice(0, 16)),
+          exact: both(inString(`${"y ".repeat(3400)}[redacted][redacted]\n${after}`)),
+        };
+      })(),
       ...[[1190, "a key's block"], [9000, "a block longer than a piece"]].map(([size, what]) => {
         const { body, pem } = block(size);
         const text = `${"y ".repeat(3500)}${pem}\n${after}`;

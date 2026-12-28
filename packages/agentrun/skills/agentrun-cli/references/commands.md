@@ -252,8 +252,9 @@ The Claude Code TUI, pinned and unmodified, as a client of a new run on the clau
 Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/claude`.
 
 - `--agent AGENT_ID` (string, this CLI's own): the agent to start a run of, on the claude-agent harness (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CLAUDE_AGENT, else the agent claude; on AgentRun cloud, AGENTRUN_CLAUDE_AGENT, else the claude agent made for you in the workspace, made when there is none, on the model your Claude Code settings name when the server offers it)
-- `--run RUN_ID` (string, this CLI's own): attach to a run on the claude-agent harness that is still going, at its conversation
-- `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message)
+- `--run RUN_ID` (string, this CLI's own): attach to a run on the claude-agent harness at its conversation; one that ended goes on with your next message, asked for here
+- `--continue` (boolean, this CLI's own): attach to the run last open in this folder, as --run does
+- `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message); with --run or --continue, its next one
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
 - `--claude PATH` (string, this CLI's own): the Claude Code CLI to run (default: CLAUDE_BIN, else claude on PATH when it is the harness's version, 2.1.355, else that version's npm package, fetched once into ~/.cache/agentrun/claude/ and checked against its pinned integrity)
 
@@ -343,11 +344,12 @@ Your own Codex TUI on a new run whose agent loop and tools run in AgentRun (its 
 Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/codex`.
 
 - `--agent AGENT_ID` (string, this CLI's own): the agent to start a run of, on Codex's harness (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex; on AgentRun cloud, AGENTRUN_CODEX_AGENT, else the codex agent made for you in the workspace (one each member, keyed by your key), on the model your Codex config names when the server offers it, made when there is none; teammates in the workspace can run it like any agent)
-- `--run RUN_ID` (string, this CLI's own): attach to a run on Codex's harness that is still going, at its conversation
-- `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message)
+- `--run RUN_ID` (string, this CLI's own): attach to a run on Codex's harness at its conversation; one that ended goes on with your next message, asked for here
+- `--continue` (boolean, this CLI's own): attach to the run last open in this folder, as --run does
+- `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message); with --run or --continue, its next one
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
 - `--effort LEVEL` (string, this CLI's own): low, medium or high (default: model_reasoning_effort in your Codex config, else the agent's)
-- `--codex PATH` (string, this CLI's own): the Codex CLI to run (default: CODEX_BIN, else codex on PATH when it is the session's version, 0.179.0, else that version's npm package, fetched once into ~/.cache/agentrun/codex/ and checked against its pinned integrity)
+- `--codex PATH` (string, this CLI's own): the Codex CLI to run (default: CODEX_BIN, else codex on PATH when it is the session's version, 0.180.0, else that version's npm package, fetched once into ~/.cache/agentrun/codex/ and checked against its pinned integrity)
 - `-- ARGS` (string, this CLI's own): passed to codex after --remote (default -C /workspace unless given). None: the run's conversation (`resume --last`)
 
 ## computers
@@ -747,8 +749,9 @@ The Grok Build TUI, pinned and unmodified, as a client of a new run on the grok 
 Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/grok`.
 
 - `--agent AGENT_ID` (string, this CLI's own): the agent to start a run of, on the grok harness (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_GROK_AGENT, else the agent grok; on AgentRun cloud, AGENTRUN_GROK_AGENT, else the grok agent made for you in the workspace, made when there is none)
-- `--run RUN_ID` (string, this CLI's own): attach to a run on the grok harness that is still going, at its conversation
-- `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message)
+- `--run RUN_ID` (string, this CLI's own): attach to a run on the grok harness at its conversation; one that ended goes on with your next message, asked for here
+- `--continue` (boolean, this CLI's own): attach to the run last open in this folder, as --run does
+- `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message); with --run or --continue, its next one
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
 
 ## harness
@@ -1219,8 +1222,9 @@ The Muse Code TUI, pinned and unmodified, attached to a new run on the muse harn
 Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/muse`.
 
 - `--agent AGENT_ID` (string, this CLI's own): the agent to start a run of, on the muse harness (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_MUSE_AGENT, else the agent muse; on AgentRun cloud, AGENTRUN_MUSE_AGENT, else the muse agent made for you in the workspace, made when there is none)
-- `--run RUN_ID` (string, this CLI's own): attach to a run on the muse harness that is still going, at its conversation
-- `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message)
+- `--run RUN_ID` (string, this CLI's own): attach to a run on the muse harness at its conversation; one that ended goes on with your next message, asked for here
+- `--continue` (boolean, this CLI's own): attach to the run last open in this folder, as --run does
+- `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message); with --run or --continue, its next one
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
 
 ## Observations
@@ -1272,8 +1276,9 @@ pi's TUI as a client of a new run on the pi harness, on a sandbox (its loop and 
 Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/pi`.
 
 - `--agent AGENT_ID` (string, this CLI's own): the agent to start a run of, on the pi harness with a sandbox computer (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_PI_AGENT, else the agent pi; on AgentRun cloud, AGENTRUN_PI_AGENT, else the pi agent made for you in the workspace, made when there is none. One made runs on a sandbox; on AgentRun cloud, on agent-model/particle-1)
-- `--run RUN_ID` (string, this CLI's own): attach to a run on the pi harness, on a sandbox, that is still going, at its conversation
-- `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message)
+- `--run RUN_ID` (string, this CLI's own): attach to a run on the pi harness, on a sandbox, at its conversation; one that ended goes on with your next message, asked for here
+- `--continue` (boolean, this CLI's own): attach to the run last open in this folder, as --run does
+- `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message); with --run or --continue, its next one
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
 
 ## race
@@ -1360,6 +1365,12 @@ Route: `POST /runs/{run_id}/cancel`.
 
 - `--last-message-id STRING` (string): The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen.
 - `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
+
+### `agentrun runs changes RUN_ID`
+
+What a run changed in files, step by step.
+
+Route: `GET /runs/{run_id}/changes`.
 
 ### `agentrun runs computer-call RUN_ID`
 
@@ -1568,6 +1579,12 @@ Route: `GET /runs/{run_id}/files/{path}`. It prints the answer's bytes as they a
 - `--download INTEGER` (integer): `1` forces a download.
 - `--cut run` (string, one of these): `run`: the file's text cut of every value the run's own cut holds (the server's keys, the keys a person saved, its secret stores' values, the sign-in refs the run was handed, and what its caller handed it: its own model key, tool keys and MCP servers' credentials), each one and each secret shape replaced by `[redacted]` in place, as the run's timeline cuts its calls; the text is `[redacted]` whole when a value still shows in a form not cut in place. The run's end erases what its caller handed it and counts where those values sat in each of its text files, never the values; from then a file is cut where that count says, while its bytes are the ones counted. A file the count cut in more than 256 places reads `[redacted]` whole. A file not counted as it is now (written or changed since the end, past the count's limits of 2,000 files, 64 MiB read and 512 KiB of count, or a run whose end made no count) is `403 forbidden`. That holds for good: once a run handed secrets has ended a turn, a file a later turn writes or changes is withheld from cut reads, whether or not that turn was handed secrets of its own (read it raw). A secret of no known shape passes as written. Answered `text/plain; charset=utf-8` with `x-agentrun-cut: run` (a server that doesn't know `cut` answers the raw bytes, without it), the whole file (`Range` is not read). A file whose type is not text (text/*, JSON, NDJSON, or an extension the server doesn't type), or whose bytes are not UTF-8 or hold a NUL, is `415 unsupported_media_type`; one over 262144 bytes is `413 payload_too_large`; a run whose cut can't be read (the sign-in it was handed, or what its caller handed it, doesn't open here) is `403 forbidden`. Without `cut`, the file's bytes as written.
 - `--range STRING` (string): One byte range, `bytes=<start>-<end>`.
+
+### `agentrun runs recordings RUN_ID`
+
+A run's computer, by kind, and the videos recorded of it.
+
+Route: `GET /runs/{run_id}/recordings`.
 
 ### `agentrun runs resume RUN_ID`
 

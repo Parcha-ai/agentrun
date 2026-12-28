@@ -575,6 +575,10 @@ describe("the Screen tab for every kind, and the agent's ask", () => {
     expect(keptUntilOf([kept, phase(3, "The phone is ready: Android. It's the same phone, as the wait left it.")], "phone")).toBeUndefined();
     expect(keptUntilOf([kept], "desktop")).toBeUndefined();
     expect(keptUntilOf([], "desktop")).toBeUndefined();
+    const upTo = phase(2, "The phone is kept for up to 10 minutes while the run waits.");
+    expect(keptUntilOf([upTo], "phone")).toBe("2026-11-05T09:20:00.000Z");
+    expect(keptUntilOf([phase(2, "The phone is kept for 10 minutes while the run waits.")], "phone")).toBeUndefined();
+    expect(keptUntilOf([phase(2, "The phone is kept for up to 10 minutes while you decide.")], "phone")).toBeUndefined();
   });
 
   it("a stopped run's desktop never reads as waited for; the follow-up's new desktop, booting while the run is queued, is waited for", async () => {

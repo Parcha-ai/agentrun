@@ -13,11 +13,12 @@ import { calculateCost, type Model, type ModelCost, type Usage } from "@earendil
 import type { AdapterFacts, AgentAdapter, HarnessWire, SessionSpec } from "@parcha/agentrun-kernel";
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { CODEX_VERSION, facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
-import type { HeldStateSeed } from "@parcha/agentrun-harness-codex";
+import type { CodexCheck, HeldStateSeed } from "@parcha/agentrun-harness-codex";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
 import { checkInstallParent, CLAUDE_SDK, claudeCliIn, codexBinaryIn, type HarnessPins, HarnessNotInstalled, harnessesOf, installDirOf, installLacking, installLine, installRoot, loadSdk, type LoadedSdk, runtimeFetchRefused, shellWord } from "./harness-install.js";
 import { commandData } from "./harness-owned.js";
 import { dropHeldCodexStateSeed, holdCodexStateSeed } from "./codex-seed-held.js";
+import { planOf } from "./chatgpt-plan.js";
 import { DATA_ENV, defaultData } from "./files.js";
 import { type HarnessEntry, harnessOf, onAdapter } from "./harness-table.js";
 import { GATEWAY_OUTPUT, gatewayBilledCost, MODEL_PROVIDER, type ModelRef } from "./model.js";
@@ -317,7 +318,7 @@ export type ConfineChild = (child: Readonly<{ command: string; args: string[] }>
  *  its runner holds in memory (startCodexStateSeed, for runs of its own user), asked for by codexOf alone.
  *  `redact`: the run's redactors as one (cli-run-spec.ts), which cut the harness's own log lines (harnessLog) as the
  *  run's other output. `subagents`: how many of its own sub-agents the harness may run at once, and how deep they may nest; none when it is left out. */
-export type AdapterNeeds = { codeModeHostJail?: import("./runner/script-jail.js").ScriptJail; subagents?: { readonly maxThreads: number; readonly maxDepth: number }; model: ModelRef; models: { getModel(provider: string, id: string): { cost?: Partial<ModelCost>; api?: string; contextWindow?: number; maxTokens?: number } | undefined }; confine?: ConfineChild; skills?: readonly SkillFiles[]; unpriced?: ReadonlySet<string>; now?: () => Date; zone?: string; heldRefusal?: string; skillArgs?: boolean; installRoot?: string; cliVouch?: string; codexStateSeed?: () => Promise<HeldStateSeed | undefined>; redact?: (text: string) => string };
+export type AdapterNeeds = { /** Who pays for the run's model requests now, where that may change between its turns (CodexProvider.payer). */ payer?: string; codeModeHostJail?: import("./runner/script-jail.js").ScriptJail; subagents?: { readonly maxThreads: number; readonly maxDepth: number }; model: ModelRef; models: { getModel(provider: string, id: string): { cost?: Partial<ModelCost>; api?: string; contextWindow?: number; maxTokens?: number } | undefined }; confine?: ConfineChild; skills?: readonly SkillFiles[]; unpriced?: ReadonlySet<string>; now?: () => Date; zone?: string; heldRefusal?: string; skillArgs?: boolean; installRoot?: string; cliVouch?: string; codexStateSeed?: () => Promise<HeldStateSeed | undefined>; redact?: (text: string) => string };
 
 /** The limits of a model the route translates onto a harness's wire (`provider.fetch`: provider.ts routedProvider), for
  *  an adapter that takes them: its window and its most output tokens, from the model's pi-ai entry in the run's models
@@ -460,11 +461,12 @@ export async function codexPins(): Promise<HarnessPins> {
  *  code-mode hosts' against the pins, then `codex --version`, once while they stay the same files), for the claim's own
  *  process to keep (AdapterNeeds.cliVouch), as claudeCliVouch is claude-agent's. None where the install holds no binary
  *  at the pin, the check failed, or the platform's pins can't vouch (no sha256, or its code-mode host unpinned): that
- *  process checks Codex itself, and refuses one that fails in the words it always has. */
-export async function codexVouch(root: string, load: () => Promise<typeof import("@parcha/agentrun-harness-codex")> = () => import("@parcha/agentrun-harness-codex")): Promise<string | undefined> {
+ *  process checks Codex itself, and refuses one that fails in the words it always has. `how`: whether the check may start
+ *  Codex (no, for a claim whose Codex starts in its jail alone). */
+export async function codexVouch(root: string, how?: CodexCheck, load: () => Promise<typeof import("@parcha/agentrun-harness-codex")> = () => import("@parcha/agentrun-harness-codex")): Promise<string | undefined> {
   const codex = await load();
   const binary = codexBinaryIn(root, await codexPins());
-  return binary === undefined ? undefined : codex.codexBinaryVouch(binary);
+  return binary === undefined ? undefined : codex.codexBinaryVouch(binary, undefined, how);
 }
 
 /** Whether a harness that installs on first use (its entry's `installs`) is installed whole in the image or data; true
@@ -568,8 +570,9 @@ class CodexWithinReach extends Error {}
 /** The Codex binary installed for the data `env` names, checked against its pins (off the event loop): the one codexOf
  *  runs. Throws HarnessUnavailable, saying the command that installs it, when it is not installed there or not whole, or
  *  is not its pinned build. With `walk` (a runner about to run it as itself), the binary is walked first and nothing of
- *  it runs on a walk that says why (CodexWithinReach); it is checked, and returned, by the real path the walk ends at. */
-async function checkedCodex(env: NodeJS.ProcessEnv, codex: typeof import("@parcha/agentrun-harness-codex"), found?: string, vouch?: string, walk?: (path: string) => { real: string } | { why: string }) {
+ *  it runs on a walk that says why (CodexWithinReach); it is checked, and returned, by the real path the walk ends at.
+ *  `how`: whether the check may start Codex. */
+async function checkedCodex(env: NodeJS.ProcessEnv, codex: typeof import("@parcha/agentrun-harness-codex"), found?: string, vouch?: string, walk?: (path: string) => { real: string } | { why: string }, how?: CodexCheck) {
   const entry = harnessOf(env, codexFacts.id)!.installs!;
   const dir = installDirOf(dataOf(env), codexFacts.id);
   const pins = await codexPins();
@@ -597,7 +600,7 @@ async function checkedCodex(env: NodeJS.ProcessEnv, codex: typeof import("@parch
     if (vouch && found !== undefined) codex.keepCodexBinaryVouch(binary, vouch);
     // Off the event loop (the binary hashed and run as a child), so the server goes on answering; the adapter's own
     // check then answers from what this kept.
-    await codex.verifyCodexAsync(binary);
+    await codex.verifyCodexAsync(binary, undefined, how);
   } catch (error) {
     const line = installLine(dir, entry.lock);
     const message = (error as Error).message.split(codex.CODEX_INSTALL).join(line);
@@ -752,7 +755,8 @@ export function startCodexStateSeed(data: string, given: NodeJS.ProcessEnv, log:
 export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load: () => Promise<typeof import("@parcha/agentrun-harness-codex")> = () => import("@parcha/agentrun-harness-codex")): Promise<AgentAdapter> {
   const codex = await load();
   const standIn = codexStandIn(env);
-  const binary = standIn ? undefined : await checkedCodex(env, codex, needs.installRoot, needs.cliVouch);
+  // On a login whose Codex starts in its jail alone (runner/login-egress.ts), this check doesn't start it either.
+  const binary = standIn ? undefined : await checkedCodex(env, codex, needs.installRoot, needs.cliVouch, undefined, { start: !planOf(env)?.hostLogin?.egress });
   // The runner's seed of Codex's state databases, given only to a run of another uid than the data owner's (a slot's),
   // which can't write it; the adapter holds the same. A data folder not made yet holds no seed.
   const runsAs = process.getuid?.();
@@ -772,7 +776,7 @@ export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load:
   // A model the route translates onto the wire (an Ollama model): both of its proxies forward with the route's own fetch,
   // Codex's live web search, which the translation cannot run, is not offered, and its window and output ceiling are the route's (routedLimits).
   // One on this machine says nothing while it loads or reads a long prompt, so Codex waits it out (claudeOf's streamIdleMs).
-  return codex.codexAdapter({ codeModeHostJail: needs.codeModeHostJail, model: provider.modelId, provider: { origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(provider.refused ? { refused: provider.refused } : {}), ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}) }, price: plan ? () => null : priceOf({ ...needs, model: provider.priceModel }), log: harnessLog(codexFacts.id, env, writeHarnessLine, needs.redact), ...routedLimits(provider, needs), ...(provider.fetch ? { fetch: provider.fetch, ...(provider.priceModel.provider === OLLAMA_PROVIDER ? { streamIdleMs: codex.LOCAL_STREAM_IDLE_MS } : {}) } : nativeOptions(codexFacts, env).webSearch === "live" ? { webSearch: "live" as const } : {}), ...(needs.confine ? { confine: needs.confine } : {}), ...(needs.subagents ? { subagents: { maxThreads: needs.subagents.maxThreads } } : {}), ...(needs.skills?.length ? { skills: needs.skills } : {}), ...(standIn ? { standIn: { command: standIn.command, ...(standIn.args ? { args: standIn.args } : {}), ...(standIn.env ? { env: standIn.env } : {}) }, ...(standIn.idleMs ? { idleMs: standIn.idleMs } : {}) } : binary ? { binary } : {}), ...(stateSeed ? { stateSeed } : heldSeed ? { stateSeed: heldSeed } : {}),
+  return codex.codexAdapter({ codeModeHostJail: needs.codeModeHostJail, model: provider.modelId, provider: { origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(provider.refused ? { refused: provider.refused } : {}), ...(provider.planRefused ? { planRefused: provider.planRefused } : {}), ...(provider.egress ? { egress: provider.egress } : {}), ...(needs.payer !== undefined ? { payer: needs.payer } : {}), ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}) }, price: plan ? () => null : priceOf({ ...needs, model: provider.priceModel }), log: harnessLog(codexFacts.id, env, writeHarnessLine, needs.redact), ...routedLimits(provider, needs), ...(provider.fetch ? { fetch: provider.fetch, ...(provider.priceModel.provider === OLLAMA_PROVIDER ? { streamIdleMs: codex.LOCAL_STREAM_IDLE_MS } : {}) } : nativeOptions(codexFacts, env).webSearch === "live" ? { webSearch: "live" as const } : {}), ...(needs.confine ? { confine: needs.confine } : {}), ...(needs.subagents ? { subagents: { maxThreads: needs.subagents.maxThreads } } : {}), ...(needs.skills?.length ? { skills: needs.skills } : {}), ...(standIn ? { standIn: { command: standIn.command, ...(standIn.args ? { args: standIn.args } : {}), ...(standIn.env ? { env: standIn.env } : {}) }, ...(standIn.idleMs ? { idleMs: standIn.idleMs } : {}) } : binary ? { binary } : {}), ...(stateSeed ? { stateSeed } : heldSeed ? { stateSeed: heldSeed } : {}),
     // Clients on the run's own session (docs/codex-attach.md): every Codex session takes the Codex TUI through its front
     // (runner/codex-run-front.ts). A test's stand-in may shorten the hold.
     attach: standIn?.attachGraceMs ? { graceMs: standIn.attachGraceMs } : {} });

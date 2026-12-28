@@ -604,6 +604,9 @@ __all__ = [
     "GetRunBrowserResponseObject1",
     "GetRunBrowserResponseObject2",
     "GetRunBrowserResponseObject3",
+    "GetRunChangesResponse",
+    "GetRunChangesResponseFilesItem",
+    "GetRunChangesResponseFilesItemStepsItem",
     "GetRunComputerResponse",
     "GetRunComputerResponseObject1",
     "GetRunComputerResponseObject2",
@@ -1031,6 +1034,9 @@ __all__ = [
     "ListRolloutsResponse",
     "ListRolloutsResponseRunsItem",
     "ListRunFilesResponse",
+    "ListRunRecordingsResponse",
+    "ListRunRecordingsResponseComputer",
+    "ListRunRecordingsResponseRecordingsItem",
     "ListRunRolloutsResponse",
     "ListRunRolloutsResponseRolloutsItem",
     "ListRunningComputersResponse",
@@ -1397,6 +1403,7 @@ __all__ = [
     "RunListWorkingItemSpendToolsLinesItem",
     "RunModelPayer",
     "RunModelPayerMoved",
+    "RunModelPayerMovesItem",
     "RunNative",
     "RunNativeSelector",
     "RunNativeUsage",
@@ -1691,6 +1698,7 @@ __all__ = [
     "TimelineRowQuestionsItem",
     "TimelineRowQuestionsItemOptionsItem",
     "TimelineRowSandbox",
+    "TimelineRowToolResultCut",
     "TimelineRowTrigger",
     "TimelineUsage",
     "Timestamp",
@@ -4313,6 +4321,7 @@ class _RunSummaryRequired(TypedDict):
 
 
 class RunSummary(_RunSummaryRequired, total=False):
+    agent_name: str
     idle_paused: Literal[True]
     wake: RunSummaryWake
     wake_missed: RunSummaryWakeMissed
@@ -8581,9 +8590,17 @@ class _RunModelPayerRequired(TypedDict):
 
 class RunModelPayer(_RunModelPayerRequired, total=False):
     moved: RunModelPayerMoved
+    moves: list[RunModelPayerMovesItem]
 
 
 class RunModelPayerMoved(TypedDict):
+    after_turn: str
+    message_id: str
+    at: str
+
+
+class RunModelPayerMovesItem(TypedDict):
+    to: Literal["model_key", "host_login"]
     after_turn: str
     message_id: str
     at: str
@@ -10714,6 +10731,32 @@ class CancelResult(TypedDict):
     status: RunStatus
 
 
+class GetRunChangesResponse(TypedDict):
+    run_id: Id
+    files: list[GetRunChangesResponseFilesItem]
+    partial: bool
+    more: int
+    final: bool
+
+
+class GetRunChangesResponseFilesItem(TypedDict):
+    path: str
+    added: int | None
+    removed: int | None
+    steps: list[GetRunChangesResponseFilesItemStepsItem]
+
+
+class _GetRunChangesResponseFilesItemStepsItemRequired(TypedDict):
+    tool_use_id: str
+    added: int | None
+    removed: int | None
+    whole: bool
+
+
+class GetRunChangesResponseFilesItemStepsItem(_GetRunChangesResponseFilesItemStepsItemRequired, total=False):
+    patch: str
+
+
 class _CallRunComputerBodyRequired(TypedDict):
     method: Literal["apps.install", "apps.launch", "apps.list", "apps.terminate", "deadline.extend", "exec.run", "files.list", "files.mkdir", "files.move", "files.read", "files.remove", "files.stat", "files.write", "hello", "input.actions", "mount.sync", "ping", "process.list", "process.read", "process.resize", "process.signal", "process.start", "process.wait", "process.write", "screen.read", "screen.shot", "screen.watch", "tar.pull.begin", "tar.pull.end", "tar.pull.read", "tar.push.begin", "tar.push.end", "tar.push.write", "ui.act", "ui.observe"]
 
@@ -10842,7 +10885,7 @@ class RunCreateInlineSubagents(TypedDict, total=False):
 
 class RunCreateInlineModelAccess(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude"]
+    provider: Literal["claude", "chatgpt"]
     connection_id: str
     generation: int
 
@@ -11367,7 +11410,7 @@ class MessageCreateModelAccess1(TypedDict):
 
 class MessageCreateModelAccess2(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude"]
+    provider: Literal["claude", "chatgpt"]
     connection_id: str
     generation: int
 
@@ -11418,7 +11461,7 @@ class QuestionAnswerCreateModelAccess1(TypedDict):
 
 class QuestionAnswerCreateModelAccess2(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude"]
+    provider: Literal["claude", "chatgpt"]
     connection_id: str
     generation: int
 
@@ -11499,6 +11542,24 @@ class RaiseRunCapResponseLimits(_RaiseRunCapResponseLimitsRequired, total=False)
 class RaiseRunCapResponseLimitsAllowancesItem(TypedDict):
     provider: str
     usd: float
+
+
+class ListRunRecordingsResponse(TypedDict):
+    run_id: str
+    computer: ListRunRecordingsResponseComputer | None
+    recordings: list[ListRunRecordingsResponseRecordingsItem]
+
+
+class ListRunRecordingsResponseComputer(TypedDict):
+    kind: Literal["sandbox", "desktop", "phone", "browser", "embedded"]
+
+
+class ListRunRecordingsResponseRecordingsItem(TypedDict):
+    path: str
+    computer: str
+    seconds: float
+    bytes: int
+    finished: bool
 
 
 class ResumeRunResponse(TypedDict):
@@ -11603,7 +11664,7 @@ class RunCreateSubagents(TypedDict, total=False):
 
 class RunCreateModelAccess(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude"]
+    provider: Literal["claude", "chatgpt"]
     connection_id: str
     generation: int
 
@@ -11767,6 +11828,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     media_job: TimelineRowMediaJob
     computer_calls_dropped: int
     tool_input: dict[str, Any]
+    tool_result_cut: TimelineRowToolResultCut
     tool_result_text: str | None
     learning: TimelineRowLearning
 
@@ -11913,6 +11975,11 @@ class TimelineRowMediaJob(_TimelineRowMediaJobRequired, total=False):
     reason: str
     outputs: int
     runner_metered_usd: float | None
+
+
+class TimelineRowToolResultCut(TypedDict):
+    kept: int
+    whole: int
 
 
 class TimelineRowLearning(TypedDict):
@@ -12370,6 +12437,7 @@ class Features(_FeaturesRequired, total=False):
     model_login: bool
     model_login_move: bool
     model_login_generation: bool
+    model_login_providers: list[Literal["claude", "chatgpt"]]
     model_login_store: bool
     operator_system: bool
     egress_open: bool
@@ -12413,7 +12481,7 @@ FeaturesHome = TypedDict("FeaturesHome", {"export": "bool", "import": "bool", "c
 
 
 _FeaturesRunsRequired = TypedDict("_FeaturesRunsRequired", {"stop": "bool", "cancel": "bool", "kill": "bool"})
-_FeaturesRunsOptional = TypedDict("_FeaturesRunsOptional", {"pause_workflow_runs": "bool", "graph": "bool", "list": "bool", "kinds": "list[Literal[\"agentic\", \"workflow\"]]"}, total=False)
+_FeaturesRunsOptional = TypedDict("_FeaturesRunsOptional", {"pause_workflow_runs": "bool", "graph": "bool", "recordings": "bool", "list": "bool", "kinds": "list[Literal[\"agentic\", \"workflow\"]]"}, total=False)
 
 
 class FeaturesRuns(_FeaturesRunsRequired, _FeaturesRunsOptional):
@@ -16579,6 +16647,7 @@ OPERATIONS: dict[str, Operation] = {
     "answerApproval": Operation(method="POST", path="/runs/{run_id}/approvals/{approval_id}", path_params=("run_id", "approval_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="none", secret=False, public_fields=(), tagged=False),
     "archiveRun": Operation(method="POST", path="/runs/{run_id}/archive", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "cancelRun": Operation(method="POST", path="/runs/{run_id}/cancel", path_params=("run_id",), multi_segment=(), query=("last_message_id",), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getRunChanges": Operation(method="GET", path="/runs/{run_id}/changes", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "callRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/call", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "releaseRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/release", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "createInlineRun": Operation(method="POST", path="/runs", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -16600,6 +16669,7 @@ OPERATIONS: dict[str, Operation] = {
     "pauseRun": Operation(method="POST", path="/runs/{run_id}/pause", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "raiseRunCap": Operation(method="PATCH", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "readRunFile": Operation(method="GET", path="/runs/{run_id}/files/{path}", path_params=("run_id", "path"), multi_segment=("path",), query=("download", "cut"), headers=("Range",), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
+    "listRunRecordings": Operation(method="GET", path="/runs/{run_id}/recordings", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "resumeRun": Operation(method="POST", path="/runs/{run_id}/resume", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listRunRollouts": Operation(method="GET", path="/runs/{run_id}/rollouts", path_params=("run_id",), multi_segment=(), query=("after", "limit"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "createRun": Operation(method="POST", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -17409,6 +17479,10 @@ class RunsResource(Group):
         """End the run (POST /runs/{run_id}/cancel)."""
         return self._call("cancelRun", (run_id,), None, {"Idempotency-Key": idempotency_key, "last_message_id": last_message_id}, timeout=timeout)
 
+    def changes(self, run_id: str, *, timeout: float | None = None) -> GetRunChangesResponse:
+        """What a run changed in files, step by step (GET /runs/{run_id}/changes)."""
+        return self._call("getRunChanges", (run_id,), None, None, timeout=timeout)
+
     def computer_call(self, run_id: str, body: CallRunComputerBody, *, timeout: float | None = None) -> CallRunComputerResponse:
         """Send a run's computer one protocol call (POST /runs/{run_id}/computer/call)."""
         return self._call("callRunComputer", (run_id,), body, None, timeout=timeout)
@@ -17484,6 +17558,10 @@ class RunsResource(Group):
     def read_file(self, run_id: str, path: str, *, download: Literal[0, 1] | None = None, range: str | None = None, cut: Literal["run"] | None = None, stream: bool = False, timeout: float | None = None) -> bytes | StreamedResponse:
         """One file's raw bytes (GET /runs/{run_id}/files/{path})."""
         return self._call("readRunFile", (run_id, path), None, {"download": download, "Range": range, "cut": cut}, timeout=timeout, stream=stream)
+
+    def recordings(self, run_id: str, *, timeout: float | None = None) -> ListRunRecordingsResponse:
+        """A run's computer, by kind, and the videos recorded of it (GET /runs/{run_id}/recordings)."""
+        return self._call("listRunRecordings", (run_id,), None, None, timeout=timeout)
 
     def resume(self, run_id: str, *, idempotency_key: str | None = None, timeout: float | None = None) -> ResumeRunResponse:
         """Resume a paused workflow run (POST /runs/{run_id}/resume)."""

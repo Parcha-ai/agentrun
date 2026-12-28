@@ -6,6 +6,7 @@
 //   (workspace/archil-disk.ts s3Session, renewS3Session);
 // - a write over 16 MiB is a multipart upload, its parts sent one at a time (PART_CONCURRENCY), never one PUT; a part
 //   reset is sent again under its own number, and a part reset on every try aborts its upload;
+// - a sync of a run's folder says on its own step line how many tries of its puts broke off, and their network codes;
 // - a session let go is closed, writes reset together share one new session, and every call keeps its disk and key.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -17,6 +18,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { archilDisk, archilWorkspace } from "../dist/workspace/index.js";
+import { syncOf } from "../dist/workspace/synced-folder.js";
+import { stepMarks } from "../dist/step-marks.js";
+import { SyncTally } from "../dist/workspace/sync-tally.js";
+import { stepMarksOf } from "../scripts/run-steps.mjs";
 
 // The gateway's certificate is a throwaway self-signed one, made for this process alone, which trusts it as no
 // production server is told to.
@@ -39,7 +44,8 @@ async function certificate(t) {
 }
 
 /** A loopback control plane (HTTP/1, disk DISK) and S3 gateway (HTTP/2 over TLS), in memory. `calm(call, n)`: whether
- *  the n-th call (from 1) of its method and key is reset with ENHANCE_YOUR_CALM before any answer. Each call is kept
+ *  the n-th call (from 1) of its method and key is reset with ENHANCE_YOUR_CALM (true, or the code to reset it with)
+ *  before any answer. Each call is kept
  *  with the session it came on (1 for the first the gateway saw), and how many part uploads were in flight at most. */
 async function gateway(t, calm = () => false) {
   const pem = await certificate(t);
@@ -78,7 +84,8 @@ async function gateway(t, calm = () => false) {
     counts.set(`${method} ${key}`, n);
     const call = { method, key, query: url.search, session: sessions.get(stream.session), auth: headers.authorization, disk: url.pathname.split("/")[1] };
     calls.push(call);
-    if (calm(call, n)) return stream.close(http2.constants.NGHTTP2_ENHANCE_YOUR_CALM);
+    const reset = calm(call, n);
+    if (reset !== false) return stream.close(reset === true ? http2.constants.NGHTTP2_ENHANCE_YOUR_CALM : reset);
     const isPart = method === "PUT" && url.searchParams.has("partNumber");
     if (isPart) mostParts = Math.max(mostParts, ++parts);
     const chunks = [];
@@ -214,4 +221,40 @@ test("a multipart write whose part is reset on every try fails and aborts its up
   assert.deepEqual(gw.aborts, [{ key: at, uploadId: "up-1" }], "the upload it began is aborted");
   assert.equal(gw.completes.length, 0, "never completed");
   assert.equal(gw.objects.has(at), false);
+});
+
+test("a sync whose puts were reset and landed on a later try says how many tries broke off, why, when and which try of what kind, its own alone; one with none says nothing of it", async (t) => {
+  const gw = await gateway(t, (call, n) => call.method === "PUT" && ((call.key.endsWith("one-secret.txt") && n <= 2) || (call.key.endsWith("two.txt") && n <= 1 && http2.constants.NGHTTP2_NO_ERROR)));
+  if (gw === undefined) return t.skip("no openssl");
+  const store = archilWorkspace(gw.disk, "runs/r1/work").syncStore();
+  const lines = [];
+  /** A run's sync that puts `paths`, all at once. */
+  const syncing = (run, paths) => syncOf({ folder: { async sync() {
+    const put = await Promise.all(paths.map((path) => store.put(path, Buffer.from(path))));
+    return put.find((one) => !one.ok) ?? { ok: true, value: { put: put.length, mkdir: 0, removed: 0, meta: false } };
+  } } }, stepMarks(run, (line) => void lines.push(line)))();
+  const got = await Promise.all([syncing("run_a", ["one-secret.txt", "two.txt", "three.txt"]), syncing("run_b", ["four.txt"])]);
+  assert.deepEqual(got.map((one) => one.ok), [true, true]);
+  const said = Object.fromEntries(stepMarksOf(lines.join("\n")).map((mark) => [mark.run, mark.fields]));
+  assert.equal(said.run_a.broke, "3", JSON.stringify(said));
+  assert.deepEqual(said.run_a.broke_why.split(",").sort(), ["ERR_HTTP2_STREAM_ERROR", "UND_ERR_INFO"]);
+  const breaks = said.run_a.broke_at.split(",").map((one) => one.split("/"));
+  assert.deepEqual(breaks.map(([, , tried, kind]) => `${tried} ${kind}`).sort(), ["1 closed", "1 closed", "2 closed"]);
+  for (const [at, still] of breaks) assert.match(`${at} ${still}`, /^\d+s \d+s$/);
+  assert.ok(!lines.join("\n").includes("secret"), "no call's key is in the line");
+  for (const field of ["broke", "broke_why", "broke_at", "checks"]) assert.ok(!(field in said.run_b), JSON.stringify(said.run_b));
+  for (const line of lines) assert.ok(!/secret|runs\/|dsk-|loopback/.test(line), `a sync line carries a path, a disk or a key: ${line}`);
+});
+
+test("a 503 is a broken-off try and an answer too: a reset after it is told as so long since that answer, not since the sync began", (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const tally = new SyncTally();
+  tally.asked("PUT a");
+  now = 30_000;
+  tally.broke("PUT a", { status: 503 });
+  tally.asked("PUT a");
+  now = 35_000;
+  tally.broke("PUT a", { error: new Error("other side closed") });
+  assert.equal(tally.fields().broke_at, "30s/30s/1/other,35s/5s/2/closed");
 });

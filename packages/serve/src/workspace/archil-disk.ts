@@ -65,6 +65,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Agent, fetch as undiciFetch } from "undici";
 import { type GrepExec, grepAnswer, grepCommand, GREP_MOUNT } from "./archil-grep.js";
 export { GrepPatternRefused } from "./archil-grep.js";
+import { syncTally } from "./sync-tally.js";
 import { GREP_FILE_MAX } from "./workspace.js";
 
 /** One object of a listing: its whole key, its size in bytes, and its time (S3's lastModified, in ms) when the listing
@@ -401,10 +402,17 @@ function s3Client(apiKey: string, userAgent: string): S3Client {
     GET: notS3, PUT: notS3, POST: notS3, DELETE: notS3, PATCH: notS3,
     raw: async (method, url, init = {}) => {
       const session = s3Session();
+      // The SDK tries a broken call again, so one that then landed is told nowhere but in its sync's tally.
+      const tally = syncTally.getStore();
+      const call = `${method} ${url}`;
+      tally?.asked(call);
       try {
         const response = await undiciFetch(url, { method, headers: { Authorization: `Bearer ${apiKey}`, "User-Agent": userAgent, ...init.headers }, body: init.body ?? null, dispatcher: session.agent });
+        if (transient(response.status)) tally?.broke(call, { status: response.status });
+        else tally?.answered(call);
         return response as unknown as Response;
       } catch (error) {
+        tally?.broke(call, { error });
         if (sessionRefused(error)) renewS3Session(session);
         throw error;
       }

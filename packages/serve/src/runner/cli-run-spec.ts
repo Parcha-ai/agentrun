@@ -25,7 +25,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionIO, type SessionSpec, TURN_UNANSWERED, type TurnStatus } from "@parcha/agentrun-kernel";
-import { backgroundLost, backgroundWatched, exitCodeOf } from "@parcha/agentrun-kernel/kernel";
+import { backgroundLost, backgroundWatched, exitCodeOf, stopBackground } from "@parcha/agentrun-kernel/kernel";
 import { modelWire, routed, wireOf } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { CLI_UNCONFINED, strictProcesses } from "../process-confinement.js";
@@ -95,7 +95,7 @@ import { claimMetering, mcpWhereHeld, resultGuardForClaim } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
-import { hostModelLogin, type HostModelLogin } from "./host-model-login.js";
+import { hostModelLogin, type HostModelLogin, hostPlanOf } from "./host-model-login.js";
 import { loginEgressOf, missetEgress } from "./login-egress.js";
 import { endedOnLoginEgress, endedOnModelLogin, withHostModelLogin } from "../model-access.js";
 import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
@@ -118,7 +118,7 @@ import { compareEndOfRun, GRADER, withGrader } from "./compare-end.js";
 import { runPathMetricsOverStore } from "../store-reads/learning.js";
 import { type SpecHolds, specBuilt } from "./spec-holds.js";
 import { heldRedactor, holdClaimed, mustHold, runnerSecrets, secretRedactor } from "./redact.js";
-import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
+import { planBeforeRun, PLAN_PROVIDER, withPlan } from "../chatgpt-plan.js";
 import { CLAUDE_LOGIN_PROVIDER, loginBeforeRun, loginByToken, loginCli, loginForRun, type RunLogin, withClaudeLogin } from "../claude-login.js";
 import { heldTokenLogin } from "../claude-login-token.js";
 import { heldSpecOf, startWithinCap } from "./held-run.js";
@@ -601,6 +601,16 @@ function hostLoginOf(deps: Pick<CliSpecDeps, "sealKey" | "env" | "testModelLogin
   return { ...login, ...(egress.mode === "required" ? { egress: { jail: egress.jail } } : {}), ...(deps.testModelLoginBaseUrl ? { testBaseUrl: deps.testModelLoginBaseUrl } : {}) };
 }
 
+/** Who pays for the model requests of a run started on a ChatGPT login, as its Codex session is told it (CodexProvider
+ *  payer): its host's login at the generation it is on, or the key of its last move, named by the message that moved it. Each
+ *  may be another organization to OpenAI, two keys of two moves too, so a turn after a move sends none of the reasoning
+ *  sealed for another. Undefined for any other run: a key a later message replaces is taken for the same payer's, as there. */
+const codexPayerOf = (launch: RunLaunch): string | undefined => {
+  const access = launch.modelAccess;
+  if (access) return access.provider === "chatgpt" ? `login ${access.connectionId} ${access.generation}` : undefined;
+  return launch.modelAccessMoves ? `key ${launch.modelAccessMoves.moves.at(-1)?.messageId}` : undefined;
+};
+
 /**
  * One claimed CLI run's AdapterRunSpec, built from its launch record and its revision.
  *
@@ -978,7 +988,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const hostLogin = launch.modelAccess && !sendsNoModelKey(launch, deps.env ?? {}) ? hostLoginOf(deps, launch.modelAccess, claim, holdLogin) : undefined;
   if (hostLogin) holds.hold({ hostLogin });
   const login = hostLogin || launch.modelAccess || sendsNoModelKey(launch, deps.env ?? {}) ? undefined : await runLoginOf(deps, keyed, name, launch, holdLogin);
-  const env = withHostModelLogin(withClaudeLogin(cliRunEnv(deps.env, deps.data, claimed, launch.plane, runKey, claim), login), hostLogin);
+  // A ChatGPT login is the run's plan reader, in place of any of this server's (chatgpt-plan.ts); a Claude login its CLI's.
+  const hostPlan = hostLogin && launch.modelAccess?.provider === "chatgpt" ? hostPlanOf(hostLogin, launch.model?.modelId ?? "") : undefined;
+  const env = withPlan(withHostModelLogin(withClaudeLogin(cliRunEnv(deps.env, deps.data, claimed, launch.plane, runKey, claim), login), hostPlan ? undefined : hostLogin), hostPlan);
   // A plan-billed recipe's keys saved for its harness alone (harness-keys.ts), opened at each claim for this run's harness
   // and no other (a run's own process asks its runner, which opens its claim's own: held.ts harnessKeys), held by the
   // redactors, and laid on the adapter's environment alone, never enumerable (layHarnessKeys): the tools' plane copies
@@ -1016,10 +1028,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // A held run starts no model, so it has no window to hold results to.
   const window = heldRefusal === undefined ? await chosenWindow(entry, env, chosen) : undefined;
   if (heldRefusal === undefined) {
-    await planBeforeRun(env, chosen.model);
     // On its host's login: one ask before the run, so a host that refuses (or answers nothing, or an envelope that does
     // not open here) fails the claim in its typed words before the CLI starts.
     if (hostLogin) await hostLogin.token();
+    else await planBeforeRun(env, chosen.model);
     if (login && entry.priceModel(env, chosen.model).provider === CLAUDE_LOGIN_PROVIDER) {
       // On a token: one read before the run, refused in its words (signed out, near its end) as the CLI's own check is.
       if (loginByToken(login)) await login.token();
@@ -1047,7 +1059,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // Its own sub-agents, where the operator lets this harness run them and the run's setting says so: never on
   // a login its host supplies (model-access.ts).
   const children = launch.modelAccess === undefined && harnessSubagents(deps.env, name, entry.facts) ? claimSubagents(launch, (body as { subagents?: unknown }).subagents, deps.env) : undefined;
-  const built = await entry.adapter(env, { codeModeHostJail, zone, ...(children?.enabled ? { subagents: { maxThreads: children.maxThreads, maxDepth: children.maxDepth } } : {}), redact: (text: string) => run.redact(cut(text)), model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
+  const payer = codexPayerOf(launch);
+  const built = await entry.adapter(env, { codeModeHostJail, zone, ...(payer !== undefined ? { payer } : {}), ...(children?.enabled ? { subagents: { maxThreads: children.maxThreads, maxDepth: children.maxDepth } } : {}), redact: (text: string) => run.redact(cut(text)), model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
   mark("spec.adapter", adapterAt);
   // The harness's own session options, its private directory and its working directory (SessionIO's dir and cwd, which
   // every CLI adapter reads), set on its open here, so the loop lends the session nothing of its own. A turn that ends on
@@ -1073,6 +1086,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     const redact = (text: string) => run.redact(cut(text));
     const opened = await openRunFront(session, interrupt, {
       cli: attachCli!,
+      ...(attachCli === CLAUDE_CLI ? { stopTask: (id: string) => stopBackground(tools.hands, id) } : {}),
       claim,
       deps,
       redact,

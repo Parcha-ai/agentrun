@@ -20,6 +20,10 @@ export interface ToolImage {
   data: string;
 }
 
+/** One hunk of a file edit, numbered as a unified patch numbers it, each line starting " ", "-" or "+". For a person's
+ *  display alone: no model is told it. */
+export type EditHunk = { oldStart: number; oldLines: number; newStart: number; newLines: number; lines: string[] };
+
 /**
  * The most characters a host tool's result reaches a harness with: its text as the model reads it (`text.length`). The
  * kernel's tool bridge, which every host tool's result passes on its way to a harness, cuts every result past it: its
@@ -105,7 +109,7 @@ export interface HostTool {
    *  way, by the child's key. `model`: the calling session's model as its harness resolves it (pi's: a pi-ai Model, whose
    *  input and input limits a file read sizes an image by); `output`: where the call's output goes while it runs (the
    *  session's live view of the running tool). Each is absent where a harness has none to give. */
-  call(args: unknown, context: { callId: string; signal: AbortSignal; sessionDir?: (key: string) => string; /** The kernel's attempt at this call: 0 the first time; above 0 when a crash cut an earlier attempt of a replay-safe tool and this one runs it again, so the earlier one may have been sent. */ attempt?: number; model?: unknown; output?(chunk: string): void; /** The session's other tools, called as calls of their own nested in this one (NestedCalls): given to a tool that `nests`, where the harness has a way to. */ nested?: NestedCalls }): Promise<{ text: string; isError?: boolean; images?: readonly ToolImage[]; /** The background processes whose end `text` says, for the call's record (the kernel's ToolAnswer). */ endsRead?: readonly string[]; /** The answer as a value (a computer tool's), its images' data left out: what a script's nested call reads (Codex's code mode) and an MCP client's structuredContent. */ structured?: JsonValue; parked?: true; /** A tool that `nests` ended at a nested call the gate refused (a script that stopped there): an error whose Timeline rows read refused, as the nested call's do, never as a call that ran and failed. */ refused?: true }>;
+  call(args: unknown, context: { callId: string; signal: AbortSignal; sessionDir?: (key: string) => string; /** The kernel's attempt at this call: 0 the first time; above 0 when a crash cut an earlier attempt of a replay-safe tool and this one runs it again, so the earlier one may have been sent. */ attempt?: number; model?: unknown; output?(chunk: string): void; /** The session's other tools, called as calls of their own nested in this one (NestedCalls): given to a tool that `nests`, where the harness has a way to. */ nested?: NestedCalls }): Promise<{ text: string; isError?: boolean; images?: readonly ToolImage[]; /** The background processes whose end `text` says, for the call's record (the kernel's ToolAnswer). */ endsRead?: readonly string[]; /** The answer as a value (a computer tool's), its images' data left out: what a script's nested call reads (Codex's code mode) and an MCP client's structuredContent. */ structured?: JsonValue; /** A file edit's changed lines, beside `text`, for a person's display (a joined Claude Code terminal draws them): kept with the call's recorded outcome, read by no model and no script. */ hunks?: EditHunk[]; parked?: true; /** A tool that `nests` ended at a nested call the gate refused (a script that stopped there): an error whose Timeline rows read refused, as the nested call's do, never as a call that ran and failed. */ refused?: true }>;
   /** The tool only calls the session's other tools (tools_call, codemode), each as a call of its own nested in this one
    *  (`context.nested`): each nested call passes the gate as itself and is recorded under its own id, so this call writes
    *  no intent or outcome of its own. A harness runs it again after a crash, its recorded nested calls answered from their
@@ -607,6 +611,13 @@ export interface PlanLimit {
   /** When the limit resets, in milliseconds since the epoch. */
   resetsAt?: number;
 }
+
+/** Why a provider refused a request made on a person's plan, where its credential was not the reason:
+ *  - `plan_limit`: a limit of the plan is reached;
+ *  - `forbidden`: HTTP 403. The answer does not say whether the login may not make the request or the plan does not
+ *    include the model, so neither is guessed;
+ *  - `model_unavailable`: no such model, or none this login has (`status`, where it was not 404). */
+export type PlanRefusal = { readonly why: "plan_limit"; readonly limit: PlanLimit } | { readonly why: "forbidden" } | { readonly why: "model_unavailable"; readonly status?: number };
 
 /** An event of a session, as the adapter reports it. The runner adds the node it belongs to. A call's `tool_end` is sent
  *  only once its outcome is durable in the session's records, so a host never shows a result its store does not have;

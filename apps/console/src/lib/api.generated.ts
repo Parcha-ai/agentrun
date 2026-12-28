@@ -793,6 +793,7 @@ export interface components {
       kill: boolean;
       pause_workflow_runs?: boolean;
       graph?: boolean;
+      recordings?: boolean;
       list?: boolean;
       kinds?: ("agentic" | "workflow")[];
     };
@@ -858,6 +859,7 @@ export interface components {
     model_login?: boolean;
     model_login_move?: boolean;
     model_login_generation?: boolean;
+    model_login_providers?: ("claude" | "chatgpt")[];
     model_login_store?: boolean;
     operator_system?: boolean;
     egress_open?: boolean;
@@ -1099,7 +1101,7 @@ export interface components {
       kind: "model_key";
     } | {
       kind: "host_login";
-      provider: "claude";
+      provider: "claude" | "chatgpt";
       connection_id: string;
       generation: number;
     };
@@ -1334,6 +1336,12 @@ export interface components {
         message_id: string;
         at: string;
       };
+      moves?: {
+        to: "model_key" | "host_login";
+        after_turn: string;
+        message_id: string;
+        at: string;
+      }[];
     };
     plan_limit?: {
       limit?: string;
@@ -1688,7 +1696,7 @@ export interface components {
     egress?: "open";
     model_access?: {
       kind: "host_login";
-      provider: "claude";
+      provider: "claude" | "chatgpt";
       connection_id: string;
       generation: number;
     };
@@ -1793,7 +1801,7 @@ export interface components {
     egress?: "open";
     model_access?: {
       kind: "host_login";
-      provider: "claude";
+      provider: "claude" | "chatgpt";
       connection_id: string;
       generation: number;
     };
@@ -1972,6 +1980,7 @@ export interface components {
     created_at: components["Timestamp"];
     ended_at: components["Timestamp"] | null;
     cost: components["Cost"];
+    agent_name?: string;
     idle_paused?: true;
     wake?: {
       trigger_id: string;
@@ -2414,6 +2423,10 @@ export interface components {
     };
     computer_calls_dropped?: number;
     tool_input?: Record<string, unknown>;
+    tool_result_cut?: {
+      kept: number;
+      whole: number;
+    };
     tool_result_text?: string | null;
     learning?: {
       state: "seeded" | "reflecting" | "merged" | "dropped";
@@ -4736,6 +4749,27 @@ export interface operations {
     } | {
       state: "live";
       viewer: string;
+    };
+  };
+  getRunChanges: {
+    body: never;
+    answer: {
+      run_id: components["Id"];
+      files: {
+        path: string;
+        added: number | null;
+        removed: number | null;
+        steps: {
+          tool_use_id: string;
+          added: number | null;
+          removed: number | null;
+          whole: boolean;
+          patch?: string;
+        }[];
+      }[];
+      partial: boolean;
+      more: number;
+      final: boolean;
     };
   };
   getRunComputer: {
@@ -7486,6 +7520,22 @@ export interface operations {
     body: never;
     answer: {
       runs: components["Run"][];
+    };
+  };
+  listRunRecordings: {
+    body: never;
+    answer: {
+      run_id: string;
+      computer: {
+        kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
+      } | null;
+      recordings: {
+        path: string;
+        computer: string;
+        seconds: number;
+        bytes: number;
+        finished: boolean;
+      }[];
     };
   };
   listRunRollouts: {

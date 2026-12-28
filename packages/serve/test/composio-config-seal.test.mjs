@@ -13,6 +13,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { raw } from "./store-target.mjs";
 import { startFakeComposio } from "./fixtures/fake-composio.mjs";
 import { scratch, secretWritePath, serve, triggerStore } from "./support.mjs";
 import { made } from "./trigger-support.mjs";
@@ -893,22 +895,23 @@ async function storeHeld(t) {
   const { openSqliteStore } = await import("../dist/store/index.js");
   const dataDir = join(await scratch(t), "agents");
   const store = await openSqliteStore({ dataDir, busyTimeoutMs: 200 });
-  const holder = new DatabaseSync(join(dataDir, "store.sqlite"));
-  holder.exec("BEGIN IMMEDIATE");
+  const holder = await raw(join(dataDir, "store.sqlite"));
   t.after(async () => {
-    if (holder.isTransaction) holder.exec("ROLLBACK");
-    holder.close();
+    // Closing rolls back any write lock the test kept through the retry.
+    await holder.close();
     await store.close().catch(() => undefined);
   });
+  await holder.exec("BEGIN IMMEDIATE");
   return { store, holder, marker: join(dataDir, "store.sqlite.scrub") };
 }
 
 test("the scrub's VACUUM, the write lock held past the store's busy wait and let go before its one retry: it waits, tries again and the scrub is done", async (t) => {
   const { store, holder, marker } = await storeHeld(t);
   // Let go after the first try's busy wait (200 ms) has run out, and before the retry (about 400 ms after it).
-  const timer = setTimeout(() => holder.isOpen && holder.isTransaction && holder.exec("COMMIT"), 450);
-  t.after(() => clearTimeout(timer));
-  const done = await store.secureRewrite(async () => 1);
+  const [done] = await Promise.all([
+    store.secureRewrite(async () => 1),
+    delay(450).then(() => holder.exec("COMMIT")),
+  ]);
   assert.deepEqual(done, { rewritten: 1 }, "the retry runs the scrub through");
   assert.equal(existsSync(marker), false, "and clears the marker");
 });

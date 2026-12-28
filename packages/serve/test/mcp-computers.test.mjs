@@ -13,7 +13,7 @@ import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import Ajv2020 from "ajv/dist/2020.js";
-import { readBackOf, tarOf } from "@parcha/agentrun-computer";
+import { checkUiAct, checkUiObserve, readBackOf, tarOf } from "@parcha/agentrun-computer";
 import { MODEL_KEYS } from "../dist/model.js";
 import { claimSeam, heldServer, letGoSeen, mcpClient, SANDBOX_HELLO } from "./computers-held-fixture.mjs";
 import { scratch, serve, withEnv } from "./support.mjs";
@@ -424,6 +424,26 @@ function shotServer(bytes, chunk) {
   };
   return { reads, context: { call, origin: "http://serve.test", version: "0", requestId: "req_test" } };
 }
+
+test("computers_call lists screen examples that pass the protocol checks", () => {
+  const { description, docs } = tool("computers_call");
+  for (const words of [description, docs]) {
+    const act = words.match(/ui\.act (\{.*?\]\})/);
+    assert.ok(act, "show ui.act with its steps as JSON");
+    const params = JSON.parse(act[1]);
+    assert.deepEqual(checkUiAct(params), { ok: true, value: params });
+    assert.ok(params.steps.some(step => step.press));
+    const observe = words.match(/ui\.observe (\{\})/);
+    assert.ok(observe, "show ui.observe with empty params");
+    assert.deepEqual(checkUiObserve(JSON.parse(observe[1])), { ok: true, value: {} });
+    if (words === docs) {
+      assert.ok(params.steps.some(step => step.type && step.into));
+      assert.ok(params.steps.some(step => step.scroll && step.dy));
+    }
+  }
+  assert.match(docs, /verified: false.*no change.*ui\.observe.*screen\.shot/i);
+  assert.match(docs, /scroll.*foreground: true.*swipe/i);
+});
 
 test("computers_call: an exec.run that names no timeoutMs is sent with EXEC_MS (the computer refuses one without); one it names, and other methods' params, go as given", async () => {
   assert.equal(EXEC_MS, 50_000);

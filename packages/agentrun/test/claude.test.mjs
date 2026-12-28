@@ -31,7 +31,7 @@ const times = (text, words) => text.split(words).length - 1;
  *  it was launched with (SAW, once its signal handlers are in place), writes in its temp folder as the TUI does
  *  ($TMPDIR/claude-<uid>), stays FAKE_STAY_MS (FAKE_LEAVES: having left its session at once), and on SIGTERM or SIGHUP
  *  prints the resume hint Claude Code prints and writes there again a moment before it exits. With FAKE_SENDS too,
- *  FAKE_LEAVES leaves once the message is sent. FAKE_WRITES: a file of that name written into its working folder first. */
+ *  FAKE_LEAVES leaves once the message is sent, and FAKE_AGAIN types it once more first, once the first send is answered. FAKE_WRITES: a file of that name written into its working folder first. */
 const FAKE_CLAUDE = `#!/usr/bin/env node
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
 import { connect } from "node:net";
@@ -60,9 +60,14 @@ if (process.env.FAKE_LEAVES && !process.env.FAKE_SENDS) leave();
 if (process.env.FAKE_READS) setInterval(() => ask("GET", "/events?limit=500&sort_order=desc", "", (text) => text && (writeFileSync(process.env.FAKE_READS + ".next", text), renameSync(process.env.FAKE_READS + ".next", process.env.FAKE_READS))), 500);
 // FAKE_SENDS: a message typed, under the id typed-1, once the TUI is up; the file it names is written then.
 // FAKE_SENDS_AFTER: only once the session's events hold these words. FAKE_SAID: the shim's answer to it, kept there.
-const typedNow = () => (ask("POST", "/events", JSON.stringify({ events: [{ payload: { type: "user", uuid: "typed-1", message: { role: "user", content: "fix the tests" } } }] }), (text) => process.env.FAKE_SAID && (writeFileSync(process.env.FAKE_SAID + ".next", text), renameSync(process.env.FAKE_SAID + ".next", process.env.FAKE_SAID))), setTimeout(() => (writeFileSync(process.env.FAKE_SENDS, "x"), process.env.FAKE_LEAVES && leave()), 500));
+const sent = () => setTimeout(() => (writeFileSync(process.env.FAKE_SENDS, "x"), process.env.FAKE_LEAVES && leave()), 500);
+const typedNow = (again) => {
+  const once = process.env.FAKE_AGAIN && !again;
+  ask("POST", "/events", JSON.stringify({ events: [{ payload: { type: "user", uuid: again ? "typed-2" : "typed-1", message: { role: "user", content: "fix the tests" } } }] }), (text) => (once && (typedNow(true)), process.env.FAKE_SAID && (writeFileSync(process.env.FAKE_SAID + ".next", text), renameSync(process.env.FAKE_SAID + ".next", process.env.FAKE_SAID))));
+  if (!once) sent();
+};
 const after = process.env.FAKE_SENDS_AFTER;
-if (process.env.FAKE_SENDS && !after) setTimeout(typedNow, 500);
+if (process.env.FAKE_SENDS && !after) setTimeout(() => typedNow(), 500);
 else if (process.env.FAKE_SENDS) {
   const look = setInterval(() => existsSync(process.env.FAKE_READS) && readFileSync(process.env.FAKE_READS, "utf8").includes(after) && (clearInterval(look), typedNow()), 100);
 }
@@ -143,7 +148,9 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
     if (req.method === "POST" && req.url === "/v2/runs/run-7/messages") {
       seen.messages.push({ key: req.headers["idempotency-key"], ...JSON.parse(body) });
       const no = messageAnswers.shift();
-      return no ? json(no.status, { error: { code: "refused", message: no.message } }) : json(202, { message_id: "message-1", run_id: "run-7" });
+      // `lost`: no answer at all.
+      if (no?.lost) return void req.socket.destroy();
+      return no ? json(no.status, { error: { code: "refused", message: no.message, ...no.error } }) : json(202, { message_id: "message-1", run_id: "run-7" });
     }
     // `cancelAfterMs`: a cancel answered that late (seen.cancelAnswered, when).
     if (req.method === "POST" && req.url === "/v2/runs/run-7/cancel") return (seen.cancels += 1), void setTimeout(() => ((seen.cancelAnswered = Date.now()), json(202, { already_terminal: false })), cancelAfterMs);
@@ -205,7 +212,7 @@ test("agentrun claude --agent: a regular run, its socket opened on the CLI's tok
   assert.ok(tui.env.TMPDIR.startsWith(join(dir, "tmp", "agentrun-claude-")), "the TUI's own files in the launch folder");
   assert.deepEqual(readdirSync(join(dir, "tmp")), [], "the launch folder removed, the TUI's files with it");
   assert.match(out.err, /^agentrun claude: run run-7$/m);
-  assert.ok(out.err.includes(`agentrun claude: run run-7 holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: agentrun claude --run run-7 --base-url ${base}\n  To continue it later: agentrun runs message run-7 --base-url ${base} --content TEXT, or the console\n`), out.err);
+  assert.ok(out.err.includes(`agentrun claude: run run-7 holds a short while for a client, then ends; its conversation is kept. To go on with it, now or later: agentrun claude --run run-7 --base-url ${base}\n`), out.err);
   assert.ok(out.err.includes("\n  A command still running in the background goes on for up to 60 minutes, then stops. To stop it now: agentrun runs stop run-7 --base-url " + base + "\n"), out.err);
   assert.ok(!`${out.out}${out.err}`.includes(TOKEN));
   assert.doesNotMatch(out.err, /saved in this folder/i, "nothing saved, nothing said of it");
@@ -232,6 +239,16 @@ test("the TUI is launched on the run's effort, for a new run and for --run, by o
     assert.deepEqual(await start({ first: low, runAnswers: [403] }, ...flags), [undefined, 1], `${flags[0]}, the read refused`);
   }
   assert.equal((await start({ first: low, stall: true }, "--run", "run-7"))[0], undefined, "a read never answered");
+});
+
+test("--task with --run is the run's next message, sent once before the TUI opens on the run's effort; a blank one is none", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env, saw } = setUp("claude-task-run");
+  for (const [task, sent] of [["Fix it", ["Fix it"]], ["  ", []]]) {
+    const { seen, base } = await standIn(t, { first: { status: "queued", effort: "low" } });
+    const out = await cli(env, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude, "--task", task], { cwd: dir });
+    assert.equal(out.code, 0, out.err);
+    assert.deepEqual([seen.creates, seen.messages.map(({ content }) => content), saw().env.CLAUDE_CODE_EFFORT_LEVEL], [[], sent, "low"]);
+  }
 });
 
 test("a plain start on AgentRun cloud is on the model a plain claude would start on: ANTHROPIC_MODEL, else the user settings' model, its [1m] mark off", { timeout: 60_000 }, async (t) => {
@@ -319,7 +336,7 @@ test("left while its program goes on (Claude Code's own agents screen, whose ses
   assert.equal(out.code, 0, out.err);
   assert.ok(Date.now() - at < 30_000, "not waited out");
   assert.throws(() => process.kill(saw().pid, 0), "the program is gone");
-  assert.match(out.err, /holds a short while for a client, then ends; its conversation is kept\. To attach again meanwhile: agentrun claude --run run-7/);
+  assert.match(out.err, /holds a short while for a client, then ends; its conversation is kept\. To go on with it, now or later: agentrun claude --run run-7/);
   assert.doesNotMatch(out.out + out.err, /claude --cloud/, "no way back that cannot reach the run");
 });
 
@@ -652,6 +669,83 @@ test("a run that asks, or has ended, while its session is gone: the TUI stays an
   assert.match(ended, /this run's budget is spent/);
 });
 
+/** A refusal that is for now only, naming its wait. */
+const later = (retry_after_ms, message = "The server is busy.", status = 503) => ({ status, message, error: { retryable: true, retry_after_ms } });
+const goesInLine = (about, words = "The server is busy.") => `agentrun: ${words} It goes in by itself in about ${about}. Keep this terminal open until then.`;
+/** `agentrun claude` on a run that ended while its session was gone, one message typed, its POSTs answered by
+ *  `messageAnswers`: what was posted, what the TUI's send was answered, and the session's events. */
+async function sentToEnded(t, name, messageAnswers, { posts = messageAnswers.length, until: words } = {}) {
+  const { dir, claude, env } = setUp(`claude-kept-${name}`);
+  const { base, seen } = await standIn(t, { first: "running", closeWith: { code: 1012, reason: "restarting", afterMs: 0, once: env.SAW }, endsWith: { status: "completed" }, messageAnswers });
+  const reads = join(dir, "reads.txt");
+  const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_READS: reads, FAKE_SENDS: join(dir, "sent"), FAKE_SENDS_AFTER: "agentrun: the run", FAKE_SAID: join(dir, "said"), FAKE_STAY_MS: "60000" }, stdio: "ignore" });
+  const closed = once(job, "close");
+  t.after(() => job.kill("SIGKILL"));
+  await until(() => existsSync(join(dir, "said")) && seen.messages.length >= posts, 45_000);
+  if (words) await until(() => readFileSync(reads, "utf8").includes(words), 45_000);
+  // No further POST, and the events as the TUI last read them.
+  await sleep(1_200);
+  job.kill("SIGTERM");
+  await closed;
+  return { posted: seen.messages, said: readFileSync(join(dir, "said"), "utf8"), shown: readFileSync(reads, "utf8") };
+}
+
+test("a message the server can't take yet is kept: its words and the wait said once, then sent once more under the same key", { timeout: 60_000 }, async (t) => {
+  const { posted, said, shown } = await sentToEnded(t, "taken", [later(200)], { posts: 2, until: goesInLine("1 s") });
+  assert.deepEqual(posted, [{ key: "typed-1", content: "fix the tests" }, { key: "typed-1", content: "fix the tests" }]);
+  assert.match(said, /^HTTP\/1\.1 200/);
+  assert.equal(times(shown, goesInLine("1 s")), 1, shown);
+  assert.doesNotMatch(shown + said, /may have your message/);
+});
+
+test("a message refused again after its wait is not sent a third time: the server's words are said", { timeout: 60_000 }, async (t) => {
+  const seconds = [["not-yet", later(200, "Still busy.")], ["conflict", { status: 409, message: "Still busy." }], ["fault", { status: 500, message: "Still busy." }]];
+  await Promise.all(seconds.map(async ([name, second]) => {
+    const { posted, said } = await sentToEnded(t, `twice-${name}`, [later(200), second]);
+    assert.equal(posted.length, 2, name);
+    assert.match(said, /^HTTP\/1\.1 422/, name);
+    assert.match(said, /"agentrun: Still busy\."|"Still busy\."/, name);
+  }));
+});
+
+test("a fault or no answer keeps its words, a refusal is said at once, and a wait past 10 minutes is not waited for: one POST each", { timeout: 60_000 }, async (t) => {
+  const lost = /may have your message: send the same words again/;
+  const cases = [
+    ["fault", { status: 503, message: "The server is busy." }, lost],
+    ["no-answer", { lost: true }, lost],
+    ["conflict", { status: 409, message: "Another message is first." }, /Another message is first\./],
+    ["funds", { status: 402, message: "this run's budget is spent" }, /this run's budget is spent/],
+    ["long-429", later(20 * 60_000, "Come back later.", 429), /agentrun: Come back later\."/],
+    ["long-503", later(20 * 60_000, "Come back later."), /agentrun: Come back later\."/],
+  ];
+  await Promise.all(cases.map(async ([name, answer, words]) => {
+    const { posted, said, shown } = await sentToEnded(t, name, [answer]);
+    assert.equal(posted.length, 1, name);
+    assert.match(said, /^HTTP\/1\.1 422/, name);
+    assert.match(said, words, name);
+    assert.doesNotMatch(shown, /goes in by itself/, name);
+  }));
+});
+
+test("left while a message is kept for the server's wait: it is not sent, and the last line says so", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-kept-left");
+  const { base, seen } = await standIn(t, { first: "running", closeWith: { code: 1012, reason: "restarting", afterMs: 0, once: env.SAW }, endsWith: { status: "completed" }, messageAnswers: [later(4_000)] });
+  const out = await cli({ ...env, FAKE_READS: join(dir, "reads.txt"), FAKE_SENDS: join(dir, "sent"), FAKE_SENDS_AFTER: "agentrun: the run", FAKE_LEAVES: "1", FAKE_STAY_MS: "50000" }, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
+  assert.equal(out.code, 0, out.err);
+  assert.equal(seen.messages.length, 1);
+  assert.equal(out.err.trimEnd().split("\n").at(-1), 'agentrun claude: your message "fix the tests" was not sent: the terminal closed before the run was back', out.err);
+});
+
+test("left while words whose first answer was lost are kept: the last line says the run may have them", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-kept-doubt");
+  const { base, seen } = await standIn(t, { first: "running", closeWith: { code: 1012, reason: "restarting", afterMs: 0, once: env.SAW }, endsWith: { status: "completed" }, messageAnswers: [{ lost: true }, later(10_000)] });
+  const out = await cli({ ...env, FAKE_READS: join(dir, "reads.txt"), FAKE_SENDS: join(dir, "sent"), FAKE_SENDS_AFTER: "agentrun: the run", FAKE_AGAIN: "1", FAKE_LEAVES: "1", FAKE_STAY_MS: "50000" }, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
+  assert.equal(out.code, 0, out.err);
+  assert.equal(seen.messages.length, 2);
+  assert.equal(out.err.trimEnd().split("\n").at(-1), 'agentrun claude: the run may still have taken your message "fix the tests": read it before you send it again', out.err);
+  assert.doesNotMatch(out.err, /was not sent/);
+});
+
 test("left while its run had ended, nothing typed here: its end is said, not that it holds a short while", { timeout: 60_000 }, async (t) => {
   const { dir, claude, env } = setUp("claude-left-over");
   const { base } = await standIn(t, { first: "running", closeWith: { code: 1000, reason: "the run ended", afterMs: 0, once: env.SAW }, endsWith: { status: "completed" } });
@@ -678,7 +772,7 @@ test("left right after a message the run refused, before any watching read: it i
   const goesOn = async () => {
     const { out, base } = await leaves(t, "refused", { first: { status: "running", refused_messages: LEFT_REFUSED } });
     assert.equal(out.err.split("your message").length, 2, out.err);
-    assert.ok(out.err.includes(`${named}agentrun claude: run run-7 holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: agentrun claude --run run-7 --base-url ${base}\n`), out.err);
+    assert.ok(out.err.includes(`${named}agentrun claude: run run-7 holds a short while for a client, then ends; its conversation is kept. To go on with it, now or later: agentrun claude --run run-7 --base-url ${base}\n`), out.err);
   };
   const endedMeanwhile = async () => {
     const { out } = await leaves(t, "ended", { first: { status: "input_required", pending: { kind: "stopped" }, refused_messages: LEFT_REFUSED } });

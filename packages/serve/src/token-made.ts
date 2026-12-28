@@ -1,6 +1,7 @@
 // When a GitHub installation token was made, by when it expires: GitHub gives each one hour. A text read before a token
 // was made can't hold it, so a cut that found nothing in that text stays good once the token is held too
-// (store-reads/journal.ts carryCuts).
+// (store-reads/journal.ts carryCuts), and so does an answer built before then (kept-answers.ts).
+import { createHash } from "node:crypto";
 
 /** When `value` was made (ms since the epoch), or undefined where that is not known. */
 export type MadeAt = (value: string) => number | undefined;
@@ -22,4 +23,19 @@ export function tokenMadeAt(token: string, expiresAt: number, now: number): numb
   const made = expiresAt - TOKEN_LIFE_MS;
   if (!token.startsWith(INSTALLATION_TOKEN) || token.length < TOKEN_MIN || !Number.isFinite(made) || made > now + CLOCK_SLACK_MS) return undefined;
   return made - CLOCK_SLACK_MS;
+}
+
+/** A set of held values, told apart: the digest of its lasting ones in their order, and each short-lived one's digest with
+ *  when it was made; never a value. A value whose time is not known is a lasting one. */
+export type HeldApart = { readonly lasting: string; readonly tokens: ReadonlyMap<string, number> };
+
+export function heldApart(values: readonly string[], madeAt: MadeAt = () => undefined): HeldApart {
+  const lasting: string[] = [];
+  const tokens = new Map<string, number>();
+  for (const value of values) {
+    const at = madeAt(value);
+    if (at === undefined) lasting.push(value);
+    else tokens.set(createHash("sha256").update(value, "utf16le").digest("base64"), at);
+  }
+  return { lasting: createHash("sha256").update(JSON.stringify(lasting)).digest("base64"), tokens };
 }

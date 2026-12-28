@@ -134,13 +134,13 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | @modelcontextprotocol/server | 2.4.0 | Apache-2.0 | agentrun, serve | no | 1 |
 | @napi-rs/wasm-runtime | 1.2.6 | MIT | eve | yes | 1 |
 | @nodable/entities | 3.1.0 | MIT | agentrun, serve | no | 1 |
-| @openai/codex | 0.179.0 | Apache-2.0 | agentrun, run-adapters-codex, serve | no | 1 |
-| @openai/codex | 0.179.0-darwin-arm64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
-| @openai/codex | 0.179.0-darwin-x64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
-| @openai/codex | 0.179.0-linux-arm64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
-| @openai/codex | 0.179.0-linux-x64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
-| @openai/codex | 0.179.0-win32-arm64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
-| @openai/codex | 0.179.0-win32-x64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
+| @openai/codex | 0.180.0 | Apache-2.0 | agentrun, run-adapters-codex, serve | no | 1 |
+| @openai/codex | 0.180.0-darwin-arm64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
+| @openai/codex | 0.180.0-darwin-x64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
+| @openai/codex | 0.180.0-linux-arm64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
+| @openai/codex | 0.180.0-linux-x64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
+| @openai/codex | 0.180.0-win32-arm64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
+| @openai/codex | 0.180.0-win32-x64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
 | @opentelemetry/api-logs | 0.222.0 | Apache-2.0 | agentrun, serve | no | 1 |
 | @opentelemetry/api | 1.10.0 | Apache-2.0 | agentrun, serve | no | 1 |
 | @opentelemetry/api | 1.9.1 | Apache-2.0 | agentrun, pi-browser, serve | no | 1 |
@@ -658,5 +658,5 @@ What the dev box image adds to the box image, unmodified, with the license each 
 | Valkey | 8.1 (Debian 13 valkey-server) | BSD-3-Clause | Debian 13 main | /usr/bin/valkey-server, valkey-cli (also redis-server, redis-cli) |  |
 | GCC, GNU Make, glibc headers (build-essential) | Debian 13 | GPL-3.0-or-later WITH GCC-exception-3.1, GPL-3.0-or-later, LGPL-2.1-or-later | Debian 13 main | /usr/bin/gcc, g++, make | GPL tools shipped unmodified in an image; their source is Debian's |
 | pkg-config, libpq, libffi, OpenSSL headers | Debian 13 | GPL-2.0-or-later, PostgreSQL, MIT, Apache-2.0 | Debian 13 main | /usr/include, /usr/lib |  |
-| jq, zip, unzip, openssh-client, procps, lsof, less, gpgv | Debian 13 | MIT, Info-ZIP, Info-ZIP, BSD-2-Clause and others, GPL-2.0-or-later, lsof, GPL-3.0-or-later OR BSD-2-Clause, GPL-3.0-or-later | Debian 13 main | /usr/bin |  |
+| jq, zip, unzip, openssh-client, procps, lsof, less, gpgv, tmux, iproute2, strace | Debian 13 | MIT, Info-ZIP, Info-ZIP, BSD-2-Clause and others, GPL-2.0-or-later, lsof, GPL-3.0-or-later OR BSD-2-Clause, GPL-3.0-or-later, ISC, GPL-2.0-only, LGPL-2.1-or-later and others | Debian 13 main | /usr/bin, /usr/sbin |  |
 | 1Password CLI (op) | 2.43.0 (downloaded on first use, not in the image) | proprietary (1Password's terms) | https://cache.agilebits.com/dist/1P/op2/pkg/ (downloaded by the op shim on a user's first call, sha256 and 1Password's signature) | $HOME/.local/share/agentrun-op | not redistributed: the image carries only the shim, since 1Password's terms give no right to redistribute the binary |

@@ -1566,8 +1566,8 @@ test("a run made again under run-1's id (another start) never takes the kept des
 });
 
 test("the park's hold words and the timeout words name the kind and the 10 minutes", () => {
-  assert.equal(computerKeptWords("desktop"), "The desktop is kept for 10 minutes while you decide.");
-  assert.equal(computerKeptWords("phone"), "The phone is kept for 10 minutes while you decide.");
+  assert.equal(computerKeptWords("desktop"), "The desktop is kept for up to 10 minutes while the run waits.");
+  assert.equal(computerKeptWords("phone"), "The phone is kept for up to 10 minutes while the run waits.");
   assert.equal(KEEP_MS, 600_000);
 });
 
@@ -1787,7 +1787,7 @@ test("a server's restart during a sandbox's keep: the janitor leaves it within 1
 });
 
 test("a sandbox's park hold words and timeout words", () => {
-  assert.equal(computerKeptWords("sandbox"), "The sandbox is kept for 10 minutes while you decide.");
+  assert.equal(computerKeptWords("sandbox"), "The sandbox is kept for up to 10 minutes while the run waits.");
   assert.equal(computerLapsedWords("sandbox"), "The sandbox wasn't kept: 10 minutes passed.");
   assert.equal(keptExpiredWords("sandbox"), "The time to keep the sandbox has expired.", "where the park's cause isn't known: no length");
 });

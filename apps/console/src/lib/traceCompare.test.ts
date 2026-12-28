@@ -94,6 +94,13 @@ describe("runs' figures side by side", () => {
     const cost = compareFigures([held, half]).find((row) => row.label === "Cost")!;
     expect([words(cost), cost.cells[0]!.exact, differenceWords(cost)]).toEqual([["at most $1.00", "$0.5000"], false, null]);
   });
+  it("rounds a cost that is a ceiling up", () => {
+    const held = sideOf(run("run_held", { cost: { usd: 0.63361, basis: "estimate", charge_state: null, cap_usd: null, upper_bound: true } }), SMALL, 0);
+    const exact = sideOf(run("run_exact", { cost: { usd: 0.63361, basis: "estimate", charge_state: null, cap_usd: null } }), SMALL, 0);
+    const cost = compareFigures([held, exact]).find((row) => row.label === "Cost")!;
+    expect(words(cost)).toEqual(["at most $0.6337", "$0.6336"]);
+    expect(cost.cells[0]!.value).toBe(0.63361);
+  });
   it("says a cost with a charge that has no price as at least what is priced, as the run's own tab does, and no difference of it", () => {
     // One request of the run has no price (cut before it answered): the server gives no whole cost, and what is priced so far.
     const part = sideOf(run("run_part", { cost: { usd: null, basis: "estimate", charge_state: null, cap_usd: null, so_far_usd: 0.0382, unpriced: 1 } }), SMALL, 0);

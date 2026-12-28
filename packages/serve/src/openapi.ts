@@ -38,7 +38,7 @@ import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { CAP_LIMITS } from "./cap.js";
 import { FAILURE_CAUSES } from "./runner/failure-cause.js";
 import { MAX_NEEDS, NEED_NAME } from "./computer-needs.js";
-import { EXPECT_MODE_FLOOR, LEARN_FLOOR, MESSAGE_FILES_FLOOR, OPERATOR_SYSTEM_FLOOR, RUN_ONEPASSWORD_FLOOR, RUN_TOOL_DENIES_FLOOR, RUNNER_REFUSED_CODE, SAID_FLOOR } from "./runner/presence.js";
+import { CHATGPT_LOGIN_FLOOR, EXPECT_MODE_FLOOR, LEARN_FLOOR, MESSAGE_FILES_FLOOR, OPERATOR_SYSTEM_FLOOR, RUN_ONEPASSWORD_FLOOR, RUN_TOOL_DENIES_FLOOR, RUNNER_REFUSED_CODE, SAID_FLOOR } from "./runner/presence.js";
 import { FINAL_RUN_STATES } from "./store/run-states.js";
 import { RUNNER_STALE_MS } from "./store/store.js";
 import { HARNESS_NOT_ALLOWED } from "./harness-allow.js";
@@ -496,6 +496,20 @@ const STATS = closed({
 });
 const NODE_STATUS = { enum: ["pending", "working", "done", "failed", "stopped", "escalated", "not_run", "needs_review"] };
 const nullable = (type: string) => ({ type: [type, "null"] });
+/** One recording, as the run read and GET /runs/{run_id}/recordings list it (run-recordings.ts RecordingView). */
+const RUN_RECORDING = closed({
+  path: { type: "string", description: "Where it is read: `GET /runs/{run_id}/files/{path}` with this path (`recordings/<computer>.mp4`), `video/mp4`, its byte ranges answered; `?download=1` for an attachment." },
+  computer: { type: "string", description: "The computer it recorded: its id, as the file is named. A computer's later files (a resumed run's, a phone's frames that changed format) are `<computer>-2.mp4` and on." },
+  seconds: { type: "number", minimum: 0, description: "How long it plays, to a tenth of a second, as far as it is written." },
+  bytes: { type: "integer", minimum: 0, description: "Its size now." },
+  finished: { type: "boolean", description: "false while it is still being written: it plays up to its last whole fragment. true once its recording stopped, and for every file once the run has ended and the file has stopped changing (a few seconds after the end)." },
+}, "One video of a computer's screen during the run (H.264 in fragmented MP4).");
+/** GET /runs/{run_id}/recordings's answer (run-recordings-read.ts). */
+const RUN_RECORDINGS = closed({
+  run_id: { type: "string" },
+  computer: { ...closed({ kind: { enum: ["sandbox", "desktop", "phone", "browser", "embedded"] } }), type: ["object", "null"], description: "The kind of computer the run was started with, from the revision it runs on and its start; null for a run with none. A person's own computer says its kind only." },
+  recordings: { type: "array", items: RUN_RECORDING, description: "The run read's `recordings`: each computer's files in the order they were recorded; empty when nothing was recorded, and for a run whose words are withheld." },
+});
 /** GET /runs/{run_id}/graph's answer (graph-view.ts). */
 const RUN_GRAPH = {
   type: "object", additionalProperties: false, required: ["run", "workflow", "graph", "nodes", "decisions", "effects", "totals", "read_at"],
@@ -684,6 +698,35 @@ const RUN_USAGE = {
     purged_at: { type: "string", format: "date-time", description: "Beside `purged`: when the run was purged, its tombstone's `purged_at`.", "x-agentrun-serve": "runusage/8" },
   },
 };
+/** GET /runs/{run_id}/changes's answer (run-changes.ts). */
+const CHANGED_LINES = { type: ["integer", "null"], minimum: 0 };
+const RUN_CHANGES = closed({
+  run_id: ref("schemas/Id"),
+  files: {
+    type: "array", description: "The files the run's edits and writes changed, in the order each was first changed. At most 200.",
+    items: closed({
+      path: { type: "string", description: "The file as the agent named it: plain text. Two spellings of one file are two entries." },
+      added: { ...CHANGED_LINES, description: "The sum of its steps' known numbers. Null when none is known." },
+      removed: { ...CHANGED_LINES, description: "The sum of its steps' known numbers. Null when none is known." },
+      steps: {
+        type: "array", description: "Each call that changed the file, in order.",
+        items: {
+          type: "object", additionalProperties: false, required: ["tool_use_id", "added", "removed", "whole"],
+          properties: {
+            tool_use_id: { type: "string", description: "The call, as its Timeline rows name it." },
+            added: { ...CHANGED_LINES, description: "The lines added, counted for each place the call changed; two places on one line count that line twice, since the record does not say where they stand. For a file written whole, its lines. Null when the text is not whole here (cut, withheld) or took too long to compare." },
+            removed: { ...CHANGED_LINES, description: "The lines removed, counted as `added` is. Null where `whole` is true: what stood there before is not known." },
+            whole: { type: "boolean", description: "The file was written whole, or its texts could not be compared: there is no patch." },
+            patch: { type: "string", description: "The change as unified hunks, one for each place the call changed. A hunk's line numbers count from the start of the text the agent gave, since the record does not say where in the file that stands. Absent where `whole` is true, and past the bounds (100,000 characters for a step, 1,000,000 for the answer), where the numbers stay." },
+          },
+        },
+      },
+    }),
+  },
+  partial: { type: "boolean", description: "The run also made calls whose changes to files are not known (a command, another tool, one cut off), so more may have changed than is listed." },
+  more: { type: "integer", minimum: 0, description: "The changed files left out past the most this lists." },
+  final: { type: "boolean", description: "Nothing works on the run now: it completed, failed, or was stopped or cancelled. False: read again to see new changes. A message can open a completed or a stopped run again, and it is then false: read again once the run's own `state` is `working`." },
+});
 /** GET /runs/{run_id}/trace's answer (run-trace.ts). */
 const RUN_TRACE = {
   type: "object", additionalProperties: false, required: ["run_id", "model_requests", "spans", "dropped"],
@@ -1995,7 +2038,7 @@ const RUN_WAKE_MISSED: Json = {
     at: { type: "string", format: "date-time", description: "When the wake was due." },
     reason: { type: "string", description: "Why it did not wake the run: a sentence, or the `code` the launch hook's host refused it with. Cut of every secret." },
   }),
-  description: "On a completed run whose newest wake came due and opened no turn. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
+  description: "On a completed run whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
   "x-agentrun-serve": "runwake/1",
 };
 /** A run's `trigger`, on Run and on RunSummary alike. */
@@ -3434,12 +3477,30 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       responses: { "200": json(RUN_GRAPH, "The run's graph as it stands."), ...errors(401, 403, 404, 429, 500) },
     },
   },
+  "/runs/{run_id}/recordings": {
+    get: {
+      operationId: "listRunRecordings", tags: ["runs"], summary: "A run's computer, by kind, and the videos recorded of it",
+      description: "What the run read's `computer.kind` and `recordings` say, without the rest of the run, so it answers as fast for a long run as for a short one. The same callers may read it. Read afresh each time, also while the run goes. Served where `features.runs.recordings` is true. 410 `purged` for a deleted run.",
+      parameters: [ref("parameters/RunId")],
+      responses: { "200": json(RUN_RECORDINGS, "The run's computer and its recordings as they stand."), ...errors(401, 403, 404, 410, 429, 500) },
+      "x-agentrun-serve": "runrecordings/1",
+    },
+  },
   "/runs/{run_id}/trace": {
     get: {
       operationId: "getRunTrace", tags: ["runs"], summary: "A run's trace: each model request and tool call, with its time, tokens and cost",
       description: "Each model request that answered and each tool call of the run as one span: when it started and ended, how it ended, a request's model, tokens (input, cache read, cache write, output) and cost, and a call's tool, the head of its arguments and output, and what was charged under it. Readable while the run goes: read it again to see new spans. Its words are the run's Timeline's, cut the same way. 403 `forbidden` while this server can't read the browser sign-in the run was handed, as its graph answers. A trace says only what the run's record keeps: see `model_requests`.",
       parameters: [ref("parameters/RunId")],
       responses: { "200": json(RUN_TRACE, "The run's spans as they stand."), ...errors(401, 403, 404, 429, 500) },
+    },
+  },
+  "/runs/{run_id}/changes": {
+    get: {
+      operationId: "getRunChanges", tags: ["runs"], summary: "What a run changed in files, step by step",
+      description: "Each file the run's edits and writes changed, with the lines each call added and removed and a patch for each. Readable while the run goes. Its words are the run's Timeline's, cut the same way, so a text cut or withheld there has no numbers here. Only calls that succeeded count. What a command changed is not in it: `partial` says the run ran one. 403 `forbidden` while this server can't read the browser sign-in the run was handed, as its trace answers.",
+      parameters: [ref("parameters/RunId")],
+      responses: { "200": json(RUN_CHANGES, "The run's changes as they stand."), ...errors(401, 403, 404, 429, 500) },
+      "x-agentrun-serve": "runchanges/1",
     },
   },
   "/agents/{agent_id}/panes": {
@@ -3664,7 +3725,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
           message_id: { type: "string", description: "That follow-up's id, when `resumed`." }, note: { type: "string", description: "Said when the run is working: the raised cap holds from its next step, and a step already under way keeps the cap it was admitted at." },
           status: ref("schemas/RunStatus"), state: ref("schemas/RunState"),
         } }, "The run, its cap raised."),
-        ...errors(401, 404, 409, 412, 422, 429, 500),
+        ...errors(401, 404, 409, 412, 422, 429, 500, 503),
       },
       "x-agentrun-serve": "cappause/1",
     },
@@ -5059,7 +5120,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "A tool set to ask parks its run at each call: status input_required, state waiting, and its view's and its summary's pending (kind approval) naming the call; a timeline row of kind tool_approval_requested follows the call's own rows (its call's, and its result's once it ran), then a row with what came of the answer. allow runs the call once, and the session goes on with its result: a read the runner lost mid-call may run again on its next claim, a call with a side effect never does; deny answers the call with the refusal, the note as its reason. The first answer wins: the same answer again is 204, another 409 not_continuable with details {reason: already_answered, decision}. A cancel of the run marks the call canceled, and a stop withdraws it. A person's message while it waits declines it, with the message as the reason: the run goes on in one turn with the refusal and their words, its row reads `Declined by your message`, their words show as their own message row between the approval row and the outcome, and a later answer is 409 with details.decision deny. Only the owner's password session answers, on the page's own origin with a JSON body: a bearer token is 403 forbidden, since a run's process, an agent's MCP client or a script may hold one.",
       parameters: [ref("parameters/RunId"), { name: "approval_id", in: "path", required: true, description: "The run's pending.id.", schema: { type: "string" } }],
       requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["decision"], properties: { decision: { enum: ["allow", "deny"] }, note: { type: "string", maxLength: 2000, description: "Why: with deny, the refusal's reason the model is told. Cut of the keys the run holds before it is written; a run whose launch's sealed part doesn't open here refuses a note (409 not_continuable, details.reason withheld)." }, confirm_destructive: { const: true, description: "The second confirm an allow of a destructive call needs (its pending's `destructive`): without it that allow is 422 on `confirm_destructive`, reason `missing`, and the call still waits. A deny needs none.", "x-agentrun-serve": "allowreads/1" } } } } } },
-      responses: { "204": { description: "Answered: the run goes on." }, ...errors(400, 401, 403, 404, 409, 415, 422, 429, 500) },
+      responses: { "204": { description: "Answered: the run goes on." }, ...errors(400, 401, 403, 404, 409, 415, 422, 429, 500, 503) },
       "x-agentrun-serve": "approvals/1",
     },
   },
@@ -5830,11 +5891,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         closed({ kind: { const: "model_key" } }),
         {
           ...closed({ kind: { const: HOST_LOGIN }, provider: { type: "string", enum: Object.keys(HOST_LOGIN_HARNESSES) }, connection_id: { type: "string", pattern: "^[A-Za-z0-9._:-]{1,128}$" }, generation: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } }),
-          description: "Moves a run on its host's model login to a newer sign-in of the same connection, after the person signed in again: `provider` and `connection_id` are the run's own and `generation` is higher. The run goes on in the same conversation, with its files, and from this message's turn on its host is asked for the new generation alone. As often as the person signs in again; nothing else ever changes a run's generation. Who may send it, when, and its refusals are the move to a model key's, with no `model_key` (422 `model_access_model_key`), and also 422 with a field `code` of `model_access_connection` (another connection or provider), `model_access_generation` (not higher than the run's: the message says when it is the same one), or a start's `model_login_unsupported` and `model_login_isolation`; 503 with `details.reason` `model_login_egress` where a start is. A run already on a model key stays on it (409, `details.reason` `model_access_moved`). Send it before any other message once the person signed in again: a turn whose generation the host refuses fails the run, which then takes no message. Taken where `capabilities.features.model_login_generation` is true.",
+          description: "Moves a run on its host's model login to a newer sign-in of the same connection, after the person signed in again: `provider` and `connection_id` are the run's own and `generation` is higher. The run goes on in the same conversation, with its files, and from this message's turn on its host is asked for the new generation alone. As often as the person signs in again; nothing else ever changes a run's generation. Who may send it, when, and its refusals are the move to a model key's, with no `model_key` (422 `model_access_model_key`), and also 422 with a field `code` of `model_access_connection` (another connection or provider), `model_access_generation` (not higher than the run's: the message says when it is the same one), or a start's `model_login_unsupported` and `model_login_isolation`; 503 with `details.reason` `model_login_egress` where a start is. A run already on a model key stays on it (409, `details.reason` `model_access_moved`), except a `chatgpt` login's: there this message takes the run back to that login, at the generation it left or a higher one. Send it before any other message once the person signed in again: a turn whose generation the host refuses fails the run, which then takes no message. Taken where `capabilities.features.model_login_generation` is true.",
           "x-agentrun-serve": "modellogingeneration/1",
         },
       ],
-      description: "One of two moves of a run on its host's model login. `host_login`: to a newer sign-in of the same connection (that form's own description). `model_key`: moves the run from the model login its host supplies (RunCreate `model_access`) to the `model_key` sent in the same message: the run goes on in the same conversation, with its files, and that key pays from this message's turn on. One direction, once, and only when asked: a login that fails or a plan that is used up never moves a run. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. The run must wait for a message or be done: one whose turn has not ended is 412 `precondition_failed` with `details.reason` `mode_not_expected`, and one that failed or was cancelled is 409 `not_continuable`. It goes on on the same Claude model. From the move on it is a run on a key like any other: no login is asked for, its web tools rank as its agent and the server say, and its cap and cost count what the key spends; what its earlier turns used on the login stays at zero. Later messages take a `model_key` with no `model_access`. Refused before anything is written: 422 with a field `code` of `model_access_invalid` (another `kind`, or not in its shape), `model_access_key_missing` (no `model_key`), `model_access_turn` (with `question_asked_at`, `trigger_firing`, or an `expect_mode` other than `follow_up`), `model_access_no_login` (the run is on no such login) or, at `model_key`, `model_access_key_model` (the server has no route that takes a key for the model, the model gateway refused the key, or it lists its models to the key and not this one; a list that can't be read refuses nothing); 409 `not_continuable` with `details.reason` `model_access_moved` for a second move; 503 `unavailable` (retryable) while a runner of an earlier build is there. Send an `Idempotency-Key`: a retry under it answers as the first did. The run's `model_payer` says which turns ran on which. Taken where `capabilities.features.model_login_move` is true.",
+      description: "One of two moves of a run on its host's model login. `host_login`: to a newer sign-in of the same connection (that form's own description). `model_key`: moves the run from the model login its host supplies (RunCreate `model_access`) to the `model_key` sent in the same message: the run goes on in the same conversation, with its files, and that key pays from this message's turn on. One direction, once (a `chatgpt` login's run may go back with `host_login`, and move again), and only when asked: a login that fails or a plan that is used up never moves a run. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. The run must wait for a message or be done: one whose turn has not ended is 412 `precondition_failed` with `details.reason` `mode_not_expected`, and one that failed or was cancelled is 409 `not_continuable`. It goes on on the same model (`chatgpt/<model-id>` as `openai/<model-id>`). From the move on it is a run on a key like any other: no login is asked for, its web tools rank as its agent and the server say, and its cap and cost count what the key spends; what its earlier turns used on the login stays at zero. Later messages take a `model_key` with no `model_access`. Refused before anything is written: 422 with a field `code` of `model_access_invalid` (another `kind`, or not in its shape), `model_access_key_missing` (no `model_key`), `model_access_turn` (with `question_asked_at`, `trigger_firing`, or an `expect_mode` other than `follow_up`), `model_access_no_login` (the run is on no such login) or, at `model_key`, `model_access_key_model` (the server has no route that takes a key for the model, the model gateway refused the key, or it lists its models to the key and not this one; a list that can't be read refuses nothing); 409 `not_continuable` with `details.reason` `model_access_moved` for a second move of a `claude` login's run; 503 `unavailable` (retryable) while a runner of an earlier build is there. Send an `Idempotency-Key`: a retry under it answers as the first did. The run's `model_payer` says which turns ran on which. Taken where `capabilities.features.model_login_move` is true.",
       "x-agentrun-serve": "modelloginmove/1",
     },
     mcp_auth: { ...MCP_RUN_AUTH, description: `${MCP_RUN_AUTH.description as string} Replaces the run's handed credentials in the message's own write (a follow-up that opens an ended run again hands its turn's), so the turn the message starts calls with them. An empty object (\`{}\`) leaves the run with none of them from its next claim on; a message without the field keeps what the run holds (\`capabilities.features.empty_run_secrets\`). A run handed none calls a per_run server's tools refused, nothing sent.` },
@@ -5938,11 +5999,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       type: "object", additionalProperties: false, required: ["kind", "provider", "connection_id", "generation"],
       properties: {
         kind: { type: "string", enum: ["host_login"] },
-        provider: { type: "string", enum: ["claude"] },
-        connection_id: { type: "string", pattern: "^[A-Za-z0-9._:-]{1,128}$", description: "The host's own id for its connection to a person's Claude plan, opaque to the server." },
+        provider: { type: "string", enum: ["claude", "chatgpt"], description: "Whose login it is. `claude`: a person's Claude plan, for a claude-agent run on Anthropic's own Claude model. `chatgpt`: a person's ChatGPT plan, for a codex run on one of the plan's models (`chatgpt/<model-id>`). A server takes those in `capabilities.features.model_login_providers`." },
+        connection_id: { type: "string", pattern: "^[A-Za-z0-9._:-]{1,128}$", description: "The host's own id for its connection to a person's plan, opaque to the server." },
         generation: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "The generation the host holds the connection at." },
       },
-      description: "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. The run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`); and so it is while the network of its Claude CLI can't be held as `AGENTRUN_LOGIN_EGRESS` asks (`details.reason` `model_login_egress`). A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than claude-agent), `model_access_model` (a model other than Anthropic's own Claude), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or where it can't hold that network (code `model_login_egress`), or (failure cause `harness_signin`) where it has no way to fetch the login from its host: such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
+      description: "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. On `claude` the run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. On `chatgpt` its agent names a ChatGPT plan's model (`chatgpt/<model-id>`), and every request goes to OpenAI on the login: never to the model gateway, on a key, or on this server's own ChatGPT sign-in, which the run does not need. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key or (`chatgpt`) could not run it, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`); and so it is while the network of the login's CLI (Claude Code, or Codex on `chatgpt`) can't be held as `AGENTRUN_LOGIN_EGRESS` asks (`details.reason` `model_login_egress`). A `chatgpt` run already started waits the same way: while a runner that can't run it is there, a message to it, a raise of its cap, an approval's answer and an attach that wakes it are 503 `unavailable` (retryable) and write nothing, and a tool setting that would answer its waiting call leaves it waiting; a stop or a cancel is always taken. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than the login's: claude-agent for `claude`, codex for `chatgpt`), `model_access_model` (a model other than the login's: Anthropic's own Claude, or `chatgpt/<model-id>`), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or where it can't hold that network (code `model_login_egress`), or (failure cause `harness_signin`) where it has no way to fetch the login from its host: such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
       "x-agentrun-serve": "modellogin/1",
     },
     cap_pricing: { enum: ["expected"], description: "How the run's cap prices its model requests. `expected`: the input a request's provider is expected to read from its cache (the session's last billed request on the same model, which the request carries whole, answered under 4 minutes before) is priced at the model's cache-read rate, and only the rest uncached, so the run's last steps fit what they will cost and it stops for its cap only when what is left is less than one more step at that price. A request whose cache is missed costs more than it was admitted at, so the run's booked spend can pass `max_cost_usd` by what the steps in flight at the cap missed; its host bills no more than the cap and absorbs the rest. A model request that finds the run's booked spend past its cap is refused for room and parks the run for a raise (`spend_cap_reached`, `pending.kind` budget), as any request the cap refuses for room, and a turn that ended with its answer past the cap ends as it ended. Applies to an agent's run (pi and the CLI harnesses); a workflow's steps keep the worst case. Absent: every model request is priced at its worst case, its whole input uncached, and no run books past its cap, as before. Served on the run read. A server whose `capabilities.budgets.cap_pricing` is not true refuses the field (422).", "x-agentrun-serve": "cappricing/1" },
@@ -6070,6 +6131,12 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
           message_id: { type: "string", description: "The message that moved the run: the first one a key paid for." },
           at: { type: "string", format: "date-time" },
         }), description: "Set once a message moved the run to a model key (MessageCreate `model_access`); absent while it is on the login." },
+        moves: { type: "array", items: closed({
+          to: { type: "string", enum: ["model_key", HOST_LOGIN] },
+          after_turn: { type: "string", description: "The last turn before the move: it ran on the payer the run left." },
+          message_id: { type: "string", description: "The message that moved the run: the first one the new payer paid for." },
+          at: { type: "string", format: "date-time" },
+        }), description: "On a run on a `chatgpt` login that has moved: each move, oldest first. Absent for a `claude` login's run, which moves once (`moved`)." },
       }),
       description: "On the run read alone, never a list's: which payer each turn of a run started on its host's model login (RunCreate `model_access`) ran on. The usage lines of the login's turns have `billing` `plan` and `usd` 0. Absent for a run started on a key.",
       "x-agentrun-serve": "modelloginmove/1",
@@ -6142,13 +6209,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     recordings: {
       type: "array",
-      items: closed({
-        path: { type: "string", description: "Where it is read: `GET /runs/{run_id}/files/{path}` with this path (`recordings/<computer>.mp4`), `video/mp4`, its byte ranges answered; `?download=1` for an attachment." },
-        computer: { type: "string", description: "The computer it recorded: its id, as the file is named. A computer's later files (a resumed run's, a phone's frames that changed format) are `<computer>-2.mp4` and on." },
-        seconds: { type: "number", minimum: 0, description: "How long it plays, to a tenth of a second, as far as it is written." },
-        bytes: { type: "integer", minimum: 0, description: "Its size now." },
-        finished: { type: "boolean", description: "false while it is still being written: it plays up to its last whole fragment. true once its recording stopped, and for every file once the run has ended and the file has stopped changing (a few seconds after the end)." },
-      }, "One video of a computer's screen during the run (H.264 in fragmented MP4)."),
+      items: RUN_RECORDING,
       description: "On the run read (and an archive's or unarchive's answer) alone, never in a list: the videos of the run's screen, where its agent's computer says `record: true` (a desktop, a phone or a browser, whose every session is a computer of its own), each computer's files in the order they were recorded; empty when nothing was recorded, and for a run whose words are withheld. Read from the files on the server's machine, where a runner beside it records, and on an Archil server (Mode 2) from the run's disk, where its runner puts each file once it is finished: a server apart from its runner lists a file once its recording has stopped. The video shows everything on the screen: see the agent's `computer.record`.",
       "x-agentrun-serve": "runvideo/1",
     },
@@ -6204,6 +6265,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     example: { description: "A value the field accepts, said in `message` too: the operation's documented request body's value there, else the schema's example, const or option, else one made from its type; each is suggested only once the route's own check of the body takes it in place (else the schema, for a value the document gives), so this server never suggests a value it refuses. Absent when there is none. For a field the body does not keep that an object inside it does, the body with the field where it belongs, as `fix` shows it: `{\"definition\": {\"name\": \"Due diligence\"}}`.", "x-agentrun-serve": "explain/1" },
   },
   RunSummary: {
+    agent_name: { type: "string", description: "The name of the run's agent, an archived one's too. Absent on an earlier server, and where the run is another workspace's than its agent.", "x-agentrun-serve": "runagentname/1" },
     idle_paused: IDLE_PAUSED,
     wake: RUN_WAKE,
     wake_missed: RUN_WAKE_MISSED,
@@ -6410,6 +6472,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       type: "object", additionalProperties: true,
       description: `On a \`tool_use\` row of a timeline read with \`calls=whole\` alone: the call's arguments as the agent sent them, each string through the run's redaction (a value this server holds, or text shaped like a key, reads \`[redacted]\`). Its names, values and brackets together are cut at ${CALL_RESULT_CHARS} characters, the bound \`tool_result_text\` has, in order, each name and value at least one character and each array or object its two brackets: the name or string that reaches it is cut there, a number, boolean or null that would pass it shows as \`...\`, an array or object then ends with one \`...\` (an item, or a \`...\` name), and a value past it shows as \`...\`. Its URLs keep their query values, as an approval's arguments do. Absent when the call's arguments are withheld whole, as they are when a held value is split across two of their strings, or across a property name and its value (the row's \`tool_input_preview\` then reads \`[redacted]\`), and absent otherwise.`,
       "x-agentrun-serve": "callswhole/1",
+    },
+    tool_result_cut: {
+      ...closed({ kept: { type: "integer", minimum: 0 }, whole: { type: "integer", minimum: 1 } }),
+      description: "Only on a tool_result row when AgentRun shortened the result for the model. Counts original characters kept (zero if refused as too long) and the whole length before shortening. Excludes any shortening by external programs.",
+      "x-agentrun-serve": "toolresultcut/1",
     },
     tool_result_text: {
       type: ["string", "null"],
@@ -6838,7 +6905,8 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     github_operator: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `github: \"operator\"` (RunCreate `github`): the launch hook's host can give the run a GitHub installation token. Runner policy determines whether commands receive it. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`). False or absent elsewhere, where the field is refused (422).", "x-agentrun-serve": "githuboperator/1" },
     model_login: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `model_access` from a server token (RunCreate `model_access`): the run's model requests go on a model login its host supplies. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`) whose runs are each a user of their own (`run_isolation` `uid`), while every runner here is of a build that knows the field and none leaves the network of a login's CLI less held than `AGENTRUN_LOGIN_EGRESS` asks. On a server with no runner of its own (`--no-runner`) its live runners say how they keep runs apart; while none is there it is true, and the run queues for a runner, which checks again at its claim. False or absent elsewhere, where the field is refused (422, or 503 while a runner of an earlier build, one that has not said how it keeps runs apart, or one that does not hold that network, is there).", "x-agentrun-serve": "modellogin/1" },
     model_login_move: { type: "boolean", description: "Whether POST /runs/{run_id}/messages takes `model_access` `{\"kind\": \"model_key\"}` from a server token, which moves a run from its host's model login to the message's `model_key` (MessageCreate `model_access`). True where `model_login` is, and also while that is false only because the network of a login's CLI is not held: a run on a key needs no such network. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "modelloginmove/1" },
-    model_login_generation: { type: "boolean", description: "Whether POST /runs/{run_id}/messages takes the run's own `model_access` with a higher `generation` from a server token, which moves a run to a newer sign-in of the connection it is on (MessageCreate `model_access`). True where `model_login` is; absent on an earlier server, which refuses it (422).", "x-agentrun-serve": "modellogingeneration/1" },
+    model_login_generation: { type: "boolean", description: "Whether POST /runs/{run_id}/messages takes the run's own `model_access` with a higher `generation` from a server token, which moves a run to a newer sign-in of the connection it is on, and a `chatgpt` login's run on a model key back to its login (MessageCreate `model_access`). True where `model_login` is; for a `chatgpt` run, `model_login_providers` must list it too; absent on an earlier server, which refuses it (422).", "x-agentrun-serve": "modellogingeneration/1" },
+    model_login_providers: { type: "array", items: { type: "string", enum: ["claude", "chatgpt"] }, description: `The \`provider\` values \`model_access\` takes here (RunCreate \`model_access\`): \`claude\`, a Claude plan on claude-agent, and \`chatgpt\`, a ChatGPT plan on codex. Empty while \`model_login\` is false. The runner that claims a run reads the login, not the server: \`chatgpt\` is listed only while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs a release of ${CHATGPT_LOGIN_FLOOR} or later or a canary of this server's own build, or while none is, and only while none of them leaves Codex's network less held than \`AGENTRUN_LOGIN_EGRESS\` asks. Where it is not listed, a start with it is 503 \`unavailable\`, nothing written. Absent on an earlier server, which takes \`claude\` alone where \`model_login\` is true.`, "x-agentrun-serve": "modellogin/1" },
     model_login_store: { type: "boolean", description: "Whether a host keeps a sealed model login per connection on the workspace's own disk, with a server token: PUT, GET and DELETE /workspace/disk/model-logins/{connection_id}. True only while this server keeps workspace disks (Archil on); whether this workspace's disk is made is GET /workspace/disk's to say. Apart from `model_login`, which says a run may use a login. Absent on an earlier server, which has no such route (404).", "x-agentrun-serve": "modelloginstore/1" },
     operator_system: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take operator_system from a server token. The runner that claims the run applies the instructions. True when every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${OPERATOR_SYSTEM_FLOOR} or later or a canary of this server's own build, or when none is present. While an earlier runner is present, a start with operator_system returns 503 unavailable and writes nothing. Earlier servers omit this feature and refuse the field (422).`, "x-agentrun-serve": "operatorsystem/1" },
     egress_open: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `egress: \"open\"` from a server token (RunCreate `egress`) and it opens anything here: true only where this server's list (AGENTRUN_BOX_ALLOW) is not `none` and a computer provider set up here, with no run refused it (`runs_refused`), makes an open network through its egress proxy for a computer the list would not leave open already: a sandbox under any list, a desktop or Local Chrome only under a list the operator set. Where it is false a start that sends it is still taken, and its computer keeps the list or no network. A runner from before it ignores the field and holds the run to the list, which reaches less. Earlier servers omit this feature and refuse the field (422).", "x-agentrun-serve": "runegress/1" },
@@ -6979,6 +7047,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   "Features/runs": {
     pause_workflow_runs: { type: "boolean", description: "POST /runs/{run_id}/pause and /resume hold and release a workflow run.", "x-agentrun-serve": "pause/1" },
     graph: { type: "boolean", description: "GET /runs/{run_id}/graph draws a workflow run, live.", "x-agentrun-serve": "pause/1" },
+    recordings: { type: "boolean", description: "GET /runs/{run_id}/recordings reads a run's computer, by kind, and its recordings alone.", "x-agentrun-serve": "runrecordings/1" },
     list: { type: "boolean", description: "`GET /runs`.", "x-agentrun-serve": "serve/1" },
     kinds: { type: "array", items: { enum: ["agentic", "workflow"] }, description: "The kinds of run this server starts.", "x-agentrun-serve": "serve/1" },
   },

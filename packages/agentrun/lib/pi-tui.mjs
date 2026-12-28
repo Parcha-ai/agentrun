@@ -366,7 +366,13 @@ export class PiScreen {
     this.ui.requestRender();
   }
 
+  /** Why a message sent by POST did not go in, or is not known to have. */
+  notSent(said, kind = "error") { this.say(said, kind), (this.saidOf = inertPlain(String(said))); }
+
   get asleep() { return this.park !== undefined; }
+  /** A message is kept for the server's wait, said in `line`, until it is sent once more (no `line`). `lost`: an earlier
+   *  send of it got no answer, so the run may have it. */
+  keep(line, lost) { this.kept = line === undefined ? undefined : lost ? "unsure" : "unsent"; if (line) this.say(line, "warning"); }
   restore(text) { if (text) this.editor.setText([text, this.editor.getText()].filter(Boolean).join("\n")), this.ui.requestRender(); }
 
   /** What a POST sends. The words of a message whose answer was lost go again as they went, under its key, so they are
@@ -374,6 +380,8 @@ export class PiScreen {
   outgoing(raw, { mode, id, at } = {}) {
     const text = raw.trim();
     const { key, asked, had } = this.lost?.text === text ? this.lost : { asked: at, had: this.attached ? this.mine.get(text) ?? 0 : Infinity };
+    // What was said of the last one is over: it is not said again under the next history.
+    this.held = this.held.filter((line) => line !== this.saidOf);
     this.lost = undefined;
     this.sending = text;
     return { text, raw, key, asked, had, park: mode, id, at };
@@ -386,17 +394,17 @@ export class PiScreen {
     if (this.sending === send.text) this.sending = undefined;
     if (!why) return;
     this.restore(raw);
-    this.say(why.say, "error");
-    if (why.lost) this.lost = { ...send, said: why.say };
+    this.notSent(why.say);
+    if (why.lost) this.lost = send;
     this.seen();
   }
 
   /** The lost message is drawn, once more than before it was sent: its words leave the editor, and are new from here on. */
   seen() {
     if (!this.lost || (this.mine.get(this.lost.text) ?? 0) <= this.lost.had) return;
-    const { text, said } = this.lost;
+    const { text } = this.lost;
     this.lost = undefined;
-    this.held = this.held.filter((line) => line !== said);
+    this.held = this.held.filter((line) => line !== this.saidOf);
     if (this.queued?.text.trim() === text) this.queued = undefined;
     if (this.editor.getText().trim() === text) this.editor.setText("");
     this.say("agentrun: the run has your message.");
@@ -478,6 +486,7 @@ export class PiScreen {
     if (asked.local === "quit") return this.quit("quit");
     if (asked.local === "help") return this.say(HELP);
     if (asked.refused) return this.say(asked.refused, "warning");
+    if (this.kept) return this.editor.setText(text), this.say("agentrun: your message before this one goes in first", "warning");
     // Before the first attach or while reconnecting: one line waits and goes in once the history is drawn.
     if (!this.synced && !this.queued && !this.blocked && !this.sending) {
       this.queued = { text, followUp };
@@ -700,6 +709,7 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
   pausing?.({
     asleep: () => screen.asleep,
     told: (line) => screen.say(line, "error"),
+    keeping: (line, lost) => screen.keep(line, lost),
     looking: () => {
       const at = turn;
       return (answer) => {
@@ -758,8 +768,8 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
       if (!ws || ws.park || parked) {
         ws?.close?.(1000);
         if (ws?.restore) screen.restore(ws.restore);
-        if (ws?.say) screen.say(ws.say, ws.kind ?? "error");
-        if (ws?.lost) screen.lost = { ...asked, said: ws.say };
+        if (ws?.say) screen.notSent(ws.say, ws.kind);
+        if (ws?.lost) screen.lost = asked;
         // A read parked it while a connection came: its park stands.
         if (ws?.park || !parked) pause(ws?.park ?? "paused", ws ?? {});
         continue;
@@ -806,5 +816,5 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
   for (const [signal, onSignal] of signals) process.off(signal, onSignal);
   socket?.close(1000);
   await screen.stop();
-  return { ...result, ...(result.left && screen.park ? (screen.park.mode === "paused" ? { paused: true } : { parked: screen.park.mode }) : {}), ...(screen.queued ? { unsent: true } : {}), ...(screen.sending ? { unsure: true } : {}) };
+  return { ...result, ...(result.left && screen.park ? (screen.park.mode === "paused" ? { paused: true } : { parked: screen.park.mode }) : {}), ...(screen.queued || screen.kept === "unsent" ? { unsent: true } : {}), ...(screen.kept === "unsure" || (screen.sending && !screen.kept) ? { unsure: true } : {}) };
 }

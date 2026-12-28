@@ -278,7 +278,9 @@ test("a pi runner lost after the model's read is on the record, before the model
 test("a pi result cut for the model's window keeps no record of the ends it read", async () => {
   const result = { output: [{ type: "text", text: "Background process 1 exited with code 1. ".repeat(100) }], details: { backgroundEndsRead: ["1@5"], other: 1 } };
   const cut = await boundPiResult(result, 2_000);
-  assert.deepEqual(cut.details, { other: 1 });
+  const kept = cut.output[0].text.indexOf("\n[kept ");
+  assert.ok(kept > 0);
+  assert.deepEqual(cut.details, { other: 1, agentrunResultCut: { kept, whole: result.output[0].text.length } });
   assert.equal(await boundPiResult(result, undefined), undefined, "a whole result stands as it is, with its record");
 });
 

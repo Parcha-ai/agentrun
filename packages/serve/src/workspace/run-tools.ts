@@ -62,6 +62,7 @@ import { type Card, createSurface } from "@parcha/agentrun-computer/surface";
 import type { AttachableComputer, AttachCaller, Behind, MountCheck, Processes, ReadBackOptions } from "./attach.js";
 import { claimCutClient } from "../computer-calls.js";
 import { portOf, type ShellPolicy } from "./computer-ports.js";
+import { within } from "./computer-reconnect.js";
 import { withoutRunToken } from "../onepassword/run-token.js";
 import type { CommandEnv } from "../runner/operator-github.js";
 import { answerText, type PiAnswer, piExecutor, type PiExecutor } from "./executors.js";
@@ -75,7 +76,7 @@ import { type ClaimBrowser, grepOn, noPrograms, type ShellPlace, shellPlaceOf } 
 import { readingSkills } from "./revision-skills.js";
 import type { SkillTexts } from "../skills.js";
 import { type StepMarks, stepEpoch, stepNow } from "../step-marks.js";
-import { type Workspace, WorkspaceError } from "./workspace.js";
+import { abortError, type Workspace, WorkspaceError } from "./workspace.js";
 
 /**
  * The run's computer, as runTools takes it, by its kind:
@@ -304,7 +305,14 @@ async function lazyAttached(workspace: Workspace, mountedNow: () => { readonly m
       // Even attached, grep goes to the underlying folder (attach.ts). A search never needs to start the sandbox.
       grep: (pattern, options) => workspace.grep(pattern, options),
       remove: async (path, options) => (await at()).remove(path, options),
-      exec: async (argv, options) => (await at()).exec(argv, options),
+      // A stopped command leaves a lazy start behind rather than waiting out the create; the start itself goes on for
+      // any later call, and `within`'s race handles its rejection if it later fails.
+      exec: async (argv, options) => {
+        if (options?.signal?.aborted) throw abortError(options.signal);
+        const ready = await within(at(), [options?.signal]);
+        if (ready === undefined || options?.signal?.aborted) throw abortError(options?.signal);
+        return ready.exec(argv, options);
+      },
       process: processes,
       mountSpec: () => workspace.mountSpec(),
       attach: (computer, check) => workspace.attach(computer, check),
@@ -627,7 +635,7 @@ export function bindTools(run: RunHands, registry: RunRegistry, names: readonly 
         options.results?.set(callId, answer);
         // A computer tool's value beside its words: what a script's nested call reads (Codex's code mode), and an MCP
         // client's structuredContent.
-        return { ...answer, ...(!isError && given.endsRead?.length ? { endsRead: given.endsRead } : {}), ...(given.images?.length ? { images: given.images } : {}), ...(given.structured !== undefined && !isError ? { structured: given.structured } : {}) };
+        return { ...answer, ...(!isError && given.endsRead?.length ? { endsRead: given.endsRead } : {}), ...(given.images?.length ? { images: given.images } : {}), ...(given.structured !== undefined && !isError ? { structured: given.structured } : {}), ...(given.hunks && !isError ? { hunks: given.hunks } : {}) };
       },
     }];
   });

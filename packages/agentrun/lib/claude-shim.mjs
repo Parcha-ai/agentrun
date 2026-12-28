@@ -10,14 +10,15 @@
 //
 // `agentrun claude` (claude.mjs) starts the run, opens the socket and launches the TUI with claudeLaunch's env and args.
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, timingSafeEqual } from "node:crypto";
-import { constants, copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttp } from "node:http";
 import { createServer as createHttps } from "node:https";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { createSecureContext } from "node:tls";
 import { printable } from "./follow.mjs";
 import { PAUSED_WORDS, RUN_PAUSED, silentMsOf } from "./pane.mjs";
+import { TEXT_ONLY } from "./run-line.mjs";
 
 /** The domains the TUI calls (api.anthropic.com, platform.claude.com, claude.ai and the like): the CA may sign for them
  *  and their subdomains only, and the proxy ends TLS for them only. */
@@ -162,10 +163,20 @@ const firstWords = (content) => {
 const blocksOf = (message, type) => (Array.isArray(message.message?.content) ? message.message.content.filter((block) => block?.type === type) : []);
 const toolOutput = (message) => blocksOf(message, "tool_result").length > 0;
 
+/** The `_meta` key under which a run sends an edit's hunks beside its result (@parcha/agentrun-harness-claude). */
+const EDIT_HUNKS = "agentrun/editHunks";
+const isHunk = (hunk) => isObject(hunk) && ["oldStart", "oldLines", "newStart", "newLines"].every((key) => Number.isSafeInteger(hunk[key])) && Array.isArray(hunk.lines) && hunk.lines.every((line) => typeof line === "string" && /^[ +-]/.test(line));
+/** A result's hunks, each whole, or undefined: none sent, or one that is no hunk (a line the server withheld). */
+const hunksOf = (result) => {
+  const hunks = result?._meta?.[EDIT_HUNKS];
+  return Array.isArray(hunks) && hunks.length > 0 && hunks.every(isHunk) ? hunks : undefined;
+};
+
 /** `message` as the TUI draws it. A host tool call (`mcp__hands__<tool>`) becomes its native call (NATIVE_TOOLS); one
  *  with no native tool becomes a line of text, `tool(key: value, ...)`, the one way the TUI shows it at all (its result
- *  then matches no call, and the TUI passes over it). `tools` remembers each native call's name by id: a Bash call's
- *  result gets Bash's own `tool_use_result` ({stdout, stderr, interrupted}), which the TUI's result line reads. */
+ *  then matches no call, and the TUI passes over it). `tools` remembers each native call by id: a Bash call's result
+ *  gets Bash's own `tool_use_result` ({stdout, stderr, interrupted}), which the TUI's result line reads, and an edit's
+ *  result that came with the run's hunks gets Edit's own, from which the TUI draws the changed lines. */
 export function shownAs(message, tools) {
   if (message.type === "assistant" && Array.isArray(message.message?.content)) {
     const content = message.message.content.map((block) => {
@@ -174,13 +185,21 @@ export function shownAs(message, tools) {
       const input = isObject(block.input) ? block.input : {};
       const native = Object.hasOwn(NATIVE_TOOLS, host[1]) ? NATIVE_TOOLS[host[1]] : undefined;
       if (!native) return { type: "text", text: `${host[1]}(${Object.entries(input).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join(", ").slice(0, 200)})` };
-      tools.set(block.id, native[0]);
-      return { ...block, name: native[0], input: native[1] ? native[1](input) : input };
+      const call = { ...block, name: native[0], input: native[1] ? native[1](input) : input };
+      tools.set(block.id, call);
+      return call;
     });
     return { ...message, message: { ...message.message, content } };
   }
   if (message.type === "user" && toolOutput(message)) {
-    const bash = message.message.content.find((block) => block?.type === "tool_result" && tools.get(block.tool_use_id) === "Bash");
+    const resultOf = (name) => message.message.content.find((block) => block?.type === "tool_result" && tools.get(block.tool_use_id)?.name === name);
+    const bash = resultOf("Bash");
+    const edit = resultOf("Edit");
+    const hunks = edit && !edit.is_error ? hunksOf(message.tool_use_result) : undefined;
+    if (hunks) {
+      const { input } = tools.get(edit.tool_use_id);
+      return { ...message, tool_use_result: { filePath: input.file_path, oldString: input.old_string, newString: input.new_string, originalFile: null, structuredPatch: hunks, userModified: false, replaceAll: false } };
+    }
     if (bash) return { ...message, tool_use_result: { stdout: bash.is_error ? "" : textOf(bash.content), stderr: bash.is_error ? textOf(bash.content) : "", interrupted: false } };
   }
   return message;
@@ -208,6 +227,8 @@ const LATE = Symbol("late");
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Said of a message the run may or may not have. */
 const LOST_WORDS = "agentrun: the connection to the run was lost before it answered; it may still have taken this message, so look for its reply before sending it again";
+/** Said of a message typed behind one that was kept for the server's wait and then given back. */
+const BEHIND_WORDS = "agentrun: your message was not sent: the one before it did not go in";
 /** The answers to a second sending that are no refusal: it goes again in a moment. */
 const BUSY = new Set(["idempotency_in_progress", "rate_limited"]);
 /** What the run puts above a new day's first message. */
@@ -218,6 +239,9 @@ const DAY_LINE = /^Today is [^\n]+ \([^()\n]+\)\.\n\n/;
 const LEFT_MS = 200;
 /** The largest request body read. */
 const MAX_BODY = 16 * 1024 * 1024;
+/** The largest event sent to the run: its connection takes 1 MiB in one frame (the computer protocol's MAX_LINE_BYTES;
+ *  over it the server closes with 1009), less room for the `{event, ack, again}` around it. */
+const MAX_EVENT = 1024 * 1024 - 1024;
 /** Between the header's two names: sent together, the TUI draws neither change. */
 const RENAME_MS = 50;
 
@@ -239,7 +263,8 @@ const RENAME_MS = 50;
  * only where the run was paused before it. `post(text, key, was)` sends the run a message without a session, as the answer
  * to the question `was` (`state`'s answer) names, or to go on after its end: `{ id }`, `{ moved: true }` when the run
  * no longer waits on that question, or `{ refused }` in words, with `unsure` when no answer came and the run may have the
- * message. The same key twice is one message.
+ * message (`words`: what the server did say), or with pane.mjs notYet's fields when it is refused for now: with `ms`, the
+ * message is kept that long and sent once more. The same key twice is one message.
  */
 export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, folderMs = 1_000, firstMs = 60_000, holdMs = 20_000, silentMs = silentMsOf(), awayMs = 2_000, state = async () => ({}), post }) {
   const sessionId = sessionIdOf(runId);
@@ -275,6 +300,9 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // What the run was last read as while it has no session (`state`), with what was said of it; undefined while it has one.
   let away;
   let answered; // the question answered here, by its id: a read from before the answer names it once more
+  let keeping; // while a message is kept for the server's wait: resolves once it went in or was given back
+  let doubted; // a kept message's first words, when an earlier send of it got no answer: the run may have it
+  let givenBack = 0; // `typings` when a kept message was last given back: what was typed up to then does not go in
   let unsure; // the last message `post` got no answer for: the same words typed again go under its key, so they are one message
   // Said here with no session: the run's own copy comes in the next history under another uuid, on a new day with a line
   // that names the day above it (DAY_LINE), and is not shown again.
@@ -378,7 +406,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       lost = undefined;
       if (typeof frame.error === "string") return started ? note(frame.error) : settleFirst.reject(new Error(frame.error));
       takesAgain = frame.again === true;
-      if (frame.truncated === true) note("agentrun: only the latest part of this run's conversation is shown");
+      // A later history cut at its start is whole here when it begins within what was served: only a gap is said.
+      if (frame.truncated === true && !frame.history.some((message) => uuids.has(message?.uuid))) note(started ? "agentrun: more was said while this terminal was away than it can show: here is the latest part" : "agentrun: only the latest part of this run's conversation is shown");
       // The TUI keeps a person's message back until an answer names it, or its turn ends: one answered while the line was
       // cut, typed here or not, would be drawn under that answer.
       let taken = [];
@@ -550,9 +579,33 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (payload.type === "control_response") return void sendFrame({ event: payload });
     if (payload.type !== "user") return undefined;
     if (CLEARS.test(textOf(payload.message?.content).trim())) return CLEAR_REFUSAL;
+    // Before anything wakes or reaches the run.
+    if (Array.isArray(payload.message?.content) && payload.message.content.some((block) => block?.type !== "text")) return TEXT_ONLY;
+    if (Buffer.byteLength(JSON.stringify(payload)) > MAX_EVENT) return "agentrun: too large to send";
     const mine = (typings += 1);
-    if (away?.words) return sayAway(payload);
     const by = Date.now() + holdMs;
+    return keeping ? answeredBy(behind(payload, mine, by), by) : turn(payload, mine, by);
+  };
+  // A turn typed while a message is kept goes in after it, or not at all.
+  const behind = async (payload, mine, by) => {
+    held.set(payload, firstWords(payload.message?.content));
+    await keeping;
+    if (shut) return "agentrun: closed";
+    held.delete(payload);
+    return mine <= givenBack ? BEHIND_WORDS : turn(payload, mine, by);
+  };
+  // What the TUI waits for: `handed`'s words, or, past `by`, nothing: the turn is answered, and a refusal is said then.
+  const answeredBy = async (handed, by, late) => {
+    let timer;
+    const answer = await Promise.race([handed, new Promise((resolve) => (timer = setTimeout(resolve, Math.max(0, by - Date.now()), LATE)))]);
+    clearTimeout(timer);
+    if (answer !== LATE) return answer;
+    late?.();
+    void handed.then((refusal) => refusal && !shut && (note(refusal), idle()));
+    return undefined;
+  };
+  const turn = async (payload, mine, by) => {
+    if (away?.words) return answeredBy(sayAway(payload), by);
     const now = !live.length && !paused && socket?.readyState === 1;
     const sent = now ? await hand(payload) : undefined;
     if (now && !sent?.lost) return sent;
@@ -561,13 +614,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     // a refusal is said as a notice, with the TUI's wait for a reply ended.
     const handed = goesIn(payload, mine, now);
     if (paused) wake?.(true);
-    let timer;
-    const answer = await Promise.race([handed, new Promise((resolve) => (timer = setTimeout(resolve, Math.max(0, by - Date.now()), LATE)))]);
-    clearTimeout(timer);
-    if (answer !== LATE) return answer;
-    if (held.has(payload)) note(`agentrun: the run is still ${paused ? "waking" : "out of reach"}: your message goes in as soon as it is back. Keep this terminal open until then.`);
-    void handed.then((refusal) => refusal && !shut && (note(refusal), idle()));
-    return undefined;
+    return answeredBy(handed, by, () => held.has(payload) && !keeping && note(`agentrun: the run is still ${paused ? "waking" : "out of reach"}: your message goes in as soon as it is back. Keep this terminal open until then.`));
   };
   // A turn that waits until the run is back, or is read as ended, asking or at its cap. `again`: it was sent and a closing
   // connection took the answer, so it goes once more under its id, and only if nothing was typed since `mine`.
@@ -582,9 +629,11 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         do await new Promise((resolve) => live.push(resolve));
         while (!shut && !paused && away && !away.words);
       }
+      if (keeping) await keeping;
       if (shut) return "agentrun: closed";
       held.delete(payload);
       if (again && (paused || away || !takesAgain || typings !== mine)) return LOST_WORDS;
+      if (mine <= givenBack) return BEHIND_WORDS;
       if (paused) return `agentrun: the run ${atCap}`;
       if (away) return sayAway(payload, true);
       const answer = await hand(payload, again);
@@ -602,7 +651,6 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     // Meant for the terminal, never an answer or a message. While a session is up the run's own door says so.
     const [command] = /^\/(?:mcp|agents|compact(?: .+)?)$/.exec(text.trim()) ?? [];
     if (command) return `agentrun: ${command.split(" ")[0]} does nothing here. Nothing was sent`;
-    if (blocksOf(payload, "image").length) return "agentrun: your message was not sent: a picture can't go in now. Send the words alone";
     away = {};
     answered = was.id;
     // One whose answer was lost goes again under its key, to the same question or end alone.
@@ -610,9 +658,34 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     const key = again ? unsure.key : payload.uuid;
     // The server refuses an answer to a question the run is past, but takes a message after an end whatever the run does
     // by now, its next question's answer too. So the run is read once more first.
-    const now = was.at ? was : await state().catch(() => ({}));
-    const { id, refused, moved, unsure: lostAnswer } = now.id === was.id && now.ended === was.ended ? await post(text, key, was) : { moved: true };
-    if (!moved) unsure = lostAnswer ? { text, key, to: was.id } : undefined;
+    const send = async () => {
+      const now = was.at ? was : await state().catch(() => ({}));
+      return now.id === was.id && now.ended === was.ended ? post(text, key, was) : { moved: true };
+    };
+    let sent = await send();
+    let settle;
+    // Not yet: kept for the wait the server names, then sent once more.
+    if (sent.ms) {
+      keeping = new Promise((resolve) => (settle = resolve));
+      doubted = again ? firstWords(payload.message?.content) : undefined;
+      held.set(payload, again ? undefined : firstWords(payload.message?.content));
+      away = { ended: was.ended };
+      note(`agentrun: ${sent.refused} ${sent.sentence}`);
+      await new Promise((resolve) => setTimeout(resolve, sent.ms).unref());
+      if (shut) return "agentrun: closed";
+      held.delete(payload);
+      doubted = undefined;
+      sent = await send();
+    }
+    const { id, moved, unsure: lostAnswer } = sent;
+    const refused = (settle && sent.words) || sent.refused;
+    if (settle) {
+      if (moved || refused) givenBack = typings;
+      keeping = undefined;
+      settle();
+    }
+    // One sent again keeps its key past a refusal for now (`about`), which says nothing of the first try.
+    if (!moved) unsure = lostAnswer || (again && sent.about) ? { text, key, to: was.id } : undefined;
     if (moved || refused) {
       // The question or the end stands as before, unless a session came meanwhile, or the run is past it: read again then.
       if (moved) wake?.(false);
@@ -812,7 +885,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const proxyUrl = new URL(`http://127.0.0.1:${port}`);
   proxyUrl.username = "agentrun";
   proxyUrl.password = secret;
-  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, get unsent() { return [...held.values()].filter((words) => words !== undefined); }, note };
+  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, get unsent() { return [...held.values()].filter((words) => words !== undefined); }, get unsure() { return doubted; }, note };
 }
 
 /** The TUI's dummy login: valid at the shim alone, which never checks it. In the env, not a credentials file: on macOS
@@ -854,8 +927,48 @@ function keepFiles(from, to) {
 /** The efforts the pinned CLI knows: its footer names the one in CLAUDE_CODE_EFFORT_LEVEL. */
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
+/** What the TUI keeps of the person's own Claude Code settings, each with its type: how it looks and how it types. None
+ *  runs a command or changes what the run is sent. `tui` is not one: drawn on the main screen, the TUI's sessions list
+ *  stays there after /exit. */
+const OWN_LOOK = {
+  theme: "string", editorMode: "string", viewMode: "string", timeFormat: "string", timeZone: "string", preferredNotifChannel: "string",
+  verbose: "boolean", axScreenReader: "boolean", prefersReducedMotion: "boolean", syntaxHighlightingDisabled: "boolean", showTurnDuration: "boolean",
+  spinnerTipsEnabled: "boolean", terminalProgressBarEnabled: "boolean", emojiCompletionEnabled: "boolean", autoScrollEnabled: "boolean", wheelScrollAccelerationEnabled: "boolean",
+};
+/** As OWN_LOOK, for what Claude Code reads from its .claude.json alone. */
+const OWN_STATE = { copyOnSelect: "boolean", copyFullResponse: "boolean", externalEditorContext: "boolean" };
+
+/** The person's own look (OWN_LOOK, OWN_STATE), key bindings and custom theme: `{ settings, state, files }`, `files` by
+ *  path in the config folder. A value of another type is left out, as Claude Code stops at a dialog for one, and so is a
+ *  file that is missing or doesn't parse. A theme neither file names is `auto`, the terminal's own light or dark. */
+function ownLook(env) {
+  const own = env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), ".claude");
+  const read = (path) => {
+    try {
+      const text = readFileSync(path, "utf8");
+      return { text, value: Object(JSON.parse(text)) };
+    } catch {
+      return { value: {} };
+    }
+  };
+  const pick = (from, types) => Object.fromEntries(Object.entries(types).filter(([key, type]) => typeof from[key] === type).map(([key]) => [key, from[key]]));
+  const state = read(env.CLAUDE_CONFIG_DIR ? join(own, ".claude.json") : `${own}.json`).value;
+  const user = read(join(own, "settings.json")).value;
+  // An older version kept some of OWN_LOOK in .claude.json: the settings file's goes first, as in Claude Code.
+  const settings = { theme: "auto", ...pick(state, OWN_LOOK), ...pick(user, OWN_LOOK) };
+  // One at a time, as in Claude Code: a remap to anything but <Esc> takes none of the others with it.
+  const remaps = user.vimInsertModeRemaps;
+  const supported = Object.entries(typeof remaps === "object" && remaps && !Array.isArray(remaps) ? remaps : {}).filter(([, to]) => to === "<Esc>");
+  if (supported.length) settings.vimInsertModeRemaps = Object.fromEntries(supported);
+  const theme = /^custom:([^/\\]+)$/.exec(settings.theme)?.[1];
+  const paths = ["keybindings.json", ...(theme ? [join("themes", `${theme}.json`)] : [])];
+  const files = Object.fromEntries(paths.map((path) => [path, read(join(own, path)).text]));
+  return { settings, state: pick(state, OWN_STATE), files };
+}
+
 /** How to launch the TUI on `shim`: `{ args, env, cwd, dir, keep(to), cleanup() }` (keep: keepFiles from its working folder). A throwaway folder (0700) with its config
- *  (onboarding done, its empty working folder trusted, so the person's own login, settings and hooks are never read), its
+ *  (onboarding done, its empty working folder trusted, the person's own look and keys (ownLook), never their login, hooks
+ *  or other settings), its
  *  data, state, cache and temporary files, and the shim's CA certificate, the dummy login, the proxy (every request goes through it), and the quiet list. Inherited
  *  ANTHROPIC_* and CLAUDE_* go. ANTHROPIC_MODEL is the run's model (the shim's), so the header is right as first drawn, in
  *  its 1M spelling: the TUI draws its header again only when the model's name changes, and the shim's init with the plain
@@ -869,12 +982,15 @@ export function claudeLaunch(shim, { env = process.env, effort } = {}) {
   const work = realpathSync(join(dir, "work"));
   // The account is PROFILE's: with a token from the env, `--cloud` reads its organization from here alone.
   const oauthAccount = { accountUuid: PROFILE.account.uuid, emailAddress: PROFILE.account.email, organizationUuid: PROFILE.organization.uuid, organizationName: PROFILE.organization.name };
-  const state = { hasCompletedOnboarding: true, theme: "dark", autoUpdates: false, hasSeenTasksHint: true, hasIdeOnboardingBeenShown: { vscode: true }, hasIdeAutoConnectDialogBeenShown: true, oauthAccount, projects: { [work]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true, allowedTools: [] } } };
+  const look = ownLook(env);
+  const state = { ...look.state, hasCompletedOnboarding: true, autoUpdates: false, hasSeenTasksHint: true, hasIdeOnboardingBeenShown: { vscode: true }, hasIdeAutoConnectDialogBeenShown: true, oauthAccount, projects: { [work]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true, allowedTools: [] } } };
   const own = { mode: 0o600, flag: "wx" };
   writeFileSync(join(config, ".claude.json"), JSON.stringify(state, null, 2), own);
   // Without this the TUI registers itself as this machine's claude-cli:// handler (a .desktop file and xdg-mime on Linux,
   // an app in ~/Applications on macOS, a registry key on Windows), taking it from the person's own Claude Code.
-  writeFileSync(join(config, "settings.json"), JSON.stringify({ disableDeepLinkRegistration: "disable", autoUpdates: false }, null, 2), own);
+  writeFileSync(join(config, "settings.json"), JSON.stringify({ ...look.settings, disableDeepLinkRegistration: "disable", autoUpdates: false }, null, 2), own);
+  mkdirSync(join(config, "themes"), { mode: 0o700 });
+  for (const [path, text] of Object.entries(look.files)) if (text !== undefined) writeFileSync(join(config, path), text, own);
   const caPath = join(dir, "ca.pem");
   writeFileSync(caPath, shim.caPem, own);
   const kept = Object.fromEntries(Object.entries(env).filter(([key]) => !STRIPPED.test(key)));

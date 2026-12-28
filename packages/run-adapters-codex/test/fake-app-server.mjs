@@ -58,7 +58,9 @@
  * answers an exec itself when its code-mode host is off or could not be started; a `{ "hang": true }` entry leaves the
  * exec unanswered, as a code-mode host gone quiet does, until `turn/interrupt`. An answer that ends
  * `response.incomplete` is a stream error retried after a backoff, as
- * Codex 0.164's is ("Incomplete response returned, reason: ...").
+ * Codex 0.164's is ("Incomplete response returned, reason: ..."), and one that
+ * ends `response.failed` ends the turn on a code Codex 0.180 never retries
+ * (`invalid_prompt`), in the error's words, and is retried on any other.
  *
  * For the sandbox tier's tests (docs/workspaces.md §11.4 A6) it also plays
  * the parts of Codex the harness relies on there:
@@ -296,6 +298,7 @@ async function modelTurn(turnId) {
     const execs = [];
     let completed = false;
     let incomplete;
+    let failed;
     // The answer's text, told as it comes (Codex's item/agentMessage/delta), its item started at the first piece.
     // The provider's own id for it, as Codex keeps it, or one of the stand-in's (`FAKE_CODEX_WORDS=own`).
     let itemId = `msg_${randomUUID().slice(0, 8)}`;
@@ -322,18 +325,24 @@ async function modelTurn(turnId) {
           text += event.delta ?? '';
           piece(event.delta ?? '', event.item_id);
         } else if (event.type === 'response.output_item.done' && event.item?.type === 'function_call') calls.push(event.item);
+        else if (event.type === 'response.output_item.done' && event.item?.type === 'reasoning') write('response_item', { type: 'reasoning', summary: event.item.summary ?? [], encrypted_content: event.item.encrypted_content });
         else if (event.type === 'response.output_item.done' && event.item?.type === 'custom_tool_call' && event.item.name === 'exec') execs.push(event.item);
         else if (event.type === 'response.completed') {
           completed = true;
           break read;
+        } else if (event.type === 'response.failed') {
+          const { code, message } = event.response?.error ?? {};
+          if (code === 'invalid_prompt') throw new Error(message ?? 'Invalid request.');
+          failed = message ?? 'response.failed event received';
+          break read;
         } else if (event.type === 'response.incomplete') incomplete = event.response?.incomplete_details?.reason ?? 'unknown';
       }
     }
-    if (incomplete) {
+    if (incomplete || failed !== undefined) {
       // As Codex 0.164 does: an incomplete response is a stream error ("Incomplete response returned, reason: ..."), retried
       // after a backoff up to its stream retries; a turn/interrupt meanwhile ends the turn there, interrupted. The answer's
       // item never completes: no line of it is written.
-      const message = `Incomplete response returned, reason: ${incomplete}`;
+      const message = failed ?? `Incomplete response returned, reason: ${incomplete}`;
       if (retries >= STREAM_RETRIES) throw new Error(message);
       retries++;
       notify('error', { threadId: thread.id, turnId, error: { message }, willRetry: true });
@@ -716,6 +725,11 @@ async function runTurn(turnId, clientId, text) {
   notify('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed', error: null, items: [] } });
 }
 
+function turnErrorMessage(err) {
+  const cause = err.cause?.code ?? err.cause?.message;
+  return cause == null ? err.message : `${err.message}: ${cause}`;
+}
+
 async function handle(m) {
   if (methodLog) appendFileSync(methodLog, `${m.method ?? 'response'}\n`);
   if (frameLog) appendFileSync(frameLog, `${JSON.stringify({ at: Date.now(), pid: process.pid, frame: m })}\n`);
@@ -803,12 +817,13 @@ async function handle(m) {
       reply({ turn: { id: turnId, status: 'inProgress', items: [] } });
       return void runTurn(turnId, p.clientUserMessageId, text).catch((err) => {
         // As Codex ends a turn on an error it won't retry (a 4xx from its provider): the error, then the turn, failed.
-        process.stderr.write(`turn failed: ${err.message}\n`);
-        notify('error', { threadId: thread.id, turnId, error: { message: err.message }, willRetry: false });
-        write('event_msg', { type: 'error', message: err.message });
+        const message = turnErrorMessage(err);
+        process.stderr.write(`turn failed: ${message}\n`);
+        notify('error', { threadId: thread.id, turnId, error: { message }, willRetry: false });
+        write('event_msg', { type: 'error', message });
         write('event_msg', { type: 'task_complete', turn_id: turnId, last_agent_message: null });
         active = undefined;
-        notify('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'failed', error: { message: err.message }, items: [] } });
+        notify('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'failed', error: { message }, items: [] } });
       });
     }
     case 'turn/steer': {

@@ -831,7 +831,7 @@ test("connect unlocks the phone, pushes phoned to it, starts it over exec: and a
 	const started = new RegExp(`^host:transport-id:1 exec:s=\\$\\(cat /proc/\\$\\$/stat\\); s=\\$\\{s##\\*"\\) "\\}; set -- \\$s; echo \\$\\$ \\$\\{20\\} >(${base}-[0-9a-f]{8}\\.pid); CLASSPATH=${REMOTE} exec app_process / ai\\.agentrun\\.phoned\\.android\\.Main 2>${base}\\.log$`).exec(calls[8]);
 	assert.ok(started, calls[8]);
 	assert.match(calls[8].slice("host:transport-id:1 ".length), PHONED_SERVICE);
-	assert.equal(calls[9], `host:transport-id:1 shell:cat ${started[1]} && rm -f ${started[1]}`);
+	assert.equal(calls[9], `host:transport-id:1 shell:head -c 64 ${started[1]} && rm -f ${started[1]}`);
 	assert.equal(fake.phone.text.size, 0, "and the pid file is gone from the phone");
 	assert.deepEqual(fake.adbCalls(), [
 		["-t", "1", "shell", "echo ph-ok"],
@@ -1455,7 +1455,7 @@ test("a phoned that ends while its start reads its pid back: no other phoned sta
 	let held = false;
 	const { provider, fake } = await setup({
 		onServer: (service, stage) => {
-			if (held || stage !== "before" || !/^shell:cat \S+\.pid /.test(service)) return undefined;
+			if (held || stage !== "before" || !/^shell:head -c 64 \S+\.pid /.test(service)) return undefined;
 			held = true;
 			return hold.promise;
 		},
@@ -1490,7 +1490,7 @@ test("a phoned whose pid cannot be read back is ended, and connect fails in word
 	const { provider, fake } = await setup({
 		onServer: (service, stage) => {
 			// The pid file is gone before it is read.
-			if (stage === "before" && /^shell:cat \S+\.pid /.test(service)) fake.phone.text.clear();
+			if (stage === "before" && /^shell:head -c 64 \S+\.pid /.test(service)) fake.phone.text.clear();
 		},
 	});
 	const refused = await provider.connect((await provider.create(SPEC, req())).value);

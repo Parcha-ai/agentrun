@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { Harness } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { armBackground, backgroundLost, backgroundWatched, createRegistry, lookBackground } from "@parcha/agentrun-kernel/kernel";
+import { armBackground, backgroundLost, backgroundWatched, createRegistry, lookBackground, stopBackground } from "@parcha/agentrun-kernel/kernel";
 import { acpAdapter } from "@parcha/agentrun-harness-acp";
 import { codexAdapter } from "@parcha/agentrun-harness-codex";
 import { WebSocket } from "ws";
@@ -133,6 +133,7 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
           io.onEvent({ type: "message_taken", ids: unread.map(({ id }) => id) });
           await answer("Answer.");
         },
+        async settleOpenTurn() { phase = "idle"; },
         async interrupt() {}, async close() {},
       };
     },
@@ -968,6 +969,29 @@ test("the terminal's list of background commands: sent at the pass's start (empt
   assert.deepEqual(run.lists[3], []);
   await quiet();
   assert.equal(run.lists.length, 4, "sent on a change only");
+  await run.release();
+});
+
+test("a person's stop of one command is one turn that says so, and the terminal's list then holds only the other; one that had just ended by itself is told as that", { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  const run = await scenario(t, { box });
+  await until(() => run.sends.length === 1, "the job's turn");
+  for (const command of ["bash a.sh", "bash b.sh", "bash c.sh"]) await call(box, "bash_background", { command });
+  await until(() => run.lists.at(-1)?.length === 3, "the three listed");
+  box.hands.processes.signal = async (handle) => (Object.assign(box.procs.find((one) => one.handle === handle), { running: false, signal: "TERM", endedAt: Date.now() }), {});
+  await stopBackground(box.hands, "1");
+  await until(() => run.sends.length === 2, "the turn for the stop");
+  assert.match(run.sends[1].text, /^Background process 1 ended: stopped by the person at the terminal\.\nCommand: bash a\.sh\./);
+  await until(() => run.lists.at(-1).length === 2, "the list without it");
+  // The command exits as the stop's signal reaches the box.
+  box.hands.processes.signal = async () => (box.end("2", 4), {});
+  await assert.rejects(stopBackground(box.hands, "2"), { message: "agentrun: that background command had ended already" });
+  await until(() => run.sends.length === 3, "the turn for its own end");
+  assert.match(run.sends[2].text, /^Background process 2 ended: exited with code 4\./);
+  await quiet();
+  assert.equal(run.sends.length, 3, "each told once");
+  assert.equal((await run.told()).length, 2);
+  assert.deepEqual(run.lists.at(-1).map((one) => one.task_id), ["3"]);
   await run.release();
 });
 
