@@ -2865,6 +2865,10 @@ export interface Store {
    *  `after` names a command of its kind that is no longer the run's newest. */
   command(runId: string, command: { kind: string; body?: unknown }, options?: CommandWrite): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   fenceMessage(runId: string, key: MutationKey): Promise<MutationResult | undefined>;
+  /** Closes the run to messages that never open it again, under its claim, from its last turn to its end: `command` answers
+   *  one with RunFinal from here on, so none is taken and then refused by the end. False, nothing written, when one waits
+   *  already: the loop takes it first. `now`: closed whatever waits (the end is being written). Fenced on a lost claim. */
+  closeToMessages(claim: Pick<Claim, "runId" | "epoch">, options?: { readonly now?: true }): Promise<boolean>;
   mutationReceipt(key: MutationKey): Promise<MutationResult | undefined>;
   /** The run's commands with an id above `after`, in id order. */
   commands(runId: string, after: number): Promise<Command[]>;

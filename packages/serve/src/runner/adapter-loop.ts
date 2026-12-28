@@ -96,6 +96,9 @@ const pausedSinceRaise = (entries: readonly { readonly kind: string; readonly da
 
 /** A learned workflow's handback is the server's message to the agent, never the person's. */
 const HANDED_BACK_ORIGIN: MessageOrigin = { kind: "server", reason: "handed_back" };
+/** How often a run's end asks for a waiting message before it goes on without it. */
+const CLOSE_TRIES = 3;
+
 /** A raised run's follow-up is the server's message (the kernel cap's followUpOf), never the person's. */
 const CAP_RAISED_ORIGIN: MessageOrigin = { kind: "server", reason: "cap_raised" };
 type EndCost = Required<Pick<EndData, "costUsd" | "costUpperBound">>;
@@ -4684,6 +4687,26 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 turn = record ? cliSteerAnswered(session!, steeredHeld) : turnOfRequest(harness, root, steeredHeld);
                 continue;
               }
+            }
+            // The run closes to messages its end would refuse, unless one waits: that one is handed on now, and is the next turn.
+            // A park still to come (idle, a fal job) leaves it open. Bounded: a message the loop cannot take holds no end.
+            let waits = false;
+            for (let tries = 0; !cut && !holdIdle && !falDelivery.outstanding && deps.closeToMessages && tries < CLOSE_TRIES && !waits && !(await deps.closeToMessages()); tries++) {
+              if (deps.deliverNow) {
+                const { race, clear } = deliveryRace(deps.deliverNow());
+                await race;
+                clear();
+              }
+              if (placing.size > 0) await settlePlacing();
+              waits = afterTurn.length > 0 || steeredIn.length > 0;
+            }
+            if (waits) {
+              const cutBy = loopStop.snapshot.reason as StopReason | undefined;
+              if (cutBy?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cutBy.cancel), [cutBy.commandId], await cutRows(claim, spec, "stopped"));
+              if (cutBy || deps.signal.aborted) return await interrupted(cutBy?.kind ?? "its claim's signal aborted");
+              const last = afterTurn.shift();
+              turn = last ? sendAfterTurn(gate, last) : record ? cliSteerAnswered(session!, steeredIn.shift()!) : turnOfRequest(harness, root, steeredIn.shift()!);
+              continue;
             }
             data = cut ? { state: "failed", summary: cut, cause: "limit", stop: CAP_CUT, ...(answerCut?.outputTokens !== undefined ? { outputTokens: answerCut.outputTokens } : {}) } : blankCut ? { state: "failed", summary: cutWords(blankCut), cause: "limit", stop: blankCut.by === "cap" ? CAP_CUT : OUTPUT_LIMIT, ...(blankCut.outputTokens !== undefined ? { outputTokens: blankCut.outputTokens } : {}) } : limitCut ? { state: "ended", stop: OUTPUT_LIMIT, ...(limitCut.outputTokens !== undefined ? { outputTokens: limitCut.outputTokens } : {}) } : silent ? { state: "failed", summary: NO_ANSWER_WORDS, cause: "no_answer" } : { state: "ended" };
             noAnswerAtCap = noRoom && !blankCut;

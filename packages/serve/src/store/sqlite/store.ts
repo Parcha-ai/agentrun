@@ -24,6 +24,7 @@ import { randomUUID } from "node:crypto";
 import { advanceUsageControl, consumeUsageEndCut, readUsageCut, readUsageHead } from "../usage-snapshots.js";
 import { JournalPositionChanged, TurnConflict } from "../store.js";
 import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
+import { CLOSING, isClosing, messageWaits, neverReopens } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
@@ -1870,6 +1871,7 @@ class SqliteStore implements Store, LeaseStore {
           // As command(): the run row read under the share lock, so a message never lands on a run whose end is in flight
           // or written, where it would wait untaken; a final run takes none (RunFinal) and the firing stays as it was.
           await lockCommandsOf(tx, runId);
+          if (neverReopens(command.kind, command.body) && (await isClosing(tx, runId))) throw new RunFinal(runId);
           const row = await tx.get<{ id: number }>(`INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND state NOT IN (${FINAL_SQL})${d.shareLock} RETURNING id`, command.kind, json(command.body), at, runId);
           if (!row) throw new RunFinal(runId);
           await this.#waitForNewRunner(tx, runId, { kind: command.kind, body: command.body });
@@ -4553,6 +4555,21 @@ class SqliteStore implements Store, LeaseStore {
     }, { full: true });
   }
 
+  async closeToMessages(claim: Pick<Claim, "runId" | "epoch">, { now }: { readonly now?: true } = {}): Promise<boolean> {
+    const { runId, epoch } = claim;
+    return this.#db.transaction(async (tx) => {
+      await lockCommandsOf(tx, runId);
+      await this.#holdRun(tx, runId);
+      const at = this.#now();
+      const fence = claimFence(claim, storeNow(tx.dialect, () => at));
+      if ((await tx.get(`SELECT 1 AS held FROM runs WHERE ${fence.where}`, ...fence.params)) === undefined) throw new Fenced(runId, epoch);
+      if (await isClosing(tx, runId)) return true;
+      if (!now && (await messageWaits(tx, runId))) return false;
+      await tx.run("INSERT INTO commands (run_id, kind, body, created_at, taken_at) VALUES (?, ?, ?, ?, ?)", runId, CLOSING, json({ epoch }), at, at);
+      return true;
+    });
+  }
+
   mutationReceipt(key: MutationKey) {
     return readReceipt(this.#db, key, this.#now);
   }
@@ -4563,6 +4580,7 @@ class SqliteStore implements Store, LeaseStore {
     const result = await this.#db.transaction(async (tx) => {
       await lockCommandsOf(tx, runId);
       if (slot) await reserveReceipt(tx, slot, this.#now);
+      if (neverReopens(kind, body) && (await isClosing(tx, runId))) throw new RunFinal(runId);
       if (questionMark !== undefined) {
         // Journal commits, claims, cancellation and every command move list_mark in their
         // own transaction. Lock the version through insert, including across API processes.
@@ -4653,7 +4671,7 @@ class SqliteStore implements Store, LeaseStore {
   }
 
   async commands(runId: string, after: number): Promise<Command[]> {
-    return (await this.#db.all<CommandRecord>(`SELECT ${COMMAND_COLUMNS} FROM commands WHERE run_id = ? AND id > ? ORDER BY id`, runId, after)).map(commandOf);
+    return (await this.#db.all<CommandRecord>(`SELECT ${COMMAND_COLUMNS} FROM commands WHERE run_id = ? AND id > ? AND kind <> ? ORDER BY id`, runId, after, CLOSING)).map(commandOf);
   }
 
   async refusedMessages(runId: string): Promise<Command[]> {
@@ -4676,7 +4694,7 @@ class SqliteStore implements Store, LeaseStore {
     // One read for every run: each cursor a (run_id, after) row of a VALUES list joined against the commands.
     const rows = await this.#db.all<CommandRecord>(
       `WITH cursors(run_id, after) AS (VALUES ${cursors.map(() => `(?, ${this.#db.dialect.bigintParam})`).join(", ")})
-       SELECT ${COMMAND_COLUMNS.split(", ").map((column) => `commands.${column}`).join(", ")} FROM commands JOIN cursors ON commands.run_id = cursors.run_id AND commands.id > cursors.after ORDER BY commands.id`,
+       SELECT ${COMMAND_COLUMNS.split(", ").map((column) => `commands.${column}`).join(", ")} FROM commands JOIN cursors ON commands.run_id = cursors.run_id AND commands.id > cursors.after AND commands.kind <> '${CLOSING}' ORDER BY commands.id`,
       ...cursors.flatMap((cursor) => [cursor.runId, cursor.after]),
     );
     for (const row of rows) {
