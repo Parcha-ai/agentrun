@@ -18,7 +18,7 @@ import { noDaemonWords } from "../daemon-fix.js";
 import { DAEMON_VERSION } from "../daemon-version.js";
 import { dialVolumesRefusal, mountsOf, syncs } from "../descriptor.js";
 import { type DesktopOptions, desktopOf, startDisplay } from "../desktop.js";
-import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
+import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, diagnosisOf, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
 import { BACKSTOP_MARGIN_MS, type BakedImage, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "../host.js";
 import { builtImageName, type ImageSpec, imageSpecIssues } from "../image-spec.js";
 import { declaredNetwork, readOwnNetwork, TOOL_USER } from "../isolation.js";
@@ -96,11 +96,13 @@ import {
 	ARCHIL_GATE,
 	BAKED_START,
 	bakedStart,
+	closedCommand,
 	closedSocketsOf,
 	type DaemonExpected,
 	type DaemonReads,
 	daemonDrift,
 	daemonReads,
+	diagnoseCommand,
 	type HostedCommands,
 	hostedCommands,
 	initFlags,
@@ -109,6 +111,7 @@ import {
 	installerOf,
 	NOT_HELD,
 	portCommands,
+	READ_CLOSED,
 	READY_DONE,
 	START_REFUSED,
 	volumesCommand,
@@ -3112,6 +3115,109 @@ export class HostedProvider implements ComputerProvider {
 		}
 		if (policy === undefined || isDeepStrictEqual(networkOfForm(formOf(policy)), read)) return ok(read);
 		return this.#fail("refused", `${fixed}: ${ref.name} reads back network ${policyWords(read)}, not ${policyWords(policy)}`);
+	}
+
+	/**
+	 * Lets in a machine that outlives a run (MachineHost.lasting) and runs now: its daemon started where none runs, then
+	 * the machine held to what a computer with network none is held to. The caller has set its outbound rule and read it back.
+	 * Its value is what was read that does not refuse it (notes). Asked again, it does what is left to do.
+	 *
+	 * A daemon that runs is kept, whatever release of ours started it: ending it would end the programs under it. Where none
+	 * runs, the one on the disk is started if it reads this release's sha256; any other, or none, is replaced first.
+	 *
+	 * Code invalid: the machine holds a program the vendor starts by itself as it boots, and so does every other of its
+	 * template. Code refused: something in it reaches the outside, or is not as declared. Any other: it could not be read.
+	 */
+	async admit(id: string, { signal }: CallContext = {}): Promise<Result<string[]>> {
+		if (typeof id !== "string" || !MACHINE_ID.test(id)) return this.#fail("invalid", `${String(id)} is not ${a(this.#label)} machine id`);
+		if (this.host.lasting === undefined || this.#dialing || this.host.facts.daemon !== "child") return this.#fail("unsupported", `${a(this.#label)} computer does not outlive its run`);
+		const ref = { id, name: `the machine ${id}` };
+		const user = `${this.#uid}:${this.#gid}`;
+		const services = this.host.services?.bind(this.host);
+		const [held, first] = await Promise.all([
+			services === undefined ? ok<string[]>([]) : this.#call(`reading what ${this.#label} starts by itself in ${ref.name}`, (ctx) => services(id, ctx), this.#timeouts.execMs, signal),
+			this.#open(ref, signal),
+		]);
+		let opened: Opened = first;
+		try {
+			if (!held.ok) return held;
+			if (held.value.length > 0) return this.#fail("invalid", `${this.#label} starts programs of its own in ${ref.name} as it boots, before anything can check them: ${held.value.join(", ").slice(0, 300)}. Its template must hold none`);
+			const notes: string[] = [];
+			if (!first.ok && first.notListening) {
+				const started = await this.#startLasting(ref, user, signal);
+				if (!started.ok) return started;
+				notes.push(...started.value);
+				opened = await this.#openWhenListening(ref, signal);
+				if (!opened.ok && opened.error.code !== "aborted") {
+					const why = await this.#initWords(ref);
+					return this.#fail(opened.error.code, `the daemon did not answer: ${opened.error.message}${why ? `; init wrote: ${why}` : ""}`);
+				}
+			}
+			if (!opened.ok) return opened;
+			const connection = opened.value;
+			const [daemon, programs, machine] = await Promise.all([
+				daemonDrift(connection, this.#daemonExpected(user, connection.hello.version), this.#timeouts.helloMs, signal, "none"),
+				this.#networkDrift(connection, ref.name, "none", signal),
+				this.#machineNetwork(ref, signal),
+			]);
+			const drift = [...(daemon.ok ? daemon.value : []), ...(programs.ok ? programs.value.drift : []), ...(machine.ok ? machine.value.drift : [])];
+			if (drift.length > 0) return this.#fail("refused", `${ref.name} is not let in: ${drift.join("; ")}`);
+			if (!daemon.ok) return daemon;
+			if (!programs.ok) return programs;
+			if (!machine.ok) return machine;
+			return ok([...notes, ...probeNotes(programs.value.probe, "none"), ...machine.value.notes]);
+		} finally {
+			if (opened.ok) await opened.value.close();
+		}
+	}
+
+	/** The daemon started in a lasting machine where none runs (admit): the one on its disk, else this release's put there first. */
+	async #startLasting(ref: ComputerRef, user: string, signal?: AbortSignal): Promise<Result<string[]>> {
+		let read: DaemonRead;
+		try {
+			read = daemonAt(this.#daemonPath);
+		} catch {
+			return this.#fail("no_daemon", noDaemonWords(this.#daemonPath));
+		}
+		const { sha256, gz } = read;
+		// Init must be given an end: the vendor's limit and its caller's clean-up are what end a lasting machine.
+		const commands = hostedCommands({ staging: `${STAGING}${randomBytes(8).toString("hex")}`, deadline: OWNED_DEADLINE, maxDeadline: OWNED_DEADLINE, user, sha256, rootOnly: this.host.facts.rootOnly ?? [] });
+		const bounds = { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}) };
+		const ready = await runToExit(this.host, ref.id, commands.ready, { ...bounds, what: `reading the daemon back and starting it in ${ref.name}` });
+		if (!ready.ok) return ready;
+		const printed = `${ready.value.stdout} ${ready.value.stderr}`;
+		const there = /^sha256 ([0-9a-f]{64})$/m.exec(ready.value.stdout)?.[1];
+		if (there === sha256 || (there === undefined && !printed.includes(NOT_HELD))) return this.#startSaid(ready.value);
+		const uploaded = await this.#upload(ref, commands, gz, signal);
+		if (!uploaded.ok) return uploaded;
+		const boot = await runToExit(this.host, ref.id, commands.boot, { ...bounds, what: `installing the daemon and starting it in ${ref.name}` });
+		if (!boot.ok) return boot;
+		const { exitCode, stdout, stderr } = boot.value;
+		const lines = stdout.split("\n");
+		const installed = this.#installed(boot.value, sha256, exitCode !== 0 && lines.includes(INSTALL_REFUSED), `${lines.filter((line) => line !== INSTALL_REFUSED).join("\n")} ${stderr}`.trim());
+		if (!installed.ok) return installed;
+		const said = this.#startSaid(boot.value);
+		return said.ok && installed.value !== undefined ? ok([installed.value, ...said.value]) : said;
+	}
+
+	/** Whether anything outside answers root in the machine's own network, which only the vendor's outbound rule closes: read
+	 *  once a boot, until a read of it shows no way out. */
+	async #machineNetwork(ref: ComputerRef, signal?: AbortSignal): Promise<Result<{ drift: string[]; notes: string[] }>> {
+		const what = `the check of the machine's own network in ${ref.name}`;
+		const ran = await runToExit(this.host, ref.id, diagnoseCommand(), { ms: this.#timeouts.probeMs, ...(signal ? { signal } : {}), what });
+		if (!ran.ok) return ran;
+		const { exitCode, stdout, stderr } = ran.value;
+		if (exitCode !== 0) return this.#fail("vendor", `${what} exited with ${exitCode}: ${`${stdout} ${stderr}`.trim().slice(0, 300)}`);
+		if (stdout.trim() === READ_CLOSED) return ok({ drift: [], notes: [] });
+		const read = diagnosisOf(stdout);
+		if ("not" in read) return this.#fail("vendor", `${what} ${read.not}`);
+		if (read.answered.length > 0) return ok({ drift: [`the machine's own network: declared closed, read back an answer from ${read.answered.join(", ")}`], notes: [] });
+		// Where this is not kept, the next admit reads the network again.
+		await runToExit(this.host, ref.id, closedCommand(), { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `keeping that ${ref.name} has no way out` });
+		return ok({
+			drift: [],
+			notes: read.accepted.length > 0 ? [`the machine's own network: accepted with no answer (no bytes came back): ${read.accepted.join(", ")}`] : [],
+		});
 	}
 
 	/** One extend of a computer at a time, each reading the deadline the one before it left. */

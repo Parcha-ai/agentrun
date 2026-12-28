@@ -4140,8 +4140,8 @@ status: 404 `not_found`, 401 and 403 `denied`, 409 `exists`, 400 and 422 `invali
 #### Sandboxes that outlive a run
 
 `ArchilHost.lasting` (`src/archil-lasting.ts`, the contract in `src/lasting.ts`) is for a computer that lives as long as
-a coding task, over many runs and many runners. Nothing in this package or in serve calls it yet, and a run's own
-computers never go through it. Its caller names and labels these sandboxes itself, and must not use the `computer-`
+a coding task, over many runs and many runners. Nothing in serve calls it yet, and a run's own computers never go
+through it. Its caller names and labels these sandboxes itself, and must not use the `computer-`
 prefix: that is how the listing above, and the janitor behind it, never see one.
 
 | Call | What it does |
@@ -4158,9 +4158,30 @@ or a look by name settles it, the call answers; where not, or where that read fa
 repeats most of these calls by itself after a lost answer and has no option against it, so an `UnclearAnswer` has `ended`,
 which settles once the SDK is done. Keep your lock on the sandbox until then, and read its state after.
 
-Archil's API has no call that lists the services made in a sandbox with `archil services create`. Such a service starts by
-itself in a fork, before the outbound rule can be read. `fork` refuses a template whose service publishes a port; it can't
-see one that does not, which starts under the template's rule. Don't make a template with a service.
+Once such a sandbox runs and denies outbound traffic, `HostedProvider.admit(id)` says whether anybody may be let in. It
+starts computerd where none runs: the one on the disk if it reads this release's sha256, else this release's, put there
+first. A computerd that runs is kept, whatever release started it, because ending it ends the programs under it. Then it
+checks, from inside, what a computer with network `none` is held to:
+
+- Archil starts no program of its own in the sandbox.
+- computerd is as declared: its user, its fence, no capability.
+- The programs' network has no way out, and no outside address answers a program there.
+- No outside address answers root in the sandbox's own network, which only Archil's rule closes. This takes a few seconds
+  where packets are dropped, so it is asked until it has passed once in a boot, and not again after a pause: the sandbox
+  keeps the id of that boot in a file of root's.
+
+It answers `refused` for a way out or a computerd that is not as declared, and `invalid` for a program of Archil's: every
+fork of the same template has it too. Any other code says that something could not be read. Let nobody in on any of them.
+
+To make a template:
+
+1. Make a sandbox with `onTimeout: pause`, no mount and no public port. Give it a short limit of its own, such as an hour,
+   so one that is forgotten does not run on.
+2. Prepare its disk, then set its outbound rule to deny everything.
+3. Just before you stop it, run `/opt/archil/archil-sandbox services list` in it as root, by that path. Go on only if it
+   exits 0 and prints an empty JSON array. A program made with `archil services create` starts by itself at each boot of
+   every fork, before the outbound rule can be read, and Archil's API lists none of them.
+4. Stop it. `fork` refuses a template that is not stopped, and `admit` asks for the list again in each fork.
 
 serve prices Archil's time at its list prices when no setting names one: $0.055 a vCPU-hour and $0.020 a GiB-hour
 ([pricing](https://archil.com/pricing), [billing](https://docs.archil.com/administration/billing)).

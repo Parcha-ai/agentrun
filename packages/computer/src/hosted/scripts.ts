@@ -334,6 +334,32 @@ export function portCommands(port: number, uid: string, loopback = false): { rea
 	return { in: [DAEMON_IN_COMPUTER, "port-in", "--port", String(port), "--socket", socket], out: argvOf(script, [DAEMON_IN_COMPUTER, String(port), socket, uid]) };
 }
 
+/** Where a machine keeps the id of the boot its own network was read closed in (closedCommand): root's alone. */
+const NETWORK_CLOSED = `${SOCKET_DIR}-network-closed`;
+const BOOT_ID = "/proc/sys/kernel/random/boot_id";
+/** What diagnose says, in the report's place, where this boot's network was read closed already. */
+export const READ_CLOSED = "read closed in this boot";
+
+/**
+ * diagnose: [d, c]. As root, in the machine's own network and not the programs': whether anything outside answers it
+ * (computerd probe --diagnose), or READ_CLOSED where c holds this boot's id. It takes seconds where packets are dropped,
+ * and a machine keeps its boot through a pause. It runs the daemon only when its path is root's alone, as init and every
+ * bridge do.
+ */
+const DIAGNOSE_SCRIPT = [
+	"# agentrun-computer: diagnose",
+	"d=$1; c=$2",
+	ROOT,
+	`b=$(cat ${BOOT_ID}) && [ -n "$b" ] && [ "$($p cat "$c" 2>/dev/null)" = "$b" ] && { echo "${READ_CLOSED}"; exit 0; }`,
+	HELD,
+	'held "$d" >&2 || exit 6',
+	`exec $p env -i PATH=${PATH} "$d" probe --diagnose`,
+].join("\n");
+export const diagnoseCommand = (): string[] => argvOf(DIAGNOSE_SCRIPT, [DAEMON_IN_COMPUTER, NETWORK_CLOSED]);
+/** closed: [c]. Keeps this boot's id in c, once a diagnose of it was read and showed no way out. */
+const CLOSED_SCRIPT = ["# agentrun-computer: closed", ROOT, `exec $p sh -c 'umask 077; cat ${BOOT_ID} >"$0"' "$1"`].join("\n");
+export const closedCommand = (): string[] => argvOf(CLOSED_SCRIPT, [NETWORK_CLOSED]);
+
 /** The last words init wrote to its log, as root; nothing when it wrote none. */
 const LOG_SCRIPT =["# agentrun-computer: log", "l=$1", ROOT, '$p tail -c 2000 "$l" 2>/dev/null || true'].join("\n");
 
