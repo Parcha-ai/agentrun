@@ -3367,6 +3367,9 @@ accepts both picks and free text. Omitted questions remain unanswered in the age
 keeps the answer fields. A stale answer gets `412 question_not_pending`. An answer grants no tool approval.
 To answer in one message as before, send `content` alone or with `question_asked_at`.
 
+The row of a message that stands after a question with choices, before the agent goes on, carries the round’s total
+`of` too, also when the answer is `content` alone or a trigger’s message. A message sent with `answers` always has it.
+
 **Reading an attachment in a workflow.** Add `"tools": ["read"]` to the model node that needs the file.
 Attach it with `file_ids` when starting the run and pass its path in the node's state. For example, the model
 calls `read` with `{"path":"inputs/notes.txt"}`. A grant on another node or the definition alone gives it no access.

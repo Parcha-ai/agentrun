@@ -6295,7 +6295,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     answers: ANSWERS,
     questions: QUESTIONS,
     first: { type: "integer", minimum: 0, description: "Index of this waiting row's first question in the wait.", "x-agentrun-serve": "choices/1" },
-    of: { type: "integer", minimum: 1, description: "Total questions in this wait.", "x-agentrun-serve": "choices/1" },
+    of: { type: "integer", minimum: 1, description: "On a waiting row, the total questions in this wait. On a message's row (a person's, or a trigger's): the message stands after a question with choices and before the agent went on, and that round asked this many questions. A message sent with answers always has it.", "x-agentrun-serve": "choices/1" },
     sandbox: {
       ...sandboxSchema,
       description: "A runner phase. Computer requested and selected network modes come from launch and spec. Only a provider read-back supplies enforced. A tool gate decision can refuse a retry whose earlier dispatch is unknown. An observation cannot prove a denial or non-dispatch. Reports are sampled per claim.",
