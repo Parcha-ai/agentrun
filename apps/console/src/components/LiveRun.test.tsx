@@ -641,6 +641,31 @@ describe("LiveRun, a workflow's pause and resume", () => {
     expect(header()).toContain("Working");
     expect(header()).not.toContain("Paused");
   });
+
+  it("a pause refused while the server was starting is said until the run is read well, with no click", async () => {
+    vi.useFakeTimers();
+    let down = false;
+    const v2 = {
+      getRun: async () => { if (down) throw new ClientError(503, "unavailable", "The store is away.", true); return { ...at("working", false), kind: "workflow" } as Run; },
+      listFiles: async () => ({ run_id: "r1", files: [], complete: true, truncated: false }),
+      listRevisions: async () => ({ revisions: [], next_cursor: null }),
+      getTimeline: () => new Promise<TimelinePage>(() => {}),
+      getRunGraph: async () => ({ ...escalated.body, run: { ...escalated.body.run, status: "working", paused: false, endedAt: null } }),
+      pauseRun: async () => { down = true; throw Object.assign(new ClientError(503, "unavailable", "AgentRun is starting.", true), { details: { reason: "server_unavailable" } }); },
+    };
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const alerts = () => [...host.querySelectorAll('[role="alert"]')].map((a) => a.textContent).join(" ");
+    await act(async () => { root!.render(createElement(LiveRun, { v2: v2 as never, runId: "r1", caps: null, agentName: () => "Review" })); });
+    await pass(300);
+    await act(async () => { [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Pause")!.click(); });
+    await pass(300);
+    expect(alerts()).toContain("AgentRun is starting.");
+    down = false;
+    await pass(10_000);
+    expect(alerts()).not.toContain("AgentRun is starting.");
+  });
 });
 
 // A recording starts with its computer's first frames, during a tool round, and is finished a few seconds after the run's
@@ -812,5 +837,51 @@ describe("LiveRun, a read that failed while the run is shown", () => {
     await v.click("Stop");
     await v.pass(300);
     expect(v.alert()).toBeNull();
+  });
+
+  const restarting = () => Object.assign(new ClientError(503, "unavailable", "AgentRun is starting.", true), { details: { reason: "server_unavailable" } });
+
+  it("an act refused while the server was starting is said until a read of the run goes well, with no click", async () => {
+    let stops = 0;
+    const v = await shown({ stop: async () => { stops++; v.s.run = away(); throw restarting(); } });
+    await v.click("Stop");
+    await v.pass(300);
+    expect(v.alert()).toContain("AgentRun is starting.");
+    v.s.run = null;
+    await v.pass(10_000);
+    expect(v.alert()).toBeNull();
+    expect(stops, "nothing is sent again").toBe(1);
+  });
+
+  it("a read begun before the refusal does not take its banner away", async () => {
+    let answer: (() => void) | undefined;
+    let hold = false, down = false;
+    const v = await shown({
+      getRun: () => {
+        if (down) return Promise.reject(away());
+        if (!hold) return Promise.resolve(working);
+        hold = false;
+        return new Promise<Run>((give) => { answer = () => give(working); });
+      },
+      stop: async () => { down = true; throw restarting(); },
+    });
+    hold = true;
+    await v.turn((t) => t.give(page([row(1, "First step"), row(2, "Second step")])));
+    await v.click("Stop");
+    await act(async () => { answer!(); });
+    await v.pass(300);
+    expect(v.alert()).toContain("AgentRun is starting.");
+    down = false;
+    await v.pass(10_000);
+    expect(v.alert()).toBeNull();
+  });
+
+  it("a 503 that names no restart stays through good reads", async () => {
+    const v = await shown({ stop: async () => { throw away(); } });
+    await v.click("Stop");
+    await v.pass(10_000);
+    await v.turn((t) => t.give(page([row(1, "First step"), row(2, "Second step")])));
+    await v.pass(10_000);
+    expect(v.alert()).toContain("The store is away.");
   });
 });
