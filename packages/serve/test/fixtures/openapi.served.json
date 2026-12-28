@@ -66613,7 +66613,7 @@
                 "chatgpt"
               ]
             },
-            "description": "The `provider` values `model_access` takes here (RunCreate `model_access`): `claude`, a Claude plan on claude-agent, and `chatgpt`, a ChatGPT plan on codex. Empty while `model_login` is false. The runner that claims a run reads the login, not the server: `chatgpt` is listed only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1800 or later or a canary of this server's own build, or while none is, and only while none of them leaves Codex's network less held than `AGENTRUN_LOGIN_EGRESS` asks. Where it is not listed, a start with it is 503 `unavailable`, nothing written. Absent on an earlier server, which takes `claude` alone where `model_login` is true.",
+            "description": "The `provider` values `model_access` takes here (RunCreate `model_access`): `claude`, a Claude plan on claude-agent, and `chatgpt`, a ChatGPT plan on codex. Empty while `model_login` is false. The runner that claims a run reads the login, not the server: `chatgpt` is listed only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1537 or later or a canary of this server's own build, or while none is, and only while none of them leaves Codex's network less held than `AGENTRUN_LOGIN_EGRESS` asks. Where it is not listed, a start with it is 503 `unavailable`, nothing written. Absent on an earlier server, which takes `claude` alone where `model_login` is true.",
             "x-agentrun-serve": "modellogin/1"
           },
           "model_login_store": {

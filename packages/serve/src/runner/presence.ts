@@ -547,12 +547,10 @@ export function knowsModelLogin(version: string | null, server: string = RUNNER_
 /** The first release whose runners run a run on a ChatGPT login its host supplies (`model_access` provider `chatgpt`). A
  *  runner that knows the field and not the provider can't read the launch, and refuses every such claim; one that knows
  *  neither would run it on a key. Nor does either leave out the reasoning sealed for the login once the run is on a key, so
- *  the floor holds for the run's whole life. The first release that can also hold Codex's network (login-egress.ts): one
- *  before it refuses such a run at its claim where that is asked for. By EXPECT_MODE_FLOOR's rule: past the newest release
- *  tag when this was written (v0.1.0-beta.1519), with room for the releases cut before it lands: a release at or past it
- *  without this change moves the floor past that release. Once it has shipped, the floor moves down to the first release
- *  tag that carries it. */
-export const CHATGPT_LOGIN_FLOOR = "0.1.0-beta.1800";
+ *  the floor holds for the run's whole life. It can also hold Codex's network (login-egress.ts): a runner before that
+ *  refuses such a run at its claim where that is asked for. v0.1.0-beta.1537 is the first release tag that carries all of
+ *  it: v0.1.0-beta.1536 was cut before the network hold landed. */
+export const CHATGPT_LOGIN_FLOOR = "0.1.0-beta.1537";
 
 /** Whether a runner whose row says `version` runs a run on its host's ChatGPT login (CHATGPT_LOGIN_FLOOR), by knowsLearn's
  *  rule. */
