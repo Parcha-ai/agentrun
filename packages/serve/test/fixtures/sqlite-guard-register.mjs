@@ -7,6 +7,7 @@
 // and gives the process its own temporary folder (tmpdir-own.mjs), before anything reads os.tmpdir().
 import "./ambient-tool-keys.mjs";
 import "./tmpdir-own.mjs";
+import { existsSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { isMainThread } from "node:worker_threads";
 import { guardConnections } from "./sqlite-guard.mjs";
@@ -20,9 +21,13 @@ registerHooks({ resolve });
 // A worker thread (the store's) shares the process's umask and may not set it.
 if (isMainThread) {
   process.umask(0o022);
-  // Install before any test opens a store, even when it imports node:sqlite only later.
-  const { Connection } = await import("../../dist/store/sqlite/connection.js");
-  guardConnections(Connection);
+  // Tests that need no build can run without dist. When built, track connections before a test opens
+  // its first store, even if it imports node:sqlite only later. Let errors in the built module surface.
+  const connection = new URL("../../dist/store/sqlite/connection.js", import.meta.url);
+  if (existsSync(connection)) {
+    const { Connection } = await import(connection.href);
+    guardConnections(Connection);
+  }
 }
 
 // A test process in which any read of the store was missed by its read-ahead (read-ahead.ts readAheadFallbacks.missed:

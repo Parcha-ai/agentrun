@@ -1,8 +1,9 @@
 // The guard (fixtures/sqlite-guard.mjs): a DatabaseSync that could write the store a server or runner owns throws, so a test's
 // write there goes through raw() (store-target.mjs) off the thread the server commits from.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { cpSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -30,6 +31,18 @@ test("the package's test script and the Postgres runner load the guard in every 
   const read = (file) => readFileSync(new URL(file, import.meta.url), "utf8");
   assert.match(JSON.parse(read("../package.json")).scripts.test, /^node --test (?:\S+ )*--import=\.\/test\/fixtures\/sqlite-guard-register\.mjs /);
   assert.match(read("../scripts/test-pg.mjs"), /const flags = \["--import=\.\/test\/fixtures\/sqlite-guard-register\.mjs", [^\n]+\nprocess\.exitCode = await runTests\(\{ root, files, flags, /);
+});
+
+test("the preload still guards SQLite in a test that needs no build", async (t) => {
+  // Copy the fixtures alone so the child has no dist, even when the suite runs after a build.
+  const cwd = await scratch(t);
+  cpSync(new URL("./fixtures/", import.meta.url), join(cwd, "test", "fixtures"), { recursive: true });
+  writeFileSync(join(cwd, "test", "probe.mjs"), `
+    import assert from "node:assert/strict";
+    import { DatabaseSync } from "node:sqlite";
+    assert.equal(DatabaseSync.guarded, true);
+  `);
+  execFileSync(process.execPath, ["--import=./test/fixtures/sqlite-guard-register.mjs", "test/probe.mjs"], { cwd });
 });
 
 test("a DatabaseSync that is not readOnly on a live server's store throws, saying to use raw()", async (t) => {
