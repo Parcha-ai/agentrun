@@ -59,6 +59,7 @@
         "POST /workflows/validate",
         "DELETE /runs/{run_id}",
         "PATCH /runs/{run_id}",
+        "POST /runs/{run_id}/pull-request-events",
         "POST /runs/{run_id}/pause",
         "POST /runs/{run_id}/resume",
         "GET /embedded-device",
@@ -632,6 +633,8 @@
         "Capabilities.budgets.rates",
         "Cost.limits.rates",
         "RunCreate.limits.rates",
+        "Run.wake.pull_requests",
+        "RunSummary.wake.pull_requests",
         "DefinitionInput.tool_settings.email_search.scope",
         "DefinitionInput.tool_settings.email_read.scope",
         "DefinitionInput.tool_settings.email_file.scope",
@@ -9941,6 +9944,249 @@
           }
         },
         "x-agentrun-audience": "customer"
+      }
+    },
+    "/runs/{run_id}/pull-request-events": {
+      "post": {
+        "x-agentrun-serve": "runwake/2",
+        "operationId": "handPullRequestEvent",
+        "tags": [
+          "runs"
+        ],
+        "summary": "The launch hook's host hands over what happened to a pull request a run waits for",
+        "description": "On a server with a launch hook, a run of a workspace that sets a wake on a pull request (its `wake` tool) has it claimed by the hook's host: the server POSTs `{\"kind\": \"pull_request\", \"event_id\", \"run_id\", \"agent_id\", \"labels\", \"workspace\", \"repository\", \"number\", \"branch_code\"}`, signed as its firings are, and waits 10 s at most. The host answers 200 `{\"claimed\": true}`, the same for the same run asking again, or `{\"unavailable\": \"<code>\"}` (`branch_name`, `not_open`, `not_ours`, `fork`, `no_access`, `taken`, `try_later`); any other answer sets no wake. `branch_code` is what the name of the pull request's branch has to hold.\n\nWhat happens to it then comes here, each event cut down to the fields below, GitHub's own; a body with any other is refused. The host judges who may wake the run: nothing here asks again. A review and failed checks are gathered for 30 seconds and told in the run's next turn, as names and links; a new commit (`synchronize`) wakes nobody and takes back the checks of an older one not told yet; `closed` is the last thing the wake brings. Taken only from a server token that names no person.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RunId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "key",
+                  "pull_request",
+                  "event",
+                  "body"
+                ],
+                "properties": {
+                  "key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "pattern": "^[!-~]+$",
+                    "description": "Names the event, the same each time it is sent: a wake takes a key once."
+                  },
+                  "pull_request": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "repository",
+                      "number"
+                    ],
+                    "properties": {
+                      "repository": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$",
+                        "description": "owner/name"
+                      },
+                      "number": {
+                        "type": "integer",
+                        "minimum": 1
+                      }
+                    },
+                    "description": "As the run named it when it was claimed, also once the repository is renamed."
+                  },
+                  "event": {
+                    "type": "string",
+                    "enum": [
+                      "pull_request_review",
+                      "check_runs",
+                      "pull_request"
+                    ],
+                    "description": "`check_runs` is every failed check of one commit, together."
+                  },
+                  "body": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "action",
+                      "repository",
+                      "pull_request"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "submitted",
+                          "completed",
+                          "closed",
+                          "synchronize"
+                        ],
+                        "description": "`submitted` for a review, `completed` for checks, `closed` or `synchronize` for the pull request."
+                      },
+                      "repository": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "full_name"
+                        ],
+                        "properties": {
+                          "full_name": {
+                            "type": "string",
+                            "description": "Its name now: links are taken only under it."
+                          }
+                        }
+                      },
+                      "pull_request": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "number"
+                        ],
+                        "properties": {
+                          "number": {
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "html_url": {
+                            "type": "string"
+                          },
+                          "merged": {
+                            "type": "boolean"
+                          },
+                          "head": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "sha"
+                            ],
+                            "properties": {
+                              "sha": {
+                                "type": "string",
+                                "pattern": "^[0-9a-f]{40}$"
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "review": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "state",
+                          "user"
+                        ],
+                        "properties": {
+                          "state": {
+                            "type": "string",
+                            "description": "`approved`, `changes_requested` or `commented`."
+                          },
+                          "user": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "login"
+                            ],
+                            "properties": {
+                              "login": {
+                                "type": "string"
+                              },
+                              "type": {
+                                "type": "string"
+                              }
+                            }
+                          },
+                          "html_url": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      "check_runs": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 100,
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "name",
+                            "conclusion"
+                          ],
+                          "properties": {
+                            "name": {
+                              "type": "string"
+                            },
+                            "conclusion": {
+                              "type": "string",
+                              "enum": [
+                                "failure",
+                                "timed_out",
+                                "startup_failure",
+                                "action_required"
+                              ]
+                            },
+                            "html_url": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Read; the same event need not be sent again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "taken"
+                  ],
+                  "properties": {
+                    "taken": {
+                      "type": "boolean",
+                      "description": "True: kept for the run's wake, or kept before under this key. False: the run has no live wake for this pull request now, or the event is no news."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-agentrun-audience": "machine"
       }
     },
     "/runs/{run_id}/pause": {
@@ -71898,6 +72144,31 @@
                 ],
                 "format": "date-time",
                 "description": "When it comes; null for one that waits on an event."
+              },
+              "pull_requests": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "repository",
+                    "number"
+                  ],
+                  "properties": {
+                    "repository": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$",
+                      "description": "owner/name"
+                    },
+                    "number": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
+                },
+                "description": "Every pull request the run's live wakes wait for, as the run named it, also while the next wake is one set for a time. Absent when it waits for none.",
+                "x-agentrun-serve": "runwake/2"
               }
             },
             "description": "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
@@ -74141,6 +74412,31 @@
                 ],
                 "format": "date-time",
                 "description": "When it comes; null for one that waits on an event."
+              },
+              "pull_requests": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "repository",
+                    "number"
+                  ],
+                  "properties": {
+                    "repository": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$",
+                      "description": "owner/name"
+                    },
+                    "number": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
+                },
+                "description": "Every pull request the run's live wakes wait for, as the run named it, also while the next wake is one set for a time. Absent when it waits for none.",
+                "x-agentrun-serve": "runwake/2"
               }
             },
             "description": "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",

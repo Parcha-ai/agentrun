@@ -1258,6 +1258,10 @@ export interface components {
       trigger_id: string;
       why: string;
       at: string | null;
+      pull_requests?: {
+        repository: string;
+        number: number;
+      }[];
     };
     wake_missed?: {
       at: string;
@@ -1869,6 +1873,10 @@ export interface components {
       trigger_id: string;
       why: string;
       at: string | null;
+      pull_requests?: {
+        repository: string;
+        number: number;
+      }[];
     };
     wake_missed?: {
       at: string;
@@ -5866,6 +5874,46 @@ export interface operations {
     answer: {
       hold: "agent" | "pending" | "person";
       outcome?: "done" | "cancelled" | "expired";
+    };
+  };
+  handPullRequestEvent: {
+    body: {
+      key: string;
+      pull_request: {
+        repository: string;
+        number: number;
+      };
+      event: "pull_request_review" | "check_runs" | "pull_request";
+      body: {
+        action: "submitted" | "completed" | "closed" | "synchronize";
+        repository: {
+          full_name: string;
+        };
+        pull_request: {
+          number: number;
+          html_url?: string;
+          merged?: boolean;
+          head?: {
+            sha: string;
+          };
+        };
+        review?: {
+          state: string;
+          user: {
+            login: string;
+            type?: string;
+          };
+          html_url?: string;
+        };
+        check_runs?: {
+          name: string;
+          conclusion: "failure" | "timed_out" | "startup_failure" | "action_required";
+          html_url?: string;
+        }[];
+      };
+    };
+    answer: {
+      taken: boolean;
     };
   };
   importRemoteHistory: {

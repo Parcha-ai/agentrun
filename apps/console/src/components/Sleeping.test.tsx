@@ -39,8 +39,29 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
   it("one that waits for its pull request names no time", () => {
     expect(shown(run({ wake: { ...WAKE, at: null } }))).toContain("Until its pull request changes: Check that the old link is refused");
   });
+  it("one that waits for its pull request says which one", () => {
+    expect(shown(run({ wake: { ...WAKE, at: null, pull_requests: [{ repository: "acme/shop", number: 12 }] } }))).toContain("Until PR #12 of acme/shop changes: Check that the old link is refused");
+  });
+  it("one that waits for a pull request and a time says both", () => {
+    expect(shown(run({ wake: { ...WAKE, pull_requests: [{ repository: "acme/shop", number: 12 }] } }))).toContain(`Until ${when(AT)}, or until PR #12 of acme/shop changes: Check that the old link is refused`);
+  });
+  it("one that waits for two pull requests names both", () => {
+    expect(shown(run({ wake: { ...WAKE, at: null, pull_requests: [{ repository: "acme/shop", number: 12 }, { repository: "acme/docs", number: 7 }] } }))).toContain("Until PR #12 of acme/shop or PR #7 of acme/docs changes: Check");
+  });
+  it("one that wakes now names no pull request", () => {
+    const text = shown(run({ wake: { ...WAKE, at: new Date(Date.now() - 30_000).toISOString(), pull_requests: [{ repository: "acme/shop", number: 12 }] } }));
+    expect(text).toContain("Waking now: Check that the old link is refused");
+    expect(text).not.toContain("PR #12");
+  });
+  it("one whose time is long past says when it was due and that it isn't woken yet", () => {
+    const at = new Date(Date.now() - 3_600_000).toISOString();
+    const text = shown(run({ wake: { ...WAKE, at } }));
+    expect(text).toContain(`Was due ${when(at)}, not woken yet: Check that the old link is refused`);
+    expect(text).not.toContain("Waking now");
+    expect(text).not.toContain("Until ");
+  });
   it("once its time has come it says that it wakes now, never a time that is past", () => {
-    const text = shown(run({ wake: { ...WAKE, at: "2026-11-18T06:02:03Z" } }));
+    const text = shown(run({ wake: { ...WAKE, at: new Date(Date.now() - 30_000).toISOString() } }));
     expect(text).toContain("Waking now: Check that the old link is refused");
     expect(text).not.toContain("Until ");
   });
@@ -81,6 +102,13 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
   it("a run at work again says nothing of a wake it missed", () => {
     expect(shown(run({ wake_missed: { at: MISSED, reason: "wakes_off" }, status: "working", state: "working", ended_at: null }))).not.toContain("Its wake at");
   });
+});
+
+it("the run page links the pull request a run waits for, in a new tab; the list, whose row opens the run, does not", () => {
+  const waits = run({ wake: { ...WAKE, at: null, pull_requests: [{ repository: "acme/shop", number: 12 }] } });
+  const links = (html: string) => { const div = document.createElement("div"); div.innerHTML = html; return [...div.querySelectorAll('a[href^="https://github.com/"]')].map((a) => [a.textContent, a.getAttribute("href"), a.getAttribute("target"), a.getAttribute("rel")]); };
+  expect(links(renderToStaticMarkup(createElement(RunHeader, { run: waits, agentName: "Fixer" })))).toEqual([["PR #12 of acme/shop", "https://github.com/acme/shop/pull/12", "_blank", "noopener noreferrer"]]);
+  expect(links(renderToStaticMarkup(createElement(RunsList, { runs: [waits], agentName: () => "Fixer", onOpen: () => {} })))).toEqual([]);
 });
 
 it("the run page says that a person can still write to a run whose wake didn't run", () => {

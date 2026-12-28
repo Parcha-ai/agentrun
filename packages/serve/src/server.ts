@@ -4335,7 +4335,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     scopedOffApiOnlyOrigins, mayHoldSecrets, bodyOf,
   });
   const triggerApi = triggerRoutes({
-    triggers, agents: store.agents, embeddedBackend, bodyOf, send, keyedMake, mayHoldSecrets, withSecretOf,
+    triggers, agents: store.agents, embeddedBackend, byHost, bodyOf, send, keyedMake, mayHoldSecrets, withSecretOf,
     apiOnly: () => options.apiOnly, hasLaunchHook: () => options.launchHook !== undefined,
     givenFor: (source) => adapters.find((a) => a.id === source.kind)?.givenSecret?.(source),
     push: {
@@ -4815,6 +4815,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await timeline(req, res, url, id, ended);
       case "sendMessage":
         return await runCommands.sendMessage(req, res, id);
+      case "handPullRequestEvent":
+        return await triggerApi.handPullRequestEvent(req, res, () => needRun(id));
       case "raiseRunCap": {
         // The run is read once its body is in, right before the raise row is written: the pause the answer names
         // (raiseFollowUpId) is the one the run stands at when its runner takes that row, never one an earlier raise ended

@@ -443,6 +443,10 @@ export type RunSummary = {
     trigger_id: string;
     why: string;
     at: string | null;
+    pull_requests?: Array<{
+      repository: string;
+      number: number;
+    }>;
   };
   wake_missed?: {
     at: string;
@@ -988,6 +992,10 @@ export type Run = {
     trigger_id: string;
     why: string;
     at: string | null;
+    pull_requests?: Array<{
+      repository: string;
+      number: number;
+    }>;
   };
   wake_missed?: {
     at: string;
