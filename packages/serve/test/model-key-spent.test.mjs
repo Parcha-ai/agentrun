@@ -1014,7 +1014,8 @@ test("a run that ends between a stop's read and its write, waiting on no key, ta
   await until(() => at.posts().length === 2, 60_000, "the second request left");
   assert.equal(await stopRun(at, at.runId), true);
   at.gate.now.release();
-  await until(async () => (await pendingOf(at, at.runId)) === "stopped", 60_000, "the run reads stopped");
+  // Its row closes a moment after the read says stopped.
+  await until(async () => (await pendingOf(at, at.runId)) === "stopped" && (await at.store.runs.get(at.runId)).state === "stopped", 60_000, "the run reads stopped, its row closed");
   const before = await commandsOf(at, at.runId);
   assert.deepEqual([await stopRun(at, at.runId), await commandsOf(at, at.runId)], [false, before]);
 });
