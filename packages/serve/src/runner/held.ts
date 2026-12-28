@@ -102,6 +102,8 @@ export interface HeldComputerAsk {
   readonly onComputerNote?: (words: string) => void;
   /** The claim made the run's own computer, of this kind (ComputerForClaimDeps.onMade): the run's journal records it. */
   readonly onMade?: (kind: string) => Promise<void>;
+  /** The claim's sandbox was found lost (ComputerForClaimDeps.onLost): its background commands end with it. */
+  readonly onLost?: () => void;
   /** The run's sandbox starts at the claim, not at its first call (ComputerForClaimDeps.startNow). */
   readonly startNow?: true;
 }

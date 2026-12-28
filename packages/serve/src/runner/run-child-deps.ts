@@ -236,6 +236,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
       ...(typeof given.onSandbox === "function" ? { onSandbox: given.onSandbox as HeldComputerAsk["onSandbox"] } : {}),
       ...(typeof given.onComputerNote === "function" ? { onComputerNote: given.onComputerNote as HeldComputerAsk["onComputerNote"] } : {}),
       ...(typeof given.onMade === "function" ? { onMade: given.onMade as HeldComputerAsk["onMade"] } : {}),
+      ...(typeof given.onLost === "function" ? { onLost: given.onLost as HeldComputerAsk["onLost"] } : {}),
       ...(given.startNow === true ? { startNow: true as const } : {}),
     };
     return await computerHere((await held.computer(ask)) as ClaimComputer, (line) => void channel.tryPost("runner", "log", [said(line)]));

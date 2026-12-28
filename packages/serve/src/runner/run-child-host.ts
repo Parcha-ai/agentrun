@@ -1874,6 +1874,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(typeof ask.onSandbox === "function" ? { onSandbox: ask.onSandbox } : {}),
           ...(typeof ask.onComputerNote === "function" ? { onComputerNote: ask.onComputerNote } : {}),
           ...(typeof ask.onMade === "function" ? { onMade: async (kind: string) => void (await ask.onMade!(String(kind))) } : {}),
+          ...(typeof ask.onLost === "function" ? { onLost: ask.onLost } : {}),
           ...(ask.startNow === true ? { startNow: true as const } : {}),
           // Read off the launch here, never the process's ask.
           ...(agentless ? { noFolder: true as const } : {}),

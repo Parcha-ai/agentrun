@@ -752,7 +752,7 @@ async function readPaused({ api, store }, id) {
 
 /** A claude-agent run with bash and background commands, held for a TUI: each of its claims handed a box of its own over
  *  the run's folder. `say` runs a model turn on a message holding the word: a command, else words. */
-async function idleClaude(t, launch = {}) {
+async function idleClaude(t, launch = {}, more = {}) {
   const asked = (request) => JSON.stringify(request.messages.findLast((message) => message.role === "user")?.content ?? "");
   const commands = { "write them": ["bash", "echo one > changed.txt && echo two >> changed.txt && echo new > untracked.txt"], "read them": ["bash", "cat changed.txt untracked.txt > read-back.txt"], "start the watcher": ["bash_background", "sleep 15; touch watcher-done"] };
   let release;
@@ -767,7 +767,19 @@ async function idleClaude(t, launch = {}) {
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, attachGraceMs: 2_000, attachIdleMs: IDLE }) }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
   const data = join(await scratch(t), "agents");
   const boxes = [];
-  const server = await serve(t, { faux: undefined, data, computerForClaim: async (launch) => (boxes.push(launch.epoch), streamingSandbox(runFolder(data, launch.agentId, launch.runId))) });
+  let lose;
+  const server = await serve(t, { faux: undefined, data, ...more, computerForClaim: async (launch, _store, deps) => {
+    boxes.push(launch.epoch);
+    const box = streamingSandbox(runFolder(data, launch.agentId, launch.runId));
+    lose = async () => {
+      const calls = box.computer.computer.overrides;
+      assert.ok(calls["process.list"]().processes.some((one) => one.running && one.argv[4] === "1"));
+      calls["process.list"] = () => { throw new Error("sandbox lost"); };
+      await box.release();
+      await deps.onLost?.("The sandbox was lost.");
+    };
+    return box;
+  } });
   await releasedRunners(server);
   await server.store.agents.create({ id: "claude", name: "claude" }, { id: "rev-idle", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["bash", "bash_background"] } });
   const id = `run-idle-${randomBytes(4).toString("hex")}`;
@@ -780,7 +792,7 @@ async function idleClaude(t, launch = {}) {
   }, "the run paused and released", 90_000);
   const send = (client, text) => client.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text }] } }, ack: randomUUID() });
   const askedWith = (words) => fake.messages().filter((request) => !Object.keys(request.results).length && asked(request).includes(words)).length;
-  return { ...server, id, fake, boxes, row, paused, send, askedWith, folder: runFolder(data, "claude", id) };
+  return { ...server, id, fake, boxes, row, paused, send, askedWith, lose: () => lose(), folder: runFolder(data, "claude", id) };
 }
 
 test("an idle claude-agent run pauses with its TUI open; a message wakes it once, the same conversation and its changed and untracked files there in a new box", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
@@ -885,6 +897,19 @@ test("a stop ends a paused claude-agent run at once, and a steer after it is ref
   assert.equal(late.status >= 400, true, JSON.stringify(late.body));
   assert.equal(run.askedWith("too late"), 0);
 });
+
+for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+  test(`${where}: Claude Code hears once when a live background command loses its sandbox`, { timeout: 150_000 }, async (t) => {
+    const run = await idleClaude(t, {}, more);
+    const tui = await attachClaude(t, run.url, run.token, run.id);
+    run.send(tui, "start the watcher");
+    await until(() => results(tui) >= 1, "the turn that started the command", 120_000);
+    await run.lose();
+    await until(() => run.askedWith("Background process 1 ended: its computer was lost.") === 1, "the loss turn", 12_000);
+    await run.paused();
+    assert.equal(run.askedWith("Background process 1 ended"), 1);
+  });
+}
 
 test("a claude-agent run with a background command running does not pause until it ends", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
   const run = await idleClaude(t);
