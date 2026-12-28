@@ -175,7 +175,8 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
     assert.ok(still.wakes <= 1, `woken once at most: ${JSON.stringify(still)}`);
     assert.deepEqual([still.state, still.sent, still.booked, still.held, still.words, still.rows], ["ended", 2, 2, 0, 1, ["taken"]]);
   });
-  test("approval, a message its program never takes as a steer: one wake at most while the approval is open, then asked once", { timeout: 120_000 }, async (t) => {
+  // OpenCode takes no message mid-turn: there is no steer to refuse.
+  if (harness !== "opencode") test("approval, a message its program never takes as a steer: one wake at most while the approval is open, then asked once", { timeout: 120_000 }, async (t) => {
     const { still, then } = await restPlay(t, harness, { rest: "approval", when: "after", refuses: true });
     assert.ok(still.wakes <= 1, `woken once at most: ${JSON.stringify(still)}`);
     assert.deepEqual(waits(still), ["parked", 1, 1, 0, 0, ["waiting"]]);
