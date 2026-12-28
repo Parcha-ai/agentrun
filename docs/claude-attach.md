@@ -19,6 +19,8 @@ stand-in session with the CLI's own recorded output:
   shim renames the run's tools for display only. The journal and the console keep their real names.
 - It draws the person's own prompt as they send it and drops a second copy with the same id. So a client's turn is sent
   back under the client's own id, live and in the history.
+- A message with a picture or a file, or too large for the run's connection (1 MiB), is refused in words by the shim
+  before it is sent or wakes the run; the terminal stays.
 - `!command` stays in the TUI's editor in this mode and is not sent. `@file` asks the session for suggestions and sends the text
   plain: no file of the person's machine is attached. `/model` asks the session (`list_models`, `set_model`): the list
   holds the run's model alone, and another is refused, as the run's model is set at its start. `/context` asks it too
