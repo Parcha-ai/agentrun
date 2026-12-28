@@ -182,6 +182,7 @@ import { startRefusedSweep } from "./jobs/refused-sweep.js";
 import { startNewRunnerWaits } from "./jobs/new-runner-waits.js";
 import { startUploadRetention } from "./jobs/upload-retention.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
+import { servedRunChanges } from "./run-changes.js";
 import { servedRunTrace } from "./run-trace.js";
 import { startUsageCoverage, type UsageAdapters } from "./usage-coverage.js";
 import { keptRunUsage, purgedRunUsage, servedLiveUsage, servedRunUsage } from "./run-usage.js";
@@ -4226,7 +4227,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     readRunLearning,
     readRunDiff,
   });
-  const { runRead, getRun, getRunGraph, getRunUsage, getRunExport, listRollouts: getRollouts, listRunRollouts, listRunRecordings, getRunTrace } = runReadRoutes({
+  const { runRead, getRun, getRunGraph, getRunUsage, getRunExport, listRollouts: getRollouts, listRunRollouts, listRunRecordings, getRunTrace, getRunChanges } = runReadRoutes({
     readSources, keptAnswers, ctx, learning, learningShown, runReadDepsFor, needRun,
     graphOf: (id) => runGraphView(store, id, runReadsDeps),
     usageOf: (id, from = readSources) => servedRunUsage({ serverSecrets: from.serverSecrets, signIns: from.signIns, sealKey }, from.store, id),
@@ -4238,6 +4239,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     scopedRollouts: (url) => listRollouts(store, url, scopeOf()),
     rolloutsOf: (id, url) => runRollouts(servedTimelineDeps, store, id, url, ctx),
     traceOf: (id, from = readSources, unread) => servedRunTrace(timelineDepsFor(from), from.store, id, ctx, unread),
+    changesOf: (id) => servedRunChanges(servedTimelineDeps, store, id, ctx),
     log,
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
     wakes: runWakes(env),
@@ -5094,6 +5096,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await listRunRollouts(res, id, url);
       case "getRunTrace":
         return await getRunTrace(res, id, ended);
+      case "getRunChanges":
+        return await getRunChanges(res, id);
       case "pauseRun":
       case "resumeRun":
         return await runCommands.pauseOrResume(req, res, id, found.name);

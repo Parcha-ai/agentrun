@@ -5507,6 +5507,11 @@ check, the merge or the close of a pull request. A wake is 60 s away or more. On
 the run names it, or until the run or a person removes it. A run has at most 10 wakes at once, since those due together
 are one message of 20,000 characters at most.
 
+**Questions.** With a wake set, `ask_person` doesn't hold the run. It answers at once, the agent writes its question as the
+last words of the turn, and the run sleeps. A person's message is the answer. The run doesn't read `input_required`
+meanwhile, and no `run.needs_input` is sent. With no wake set the run waits on its question, and so it does when the model
+asks and sets its first wake in one answer. Approvals, budgets and hand-overs hold a run with or without a wake.
+
 **What ends a wake.** Stopping, cancelling, archiving or deleting the run. After a person removes one, the run sets none
 like it until a person writes to it again.
 
@@ -9491,6 +9496,7 @@ keyless Exa, as a capped codex run does; pi's own search request is held at its 
 plus 125,000 (5 searches) and its most fee, 5 searches at $0.01. What the request
 cost, booked once it answers, stops the next request through the cap, and a run whose booked spend passes its cap shows
 one timeline row saying by how much (`Spent $X, $Y over the run's cap of $Z`, in cents).
+Y is X minus Z, or “less than $0.01” when the two figures round to the same cent.
 
 The server also checks the run's cost after each response, as a backstop, and stops a run whose cost passed its cap.
 Either way the run keeps the answer it paid for: a run the cap stopped has `result: {output: null, final_answer}`, the

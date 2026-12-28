@@ -145,10 +145,11 @@ export function withOverCap(rows: TimelineEvent[], cap: number | undefined, { co
   // (usageParts) the spend. Past the cap by its exact part: spent, said so; by its holds alone: at most, never "spent".
   const parts = usageParts(rows[at]!.usage);
   const spent = parts?.known ?? usd;
-  // At the cap's decimals (cents for a cap of whole cents, the kernel's overCapFigures): what it went over by rounded up.
-  const [exact, most] = [overCapFigures(spent, cap), overCapFigures(usd, cap)];
-  const summary = !costWords ? (spent > cap + FIT_TOLERANCE ? "Over the run's cap" : "Possibly over the run's cap")
-    : spent > cap + FIT_TOLERANCE ? `Spent ${exact.spent}, ${exact.over} over the run's cap of ${exact.cap}` : `At most ${most.spent} spent, at most ${most.over} over the run's cap of ${most.cap}`;
+  const atMost = spent <= cap + FIT_TOLERANCE;
+  const figures = overCapFigures(atMost ? usd : spent, cap, atMost);
+  const summary = !costWords ? (atMost ? "Possibly over the run's cap" : "Over the run's cap")
+    : atMost ? `${figures.spent.replace(/^at most/, "At most")} spent, ${figures.over} over the run's cap of ${figures.cap}`
+    : `Spent ${figures.spent}, ${figures.over} over the run's cap of ${figures.cap}`;
   const over: TimelineEvent = { ...usage, id: `${usage.id}:over_cap`, kind: "phase", summary, text: null };
   return [...rows.slice(0, at + 1), over, ...rows.slice(at + 1)];
 }

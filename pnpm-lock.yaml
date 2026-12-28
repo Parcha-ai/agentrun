@@ -536,6 +536,9 @@ importers:
       croner:
         specifier: 11.0.0
         version: 11.0.0
+      diff:
+        specifier: 8.0.4
+        version: 8.0.4
       disk:
         specifier: 1.15.1
         version: 1.15.1(zod@4.6.6)
