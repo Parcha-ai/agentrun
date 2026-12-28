@@ -31,8 +31,9 @@ export interface AttachDoor {
   /** A client's turn: queue `text` as the run's next message under `id`. Resolves once queued; a rejection is the
    *  client's answer (its `error`, and the host's error envelope as `envelope` when it has one). A rejection marked
    *  `mayHaveReached: true` is a failure after which the turn may still have reached the run: a stop sent while the
-   *  door held it goes to it as to a taken one. */
-  submit(text: string, id: string): Promise<void>;
+   *  door held it goes to it as to a taken one. `again`: the client says it sent this turn under this id before and had
+   *  no answer: the door queues it only if the first was not. `caller` is the host's to fill. */
+  submit(text: string, id: string, caller?: undefined, again?: boolean): Promise<void>;
   /** A client's stop: the run's turn stopped, as a person's stop-turn does. */
   interrupt(): Promise<void>;
 }
@@ -475,7 +476,8 @@ export class ClaudeAttachHub implements AttachTap {
         from = at;
       }
       const joined = lines.flatMap(joinedUuids).map((uuid) => wireId(uuid, submissionOf(uuid)));
-      return { frame: { history: messages.slice(from), open, ...(from > 0 ? { truncated: true } : {}) }, had: new Set([...messages.map((one) => one.uuid), ...joined]) };
+      // `again`: a second sending of a turn is taken (the door's submit).
+      return { frame: { history: messages.slice(from), open, again: true, ...(from > 0 ? { truncated: true } : {}) }, had: new Set([...messages.map((one) => one.uuid), ...joined]) };
     } catch (error) {
       this.source.log?.('claude attach: the history could not be read', { error: String((error as Error)?.message ?? error).slice(0, 200) });
       return { frame: { history: [], open, error: "agentrun: the run's conversation could not be read: attach again" }, had: new Set() };
@@ -499,10 +501,12 @@ export class ClaudeAttachHub implements AttachTap {
         const refusal = commandRefusal(text);
         if (refusal !== undefined) throw new Error(refusal);
         const given = event.uuid;
-        const id = typeof given === 'string' && UUID.test(given) && !this.wire.has(given) && !this.source.used(given) ? given : randomUUID();
+        // A second sending keeps its id: the door answers for it.
+        const again = frame.again === true && typeof given === 'string' && UUID.test(given);
+        const id = typeof given === 'string' && UUID.test(given) && (again || (!this.wire.has(given) && !this.source.used(given))) ? given : randomUUID();
         // Taken before the door answers: another client's turn under the same id gets one of its own.
         this.take(id);
-        await door.submit(text, id);
+        await (again ? door.submit(text, id, undefined, true) : door.submit(text, id));
         done();
         return true;
       } catch (error) {

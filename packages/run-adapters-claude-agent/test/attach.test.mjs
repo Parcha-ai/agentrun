@@ -867,7 +867,7 @@ test('a session made with attach: the client\'s turn runs under its id, and a la
   const first = client();
   const attached = session.attach(first, host);
   await tick();
-  assert.deepEqual(first.frames, [{ history: [], open: false }]);
+  assert.deepEqual(first.frames, [{ history: [], open: false, again: true }]);
 
   const uuid = '5e0bc1f2-8d0a-4c55-9a39-2f4b54b0a002';
   attached.receive({ event: { type: 'user', uuid, message: { role: 'user', content: 'hello' } }, ack: 'k1' });
