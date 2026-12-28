@@ -69,10 +69,11 @@ class CleanRedactsShippedShapesTest(TestCase):
 
     def test_a_token_after_an_escaped_newline_in_serialized_tool_arguments_is_redacted(self):
         token = "hf_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
-        for separator in ("\n", "\t", "\r"):
-            serialized = json.dumps({"command": f"export X=1{separator}{token}"})
-            self.assertIn("\\", serialized)
-            self.assertNotIn(token, clean(serialized, ()), repr(separator))
+        for separator in ("\n", "\t", "\r", "\b", "\f", "\u2028"):
+            for before in ("", "Bear" + "er "):
+                serialized = json.dumps({"command": f"export X=1{separator}{before}{token}"})
+                self.assertIn("\\", serialized)
+                self.assertNotIn(token, clean(serialized, ()), repr(separator))
 
     def test_a_link_with_a_port_and_an_at_sign_in_its_path_is_left_as_it_is(self):
         for link in ("http://localhost:3000/@scope/package", "https://example.com:8443/users/@alice/posts"):
