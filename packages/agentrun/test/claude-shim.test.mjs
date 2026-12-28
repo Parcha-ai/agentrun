@@ -636,6 +636,28 @@ test("an effort picked in the TUI, which says it is set whatever the run answers
   assert.deepEqual((await events("sort_order=asc&cursor=6")).data.map((event) => event.payload.content), [EFFORT_KEPT]);
 });
 
+test("/cost: get_session_cost is answered under its own id with where to read the run's cost, and nothing of it reaches the run", async (t) => {
+  const { hub, post, events } = await shimOf(t);
+  assert.equal((await post({ type: "control_request", request_id: "r-cost", request: { subtype: "get_session_cost" } })).status, 200);
+  assert.deepEqual(hub.got, []);
+  const [answer] = (await events("sort_order=asc&cursor=6")).data;
+  assert.deepEqual([answer.source, answer.payload.type, answer.payload.response], [
+    "worker",
+    "control_response",
+    { subtype: "error", request_id: "r-cost", error: `agentrun: see the run's cost with \`agentrun runs get ${RUN}\`` },
+  ]);
+});
+
+test("/cost leaves other control requests alone: a stop and another control request sent right after it still reach the run", async (t) => {
+  const { hub, post } = await shimOf(t);
+  await post({ type: "control_request", request_id: "r-cost", request: { subtype: "get_session_cost" } });
+  const interrupt = { type: "control_request", request_id: "r-stop", request: { subtype: "interrupt" } };
+  const other = { type: "control_request", request_id: "r-ctx", request: { subtype: "get_context_usage" } };
+  assert.equal((await post(interrupt)).status, 200);
+  assert.equal((await post(other)).status, 200);
+  assert.deepEqual(hub.got, [{ event: interrupt }, { event: other }]);
+});
+
 test("the person left the session: `closed` says so once the TUI has said it and holds no stream; not while one is open, nor for its other presence words", async (t) => {
   const { call, shim } = await shimOf(t);
   let how;
