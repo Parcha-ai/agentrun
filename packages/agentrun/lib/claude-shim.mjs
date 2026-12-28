@@ -813,13 +813,17 @@ function keepFiles(from, to) {
   return { saved, left };
 }
 
+/** The efforts the pinned CLI knows: its footer names the one in CLAUDE_CODE_EFFORT_LEVEL. */
+const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+
 /** How to launch the TUI on `shim`: `{ args, env, cwd, dir, keep(to), cleanup() }` (keep: keepFiles from its working folder). A throwaway folder (0700) with its config
  *  (onboarding done, its empty working folder trusted, so the person's own login, settings and hooks are never read), its
  *  data, state, cache and temporary files, and the shim's CA certificate, the dummy login, the proxy (every request goes through it), and the quiet list. Inherited
  *  ANTHROPIC_* and CLAUDE_* go. ANTHROPIC_MODEL is the run's model (the shim's), so the header is right as first drawn, in
  *  its 1M spelling: the TUI draws its header again only when the model's name changes, and the shim's init with the plain
- *  name, sent after the one with the box's folder, must change it. Its files are written new ("wx"), never over one already there. */
-export function claudeLaunch(shim, { env = process.env } = {}) {
+ *  name, sent after the one with the box's folder, must change it. CLAUDE_CODE_EFFORT_LEVEL is `effort`, the run's, when the CLI knows it: the
+ *  footer names it, else its own default. Its files are written new ("wx"), never over one already there. */
+export function claudeLaunch(shim, { env = process.env, effort } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agentrun-claude-"));
   const config = join(dir, "config");
   mkdirSync(config, { mode: 0o700 });
@@ -845,7 +849,7 @@ export function claudeLaunch(shim, { env = process.env } = {}) {
   const keeps = { XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"), XDG_CACHE_HOME: join(dir, "cache"), TMPDIR: tmp, TMP: tmp, TEMP: tmp };
   return {
     args: ["--cloud", shim.sessionId],
-    env: { ...kept, ...QUIET_ENV, ...proxy, ...keeps, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_OAUTH_TOKEN: DUMMY_TOKEN, NODE_EXTRA_CA_CERTS: caPath, ...(shim.model ? { ANTHROPIC_MODEL: `${shim.model}[1m]` } : {}) },
+    env: { ...kept, ...QUIET_ENV, ...proxy, ...keeps, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_OAUTH_TOKEN: DUMMY_TOKEN, NODE_EXTRA_CA_CERTS: caPath, ...(shim.model ? { ANTHROPIC_MODEL: `${shim.model}[1m]` } : {}), ...(EFFORTS.includes(effort) ? { CLAUDE_CODE_EFFORT_LEVEL: effort } : {}) },
     cwd: work,
     dir,
     keep: (to) => keepFiles(work, to),
