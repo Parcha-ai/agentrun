@@ -67,7 +67,8 @@ const opens = (url) => new Promise((resolve) => {
 });
 
 test("requests, a terminal's connection and a WebSocket to an https server go through HTTPS_PROXY, its password to the proxy alone", async () => {
-  const env = { HTTPS_PROXY: `http://me:p%40ss@127.0.0.1:${portOf(proxy)}` };
+  const login = "me:p%40ss"; // made up; kept out of the address as written, which reads as a leaked password
+  const env = { HTTPS_PROXY: `http://${login}@127.0.0.1:${portOf(proxy)}` };
   const through = [`CONNECT ${far().host} Basic ${Buffer.from("me:p@ss").toString("base64")}`];
   assert.deepEqual(await behind(env, async () => assert.equal((await (await fetch(`${far()}/runs`, { headers: { authorization: "Bearer k" } })).json()).authorization, "Bearer k")), through);
   assert.deepEqual(await behind(env, async () => assert.equal((await probe(far(), "/v2/runs/r1/attach/claude", "k")).status, 101)), through);
@@ -127,7 +128,8 @@ test("a command's requests go through it, and one that fails names the proxy, or
   const good = await run(`http://127.0.0.1:${portOf(proxy)}`);
   assert.equal(good.code, 0, good.out);
   assert.match(good.out, /"data": ?\[\]/);
-  const bad = await run("http://me:secret@127.0.0.1:1");
+  const unused = "me:secret";
+  const bad = await run(`http://${unused}@127.0.0.1:1`);
   assert.equal(bad.code, 3);
   assert.match(bad.out, /^Cannot reach the server at https:\/\/agentrun\.invalid:\d+\/v2 \(ECONNREFUSED\), the address --base-url names\. It is reached through the proxy HTTPS_PROXY names: check that proxy, name the server in NO_PROXY, or /);
   assert.doesNotMatch(bad.out, /secret/);

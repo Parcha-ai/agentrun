@@ -480,8 +480,16 @@ function relay(sock, base, path, token, onEnd, onRefused, onHeard, onPaused, gap
       const [, ...lines] = head.subarray(0, end).toString("latin1").split("\r\n");
       const rest = head.subarray(end + 4);
       const kept = lines.filter((line) => !/^(host|authorization|origin|cookie|user-agent):/i.test(line));
-      const { socket: remote, ready } = dial(base);
-      remote.once(ready, () => {
+      // The TUI gone first: no connection is made for it.
+      const gone = new AbortController();
+      local.on("error", () => local.destroy());
+      local.once("close", () => gone.abort());
+      dial(base, gone.signal).then((remote) => {
+        if (local.destroyed) return void remote.destroy();
+        const link = gaps.link(local, remote);
+        remote.on("error", () => remote.destroy());
+        remote.on("close", () => link.dropped());
+        local.on("close", () => link.gone());
         remote.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, `User-Agent: ${CLI_USER_AGENT}`, ...kept, "", ""].join("\r\n"));
         if (rest.length) remote.write(rest);
         // Bytes from the server alone (our own writes say nothing of the line). Once it has pinged, silence for `silentMs` (a
@@ -496,12 +504,7 @@ function relay(sock, base, path, token, onEnd, onRefused, onHeard, onPaused, gap
         remote.on("data", link.fromServer);
         local.on("data", link.fromClient);
         local.resume();
-      });
-      const link = gaps.link(local, remote);
-      remote.on("error", () => remote.destroy());
-      local.on("error", () => local.destroy());
-      remote.on("close", () => link.dropped());
-      local.on("close", () => link.gone());
+      }, () => local.destroy());
     };
     local.on("data", onData);
   });
