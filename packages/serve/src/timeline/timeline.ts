@@ -1160,8 +1160,9 @@ function createProjector(options: TimelineOptions) {
   const useRow = (conv: number, rowId: string, callId: string, name: string, args: Obj, raw: Obj, fields: Partial<TimelineEvent>) => {
     if (name === "ask_person" && raw.questions !== undefined && !withheldArgs.has(args)) {
       const questions = questionsOf(raw, text => scrubUrls((options.questionRedact ?? redactText)(text)));
+      const input = questions.length ? { questions } : {};
       return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), { question: questions.map(q => q.question).join(" ") }, options.labels),
-        tool_name: name, tool_use_id: callId, questions, ...(options.calls ? { tool_input: { questions } } : {}), ...fields });
+        tool_name: name, tool_use_id: callId, ...input, ...(options.calls ? { tool_input: input } : {}), ...fields });
     }
     return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), shown(args), options.labels), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...inputOf(args, raw), ...fields });
   };

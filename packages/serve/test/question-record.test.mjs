@@ -22,6 +22,16 @@ function replay(...calls) {
   return withAsks(timelineOf(entries, { calls: { result: 120000 } }));
 }
 
+test("a call without usable questions omits the list from its row and full input", () => {
+  for (const questions of [[], [null, {}, { question: " " }]]) {
+    const content = [{ type: "toolCall", id: "empty", name: "ask_person", arguments: { questions } }];
+    const entries = [{ id: 1, conversationId: 1, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "tool_use", content }] }];
+    const row = timelineOf(entries, { calls: { result: 120000 } }).find(r => r.kind === "tool_use");
+    assert.ok(!Object.hasOwn(row, "questions"));
+    assert.deepEqual(row.tool_input, {});
+  }
+});
+
 test("1. two plain calls preserve the exact waiting text, without new fields", () => {
   const rows = replay(plain, { question: "How?" });
   assert.deepEqual(pendingOf(rows), { kind: "question", question: "Why?\n\nHow?", asked_at: rows.at(-1).timestamp });
