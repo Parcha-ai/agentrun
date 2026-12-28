@@ -36,9 +36,10 @@ export function deferUntilRunEnd(): CommandOutcome {
 
 export function steerFailure(theGate: Gate, error: unknown): CommandOutcome {
   if (theGate.sealed) return { later: "the run is parking: the steer waits for its resume" };
-  return { refused: `the steer was not placed: ${(error as Error).message}` };
+  return { refused: `the steer was not placed: ${(error as Error)?.message ?? String(error)}` };
 }
 
+const STEER_WAITS_MS = [100, 200];
 type Attempt = () => Promise<CommandOutcome>;
 type Place = (attempt: Attempt, askOpen?: boolean) => Promise<CommandOutcome>;
 
@@ -54,17 +55,18 @@ export function orderedSteers(live: {
   const behind: Command[] = [];
   let retry: Attempt | undefined;
   let running = false;
+  let leftForClaim = false;
 
   async function drain(tried: number): Promise<void> {
     try {
       while (live.canPlace()) {
         if (retry) {
-          if (tried > 0) await new Promise<void>((resolve) => setTimeout(resolve, 100 * tried));
+          if (tried > 0) await new Promise<void>((resolve) => setTimeout(resolve, STEER_WAITS_MS[tried - 1]));
           if (!live.canPlace()) return;
           const outcome = await retry();
           if ("later" in outcome) return;
           if ("refused" in outcome) {
-            if (++tried < 3) continue;
+            if (++tried <= STEER_WAITS_MS.length) continue;
             console.warn(`[runner] a message was not placed after ${tried} tries (${live.said(outcome.refused)}). It and the messages behind it wait for another message or claim`);
             return;
           }
@@ -79,6 +81,9 @@ export function orderedSteers(live: {
         tried = 1;
       }
     } catch (error) {
+      // An unexpected error outside steer (for example a send whose result is unknown) cannot safely be
+      // retried. Leave its row and everything behind it for the next claim.
+      leftForClaim = true;
       console.warn(`[runner] a held message could not be placed: ${live.said(error)}`);
     } finally {
       running = false;
@@ -105,7 +110,9 @@ export function orderedSteers(live: {
   };
 
   async function inOrder(command: Command): Promise<CommandOutcome> {
-    if (!running && !retry) return live.placeNext(command);
+    if (leftForClaim) return { later: "a message ahead of this one waits for the next claim" };
+    if (!running && !retry && behind.length === 0) return live.placeNext(command);
+    if (!live.canPlace()) return deferUntilRunEnd();
     behind.push(command);
     if (!running) start(0);
     return { taken: true };
@@ -191,12 +198,11 @@ export function createTurnMessages(live: {
     const took = modelTook(steerId);
     const attempt: Attempt = async () => {
       if (theGate.sealed) return { later: "the run is parking: the steer waits for its resume" };
-      // Called at once, inside an async function: what steer() throws at once is a failed placing, as what its promise rejects is.
+      if (live.stopped || live.turnsOver) return deferUntilRunEnd();
       const placing = (async () => theSession.steer!(text, steerId, "steer", origin ? { origin } : undefined))();
       try {
-        // A resumed turn's CLI starts once its asked call is answered (`askOpen`), and the answer is delivered after this
-        // row: waited on here, the two would wait for each other. A placing that fails is tried again as the turn ends
-        // (cliSteerAnswered).
+        // The approval a resumed CLI waits for comes after this row. The queue waits off the delivery path.
+        // Without a queue, cliSteerAnswered handles an unread message at the turn's end.
         if (askOpen && !place) placing.catch(() => undefined);
         else await placing;
       } catch (error) {
