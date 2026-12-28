@@ -33,6 +33,7 @@ export function landedProblem(schema: Record<string, unknown>): string | undefin
     if (!isObject(call) || !only(call, ["tool", "args"])) return "has a call in any_of that is not an object with tool and args alone";
     if (typeof call.tool !== "string" || call.tool === "") return "has a call in any_of that names no tool";
     if (call.tool.startsWith("mcp:") || call.tool.startsWith("mcp__")) return `names ${JSON.stringify(call.tool)}: a tool is named by its own name, with no server`;
+    if (call.tool.startsWith("monid__")) return `names ${JSON.stringify(call.tool)}: a monid endpoint is named as it is granted, monid:<provider>/<endpoint>`;
     if (call.args !== undefined && !isObject(call.args)) return "has a call in any_of whose args is not an object";
   }
   return undefined;

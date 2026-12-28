@@ -279,6 +279,7 @@ test("a save refuses an x-landed of another shape, by field", { timeout: 60_000 
     { any_of: [{ tool: "" }], unless: UNLESS },
     { any_of: [{ tool: "mcp:fake/post_review" }], unless: UNLESS },
     { any_of: [{ tool: "mcp__fake__post_review" }], unless: UNLESS },
+    { any_of: [{ tool: "monid__faux__person__enrich" }], unless: UNLESS },
     { any_of: [{ ...one, args: [] }], unless: UNLESS },
     { any_of: [{ ...one, when: "x" }], unless: UNLESS },
   ];
