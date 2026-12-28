@@ -41,7 +41,7 @@ export interface OpenCodeProvider {
   gateway?: "litellm";
   /** Hold OpenCode's network, and that of all it starts, to the session's own model proxy and tools: it runs in this jail
    *  (agentrun-jail), where this process alone reaches its server, or the turn ends in words that begin
-   *  `model_login_egress`. Linux 6.7 or newer. Absent: this process's own network. */
+   *  `model_login_egress`. Linux 6.7 or newer, with CONFIG_TCP_MD5SIG. Absent: this process's own network. */
   egress?: OpenCodeEgress;
 }
 

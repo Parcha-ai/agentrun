@@ -84,8 +84,11 @@ install line. `OPENCODE_BIN` names a binary in place of the platform package's.
     answer from that port. The drive's password is still required behind it. A process that may trace this one or the
     jail (root, or an unconfined one of the same user) can take what this one holds, the password included, as it can
     without the jail.
-  - It needs Linux 6.7 or newer, a kernel with TCP-MD5, and an `agentrun-jail` of this release. Where the jail is
-    missing or refuses, the turn fails with an error that begins `model_login_egress`, and OpenCode never starts.
+  - It needs Linux 6.7 or newer, a kernel built with TCP-MD5 (`CONFIG_TCP_MD5SIG`), and an `agentrun-jail` of this
+    release. The jail checks the kernel for both before it starts anything; on one without TCP-MD5 it refuses with
+    `TCP_MD5SIG_EXT: ENOPROTOOPT`. Where the jail is missing or refuses, the turn fails before any model request, with an
+    error that begins `model_login_egress`, and OpenCode never starts. A host that wants to know before it takes a run
+    asks the jail itself first, with the same flags.
   - The check of the binary doesn't start OpenCode either (`verifyOpenCode(…, { start: false })`): the pinned sha256
     says its version. So the adapter refuses a platform with no pinned sha256, which today is every one but Linux x64.
   - A SIGTERM or SIGHUP to the jail ends no turn while this process lives. When this process ends, however it ends, so do

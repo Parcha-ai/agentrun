@@ -283,6 +283,29 @@ func TestTheDoorSaysWhyThereIsNoConnection(t *testing.T) {
 	}
 }
 
+// On a kernel without TCP-MD5 (no CONFIG_TCP_MD5SIG) the gate refuses a --serve pane and says what is missing, before its
+// CLI starts.
+func TestAServingPaneNeedsAKernelWithTCPMD5(t *testing.T) {
+	networkOnlyScene(t)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, theirs := callerPair(t)
+	marker := filepath.Join(t.TempDir(), "ran")
+	cmd := exec.Command(self, "-test.run=^TestHelper$", "--", "nomd5", "pane", "--network-only", "--serve", "3", "--parent", caller, "--", "/usr/bin/touch", marker)
+	cmd.ExtraFiles = []*os.File{theirs}
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != exitRefused ||
+		!strings.Contains(string(out), "gate: a network-only pane's network can't be held here: a listener no peer connects to: TCP_MD5SIG_EXT: ENOPROTOOPT: protocol not available; nothing ran") {
+		t.Errorf("%v\n%s", err, out)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the program ran")
+	}
+}
+
 func TestParsePaneServe(t *testing.T) {
 	for _, c := range []struct {
 		args []string
