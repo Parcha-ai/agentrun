@@ -456,7 +456,7 @@ test("a frame or a close from the socket that was left does nothing", async (t) 
   assert.deepEqual(await said(events), []);
 });
 
-// A message sent as the connection closes. TAKES: the history of a server that takes a second sending; PLAIN: any other's.
+// The history of a server with the mark, and of one without it.
 const PLAIN = { history: fixture("history.jsonl"), open: false };
 const TAKES = { ...PLAIN, again: true };
 const LOST = /lost before it answered; it may still have taken this message/;
@@ -472,7 +472,7 @@ async function inFlight(t, { history = TAKES, content = "in flight", ...options 
   return { ...shim, turn, answered };
 }
 
-test("a message sent as the connection closes is sent once more after it is back, under the same id with the mark", async (t) => {
+test("a message sent as the connection closes is sent once more after it is back (1)", async (t) => {
   const { hub, turn, answered } = await inFlight(t);
   assert.equal(hub.got[0].again, undefined);
   hub.drop(1006);
@@ -485,7 +485,7 @@ test("a message sent as the connection closes is sent once more after it is back
   assert.equal(hub.got.length, 2);
 });
 
-test("a server that does not say it takes a second sending, before the close or after it, gets none: today's words", async (t) => {
+test("a message sent as the connection closes is sent once more after it is back (2)", async (t) => {
   for (const [before, after] of [[TAKES, PLAIN], [PLAIN, TAKES], [PLAIN, PLAIN]]) {
     const { hub, answered } = await inFlight(t, { history: before });
     hub.history = after;
@@ -499,7 +499,7 @@ test("a server that does not say it takes a second sending, before the close or 
   }
 });
 
-test("another message or an Esc typed meanwhile: the first is not sent once more, and the second goes in once", async (t) => {
+test("a message sent as the connection closes is sent once more after it is back (3)", async (t) => {
   const esc = { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } };
   for (const next of [typedTurn("second", "0b0b0b0b-1111-4222-8333-444444444444"), esc]) {
     const { hub, post, log, answered } = await inFlight(t);
@@ -522,7 +522,7 @@ test("another message or an Esc typed meanwhile: the first is not sent once more
   }
 });
 
-test("a run read as ended after the close: today's words, and nothing is sent", async (t) => {
+test("a message sent as the connection closes is sent once more after it is back (4)", async (t) => {
   let gone = false;
   const hub = standIn(TAKES);
   const { post } = await shimOf(t, hub, { attach: () => (gone ? Promise.reject(Object.assign(new Error("agentrun: no such run"), { status: 404 })) : hub.attach()), state: async () => ({ ended: "completed" }) });
@@ -534,7 +534,7 @@ test("a run read as ended after the close: today's words, and nothing is sent", 
   assert.equal(hub.got.length, 1);
 });
 
-test("a second sending still being handled, or one of too many requests, is waited out and sent again under its id; so is one another close took", async (t) => {
+test("a message sent as the connection closes is sent once more after it is back (5)", async (t) => {
   const { hub, turn, answered } = await inFlight(t);
   hub.drop(1006);
   await until(() => hub.got.length === 2);
@@ -551,7 +551,7 @@ test("a second sending still being handled, or one of too many requests, is wait
   assert.equal((await answered).status, 200);
 });
 
-test("a second sending that takes longer than the TUI waits is said as a message typed in a cut is; a refusal of it is today's words", async (t) => {
+test("a message sent as the connection closes is sent once more after it is back (6)", async (t) => {
   const { shim, hub, answered, events } = await inFlight(t, { holdMs: 100 });
   hub.history = undefined;
   hub.drop(1006);

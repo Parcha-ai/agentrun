@@ -578,9 +578,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       held.set(payload, again ? undefined : firstWords(payload.message?.content));
       if (busy !== undefined) await new Promise((resolve) => setTimeout(resolve, Math.min(Math.max(busy, redialMs * 2 ** tries++), 60_000)).unref());
       // `takesAgain` false: the line closed during that wait, and the next history says whether it may still go.
-      if (busy === undefined || !takesAgain)
+      if (busy === undefined || !takesAgain) {
         do await new Promise((resolve) => live.push(resolve));
         while (!shut && !paused && away && !away.words);
+      }
       if (shut) return "agentrun: closed";
       held.delete(payload);
       if (again && (paused || away || !takesAgain || typings !== mine)) return LOST_WORDS;

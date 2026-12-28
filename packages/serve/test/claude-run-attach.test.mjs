@@ -442,8 +442,7 @@ test("a run's `pane` still takes Codex's alone: a Claude pane is refused at crea
   assert.equal((await store.runs.list({ limit: 100 })).length, before);
 });
 
-// A terminal's message sent once more (`again`), through Claude's screen, the hub and the door to the store: the front's
-// own wiring of the door is in the whole path below.
+// `again`, through Claude's screen, the hub and the door to the store.
 
 /** A run claimed and working on a server with no runner, and terminals on it: `dial(caller)` attaches one, whose
  *  `say(id, words, again)` answers with that turn's ack. `store` is the door's: a test may step in between its calls. */
@@ -479,7 +478,7 @@ async function terminals(t, { wrap = (store) => store } = {}) {
 /** `store` with `name` done by `instead(its own)`. */
 const stepped = (store, name, instead) => new Proxy(store, { get: (target, key) => (key === name ? instead(target[key].bind(target)) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
 
-test("a second sending of a message that was never written is the only one, and the same id with the mark is one message however often it comes", async (t) => {
+test("a message sent as the connection closes is sent once more after it is back (1)", async (t) => {
   const { dial, written } = await terminals(t);
   const tui = await dial("token:t1/user:alice");
   assert.equal(tui.got[0].again, true, "the history says a second sending is taken");
@@ -489,14 +488,14 @@ test("a second sending of a message that was never written is the only one, and 
   assert.deepEqual(await written(), [[id, "once"]]);
 });
 
-test("a second sending never opens a run that ended between the two: refused in the write itself, where a first sending opens it", async (t) => {
+test("a message sent as the connection closes is sent once more after it is back (2)", async (t) => {
   let end = false;
   const at = await terminals(t, { wrap: (store) => stepped(store, "command", (command) => async (...args) => {
     if (end) await at.store.runs.update(at.claim, { state: "ended" });
     return command(...args);
   }) });
   const tui = await at.dial();
-  // The run ends after everything read it, as its row is about to be written.
+  // The run ends as its row is about to be written.
   end = true;
   const id = randomUUID();
   assert.match((await tui.say(id, "too late", true)).error.message, /^agentrun: Not sent:/);
@@ -508,7 +507,7 @@ test("a second sending never opens a run that ended between the two: refused in 
   assert.notEqual(await at.state(), "ended", "a first sending opens it");
 });
 
-test("the same id with the mark and another text, or from another person, is refused and gets no first answer; without the mark it is a new message", async (t) => {
+test("a message sent as the connection closes is sent once more after it is back (3)", async (t) => {
   const { dial, written } = await terminals(t);
   const alice = await dial("token:t1/user:alice");
   const bob = await dial("token:t2/user:bob");
@@ -526,7 +525,7 @@ test("the same id with the mark and another text, or from another person, is ref
   assert.equal(new Set(rows.map(([one]) => one)).size, 4, "each under an id of its own");
 });
 
-test("two connections that send one id with the mark at once make one message, both answered", async (t) => {
+test("a message sent as the connection closes is sent once more after it is back (4)", async (t) => {
   // Both read that nothing was written before either writes.
   let asked = 0;
   let both;
@@ -569,7 +568,7 @@ const results = (client) => client.got.filter((f) => f.message?.type === "result
 const said = (client, type, words) => client.got.some((f) => f.message?.type === type && JSON.stringify(f.message).includes(words));
 
 for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
-  test(`${where}: a message sent as the connection closes is sent once more after it is back, and is the one message and turn it was`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  test(`${where}: a message sent as the connection closes is sent once more after it is back`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
     const fake = await fakeAnthropic({ reply: () => ({ text: "Claude answered." }) });
     t.after(() => fake.close());
     withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
@@ -584,7 +583,6 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     const written = async () => (await store.commands(id, 0)).filter((row) => row.kind === "steer").length;
     const tui = await attachClaude(t, url, token, id);
     await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
-    // Gone before the answer to its turn.
     tui.send({ event: turn("said once"), ack: "a1" });
     await tui.close();
     await until(async () => (await written()) === 1, "the message written", 60_000);

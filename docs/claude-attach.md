@@ -64,13 +64,17 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
 One JSON object per WebSocket text frame. The host redacts every frame it sends.
 
 Hub to client:
-- `{"history": [...], "open": bool, "truncated"?: true, "error"?: "..."}`: once, first. `open`: a turn runs now and
-  its result has not been sent. The latest 128 KB, a tool result past 4,000 characters as its size alone.
+- `{"history": [...], "open": bool, "again"?: true, "truncated"?: true, "error"?: "..."}`: once, first. `open`: a turn
+  runs now and its result has not been sent. `again`: this server takes a `user` message sent a second time. The latest
+  128 KB, a tool result past 4,000 characters as its size alone.
 - `{"message": <SDK message>}`: live, to every client; or a `control_response` to the one client that asked.
 - `{"ack": A}` or `{"ack": A, "error": {"message", "data"?}}`: the answer to a client's event that carried `ack`.
 
-Client to hub: `{"event": <payload as the TUI posted it>, "ack"?: A}`, where the payload is a `user` message, a
-`control_request`, or (later, for the run's asks) a `control_response`.
+Client to hub: `{"event": <payload as the TUI posted it>, "ack"?: A, "again"?: true}`, where the payload is a `user`
+message, a `control_request`, or (later, for the run's asks) a `control_response`. `again`: the client sent this `user`
+message before, under the same `uuid`, and had no answer. If the first was written, nothing is written and the answer
+is the first one's; another text or another person under that `uuid` is refused. If it was not written, it is checked
+as a first one is, and it does not open a run that has ended.
 
 ## Step 2: the host (`packages/serve`)
 
@@ -83,9 +87,9 @@ Client to hub: `{"event": <payload as the TUI posted it>, "ack"?: A}`, where the
   held value runs across goes as no history, with an error saying so. A message the redactor leaves no longer JSON, or
   one past 4 MiB, goes in its shape with its words withheld; an answer the client waits on goes as an error under its
   request's id. Only the messages a TUI draws: never a system message (it names the runner's folders) or a stream event.
-- **In.** `{"event", "ack"}` alone, its event a `user` turn (with an ack) or a `control_request`; any other event is
-  refused under its ack, anything else dropped. At most 256 acks of one client wait at once, and an ack still waiting
-  is refused again.
+- **In.** `{"event", "ack"}`, with `again` when it is `true`, and nothing else. Its event is a `user` turn (with an
+  ack) or a `control_request`; any other event is refused under its ack, anything else dropped. At most 256 acks of one
+  client wait at once, and an ack still waiting is refused again.
 - **One door.** A client's turn is the console's message (`attachMessage`), with its checks, as the person named at the
   attach. A failure on the server's side (its store, its network) is refused in plain words; the server's own refusals
   keep theirs. The hub answers `interrupt`, `get_context_usage` and `list_models`, and refuses `set_model` and every
