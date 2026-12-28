@@ -54,7 +54,7 @@ import { createClaimTurn, firstWorkflowIn, type Placement, type Served, waitForP
 import { CONTINUE_ORIGIN, CONTINUE_REQUEST, OUTPUT_RETRY_ORIGIN, OUTPUT_RETRY_REQUEST, continueRan, continueWritten, continued, outputRetried, outputRetryWritten } from "./loop/turn-replay.js";
 import { type CliRecord, openCliRecord } from "./loop/cli-record.js";
 import { claimMcpLifetime } from "./loop/claim-mcp.js";
-import { type ComputerNote, computerNoteRow, dueComputerNotes, piComputerNote, rowWords } from "./loop/computer-notes.js";
+import { type ComputerNote, computerNoteRow, dueComputerNotes, piComputerNote, rowWords, stoppedNote } from "./loop/computer-notes.js";
 import { observeTrace } from "./loop/observe.js";
 import { messageEntries, unansweredMessages } from "./loop/unanswered.js";
 import { createTurnMessages, deferUntilRunEnd, deliveryRace, openAsk, steerFailure, writesCliMessage, type TurnEnd } from "./loop/turn-messages.js";
@@ -66,7 +66,7 @@ const STOPPED_TURN_CUT_MS = 10_000;
  *  takeover's note, its computer's hold, the learning seed it laid, the computer it made), a person's own command's
  *  row (USER_SHELL), which is no turn, and a message's send mark (messageSending): read past when a claim asks whether the
  *  run's root ends on its end (a fresh reopen). */
-const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, COMPUTER_NOTE, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED, USER_SHELL, HOLD_TURN, KINDS.messageSending]);
+const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, COMPUTER_NOTE, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED, USER_SHELL, HOLD_TURN, KINDS.messageSending, KINDS.backgroundStopped]);
 
 
 /** The root's last entry a reopen reads (`entries`, the root's, oldest first): past the bookkeeping any claim writes before
@@ -4177,9 +4177,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         stopLooking?.();
         if (spec.hands && background) {
           const hands = spec.hands;
-          for (const key of background.told) toldNow.add(key);
+          for (const key of [...background.told, ...background.stopped.keys()]) toldNow.add(key);
           if (background.lost?.length) backgroundLost(hands, background.lost);
-          else if (background.started) armBackground(hands);
+          else if (background.started) armBackground(hands, background.stopped.keys());
           let looking = false;
           let shown: string | undefined;
           // The terminal's list of background commands: each look's alive set, redacted, sent when it changed (the first look of a pass always sends).
@@ -4196,8 +4196,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             try {
               const ends = await lookBackground(hands, toldNow, backgroundAhead(deps.redact.heldValues?.() ?? []));
               showTasks();
-              if (!ends?.length || (await wrapUp()) !== undefined) return;
-              for (const group of await tellTogether(ends)) {
+              // One a person stopped asks no turn: it is said beside the next message, and a later claim knows it from its row.
+              const stopped = record ? (ends ?? []).filter((end) => end.stopped) : [];
+              for (const { key, ranMs } of stopped) {
+                toldNow.add(key);
+                computerNotes.push(stoppedNote({ key, ranMs }));
+                await notesTo.commit((tx) => tx.appendEntry(wrapUpRoot.id, { kind: KINDS.backgroundStopped, data: { key, ranMs } }), context);
+              }
+              const own = (ends ?? []).filter((end) => !stopped.includes(end));
+              if (!own.length || (await wrapUp()) !== undefined) return;
+              for (const group of await tellTogether(own)) {
                 const keys = group.map((end) => end.key);
                 if (await tellBackground(backgroundWords(group, deps.redact), keys)) for (const key of keys) toldNow.add(key);
               }
@@ -4354,6 +4362,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           let stoppedSteer: string | undefined;
           // The turn's end on the record, after its last text: a CLI run reads working until here.
           for (const key of (await record?.turnEnded(outcome.status, outcome.error === undefined ? undefined : deps.redact(outcome.error), atQuestion || keyRefused !== undefined)) ?? []) readNow.add(key);
+          computerNotes = computerNotes.filter(({ stopped }) => stopped === undefined || !readNow.has(stopped));
           // Before anything asks what waits for its turn.
           for (let i = afterTurn.length - 1; i >= 0; i -= 1) if (afterTurn[i]!.origin === BACKGROUND_ORIGIN && allRead(backgroundKeys(afterTurn[i]!.requestId))) afterTurn.splice(i, 1);
           await harness.waitForIdle(context);

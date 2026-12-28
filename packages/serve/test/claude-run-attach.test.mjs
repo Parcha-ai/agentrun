@@ -1153,12 +1153,18 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     await until(() => listed().length === 0, "the list without it", 10_000);
     assert.equal(results(tui), 1, "the turn in flight goes on");
     run.release();
-    await until(() => run.fake.messages().some((one) => one.text.includes("Background process 1 ended: stopped by the person at the terminal.")), "the model is told", 60_000);
     await until(() => results(tui) >= 2 && said(tui, "assistant", "Late."), "the turn in flight ends as it would have", 60_000);
+    const requests = run.fake.messages().length;
+    await run.paused();
+    assert.equal(run.fake.messages().length, requests, "no request for the stop");
+    // The run paused in between, so another claim says it, from the run's record.
+    assert.equal((await run.api("POST", `/runs/${run.id}/messages`, { content: "and now", expect_mode: "steer" })).status, 202);
+    await until(() => run.askedWith("and now") === 1, "the next message on the model", 120_000);
+    const STOPPED = "background process 1 was stopped by the person at the terminal.";
     assert.ok(tui.got.every((f) => f.message?.type !== "result" || f.message.is_error !== true), "no turn was stopped");
     const last = JSON.stringify(run.fake.messages().at(-1).body.messages);
-    assert.equal(last.split("Background process 1 ended").length - 1, 1, "told once");
-    await tui.close();
+    assert.equal(last.split(STOPPED).length - 1, 1, "told once");
+    assert.ok(!last.includes("its computer was lost"), "nothing else is said of it");
   });
 }
 

@@ -87,7 +87,7 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
   // `state.readMs`: how long the record takes to be read, each time.
   const scan = journal.scanEntries.bind(journal);
   journal.scanEntries = async (...given) => (state.readMs && (await quiet(state.readMs)), scan(...given));
-  const state = { lists: [], sends: [], steers: [], held: true, io: undefined, finish: undefined, ended: undefined, journal, store, claim, clock, lost };
+  const state = { lists: [], sends: [], steers: [], notes: [], held: true, io: undefined, finish: undefined, ended: undefined, journal, store, claim, clock, lost };
   const adapter = real ? { ...real, open: async (...given) => (state.session = await real.open(...given)) } : {
     id: "held-cli", check: () => [],
     // As Codex says of a call its script made: the answer goes to the script.
@@ -106,6 +106,10 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
         get state() { return phase; },
         async send(text, how) {
           state.sends.push({ text, how });
+          // As the real sessions do: the host's words go beside a message that begins a turn, and are said back once held.
+          const notes = io.hostNotes.due();
+          state.notes.push(...notes);
+          if (notes.length) await io.hostNotes.told(notes);
           // An open turn stays so until the test finishes it; a later one answers at once.
           turn = new Promise((resolve) => {
             const done = async () => (cap && (await pricedTurn(io.models).catch(() => {})), answer("Answer."), (phase = "idle"), resolve({ status: "completed" }));
@@ -864,7 +868,7 @@ test("the journal says what was told: a later claim reads the ids, and a record 
   const end = { kind: KINDS.end, data: { state: "ended" } };
   assert.equal(backgroundIn([...promise, end]).promised, false, "the run ended since, and its commands with it");
   assert.equal(backgroundIn([...promise, end, ...promise]).promised, true, "and made a new promise after a message opened it again");
-  assert.deepEqual(backgroundIn([]), { told: new Set(), started: false, promised: false });
+  assert.deepEqual(backgroundIn([]), { told: new Set(), stopped: new Map(), started: false, promised: false });
 });
 
 test("the words mark the output as data, and a log that holds the closing mark cannot close it early", () => {
@@ -971,27 +975,103 @@ test("the terminal's list of background commands: sent at the pass's start (empt
   await run.release();
 });
 
-test("a person's stop of one command is one turn that says so, and the terminal's list then holds only the other; one that had just ended by itself is told as that", { timeout: 30_000 }, async (t) => {
+/** A person's stop as the terminal's door asks it, the box ending the command on the signal; and a message a person sends. */
+const stopOne = (box, id) => ((box.hands.processes.signal = async (handle) => (Object.assign(box.procs.find((one) => one.handle === handle), { running: false, signal: "TERM", endedAt: Date.now() }), {})), stopBackground(box.hands, id));
+async function says(run, text, message_id = "m-1") {
+  const body = { text, message_id };
+  const { id } = await run.store.command("run-1", { kind: "steer", body });
+  await run.loop.command({ id, kind: "steer", body });
+}
+const STOPPED_NOTE = /^AgentRun server note: background process 1 was stopped by the person at the terminal\. It ran 1 min \d+ s\.$/;
+
+test("a person's stop of one command starts no turn: it leaves the terminal's list, and the next message says it once; one that had just ended by itself is told as that", { timeout: 30_000 }, async (t) => {
   const box = computer();
   const run = await scenario(t, { box });
   await until(() => run.sends.length === 1, "the job's turn");
-  for (const command of ["bash a.sh", "bash b.sh", "bash c.sh"]) await call(box, "bash_background", { command });
+  for (const id of ["1", "2", "3"]) box.start(id, `bash ${id}.sh`);
+  armBackground(box.hands);
   await until(() => run.lists.at(-1)?.length === 3, "the three listed");
-  box.hands.processes.signal = async (handle) => (Object.assign(box.procs.find((one) => one.handle === handle), { running: false, signal: "TERM", endedAt: Date.now() }), {});
-  await stopBackground(box.hands, "1");
-  await until(() => run.sends.length === 2, "the turn for the stop");
-  assert.match(run.sends[1].text, /^Background process 1 ended: stopped by the person at the terminal\.\nCommand: bash a\.sh\./);
+  await stopOne(box, "1");
   await until(() => run.lists.at(-1).length === 2, "the list without it");
+  await quiet();
+  assert.equal(run.sends.length, 1, "no turn for the stop");
+  const marks = (await run.entries()).filter((entry) => entry.kind === KINDS.backgroundStopped);
+  assert.deepEqual(marks.map((entry) => Object.keys(entry.data).sort()), [["key", "ranMs"]], "on the record, without the command's words");
+  await says(run, "go on");
+  await until(() => run.sends.length === 2, "the message's turn");
+  assert.equal(run.sends[1].text, "go on");
+  assert.equal(run.notes.length, 1);
+  assert.match(run.notes[0], STOPPED_NOTE);
   // The command exits as the stop's signal reaches the box.
   box.hands.processes.signal = async () => (box.end("2", 4), {});
   await assert.rejects(stopBackground(box.hands, "2"), { message: "agentrun: that background command had ended already" });
   await until(() => run.sends.length === 3, "the turn for its own end");
   assert.match(run.sends[2].text, /^Background process 2 ended: exited with code 4\./);
   await quiet();
-  assert.equal(run.sends.length, 3, "each told once");
-  assert.equal((await run.told()).length, 2);
+  assert.deepEqual([run.sends.length, run.notes.length, (await run.told()).length], [3, 1, 1], "each told once");
   assert.deepEqual(run.lists.at(-1).map((one) => one.task_id), ["3"]);
   await run.release();
+});
+
+for (const [how, end] of [["its turn ends", "finish"], ["an Esc ends its turn", "esc"]]) test(`a person's stop during a turn steers nothing into it and starts none after it (${how}): the next message says it`, { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  box.start("1", "bash suite.sh");
+  armBackground(box.hands);
+  const run = await scenario(t, { box, open: true, steers: true });
+  await until(() => run.sends.length === 1, "the job's turn");
+  await stopOne(box, "1");
+  await quiet();
+  run[end]();
+  await quiet();
+  assert.deepEqual([run.steers.length, run.sends.length], [0, 1]);
+  await says(run, "go on");
+  await until(() => run.sends.length === 2, "the message's turn");
+  assert.equal(run.notes.length, 1);
+  assert.match(run.notes[0], STOPPED_NOTE);
+  await run.release();
+});
+
+test("a stopped command a tool's answer named as stopped, in a turn that ended well, is said no more", { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  const run = await scenario(t, { box, open: true, tools: boundTools(box) });
+  await until(() => run.sends.length === 1, "the job's turn");
+  const tool = (name, args, callId) => run.tools.find((one) => one.name === name).call(args, { callId, signal: run.io.signal });
+  await tool("bash_background", { command: "bash suite.sh" }, "call-1");
+  await stopOne(box, "1");
+  await quiet();
+  assert.match((await tool("bash_output", { id: "1" }, "call-2")).text, /^Background process 1 was stopped by the person at the terminal\. /);
+  run.finish();
+  await quiet();
+  await says(run, "go on");
+  await until(() => run.sends.length === 2, "the message's turn");
+  assert.deepEqual(run.notes, []);
+  await run.release();
+});
+
+for (const replaced of [false, true]) test(`a runner lost after a person's stop, before the next message${replaced ? ", its computer with it" : ""}: the later claim starts no turn for it, and says who stopped it, once`, { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  const first = await scenario(t, { box, open: true, tools: boundTools(box) });
+  await until(() => first.sends.length === 1, "the job's turn");
+  await first.tools.find((one) => one.name === "bash_background").call({ command: "bash suite.sh" }, { callId: "call-1", signal: first.io.signal });
+  first.finish();
+  await quiet();
+  await stopOne(box, "1");
+  await until(async () => (await first.entries()).some((entry) => entry.kind === KINDS.backgroundStopped), "the stop on the record");
+  await lose(first);
+  first.clock.now += 120_000;
+  const later = { ...(replaced ? computer() : box), ...(replaced ? { replaced } : { hands: { ...box.hands, processes: { ...box.hands.processes } } }) };
+  const second = await scenario(t, { box: later, on: first });
+  await quiet();
+  assert.deepEqual(second.sends.map((one) => one.text).filter((text) => /Background process/.test(text)), []);
+  const before = second.sends.length;
+  await says(second, "go on");
+  await until(() => second.sends.length === before + 1, "the message's turn");
+  await quiet();
+  const stops = second.notes.filter((words) => words.includes("background process"));
+  assert.equal(stops.length, 1, second.notes.join("\n"));
+  assert.match(stops[0], /^AgentRun server note: background process 1 was stopped by the person at the terminal\. It ran /);
+  assert.deepEqual(await second.told(), []);
+  await second.release();
 });
 
 test("an id a replaced box gives again, its files lost, is a new process: its end is told too", { timeout: 30_000 }, async (t) => {

@@ -66,14 +66,13 @@ const changed = (processes: Processes) => watchOf(processes).listeners.forEach((
 /** An answer says these processes ended: their keys, kept as read. */
 function noteRead(processes: Processes, ended: readonly ProcessInfo[]): string[] {
   const watch = watchOf(processes);
-  // A tool's answer cannot say who stopped a command, so the runner still tells that end.
-  const keys = ended.filter((info) => !stoppedByPerson(watch.stopped, info)).map(keyOf);
+  const keys = ended.map(keyOf);
   for (const key of keys) watch.read.add(key);
   if (ended.length) watch.alive = watch.alive.filter(({ id }) => !ended.some((info) => idIn(info) === id));
   return keys;
 }
 
-type State = { state: "running" } | { state: "exited"; exit_code: number | null; signal?: string };
+type State = { state: "running" } | { state: "exited"; exit_code: number | null; signal?: string; stopped_by?: "person" };
 
 /** A process's state as the computer reports its end; an exit code past 128 is said as the signal it stands for. */
 function stateOf(info: ProcessInfo): State {
@@ -83,9 +82,16 @@ function stateOf(info: ProcessInfo): State {
   return { state: "exited", exit_code: code, ...(signal ? { signal } : {}) };
 }
 
+/** A process's state as the tools answer it: an end a person's stop made says so. */
+const stateIn = (processes: Processes, info: ProcessInfo): State => {
+  const state = stateOf(info);
+  return state.state === "exited" && stoppedByPerson(watchOf(processes).stopped, info) ? { ...state, stopped_by: "person" } : state;
+};
+
 /** A state in words: `is running`, `exited with code 0`, `ended by signal TERM (exit code 143)`. */
 function stateWords(state: State): string {
   if (state.state === "running") return "is running";
+  if (state.stopped_by) return `was ${STOPPED_BY_PERSON}`;
   if (state.signal) return `ended by signal ${state.signal}${state.exit_code !== null ? ` (exit code ${state.exit_code})` : ""}`;
   return `exited with code ${state.exit_code}`;
 }
@@ -239,7 +245,7 @@ const bashOutput = async (processes: Processes, args: unknown): Promise<ToolAnsw
   const at = intArg(given.offset, "offset", 0, BACKGROUND_LOG_BYTES, 0);
   const max = intArg(given.max_bytes, "max_bytes", 1, BACKGROUND_PAGE_BYTES, BACKGROUND_PAGE_BYTES);
   const info = await find(processes, id);
-  const state = stateOf(info);
+  const state = stateIn(processes, info);
   let size: number;
   let capped: boolean;
   let page: Uint8Array = new Uint8Array();
@@ -287,7 +293,7 @@ const bashInput = async (processes: Processes, args: unknown): Promise<ToolAnswe
   const close = given.close === true;
   if (!text && !close) throw new Error("text is what to write: give some, or close: true to close stdin");
   const info = await find(processes, id);
-  if (!info.running) throw new Error(`background process ${id} ${stateWords(stateOf(info))}, so it takes no input`);
+  if (!info.running) throw new Error(`background process ${id} ${stateWords(stateIn(processes, info))}, so it takes no input`);
   // Ctrl-D at a line's start is the end of input; after a partial line (this call's text, or an earlier call's left
   // unterminated), the first one sends the line on and the second ends the input.
   const lines = partialLines(processes);
@@ -312,7 +318,7 @@ const bashSignal = async (processes: Processes, args: unknown): Promise<ToolAnsw
   const signal = typeof given.signal === "string" ? given.signal.trim().toUpperCase().replace(/^SIG/, "") : "";
   if (!(BACKGROUND_SIGNALS as readonly string[]).includes(signal)) throw new Error(`signal is one of ${BACKGROUND_SIGNALS.join(", ")}`);
   const info = await find(processes, id);
-  if (!info.running) throw new Error(`background process ${id} ${stateWords(stateOf(info))}, so no signal was sent`);
+  if (!info.running) throw new Error(`background process ${id} ${stateWords(stateIn(processes, info))}, so no signal was sent`);
   let note: string | undefined;
   try {
     ({ note } = await processes.signal(info.handle, signal as (typeof BACKGROUND_SIGNALS)[number]));
@@ -334,7 +340,7 @@ const bashList = async (processes: Processes): Promise<ToolAnswer> => {
   const sizes = await Promise.all(shown.map((info) => logSize(processes, info)));
   const listed = shown.map((info, i) => ({
     id: idIn(info),
-    ...stateOf(info),
+    ...stateIn(processes, info),
     size: sizes[i]?.size ?? 0,
     started: new Date(info.startedAt).toISOString().replace(/\.\d{3}Z$/, "Z"),
     ...(info.pty ? { tty: true } : {}),
@@ -438,16 +444,19 @@ export function onBackgroundChange(hands: Hands, listen: () => void, tells: () =
 }
 
 /** The run's record shows a background start, so a look is due once (a runner that took the run over): what a start in this
- *  runner's own tool call does by itself. */
-export function armBackground(hands: Hands): void {
-  if (hands.processes) watchOf(hands.processes).armed = true;
+ *  runner's own tool call does by itself. `stopped`: the keys the record says a person stopped. */
+export function armBackground(hands: Hands, stopped: Iterable<string> = []): void {
+  if (!hands.processes) return;
+  const watch = watchOf(hands.processes);
+  watch.armed = true;
+  for (const key of stopped) watch.stopped.add(key);
 }
 
 /** A background process that ended, as the box has it: its reader cuts secrets out before it shortens anything. `key` names
  *  it among all the run's: a box that lost the run's files gives its ids again. `tail` is the log's end, `before` what
  *  was read of the log ahead of it (`ahead`), so a secret that begins there is found whole. No `tail`: the box did not give
- *  the log, which is no empty one. */
-export type BackgroundEnd = { readonly lost?: true; readonly key: string; readonly id: string; readonly command: string; readonly how: string; readonly ranMs: number; readonly before: string; readonly tail: string | undefined; readonly capped?: true; readonly log: string };
+ *  the log, which is no empty one. `stopped`: a person's stop ended it. */
+export type BackgroundEnd = { readonly lost?: true; readonly stopped?: true; readonly key: string; readonly id: string; readonly command: string; readonly how: string; readonly ranMs: number; readonly before: string; readonly tail: string | undefined; readonly capped?: true; readonly log: string };
 const keyOf = (info: ProcessInfo) => `${idIn(info)}@${info.startedAt}`;
 /** A confirmed loss ends the last look's commands and any started since. On a replacement claim the
  *  journal supplies the starts instead. Keep the ends until the same look that tells exits sees them told. */
@@ -505,7 +514,8 @@ export async function lookBackground(hands: Hands, told: ReadonlySet<string>, ah
   watch.alive = listed.filter((info) => info.running).map((info) => ({ id: idIn(info), command: commandOf(info), startedAt: info.startedAt }));
   const ends: BackgroundEnd[] = [...watch.lost];
   for (const info of ended) {
-    ends.push({ key: keyOf(info), id: idIn(info), command: commandOf(info), how: stoppedByPerson(watch.stopped, info) ? STOPPED_BY_PERSON : stateWords(stateOf(info)), ranMs: Math.max(0, (info.endedAt ?? now) - info.startedAt), ...(await tailOf(processes, info, ahead)), log: logOf(idIn(info)) });
+    const stopped = stoppedByPerson(watch.stopped, info);
+    ends.push({ ...(stopped ? { stopped } : {}), key: keyOf(info), id: idIn(info), command: commandOf(info), how: stopped ? STOPPED_BY_PERSON : stateWords(stateOf(info)), ranMs: Math.max(0, (info.endedAt ?? now) - info.startedAt), ...(await tailOf(processes, info, ahead)), log: logOf(idIn(info)) });
   }
   return ends.sort((a, b) => Number(a.id) - Number(b.id));
 }

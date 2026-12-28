@@ -137,6 +137,10 @@ export const KINDS = {
    *  later claim of the run starts no computer and refuses each call of its tools short: computer-journal.ts
    *  computerTurnedOff. Neither a call nor a message, and never on the Timeline. */
   computerOff: "agentrun.computer.off",
+  /** A person stopped a background command of the run's (`key`: which, background.ts BackgroundEnd; `ranMs`), written on
+   *  the root by the runner's look that found it ended so, never with the command's words. The model is told with the next
+   *  message (loop/computer-notes.ts). Neither a call nor a message, and never on the Timeline. */
+  backgroundStopped: "agentrun.background.stopped",
   /** A grade's feedback round (runner/feedback-round.ts): the run opened again on a grade's words, asked no turn of the
    *  job's; its next end's end-of-run turn reads them (`text`, the `round`, whether the grade said right, the workflow a
    *  revision is asked of). Written on the root by the commit that takes the round's steer row. Neither a call nor a
