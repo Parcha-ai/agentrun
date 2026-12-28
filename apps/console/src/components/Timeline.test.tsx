@@ -212,7 +212,9 @@ describe("Timeline question choices", () => {
   }
 
   it("shows the offered choices and marks only the picked one in words", () => {
-    const el = show([ask, reply]);
+    const el = show([{ ...ask, summary: "Waiting for you: Which format? [PDF, CSV]", text: "Which format? [PDF, CSV]" }, reply]);
+    expect(el.textContent).toContain("Which format?");
+    expect(el.textContent).not.toContain("[PDF, CSV]");
     expect([...el.querySelectorAll("ul li")].map(item => item.textContent)).toEqual(["PDF", "CSVPicked"]);
     expect(el.querySelector("button ul, ul button, ul input")).toBeNull();
   });
@@ -233,6 +235,7 @@ describe("Timeline question choices", () => {
 
   it("never infers a pick from a written answer matching a label", () => {
     const el = show([ask, { ...reply, answers: [{ question: 0, text: "CSV" }] }]);
+    expect(el.querySelector("ul")?.textContent).toContain("CSV");
     expect(el.textContent).toContain("CSV");
     expect(el.textContent).not.toContain("Picked");
   });
