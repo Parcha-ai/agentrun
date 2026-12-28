@@ -403,6 +403,12 @@ export interface TurnRecordData {
   /** On a `completed` turn: the background processes whose end an answer of one of its calls gave the model (HostTool's
    *  `endsRead`), as keys. */
   readonly endsRead?: readonly string[];
+  /** The gateway's refusal of the run's model key that this turn ended on, as the run's end keeps it (EndData.modelKeySpent):
+   *  here too, for a claim that finds this end and no end of the run. */
+  readonly keySpent?: { readonly said: string; readonly at: string };
+  /** The run's usage could not be read afresh while this turn, which did not complete, ran: the run pauses at its end.
+   *  Here too, for a claim that finds this end and no pause. */
+  readonly usageStale?: true;
 }
 
 /** The newest plan standing a turn's end on the run's own conversation kept (TurnRecordData.planLimit). */

@@ -118,3 +118,15 @@ test("a model past the first 500 the gateway lists is found: the whole list is r
   const { bare } = await gateway(t, () => many);
   assert.deepEqual(await packageModel(bare, { tier: "balanced", prefer: "agent-model/particle-1" }, "pi"), { model: "agent-model/particle-1" });
 });
+
+test("claude-agent keeps a preferred Claude model on a gateway that serves it too (ANTHROPIC_BASE_URL), with or without a key of the server's, and says so where it can't", async (t) => {
+  const { bare } = await gateway(t, () => [...SERVED, "claude-sonnet-5-6"]);
+  const wanted = { tier: "balanced", prefer: "anthropic/claude-sonnet-5-6" };
+  const both = { ...bare, ANTHROPIC_BASE_URL: bare.AGENT_MODEL_BASE_URL.replace(/\/v1$/, "") };
+  assert.deepEqual(await packageModel(both, wanted, "claude-agent"), { model: "anthropic/claude-sonnet-5-6" });
+  const { AGENT_MODEL_API_KEY: _, ...keyless } = both;
+  assert.deepEqual(await packageModel(keyless, wanted, "claude-agent"), { model: "anthropic/claude-sonnet-5-6" }, "each run brings its own key");
+  const alone = await packageModel(bare, wanted, "claude-agent");
+  assert.equal(alone.model, undefined, "the agent runs on the server's default");
+  assert.match(alone.warning ?? "", /^model\.prefer anthropic\/claude-sonnet-5-6 is not used: .*claude-agent needs ANTHROPIC_API_KEY or OPENROUTER_API_KEY/);
+});

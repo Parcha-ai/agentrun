@@ -1,5 +1,8 @@
 # Code review for 18 cents
 
+> This is about version 0.4.0 of the `code-review` template. Later versions work differently: see
+> [the templates list](../../packages/serve/templates/README.md).
+
 Greptile is an industry-leading code review product. In March it moved from a flat price per seat to a dollar for every
 review past 50. Then our agents took off, and our bill went from $180 a month to $6,451:
 

@@ -51,6 +51,12 @@ public final class UiDriver {
 	static final long LAUNCH_POLL_MS = 50;
 	/** The windows a not_found names, at most. */
 	static final int WINDOWS_NAMED = 6;
+	/**
+	 * The packages of Android's permission screen, the system's own app that asks a person to allow or deny: AOSP's
+	 * name and the one on Google's builds. A window of one of these in front is a question waiting for an answer.
+	 */
+	private static final java.util.Set<String> PERMISSION_SCREENS = new java.util.HashSet<>(java.util.Arrays.asList(
+			"com.android.permissioncontroller", "com.google.android.permissioncontroller"));
 
 	private final Device device;
 	private final Shots shots;
@@ -213,12 +219,18 @@ public final class UiDriver {
 			for (Device.AxWindow w : windows) if (target.app.equals(appOf(w))) return w;
 			throw RpcError.notFound(named(target.app) + " has no window on the screen (" + shown(windows) + "): open it with apps.launch first");
 		}
+		Device.AxWindow front = front(windows);
+		if (front != null) return front;
+		throw RpcError.unsupported("the phone shows no window its accessibility tree can read (is the screen off or locked?)");
+	}
+
+	/** The window in front: the active app window, else the focused or first one, else any; null when there is none. */
+	private static Device.AxWindow front(List<Device.AxWindow> windows) {
 		for (Device.AxWindow w : windows) if ("application".equals(w.type()) && w.active()) return w;
 		for (Device.AxWindow w : windows) if ("application".equals(w.type()) && w.focused()) return w;
 		for (Device.AxWindow w : windows) if ("application".equals(w.type())) return w;
 		for (Device.AxWindow w : windows) if (w.active()) return w;
-		if (!windows.isEmpty()) return windows.get(0);
-		throw RpcError.unsupported("the phone shows no window its accessibility tree can read (is the screen off or locked?)");
+		return windows.isEmpty() ? null : windows.get(0);
 	}
 
 	/**
@@ -239,7 +251,9 @@ public final class UiDriver {
 	 * apps.launch answers once the app has a window on the screen (the protocol's rule), so a look right after it finds
 	 * one. On a phone the app's task is in front a few hundred ms before its window reaches the accessibility tree, and
 	 * the window then animates in: this waits for a window of the app, then for the screen to settle, up to
-	 * LAUNCH_WINDOW_MS in all, and is a timeout in words past it. With the tree off, the app's task in front is the sign.
+	 * LAUNCH_WINDOW_MS in all, and is a timeout in words past it. An app may be behind Android's permission screen by
+	 * then, with no window of its own: the words say so, and the question is left for the caller to answer. With the tree
+	 * off, the app's task in front is the sign.
 	 */
 	public void launched(String app, Wire.Cancel cancel) throws InterruptedException {
 		Device.Clock clock = device.clock();
@@ -264,6 +278,10 @@ public final class UiDriver {
 				return;
 			}
 			if (clock.now() - begun >= LAUNCH_WINDOW_MS) {
+				Device.AxWindow front = front(windows);
+				if (front != null && PERMISSION_SCREENS.contains(appOf(front))) {
+					throw RpcError.timeout("apps.launch: " + named(app) + " was started, and a question of the system is in front of it: look with ui.observe and answer it (no window of the app within " + LAUNCH_WINDOW_MS + " ms)");
+				}
 				throw RpcError.timeout("apps.launch: " + named(app) + " opened no window within " + LAUNCH_WINDOW_MS + " ms (" + shown(windows) + ")");
 			}
 			cancel.check();
@@ -967,8 +985,9 @@ public final class UiDriver {
 
 	/**
 	 * Scrolls by (dx, dy) points: dy above 0 shows what is below. Without foreground, one accessibility scroll of the
-	 * element (a page, whatever the amount). With it, swipes inside the element or the window, each holding still at
-	 * its end so the list stops where the finger does.
+	 * element (a page, whatever the amount). When the element accepts it and nothing is seen to move, its other action
+	 * for the same direction, where it lists one, is tried once. With foreground, swipes inside the element or the
+	 * window, each holding still at its end so the list stops where the finger does.
 	 */
 	private Map<String, Object> scroll(Step s, AxNode node, boolean foreground, Outline.Frame frame, Device.AxWindow window, Sign sign) throws Refused, InterruptedException {
 		Device.Clock clock = device.clock();
@@ -979,7 +998,14 @@ public final class UiDriver {
 			String dir = vertical ? (s.dy > 0 ? "ACTION_SCROLL_DOWN" : "ACTION_SCROLL_UP") : (s.dx > 0 ? "ACTION_SCROLL_RIGHT" : "ACTION_SCROLL_LEFT");
 			String paged = (vertical ? s.dy : s.dx) > 0 ? "ACTION_SCROLL_FORWARD" : "ACTION_SCROLL_BACKWARD";
 			String action = actions.contains(dir) ? dir : actions.contains(paged) ? paged : null;
-			if (action != null && node.perform(action, null)) return answer("semantic", sign.seen());
+			if (action != null && node.perform(action, null)) {
+				boolean moved = sign.seen();
+				// The page action names no direction: on an element that also scrolls the other way it may move that one.
+				boolean across = vertical ? actions.contains("ACTION_SCROLL_LEFT") || actions.contains("ACTION_SCROLL_RIGHT")
+						: actions.contains("ACTION_SCROLL_UP") || actions.contains("ACTION_SCROLL_DOWN");
+				if (!moved && !across && action.equals(dir) && actions.contains(paged)) moved = node.perform(paged, null) && sign.seen();
+				return answer("semantic", moved);
+			}
 		}
 		foreground(foreground, "scroll " + (s.ref != null ? s.ref : "at a point") + ": a swipe");
 		Device.Display d = device.display();

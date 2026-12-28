@@ -72,7 +72,7 @@ packages() {
 	DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
 		build-essential pkg-config libpq-dev libffi-dev libssl-dev \
 		"postgresql-$PG_MAJOR" "postgresql-$PG_MAJOR-pgvector" valkey-server \
-		jq zip unzip openssh-client procps lsof less gpgv tmux >/dev/null
+		jq zip unzip openssh-client procps lsof less gpgv tmux iproute2 strace >/dev/null
 	rm -rf /var/lib/apt/lists/*
 	rm -f /etc/ssl/private/ssl-cert-snakeoil.key /etc/ssl/certs/ssl-cert-snakeoil.pem
 	# The server's own programs, which Debian keeps off PATH (psql and pg_isready are on it already).
@@ -156,7 +156,7 @@ checked() {
 	tool_uid
 	added=$(setid | LC_ALL=C comm -13 "$SETID_BASE" -)
 	[ -z "$added" ] || { echo "the dev image adds setuid or setgid files: $added" >&2; exit 1; }
-	for x in gcc g++ make pkg-config jq zip unzip gpgv tmux ssh ps lsof less flock timeout psql pg_isready initdb pg_ctl postgres valkey-server valkey-cli redis-server redis-cli "$SERVICES" "$OP_SHIM"; do
+	for x in gcc g++ make pkg-config jq zip unzip gpgv tmux ip strace ssh ps lsof less flock timeout psql pg_isready initdb pg_ctl postgres valkey-server valkey-cli redis-server redis-cli "$SERVICES" "$OP_SHIM"; do
 		command -v "$x" >/dev/null || { echo "the image has no $x" >&2; exit 1; }
 	done
 	[ "$(go env GOVERSION)" = "go$GO_VERSION" ] || { echo "the image's go is not $GO_VERSION" >&2; exit 1; }

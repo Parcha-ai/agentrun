@@ -42,6 +42,7 @@ import {
   toolKey,
   transcriptOf,
   type TranscriptEntry,
+  withoutHunks,
 } from './host/process.js';
 import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SANDBOX_DOC } from './host/sandbox.js';
 import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest, within } from './app-server.js';
@@ -238,6 +239,8 @@ const SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-acce
 
 /** Codex's command actions that only read: a command made of these alone is `safe` (the note says "safe to repeat"). */
 const READ_ACTIONS = new Set(['read', 'listFiles', 'search']);
+/** The run's step for a summary, in the words a Pi run's timeline has. */
+const SUMMARISED_STEP = 'Summarized older context';
 
 /** The native journal stream that keeps each provider search Codex reported (`{ id, input }`), before its call and row. */
 const WEB_SEARCH_STREAM = 'codex.web_search';
@@ -1784,6 +1787,11 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       const handlers: AppServerOptions = {
         onNotification: (n) => {
           const child = children?.of(n.params);
+          // A summary Codex finished, the main thread's or a sub-agent's: a step on that conversation, after any search
+          // still on its way into the log. One refused, cut off or stopped never completes its item.
+          if (n.method === 'item/completed' && n.params?.item?.type === 'contextCompaction') {
+            afterSearches(() => ctx.live({ type: 'notice', text: SUMMARISED_STEP, ...(child === undefined ? {} : { conversation: child }) }));
+          }
           if (children && child !== undefined) {
             heard(n.method);
             children.note(child, n);
@@ -1986,6 +1994,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           await guard(synced());
           if (turnEnds < endsBefore + Math.max(1, t.ends)) await sleep(100);
         }
+        // The last rollout lines can start a script's end while its opening row is still being written.
+        await guard(Promise.all([code.waitForEnds(), children?.waitForEnds()]));
         const said = takeSaid(t);
         if (said) journal.message({ type: 'message', role: 'assistant', text: said });
         active = undefined;
@@ -2433,7 +2443,10 @@ export function repairOutput(state: SessionState, call: RolloutCall): string {
   // Codex's own sub-agent tools leave no record here: what one did stands on Codex's side.
   if (!e && call.namespace === 'collaboration') return 'Interrupted: the session stopped while this call ran. It may have taken effect: check list_agents before repeating it.';
   if (!e) return 'Not executed: the session stopped before this call started. Call it again if it is still needed.';
-  if (e.status === 'completed') return typeof e.output === 'string' ? e.output : JSON.stringify(e.output);
+  if (e.status === 'completed') {
+    const told = withoutHunks(e.output);
+    return typeof told === 'string' ? told : JSON.stringify(told);
+  }
   if (recoveryNote(state)?.calls.find((c) => c.callId === call.callId)?.status === 'retryable') return 'Interrupted before it reported a result. It is safe to repeat.';
   if (e.status === 'failed' && e.error) {
     if (e.error.interrupted && e.replay === 'safe') return 'Interrupted before it reported a result. It is safe to repeat.';

@@ -29,7 +29,8 @@ import javax.imageio.ImageWriter;
 /**
  * A scripted phone for the JVM: a launcher; Settings, whose list scrolls, whose "Network & internet" row opens the
  * Internet page and whose search entry opens a search field; and the ui fixture (the conformance suite's
- * ui-fixture.ts, as its Android app shows it). phoned's core runs over it in the unit tests, and FakeMain serves it on
+ * ui-fixture.ts, as its Android app shows it); and Android's permission question, which an app may ask before it shows
+ * (asksFirst). phoned's core runs over it in the unit tests, and FakeMain serves it on
  * stdio for the TypeScript side, the conformance suite and the live probe's dry run. Its clock is virtual in tests (a
  * sleep moves it on at once) and real under FakeMain; an app's delayed effects happen when the clock reaches them.
  */
@@ -39,6 +40,8 @@ public final class FakeDevice implements Device {
 	public static final String CHROME = "com.android.chrome";
 	/** The app whose activity Settings' search page is, on a phone. */
 	public static final String INTELLIGENCE = "com.android.settings.intelligence";
+	/** The system app whose screen a permission question is, as a Google phone names it. */
+	public static final String PERMISSIONS = "com.google.android.permissioncontroller";
 	/** The ui fixture's app id, as the conformance suite names it (src/conformance/ui-fixture.ts). */
 	public static final String FIXTURE = "ai.agentrun.uifixture";
 	/** The fixture's window, in points (ui-fixture.ts size), and its delays (SAVED_MS, NEXT_MS, NEXT_ANIMATE_MS). */
@@ -57,6 +60,7 @@ public final class FakeDevice implements Device {
 	static final int CHROME_WINDOW = 20;
 	static final int FIXTURE_WINDOW = 30;
 	static final int SECOND_WINDOW = 31;
+	static final int PERMISSION_WINDOW = 40;
 
 	/** Settings' rows, top to bottom: the list shows the first ten or so, and scrolls to the rest. */
 	private static final String[][] ROWS = {
@@ -118,6 +122,8 @@ public final class FakeDevice implements Device {
 	public int windowSkewY;
 	/** How long the fixture's second page stays before the app returns to its home window on its own. 0 stays. */
 	public long secondStaysMs;
+	/** The app whose launch leaves a permission question in front, with no window of its own, or null. */
+	public String asksFirst;
 
 	public FakeNode list;
 	public FakeNode network;
@@ -406,6 +412,15 @@ public final class FakeDevice implements Device {
 		bar.text = url == null ? "" : url;
 		root.add(bar);
 		show(CHROME_WINDOW, "Chrome", new Rect(0, 0, 1080, height), root, CHROME);
+	}
+
+	/** Android's permission question, in front of an app that shows no window until it is answered. */
+	public synchronized void permission() {
+		FakeNode root = FakeNode.of("android.widget.FrameLayout").at(0, 0, 1080, height);
+		root.add(text("Allow the app to send you notifications?", 80, 900, 1000, 1100),
+				text("Allow", 80, 1200, 1000, 1320).id(PERMISSIONS + ":id/permission_allow_button").tappable(),
+				text("Don\u2019t allow", 80, 1360, 1000, 1480).id(PERMISSIONS + ":id/permission_deny_button").tappable());
+		show(PERMISSION_WINDOW, null, new Rect(0, 0, 1080, height), root, PERMISSIONS);
 	}
 
 	// --- the ui fixture -------------------------------------------------------------------------------------------
@@ -842,7 +857,8 @@ public final class FakeDevice implements Device {
 				log.add("launch " + id + (url == null ? "" : " " + url));
 				if (apps.stream().noneMatch(a -> a.id.equals(id))) throw RpcError.notFound("the app (" + id + ") is not installed on this phone");
 				Runnable opens = () -> {
-					if (id.equals(CHROME)) chrome(url);
+					if (id.equals(asksFirst)) permission();
+					else if (id.equals(CHROME)) chrome(url);
 					else open(id);
 					animateIn();
 				};

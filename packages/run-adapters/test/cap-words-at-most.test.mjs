@@ -13,8 +13,8 @@ const PLAIN = [
   'spend_cap_reached (out of budget): Not sent: this run has spent $0.42 and holds $0.02 for steps still running, of its $0.50 cap, and the next step needs at least $0.12. Raise the cap to at least $0.57 to continue.',
   'spend_cap_reached: Not sent: this run has spent $0.42 of its $0.50 cap, and the next step, search, could cost up to $0.119 (quote). Raise the cap to at least $0.55 to continue.',
   'spend_cap_reached (out of budget): Not sent: this run has spent $0.42 of its $0.50 cap and is holding $0.02 for steps still running; the next step needs at least $0.12, more than the cap leaves even once the steps still running settle. Raise the cap to at least $0.57 to continue.',
-  "Spent $0.52, $0.03 over the run's cap of $0.50",
-  'spend_cap_reached: The run cost $0.52, $0.03 over its cap of $0.50.',
+  "Spent $0.52, $0.02 over the run's cap of $0.50",
+  'spend_cap_reached: The run cost $0.52, $0.02 over its cap of $0.50.',
 ];
 const says = (text) => text.includes(`at most ${leastMoney(SPENT)}`);
 
@@ -31,8 +31,12 @@ test('each refusal that says the spend says "at most" for it, rounded up, only w
   }
 });
 
+test('the excess bound uses the unrounded cap even when the displayed cap rounds up', () => {
+  assert.equal(overCapEnd(1.0184, 1.0051, true), 'spend_cap_reached: The run cost at most $1.02, at most $0.02 over its cap of $1.01.');
+});
+
 test('the words of a spend over the cap say "at most" for both figures, both rounded up, only where it is so', () => {
-  assert.deepEqual(overCapFigures(0.524, 0.5), { spent: '$0.52', over: '$0.03', cap: '$0.50' });
+  assert.deepEqual(overCapFigures(0.524, 0.5), { spent: '$0.52', over: '$0.02', cap: '$0.50' });
   assert.deepEqual(overCapFigures(0.524, 0.5, true), { spent: 'at most $0.53', over: 'at most $0.03', cap: '$0.50' });
   assert.ok(overCapWords(0.524, 0.5, true).includes('at most $0.53'));
 });

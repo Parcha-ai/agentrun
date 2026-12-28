@@ -83,17 +83,23 @@ function timed(args: Record<string, unknown>, now: number, until: number): { sou
   return { source, next };
 }
 
+/** The wakes `run` set on itself, `all` of them and those still `live`: set, or their last time come and not told yet. */
+async function wakesOf({ triggers }: { readonly triggers: Pick<Store["triggers"], "list" | "pending" | "wakesAtHost"> }, run: Pick<WakeRun, "runId" | "agentId">, now: number): Promise<{ all: TriggerRow[]; live: TriggerRow[]; waiting: Set<string> }> {
+  const all = (await triggers.list(run.agentId)).filter((row) => wakeOf(row.target) && (row.target as { run_id?: unknown }).run_id === run.runId);
+  // Its time has come and it is not told yet: it waits here, or its host has it.
+  const waiting = new Set([...(await triggers.pending()).filter((firing) => firing.status === "due"), ...(await triggers.wakesAtHost(run.runId))].map((firing) => firing.triggerId));
+  return { all, waiting, live: all.filter((row) => (row.enabled && lastOf(wakeOf(row.target)!) > now) || (waiting.has(row.id) && row.disabled === null)) };
+}
+/** Whether `run` has a wake standing: one the wake tool's list shows. */
+export const wakeStands = async (store: Parameters<typeof wakesOf>[0], run: Pick<WakeRun, "runId" | "agentId">, now: number): Promise<boolean> => (await wakesOf(store, run, now)).live.length > 0;
+
 /** One call of the wake tool by `run`, answered in the model's words; `now` in ms. */
 export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, unknown>, callId: string | undefined, now: number): Promise<ToolExecutionResult> {
   const { action } = args;
   if (action !== "set" && action !== "list" && action !== "remove") return refuse('action is "set", "list" or "remove".');
   const odd = Object.keys(args).find((field) => args[field] !== undefined && args[field] !== null && !FIELDS[action]!.includes(field));
   if (odd !== undefined) return refuse(`${JSON.stringify(odd.slice(0, 40))} does not go with ${action}.`);
-  const all = (await store.triggers.list(run.agentId)).filter((row) => wakeOf(row.target) && (row.target as { run_id?: unknown }).run_id === run.runId);
-  // Its time has come and it is not told yet: it waits here, or its host has it.
-  const waiting = new Set([...(await store.triggers.pending()).filter((firing) => firing.status === "due"), ...(await store.triggers.wakesAtHost(run.runId))].map((firing) => firing.triggerId));
-  // Set, or its last time come and not told yet.
-  const live = all.filter((row) => (row.enabled && lastOf(wakeOf(row.target)!) > now) || (waiting.has(row.id) && row.disabled === null));
+  const { all, live, waiting } = await wakesOf(store, run, now);
   // A host in front of the server hears of its workspaces' pull requests, and knows a run's own by its branch's name.
   const workspace = await store.runs.workspace(run.runId);
   if (action === "list") return forModel(JSON.stringify({ wakes: live.map(viewOf), ...(workspace != null ? { branch_code: branchCode(run.runId) } : {}) }));

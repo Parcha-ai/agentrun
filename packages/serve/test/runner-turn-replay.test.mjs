@@ -13,6 +13,7 @@ import {
   continueWritten,
   outputRetried,
   outputRetryWritten,
+  recordedTurnEnd,
 } from "../dist/runner/loop/turn-replay.js";
 
 const input = (reason) => ({ kind: KINDS.input, data: { origin: { kind: "server", reason } } });
@@ -220,4 +221,30 @@ test("origin lookup short-circuits on a different entry kind", () => {
   assert.equal(continueWritten(entries), true);
   assert.equal(continued(entries), false);
   assert.equal(continueRan(entries), false);
+});
+
+const turnStart = { kind: KINDS.turnStart };
+const turnEnd = (data) => ({ kind: KINDS.turnEnd, data });
+const pause = { kind: "pause" };
+const bare = turnEnd({ status: "completed", stop: null });
+const failure = turnEnd({ status: "failed", stop: null, error: "no answer from the service" });
+const failureRead = { status: "failed", error: "no answer from the service" };
+const keySpent = { said: "the budget is spent", at: "2026-01-01T00:00:00.000Z" };
+
+for (const [name, entries, expected] of [
+  ["no record", [], undefined],
+  ["no turn", [person, model], undefined],
+  ["a turn under way", [turnStart, model], undefined],
+  ["a completed turn", [turnStart, model, bare], { status: "completed" }],
+  ["a failed turn, with rows after its end", [turnStart, failure, model], failureRead],
+  ["an open turn after a failed one", [turnStart, failure, turnStart, model], undefined],
+  ["the run's end after the turn's", [turnStart, failure, { kind: KINDS.end }], undefined],
+  ["a pause after the turn's end", [turnStart, failure, pause], undefined],
+  ["a turn's end after a pause", [turnStart, pause, turnStart, bare], { status: "completed" }],
+  ["a turn the host stopped", [turnStart, turnEnd({ status: "failed", stop: { reason: "refused" } })], undefined],
+  ["a refused model key", [turnStart, turnEnd({ status: "failed", stop: null, keySpent })], { status: "failed", keySpent }],
+  ["stale usage", [turnStart, turnEnd({ status: "failed", stop: null, usageStale: true })], { status: "failed", usageStale: true }],
+  ["an old row with no stop", [turnEnd({ status: "interrupted" })], { status: "interrupted" }],
+]) test(`the newest turn's recorded end: ${name}`, () => {
+  assert.deepEqual(recordedTurnEnd(entries, (entry) => entry === pause), expected);
 });

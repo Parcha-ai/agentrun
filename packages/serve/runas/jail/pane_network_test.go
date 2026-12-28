@@ -180,3 +180,70 @@ func TestANetworkOnlyPanesEndKillsItsOwnAlone(t *testing.T) {
 	}
 	victimOutlivesThePane(t, s.victim)
 }
+
+// A platform that stops a machine signals every process in it, a CLI's jail too. With --hold-stops a pane goes on through
+// those signals and ends only with its CLI or its caller; without it the first one ends it.
+func TestANetworkOnlyPaneHoldsStopsUntilItsCallerGoes(t *testing.T) {
+	s := networkOnlyScene(t)
+	gone := func(pid int, within time.Duration) bool {
+		for deadline := time.Now().Add(within); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if !alive(pid) {
+				return true
+			}
+		}
+		return !alive(pid)
+	}
+	for _, held := range []bool{true, false} {
+		flag := ""
+		if held {
+			flag = "--hold-stops"
+		}
+		pids := filepath.Join(s.scratch, "pids-"+strconv.FormatBool(held))
+		// The jail's caller is this shell, so the test can end it. The CLI writes its own pid, then its jail's.
+		caller := exec.Command("/bin/sh", "-c", `"$1" pane --network-only $2 --parent $$ -- /bin/sh -c 'echo $$ $PPID > "$1.new" && mv "$1.new" "$1"; exec /bin/sleep 300' sh "$3" & wait`, "sh", jailBinary(t), flag, pids)
+		caller.Env = []string{"PATH=/usr/bin:/bin"}
+		if err := caller.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { caller.Process.Kill(); caller.Wait() })
+		var cli, jail int
+		for deadline := time.Now().Add(5 * time.Second); cli == 0; time.Sleep(10 * time.Millisecond) {
+			if raw, err := os.ReadFile(pids); err == nil {
+				if _, err := fmt.Sscan(string(raw), &cli, &jail); err != nil {
+					t.Fatalf("the pids: %q", raw)
+				}
+			} else if time.Now().After(deadline) {
+				t.Fatal("the CLI never ran")
+			}
+		}
+		t.Cleanup(func() { syscall.Kill(jail, syscall.SIGKILL) })
+		for _, stop := range []syscall.Signal{syscall.SIGINT, syscall.SIGHUP, syscall.SIGTERM} {
+			syscall.Kill(jail, stop)
+		}
+		if !held {
+			if !gone(cli, 2*time.Second) || !gone(jail, 2*time.Second) {
+				t.Error("without --hold-stops: a stop left the pane running")
+			}
+			continue
+		}
+		if gone(cli, 500*time.Millisecond) || !alive(jail) {
+			t.Fatal("with --hold-stops: a stop ended the pane")
+		}
+		// Its caller, killed, runs no close: the pane still ends. It is a zombie until this test reaps it.
+		caller.Process.Kill()
+		if !gone(cli, 2*time.Second) || !gone(jail, 2*time.Second) {
+			t.Error("with --hold-stops: the pane outlived its caller")
+		}
+	}
+}
+
+// Only a network-only pane holds stops: a terminal's pane ends on its hangup.
+func TestOnlyANetworkOnlyPaneHoldsStops(t *testing.T) {
+	var said bytes.Buffer
+	if _, _, code := parsePane([]string{"--hold-stops", "--parent", "7", "--", "/bin/cli"}, &said); code != exitRefused || !strings.Contains(said.String(), "--hold-stops needs --network-only") {
+		t.Errorf("exit %d: %s", code, said.String())
+	}
+	if p, _, code := parsePane([]string{"--network-only", "--hold-stops", "--parent", "7", "--", "/bin/cli"}, &said); code != 0 || !p.holdStops {
+		t.Errorf("exit %d, %+v: %s", code, p, said.String())
+	}
+}

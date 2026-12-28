@@ -18,11 +18,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
 import { childSignals, endedFirst, keptTerminal, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, endOf, goOn, ID, notYet, paneUp, probe, QUIET, recordPace, REFUSED, sayCapKept, signalled, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, endOf, GOES_ON, goOn, ID, joinRun, notYet, paneUp, probe, QUIET, recordPace, REFUSED, signalled, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
-
-/** The ends a message goes on from, with the conversation as it was. */
-const GOES_ON = new Set(["completed", "stopped"]);
 
 /** The Agent SDK release the claude-agent harness pins (its versions.ts CLAUDE_AGENT_SDK_VERSION), whose platform packages
  *  hold the Claude Code CLI it bundles, CLAUDE_VERSION (its CLAUDE_CODE_VERSION). A test holds the three equal. */
@@ -162,12 +159,13 @@ export const CLAUDE = {
   route: "POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/claude",
   help: [
     ["--agent AGENT_ID", "the agent to start a run of, on the claude-agent harness (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CLAUDE_AGENT, else the agent claude; on AgentRun cloud, AGENTRUN_CLAUDE_AGENT, else the claude agent made for you in the workspace, made when there is none, on the model your Claude Code settings name when the server offers it)"],
-    ["--run RUN_ID", "attach to a run on the claude-agent harness that is still going, at its conversation"],
-    ["--task TEXT", "the run's first message, its first turn (default: none: the run waits for the TUI's first message)"],
+    ["--run RUN_ID", "attach to a run on the claude-agent harness at its conversation; one that ended goes on with your next message, asked for here"],
+    ["--continue", "attach to the run last open in this folder, as --run does"],
+    ["--task TEXT", "the run's first message, its first turn (default: none: the run waits for the TUI's first message); with --run or --continue, its next one"],
     ["--max-cost-usd USD", "the run's cap"],
     ["--claude PATH", `the Claude Code CLI to run (default: CLAUDE_BIN, else claude on PATH when it is the harness's version, ${CLAUDE_VERSION}, else that version's npm package, fetched once into ~/.cache/agentrun/claude/ and checked against its pinned integrity)`],
   ],
-  options: { agent: { type: "string" }, run: { type: "string" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, claude: { type: "string" } },
+  options: { agent: { type: "string" }, run: { type: "string" }, continue: { type: "boolean" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, claude: { type: "string" } },
   async run({ values, env, io, cli }) {
     const say = "agentrun claude";
     if (values.agent !== undefined && values.run !== undefined) throw cli.fail(REFUSED, `${say} takes --agent AGENT_ID (a new run) or --run RUN_ID (one already started), not both.`);
@@ -183,25 +181,25 @@ export const CLAUDE = {
       if (error instanceof PinError) throw cli.fail(1, `${say}: ${error.message}`);
       throw error;
     }
-    let runId = values.run;
     // The body of a read of this run made on the way to the TUI (sayCapKept's, paneUp's, or this command's own): its
     // effort is the footer's.
     let runRead;
+    let runId;
     const noting = {
       ...cli,
       request: async (client, asked) => {
         const got = await cli.request(client, asked);
-        if (asked.method === "GET" && asked.path === `/runs/${encodeURIComponent(runId)}` && got.code === undefined && !got.late) runRead = got.bytes;
+        if (asked.method === "GET" && asked.path === `/runs/${encodeURIComponent(runId ?? values.run)}` && got.code === undefined && !got.late) runRead = got.bytes;
         return got;
       },
     };
-    if (values.run !== undefined && values.task !== undefined) io.stderr.write(`${say}: --task is not sent with --run: send it with agentrun runs message RUN_ID --content TEXT\n`);
+    const { capLine, sent } = await joinRun({ cli: noting, target, io, env, name: "claude", values, cap });
+    runId = values.run;
     let agent;
     let model;
     let ownRun;
     let starting;
     if (runId === undefined) ({ runId, agent, model, ownRun, starting } = await startPaneRun({ cli, target, io, values, env, name: "claude", harness: "claude-agent", label: "Claude Code", variable: "AGENTRUN_CLAUDE_AGENT", model: ownModel(env) }));
-    const capLine = values.run !== undefined ? await sayCapKept({ cli: noting, target, io, say, runId, cap }) : undefined;
     const path = attachPath(target, runId, "claude");
     let over;
     // The wait for the run's session stops at a refusal of the attach route as the shim's own does (a 4xx but 408 and
@@ -209,7 +207,7 @@ export const CLAUDE = {
     const waitRefusal = (status) => status !== 404 && refusal(status);
     const pace = recordPace();
     try {
-      await paneUp({ cli: noting, target, io, runId, path, pace, name: "claude", label: "Claude Code session", flags: targetFlags(values), refusal: waitRefusal, ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
+      await paneUp({ cli: noting, target, io, env, joined: values.run !== undefined, sent, runId, path, pace, name: "claude", label: "Claude Code session", flags: targetFlags(values), refusal: waitRefusal, ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined ? { ended: (status) => void (over = status) } : {}) });
     } catch (error) {
       await ownRun?.("its terminal never attached");
       throw error;
@@ -368,7 +366,7 @@ export const CLAUDE = {
       if (status || runEnded) ended = { status };
     }
     if (ended) {
-      io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its Claude Code session with it${goOn(ended.status, runId, targetFlags(values))}\n`);
+      io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its Claude Code session with it${goOn(ended.status, back)}\n`);
       sayKept();
       return 0;
     }
@@ -377,7 +375,7 @@ export const CLAUDE = {
       sayKept();
       return 1;
     }
-    io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId}${targetFlags(values)} --content TEXT, or the console\n  ${backgroundLine(runId, values)}\n`);
+    io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To go on with it, now or later: ${back}\n  ${backgroundLine(runId, values)}\n`);
     sayKept();
     return left || code === 0 ? 0 : 1;
   },

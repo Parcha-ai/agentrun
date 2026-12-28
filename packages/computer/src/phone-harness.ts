@@ -13,6 +13,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { STATUS_CODES } from "node:http";
+import { lookup as systemLookup } from "node:dns/promises";
 import { type AddressInfo, createConnection, createServer } from "node:net";
 import type { Duplex } from "node:stream";
 import { basename, isAbsolute } from "node:path";
@@ -21,6 +22,7 @@ import { adbEnv } from "./child-env.js";
 import { DaemonClient } from "./client.js";
 import { CreateRequests, endedWords, labelsDiffer, otherSpecWords } from "./create-requests.js";
 import { PHONE_GROUPS, PHONE_HARNESS } from "./descriptors/phone-harness.js";
+import { addressBytes, checkAddress, type Cidr, cidrOf, inCidr } from "./docker/egress-table.js";
 import { httpsBase, type Rest, rest } from "./hosted/rest.js";
 import { RUN_SERVER_LABEL, serverRequestId } from "./labels.js";
 import { type ComputerClient, type DaemonMethod, type DaemonMethods, type HelloResult, helloProblem } from "./protocol.js";
@@ -73,6 +75,8 @@ const SHELL_USER = "2000:2000";
 const DEFAULT_PHONED_PATH = fileURLToPath(new URL("./phoned.jar", import.meta.url));
 /** Where phoned's jars and logs go on a phone: the shell user's own directory. */
 const PHONE_TMP = "/data/local/tmp";
+/** The most an adb reply may hold: every answer read here is a few lines, and a program's stream (open) has its own bound. */
+const MAX_REPLY_BYTES = 1024 * 1024;
 /** How long a jar push may take: about 70 KB, over a link to a cloud phone. */
 const PUSH_TIMEOUT_MS = 120_000;
 /** How long phoned may take to start and answer hello: app_process starts a runtime first. */
@@ -284,6 +288,12 @@ export interface AdbTransport {
 	 */
 	open(service: string, options: { timeoutMs: number; transport: string }): Promise<Result<Duplex>>;
 	/**
+	 * The address a phone's host is reached at, which the endpoint of host:connect then names, so what was checked is what
+	 * adb connects to: a public one, or a failure in words that never hold the host or its addresses. A transport without
+	 * it is given the host as the phone harness names it.
+	 */
+	resolve?(host: string): Promise<Result<string>>;
+	/**
 	 * Stops the adb server this transport started for itself, if it did; the next request starts another. The provider
 	 * calls it once no connection to any of its phones is left. A transport over a server of someone else's has none.
 	 */
@@ -318,8 +328,10 @@ const freePort = () =>
  * ANDROID_ADB_SERVER_ADDRESS, ANDROID_SERIAL, ...) than its socket requests reach. The library reads no environment of
  * its own: the provider passes its env, the conformance module process.env. Without env, adb starts with none, and a
  * bare "adb" is found only on the default path: pass env, or adb's absolute path.
+ *
+ * lookup finds a host name's addresses, all of them; default the system's.
  */
-export function adbCli(path = "adb", { port: given, env }: { port?: number; env?: Readonly<Record<string, string | undefined>> } = {}): AdbTransport {
+export function adbCli(path = "adb", { port: given, env, lookup = systemAddresses }: { port?: number; env?: Readonly<Record<string, string | undefined>>; lookup?: (host: string) => Promise<string[]> } = {}): AdbTransport {
 	// Every spawned adb names the server the socket requests go to: without -P it would take its own default, 5037 or
 	// ANDROID_ADB_SERVER_PORT, and start or ask another server.
 	const spawnEnv = adbEnv(env);
@@ -337,11 +349,12 @@ export function adbCli(path = "adb", { port: given, env }: { port?: number; env?
 	};
 	const spawned = (port: number, args: string[], { timeoutMs, signal, input }: Parameters<AdbTransport["run"]>[1]) =>
 		new Promise<Result<AdbResult>>((resolve) => {
-			const child = execFile(path, ["-P", String(port), ...args], { encoding: "buffer", env: spawnEnv, timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024, ...(signal ? { signal } : {}) }, (error, stdout, stderr) => {
+			const child = execFile(path, ["-P", String(port), ...args], { encoding: "buffer", env: spawnEnv, timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: MAX_REPLY_BYTES, ...(signal ? { signal } : {}) }, (error, stdout, stderr) => {
 				const code = (error as NodeJS.ErrnoException | null)?.code;
 				if (code === "ENOENT") {
 					return resolve(fail("not_found", `the phone provider needs adb (Android platform-tools) on this machine: ${path} is not there; install platform-tools or give the provider's adb option`));
 				}
+				if (error && (code as unknown) === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return resolve(overLimit("adb"));
 				if (error && (error as { killed?: boolean }).killed) return resolve(fail("timeout", `adb did not finish within ${timeoutMs / 1000} s, so it was killed`));
 				if (error && signal?.aborted) return resolve(fail("aborted", "adb was aborted"));
 				if (error && typeof (error as { code?: unknown }).code !== "number") return resolve(vendorFail("phone-harness",`adb could not run: ${error.message.split("\n")[0]}`));
@@ -388,7 +401,9 @@ export function adbCli(path = "adb", { port: given, env }: { port?: number; env?
 		if (!up.ok) return up;
 		const port = await portNow();
 		return new Promise((resolve) => {
-			let buffer = Buffer.alloc(0);
+			// The answer's pieces, joined once, when it has ended.
+			let pieces: Buffer[] = [];
+			let size = 0;
 			let settled = false;
 			// With a transport: first host:transport-id, whose OKAY binds the socket to the phone; then the service.
 			let bound = transport === undefined;
@@ -403,11 +418,16 @@ export function adbCli(path = "adb", { port: given, env }: { port?: number; env?
 			const timer = setTimeout(() => done(fail("timeout", `the adb server did not answer ${what} within ${timeoutMs / 1000} s`)), timeoutMs);
 			socket.on("connect", () => socket.write(frame(bound ? service : `host:transport-id:${transport}`)));
 			socket.on("data", (chunk) => {
-				buffer = Buffer.concat([buffer, chunk]);
-				if (bound || buffer.length < 4) return;
+				if (settled) return;
+				pieces.push(chunk);
+				size += chunk.length;
+				if (size > MAX_REPLY_BYTES) return done(overLimit(what));
+				if (bound || size < 4) return;
+				const buffer = Buffer.concat(pieces);
 				const status = buffer.subarray(0, 4).toString("latin1");
 				if (status !== "OKAY") return done(adbAnswer(buffer, `host:transport-id:${transport}`));
-				buffer = buffer.subarray(4);
+				pieces = [buffer.subarray(4)];
+				size -= 4;
 				bound = true;
 				socket.write(frame(service));
 			});
@@ -417,6 +437,7 @@ export function adbCli(path = "adb", { port: given, env }: { port?: number; env?
 			});
 			socket.on("close", () => {
 				if (!bound) return done(vendorFail("phone-harness",`the adb server closed host:transport-id:${transport} before it answered`));
+				const buffer = Buffer.concat(pieces);
 				// A phone's service answers OKAY and then its output, with no length: the output is what follows.
 				if (transport !== undefined && buffer.subarray(0, 4).toString("latin1") === "OKAY") return done(ok(buffer.subarray(4).toString("utf8")));
 				done(adbAnswer(buffer, what));
@@ -454,10 +475,11 @@ export function adbCli(path = "adb", { port: given, env }: { port?: number; env?
 				buffer = Buffer.concat([buffer, chunk]);
 				while (!settled && buffer.length >= 4) {
 					const status = buffer.subarray(0, 4).toString("latin1");
-					// FAIL is followed by its hex length and words: wait for them, or for the close that ends them.
+					// FAIL is followed by its length, four hex digits, and that many bytes of words: wait for them, or for the
+					// close that ends them. Without a length there is nothing to wait for.
 					if (status !== "OKAY") {
-						const length = buffer.length >= 8 ? Number.parseInt(buffer.subarray(4, 8).toString("latin1"), 16) : Number.NaN;
-						if (status === "FAIL" && !(buffer.length >= 8 + length)) return;
+						const length = Number.parseInt(buffer.subarray(4, 8).toString("latin1"), 16);
+						if (status === "FAIL" && (buffer.length < 8 || buffer.length < 8 + length)) return;
 						return done(refused(buffer, asking === service ? what : asking));
 					}
 					buffer = buffer.subarray(4);
@@ -484,7 +506,15 @@ export function adbCli(path = "adb", { port: given, env }: { port?: number; env?
 			socket.on("close", onClose);
 		});
 	};
-	if (given !== undefined) return { run, server, open };
+	const resolve: AdbTransport["resolve"] = async (host) => {
+		const found = await lookup(host).catch((): string[] => []);
+		if (found.length === 0) return vendorFail("phone-harness", "the address of the phone's adb endpoint could not be found");
+		if (!found.every(isPublic)) return vendorFail("phone-harness", "the phone's adb endpoint is not at a public address, so it is not connected to");
+		// An IPv4 address first: a host without a way to IPv6 would reach none of the others.
+		const address = found.find((one) => !one.includes(":")) ?? found[0];
+		return ok(address.includes(":") ? `[${address}]` : address);
+	};
+	if (given !== undefined) return { run, server, open, resolve };
 	const stop: AdbTransport["stop"] = async ({ timeoutMs }) => {
 		if (started === undefined) return;
 		await started;
@@ -492,8 +522,20 @@ export function adbCli(path = "adb", { port: given, env }: { port?: number; env?
 		started = undefined;
 		picked = undefined;
 	};
-	return { run, server, open, stop };
+	return { run, server, open, resolve, stop };
 }
+
+const systemAddresses = async (host: string) => (await systemLookup(host, { all: true })).map(({ address }) => address);
+
+/** GKE's default Service range: public address space on paper, a cluster's own where the server runs in one. */
+const CLUSTER = cidrOf("34.118.224.0/20") as Cidr;
+const isPublic = (address: string): boolean => {
+	const bytes = addressBytes(address);
+	return bytes !== undefined && checkAddress(bytes, []).ok && !inCidr(bytes, CLUSTER);
+};
+
+/** A reply over MAX_REPLY_BYTES, which is read no further. */
+const overLimit = (what: string): Result<never> => vendorFail("phone-harness", `the answer to ${what} is over the ${MAX_REPLY_BYTES / 1024 / 1024} MiB limit of a phone's reply`);
 
 /** A service as error words name it: its kind and first word, never the rest (a shell command's code, an endpoint). */
 export function serviceWords(service: string): string {
@@ -682,6 +724,9 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	readonly #marks = new Map<string, { readonly mark: string | undefined; readonly host: string }>();
 	/** The adb link renewLine was given, by session id: a connect after it takes that one alone. undefined: it got none. */
 	readonly #renewed = new Map<string, AdbLink | undefined>();
+	/** Each phone host's address (AdbTransport.resolve), by host:port, kept while a connection to it is held: every one of
+	 *  them uses the same, as the adb server keeps one transport per endpoint. */
+	readonly #addresses = new Map<string, Promise<Result<string>>>();
 	/** The endpoints whose connection went silent (watched): the adb server may still list its transport as a device. */
 	readonly #silent = new Set<string>();
 	/** The phones whose DELETE has begun: none of them gets a new way in. */
@@ -1345,7 +1390,15 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		const { host, port, code } = link;
 		// The endpoint and the code never reach an argv: the endpoint goes to the adb server over its socket, the unlock as
 		// a shell service on a socket the server bound to the phone, and every spawned adb names the phone by its transport id.
-		const endpoint = `${host}:${port}`;
+		const named = `${host}:${port}`;
+		const resolving = this.#addresses.get(named) ?? this.#adb.resolve?.(host) ?? Promise.resolve(ok(host));
+		this.#addresses.set(named, resolving);
+		const address = await resolving;
+		if (!address.ok) {
+			if (this.#addresses.get(named) === resolving) this.#addresses.delete(named);
+			return address;
+		}
+		const endpoint = `${address.value}:${port}`;
 		const server = (service: string) => this.#adb.server(service, { timeoutMs: ADB_TIMEOUT_MS });
 		const onPhone = (service: string, id: string) => this.#adb.server(service, { timeoutMs: ADB_TIMEOUT_MS, transport: id });
 		// The adb server keeps one transport per endpoint, and a second connect reuses it ("already connected"): every
@@ -1357,6 +1410,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		//   and keeps the transport.
 		while (this.#leaving.has(endpoint) || this.#stopping) await (this.#leaving.get(endpoint) ?? this.#stopping);
 		this.#holders.set(endpoint, (this.#holders.get(endpoint) ?? 0) + 1);
+		this.#addresses.set(named, resolving);
 		let held = true;
 		const release = async () => {
 			if (!held) return;
@@ -1364,6 +1418,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			const left = (this.#holders.get(endpoint) ?? 1) - 1;
 			if (left > 0) return void this.#holders.set(endpoint, left);
 			this.#holders.delete(endpoint);
+			if (this.#addresses.get(named) === resolving) this.#addresses.delete(named);
 			// The phone's phoned goes with its last holder, in the same critical section: a connect after this starts its own.
 			const daemon = this.#daemons.get(endpoint);
 			this.#daemons.delete(endpoint);
@@ -1628,7 +1683,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		};
 		const hello = await client.call("hello", { client: `@parcha/agentrun-computer ${VERSION}` }, { signal: this.#timeout(HELLO_TIMEOUT_MS) });
 		// Read whether or not it said hello: one that did not may still run, and the next phoned here waits for it as well.
-		const read = await onPhone(`shell:cat ${pidFile} && rm -f ${pidFile}`, transport);
+		const read = await onPhone(`shell:head -c 64 ${pidFile} && rm -f ${pidFile}`, transport);
 		const said = read.ok ? read.value.trim() : "";
 		const fields = /^([1-9][0-9]*) ([0-9]+)$/.exec(said);
 		if (fields) this.#lastPhoned.set(endpoint, { pid: Number(fields[1]), start: fields[2] });

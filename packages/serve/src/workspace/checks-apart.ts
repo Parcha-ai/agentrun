@@ -20,6 +20,7 @@ import { freemem, totalmem } from "node:os";
 import { fileURLToPath } from "node:url";
 import { type ContainerMemory, containerMemory, MEMORY_END_PCT, MEMORY_REFUSE_PCT, memoryPct } from "../runner/memory-pressure.js";
 import { serveFile } from "../serve-file.js";
+import { syncTally } from "./sync-tally.js";
 
 /** The longest file, in bytes (or characters), the runner's own worker checks. A longer one is checked apart. */
 export const APART_BYTES = 1024 * 1024;
@@ -52,6 +53,8 @@ type Waiting = {
   readonly reject: (why: string, own?: boolean) => void;
   /** As it was asked no other check was at work or waiting, and there was room. */
   atOnce?: true;
+  /** When its process was started (performance.now()); none while it waits. */
+  begunAt?: number;
   timer?: NodeJS.Timeout;
 };
 type Running = { readonly check: Waiting; readonly child: ChildProcess; watch?: NodeJS.Timeout; endedAt?: number; settled?: true };
@@ -108,6 +111,7 @@ function pump(): void {
     next.reject(`its process could not be started (${error instanceof Error ? error.name : "error"})`);
     return pump();
   }
+  next.begunAt = performance.now();
   const run: Running = (running = { check: next, child });
   const gone = (why: string): void => {
     settle(run, { why });
@@ -123,12 +127,14 @@ function pump(): void {
   run.watch = setInterval(() => void (heldPct() < mark || settle(run, { why: "the runner's memory ran short", spent: true })), APART_READ_MS);
 }
 
-/** `job` answered by a process of its own in `owner`'s turn, or rejected with why it was not, within `ms`, its wait for
+/** `job`, of `bytes`, answered by a process of its own in `owner`'s turn, or rejected with why it was not, within `ms`, its wait for
  *  its turn and for room included. The answer is as the process sent it: its caller reads whether it is whole. `own`: the
  *  check started as it was asked and used up its time, or the memory there was, itself. */
-export function checkApart(owner: object, job: object, ms: number, unserved: (why: string, own: boolean) => Error): Promise<unknown> {
+export function checkApart(owner: object, job: object, bytes: number, ms: number, unserved: (why: string, own: boolean) => Error): Promise<unknown> {
+  const askedAt = performance.now();
+  let check: Waiting;
   return new Promise((resolve, reject) => {
-    const check: Waiting = { owner, job, half: Date.now() + ms / 2, resolve, reject: (why, own = false) => reject(unserved(why, own)) };
+    check = { owner, job, half: Date.now() + ms / 2, resolve, reject: (why, own = false) => reject(unserved(why, own)) };
     check.timer = setTimeout(() => {
       const why = `it did not finish within ${ms} ms`;
       const at = waiting.indexOf(check);
@@ -141,6 +147,10 @@ export function checkApart(owner: object, job: object, ms: number, unserved: (wh
     if (waiting.length === 0 && (running === undefined || running.settled) && heldPct() < MEMORY_REFUSE_PCT) check.atOnce = true;
     waiting.push(check);
     pump();
+  }).finally(() => {
+    const now = performance.now();
+    const { begunAt } = check;
+    syncTally.getStore()?.checked(bytes, (begunAt ?? now) - askedAt, begunAt === undefined ? undefined : now - begunAt);
   });
 }
 

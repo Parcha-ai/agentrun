@@ -1,14 +1,8 @@
-// code-review-composio: code-review on a server that reaches GitHub through Composio alone (a hosted install: no GitHub
-// App, no checkout, no shell). A package lists each toolkit once, so it is a sibling package, and
-// scripts/code-review-composio.mjs keeps the two one review: rules and findings schema byte-equal, the three skill files
-// code-review's with a declared table of replacements, each old passage found exactly once.
+// code-review-composio: a code review on a server that reaches GitHub through Composio alone (a hosted install: no GitHub
+// App, no checkout, no shell). A package of its own, with its own rules, guides and findings schema.
 import assert from "node:assert/strict";
-import { cpSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
 import { test } from "node:test";
 import { readPackages } from "../dist/templates.js";
-import { differences, REPLACED, replaced, SHARED, SIBLING, SOURCE } from "../scripts/code-review-composio.mjs";
-import { scratch } from "./support.mjs";
 
 const TOOLS = [
   "GITHUB_GET_A_PULL_REQUEST",
@@ -21,33 +15,9 @@ const TOOLS = [
 const SCOPE = { owner: "${parameters.owner}", repo: "${parameters.repo}" };
 /** The GitHub App server's tool names, which code-review's skill calls and this package does not have. */
 const APP_TOOLS = /pull_request_read|get_file_contents|pull_request_review_write|add_comment_to_pending_review|get_review_comments|submit_pending|delete_pending/;
-const filesUnder = (root, dir) => readdirSync(join(root, dir), { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => relative(root, join(e.parentPath, e.name))).sort();
+const GUIDES = ["review/SKILL.md", "review/REVIEWER.md", "review/DEEP.md"];
 
-test("code-review-composio's rules and findings schema are code-review's byte for byte, and its three skill files are code-review's after the declared replacements, nothing else", () => {
-  assert.deepEqual(differences(), []);
-  const declared = [...SHARED, ...Object.keys(REPLACED)].sort();
-  assert.deepEqual([...filesUnder(SOURCE, "skills"), ...filesUnder(SOURCE, "rules")].sort(), declared, "every file of code-review's skill and rules is shared or replaced, so a new one can't be left out");
-  assert.deepEqual([...filesUnder(SIBLING, "skills"), ...filesUnder(SIBLING, "rules")].sort(), declared, "and the sibling holds no other");
-});
-
-test("drift fails: an old passage code-review no longer has, or has twice, is refused by name, and any other byte changed on either side is a difference", async (t) => {
-  const file = "skills/review/SKILL.md";
-  const source = readFileSync(join(SOURCE, file), "utf8");
-  const [old] = REPLACED[file][0];
-  assert.throws(() => replaced(file, source.replace(old, old.toUpperCase())), /replacement 0 expects its old passage exactly once in code-review's file, and it occurs nowhere/);
-  assert.throws(() => replaced(file, `${source}\n${old}\n`), /replacement 0 expects its old passage exactly once in code-review's file, and it occurs more than once/);
-
-  const root = await scratch(t);
-  const [src, sib] = [join(root, "code-review") + "/", join(root, "code-review-composio") + "/"];
-  cpSync(SOURCE, src, { recursive: true });
-  cpSync(SIBLING, sib, { recursive: true });
-  assert.deepEqual(differences(sib, src), [], "the copies agree");
-  writeFileSync(join(src, "rules/CODEREVIEW.md"), `${readFileSync(join(src, "rules/CODEREVIEW.md"), "utf8")}\n- one more rule\n`);
-  writeFileSync(join(sib, "skills/review/DEEP.md"), readFileSync(join(sib, "skills/review/DEEP.md"), "utf8").replace("## The change", "## The change "));
-  assert.deepEqual(differences(sib, src), ["rules/CODEREVIEW.md: differs from code-review's", "skills/review/DEEP.md: differs from code-review's after this script's replacements"]);
-});
-
-test("its skill calls only the Composio tools the package lists, posts in one COMMENT review with inline comments, and keeps code-review's 8 KB guides", () => {
+test("its skill calls only the Composio tools the package lists, posts in one COMMENT review with inline comments, and keeps its guides under 8 KB", () => {
   const pkg = readPackages().find((p) => p.name === "code-review-composio");
   for (const [path, text] of Object.entries(pkg.skills).filter(([path]) => path.endsWith(".md"))) {
     assert.doesNotMatch(text, APP_TOOLS, `${path}: no GitHub App tool`);
@@ -63,9 +33,9 @@ test("its skill calls only the Composio tools the package lists, posts in one CO
 
 test("no step needs a shell, the changed files are read page by page, and a re-review applies its previous findings though last_reviewed_sha is always none here", () => {
   const pkg = readPackages().find((p) => p.name === "code-review-composio");
-  // The three replaced guides; the shared CODEREVIEW.md stays byte-equal, and its one `git grep` is an evidence rule a
+  // The three guides; CODEREVIEW.md's one `git grep` is an evidence rule a
   // read also meets ("only after a read or a `git grep` shows it"), not a step.
-  for (const guide of Object.keys(REPLACED).map((file) => file.replace(/^skills\//, ""))) {
+  for (const guide of GUIDES) {
     assert.doesNotMatch(pkg.skills[guide], /\bgit (show|diff|log|grep|ls-files)\b|\bcd repo\b|\bnl -ba\b|`grep -|`sed -n/, `${guide}: every read is a GitHub tool call; there is no shell`);
   }
   for (const guide of ["review/REVIEWER.md", "review/DEEP.md"]) {
@@ -79,7 +49,9 @@ test("the package: no computer and no checkout, one required Composio GitHub nee
   const pkg = readPackages().find((p) => p.name === "code-review-composio");
   const review = readPackages().find((p) => p.name === "code-review");
   assert.deepEqual([pkg.tools, pkg.computer, pkg.checkout, pkg.toolPolicy], [["read", "subagent"], ["none"], undefined, undefined]);
-  assert.deepEqual([pkg.output, pkg.approvals, pkg.learning, pkg.budget, pkg.parameters], [review.output, "never", false, review.budget, review.parameters], "the same answer, cap and parameters as code-review");
+  assert.deepEqual(Object.keys(pkg.skills).sort(), ["review/CODEREVIEW.md", "review/DEEP.md", "review/REVIEWER.md", "review/SKILL.md", "review/findings.schema.json"]);
+  assert.deepEqual([pkg.output, pkg.approvals, pkg.learning], [{ schema: "skills/review/findings.schema.json" }, "never", false]);
+  assert.deepEqual([pkg.budget, pkg.parameters], [{ per_run_usd: 2 }, review.parameters], "its own cap, and code-review's parameters");
   assert.equal(pkg.mcp.length, 1);
   const [need] = pkg.mcp;
   assert.deepEqual([need.source, need.toolkit, need.tools, need.required], ["composio", "github", TOOLS, true]);

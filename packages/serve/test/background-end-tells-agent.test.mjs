@@ -139,6 +139,7 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
           io.onEvent({ type: "message_taken", ids: unread.map(({ id }) => id) });
           await answer("Answer.");
         },
+        async settleOpenTurn() { phase = "idle"; },
         async interrupt() {}, async close() {},
       };
     },

@@ -109,6 +109,43 @@ export const CASES = [
 		},
 	},
 	{
+		name: "many files written at once: their racy re-read is one tar of their directory, and a same-size rewrite in the same second among them is put; one changed file, or files beside a very large one, are read each on its own",
+		setup: "mkdir -p t/a t/b w && head -c 16777217 /dev/zero > w/large.bin && printf 'k\n' > t/keep && touch -d '2026-01-02 03:04:05' w/large.bin t/keep",
+		async run(folder) {
+			await folder.sh("for d in t/a t/b w; do for i in 1 2 3 4 5 6; do echo $i > $d/f$i; done; done; touch -d '2026-01-02 03:04:05' t/a/* t/b/* w/f*");
+			const read = (dir) => [1, 2, 3, 4, 5, 6].map((i) => ["files.read", `${dir}/f${i}`]);
+			assert.deepEqual(await folder.sync(10_000), { put: 18, mkdir: 0, removed: 0, meta: false });
+			assert.deepEqual(sorted(folder.reads), sorted([...read("w"), ["tar.pull", "t"]]), "t as one tar, what it holds already passed over");
+			folder.reads.length = 0;
+			await folder.sh("echo 9 > t/b/f3 && touch -d '2026-01-02 03:04:05' t/b/f3");
+			assert.deepEqual(await folder.sync(10_000 + RACY_MS), { put: 1, mkdir: 0, removed: 0, meta: false }, "every one of them is read again, and the one rewritten is put");
+			assert.deepEqual(folder.sink.calls.at(-1), ["put", "t/b/f3", "9\n"]);
+			assert.deepEqual(sorted(folder.reads), sorted([...read("w"), ["tar.pull", "t"]]));
+			folder.reads.length = 0;
+			assert.deepEqual(await folder.sync(20_000), { put: 0, mkdir: 0, removed: 0, meta: false });
+			assert.deepEqual(folder.reads, [], "settled: nothing read again");
+			await folder.sh("echo changed > t/a/f1");
+			assert.deepEqual(await folder.sync(30_000), { put: 1, mkdir: 0, removed: 0, meta: false });
+			assert.deepEqual(folder.reads, [["files.read", "t/a/f1"]]);
+		},
+	},
+	{
+		name: "a file its user can't read in a directory read as one tar: it alone fails, and those beside it land",
+		setup: "mkdir d",
+		async run(folder) {
+			await folder.sh("for i in 1 2 3 4 5 6; do echo $i > d/f$i; done; chmod 000 d/f1");
+			// Root reads it all the same.
+			const root = await folder.sh("test ! -r d/f1").then(() => false, () => true);
+			const synced = await folder.asked(10_000);
+			if (root) return assert.equal(synced.ok, true);
+			assert.equal(synced.ok, false);
+			assert.equal(synced.error.code, "denied");
+			assert.match(synced.error.message, /^1 of the folder's changes did not land, and are sent again at the next sync: d\/f1: /);
+			assert.deepEqual(folder.sink.calls.map(([, path]) => path).sort(), ["d/f2", "d/f3", "d/f4", "d/f5", "d/f6"]);
+			assert.ok(folder.reads.some(([method, path]) => method === "tar.pull" && path === "d"));
+		},
+	},
+	{
 		name: "a move: the file put at its new path before it is removed from its old, each once",
 		setup: "printf 'a\\n' > a.txt && mkdir keep && printf 'k\\n' > keep/k",
 		async run(folder) {
@@ -292,9 +329,13 @@ export async function folderOf(client, base, name, setup, { pieces = false } = {
 			const pushed = await engine.push(entries);
 			assert.equal(pushed.ok, true, JSON.stringify(pushed));
 		},
-		async sync(now) {
+		/** What a sync at `now` answered, a refusal among them. */
+		async asked(now) {
 			clock = now;
-			const synced = await engine.sync();
+			return engine.sync();
+		},
+		async sync(now) {
+			const synced = await this.asked(now);
 			assert.equal(synced.ok, true, JSON.stringify(synced));
 			return synced.value;
 		},

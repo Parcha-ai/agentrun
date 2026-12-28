@@ -19,7 +19,8 @@ export const KEY = "fake-test-key";
 export const SETTINGS = "com.android.settings";
 export const SCREEN = { width: 360, height: 640 };
 /** The phone's adb endpoint and unlock code in the vendor's own shapes (OpenAPI SessionAdb): a DNS name, and ph_ with 26 base32 letters. */
-export const ADB_HOST = "live.phone-harness.test";
+/** A public address, not a name: the provider looks its phone's host up, and no test asks a name server. */
+export const ADB_HOST = "1.1.1.1";
 export const ADB_CODE = "ph_mfwcc5nknqaod7a4nwojzw2lzq";
 /** The version phoned reports by default: this package's, as the jar built beside it says. */
 export const PHONED_VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
@@ -314,6 +315,10 @@ export function fakePhoneHarness({ readyAfter = 1, start = "ok", loseAnswer = fa
 		if (w[0] === "cat") {
 			const text = phone.text.get(w[1]);
 			return text === undefined ? result("", 1) : result(text);
+		}
+		if (w[0] === "head" && w[1] === "-c") {
+			const text = phone.text.get(w[3]);
+			return text === undefined ? result("", 1) : result(text.slice(0, Number(w[2])));
 		}
 		if (w[0] === "rm" && w[1] === "-f") {
 			phone.text.delete(w[2]);

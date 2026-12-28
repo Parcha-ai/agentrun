@@ -309,7 +309,7 @@ export function actText(names: readonly string[], result: ActResult): string {
 		const name = names[index] ?? "step";
 		return "error" in outcome
 			? `${index + 1}. ${name}: refused (${outcome.error.kind}): ${outcome.error.message}`
-			: `${index + 1}. ${name}: ${outcome.route}${outcome.verified ? ", verified" : ""}`;
+			: `${index + 1}. ${name}: ${outcome.route}${outcome.verified ? ", verified" : outcome.route === "input" ? "" : ", no change seen"}`;
 	});
 	const refused = result.steps.some((outcome) => "error" in outcome);
 	const skipped = names.length - result.steps.length;
