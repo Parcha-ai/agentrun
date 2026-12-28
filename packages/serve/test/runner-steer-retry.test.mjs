@@ -22,7 +22,7 @@ for (const [name, specOf, close] of [
   ["Claude Code", claude.claudeAgentSpec, claude.closeOpenSessions],
   ["Codex", codex.codexSpec, codex.closeOpenSessions],
 ]) {
-  for (const fault of ["before writing", "after writing", "then stop", "one full round", "every round"]) {
+  for (const fault of ["before writing", "after writing", "then stop", "one full round", "every round", "every try, and the turn goes on", "after writing, every try"]) {
     test(`${name} keeps message order when steer throws — ${fault}`, { timeout: 60_000 }, async (t) => {
       const { server, runners: [store] } = await stores();
       const { tools, slowStarted, letSlowGo } = suiteTools();
@@ -36,6 +36,9 @@ for (const [name, specOf, close] of [
       const takes = [];
       const answers = [];
       const full = fault === "one full round" || fault === "every round";
+      const always = fault === "every try, and the turn goes on" || fault === "after writing, every try";
+      const written = fault.startsWith("after writing");
+      let claims = 0;
       let failing = true;
       const make = createAdapterLoop(async (...args) => {
         const pass = await spec(...args);
@@ -46,12 +49,12 @@ for (const [name, specOf, close] of [
           session.steer = (text, id, ...rest) => {
             attempts.push([text, id]);
             const fail = text === first && failing;
-            if (!full) failing = false;
+            if (!full && !always) failing = false;
             if (fail && fault === "before writing") throw new Error("before writing");
-            if (fail && fault !== "after writing") return Promise.reject(new Error("not placed"));
+            if (fail && !written) return Promise.reject(new Error("not placed"));
             return steer(text, id, ...rest).then(() => {
+              if (!placed.includes(text)) placed.push(text);
               if (fail) throw new Error("after writing");
-              placed.push(text);
             });
           };
           return session;
@@ -59,6 +62,7 @@ for (const [name, specOf, close] of [
         return pass;
       });
       const createLoop = (deps) => {
+        claims++;
         const loop = make({ ...deps, journal(claim) {
           const journal = deps.journal(claim);
           return new Proxy(journal, { get(target, key) {
@@ -114,10 +118,32 @@ for (const [name, specOf, close] of [
         if (failing) return round(2);
       }
 
+      if (always) {
+        // The CLI's session says it holds a message whose placing threw, so it is placed. Any other waits for the next claim.
+        const held = written && name !== "Pi";
+        await until(() => attempts.length >= (held ? 2 : tries), "the last attempt");
+        await sleep(500);
+        letSlowGo();
+        await until(async () => (await run()).state === "ended", "the answer", 20_000);
+        await sleep(1_000);
+        assert.equal((await run()).state, "ended");
+        assert.equal(claims, held ? 1 : 2);
+        assert.equal(attempts.filter(([text]) => text === first).length, held ? 1 : tries);
+        const last = requests.at(-1);
+        const inputs = last ? (last.messages ?? last.input).filter((one) => one.role === "user") : received;
+        assert.deepEqual(JSON.stringify(inputs).match(/Check the (?:dates|totals)\./g), [first, second]);
+        t.diagnostic(`${name}, ${fault}: ${JSON.stringify({ claims, requests: requests.length, received: received.length })}`);
+        for (const row of rows) {
+          const taken = await commandRow(server, "run", row.id);
+          assert.ok(taken.takenAt !== null && taken.refused === null);
+        }
+        return;
+      }
+
       const texts = full ? [first, second, third] : [first, second];
       await until(() => placed.length >= texts.length, "the session holds each message");
       assert.deepEqual(attempts, [
-        ...Array(full ? tries : 1).fill(firstAttempt),
+        ...Array(full ? tries : written && name !== "Pi" ? 0 : 1).fill(firstAttempt),
         ...texts.map((text, i) => [text, `agentrun:command:${rows[i].id}`]),
       ]);
       letSlowGo();

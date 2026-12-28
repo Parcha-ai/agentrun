@@ -25,8 +25,8 @@ after(closeOpenSessions);
 /** The run parks (`rest`: a call that needs an approval, a question, its cap, no fresh usage) with a person's message its
  *  program could not use yet, sent while the turn worked ("before"), as the run went to rest ("park") or once it rested ("after"). `lost`: the runner
  *  the message woke is lost. `atOnce`: the answer comes right behind the message. `second`: another message waits behind it, sent at once or, `second: "rested"`, when the run has parked again. Then what the rest waits
- *  for comes: an `answer` (approve, deny), a cancel or a stop, a raise, the next message. */
-async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, second = lost, answer = "approve" }) {
+ *  for comes (`refuses`: the program never takes the first message as a steer): an `answer` (approve, deny), a cancel or a stop, a raise, the next message. */
+async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, second = lost, answer = "approve", refuses = false }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-at-approval-"));
   const opened = await stores({ runners: 2, t });
   const { server } = opened;
@@ -54,6 +54,15 @@ async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, 
     };
     const loop = createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === harness ? createAdapterLoop(async (claim, run) => {
       const spec = await program.spec(given, run, deps, claim);
+      if (refuses) {
+        const open = spec.adapter.open;
+        spec.adapter.open = async (...args) => {
+          const session = await open(...args);
+          const steer = session.steer.bind(session);
+          session.steer = (text, ...rest) => (text === WORDS ? Promise.reject(new Error("not placed")) : steer(text, ...rest));
+          return session;
+        };
+      }
       if (rest !== "stale" && rest !== "cap") return spec;
       return { ...spec, runCap: { ...spec.runCap, async turnBudget() {
         const none = shut && llm.seen.length >= 1;
@@ -149,6 +158,7 @@ async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, 
 // message before the call it cuts, and one right behind its question: no rest there.
 for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run with a message it cannot use yet`, { concurrency: 4 }, () => {
   const none = { codex: ["approval", "question"] }[harness] ?? [];
+  const waits = ({ state, sent, booked, held, ran, rows }) => [state, sent, booked, held, ran, rows];
   for (const rest of ["approval", "cap", "stale"]) for (const when of ["before", "after"]) if (when === "after" || !none.includes(rest)) {
     test(`${rest}, the message sent ${when} it: one wake at most, then asked once`, { timeout: 120_000 }, async (t) => {
       const { still, then } = await restPlay(t, harness, { rest, when });
@@ -165,6 +175,17 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
     assert.ok(still.wakes <= 1, `woken once at most: ${JSON.stringify(still)}`);
     assert.deepEqual([still.state, still.sent, still.booked, still.held, still.words, still.rows], ["ended", 2, 2, 0, 1, ["taken"]]);
   });
+  test("approval, a message its program never takes as a steer: one wake at most while the approval is open, then asked once", { timeout: 120_000 }, async (t) => {
+    const { still, then } = await restPlay(t, harness, { rest: "approval", when: "after", refuses: true });
+    assert.ok(still.wakes <= 1, `woken once at most: ${JSON.stringify(still)}`);
+    assert.deepEqual(waits(still), ["parked", 1, 1, 0, 0, ["waiting"]]);
+    assert.deepEqual([then.end, then.ran, then.words, then.booked, then.held, then.rows], ["ended", 1, 1, then.sent, 0, ["taken"]]);
+  });
+  if (harness === "pi") test("question, a message pi never takes: the run rests without waking again and again, the message is named, and the next one is asked once", { timeout: 120_000 }, async (t) => {
+    const { still, then } = await restPlay(t, harness, { rest: "question", when: "before", refuses: true });
+    assert.deepEqual([still.state, still.wakes, still.sent, still.booked, still.held, still.rows], ["parked", 0, 1, 1, 0, ["named"]]);
+    assert.deepEqual([then.end, then.words, then.second, then.sent, then.booked, then.held, then.rows], ["ended", 0, 1, 2, 2, 0, ["named", "taken"]]);
+  });
   // Sent as the run goes to rest, a message can meet the program with its turn still open.
   if (harness === "pi") for (const when of ["park", "after"]) for (const answer of when === "park" ? ["approve", "deny", "stop", "cancel"] : ["approve", "deny"]) test(`approval, the message sent ${when === "park" ? "as the run goes to rest" : "after it"}, then ${answer}: one wake at most, and the message is ${answer === "cancel" ? "named" : "asked once"}`, { timeout: 120_000 }, async (t) => {
     const { still, then } = await restPlay(t, harness, { rest: "approval", when, answer });
@@ -173,7 +194,6 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
     if (answer === "cancel") assert.deepEqual([then.end, then.sent, then.ran, then.booked, then.held, then.rows], ["stopped", 1, 0, 1, 0, ["named"]]);
     else assert.deepEqual([then.end, then.sent, then.ran, then.words, then.booked, then.held, then.rows], ["ended", 2, answer === "approve" ? 1 : 0, 1, 2, 0, ["taken"]]);
   });
-  const waits = ({ state, sent, booked, held, ran, rows }) => [state, sent, booked, held, ran, rows];
   test("approval, the runner the message woke is lost and another message comes: the call waits, then runs once, each message asked once", { timeout: 120_000 }, async (t) => {
     const { still, then } = await restPlay(t, harness, { rest: "approval", when: "after", lost: true });
     assert.deepEqual(waits(still), ["parked", 1, 1, 0, 0, ["waiting", "waiting"]]);

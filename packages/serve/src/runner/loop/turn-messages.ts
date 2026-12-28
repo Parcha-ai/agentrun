@@ -41,7 +41,8 @@ export function steerFailure(theGate: Gate, error: unknown): CommandOutcome {
 
 const STEER_WAITS_MS = [100, 200];
 type Attempt = () => Promise<CommandOutcome>;
-type Place = (attempt: Attempt) => Promise<CommandOutcome>;
+/** `last`: the row to refuse when a round fails, for a message no later claim could place any better. */
+type Place = (attempt: Attempt, last?: number) => Promise<CommandOutcome>;
 
 /** Only a prepared steer can be repeated. It keeps the same session, id and gate expectation across rounds.
  *  Later rows wait unprepared, so each still decides how to enter the turn when it reaches the front. */
@@ -54,6 +55,7 @@ export function orderedSteers(live: {
 }) {
   const behind: Command[] = [];
   let retry: Attempt | undefined;
+  let refuseAfter: number | undefined;
   let running = false;
   let leftForClaim = false;
 
@@ -67,6 +69,13 @@ export function orderedSteers(live: {
           if ("later" in outcome) return;
           if ("refused" in outcome) {
             if (++tried <= STEER_WAITS_MS.length) continue;
+            if (refuseAfter !== undefined) {
+              const id = refuseAfter;
+              retry = refuseAfter = undefined;
+              await live.refuse(id, outcome.refused);
+              tried = 1;
+              continue;
+            }
             console.warn(`[runner] a message was not placed after ${tried} tries (${live.said(outcome.refused)}). It and the messages behind it wait for another message or claim`);
             return;
           }
@@ -96,10 +105,11 @@ export function orderedSteers(live: {
   }
 
   // Answer as soon as the loop holds a failed placement. A stop or approval behind it must reach the loop.
-  const place: Place = async (attempt) => {
+  const place: Place = async (attempt, last) => {
     const outcome = await attempt();
     if (!("refused" in outcome)) return outcome;
     retry = attempt;
+    refuseAfter = last;
     if (!running) start(1);
     return { taken: true };
   };
@@ -201,7 +211,8 @@ export function createTurnMessages(live: {
         if (askOpen) placing.catch(() => undefined);
         else await placing;
       } catch (error) {
-        return steerFailure(theGate, error);
+        // One the session holds all the same is placed: sent again by a later claim, the model would read it twice.
+        if (theGate.sealed || !theSession.holds?.(steerId)) return steerFailure(theGate, error);
       }
       await live.specNow?.hooks?.afterSteerPlaced?.();
       const recorded = took.then(() => theRecord.steered(text, requestId, origin));

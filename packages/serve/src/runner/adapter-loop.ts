@@ -1910,7 +1910,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       // Queued by an earlier claim, it may have been placed before its row came to this one.
       else if (harness && root) there = await isPlaced(harness, root, requestId).catch(() => false);
       return { taken: true };
-    }));
+      // An answer left waiting would wake the parked run again at once, with nothing changed: it is refused instead.
+    }, askedLast ? command.id : undefined));
   };
 
   /** The output contract's one retry (AdapterRunSpec.outputSchema): the server's message saying why the answer missed the
