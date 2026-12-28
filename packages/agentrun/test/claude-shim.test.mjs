@@ -623,6 +623,42 @@ test("a refused turn shows the run's words (422, which the TUI prints); `/clear`
   assert.match((await post(turn("never acked"))).json.error.message, /did not answer in time/);
 });
 
+const NO_PICTURE = "agentrun: the run takes text alone from a terminal: no image or file is sent";
+const pictured = (bytes) => [{ type: "text", text: "like this" }, { type: "image", source: { type: "base64", media_type: "image/png", data: Buffer.alloc(bytes).toString("base64") } }];
+
+for (const [what, content, words] of [
+  ["a small picture", pictured(10), NO_PICTURE],
+  ["a picture over 1 MiB", pictured(1_200_000), NO_PICTURE],
+  ["a text over 1 MiB", "x".repeat(1_200_000), "agentrun: too large to send"],
+  ["a text under 1 MiB in characters and over it in bytes", "\u20ac".repeat(400_000), "agentrun: too large to send"],
+]) {
+  test(`${what}: refused here in words, and never sent`, async (t) => {
+    const { hub, post } = await shimOf(t, standIn(), { ackMs: 100 });
+    const answer = await post({ type: "user", uuid: "u-refused", message: { role: "user", content } });
+    assert.deepEqual([answer.status, answer.json.error.message, hub.got.length], [422, words, 0]);
+  });
+}
+
+test("a long text the connection takes is sent as it is", async (t) => {
+  const { hub, post } = await shimOf(t);
+  const content = "x\u20ac".repeat(9_500);
+  const answered = post({ type: "user", uuid: "u-long", message: { role: "user", content } });
+  await until(() => hub.got.length === 1);
+  assert.equal(hub.got[0].event.message.content, content);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await answered).status, 200);
+});
+
+test("a picture typed while the run is paused is refused without waking it", async (t) => {
+  const hub = standIn();
+  const { shim, post } = await shimOf(t, hub, { holdMs: 100 });
+  hub.sockets.at(-1).close(1000, "the run is paused");
+  await until(() => shim.paused);
+  const answer = await post({ type: "user", uuid: "u-asleep", message: { role: "user", content: pictured(10) } });
+  assert.deepEqual([answer.status, answer.json?.error.message], [422, NO_PICTURE]);
+  assert.deepEqual([hub.attaches, shim.paused], [1, true]);
+});
+
 // A message the run refused after it had it (a stop came before its turn), as the run's read names it.
 const WITHDRAWN = "the run was stopped before this message was taken, so it did not run: send it again";
 const refusal = (message_id, reason = WITHDRAWN) => ({ message_id, reason, refused_at: "2026-01-01T00:00:00.000Z" });
@@ -1511,7 +1547,7 @@ test("a message with a picture where the run takes words alone: refused in words
   await dialed();
   const refused = await type("typed-1", [{ type: "text", text: "like this" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } }]);
   assert.notEqual(refused.status, 200);
-  assert.match(refused.body, /your message was not sent: a picture can't go in now\. Send the words alone/);
+  assert.match(refused.body, /agentrun: the run takes text alone from a terminal: no image or file is sent/);
   assert.deepEqual(run.posts, []);
 });
 

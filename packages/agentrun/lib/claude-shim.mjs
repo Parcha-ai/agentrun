@@ -18,6 +18,7 @@ import { join, parse } from "node:path";
 import { createSecureContext } from "node:tls";
 import { printable } from "./follow.mjs";
 import { PAUSED_WORDS, RUN_PAUSED, silentMsOf } from "./pane.mjs";
+import { TEXT_ONLY } from "./run-line.mjs";
 
 /** The domains the TUI calls (api.anthropic.com, platform.claude.com, claude.ai and the like): the CA may sign for them
  *  and their subdomains only, and the proxy ends TLS for them only. */
@@ -220,6 +221,9 @@ const DAY_LINE = /^Today is [^\n]+ \([^()\n]+\)\.\n\n/;
 const LEFT_MS = 200;
 /** The largest request body read. */
 const MAX_BODY = 16 * 1024 * 1024;
+/** The largest event sent to the run: its connection takes 1 MiB in one frame (the computer protocol's MAX_LINE_BYTES;
+ *  over it the server closes with 1009), less room for the `{event, ack, again}` around it. */
+const MAX_EVENT = 1024 * 1024 - 1024;
 /** Between the header's two names: sent together, the TUI draws neither change. */
 const RENAME_MS = 50;
 
@@ -556,6 +560,9 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (payload.type === "control_response") return void sendFrame({ event: payload });
     if (payload.type !== "user") return undefined;
     if (CLEARS.test(textOf(payload.message?.content).trim())) return CLEAR_REFUSAL;
+    // Before anything wakes or reaches the run.
+    if (Array.isArray(payload.message?.content) && payload.message.content.some((block) => block?.type !== "text")) return TEXT_ONLY;
+    if (Buffer.byteLength(JSON.stringify(payload)) > MAX_EVENT) return "agentrun: too large to send";
     const mine = (typings += 1);
     const by = Date.now() + holdMs;
     return keeping ? answeredBy(behind(payload, mine, by), by) : turn(payload, mine, by);
@@ -625,7 +632,6 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     // Meant for the terminal, never an answer or a message. While a session is up the run's own door says so.
     const [command] = /^\/(?:mcp|agents|compact(?: .+)?)$/.exec(text.trim()) ?? [];
     if (command) return `agentrun: ${command.split(" ")[0]} does nothing here. Nothing was sent`;
-    if (blocksOf(payload, "image").length) return "agentrun: your message was not sent: a picture can't go in now. Send the words alone";
     away = {};
     answered = was.id;
     // One whose answer was lost goes again under its key, to the same question or end alone.
