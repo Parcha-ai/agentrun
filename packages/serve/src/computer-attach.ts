@@ -44,7 +44,7 @@ import { dialHost, type LiveReach, RELAY_CONNECT_MS, RELAY_TOKEN_HEADER, relayPr
 import { peerKey } from "./owner.js";
 import { registerNotSecretWrite } from "./secret-writes.js";
 import { liveRelays } from "./runner/presence.js";
-import { type DeviceOwner, type MintedTokenRow, type MintedTokens, type OwnedComputers, type PairedComputerRow, type PairedComputers, RUNNER_STALE_MS, type Runners } from "./store/index.js";
+import { type DeviceOwner, type MintedTokenRow, type MintedTokens, type OwnedComputers, type OwnedPairingCode, type PairedComputerRow, type PairedComputers, RUNNER_STALE_MS, type Runners } from "./store/index.js";
 import { type EmbeddedGrant, type EmbeddedGrants, embeddedPairingId, grantedDevice, matchesProfile, reservedPairing } from "./workspace/embedded-grant.js";
 import { OWNED_COMPUTERS_MAX, OWNED_TEXT_MAX, ownerMark } from "./workspace/owned-computers.js";
 import { pairedOf, PAIRED_ID_PREFIX, RUNNER_APART_WORDS, servesNoKind } from "./workspace/attached-computers.js";
@@ -169,8 +169,6 @@ const isObject = (value: unknown): value is Record<string, unknown> => typeof va
 const boardCodeHash = (id: string, code: string) => sha256Hex(id + ":" + code);
 /** A person's code has a hash of its own, so the operator's pairing never takes one, nor this the operator's. */
 const ownedCodeHash = (code: string) => sha256Hex("owned:" + code);
-/** One answer for a wrong, used and expired code of a person's. */
-const noOwnedCode = () => new ApiError("not_found", "no such pairing code: make a new one where this computer is to be added");
 /** One answer for a computer that is another person's, removed or unknown. */
 export const noOwnedComputer = (id: string) => new ApiError("not_found", `no computer ${id} of this person in this workspace`);
 
@@ -692,41 +690,45 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     return { code, expires_at: new Date(expiresAt).toISOString() };
   }
 
-  /** Counts a try of a person's code by `address`, whether it asks or pairs. */
-  const ownedTry = (address: string): OwnedComputers => {
-    const rows = ownedHere();
-    const allowed = tries.allow(address);
-    if (!allowed.ok) throw limited("too many pairing tries from this address", allowed.retryAfterMs);
-    return rows;
+  /** The live code a computer's request holds, or undefined, which its route answers as a request with no credential: a
+   *  body without a code, a wrong, used or late one, a server that keeps none, and an address past its tries are all one,
+   *  so nobody without a code learns that people pair computers here. Each request counts as a try. */
+  const ownedCode = async (body: unknown, address: string): Promise<{ rows: OwnedComputers; hash: string; found: Pick<OwnedPairingCode, "owner" | "account" | "place"> } | undefined> => {
+    if (owned === undefined || !tries.allow(address).ok) return undefined;
+    const code = isObject(body) ? pairingCodeOf(body.code) : undefined;
+    if (code === undefined) return undefined;
+    const hash = ownedCodeHash(code);
+    const found = await owned.codeFor(hash);
+    return found && { rows: owned, hash, found };
   };
 
   /** POST /v2/owned-computers/pairings/owner: whose computer a code would make this one, for its person to read there and
-   *  agree to. The code stays good. */
-  async function readOwnedPairing(body: unknown, address: string): Promise<{ owner: string; account: string; place: string }> {
-    const rows = ownedTry(address);
-    const code = isObject(body) && hasExactFields(body, BODY_FIELDS.readOwnedPairing) ? pairingCodeOf(body.code) : undefined;
-    const found = code === undefined ? undefined : await rows.codeFor(ownedCodeHash(code));
-    if (found === undefined) throw noOwnedCode();
-    return { owner: ownerMark(found.owner), account: found.account, place: found.place };
+   *  agree to. The code stays good. Undefined: `ownedCode`. */
+  async function readOwnedPairing(body: unknown, address: string): Promise<{ owner: string; account: string; place: string } | undefined> {
+    const held = await ownedCode(body, address);
+    if (held === undefined) return undefined;
+    if (!hasExactFields(body as Record<string, unknown>, BODY_FIELDS.readOwnedPairing)) throw new ApiError("input_invalid", "Send only code.");
+    return { owner: ownerMark(held.found.owner), account: held.found.account, place: held.found.place };
   }
 
   /** POST /v2/owned-computers/pair: the code traded for the computer's id and token, once, by the computer whose person
-   *  agreed to `owner` there. Whose it is comes from the code alone; an `owner` that is not the code's leaves it good. */
-  async function pairOwned(body: unknown, address: string): Promise<{ computer: string; token: string; account: string; place: string }> {
-    const rows = ownedTry(address);
-    if (!isObject(body) || !hasExactFields(body, BODY_FIELDS.pairOwnedComputer)) throw new ApiError("input_invalid", "Send only code, name, hello and owner, as the pairing's owner answer gave it.");
-    const { code, name, hello } = pairBodyOf(body);
+   *  agreed to `owner` there. Whose it is comes from the code alone; an `owner` that is not the code's leaves it good.
+   *  Undefined: `ownedCode`, and the second of two that pair with one code. */
+  async function pairOwned(body: unknown, address: string): Promise<{ computer: string; token: string; account: string; place: string } | undefined> {
+    const held = await ownedCode(body, address);
+    if (held === undefined) return undefined;
+    const { rows, hash, found } = held;
+    const said = body as Record<string, unknown>;
+    if (!hasExactFields(said, BODY_FIELDS.pairOwnedComputer)) throw new ApiError("input_invalid", "Send only code, name, hello and owner, as the pairing's owner answer gave it.");
+    const { name, hello } = pairBodyOf(said);
     const refused = pairRefusal(name, hello);
     if (refused) throw invalid([{ field: "hello.protocol", reason: "invalid", message: refused }]);
     const unserved = hello.kind === "embedded" ? `${name} is a board, which no person's pairing takes` : servesNoKind(name, hello);
     if (unserved) throw invalid([{ field: "hello.groups", reason: "invalid", message: unserved }]);
-    const hash = ownedCodeHash(code);
-    const found = await rows.codeFor(hash);
-    if (found === undefined) throw noOwnedCode();
-    if (body.owner !== ownerMark(found.owner)) throw invalid([{ field: "owner", reason: "invalid", message: "owner is not whom this code is for: ask again, and show the person what it answers" }]);
+    if (said.owner !== ownerMark(found.owner)) throw invalid([{ field: "owner", reason: "invalid", message: "owner is not whom this code is for: ask again, and show the person what it answers" }]);
     const id = newPairedId();
     const token = newMachineToken();
-    if (!await rows.pair(hash, found.owner, { id, name, hello: hello as unknown as Record<string, unknown>, labels: {}, tokenSha256: sha256Hex(token) })) throw noOwnedCode();
+    if (!await rows.pair(hash, found.owner, { id, name, hello: hello as unknown as Record<string, unknown>, labels: {}, tokenSha256: sha256Hex(token) })) return undefined;
     log("computer_paired", { computer: id, kind: hello.kind, os: hello.os, driver: hello.version });
     return { computer: id, token, account: found.account, place: found.place };
   }

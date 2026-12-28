@@ -3767,21 +3767,21 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/owned-computers/pairings/owner": {
     post: {
       operationId: "readOwnedPairing", tags: ["local"], summary: "Ask whose computer a code would make this one",
-      description: "Asked by the computer, which shows account and place and pairs only once its person agrees there. The code is the sole credential and stays good. Unknown, used and expired codes return the same 404; tries are counted with the pairing's.",
+      description: "Asked by the computer, which shows account and place and pairs only once its person agrees there. The code is the sole credential and stays good. Without a live one the answer is the 401 of any route without its sign-in: for an unknown, used or expired code, past ten tries a minute from one address (the pairing's counted too), and where AGENTRUN_OWNED_COMPUTERS is off.",
       security: [],
       requestBody: { required: true, content: { "application/json": { schema: closed({ code: { type: "string" } }) } } },
-      responses: { "200": json(closed({ owner: OWNER_MARK, account: { type: "string" }, place: { type: "string" } }), "Whom the code is for."), ...errors(400, 403, 404, 413, 415, 422, 429, 500) },
+      responses: { "200": json(closed({ owner: OWNER_MARK, account: { type: "string" }, place: { type: "string" } }), "Whom the code is for."), ...errors(400, 401, 403, 404, 422, 429, 500) },
       ...ATTACH_MARK,
     },
   },
   "/owned-computers/pair": {
     post: {
       operationId: "pairOwnedComputer", tags: ["local"], summary: "Trade a person's code for a computer token",
-      description: "Asked by the computer after its person agreed to the owner shown there. Whose it becomes is the code's alone; another `owner` is refused and leaves the code good.",
+      description: "Asked by the computer after its person agreed to the owner shown there. Whose it becomes is the code's alone; another `owner` is refused and leaves the code good. Without a live code, 401, as asking whose it is.",
       security: [],
       requestBody: { required: true, content: { "application/json": { schema: closed({ ...PAIR_REQUEST.properties, owner: OWNER_MARK }) } } },
       responses: { "201": json(closed({ computer: EMBEDDED_PROVIDER, token: { type: "string" }, account: { type: "string" }, place: { type: "string" } }), "The computer's id, its token, shown only here, and whose it is."),
-        ...errors(400, 403, 404, 413, 415, 422, 429, 500) },
+        ...errors(400, 401, 403, 404, 422, 429, 500) },
       ...ATTACH_MARK,
     },
   },

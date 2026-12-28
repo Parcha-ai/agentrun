@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { runnerComputers, runEnv } from "../dist/runner/main.js";
 import { computerForClaim, localWorkspace } from "../dist/workspace/index.js";
+import { ROUTES } from "../dist/server.js";
 import { personOf } from "../dist/workspace/owned-computers.js";
 import { attachDriver, DRIVER_HELLO } from "./fixtures/attach-driver.mjs";
 import { scriptJailPath } from "./script-jail-support.mjs";
@@ -51,6 +52,12 @@ async function fixture(t, { on = true, env = {}, ...options } = {}) {
   const list = (scope = ADA) => api("GET", "/owned-computers", undefined, scope);
   return { server, token, api, nobody, plain, issue, whose, pair, paired, dial, list };
 }
+
+/** What a refusal says, without what differs between any two. */
+const refusalOf = ({ status, body, headers }) => {
+  const { request_id: _, ...error } = body.error;
+  return [status, error, ["www-authenticate", "retry-after", "cache-control", "content-type"].map((name) => headers.get(name))];
+};
 
 const definition = (name, provider) => agent(name, { computer: { kind: "desktop", provider } });
 
@@ -105,8 +112,9 @@ test("the computer is shown whose it will be, says it back, and is that person's
     assert.equal((await pair(code, owner, fields)).status, 422);
   }
   assert.equal((await pair(code, first.body.owner, {}, { authorization: `Bearer ${plain}` })).status, 400);
+  assert.equal((await pair(code, first.body.owner, {}, { authorization: "Bearer made-up" })).status, 401);
   const both = await Promise.all([pair(code, first.body.owner), pair(code, first.body.owner)]);
-  assert.deepEqual(both.map(({ status }) => status).sort(), [201, 404], "a refused pairing left the code; two at once, one wins");
+  assert.deepEqual(both.map(({ status }) => status).sort(), [201, 401], "a refused pairing left the code; two at once, one wins");
   const { computer, token, ...said } = both.find(({ status }) => status === 201).body;
   assert.match(token, /^art_[A-Za-z0-9_-]{43}$/);
   assert.deepEqual(said, SHOWN);
@@ -114,8 +122,8 @@ test("the computer is shown whose it will be, says it back, and is that person's
   for (const [who, scope] of Object.entries(OTHERS)) assert.deepEqual((await list(scope)).body, { computers: [] }, who);
 });
 
-test("a wrong, used or late code has one answer, and asking and pairing are counted together", async (t) => {
-  const { server, issue, whose, pair } = await fixture(t);
+test("a wrong, used or late code has the answer of a request that is not signed in, and so has a good one past the tries both count", async (t) => {
+  const { server, issue, whose, pair, nobody } = await fixture(t);
   const { code } = (await issue()).body;
   const { owner } = (await whose(code)).body;
   assert.equal((await pair(code, owner)).status, 201);
@@ -124,15 +132,12 @@ test("a wrong, used or late code has one answer, and asking and pairing are coun
   await server.store.ownedComputers.addCode({ id: "pairing-late", codeSha256: sha256Hex(`owned:${late.replace("-", "")}`), expiresAt: Date.now() - 1, owner: { workspace: ONE, person: "user:ada" }, ...SHOWN });
   const answers = [];
   for (const one of ["WRNG-CDEF", code, late]) for (const ask of [whose, (it) => pair(it, owner)]) answers.push(await ask(one));
-  assert.deepEqual(new Set(answers.map(({ status, body }) => `${status} ${body.error.message}`)).size, 1, JSON.stringify(answers.map(({ body }) => body)));
-  assert.equal(answers[0].status, 404);
+  const { code: good } = (await issue()).body;
   // Eight tries so far: two more, then none of either.
-  await whose(code);
-  await whose(code);
-  for (const answer of [await whose(code), await pair(code, owner)]) {
-    assert.equal(answer.status, 429);
-    assert.ok(Number(answer.headers.get("retry-after")) > 0);
-  }
+  for (let left = 2; left > 0; left--) assert.equal((await whose(good)).status, 200);
+  answers.push(await whose(good), await pair(good, owner));
+  const refused = JSON.stringify(refusalOf(await nobody("GET", "/runs/x")));
+  for (const answer of answers) assert.equal(JSON.stringify(refusalOf(answer)), refused);
 });
 
 test("anybody else's computer reads, and is removed, as one that does not exist", async (t) => {
@@ -169,7 +174,7 @@ test("one call by the backend takes every computer of a person in a workspace, a
   const taken = await api("DELETE", "/owned-computers", undefined, ADA);
   assert.deepEqual([taken.status, taken.body.removed.sort()], [200, mine.map(({ computer }) => computer).sort()]);
   for (const driver of drivers.slice(0, 2)) assert.deepEqual(await until(() => driver.stopped), { code: 4401 });
-  assert.equal((await whose(code)).status, 404, "a code not used yet goes too");
+  assert.equal((await whose(code)).status, 401, "a code not used yet goes too");
   assert.ok(drivers[2].open);
   assert.equal((await list(OTHERS["another person"])).body.computers.length, 1);
 });
@@ -280,6 +285,33 @@ test("no trigger starts or messages anything on a person's computer, one made be
   assert.equal((await hers("POST", "/agents/plain/runs", { input })).status, 202, "the owner's own start, on the same agent, has it");
 });
 
+test("nobody without a credential can tell from an answer whether the switch is on", async (t) => {
+  const paths = ROUTES.filter(({ pattern }) => pattern.source.startsWith("^\\/owned-computers")).map(({ name, method, pattern }) => {
+    const path = `/v2${pattern.source.replace(/^\^|\$$/g, "").replaceAll("\\/", "/").replace("([^/]+)", "x")}`;
+    return { name, method, path };
+  });
+  assert.equal(paths.length, 7);
+  const JSON_BODY = { "content-type": "application/json" };
+  const sends = [
+    [JSON_BODY, "{}"], [JSON_BODY, "{"], [JSON_BODY, "[]"], [{}, "code"], [JSON_BODY, JSON.stringify({ code: "WRNG-CDEF" })], [JSON_BODY, JSON.stringify({ code: "x".repeat(20_000) })],
+    [{ ...JSON_BODY, authorization: "Bearer made-up" }, "{}"], [{ ...JSON_BODY, "agentrun-caller": "user:ada" }, "{}"], [{ ...JSON_BODY, cookie: "a=b" }, "{}"],
+  ];
+  const said = async (on) => {
+    const { server } = await fixture(t, { on });
+    const answers = [];
+    for (const { method, path } of paths) for (const [headers, body] of method === "POST" ? sends : [[{}]]) {
+      const res = await fetch(`${server.url}${path}`, { method, headers, body });
+      answers.push([method, path, body, refusalOf({ status: res.status, headers: res.headers, body: await res.json() })]);
+    }
+    return answers;
+  };
+  const [on, off] = [await said(true), await said(false)];
+  assert.deepEqual(on, off);
+  // More of them than an address has tries, and the same to the last.
+  const codes = on.filter(([, path, , [, , [asked]]]) => /\/(owner|pair)$/.test(path) && asked !== null);
+  assert.deepEqual([codes.length, ...new Set(codes.map(([, , , [status]]) => status))], [16, 401]);
+});
+
 test("switched off, no code is made or taken, a paired computer waits outside, no run has it, and nothing else changes", async (t) => {
   const on = await fixture(t);
   const { computer, token } = await on.paired();
@@ -287,7 +319,9 @@ test("switched off, no code is made or taken, a paired computer waits outside, n
   const { code } = (await on.issue()).body;
   await on.server.stop();
   const off = await fixture(t, { on: false, data: on.server.data });
-  for (const answer of [await off.issue(), await off.whose(code), await off.pair(code, "x"), await off.list(), await off.api("DELETE", "/owned-computers", undefined, ADA)]) assert.equal(answer.status, 404);
+  for (const answer of [await off.issue(), await off.list(), await off.api("DELETE", "/owned-computers", undefined, ADA)]) assert.equal(answer.status, 404);
+  for (const answer of [await off.whose(code), await off.pair(code, "x")]) assert.equal(answer.status, 401, JSON.stringify(answer.body));
+  for (const path of ["/owned-computers/pairings/owner", "/owned-computers/pair"]) assert.equal((await off.api("POST", path, { code }, { authorization: `Bearer ${off.plain}` })).status, 404, path);
   const driver = off.dial(token);
   await new Promise((resolve) => setTimeout(resolve, 500));
   assert.deepEqual([driver.open, driver.stopped, off.server.attachHub.online(computer)], [false, undefined, false], "not let in, and still dialing");

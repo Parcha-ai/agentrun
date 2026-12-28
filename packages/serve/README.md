@@ -6707,6 +6707,9 @@ and set it on each of them. Only a token listed in `AGENTRUN_WORKSPACE_TOKENS` m
 3. After their yes it calls `POST /v2/owned-computers/pair` with `code`, `name`, `hello` and that `owner`, and gets its
    `computer` id and `token`. It dials the attach address with the token as any paired computer does.
 
+The code is the credential of steps 2 and 3. Without a live one both answer the `401` of any request that is not signed in,
+the same with the switch on or off: for a wrong, used or expired code, and after ten tries in a minute from one address.
+
 `GET` and `DELETE /v2/owned-computers/{id}` read and remove one of the person's computers. `GET /v2/owned-computers` lists
 them, 16 at most, and `DELETE /v2/owned-computers` removes them all with any unused code: call it when the person leaves
 the workspace or their account ends. A removal ends the token for good and closes the live connection, on every server and

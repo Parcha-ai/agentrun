@@ -4529,13 +4529,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const paired = await attach.pair(await bodyOf(req, 4096), clientOf(req), embeddedGrant);
       return send(res, 201, { computer: paired.computer, token: paired.token });
     }
-    if (found.name === "readOwnedPairing" || found.name === "pairOwnedComputer") {
-      if (req.headers.authorization !== undefined || req.headers[CALLER_HEADER] !== undefined || req.headers.cookie !== undefined) {
-        throw new ApiError("bad_request", "The computer sends only its pairing request: the code is its credential.");
-      }
+    // A person's live code is the credential of the computer that sends it. A request without one goes on to the sign-in as
+    // every other route's does, and is refused in its words: whether people pair computers here is said to nobody else.
+    if ((found.name === "readOwnedPairing" || found.name === "pairOwnedComputer") && servesOwned && req.headers.authorization === undefined && req.headers[CALLER_HEADER] === undefined && req.headers.cookie === undefined) {
       const asks = found.name === "readOwnedPairing";
-      const answer = await (asks ? attach.readOwnedPairing : attach.pairOwned)(await bodyOf(req, asks ? 512 : 16_384), clientOf(req));
-      return send(res, asks ? 200 : 201, answer, { "cache-control": "no-store" });
+      const body = await bodyOf(req, asks ? 512 : 16_384).catch(() => undefined);
+      const answer = await (asks ? attach.readOwnedPairing : attach.pairOwned)(body, clientOf(req));
+      if (answer !== undefined) return send(res, asks ? 200 : 201, answer, { "cache-control": "no-store" });
     }
     if (found.name === "pairComputer") return await computerHttp.pairComputer(req, res);
     // Only an API-only installation can take a reserved board's event directly. A standalone
@@ -4981,6 +4981,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "listRunningComputers": {
         return await computerHttp.listRunningComputers(req, res);
       }
+      case "readOwnedPairing":
+      case "pairOwnedComputer":
+        if (servesOwned) throw new ApiError("bad_request", "The computer sends only its pairing request: the code is its credential.");
+        throw new ApiError("not_found", "A person's own computers are not served here.");
       case "createOwnedPairing":
       case "listOwnedComputers":
       case "getOwnedComputer":

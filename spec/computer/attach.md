@@ -106,7 +106,8 @@ becomes before it does:
    and answers `computer`, `token`, `account` and `place`. An `owner` that is not the code's is refused with `422`, and the
    code stays good.
 
-The driver keeps showing the account and the place while it is paired. A wrong, used or expired code gets one same `404`.
+The driver keeps showing the account and the place while it is paired. A wrong, used or expired code gets one same `401`, and so
+does any code after ten tries in a minute from one address: the person asks for a new one, or waits a minute.
 The socket, the token and the close codes are those of any paired computer. `503` at the upgrade says the server has the
 feature switched off now: the driver dials again later.
 

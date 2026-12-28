@@ -16,7 +16,6 @@ import { firings, made } from "./trigger-support.mjs";
 const { Webhook } = createRequire(import.meta.url)("standardwebhooks");
 const SEAL = { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") };
 const HOOK_401 = { code: "unauthenticated", message: "this route needs a request signed by the webhook trigger's secret", retryable: false };
-const OWNED_404 = { code: "not_found", message: "A person's own computers are not served here.", retryable: false };
 const hooked = (agentId) => ({ name: "on push", source: { kind: "webhook" }, target: { kind: "start_run", agent_id: agentId, input: { content: "Triage this event." }, max_cost_usd: 0.5 } });
 
 /** Standard Webhooks headers for `body`, signed by `secret`, as the spec's library makes them. */
@@ -55,13 +54,6 @@ test("no route but POST /v2/hooks/{id} (and capabilities, the document and healt
     // A driver pairing a computer takes no token: the pairing code in its body is the credential (computer-attach.ts),
     // so an empty body is 422 for its missing code, and a wrong code is 404.
     else if (route.name === "pairComputer") assert.equal(answer.status, 422, `${route.method} ${path} (${route.name}): ${answer.text.slice(0, 200)}`);
-    // The two routes that take a person's pairing code take no token either, for the same reason (owned-computers.ts). With
-    // AGENTRUN_OWNED_COMPUTERS off, as here, both are 404 whatever the body, and say nothing else.
-    else if (route.name === "readOwnedPairing" || route.name === "pairOwnedComputer") {
-      assert.equal(answer.status, 404, `${route.method} ${path} (${route.name}): ${answer.text.slice(0, 200)}`);
-      assert.deepEqual(Object.keys(answer.json), ["error"]);
-      assert.deepEqual(errorOf(answer), OWNED_404);
-    }
     else assert.equal(answer.status, 401, `${route.method} ${path} (${route.name}) needs the token: ${answer.text.slice(0, 200)}`);
   }
   const body = "{}";
