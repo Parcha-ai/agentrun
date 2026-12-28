@@ -31,7 +31,9 @@ for (const [name, before] of Object.entries(BREAKS)) {
         assert.equal(redactLearned(json, []), wanted, `a learned note, ${depth}`);
         assert.equal(redacted(json, ["a-value-the-server-holds"]), wanted, `a run's view, ${depth}`);
         assert.equal(redactedAnswer(json, ["a-value-the-server-holds"]), wanted, `a run's answer, ${depth}`);
-        assert.equal(credentialMatches(json).length, 1, `the release check, ${depth}`);
+        for (const gate of [undefined, "source", "archive", "console"]) {
+          assert.equal(credentialMatches(json, undefined, gate).length, 1, `the ${gate ?? "scripts'"} check, ${depth}`);
+        }
       }
     }
   });

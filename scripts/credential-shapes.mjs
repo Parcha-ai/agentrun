@@ -108,6 +108,9 @@ function endAt(text, at, row, prefix) {
   return row.extend ? runEnd(text, from + found[0].length, classes.part) : from + found[0].length;
 }
 
+// The same for a gate's own pattern that begins at a word's edge.
+const afterEscapeToo = (pattern) => pattern.replace(/^\\b/, String.raw`(?:\b|(?<=\\[bfnrt])|(?<=\\u[0-9A-Fa-f]{4}))`);
+
 export function credentialMatches(text, families = CREDENTIAL_FAMILIES, boundary) {
   const found = [];
   for (const row of families) {
@@ -115,12 +118,12 @@ export function credentialMatches(text, families = CREDENTIAL_FAMILIES, boundary
     if (boundary && (!release || release.off)) continue;
     if (release?.pattern) {
       const flags = release.flags.includes("g") ? release.flags : release.flags + "g";
-      for (const match of text.matchAll(new RegExp(release.pattern, flags))) found.push({ id: row.id, name: row.name, start: match.index, end: match.index + match[0].length });
+      for (const match of text.matchAll(new RegExp(afterEscapeToo(release.pattern), flags))) found.push({ id: row.id, name: row.name, start: match.index, end: match.index + match[0].length });
       continue;
     }
     if (row.scan === "release") {
       const flags = row.flags.includes("g") ? row.flags : row.flags + "g";
-      for (const match of text.matchAll(new RegExp(row.pattern, flags))) found.push({ id: row.id, name: row.name, start: match.index, end: match.index + match[0].length });
+      for (const match of text.matchAll(new RegExp(afterEscapeToo(row.pattern), flags))) found.push({ id: row.id, name: row.name, start: match.index, end: match.index + match[0].length });
       continue;
     }
     const hay = row.ci ? text.toLowerCase() : text;

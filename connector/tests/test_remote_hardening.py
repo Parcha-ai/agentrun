@@ -71,9 +71,16 @@ class CleanRedactsShippedShapesTest(TestCase):
         token = "hf_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
         for separator in ("\n", "\t", "\r", "\b", "\f", "\u2028"):
             for before in ("", "Bear" + "er "):
-                serialized = json.dumps({"command": f"export X=1{separator}{before}{token}"})
+                serialized = json.dumps({"command": f"export X=1{separator}{before}{token}{separator}echo done"})
                 self.assertIn("\\", serialized)
-                self.assertNotIn(token, clean(serialized, ()), repr(separator))
+                cleaned = json.loads(clean(serialized, ()))["command"]
+                self.assertEqual(cleaned, f"export X=1{separator}[redacted]{separator}echo done")
+
+    def test_a_quoted_bearer_token_in_serialized_tool_arguments_leaves_them_json(self):
+        header = "X-Upstream: Bear" + "er abcdef0123456789abcdef"
+        serialized = json.dumps({"command": f'curl -H "{header}" https://api.example/v1'})
+        cleaned = json.loads(clean(serialized, ()))["command"]
+        self.assertEqual(cleaned, 'curl -H "X-Upstream: [redacted]" https://api.example/v1')
 
     def test_a_link_with_a_port_and_an_at_sign_in_its_path_is_left_as_it_is(self):
         for link in ("http://localhost:3000/@scope/package", "https://example.com:8443/users/@alice/posts"):
