@@ -11,7 +11,7 @@ import { childSignals, endChild, endedFirst, keptTerminal } from "./codex.mjs";
 import { printable } from "./follow.mjs";
 import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, endOf, endRead, goOn, ID, paneUp, QUIET, REFUSED, refusedMessages, sayCapKept, signalled, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
 import { cacheOf, PinError } from "./pin.mjs";
-import { inert } from "./run-line.mjs";
+import { inertPlain } from "./run-line.mjs";
 
 /** How long the TUI has to connect to its helper, and to exit once its connection has ended: past either it is a TUI with
  *  no run behind it, and is ended. */
@@ -96,7 +96,7 @@ export async function runTui(tui, { values, env, io, cli }) {
   const readNow = () => readRun(AbortSignal.any([attaching.signal, AbortSignal.timeout(WATCH_MS)]));
   const state = async () => {
     const read = await readNow();
-    return { paused: read?.idle_paused === true, cap: atCap(read, runId, flags, "send your message here"), over: endOf(read) !== undefined, waits: waitingOn(read?.pending, (tool) => printable(inert(String(tool ?? ""))).slice(0, 100)) };
+    return { paused: read?.idle_paused === true, cap: atCap(read, runId, flags, "send your message here"), over: endOf(read) !== undefined, waits: waitingOn(read?.pending, (tool) => printable(inertPlain(tool)).slice(0, 100)) };
   };
   // Every file the TUI writes is in this folder, removed once the TUI has exited; the helper's socket is in it too,
   // unless its path there is too long for one (socketIn in pin.mjs).
