@@ -108,7 +108,7 @@ class RemoteEnvironmentTest(TestCase):
         text = ("1 of 20 sessions on us-east-1 took 0.5 seconds with the defaults. "
                 "See http://localhost:3000, 127.0.0.1:5432, [::1], api.internal and proxy.example.org")
         proxy = proxy_fixture("https://proxy.example:8443", "u", uuid4().hex)
-        private = f"sample-local p4ss {proxy} PROXY.example api."
+        private = f"sample-local p4ss {proxy} PROXY.example api. p4ss.log"
         row = {"type": "result", "model": "foundation-1.0", "session_id": "session-102",
                "usage": {"input_tokens": 21}, "result": f"{text} {private}"}
         self.script(f"echo '{json.dumps(row)}'")
@@ -127,7 +127,7 @@ class RemoteEnvironmentTest(TestCase):
         self.assertEqual(result["model"], row["model"])
         self.assertEqual(result["native_session_id"], row["session_id"])
         self.assertEqual(result["usage"], row["usage"])
-        self.assertEqual(result["reply_text"], text + " [redacted]" * 5 + ".")
+        self.assertEqual(result["reply_text"], text + " [redacted]" * 5 + ". [redacted].log")
         self.assertEqual([entry["text"] for _, entry in entries], [result["reply_text"]])
 
     def test_local_proxy_credentials_stay_private(self):

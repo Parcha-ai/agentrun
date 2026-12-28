@@ -94,7 +94,11 @@ def private_values(pass_env, secrets=()):
                 hosts.add(proxy.hostname)
             if proxy.username or proxy.password or proxy.path.strip("/") or proxy.query:
                 values.add(value)
-            values.update(part for part in (proxy.username, proxy.password) if part)
+            if proxy.username:
+                # A proxy login can be a single letter in an ordinary word.
+                values.add(re.compile(r"(?<!\w)" + re.escape(proxy.username) + r"(?!\w)"))
+            if proxy.password:
+                values.add(proxy.password)
         except ValueError:
             values.add(value)
     values.update(pattern for host in hosts if (pattern := _proxy_host(host)))

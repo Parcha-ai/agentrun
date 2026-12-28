@@ -44,11 +44,8 @@ def secret_values(credential, pass_env=()):
 def clean(text, secrets):
     text = text.replace('\0', '\uFFFD').encode('utf-8', errors='replace').decode('utf-8')
     for value in secrets:
-        # Short proxy components can be a single letter inside a model or session identifier.
         if isinstance(value, re.Pattern):
             text = value.sub("[redacted]", text)
-        elif len(value) < 6:
-            text = re.sub(r"(?<![\w.-])" + re.escape(value) + r"(?!\w|[.-]\w)", "[redacted]", text)
         else:
             text = text.replace(value, '[redacted]')
     text = SECRET_ASSIGNMENT.sub(r'\1"[redacted]"', SECRET_VALUE.sub('[redacted]', PRIVATE_KEY.sub('[redacted]', text)))
