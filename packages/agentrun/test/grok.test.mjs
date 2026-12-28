@@ -7,7 +7,9 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
+import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { WebSocket } from "ws";
 import { GROK_PROGRAMS, GROK_VERSION, pinnedGrok, requirementsAllow } from "../lib/grok.mjs";
@@ -415,4 +417,31 @@ test("a close that refuses the terminal (4403) is said by its reason alone, neve
   assert.equal(out.code, 1, out.err);
   assert.ok(out.err.endsWith("agentrun grok: this terminal may not attach\n"), out.err);
   assert.doesNotMatch(out.err, /To attach again/);
+});
+
+test("stopped while its run is made (SIGINT, SIGTERM): the late run is cancelled once, it exits as signalled, and no TUI starts", { timeout: 60_000 }, async (t) => {
+  for (const [signal, group] of [["SIGTERM", false], ["SIGINT", true]]) {
+    const { dir, env, saw, clean } = setUp("stay");
+    let release;
+    const { seen, base } = await standIn(t, "grok", {
+      onCreate: (_entry, { json }) => void (release = () => json(201, { run_id: "run-7", status: "queued" })),
+    });
+    const child = spawn(process.execPath, [BIN, "grok", "--agent", "grok", "--base-url", base], { env, cwd: dir, stdio: ["pipe", "pipe", "pipe"], detached: group });
+    t.after(() => child.kill("SIGKILL"));
+    let err = "";
+    child.stderr.on("data", (chunk) => (err += chunk));
+    const closed = once(child, "close");
+    await until(() => seen.creates.length === 1 && release !== undefined, `${signal}: create in flight`);
+    if (group) process.kill(-child.pid, signal);
+    else child.kill(signal);
+    await sleep(80);
+    release();
+    const [code] = await closed;
+    assert.equal(code, 128 + osConstants.signals[signal], `${signal}: ${err}`);
+    assert.equal(seen.cancels, 1, `${signal}: one cancel`);
+    assert.equal(seen.upgrades.length, 0, `${signal}: no probe started`);
+    assert.equal(saw(), false, `${signal}: no TUI started`);
+    assert.match(err, /run run-7: cancellation requested, as its terminal never attached/);
+    clean();
+  }
 });

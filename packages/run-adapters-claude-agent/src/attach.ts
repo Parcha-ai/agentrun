@@ -14,7 +14,7 @@
 // The host applies the run's redactor to every frame it sends a client: the CLI's messages come as it wrote them, and
 // only the host holds the run's secrets. The frames are the ones docs/claude-attach.md lists.
 import { randomUUID } from 'node:crypto';
-import { STOPPED_BEGUN_CALL, STOPPED_CALL } from '@parcha/agentrun-kernel/process';
+import { STOPPED_BEGUN_CALL, STOPPED_CALL, withoutHostNotes } from '@parcha/agentrun-kernel/process';
 import { joinedUuids, type TranscriptLine } from './store.js';
 import { uuidFrom } from './ids.js';
 
@@ -152,11 +152,12 @@ export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) =
     return { type: 'user', message: { role: 'user', content: queued.prompt }, uuid: wireId(queued.source_uuid, submissionOf(queued.source_uuid)), session_id: l.sessionId, parent_tool_use_id: null };
   }
   if ((l.type !== 'user' && l.type !== 'assistant') || !l.message || typeof l.uuid !== 'string') return undefined;
-  if (l.type === 'user' && l.toolUseResult === undefined && fromRunner(submissionOf(l.uuid))) return notice(l.uuid, (l.message as { content?: unknown }).content, l.sessionId);
+  const content = withoutHostNotes((l.message as { content?: unknown }).content);
+  if (l.type === 'user' && l.toolUseResult === undefined && fromRunner(submissionOf(l.uuid))) return notice(l.uuid, content, l.sessionId);
   const stopped = l.type === 'user' ? interruptedCall(l.message) : undefined;
   return {
     type: l.type,
-    message: stopped ? stopped.message : l.message,
+    message: stopped ? stopped.message : l.type === 'user' ? { ...l.message, content } : l.message,
     uuid: l.type === 'user' ? wireId(l.uuid, submissionOf(l.uuid)) : l.uuid,
     session_id: l.sessionId,
     parent_tool_use_id: null,

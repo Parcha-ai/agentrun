@@ -1221,3 +1221,14 @@ test('a client joining a hub whose history holds a stopped call receives it in t
   assert.deepEqual(result.message.content, [{ tool_use_id: CALL.callId, type: 'tool_result', content: INTERRUPTED, is_error: true }]);
   assert.deepEqual(result.tool_result_meta, [{ id: CALL.callId, non_execution_kind: 'cancelled' }]);
 });
+
+test("one transcript with a message sent beside a host's note and a call that was stopped: each is shown as its own change says", () => {
+  const note = '<system-reminder>AgentRun server note: your computer was replaced.</system-reminder>';
+  const said = { type: 'user', uuid: '0190a000-0000-7000-8000-000000000001', sessionId: 's', message: { role: 'user', content: [{ type: 'text', text: note }, { type: 'text', text: 'Run it.' }] } };
+  const stopped = resultLine(ASKED, CALL, { text: STOPPED_CALL, isError: true });
+  const shown = [said, ...ASKED, stopped].map((line) => lineMessage(line, () => undefined));
+  assert.equal(shown[0].message.content, 'Run it.');
+  assert.equal(shown[0].tool_result_meta, undefined);
+  assert.equal(shown.at(-1).message.content[0].content, INTERRUPTED);
+  assert.deepEqual(shown.at(-1).tool_result_meta, [{ id: CALL.callId, non_execution_kind: 'cancelled' }]);
+});

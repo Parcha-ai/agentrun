@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { hostToolDefs } from "@parcha/agentrun-kernel/kernel";
 import { o200kTokens } from "@parcha/agentrun-kernel/host";
 import { defineTool } from "@earendil-works/pi-durable";
 import { MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
@@ -58,7 +59,7 @@ const resultOf = (n, size) => `result ${n} `.padEnd(size, "r");
 // Count answers outside the conversation so a summary never starts the script over.
 async function runPi(t, {
   contextWindow = WINDOW, held = 0, rounds = 1, calls = 1, size = 30_000, park = false,
-  largePrompt = false, shortFirst = false, dense = false, encoded, result = resultOf, usage,
+  largePrompt = false, shortFirst = false, dense = false, encoded, result = resultOf, usage, name = "read_big", reader,
 } = {}) {
   const { server, runners: [store] } = await stores({ runners: 1 });
   await queue(server, "run-1");
@@ -74,10 +75,11 @@ async function runPi(t, {
   const extra = largePrompt ? (25_000 - 740) * CHARS_PER_TOKEN : 0;
   const system = "Follow the script." + "s".repeat(extra);
   const tool = {
-    name: "read_big", description: "Reads a block of text.",
-    inputSchema: { type: "object", properties: { n: { type: "number" } } },
+    name: reader?.name ?? name, description: "Reads a block of text.",
+    inputSchema: reader?.parameters ?? { type: "object", properties: { n: { type: "number" } } },
     replay: "safe",
-    call: async ({ n }) => {
+    call: async (args) => {
+      const n = reader ? Number(args.path) : args.n;
       ran.push(n);
       if (started) {
         if (ran.length === calls) started.resolve();
@@ -114,7 +116,8 @@ async function runPi(t, {
       received.push(...results);
       const round = answers++;
       next = round < rounds ? { calls: Array.from({ length: calls }, (_, i) => ({
-        call: park && i === 0 ? asked.name : shortFirst && i < calls - 1 ? short.name : tool.name, args: { n: round * calls + i },
+        call: park && i === 0 ? asked.name : shortFirst && i < calls - 1 ? short.name : tool.name,
+        args: reader ? { path: String(round * calls + i), offset: 431 } : { n: round * calls + i },
       })) } : { say: "done" };
     }
     const step = body.messages.filter((m) => m.role === "assistant").length;
@@ -131,7 +134,12 @@ async function runPi(t, {
       session: { key: "root", label: "root", system: [system], tools: park ? [asked, tool] : [tool], context: "fresh", contextWindow },
       input: "Follow the script.".padEnd(held * CHARS_PER_TOKEN - extra, "p"),
       hooks: { beforeIntent: async () => {}, beforeResult: async () => {} },
-      gate: (call) => call.tool === asked.name ? "ask" : "allow",
+      // The approval is asked for once the other calls ran: asked first, it parks the run and they do not begin.
+      gate: async (call) => {
+        if (call.tool !== asked.name) return "allow";
+        await until(() => ran.length === calls - 1, "the other calls to run");
+        return "ask";
+      },
       runCap: { capUsd: () => undefined, modelOf: () => undefined },
     };
   });
@@ -317,4 +325,28 @@ test("Pi returns both parallel results whole when the provider reports zero inpu
   const { received } = await runPi(t, { usage: 0, calls: 2 });
   assert.deepEqual(received.map((text) => text.length), [30_000, 30_000]);
   for (const [n, text] of received.entries()) assert.equal(text, resultOf(n, 30_000));
+});
+
+for (const [contextWindow, character] of [[36_667, "x"], [100_000, "x"], [100_000, "語"]]) {
+  test(`Pi read at ${contextWindow} tokens keeps whole lines and the next offset for rows of ${character}`, async (t) => {
+    const line = character.repeat(63) + "\n";
+    const calls = contextWindow === 100_000 ? 5 : 1;
+    const reader = hostToolDefs({ shell: "none", maxExecS: 60 }).find((def) => def.name === "read");
+    const { received } = await runPi(t, { reader, contextWindow, calls, result: () => line.repeat(750) });
+    assert.equal(received.length, calls);
+    for (const text of received) {
+      const note = /\[kept lines 431-(\d+): the rest was cut to fit this model's context window\. Use offset=(\d+) to continue\.\]$/.exec(text);
+      assert.ok(note, text.slice(-160));
+      assert.equal(Number(note[2]), Number(note[1]) + 1);
+      assert.equal(text.slice(0, note.index), line.repeat(Number(note[1]) - 430));
+      assert.ok(text.length <= (calls === 1 ? 27_500 : 30_000));
+      if (character === "語") assert.ok(await o200kTokens(text) <= 10_000, "the recut and its note fit the token share");
+    }
+  });
+}
+
+test("Pi preserves character cuts for a custom read without line paging", async (t) => {
+  const { received } = await runPi(t, { name: "read", contextWindow: 36_667, result: () => "custom\n".repeat(7_000) });
+  assert.equal(received.length, 1);
+  assert.match(received[0].slice(-200), /\[kept \d+ of 49000 characters: .*read on from character \d+ where the tool takes an offset\.\]$/);
 });

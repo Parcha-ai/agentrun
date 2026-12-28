@@ -58,7 +58,7 @@ c.on("data", (d) => {
 /** A Codex agent's definition as the server answers it: Codex's harness on a sandbox. */
 const CODEX_SANDBOX = { harness: "codex", computer: { kind: "sandbox", provider: "e2b" } };
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0, pauseMissed, pausedAfterMs, refusedOncePaused = false, slowOncePaused = false, limitedOnce } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0, pauseMissed, pausedAfterMs, refusedOncePaused = false, slowOncePaused = false, limitedOnce, onCreate } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [], agentReads: 0, messages: [] };
   // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
   const held = [];
@@ -100,8 +100,11 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
       return res.writeHead(said.status, { "content-type": "application/json" }).end(said.body);
     }
     if (req.method === "POST" && req.url === `/v2/agents/${agent}/runs`) {
-      seen.creates.push(JSON.parse(body));
-      return res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status: "queued", ...(existing ? { existing: true } : {}) }));
+      const entry = JSON.parse(body);
+      seen.creates.push(entry);
+      const reply = (code, value) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(value));
+      if (onCreate) return onCreate(entry, { req, res, json: reply, seen });
+      return reply(201, { run_id: "run-7", status: "queued", ...(existing ? { existing: true } : {}) });
     }
     // `readDelayMs`: the run's read answered that late once the session was probed (the refused attach's cancel reads it).
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && readDelayMs && seen.probes > 0) await new Promise((resolve) => setTimeout(resolve, readDelayMs));
@@ -2194,6 +2197,66 @@ test("the TUI's config puts Codex on its own screen: the person's [tui] table ke
   assert.match(quoted, /\[tui\]\ntheme = "dark"\nalternate_screen = "always"\n/);
 });
 
+for (const [format, eol, item, comment] of [
+  ["LF", "\n", '"agent-turn-complete"', ""],
+  ["CRLF", "\r\n", '"agent]#turn"', " # ignore ] ["],
+]) {
+  test(`Codex lists (${format}) keep the first item on the opening line`, async () => {
+    const { tuiConfig } = await import("../lib/codex.mjs");
+    const lines = ["[tui]", `notifications = [${item},${comment}`, '  "approval-requested"]', 'theme = "dark"'];
+    assert.ok(tuiConfig(lines.join(eol)).includes(lines.join("\n")));
+  });
+
+  test(`Codex lists (${format}) close on the last item before later settings`, async () => {
+    const { tuiConfig } = await import("../lib/codex.mjs");
+    const lines = ["[tui]", "notifications = [", `  ${item},${comment}`, '  "b"]', 'theme = "dark"', "[features]", "x = true"];
+    const result = tuiConfig(lines.join(eol));
+    assert.match(result, /theme = "dark"\nalternate_screen = "always"\n\n\[features\]\nx = true/);
+    assert.ok(result.includes(lines.slice(0, 4).join("\n")));
+  });
+
+  test(`Codex lists (${format}) allow model and effort after nested rows`, async () => {
+    const { ownModel, ownEffort } = await import("../lib/codex.mjs");
+    const own = ["x = [", `  [${item}, "b"],${comment}`, "]", 'model = "gpt-x"', 'model_reasoning_effort = "medium"'].join(eol);
+    assert.deepEqual([ownModel(own), ownEffort(own)], ["gpt-x", "medium"]);
+  });
+}
+
+test("Codex lists under excluded keys leave only the following settings", async () => {
+  const { tuiConfig } = await import("../lib/codex.mjs");
+  const next = "hide_agent_reasoning = true";
+  assert.equal(tuiConfig(`x = [\n  ["a", "b"]]\n${next}`), tuiConfig(next));
+});
+
+test("Codex lists without a closing bracket leave only the preceding settings", async () => {
+  const { tuiConfig, ownModel } = await import("../lib/codex.mjs");
+  const before = '[tui]\ntheme = "dark"';
+  assert.equal(tuiConfig(`${before}\nnotifications = ["a",\n  "b"`), tuiConfig(before));
+  assert.equal(ownModel('x = [\nmodel = "inside"'), undefined);
+});
+
+test("Unfinished Codex strings leave only the preceding settings", async () => {
+  const { tuiConfig } = await import("../lib/codex.mjs");
+  const before = '[tui]\ntheme = "dark"';
+  for (const quote of ['"""', "'''"]) {
+    for (const tail of ["", "\n[features]\nx = true"]) {
+      assert.equal(tuiConfig(`${before}\nstatus_line = ${quote}${tail}`), tuiConfig(before));
+    }
+  }
+});
+
+test("Codex table headers with a quoted equals sign end the TUI table", async () => {
+  const { tuiConfig } = await import("../lib/codex.mjs");
+  const result = tuiConfig('[tui]\ntheme = "dark"\n[projects."/a=b"]\ntheme = "x"');
+  assert.match(result, /theme = "dark"/);
+  assert.doesNotMatch(result, /"x"/);
+});
+
+test("Codex table headers keep the same TUI settings when indented", async () => {
+  const { tuiConfig } = await import("../lib/codex.mjs");
+  assert.equal(tuiConfig('  [tui]\n  theme = "dark"'), tuiConfig('[tui]\ntheme = "dark"'));
+});
+
 test("agentrun codex: --max-cost-usd on a run already started (--run) is said not applied, with the run's cap and how to raise it", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-cap-kept");
   const cwd = checkout(dir, "https://github.com/acme/widget", base0);
@@ -2371,6 +2434,32 @@ test("stopped while it starts (Ctrl-C, a SIGTERM), before Codex: the run it crea
   await named.closed;
   assert.equal(seen.cancels, undefined, "a run named with --run is the person's own");
   assert.equal(existsSync(join(dir, "saw.json")), false, "no Codex started");
+});
+
+test("stopped while its run is made (SIGINT, SIGTERM): the late run is cancelled once, it exits as signalled, and no Codex starts", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-creating");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const runEnv = { ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") };
+  for (const [signal, group] of [["SIGTERM", false], ["SIGINT", true]]) {
+    let release;
+    const { seen, base } = await standIn(t, {
+      onCreate: (_entry, { json }) => void (release = () => json(201, { run_id: "run-7", status: "queued" })),
+    });
+    const job = codexJob(t, runEnv, ["--agent", "coder", "--base-url", base, "--codex", codex], dir);
+    await until(() => seen.creates.length === 1 && release !== undefined);
+    if (group) process.kill(-job.child.pid, signal);
+    else job.child.kill(signal);
+    await sleep(80);
+    release();
+    const [code] = await job.closed;
+    assert.equal(code, 128 + osConstants.signals[signal], `${signal}: ${job.err}`);
+    assert.equal(seen.cancels?.length, 1, `${signal}: one cancel`);
+    assert.equal(seen.probes, 0, `${signal}: no probe started`);
+    assert.equal(existsSync(join(dir, "saw.json")), false, `${signal}: no Codex started`);
+    assert.match(job.err, /run run-7: cancellation requested, as its terminal never attached/);
+  }
 });
 
 test("a SIGTERM while Codex runs ends the command at once, a read of the run the server never answers included", { timeout: 60_000 }, async (t) => {

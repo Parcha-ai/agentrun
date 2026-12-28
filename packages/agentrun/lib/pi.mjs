@@ -14,9 +14,9 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { attachOf, refusal, refusedClose } from "./claude.mjs";
-import { endedFirst, QUIET, startingSignals } from "./codex.mjs";
+import { endedFirst } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, call, cancelUnattached, endOf, endRead, goOn, ID, paneUp, PAUSED_POLL_MS, READY_MS, REFUSED, refusedMessages, sayCapKept, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, call, endOf, endRead, goOn, ID, paneUp, PAUSED_POLL_MS, QUIET, READY_MS, REFUSED, refusedMessages, sayCapKept, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
 
 /** The model of the agent this command makes on AgentRun cloud when there is none to run, by its provider there: the
  *  cloud takes no bare id on pi. Any other server's own model is the one its agents are made on: it may reach no other. */
@@ -69,19 +69,9 @@ export const PI = {
     let over;
     let path;
     try {
-      let made = false;
-      if (runId === undefined) ({ runId, made, agent } = await startPaneRun({ cli, target, io, values, env, name: "pi", harness: "pi", label: "pi", variable: "AGENTRUN_PI_AGENT", madeOn: PI_MODEL }));
+      if (runId === undefined) ({ runId, agent, ownRun, starting } = await startPaneRun({ cli, target, io, values, env, name: "pi", harness: "pi", label: "pi", variable: "AGENTRUN_PI_AGENT", madeOn: PI_MODEL }));
       capLine = values.run !== undefined ? await sayCapKept({ cli, target, io, say, runId, cap }) : undefined;
       path = attachPath(target, runId, "pi");
-      // A run this command started that its TUI never came to is cancelled while it holds no work but this command's (as
-      // claude.mjs), once, whichever way that happens: refused, no session in time, a stop before the TUI, or a TUI the
-      // run never sent anything. A run named with --run is the person's own, never cancelled here.
-      let cancelled;
-      const ownMessages = values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0;
-      if (made) ownRun = (why, said = io) => (cancelled ??= cancelUnattached({ cli, target, io: said, say, runId, ownMessages, ...(why ? { why } : {}) }));
-      // Stopped while it starts (Ctrl-C, a SIGTERM, a closed terminal), before its TUI: that run goes too. A hung-up terminal
-      // (SIGHUP) is told nothing.
-      starting = ownRun ? startingSignals((signal) => ownRun("its terminal never attached", signal === "SIGHUP" ? QUIET : io)) : undefined;
       // The wait for the run's session stops at a refusal of the attach route as the TUI's own dial does (a 4xx but 408 and
       // 429), but for its 404: a session not up yet. A --run already waiting on a pending question skips paneUp so the TUI
       // can show and answer it even if the session was released (404).
@@ -160,13 +150,15 @@ export const PI = {
     // A message of the TUI's to the run without its session: undefined once taken, else why not. `send` keeps its key, so the
     // same one sent again after a lost answer is still one message.
     const post = async (send, signal) => {
+      const again = send.key !== undefined;
       send.key ??= randomUUID();
       const body = { content: send.text, ...(send.asked ? { question_asked_at: send.asked } : {}) };
       const said = await call(cli, target, QUIET, "POST", `/runs/${encodeURIComponent(runId)}/messages`, body, { headers: { "Idempotency-Key": send.key }, signal: AbortSignal.any([signal, AbortSignal.timeout(POST_MS)]) }).catch(() => undefined);
       if (said?.answer) return;
       const { status, code, message } = said?.refused ?? {};
       if (!(status < 500) || status === 408 || (status === 409 && code === "idempotency_in_progress")) return { lost: true, say: "agentrun: the server did not answer, and may have your message: send the same words again, and it is still one message" };
-      return { say: `agentrun: ${shown(message)}` };
+      // A 429 comes before the key is looked at: it says nothing of the first try, whose answer was lost.
+      return { ...(again && status === 429 ? { lost: true } : {}), say: `agentrun: ${shown(message)}` };
     };
     const attach = async ({ signal, say: link, wake, send }) => {
       const on = AbortSignal.any([signal, unheard.signal]);

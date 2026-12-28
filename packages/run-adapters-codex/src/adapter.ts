@@ -376,6 +376,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         ...(io.gate ? { gate: (call: GateCall) => io.gate!({ ...call, tool: hostName(call.tool) }) } : {}),
         // The host's record of a code-mode `exec`: its row, and its script's calls under it.
         ...(io.ownCalls ? { ownCalls: io.ownCalls } : {}),
+        ...(io.hostNotes ? { hostNotes: io.hostNotes } : {}),
         builtins: false,
         ...(options.subagents ? { subagents: options.subagents } : {}),
         // Codex's bundled skills (imagegen, skill-installer, ...), which it writes under `$CODEX_HOME/skills/.system` at every

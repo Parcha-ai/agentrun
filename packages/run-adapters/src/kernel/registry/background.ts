@@ -42,20 +42,24 @@ const codeOf = (error: unknown): string | undefined => (error as { code?: unknow
 const wordsOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
+type Running = { id: string; command: string; startedAt: number };
+
 /** What the tools have shown of each computer's processes: `armed` while a start says one may still run (the runner looks
- *  only then), `starts` how many there were (a look that a start came in during keeps it armed), `quiet` since when none
+ *  only then), `revision` changes on a start or loss so an older look cannot undo either, `quiet` since when none
  *  runs and an end only waits to be told, `read` the keys whose end a tool's answer told the model (for this process's
  *  looks: the answer's `endsRead` says the same to the run's record),
  *  `listeners` who looks, each with whether the run now stays open to tell an end. */
-const watched = new WeakMap<Processes, { armed: boolean; starts: number; quiet?: number; read: Set<string>; alive: { id: string; command: string }[]; listeners: Map<() => void, () => string | undefined> }>();
-const watchOf = (processes: Processes) => watched.get(processes) ?? watched.set(processes, { armed: false, starts: 0, read: new Set(), alive: [], listeners: new Map() }).get(processes)!;
+const watched = new WeakMap<Processes, { armed: boolean; revision: number; quiet?: number; read: Set<string>; alive: Running[]; lost: BackgroundEnd[]; listeners: Map<() => void, () => string | undefined> }>();
+const watchOf = (processes: Processes) => watched.get(processes) ?? watched.set(processes, { armed: false, revision: 0, read: new Set(), alive: [], lost: [], listeners: new Map() }).get(processes)!;
 /** A start or a signal through the tools: whoever watches the run's processes looks now, not at its next turn of the clock. */
 const changed = (processes: Processes) => watchOf(processes).listeners.forEach((_, listen) => listen());
 
 /** An answer says these processes ended: their keys, kept as read. */
 function noteRead(processes: Processes, ended: readonly ProcessInfo[]): string[] {
   const keys = ended.map(keyOf);
-  for (const key of keys) watchOf(processes).read.add(key);
+  const watch = watchOf(processes);
+  for (const key of keys) watch.read.add(key);
+  if (ended.length) watch.alive = watch.alive.filter(({ id }) => !ended.some((info) => idIn(info) === id));
   return keys;
 }
 
@@ -211,7 +215,8 @@ const bashBackground = async (processes: Processes, args: unknown, hands: Hands,
   const log = logOf(id);
   const watch = watchOf(processes);
   watch.armed = true;
-  watch.starts += 1;
+  watch.revision++;
+  watch.alive.push({ id, command, startedAt: Date.now() });
   watch.quiet = undefined; // one runs now, whatever an older end still waits for
   changed(processes);
   const told = [...watch.listeners.values()].map((tells) => tells()).find((words) => words) ?? "";
@@ -375,7 +380,7 @@ export function backgroundWatched(hands: Hands, now = Date.now()): boolean {
 /** The background processes the last look found running (id and command, as given): the one answer to "which are alive",
  *  kept by the look, never listed again for it. */
 export function backgroundAlive(hands: Hands): readonly { readonly id: string; readonly command: string }[] {
-  return (hands.processes && watched.get(hands.processes)?.alive) || [];
+  return hands.processes ? watched.get(hands.processes)?.alive.map(({ id, command }) => ({ id, command })) ?? [] : [];
 }
 
 /** `listen` is called when a tool starts or signals a background process; returns the unsubscribe. The words
@@ -397,8 +402,25 @@ export function armBackground(hands: Hands): void {
  *  it among all the run's: a box that lost the run's files gives its ids again. `tail` is the log's end, `before` what
  *  was read of the log ahead of it (`ahead`), so a secret that begins there is found whole. No `tail`: the box did not give
  *  the log, which is no empty one. */
-export type BackgroundEnd = { readonly key: string; readonly id: string; readonly command: string; readonly how: string; readonly ranMs: number; readonly before: string; readonly tail: string | undefined; readonly capped?: true; readonly log: string };
+export type BackgroundEnd = { readonly lost?: true; readonly key: string; readonly id: string; readonly command: string; readonly how: string; readonly ranMs: number; readonly before: string; readonly tail: string | undefined; readonly capped?: true; readonly log: string };
 const keyOf = (info: ProcessInfo) => `${idIn(info)}@${info.startedAt}`;
+/** A confirmed loss ends the last look's commands and any started since. On a replacement claim the
+ *  journal supplies the starts instead. Keep the ends until the same look that tells exits sees them told. */
+export function backgroundLost(hands: Hands, recorded?: readonly Running[]): void {
+  if (!hands.processes) return;
+  const watch = watchOf(hands.processes);
+  const now = Date.now();
+  for (const { id, command, startedAt } of recorded ?? watch.alive) {
+    watch.lost.push({ lost: true, key: `${id}@lost-${startedAt}`, id, command, how: "its computer was lost",
+      ranMs: Math.max(0, now - startedAt), before: "", tail: undefined, log: logOf(id) });
+  }
+  watch.revision++; // discard a list still in flight on the old computer
+  watch.alive = [];
+  watch.armed = watch.lost.length > 0;
+  watch.quiet ??= now;
+  changed(hands.processes);
+}
+
 /** How much of a log's end an end carries. */
 const TAIL_BYTES = 2048;
 
@@ -427,15 +449,16 @@ export async function lookBackground(hands: Hands, told: ReadonlySet<string>, ah
   const processes = hands.processes;
   const watch = processes && watched.get(processes);
   if (!processes || !watch?.armed) return undefined;
-  const { starts } = watch;
-  const listed = await backgrounds(processes).catch(() => undefined);
-  if (!listed) return undefined;
+  const { revision } = watch;
+  const listed = watch.lost.length && !watch.alive.length ? [] : await backgrounds(processes).catch(() => undefined);
+  watch.lost = watch.lost.filter((end) => !told.has(end.key));
+  if (!listed || watch.revision !== revision) return listed || watch.lost.length ? [...watch.lost] : undefined;
   const ended = listed.filter((info) => !info.running && !told.has(keyOf(info)) && !watch.read.has(keyOf(info)));
-  const running = watch.starts !== starts || listed.some((info) => info.running);
-  watch.armed = running || ended.length > 0;
-  watch.quiet = running || ended.length === 0 ? undefined : (watch.quiet ?? now);
-  watch.alive = listed.filter((info) => info.running).map((info) => ({ id: idIn(info), command: commandOf(info) }));
-  const ends: BackgroundEnd[] = [];
+  const running = listed.some((info) => info.running);
+  watch.armed = running || ended.length > 0 || watch.lost.length > 0;
+  watch.quiet = running || !watch.armed ? undefined : (watch.quiet ?? now);
+  watch.alive = listed.filter((info) => info.running).map((info) => ({ id: idIn(info), command: commandOf(info), startedAt: info.startedAt }));
+  const ends: BackgroundEnd[] = [...watch.lost];
   for (const info of ended) {
     ends.push({ key: keyOf(info), id: idIn(info), command: commandOf(info), how: stateWords(stateOf(info)), ranMs: Math.max(0, (info.endedAt ?? now) - info.startedAt), ...(await tailOf(processes, info, ahead)), log: logOf(idIn(info)) });
   }

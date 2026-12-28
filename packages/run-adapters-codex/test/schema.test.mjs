@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after } from 'node:test';
 import { toolSchemaProblems } from '@parcha/agentrun-kernel';
+import { hostToolDefs } from '@parcha/agentrun-kernel/kernel';
 import { memorySessionStore, SCHEMA_CHECK_CASES } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter, codexSchemaProblems as codexSchemaProblemsOfPackage } from '@parcha/agentrun-harness-codex';
 import { argumentsChecked } from '../dist/adapter.js';
@@ -120,6 +121,8 @@ test('an array with no items and a position with no type are offered to Codex in
     'a type list with no array': P({ type: ['string', 'null'] }),
   };
   for (const [name, schema] of Object.entries(carried)) assert.equal(codexOffered(schema), schema, `${name}: offered as it is, the host's own object`);
+  const read = hostToolDefs({ shell: 'none', maxExecS: 60 }).find((def) => def.name === 'read');
+  assert.strictEqual(codexOffered(read.parameters), read.parameters, 'the bridge identifies reads by schema identity to give the next line offset');
   // A schema object with its own toJSON (a function no clone copies) is offered as it serializes, not refused at open.
   const hooked = { type: 'object', properties: { list: { type: 'array' } }, toJSON() { return { type: this.type, properties: this.properties }; } };
   assert.deepEqual(codexOffered(hooked), { type: 'object', properties: { list: { type: 'array', items: {} } } }, 'a schema with a toJSON of its own is offered in its JSON form');

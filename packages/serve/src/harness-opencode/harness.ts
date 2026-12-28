@@ -20,9 +20,9 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
-import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
+import type { GateAnswer, GateCall, HostNotes } from "@parcha/agentrun-kernel";
 import { SessionHalt, type Drive, type DriveContext, type HostTool, type SessionState } from "@parcha/agentrun-kernel/kernel";
-import { journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, stoppedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
+import { hostNoteEntry, hostNoteText, journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, stoppedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 import { peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { openCodeConfig } from "./config.js";
 import { askedForSummary, ownMessage, stopAtSummary, unfinishedSummaries, danglingCalls, settleCall } from "./transcript.js";
@@ -60,6 +60,8 @@ const READ_STALL_MS = 30_000;
 export const CALLS_SETTLE_MS = 30_000;
 
 export interface OpenCodeHarnessOptions {
+  /** What the host has to say to the model with the session's next message (SessionIO.hostNotes). */
+  hostNotes?: HostNotes;
   /** The host signal can fence a managed close while its last history snapshot is in flight. */
   ownerSignal?: AbortSignal;
   /** The kernel's tools: exactly the host's (and `read_skill_file` with skills). */
@@ -388,11 +390,20 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       }
       await journal.flush();
     });
+    /** The host's notes sent with a message, until the log holds that message. */
+    let noted: { readonly messageID: string; readonly words: readonly string[] } | undefined;
+    const notesHeld = async () => {
+      const held = noted;
+      if (!held || !holdsMessage(mirrored, held.messageID)) return;
+      noted = undefined;
+      await options.hostNotes!.told(held.words);
+    };
     const hooks: ModelProxyHooks = {
       ...options.hooks,
       // No paid request runs ahead of the log: what OpenCode recorded before it is mirrored first.
       beforeRequest: async (request) => {
         await barrier();
+        await notesHeld();
         // The turn's last answer filled the window: OpenCode would sum up at once and have the model answer again, over the
         // answer it gave. The turn ends on that answer, unpaid from here; the next message begins with the summary.
         // A summary that came cut or empty ends the turn too, or the model would go on without what came before it; so do
@@ -826,6 +837,10 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         // A recovery's send carries placed prompts' words (`covers`): marked with it, so no settle, and no later recovery
         // once OpenCode holds it, sends them again.
         journal.append(PROMPT_STREAM, { submission, messageID: id, ...(covers.length ? { covers: [...covers] } : {}) });
+        // The host's notes go as parts of their own that OpenCode marks as no person's (`synthetic`).
+        const words = options.hostNotes?.due() ?? [];
+        for (const said of words) journal.message(hostNoteEntry(said));
+        noted = words.length ? { messageID: id, words } : undefined;
         await journal.flush();
         const current = turns.open(id);
         // The stream is gone (read with the turn set and nothing awaited between, so a later end reaches the turn itself):
@@ -845,7 +860,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           messageID: id,
           agent: AGENT,
           model: { providerID: "openai", modelID: options.model },
-          parts: [{ type: "text", text }],
+          parts: [...words.map((said) => ({ type: "text", text: hostNoteText(said), synthetic: true })), { type: "text", text }],
         }, signal).then((answer) => {
           if (answer.status >= 300) {
             const refused: Outcome = { status: "failed", error: `OpenCode refused the message (${answer.status}): ${answer.text.slice(0, 300)}` };

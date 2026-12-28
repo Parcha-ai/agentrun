@@ -47,17 +47,20 @@ const fauxComposer = ({ store, sealKey }) => computerDepsFrom({ env: {}, store, 
 const TASK = "Open a terminal, run hostname, and write what it prints to answer.md in your work folder.";
 /** The tokens Anthropic counts for the first request (a desktop run's first turn on Sonnet). */
 const FIRST_TOKENS = 3_146;
+/** And for the files note, which its messages hold from the first request on. */
+const NOTE_TOKENS = 95;
+const firstTokens = (body) => FIRST_TOKENS + (JSON.stringify(body.messages ?? []).includes("AgentRun server note: this desktop's own disk") ? NOTE_TOKENS : 0);
 
 const sse = (events) => new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
 /** Anthropic's Messages API for a desktop run: four screenshots, then the answer, each answer's usage a real step's. A
- *  count_tokens request is answered with FIRST_TOKENS plus 1,300 a step. */
+ *  count_tokens request is answered with firstTokens plus 1,300 a step. */
 function desktopOrigin(sent, counted) {
   return async (url, init = {}) => {
     const body = JSON.parse(String(init.body ?? "{}"));
     const step = (body.messages ?? []).filter((message) => message.role === "assistant").length;
-    if (String(url).endsWith("/count_tokens")) return (counted.push(step), Response.json({ input_tokens: FIRST_TOKENS + 1_300 * step }));
+    if (String(url).endsWith("/count_tokens")) return (counted.push(step), Response.json({ input_tokens: firstTokens(body) + 1_300 * step }));
     sent.push(body);
-    const usage = { input_tokens: 4, cache_creation_input_tokens: step === 0 ? FIRST_TOKENS : 1_300, cache_read_input_tokens: step === 0 ? 0 : FIRST_TOKENS + 1_300 * (step - 1), output_tokens: 1 };
+    const usage = { input_tokens: 4, cache_creation_input_tokens: step === 0 ? firstTokens(body) : 1_300, cache_read_input_tokens: step === 0 ? 0 : firstTokens(body) + 1_300 * (step - 1), output_tokens: 1 };
     const start = { type: "message_start", message: { id: `msg_${step}`, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, usage } };
     const blocks = step < 4
       ? [{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: `toolu_${step}`, name: "computer_screenshot", input: {} } }, { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "{}" } }, { type: "content_block_stop", index: 0 }]
@@ -97,8 +100,8 @@ test("the documented minimums are what the run needs, to the cent above: $0.09 t
   assert.deepEqual(offeredOf(gateway.sent[0]), DESKTOP_OFFERED, "the run is offered a desktop run's tools, the host's codemode among them");
   for (const route of [gateway, direct]) assert.ok(JSON.stringify(route.sent[0]).includes(route.filesNote), "the first request carries the files note, as a real desktop run's does");
   assert.ok(gateway.asked[0].request.inputTokensMax > 9_000, `through a gateway the first request is read by its bytes: ${gateway.asked[0].request.inputTokensMax}`);
-  assert.equal(direct.asked[0].request.inputTokensMax, 3_146 + 675 + 371, "straight to Anthropic, by its count and the tool-use prompt, and the files note's bytes placed after the count");
-  assert.deepEqual([gateway.first, direct.first].map((usd) => Math.round(usd * 1000) / 1000), [0.057, 0.031], "the first request's least");
+  assert.equal(direct.asked[0].request.inputTokensMax, 3_146 + NOTE_TOKENS + 675, "straight to Anthropic, by its count, the files note in it, and the tool-use prompt");
+  assert.deepEqual([gateway.first, direct.first].map((usd) => Math.round(usd * 1000) / 1000), [0.057, 0.03], "the first request's least");
   assert.deepEqual([Math.ceil(gateway.whole * 100) / 100, Math.ceil(direct.whole * 100) / 100], [GATEWAY_MINIMUM, DIRECT_MINIMUM], JSON.stringify({ gateway: gateway.whole, direct: direct.whole }));
 });
 

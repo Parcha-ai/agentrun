@@ -386,7 +386,7 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
    *  `inventory`), once the commit is in: the charges first, so a release billed and ended in one commit is billed from
    *  its reserve before it goes. */
   function watch(harness: Pick<Session, "observeCommits" | "closed">, inventory = "browser.inventory"): void {
-    // pi 1.5 detaches an observer whose advance throws, for good: every later charge would then go unbooked, silently.
+    // pi-durable 1.12.0 detaches an observer whose advance throws, for good: every later charge would then go unbooked, silently.
     // So nothing leaves advance; a charge it fails to book is said in one line, and the next claim's reopen books it from
     // the root (bookRootCharges). pi ends a commit observer only when its Session closes (session.js close: a normal close
     // ends it `failed` with "session closed", a failed Session `failed` with its error), and the Session's own end

@@ -66,7 +66,7 @@ export function bounded(limits: ToolRegistration["outputLimits"]) {
       // Trimmed once it is twice the limit, so a long output costs a bounded amount of memory and work.
       if (kept.length > 2 * maxBytes) kept = trim(kept);
     },
-    /** What is kept so far, and whether any was cut: pi 1.2's `retainedOutput`. */
+    /** What is kept so far, and whether any was cut: pi-durable 1.12.0's `retainedOutput`. */
     retained: () => {
       const text = trim(kept);
       return { text, truncated: cut };

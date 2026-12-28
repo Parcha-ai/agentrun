@@ -22,7 +22,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { constants as osConstants, homedir } from "node:os";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { codexGaps } from "./codex-gap.mjs";
@@ -30,7 +30,8 @@ import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
 import { PinError, cacheOf, socketIn } from "./pin.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, cancelUnattached, dial, endOf, END_READ_MS, endRead, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, probe, recordPace, REFUSED, refusedMessages, RUN_PAUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, dial, endOf, END_READ_MS, endRead, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, probe, QUIET, recordPace, REFUSED, refusedMessages, RUN_PAUSED, sayCapKept, signalled, silentMsOf, startingSignals, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
+export { QUIET, signalled, startingSignals };
 
 /** `text` with no terminal control in it: escape sequences (CSI, OSC, DCS and the rest) and every C0 and C1 control but a
  *  line break and a tab, so a run's answer printed to a terminal can't move its cursor, retitle it, or write its clipboard;
@@ -74,27 +75,17 @@ const ALT_SCREEN = 'alternate_screen = "always"';
 
 /** The TUI's config.toml: the kept lines of the person's (`own`, their config.toml's text, or undefined), then the
  *  session's. A top-level key is kept when OWN_KEYS has it; a table, with every line under it, when OWN_TABLES matches
- *  its header. Line by line, as Codex writes its config (one key or header a line; a multi-line value is dropped whole). */
+ *  its header. Line by line, as Codex writes its config (one key or header per logical line). */
 export function tuiConfig(own) {
   const kept = [];
   let table;
-  let open = false;
-  for (const line of (own ?? "").split(/\r?\n/)) {
-    if (open) {
-      if (/^\s*(\]|""")/.test(line) || /"""\s*$/.test(line)) open = false;
-      continue;
-    }
-    const header = /^\s*\[/.test(line) && !/^\s*\[\s*[^\]]*=/.test(line);
-    if (header) {
-      table = OWN_TABLES.test(line);
+  for (const line of configLines(own)) {
+    if (/^\s*\[/.test(line)) {
+      table = OWN_TABLES.test(line.trim());
       if (table) kept.push("", line.trim());
       continue;
     }
-    const key = /^\s*("[^"]*"|[A-Za-z0-9_.-]+)\s*=\s*(.*)$/.exec(line);
-    if (key && (/^\[\s*$/.test(key[2]) || /^"""/.test(key[2]) && !/^""".*"""\s*$/.test(key[2]))) {
-      open = true;
-      continue;
-    }
+    const key = /^\s*("[^"]*"|[A-Za-z0-9_.-]+)\s*=/.exec(line);
     // The person's alternate_screen, bare or quoted (the same TOML key): ALT_SCREEN replaces it.
     if (table && key && key[1].replace(/^"(.*)"$/, "$1") === "alternate_screen" && /^\[\s*tui\s*\]/.test(kept.findLast((k) => k.startsWith("[")))) continue;
     if (table === undefined ? key && OWN_KEYS.has(key[1]) : table && key) kept.push(line.trim());
@@ -118,14 +109,33 @@ export function tuiConfig(own) {
   return [...top, SESSION_CONFIG.trimEnd(), "", "[analytics]", "enabled = false", ...rest, ""].join("\n");
 }
 
-/** TOML's comments and strings, whichever starts first: a quote in a comment, or a # in a string, starts nothing. */
-const TOML_TOKENS = /#.*|"""(?:\\[\s\S]|[^\\])*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'[^'\n]*'/g;
+/** Match comments and strings whole before counting brackets or line breaks. */
+const TOML_TOKENS = /#.*|"""(?:\\[\s\S]|[^\\])*?"""|'''[\s\S]*?'''|"""[\s\S]*|'''[\s\S]*|"(?:\\.|[^"\\\n])*"|'[^'\n]*'|\[|\]|\n/g;
+
+/** Split only outside lists. An unfinished list or string never yields a line. */
+function* configLines(own) {
+  const text = (own ?? "").replace(/\r\n/g, "\n") + "\n";
+  let start = 0;
+  let depth = 0;
+  for (const { 0: token, index } of text.matchAll(TOML_TOKENS)) {
+    if (token === "[") depth++;
+    if (token === "]") depth--;
+    if (token === "\n" && depth === 0) {
+      yield text.slice(start, index);
+      start = index + 1;
+    }
+  }
+}
 
 /** The person's own top-level setting `key`, a one-line string, in their Codex config (`own`), its key bare or quoted, or
  *  undefined. A line inside a multi-line string, a comment or a table is no setting. */
 function ownSetting(own, key) {
-  const lines = (own ?? "").replace(TOML_TOKENS, (token) => (/^(#|"""|''')/.test(token) ? "" : token));
-  return new RegExp(`^[ \\t]*(["']?)${key}\\1[ \\t]*=[ \\t]*(["'])([^"'\\n]+)\\2`, "m").exec(lines.split(/^\s*\[/m)[0])?.[3];
+  const setting = new RegExp(`^[ \\t]*(["']?)${key}\\1[ \\t]*=[ \\t]*(["'])([^"'\\n]+)\\2`);
+  for (const line of configLines(own)) {
+    if (/^\s*\[/.test(line)) break;
+    const match = setting.exec(line);
+    if (match) return match[3];
+  }
 }
 
 /** The run's effort from the person's own Codex config (model_reasoning_effort): a run takes low, medium or high, so
@@ -246,44 +256,6 @@ export function childSignals(child, killMs = KILL_MS) {
   signals.off = () => (process.off("SIGINT", ignore), process.off("SIGTERM", pass), process.off("SIGHUP", pass));
   return signals;
 }
-
-/** What a hung-up terminal is told: nothing (its writes would fail). */
-export const QUIET = Object.freeze({ stdout: { write: () => true }, stderr: { write: () => true } });
-
-/** While a command starts, before its TUI: a Ctrl-C, SIGTERM or SIGHUP calls `undo(signal)` (a run it started, cancelled),
- *  then each cleanup given to `also` (a folder made meanwhile), and exits as signalled says; a second signal meanwhile
- *  ends it at once. `go()`, just before the TUI is started, hands signals on to it (true), or says a stop is under way
- *  (false): then no TUI is started, and the stop ends the command (`stopping`, which never settles, is awaited). Handed
- *  on, its handlers stay, taking no signal, until `off()` once the TUI's own are in place (childSignals): a signal that
- *  met no handler between would end this process where it lands. */
-export function startingSignals(undo) {
-  const cleanups = [];
-  let stopping = false;
-  let handed = false;
-  const stop = async (signal) => {
-    if (handed) return;
-    stopping = true;
-    off();
-    try {
-      await undo(signal);
-    } finally {
-      for (const cleanup of cleanups) {
-        try {
-          cleanup();
-        } catch {
-          // Each tried; the exit is what matters.
-        }
-      }
-      process.exit(signalled(signal));
-    }
-  };
-  const off = () => ["SIGINT", "SIGTERM", "SIGHUP"].forEach((signal) => process.off(signal, stop));
-  ["SIGINT", "SIGTERM", "SIGHUP"].forEach((signal) => process.on(signal, stop));
-  return { also: (cleanup) => void cleanups.push(cleanup), go: () => !stopping && (handed = true), off, stopping: new Promise(() => {}) };
-}
-
-/** A command's exit status when a signal passed on to its TUI ended it: 128 and the signal's number, as a shell's. */
-export const signalled = (signal) => 128 + (osConstants.signals[signal] ?? 0);
 
 /** The server's close of a session for its run's end, a person's stop or cancel (serve's codex-front.ts RUN_ENDED): the
  *  TUI has nothing to attach to again, though the run may read ended only once its runner has let its sandbox go. */
@@ -551,11 +523,11 @@ export const CODEX = {
     let runId = values.run;
     // --task is a new run's first message: a run already started is sent none.
     if (values.run !== undefined && values.task !== undefined) io.stderr.write("agentrun codex: --task is not sent with --run: send it with agentrun runs message RUN_ID --content TEXT\n");
-    // The agent the start resolved.
+    // The agent the start resolved, and the cancel/signal handle for a run this command made (undefined for --run or existing).
     let agent;
-    // Whether this command made the run: a run it joined (one the server answered with as existing) is not its own.
-    let made = false;
-    if (runId === undefined) ({ runId, made, agent } = await startPaneRun({ cli, target, io, values, env, name: "codex", harness: "codex", label: "Codex", variable: "AGENTRUN_CODEX_AGENT", model: ownModel(ownConfig(env)), extra: effort ? { effort } : {} }));
+    let ownRun;
+    let starting;
+    if (runId === undefined) ({ runId, agent, ownRun, starting } = await startPaneRun({ cli, target, io, values, env, name: "codex", harness: "codex", label: "Codex", variable: "AGENTRUN_CODEX_AGENT", model: ownModel(ownConfig(env)), extra: effort ? { effort } : {} }));
     // A run this command did not start keeps the cap it has: a --max-cost-usd given is said not applied.
     const capLine = values.run !== undefined ? await sayCapKept({ cli, target, io, say: "agentrun codex", runId, cap }) : undefined;
     const base = new URL(target.base);
@@ -566,17 +538,8 @@ export const CODEX = {
     // A run this command started with a task that answered and ended before its session came up: its answer (else its
     // status) and its link, and how to go on with it. Any other end before the session is the command's failure.
     let over;
-    // A refused attach leaves no run of this command's going, billed with nobody there: one it started is cancelled while it
-    // holds no work but what this command gave it, its task's message if it had one (cancelUnattached counts its
-    // messages first). A task that says nothing (spaces, a byte-order mark) is no message: the server takes it as no input.
-    // A run named with --run is the person's own, never cancelled here.
-    // Once: a later call (a signal while a refusal's cancel is out) waits on the same cancel rather than ending first.
-    let cancelled;
-    const ownRun = made ? (said = io, why) => (cancelled ??= cancelUnattached({ cli, target, io: said, say: "agentrun codex", runId, ownMessages: values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0, ...(why ? { why } : {}) })) : undefined;
-    // Stopped while it starts (Ctrl-C, a SIGTERM, a closed terminal), before Codex: a run it started goes too.
-    let starting = ownRun ? startingSignals((signal) => ownRun(signal === "SIGHUP" ? QUIET : io, "its terminal never attached")) : undefined;
     const pace = recordPace();
-    await paneUp({ cli, target, io, runId, path, pace, name: "codex", label: "Codex session", flags: targetFlags(values), ...(ownRun ? { refused: ownRun } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
+    await paneUp({ cli, target, io, runId, path, pace, name: "codex", label: "Codex session", flags: targetFlags(values), ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
     if (over !== undefined) return await endedFirst({ cli, target, io, runId, status: over, flags: targetFlags(values) });
 
     // Not under a temp folder: Codex refuses to set its helper commands up in a CODEX_HOME there, and says so on screen.
