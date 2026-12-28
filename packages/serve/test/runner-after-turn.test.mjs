@@ -91,15 +91,16 @@ const entry = (kind, data) => ({ type: "entry", value: { id: 31, kind, data } })
 const submission = requestId => ({ type: "submission", value: { id: 32, requestId } });
 const person = { role: "person", text: first.text };
 const message = data => entry("agentrun.message", data);
-const input = by => entry("agentrun.input", { origin: by });
+const input = data => entry("agentrun.input", data);
 
 for (const [name, cli, row, misses, hit] of [
   ["submission request id", false, first,
     [message(person), submission(second.requestId)], submission(first.requestId)],
-  ["person and exact text", true, first,
-    [submission(first.requestId), message({ ...person, role: "model" }), message({ ...person, text: second.text })], message(person)],
-  ["serialized origin", true, { ...first, origin },
-    [message(person), input({ ...origin, id: "monthly" }), input({ id: origin.id, kind: origin.kind })], input({ ...origin })],
+  // The same words sent twice are two messages: only the entry with this one's request id takes its row.
+  ["message's own request id", true, first,
+    [submission(first.requestId), message(person), message({ ...person, requestId: second.requestId })], message({ ...person, requestId: first.requestId })],
+  ["origin's own request id", true, { ...first, origin },
+    [message({ ...person, requestId: first.requestId }), input({ origin }), input({ origin, requestId: second.requestId })], input({ origin, requestId: first.requestId })],
 ]) {
   test("a deferred take matches only the " + name, async () => {
     const calls = [];

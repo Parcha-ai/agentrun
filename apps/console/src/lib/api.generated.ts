@@ -716,6 +716,7 @@ export interface components {
       answer: boolean;
       follow_up: boolean;
       steer_workflow_runs: boolean;
+      files?: boolean;
       durable_after_message?: boolean;
       durable_answer?: boolean;
       durable_follow_up?: boolean;
@@ -999,6 +1000,7 @@ export interface components {
       text?: string;
       note?: string;
     }[];
+    file_ids?: components["Id"][];
     max_cost_usd?: number;
     after_message_id?: string | null;
     question_asked_at?: string;
