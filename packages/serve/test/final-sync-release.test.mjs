@@ -9,9 +9,11 @@ import { promisify } from "node:util";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import * as durable from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncRelease, keepOf, registerComputerRelease } from "../dist/runner/final-sync.js";
+import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, FINAL_SYNC_PAID_MS, finalSyncRelease, keepOf, registerComputerRelease } from "../dist/runner/final-sync.js";
 import { Channel } from "../dist/runner/run-channel.js";
 import { computerHere } from "../dist/runner/run-child-deps.js";
+import { APART_BYTES, apartWith, checkApart } from "../dist/workspace/checks-apart.js";
+import { movesOf, syncOf } from "../dist/workspace/synced-folder.js";
 import { createReleaseWindow } from "../dist/runner/loop/release.js";
 import { hostLifecycle } from "../dist/runner/adapter-loop.js";
 import { computeMeter } from "../dist/compute-cost.js";
@@ -280,7 +282,7 @@ test("a copy that never stops moving is given up at the hard limit, and says the
   assert.ok(data.deadline_ms >= 1_600, "the time it was waited for, not the first deadline");
 });
 
-test("a copy that never stops moving ends 45 s after it began, said as files that may be missing, and its computer's time up to then is booked once", async (t) => {
+test("a copy that never stops moving ends 20 minutes after it began, said as files that may be missing, and its computer's first 45 s of them are booked once", async (t) => {
   const root = await runRoot(t);
   const [lines, booked, spent] = [[], [], []];
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
@@ -290,27 +292,63 @@ test("a copy that never stops moving ends 45 s after it began, said as files tha
   meter.start("daytona", "sb-1", { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null });
   const life = registered();
   const finalSync = { provider: "daytona", sync: () => new Promise(() => {}), copy: async () => undefined, moves: () => Math.floor(Date.now() / 1_000) };
-  registerComputerRelease(life.register, { finalSync, ending: () => meter.ending(), settle: () => meter.stopAll() }, told(lines));
+  registerComputerRelease(life.register, { finalSync, ending: () => meter.ending(), unpaid: (ms) => meter.unpaid(ms), settle: () => meter.stopAll() }, told(lines));
   const window = createReleaseWindow({ releaseBoundMs: 35_000 }, { gate: undefined, settled: undefined, specNow: { lifecycle: life }, parked: undefined, clearParked() {}, hostReleased: false });
   const began = Date.now();
   let took;
   const end = window.hooksFor(root.harness, "end")().then(() => void (took = Date.now() - began));
-  for (let step = 0; step < 240 && took === undefined; step += 1) {
+  for (let step = 0; step < 1_300 && took === undefined; step += 1) {
     for (let turn = 0; turn < 10; turn += 1) await new Promise((resolve) => setImmediate(resolve));
-    if (took === undefined) t.mock.timers.tick(250);
+    if (took === undefined) t.mock.timers.tick(1_000);
   }
   await end;
   await window.hooksFor(root.harness, "settle")();
   await meter.stopAll();
-  assert.ok(took >= 45_000 && took <= 45_500, `ended after ${took} ms`);
+  assert.ok(took >= FINAL_SYNC_MAX_MS && took <= FINAL_SYNC_MAX_MS + 2_000, `ended after ${took} ms`);
   const said = await root.said();
   assert.equal(said.length, 1);
-  assert.match(said[0].data.words, /did not finish within 45 s, so files .* may be missing/);
+  assert.match(said[0].data.words, /did not finish within 120\d s, so files .* may be missing/);
   assert.equal(lines.filter((line) => line.includes("event=final_sync_failed") && line.includes(" code=timeout ")).length, 1);
   assert.equal((await root.entries()).filter((entry) => entry.kind === KINDS.releaseCut).length, 0, "the release was not cut");
-  assert.deepEqual(booked, [["daytona", "sb-1", took]], "the whole wait, booked once");
+  assert.deepEqual(booked, [["daytona", "sb-1", FINAL_SYNC_PAID_MS]], "the first 45 s alone, booked once");
   assert.equal(spent.length, new Set(spent).size);
   assert.equal(spent.length, 2, "its CPU and its memory, once each");
+});
+
+test("a copy given up says how many files it had not saved; one that can't be asked, or has none left, says it as before", async (t) => {
+  const asks = [[() => 1244, " (1244 of them not saved)."], [() => 0, "."], [() => undefined, "."], [() => new Promise(() => {}), "."], [() => { throw new Error("gone"); }, "."]];
+  await Promise.all(asks.flatMap(([unsent, tail]) => [false, true].map(async (far) => {
+    const root = await runRoot(t);
+    const lines = [];
+    const final = { provider: "daytona", sync: () => new Promise(() => {}), copy: async () => undefined, moves: () => 7, unsent };
+    const began = Date.now();
+    await finalSyncRelease(far ? await overChannel(t, final) : final, { ...told(lines), deadlineMs: 200 })(root.harness, roomOf());
+    assert.ok(Date.now() - began < 5_000, "an answer that never comes holds nothing");
+    const said = await root.said();
+    assert.equal(said.length, 1);
+    assert.ok(said[0].data.words.endsWith(`may be missing from the run's folder${tail}`), said[0].data.words);
+  })));
+  const root = await runRoot(t);
+  await finalSyncRelease({ ...computer(() => ({ ok: false, error: { code: "unavailable", message: PROVIDER_WORDS } })).finalSync, unsent: () => 3 }, told([]))(root.harness);
+  assert.doesNotMatch((await root.said())[0].data.words, /not saved/, "only one given up is counted");
+});
+
+test("a large file's check that is open counts as getting further, for as long as its own limits let it: several open at once keep none alive", async (t) => {
+  const real = { ...apartWith };
+  t.after(() => void Object.assign(apartWith, real));
+  // No room, so each waits and none starts.
+  Object.assign(apartWith, { memory: () => ({ usedBytes: 100, limitBytes: 100 }), waitMs: 1_500 });
+  const root = await runRoot(t);
+  const lines = [];
+  const held = { folder: { sync: async () => {
+    await Promise.allSettled([1, 2, 3].map(() => checkApart({}, {}, APART_BYTES + 1, 1_500, (why) => new Error(why))));
+    return new Promise(() => {});
+  } } };
+  const began = Date.now();
+  await finalSyncRelease({ provider: "daytona", sync: syncOf(held), copy: async () => undefined, moves: () => movesOf(held) }, { ...told(lines), deadlineMs: 400 }, { ms: 60_000 })(root.harness, roomOf());
+  const took = Date.now() - began;
+  assert.ok(took >= 1_500 && took < 5_000, `given up after ${took} ms`);
+  assert.equal((await root.said())[0].data.timed_out, true);
 });
 
 /** `finalSync` as a run in a process of its own holds it: the runner's, handed over their channel (run-child-deps.ts
@@ -362,7 +400,7 @@ test("one limit a claim: what the copy before a look-back used past its deadline
   const life = registered();
   registerComputerRelease(life.register, { finalSync: moving(t, { everyMs: 20 }) }, { ...told([]), deadlineMs: 100 });
   assert.equal(life.beforeJobEnd.length, 1);
-  assert.ok(FINAL_SYNC_MAX_MS > FINAL_SYNC_MS && FINAL_SYNC_MAX_MS <= 45_000);
+  assert.ok(FINAL_SYNC_MAX_MS > FINAL_SYNC_PAID_MS && FINAL_SYNC_PAID_MS > FINAL_SYNC_MS);
   // The same allowance, small enough to use up here: two hooks made on one.
   const spare = { ms: 300 };
   const [first, second] = [roomOf(), roomOf()];
@@ -383,17 +421,17 @@ test("the two copies a claim registers share its one allowance: the first uses i
     const [room, began] = [roomOf(), Date.now()];
     let took;
     const over = hook(root.harness, room).then(() => void (took = Date.now() - began));
-    for (let step = 0; step < 240 && took === undefined; step += 1) {
+    for (let step = 0; step < 1_300 && took === undefined; step += 1) {
       for (let turn = 0; turn < 10; turn += 1) await new Promise((resolve) => setImmediate(resolve));
-      if (took === undefined) t.mock.timers.tick(250);
+      if (took === undefined) t.mock.timers.tick(1_000);
     }
     await over;
     return { room: room.ms, took };
   };
   const first = await waited(life.beforeJobEnd[0]);
-  assert.ok(first.took >= FINAL_SYNC_MAX_MS && first.took <= FINAL_SYNC_MAX_MS + 500, `${first.took} ms`);
+  assert.ok(first.took >= FINAL_SYNC_MAX_MS && first.took <= FINAL_SYNC_MAX_MS + 2_000, `${first.took} ms`);
   const second = await waited(life.beforeRelease[0]);
-  assert.ok(second.took >= FINAL_SYNC_MS && second.took <= FINAL_SYNC_MS + 500, `${second.took} ms`);
+  assert.ok(second.took >= FINAL_SYNC_MS && second.took <= FINAL_SYNC_MS + 2_000, `${second.took} ms`);
   assert.deepEqual([first.room, second.room], [FINAL_SYNC_MAX_MS - FINAL_SYNC_MS, 0]);
 });
 

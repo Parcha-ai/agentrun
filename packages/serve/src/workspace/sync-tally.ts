@@ -36,6 +36,7 @@ export class SyncTally {
   readonly #why = new Map<string, number>();
   readonly #breaks: string[] = [];
   readonly #checks = { files: 0, bytes: 0, waitMs: 0, ms: 0 };
+  #checking = 0;
 
   /** A try of the store call `call` begins. */
   asked(call: string): void {
@@ -57,9 +58,18 @@ export class SyncTally {
     const kind = "status" in failed ? "other" : kindOf(failed.error);
     this.#breaks.push(`${seconds(now - this.#begunAt)}s/${seconds(now - answeredAt)}s/${this.#tries.get(call) ?? 1}/${kind}`);
   }
+  /** Whether a check of a large file waits or runs now. Each has a limit of its own (checks-apart.ts), so this ends. */
+  get checking(): boolean {
+    return this.#checking > 0;
+  }
+  /** A check of a large file was asked (`checked` tells its end). */
+  check(): void {
+    this.#checking += 1;
+  }
   /** A check of a large file, of `bytes`, waited `waitMs` for its turn and for room, and ran `ms`: undefined where it
    *  never started, and then only its wait is told. */
   checked(bytes: number, waitMs: number, ms: number | undefined): void {
+    this.#checking -= 1;
     this.#checks.waitMs += waitMs;
     if (ms === undefined) return;
     this.#checks.files += 1;

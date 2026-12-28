@@ -9,13 +9,14 @@ export interface LaunchResult {
   readonly outlives: boolean;
   readonly startedHere: boolean;
   readonly reach?: Reach;
+  readonly quiet?: true;
 }
 
 type LaunchSource =
   | { source: "none" | "paired" }
   | { source: "browser"; outlives: boolean }
   | { source: "persistent"; reach?: Reach }
-  | { source: "left" | "kept"; kind: MadeKind; reach?: Reach }
+  | { source: "left" | "kept"; kind: MadeKind; reach?: Reach; quiet?: true }
   | { source: "fresh"; kind: MadeKind; reach?: Reach; replaced?: Replaced }
   | { source: "lazy"; previous: LaunchResult; reach?: Reach; replaced?: Replaced }
   | { source: "injected"; previous: LaunchResult };
@@ -34,7 +35,7 @@ export function launchResult(from: LaunchSource): LaunchResult {
       return { startedHere: false, outlives: true, reach: from.reach };
     case "left":
     case "kept":
-      return { startedHere: false, outlives: false, ownKind: from.kind, reach: from.reach };
+      return { startedHere: false, outlives: false, ownKind: from.kind, reach: from.reach, quiet: from.quiet };
     case "fresh":
       return { startedHere: true, outlives: false, ownKind: from.kind, reach: from.reach, replaced: from.replaced };
     case "lazy":
@@ -48,6 +49,7 @@ export function launchResult(from: LaunchSource): LaunchResult {
 export function launchFields(result: LaunchResult, computer: RunComputer | undefined) {
   return {
     ...(result.replaced ? { replaced: result.replaced } : {}),
+    ...(result.quiet ? { quiet: result.quiet } : {}),
     ...(result.startedHere ? { fresh: true as const } : {}),
     ...(result.outlives ? { outlives: true as const } : {}),
     ...(result.reach && computer && computer.kind !== "browser" ? { reach: result.reach } : {}),

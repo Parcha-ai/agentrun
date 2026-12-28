@@ -281,6 +281,8 @@ export class FolderSync {
 	#unsaved = new Map<string, { readonly size: number; readonly mtimeMs: number }>();
 	/** Told each time the sync under way got further (sync's `moved`); one sync at a time, so one is held. */
 	#moved: (() => void) | undefined;
+	/** The new and changed files the sync under way, or the last one, has not put yet; undefined before its listing. */
+	#owed: Set<string> | undefined;
 	/** Whether the daemon pages a listing by offset alone: one from before `after` refused it. */
 	#byOffset = false;
 	/** Where each page of the last listing of a directory ended: the next one asks for its pages from there, side by side. */
@@ -378,6 +380,12 @@ export class FolderSync {
 		return ok(undefined);
 	}
 
+	/** How many new or changed files the sync under way has not put yet, for a caller that gives it up; undefined before
+	 *  its listing answered. */
+	get unsent(): number | undefined {
+		return this.#owed?.size;
+	}
+
 	/**
 	 * What changed since the last sync, written to the sink: removes for paths whose type changed (deepest first), then
 	 * puts (a new directory's whole tree as one tar.pull, and one most of whose files are read, mostlyRead; other files by
@@ -410,6 +418,7 @@ export class FolderSync {
 	async #sync(options: SyncOptions): Promise<Result<SyncCounts>> {
 		const { signal } = options;
 		this.#moved = options.moved;
+		this.#owed = undefined;
 		const at = this.#now();
 		const listed = await this.#list(signal);
 		if (!listed.ok) return listed;
@@ -474,6 +483,12 @@ export class FolderSync {
 			const known = manifest.get(path);
 			return known?.type !== "file" || known.size !== entry.size || known.mtimeMs !== entry.mtimeMs || due(path);
 		});
+		// One read again only as it may be racy (due) is as the sink holds it, as far as its listing says: not owed.
+		const owed = new Set(files.flatMap(([path, entry]) => {
+			const known = manifest.get(path);
+			return known?.type === "file" && known.size === entry.size && known.mtimeMs === entry.mtimeMs ? [] : [path];
+		}));
+		this.#owed = owed;
 		// A new directory whose parent is no new one is pulled whole, as one tar, where it holds a file: each file is filed
 		// under every such directory above it, in the files' order.
 		const roots = new Set([...newDirs].filter((dir) => !newDirs.has(parentOf(dir))));
@@ -516,6 +531,10 @@ export class FolderSync {
 		// file that went from where it was listed may be where the manifest still has it on the sink and nowhere else yet
 		// (moved a to b, listed at b, moved b to c): the next sync, listing it where it is, puts it, then deletes.
 		const went: string[] = [];
+		const vanished = (path: string): void => {
+			went.push(path);
+			owed.delete(path);
+		};
 		// The puts, IN_FLIGHT pulls at once, and IN_FLIGHT puts of a tree's files at once with SMALL_IN_FLIGHT of its small
 		// ones beside them; each advances its entry once it answered.
 		const pulls = new Slots(IN_FLIGHT);
@@ -530,6 +549,7 @@ export class FolderSync {
 			manifest.set(path, { ...knownOf(entry, same && due(path)), sha256 });
 			this.#racy.delete(path);
 			unsaved.delete(path);
+			owed.delete(path);
 		};
 		const put = async (path: string, body: Uint8Array, entry: FileEntry) => {
 			const sha256 = createHash("sha256").update(body).digest("hex");
@@ -586,12 +606,12 @@ export class FolderSync {
 							return true;
 						},
 					};
-		const alone = (path: string, entry: FileEntry) => pulls.run(() => this.#pullFile(path, entry, put, pieces, failed, (gone) => void went.push(gone), take, giveBack, signal));
+		const alone = (path: string, entry: FileEntry) => pulls.run(() => this.#pullFile(path, entry, put, pieces, failed, vanished, take, giveBack, signal));
 		const tasks: Promise<unknown>[] = [];
 		for (const dir of trees) {
 			const wanted = wantedIn.get(dir) as Map<string, FileEntry>;
 			// What a tar that stopped did not reach waits for places of its own, once the tar's place is free.
-			const tree = pulls.run(() => this.#pullTree(dir, wanted, puts, put, pieces, failed, (path) => void went.push(path), take, giveBack, signal));
+			const tree = pulls.run(() => this.#pullTree(dir, wanted, puts, put, pieces, failed, vanished, take, giveBack, signal));
 			tasks.push(tree.then((left) => Promise.all(left.map(([path, entry]) => alone(path, entry)))));
 		}
 		for (const [path, entry] of files) if (!treed.has(path)) tasks.push(alone(path, entry));

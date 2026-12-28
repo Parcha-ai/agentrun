@@ -256,7 +256,13 @@ export type HeldFolder = {
   moves?: number;
   /** Told each time `moves` counts one more, while someone waits for the syncs (earlyAnswers' `open`). */
   moved?: () => void;
+  /** Whether the sync under way has a large file's check open (SyncTally.checking). */
+  checking?: () => boolean;
 };
+
+/** How often `held`'s syncs got further, for a caller that waits while they do. A large file's check that waits or runs
+ *  counts as getting further: nothing lands meanwhile, and it ends at its own limit. */
+export const movesOf = (held: HeldFolder): number => (held.moves = (held.moves ?? 0) + (held.checking?.() === true ? 1 : 0));
 
 /** What the pushes of the folder moved, and how long it waited: for the disk's bytes and for the computer's answers (the
  *  listing it ends with among them), each added up over calls under way at once, so it may pass the time it took. */
@@ -517,6 +523,7 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): Fold
         const coalesced = (asked?.calls ?? 1) > 1 ? 1 : 0;
         let listed = 0;
         const tally = new SyncTally();
+        held.checking = () => tally.checking;
         const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
         try {
           const once = () => syncTally.run(tally, () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } }));
@@ -534,6 +541,7 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): Fold
           throw error;
         } finally {
           open?.close();
+          held.checking = undefined;
         }
       })
       .then((synced) => (synced.ok ? ok(undefined) : { ok: false as const, error: { code: synced.error.code, message: synced.error.message, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved } : {}) } }), (error: unknown) => fail("refused", message(error)));
@@ -677,12 +685,13 @@ export function earlyAnswers(sync: (asked?: SyncAsked) => Promise<Result<void>>,
  *  an MCP job's hold, a browser's release) keep their room. A sync still running then is left; the release lets the
  *  computer go. A park's keep bounds its own sync by it too (computer-for-claim.ts keepRow). */
 export const FINAL_SYNC_MS = 15_000;
-/** The most a last copy waits while it keeps moving, so an end is never held without a limit. What it takes past FINAL_SYNC_MS
- *  comes from one allowance a claim, which its copy before a look-back and its final one share. It is more than a folder
- *  of 1,500 small files took, and a stopped run still ends within a minute of its agent's last work. The release's bound,
- *  and a stop's grace, grow by what is used past FINAL_SYNC_MS and by no more; a runner's close cuts it at its own window
- *  as before. */
-export const FINAL_SYNC_MAX_MS = 45_000;
+/** The most a last copy waits while it keeps moving, so an end is never held without a limit: a folder of tens of thousands
+ *  of files lands in it. What it takes past FINAL_SYNC_MS comes from one allowance a claim, which its copy before a
+ *  look-back and its final one share. The release's bound, and a stop's grace, grow by what is used past FINAL_SYNC_MS and
+ *  by no more; a runner's close cuts it at its own window as before. */
+export const FINAL_SYNC_MAX_MS = 20 * 60_000;
+/** How much of a last copy's wait is the run's to pay: the computer's time past it is booked by nobody (ComputeMeter.unpaid). */
+export const FINAL_SYNC_PAID_MS = 45_000;
 /** How often a last copy waited on is read for having moved. */
 export const MOVED_EVERY_MS = 1_000;
 
@@ -695,12 +704,12 @@ export type ReleaseCopyBounds = { readonly openStillMs?: number; readonly stillM
 export const COPY_SAY_MS = 5_000;
 
 /** `copy`, the last one, waited for by the release that made it (no hook made one before the run's end or park), on the
- *  hook's own bounds: given up once it stood still for FINAL_SYNC_MS, and at FINAL_SYNC_MAX_MS whatever it does, so a
- *  computer is never held without a limit. `moves` reads another number each time the copy got further (HeldFolder.moves);
+ *  hook's own standstill, and given up at FINAL_SYNC_PAID_MS whatever it does: the run's end may be written already, so its
+ *  next claim, or a recovery of its computer (computer-janitor.ts releasedBy), may come while it runs. `moves` reads another number each time the copy got further (HeldFolder.moves);
  *  `cut`: whether the computer's connection is cut now, for the words alone. A copy given up is left: the computer goes,
  *  so its reads fail, and a file on its way in pieces is never put (archil.ts putStream). `lateMs`: how long one given up
  *  had. */
-export async function releaseCopy(copy: Promise<Result<void>>, moves: () => number, cut?: () => boolean, { stillMs = FINAL_SYNC_MS, maxMs = FINAL_SYNC_MAX_MS, held }: ReleaseCopyBounds = {}): Promise<{ readonly synced: Result<void>; readonly lateMs?: number }> {
+export async function releaseCopy(copy: Promise<Result<void>>, moves: () => number, cut?: () => boolean, { stillMs = FINAL_SYNC_MS, maxMs = FINAL_SYNC_PAID_MS, held }: ReleaseCopyBounds = {}): Promise<{ readonly synced: Result<void>; readonly lateMs?: number }> {
   const began = performance.now();
   let seen = moves();
   let movedAt = 0;
@@ -726,8 +735,9 @@ export const finalSyncFailedLine = (lost: { readonly run: string; readonly provi
   logLine("final_sync_failed", { run: lost.run, provider: lost.provider, level: "error", code: lost.code, deadline_ms: lost.deadlineMs });
 
 /** A copy of the run's folder that did not land: the code of why, and `late` where it had not answered in time. A copy
- *  that answered with a `timeout` of its own (one call in it ran out of time) failed: it is not `late`. */
-export type LostCopy = { readonly code: string; readonly late?: true };
+ *  that answered with a `timeout` of its own (one call in it ran out of time) failed: it is not `late`. `unsent`: how many
+ *  files a late one had not put yet, where that is known. */
+export type LostCopy = { readonly code: string; readonly late?: true; readonly unsent?: number };
 
 /** Told of a last copy a release made itself that did not land, with its computer's provider and how long it had: a caller
  *  that makes no last copy of its own and still holds the claim says it on the run. */

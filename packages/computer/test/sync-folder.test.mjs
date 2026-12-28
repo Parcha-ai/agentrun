@@ -1000,3 +1000,26 @@ test("deletes go many at once: a folder's files, then its directories, the deepe
 	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 1, meta: false } });
 	assert.equal(sink.ended.at(-1), "remove a/b/f7");
 });
+
+test("a sync tells how many new or changed files it has not put yet: none it only reads again, none before its listing", async () => {
+	const state = { entries: [file("old"), file("same")] };
+	let open = Promise.withResolvers();
+	const sink = turnSink();
+	const put = sink.put;
+	const waiting = [];
+	sink.put = async (...args) => {
+		waiting.push(args[0]);
+		await open.promise;
+		return put(...args);
+	};
+	const sync = new FolderSync(scripted(state), sink);
+	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
+	assert.equal(sync.unsent, undefined);
+	state.entries = [file("same"), { ...file("old"), size: 9 }, ...Array.from({ length: 5 }, (_, i) => file(`new${i}`))];
+	const under = sync.sync();
+	for (let turn = 0; turn < 200 && waiting.length === 0; turn++) await new Promise((resolve) => setTimeout(resolve, 5));
+	assert.equal(sync.unsent, 6);
+	open.resolve();
+	await under;
+	assert.ok(sync.unsent <= 1, `${sync.unsent} left`);
+});

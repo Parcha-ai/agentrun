@@ -132,6 +132,7 @@ function pump(): void {
  *  check started as it was asked and used up its time, or the memory there was, itself. */
 export function checkApart(owner: object, job: object, bytes: number, ms: number, unserved: (why: string, own: boolean) => Error): Promise<unknown> {
   const askedAt = performance.now();
+  syncTally.getStore()?.check();
   let check: Waiting;
   return new Promise((resolve, reject) => {
     check = { owner, job, half: Date.now() + ms / 2, resolve, reject: (why, own = false) => reject(unserved(why, own)) };
