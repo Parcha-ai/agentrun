@@ -9,7 +9,7 @@ import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 const { createModels } = await import("@earendil-works/pi-ai/models");
-const { createRegistry, Harness } = await import("@earendil-works/pi-durable");
+const { createRegistry, Harness, ROOT_CONVERSATION_ID } = await import("@earendil-works/pi-durable");
 const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -79,13 +79,13 @@ async function runPi(t, {
   let delegated = !child;
   let followUpSent = false;
   let activeSession;
-  const answeredSummaries = new Map();
+  const endedSummaries = new Map();
   const summaryWaiters = [];
   const summaryKey = (who, turn) => `${who}:${turn}`;
-  const noteSummaryAnswered = (who, turn) => {
+  const noteSummaryEnded = (who, turn) => {
     const key = summaryKey(who, turn);
-    const count = (answeredSummaries.get(key) ?? 0) + 1;
-    answeredSummaries.set(key, count);
+    const count = (endedSummaries.get(key) ?? 0) + 1;
+    endedSummaries.set(key, count);
     for (let i = summaryWaiters.length - 1; i >= 0; i--) {
       if (summaryWaiters[i].key === key && count >= summaryWaiters[i].need) {
         const [hit] = summaryWaiters.splice(i, 1);
@@ -96,7 +96,7 @@ async function runPi(t, {
   };
   const waitForSummaries = (who, turn, need) => {
     const key = summaryKey(who, turn);
-    if ((answeredSummaries.get(key) ?? 0) >= need) return Promise.resolve();
+    if ((endedSummaries.get(key) ?? 0) >= need) return Promise.resolve();
     return new Promise((resolve, reject) => {
       const entry = {
         key,
@@ -105,7 +105,7 @@ async function runPi(t, {
         timer: setTimeout(() => {
           const idx = summaryWaiters.indexOf(entry);
           if (idx !== -1) summaryWaiters.splice(idx, 1);
-          reject(new Error(`timed out after 20s waiting for ${need} answered summary request(s) for ${key} (got ${answeredSummaries.get(key) ?? 0})`));
+          reject(new Error(`timed out after 20s waiting for ${need} ended summaries for ${key} (got ${endedSummaries.get(key) ?? 0})`));
         }, 20_000),
       };
       summaryWaiters.push(entry);
@@ -113,6 +113,27 @@ async function runPi(t, {
   };
   t.after(() => {
     for (const entry of summaryWaiters.splice(0)) clearTimeout(entry.timer);
+  });
+  // A summary has ended once pi's own record of it is committed, not once its request is answered: until then pi starts
+  // no other one. One that was declined asked for nothing and is not counted.
+  const summarising = new Set();
+  const openJournal = store.journal.bind(store);
+  store.journal = (claim) => new Proxy(openJournal(claim), {
+    get(journal, name) {
+      const value = Reflect.get(journal, name, journal);
+      if (typeof value !== "function") return value;
+      if (name !== "commit") return value.bind(journal);
+      return async (...args) => {
+        const result = await value.apply(journal, args);
+        for (const { type, value: task } of [args[0]].flat(Infinity)) {
+          if (type !== "task" || task.kind !== "pi.compaction") continue;
+          if (task.state.checkpoint?.phase === "summarize") summarising.add(task.id);
+          const main = task.conversationId === ROOT_CONVERSATION_ID;
+          if (task.state.status === "terminal" && summarising.delete(task.id)) noteSummaryEnded(main ? "main" : "child", main ? mainTurn : 1);
+        }
+        return result;
+      };
+    },
   });
   const tool = {
     name: "read_big", description: "Reads a block of text.", replay: "safe",
@@ -153,11 +174,7 @@ async function runPi(t, {
     if (!childRounds && ofChild && refused) childRefused = true;
     const hasSummary = !summary && body.messages.some((message) => textOf(message.content).includes("<summary>"));
     requests.push({ of: ofChild ? "child" : "main", turn: mainTurn, kind: summary ? "summary" : "turn", tokens, refused, cut: summary && outcome === "cut", results, hasSummary });
-    if (summary && outcome === "refuse") {
-      const response = Response.json({ type: "error", error: { type: "invalid_request_error", message: "Summary refused" } }, { status: 400 });
-      noteSummaryAnswered(ofChild ? "child" : "main", ofChild ? 1 : mainTurn);
-      return response;
-    }
+    if (summary && outcome === "refuse") return Response.json({ type: "error", error: { type: "invalid_request_error", message: "Summary refused" } }, { status: 400 });
     if (refused) return Response.json({ type: "error", error: { type: "invalid_request_error", message: `prompt is too long: ${tokens} tokens > ${WINDOW} maximum` } }, { status: 400 });
     if (!summary && !ofChild && followUpSent && mainTurn === 1 && body.messages.some((message) => textOf(message.content).includes("Follow-up turn."))) {
       mainTurn = 2;
@@ -180,9 +197,7 @@ async function runPi(t, {
             ? { calls: Array.from({ length: activeRounds[round].calls }, (_, n) => ({ call: tool.name, args: { round, n } })) }
             : { say: mainTurn === 2 ? "done 2" : "done" };
     const step = body.messages.filter((message) => message.role === "assistant").length;
-    const response = await scriptedOrigin(Array(step + 1).fill(next), [], { inputOf: () => tokens })(url, init);
-    if (summary) noteSummaryAnswered(ofChild ? "child" : "main", ofChild ? 1 : mainTurn);
-    return response;
+    return scriptedOrigin(Array(step + 1).fill(next), [], { inputOf: () => tokens })(url, init);
   };
   const loop = createAdapterLoop(async (_claim, run) => {
     const base = piAdapter({ run, redact: run.redact, model: MODEL, like: { contextWindow: WINDOW }, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" }, fetch, price: () => 0, tools: child ? [subagentTool({ granted: [tool.name], sessionNames: (name) => [name], tier: () => ({ why: "none here." }) })] : [] });
