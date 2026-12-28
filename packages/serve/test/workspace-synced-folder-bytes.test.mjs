@@ -101,24 +101,24 @@ test("a push tells what it moved, and its waits for the disk and for the compute
   const store = archilWorkspace(disk, ROOT).syncStore();
   for (const [path, size] of [["a.bin", 17 * MiB], ["d/b.txt", 5], ["empty", 0]]) await store.put(path, bytesOf(9, size));
   const later = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const pushed = async (diskMs, computerMs, refuse) => {
+  const pushed = async (diskMs, computerMs, refuse, slowAt = "tar.push.end") => {
     const slow = { ...store, async *read(path, size, signal) { await later(diskMs); yield* store.read(path, size, signal); } };
     const { client } = pushedInto({ landed: 0 });
     const call = async (method, params) => {
-      if (method === "tar.push.end") await later(computerMs);
+      if (method === slowAt) await later(computerMs);
       return refuse && method === "tar.push.end" ? { ok: false, error: { code: "gone", message: "it went" } } : client.call(method, params);
     };
     const told = [];
     await holdSynced(slow, { call, close() {} }, await storedFolder(store), undefined, (figures) => told.push(figures)).catch(() => undefined);
     return told;
   };
-  const [disked, computed, failed] = await Promise.all([pushed(1_500, 0), pushed(0, 1_500), pushed(0, 0, true)]);
-  for (const told of [disked, computed]) {
+  const [disked, computed, listed, failed] = await Promise.all([pushed(1_500, 0), pushed(0, 1_500), pushed(0, 1_500, false, "files.list"), pushed(0, 0, true)]);
+  for (const told of [disked, computed, listed]) {
     assert.equal(told.length, 1);
     assert.deepEqual({ files: told[0].files, bytes: told[0].bytes, largest: told[0].largest }, { files: 3, bytes: 17 * MiB + 5, largest: 17 * MiB });
   }
   assert.ok(disked[0].diskMs >= 1_490 && disked[0].diskMs > disked[0].computerMs, JSON.stringify(disked[0]));
-  assert.ok(computed[0].computerMs >= 1_490 && computed[0].computerMs > computed[0].diskMs, JSON.stringify(computed[0]));
+  for (const [told] of [computed, listed]) assert.ok(told.computerMs >= 1_490 && told.computerMs > told.diskMs, JSON.stringify(told));
   assert.deepEqual(failed, []);
 });
 

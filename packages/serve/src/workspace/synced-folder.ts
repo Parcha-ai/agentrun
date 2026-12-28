@@ -239,11 +239,11 @@ export type HeldFolder = {
   moved?: () => void;
 };
 
-/** What a push of the folder moved, and how long it waited: for the disk's bytes and for the computer's answers, each
- *  added up over reads under way at once, so it may pass the time the push took. */
+/** What a push of the folder moved, and how long it waited: for the disk's bytes and for the computer's answers (the
+ *  listing it ends with among them), each added up over calls under way at once, so it may pass the time it took. */
 export type PushFigures = { files: number; bytes: number; largest: number; diskMs: number; computerMs: number };
 
-/** `store`'s reads and `client`, with the time each is waited for added to `figures`: the client's in a push alone. */
+/** `store`'s reads and `client`, with the time each is waited for added to `figures`. */
 function timedPush(store: FolderStore, client: ComputerClient, figures: PushFigures): { readonly store: Pick<FolderStore, "read">; readonly client: ComputerClient } {
   return {
     store: {
@@ -263,7 +263,6 @@ function timedPush(store: FolderStore, client: ComputerClient, figures: PushFigu
     },
     client: {
       call: (method, params, options) => {
-        if (!method.startsWith("tar.push.")) return client.call(method, params, options);
         const at = performance.now();
         return client.call(method, params, options).finally(() => (figures.computerMs += performance.now() - at));
       },
