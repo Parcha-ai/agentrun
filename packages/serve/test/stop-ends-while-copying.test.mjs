@@ -15,7 +15,7 @@ import { archilControlFetch } from "./archil-control-fake.mjs";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { sleep, until } from "./runner-support.mjs";
+import { sleep, until, within } from "./runner-support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
@@ -133,7 +133,7 @@ function runProcess(dir) {
  *  written. Each write of one of them to the run's disk takes `putMs`, and waits for `landed` when given. `where` runs it:
  *  the runner's own loop ("runner") or a process of its own ("process"). `frozen`: the run's process stands still from the
  *  stop on, and its grace is short. */
-async function stoppedRun(t, { where, files, putMs = 0, landed, land, landAfterMs, refuse = 0, frozen = false }) {
+async function stoppedRun(t, { where, files, putMs = 0, landed, land, refuse = 0, frozen = false }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "stop-copying-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -159,14 +159,14 @@ async function stoppedRun(t, { where, files, putMs = 0, landed, land, landAfterM
   disk.id = ARCHIL.diskId;
   disk.pageSize = 1_000;
   disk.files.set(`${runKey("agent-1", RUN)}/held.txt`, Buffer.from("held"));
-  const puts = { began: undefined, done: 0 };
+  const puts = { started: 0, done: 0 };
   let over = false;
   t.after(() => (over = true));
   for (const op of ["putObject", "createObject"]) {
     const write = disk[op].bind(disk);
     disk[op] = async (key, body) => {
       if (!/\/new-\d+/.test(key)) return write(key, body);
-      puts.began ??= Date.now();
+      puts.started += 1;
       if (!over) await sleep(putMs);
       if (!over) await landed;
       const answer = await write(key, body);
@@ -181,6 +181,17 @@ async function stoppedRun(t, { where, files, putMs = 0, landed, land, landAfterM
   const env = { PATH: process.env.PATH, TMPDIR: dir, ANTHROPIC_BASE_URL: gw.url, NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1", ...PRICES };
   const computerDeps = { kinds: KINDS, providers: { daytona: () => box.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 600_000, network: "none", cpus: 2, memoryMb: 4096 }), check: { readBackOf }, log };
   const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf, computerForClaim: claimComputer, computerDeps, makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch }, log };
+  // The stop can start writing long before the last copy is asked for. Release the writes only once it is given up.
+  if (land) deps.computerForClaim = async (...args) => {
+    const claimed = await claimComputer(...args);
+    const final = claimed.finalSync;
+    const copyLeft = final.copyLeft.bind(final);
+    final.copyLeft = () => {
+      copyLeft();
+      setTimeout(land, 500);
+    };
+    return claimed;
+  };
   const apart = where === "process" && childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log });
   let loops = 0;
   const createLoop = apart
@@ -195,13 +206,16 @@ async function stoppedRun(t, { where, files, putMs = 0, landed, land, landAfterM
   }, "the command wrote its files", 60_000);
   if (frozen) for (const pid of runProcess(dir)) process.kill(pid, "SIGSTOP");
   const stoppedAt = Date.now();
-  if (land) void until(() => puts.began, "a copy began", 60_000).then(() => setTimeout(land, landAfterMs));
   await sendCommand(server, RUN, { kind: "stop", body: {} });
   const row = await until(async () => {
     const now = await server.runs.get(RUN);
     return !["queued", "running"].includes(now.state) && now.runner === null && now;
   }, "the run rests", 150_000);
   const restedAt = Date.now();
+  if (land) {
+    assert.equal(puts.done, 0, "no file landed before the run rested");
+    assert.ok(puts.started > 0, "writes were in flight at rest");
+  }
   await until(() => events.some((event) => event.type === "released"), "its claim is let go", 20_000);
   await until(() => box.seen.gone, "the computer is deleted", 60_000).catch((error) => { throw new Error(`${error.message}: ${box.seen.deletes} deletes\n${lines.join("\n")}`); });
   await until(async () => (await server.computerIntervals.forRun(RUN)).every((one) => one.endedAt !== null), "its interval ended", 20_000);
@@ -260,15 +274,16 @@ describe("a stop while a copy is slow", { concurrency: true }, () => {
   }
 
   test("a copy that lands just after its limit: said once as not landed, the end written once by its own process, the late landing changing nothing of it", { timeout: 200_000 }, async (t) => {
-    let land;
-    const landed = new Promise((resolve) => (land = resolve));
-    const run = await stoppedRun(t, { where: "process", files: 20, landed, landAfterMs: FINAL_SYNC_MS + 500, land: () => land() });
+    const { promise: landed, resolve: land } = Promise.withResolvers();
+    const run = await stoppedRun(t, { where: "process", files: 20, landed, land });
     t.diagnostic(`stop to rest ${run.tookMs} ms, ${run.puts.done} files landed`);
     assert.equal(run.killed, false, run.lines.join("\n"));
     endedOnce(run);
     assert.equal(run.said.length, 1);
     await bookedOnce(run);
+    await within(landed, "finalSync.copyLeft called to release the late writes");
     await sleep(1_500);
+    assert.equal(run.puts.done, run.puts.started, "all in-flight writes landed after the run rested");
     assert.deepEqual(await run.server.runs.get(RUN), run.row, "the ended run is as it was");
     assert.deepEqual(await run.server.computerIntervals.forRun(RUN), run.intervals, "nothing booked after the end");
   });
