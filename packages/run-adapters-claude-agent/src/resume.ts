@@ -7,6 +7,7 @@
 // the result the journal holds, never run again. A call cut off is left as before: the CLI answers it
 // "[Tool call interrupted]", and the recovery note says what the log knows of it.
 import type { GateAnswer, GateCall } from '@parcha/agentrun-kernel';
+import { EDIT_HUNKS_META } from './attach.js';
 import { askGate, type CallOutcome, type DanglingCall, resumeUnstartedCalls, stoppedCalls, type ToolBridge, unstartedCalls } from './host/process.js';
 import type { DriveContext } from './host/kernel.js';
 import { uuidFrom } from './ids.js';
@@ -144,6 +145,7 @@ export function resultLine(lines: readonly TranscriptLine[], call: DanglingCall,
     ...(child === undefined ? {} : { agentId: child }),
     ...session,
     type: 'user',
+    ...(outcome.hunks ? { mcpMeta: { _meta: { [EDIT_HUNKS_META]: outcome.hunks } } } : {}),
     message: { role: 'user', content: [{ tool_use_id: call.callId, type: 'tool_result', content: [{ type: 'text', text: outcome.text }], ...(outcome.isError ? { is_error: true } : {}) }] },
     uuid: uuidFrom(`result:${call.callId}`),
     timestamp: new Date().toISOString(),

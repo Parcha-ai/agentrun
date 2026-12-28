@@ -450,17 +450,25 @@ func fcntlGetfd(fd int) (int, error) {
 func TestFirstEndOfAPane(t *testing.T) {
 	exited, sigs, died := make(chan syscall.WaitStatus, 1), make(chan os.Signal, 4), make(chan struct{})
 	close(died)
-	if got := firstEnd(exited, sigs, died); got != exitRefused {
+	never := func() bool { return false }
+	if got := firstEnd(exited, sigs, never, died); got != exitRefused {
 		t.Errorf("listener failed: %d; want %d", got, exitRefused)
 	}
 	sigs <- syscall.SIGINT
 	sigs <- syscall.SIGTERM
-	if got := firstEnd(exited, sigs, nil); got != 128+int(syscall.SIGTERM) {
+	if got := firstEnd(exited, sigs, never, nil); got != 128+int(syscall.SIGTERM) {
 		t.Errorf("^C then SIGTERM: %d", got)
 	}
 	exited <- syscall.WaitStatus(3 << 8)
-	if got := firstEnd(exited, sigs, nil); got != 3 {
+	if got := firstEnd(exited, sigs, never, nil); got != 3 {
 		t.Errorf("the CLI's exit 3: %d", got)
+	}
+	// A held stop ends nothing; the same signal once the caller has gone does.
+	stops := 0
+	sigs <- syscall.SIGHUP
+	sigs <- syscall.SIGTERM
+	if got := firstEnd(exited, sigs, func() bool { stops++; return stops == 1 }, nil); got != 128+int(syscall.SIGTERM) {
+		t.Errorf("a held SIGHUP, then the caller's end: %d", got)
 	}
 }
 

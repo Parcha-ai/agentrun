@@ -8,131 +8,13 @@
 // server in this process. Every token is made up, and nothing leaves 127.0.0.1.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { MODEL_KEYS } from "../dist/model.js";
 import { modelAccessOf, MODEL_LOGIN_FAILURES as F } from "../dist/model-access.js";
 import { sealModelLogin, tokenFingerprint } from "../dist/model-login-envelope.js";
 import { hostModelLogin, hostPlanOf } from "../dist/runner/host-model-login.js";
-import { putSealedKey } from "../dist/server-keys.js";
-import { endsWith } from "./fixtures/endings.mjs";
-import { absent, filesText, keepingHelper, relayed, storeText, withEnv } from "./host-login-support.mjs";
-import { agent, client, follow, startInProcessRunner, whenFree } from "./support.mjs";
-
-const CODEX_FAKE = fileURLToPath(new URL("../../run-adapters-codex/test/fake-app-server.mjs", import.meta.url));
-const MODEL_VARS = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_CODEX", "AGENT_MODEL_API_KEY", "AGENT_MODEL_GATEWAY_IDS", "AGENTRUN_SERVE_DEFAULT_MODEL", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", ...MODEL_KEYS.map((row) => row.field)];
-const MODEL = "chatgpt/gpt-6.1-sol";
-const ACCESS = { kind: "host_login", provider: "chatgpt", generation: 5 };
-
-/** OpenAI's Responses API, in this process. Each request is kept: which of the host's tokens it came with (`token`: "a",
- *  "b", or the bearer's own text when it is neither), its path and its body. One with a token of `refuses` is a 401; any
- *  other takes the next of `replies` (the last one again after that): `{ text }`, or `{ call }`, a call to that tool,
- *  answered `afterMs` late; `{ status, error }`, that HTTP error; or `{ breaks }`, an answer that begins (`says`: with that
- *  text) and then fails with that error, as a limit met mid-answer does, in `response.failed` or a `bare` error event. Every answer begins with reasoning sealed for who paid for it (the login, or
- *  each key), and a request that carries another's is refused as OpenAI refuses it, taking no reply. It is a model gateway
- *  too, for a run on a key: `GET /v1/models` lists its models, and is not kept. */
-async function fakeOpenAI(t, { refuses = [], replies = [{ text: "Forty-two." }] } = {}) {
-  const requests = [];
-  let answered = 0;
-  const server = createServer(async (req, res) => {
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    if (req.method === "GET") return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: "openai/gpt-6.1-sol" }] }));
-    const bearer = req.headers.authorization ?? "";
-    const token = /-login-([ab])-/.exec(bearer)?.[1] ?? bearer;
-    requests.push({ token, path: `${req.method} ${req.url}`, body: JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") });
-    // As a provider echoes a wrong key back: whatever it says of the token must not reach the run.
-    if (refuses.includes(token)) return void res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: `Incorrect API key provided: ${bearer.slice(7)}`, type: "invalid_request_error", code: "invalid_api_key" } }));
-    const payer = token === bearer ? /key-(?:one|two)/.exec(bearer)?.[0] ?? "key" : "login";
-    if (requests.at(-1).body.input?.some((item) => item.encrypted_content !== undefined && !item.encrypted_content.startsWith(`sealed-for-${payer}-`))) {
-      return void res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "The encrypted content could not be verified.", type: "invalid_request_error", code: "invalid_encrypted_content" } }));
-    }
-    const reply = replies[Math.min(answered++, replies.length - 1)];
-    if (reply.afterMs) await new Promise((resolve) => setTimeout(resolve, reply.afterMs));
-    if (reply.status) return void res.writeHead(reply.status, { "content-type": "application/json" }).end(JSON.stringify(reply.detail ? { detail: reply.detail } : { error: reply.error }));
-    const id = `${answered}`;
-    if (reply.breaks) {
-      const events = [{ type: "response.created", response: { id: `resp_${id}`, status: "in_progress", output: [] } }, ...(reply.says ? [{ type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: `msg_${id}`, delta: reply.says }] : []), reply.bare ? { type: "error", error: reply.breaks } : { type: "response.failed", response: { id: `resp_${id}`, status: "failed", output: [], error: reply.breaks } }];
-      return void res.writeHead(200, { "content-type": "text/event-stream" }).end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
-    }
-    const item = reply.call
-      ? { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name: reply.call, arguments: "{}", status: "completed" }
-      : { type: "message", id: `msg_${id}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: reply.text, annotations: [] }] };
-    const events = [
-      { type: "response.created", response: { id: `resp_${id}`, status: "in_progress", output: [] } },
-      { type: "response.output_item.done", output_index: 0, item: { type: "reasoning", id: `rs_${id}`, summary: [], encrypted_content: `sealed-for-${payer}-${id}` } },
-      { type: "response.output_item.added", output_index: 0, item: reply.call ? { ...item, arguments: "" } : { ...item, content: [] } },
-      ...(reply.call ? [] : [{ type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: item.id, delta: reply.text }]),
-      { type: "response.output_item.done", output_index: 0, item },
-      { type: "response.completed", response: { id: `resp_${id}`, status: "completed", output: [item], usage: { input_tokens: 120, output_tokens: 12, total_tokens: 132 } } },
-    ];
-    res.writeHead(200, { "content-type": "text/event-stream" }).end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
-  });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  endsWith(t, () => { server.closeAllConnections(); server.close(); });
-  return { url: `http://127.0.0.1:${server.address().port}`, requests, tokens: () => requests.map((one) => one.token) };
-}
-
-/** A server apart from its runner, with a host and a Codex agent, its runner's runs users of their own. `env`: the
- *  server's and the runner's own settings (a key, a gateway); `gateway`: the fake OpenAI is their model gateway, with no key
- *  of the server's. `plan`: the server is signed in to ChatGPT itself.
- *  `start(connection)` starts a run on the host's login; `end(runId)` waits for its turn's end and reads it. `codexSaw()`: every
- *  environment, argument and config file Codex was started with, and every frame it was sent. `handed()`: the keys the
- *  runner handed each run's process over its secrets pipe. */
-async function chatgptServer(t, { env: set = {}, gateway = false, plan, openai: fake = {}, definition = {} } = {}) {
-  const openai = await fakeOpenAI(t, fake);
-  const env = { ...set, ...(gateway ? { AGENT_MODEL_BASE_URL: `${openai.url}/v1` } : {}) };
-  withEnv(t, { AGENTRUN_CODEX_STANDIN: "1", ...env }, [...MODEL_VARS.filter((name) => !(name in env)), "AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
-  const made = await relayed(t);
-  const { server, store, data, runnerData, sealKey, dir } = made;
-  const [started, frames] = [join(dir, "codex-started"), join(dir, "codex-frames")];
-  const codex = join(dir, "codex-stand-in");
-  writeFileSync(codex, `#!/bin/sh\n{ env; echo "$@"; cat "$CODEX_HOME/config.toml"; } >> ${JSON.stringify(started)}\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(CODEX_FAKE)} "$@"\n`, { mode: 0o755 });
-  withEnv(t, { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: codex, args: [], env: { FAKE_CODEX_MODEL: "responses", FAKE_CODEX_FRAMES: frames } }) });
-  if (plan) await putSealedKey(store, sealKey, "chatgpt:plan", JSON.stringify({ v: 1, state: "signed_in", credential: { type: "oauth", access: plan, refresh: `fake-${randomBytes(8).toString("hex")}`, expires: Date.now() + 3_600_000 }, models: ["gpt-6.1-sol"], listedAt: Date.now() }));
-  const { helper, handed } = keepingHelper(dir);
-  const api = client(server.baseUrl, server.token);
-  const lines = [];
-  const saved = await whenFree(() => api("POST", "/agents", agent("coder", { harness: "codex", model: MODEL, ...definition })));
-  assert.equal(saved.status, 201, JSON.stringify(saved.body));
-  const close = await startInProcessRunner(data, { ownData: runnerData, log: (line) => void lines.push(line), childRuns: { isolation: { kind: "uid", helper, first: 0, slots: 1 }, testModelLoginBaseUrl: openai.url, log: (line) => void lines.push(line) } });
-  endsWith(t, () => close());
-  const { CHATGPT_LOGIN_FLOOR } = await import("../dist/runner/presence.js");
-  /** This checkout's version is the last release's, which a server reads as a build before the login: say one after it. */
-  const known = async () => {
-    for (const end = Date.now() + 15_000; ; await new Promise((resolve) => setTimeout(resolve, 50))) {
-      for (const row of await store.runners.live(60_000)) await store.runners.put({ ...row, version: CHATGPT_LOGIN_FLOOR });
-      const { run_isolation: isolation, features } = (await api("GET", "/capabilities")).body;
-      if (isolation === "uid" && features.model_login_providers?.includes("chatgpt")) return;
-      assert.ok(Date.now() < end, `${isolation}, ${JSON.stringify(features.model_login_providers)}`);
-    }
-  };
-  const post = async (connection, body = {}, id = "coder") => {
-    await known();
-    return whenFree(() => api("POST", `/agents/${id}/runs`, { input: { content: "Do the task." }, model_access: { ...ACCESS, connection_id: connection }, ...body }));
-  };
-  const start = async (connection, body) => {
-    const run = await post(connection, body);
-    assert.equal(run.status, 202, JSON.stringify(run.body));
-    return run.body.run_id;
-  };
-  const end = async (runId) => {
-    const { rows: timeline } = await follow(api, runId, ["completed", "failed", "input_required"], { deadlineMs: 100_000 });
-    return { view: (await api("GET", `/runs/${runId}`)).body, timeline };
-  };
-  /** A message to the run, taken as a follow-up, and its turn's end. */
-  const say = async (runId, body) => {
-    await known();
-    const sent = await whenFree(() => api("POST", `/runs/${runId}/messages`, body));
-    assert.deepEqual([sent.status, sent.body.mode], [202, "follow_up"], JSON.stringify(sent.body));
-    return { sent: sent.body, ...(await end(runId)) };
-  };
-  const codexSaw = () => [started, frames].map((file) => readFileSync(file, "utf8")).join("\n");
-  return { ...made, api, openai, lines, known, post, start, end, say, close, codexSaw, handed };
-}
+import { absent, CHATGPT_ACCESS as ACCESS, CHATGPT_MODEL as MODEL, chatgptServer, filesText, storeText } from "./host-login-support.mjs";
+import { agent, follow, whenFree } from "./support.mjs";
 
 /** What the host was asked, one line per ask: what it answered, and the refused token named. */
 const askedOf = (host, markers) => host.asks.map(({ ask, answered }) => [answered, ask.refused_fingerprint === undefined ? undefined : ask.refused_fingerprint === tokenFingerprint(markers.a) ? "a" : ask.refused_fingerprint === tokenFingerprint(markers.b) ? "b" : "another"]);

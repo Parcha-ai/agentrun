@@ -107,6 +107,12 @@ export interface JournalSessionStoreOptions {
    * still stops the drive.
    */
   onFailure?: (error: Error) => void;
+  /**
+   * Told of each summary a sub-agent's transcript records as the CLI writes it (its `compact_boundary` line), with the
+   * sub-agent's id: the CLI says nothing else of one (its `compact_result` is of the main conversation alone). A line
+   * the log already held is not told again.
+   */
+  onChildSummary?: (child: string) => void;
 }
 
 /**
@@ -150,6 +156,9 @@ export class JournalSessionStore {
   private readonly onFailure: ((error: Error) => void) | undefined;
   /** The cut's failure, once it threw: every later release fails with it, and nothing held is sent. */
   private failure: Error | undefined;
+  private readonly onChildSummary: ((child: string) => void) | undefined;
+  /** The summaries' lines the sub-agents' transcripts hold, by `uuid`. */
+  private readonly childSummaries = new Set<string>();
   /** Entries this drive appended (for tests and diagnostics). */
   appended = 0;
 
@@ -161,6 +170,7 @@ export class JournalSessionStore {
     this.timers = options.timers ?? SYSTEM_TIMERS;
     this.cut = options.cut;
     this.onFailure = options.onFailure;
+    this.onChildSummary = options.onChildSummary;
     for (const r of options.records) {
       if (r.stream !== CLAUDE_STREAM && !r.stream.startsWith(`${CLAUDE_STREAM}/`)) continue;
       const entry = r.data as TranscriptLine | undefined;
@@ -169,6 +179,7 @@ export class JournalSessionStore {
       const list = this.loaded.get(r.stream) ?? [];
       list.push(entry);
       this.loaded.set(r.stream, list);
+      if (entry.uuid && entry.subtype === 'compact_boundary') this.childSummaries.add(entry.uuid);
       this.note(entry);
     }
   }
@@ -220,9 +231,17 @@ export class JournalSessionStore {
       this.held.push({ stream, entry });
       this.appended++;
       this.note(entry);
+      this.childSummary(stream, entry);
     }
     if (this.coalesceMs <= 0) this.release();
     else this.timer ??= setTimeout(() => this.releaseLater(), this.coalesceMs);
+  }
+
+  private childSummary(stream: string, entry: TranscriptLine): void {
+    const child = stream.startsWith(subStream('subagents/agent-')) ? stream.slice(subStream('subagents/agent-').length) : undefined;
+    if (child === undefined || entry.type !== 'system' || entry.subtype !== 'compact_boundary' || !entry.uuid || this.childSummaries.has(entry.uuid)) return;
+    this.childSummaries.add(entry.uuid);
+    this.onChildSummary?.(child);
   }
 
   /** An entry of the normalized transcript, held and committed with the lines around it. */

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import test from "node:test";
-import { CANCEL_METHOD, DaemonClient, MAX_LINE_BYTES } from "../dist/index.js";
+import { CANCEL_METHOD, DaemonClient, MAX_LINE_BYTES, UNASKED_BYTES, UNASKED_LINES } from "../dist/index.js";
 
 /** A fake daemon's end: the lines the client wrote, one at a time, and a way to answer. */
 function pair() {
@@ -206,4 +206,84 @@ test("an unanswered Wasm request times out once without changing the wire parame
 	await tick();
 	assert.equal(reply?.error?.code, "timeout");
 	assert.deepEqual(await next(), { jsonrpc: "2.0", method: CANCEL_METHOD, params: { id: request.id } });
+});
+
+const UNASKED = "the computer sent lines nobody asked for, so its connection was ended";
+/** What each kind of line that answers no call is, `n` of them in one piece. */
+const FLOODS = {
+	"empty lines": (n) => "\n".repeat(n),
+	"objects with no id": (n) => "{}\n".repeat(n),
+	"lines that are not JSON": (n) => "no\n".repeat(n),
+	"answers with id null": (n) => `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "no" } })}\n`.repeat(n),
+	"answers to an id never asked for": (n) => `${JSON.stringify({ jsonrpc: "2.0", id: 9_999_999, result: {} })}\n`.repeat(n),
+};
+
+test("a connection takes UNASKED_LINES lines nobody asked for, of any kind, and still answers; one more ends it, in words of its own", async () => {
+	for (const [kind, lines] of Object.entries(FLOODS)) {
+		const { client, next, send, fromDaemon } = pair();
+		fromDaemon.write(lines(UNASKED_LINES));
+		const fine = client.call("ping", {});
+		send({ jsonrpc: "2.0", id: (await next()).id, result: {} });
+		assert.deepEqual(await fine, { ok: true, value: {} }, kind);
+		assert.equal(client.unasked, false, kind);
+		const pending = client.call("ping", {});
+		await next();
+		fromDaemon.write(lines(1));
+		assert.deepEqual(await pending, { ok: false, error: { code: "gone", message: UNASKED, unasked: true } }, kind);
+		assert.deepEqual(await client.call("ping", {}), { ok: false, error: { code: "gone", message: UNASKED, unasked: true, goneReason: "not_connected" } }, kind);
+		assert.equal(client.unasked, true, kind);
+		assert.equal(fromDaemon.destroyed, true, `${kind}: nothing more is read`);
+	}
+});
+
+test("a burst of empty lines, or of objects with no id, holds the process no longer than its first thousand take", async () => {
+	for (const line of ["\n", "{}\n"]) {
+		const { client, fromDaemon } = pair();
+		const burst = Buffer.from(line.repeat(Math.ceil((2 * 1024 * 1024) / line.length)));
+		const began = performance.now();
+		fromDaemon.write(burst);
+		await tick();
+		const took = performance.now() - began;
+		assert.equal(client.unasked, true, JSON.stringify(line));
+		assert.ok(took < 1_000, `${JSON.stringify(line)}: ${took} ms`);
+	}
+});
+
+test("lines nobody asked for end the connection by their bytes too, long before a thousand", async () => {
+	const { client, fromDaemon } = pair();
+	const line = `${"x".repeat(MAX_LINE_BYTES)}\n`;
+	for (let sent = 0; sent < UNASKED_BYTES; sent += MAX_LINE_BYTES) {
+		assert.equal(client.unasked, false, `${sent} bytes`);
+		fromDaemon.write(line);
+		await tick();
+	}
+	assert.equal(client.unasked, false, "exactly the limit");
+	fromDaemon.write("x\n");
+	await tick();
+	assert.equal(client.unasked, true);
+});
+
+test("the late answers to calls given up are never counted, however many and large, and each is taken once", async () => {
+	const { client, next, fromDaemon } = pair();
+	const ids = [];
+	for (let n = 0; n < UNASKED_LINES + 200; n++) {
+		const stop = new AbortController();
+		const given = client.call("ping", {}, { signal: stop.signal });
+		ids.push((await next()).id);
+		stop.abort();
+		assert.equal((await given).error.code, "aborted");
+		await next();
+	}
+	const answer = (id, png) => `${JSON.stringify({ jsonrpc: "2.0", id, result: { png } })}\n`;
+	// Eight screenshots of nearly 1 MiB, and an answer to each of the others.
+	for (const [n, id] of ids.entries()) fromDaemon.write(answer(id, n < 8 ? "p".repeat(1_000_000) : ""));
+	await tick();
+	assert.equal(client.unasked, false);
+	const fine = client.call("ping", {});
+	fromDaemon.write(answer((await next()).id, ""));
+	assert.equal((await fine).ok, true);
+	// The same ids a second time answer nothing.
+	fromDaemon.write(ids.slice(0, UNASKED_LINES + 1).map((id) => answer(id, "")).join(""));
+	await tick();
+	assert.equal(client.unasked, true);
 });

@@ -138,17 +138,22 @@ function overCapDigits(capUsd: number): number {
   return digits;
 }
 
-/** An over-cap sentence's figures, at the cap's decimals (overCapDigits): what was spent and the cap to the nearest unit,
- *  and by how much it went over rounded up, so a spend just past the cap never reads $0 over. A cap of whole cents keeps
- *  them in cents. */
+/** Exact figures subtract the displayed amounts in whole units at the cap's precision. For upper bounds,
+ *  round the real difference up independently, since rounding the cap up could understate the excess. */
 export function overCapFigures(spentUsd: number, capUsd: number, atMost?: boolean): { spent: string; over: string; cap: string } {
   const unit = 10 ** overCapDigits(capUsd);
-  const up = (usd: number): string => money(Math.ceil(usd * unit - 1e-9) / unit);
-  const over = up(spentUsd - capUsd);
+  const capUnits = Math.round(capUsd * unit);
+  const cap = money(capUnits / unit);
+  if (atMost) {
+    const up = (usd: number): string => `at most ${money(Math.ceil(usd * unit - 1e-9) / unit)}`;
+    return { spent: up(spentUsd), over: up(spentUsd - capUsd), cap };
+  }
+  const spentUnits = Math.round(spentUsd * unit);
+  const excess = spentUnits - capUnits;
   return {
-    spent: atMost ? `at most ${up(spentUsd)}` : money(Math.round(spentUsd * unit) / unit),
-    over: atMost ? `at most ${over}` : over,
-    cap: money(Math.round(capUsd * unit) / unit),
+    spent: money(spentUnits / unit),
+    over: excess === 0 ? `less than ${money(1 / unit)}` : money(excess / unit),
+    cap,
   };
 }
 

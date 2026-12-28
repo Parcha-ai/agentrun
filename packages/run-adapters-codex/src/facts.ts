@@ -15,6 +15,9 @@ export { RAN_UNLISTED, withDefaultsAsBefore } from "./catalog.js";
  *  policy, read without loading the adapter. */
 export { excludedName, SHELL_ENVIRONMENT_POLICY } from "./config.js";
 
+/** The jail's flags for a Codex whose network is held (CodexProvider.egress), for a host that asks its jail first. */
+export { CODEX_PANE_FLAGS } from "./host/egress.js";
+
 export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   id: "codex",
   label: "Codex",

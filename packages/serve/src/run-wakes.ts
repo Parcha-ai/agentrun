@@ -99,6 +99,7 @@ export const WAKE_ARCHIVED = "The run is archived: it is not woken.";
 export const wakeToldWith = (key: string): string => `Told to the run in one message with firing ${key}.`;
 export const WAKE_KEPT_TOO_LONG = "It could not wake the run in the time it is kept for, so it was dropped.";
 export const WAKE_MOVED = "The pull request has a newer commit since: this is no news of it.";
+export const WAKE_UNHEARD = "Nothing was heard of its pull request by then.";
 export const WAKE_REMOVED = "A person removed this wake.";
 export const WAKE_TURNED_OFF = "A person turned this wake off.";
 /** `disabled.reason` of a wake the server put to rest: the run can't be woken, `detail` says why. */

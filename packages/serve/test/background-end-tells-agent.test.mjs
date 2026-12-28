@@ -77,7 +77,7 @@ const PLACED_AFTER = { "being placed": 200, "landing in the hold": 600 };
 /** A CLI session that is idle between turns (or has its first turns open, `open` of them; true is one), and the run's loop over it, a client
  *  attached until `state.release()`. `cap`: the run's cap as it is read, each turn then one priced request. `real`: a
  *  harness's own adapter in place of the session in the test's hand (`state.session`, once it is open). */
-async function scenario(t, { box, open = false, steers = false, cap, redact = (text) => text, on, nobody = false, real, later = false, tools = [], resumes = false, endPatch = async () => ({ costUsd: 0, metrics: {} }), priced = PRICED }) {
+async function scenario(t, { box, open = false, steers = false, cap, redact = (text) => text, on, nobody = false, real, later = false, tools = [], resumes = false, endPatch = async () => ({ costUsd: 0, metrics: {} }), deliverNow, priced = PRICED }) {
   const clock = on?.clock ?? { now: T0 };
   const { store } = on ?? (await storeOn(t, { clock }));
   if (!on) await queued(store);
@@ -133,6 +133,7 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
           io.onEvent({ type: "message_taken", ids: unread.map(({ id }) => id) });
           await answer("Answer.");
         },
+        async settleOpenTurn() { phase = "idle"; },
         async interrupt() {}, async close() {},
       };
     },
@@ -148,7 +149,7 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
     endPatch,
   }), { now: () => clock.now })({
     journal: () => journal, signal: lost.signal, delivered: Promise.resolve(),
-    flush: () => store.flush(), redact: heldRedactor(redact),
+    flush: () => store.flush(), redact: heldRedactor(redact), ...(deliverNow ? { deliverNow } : {}),
   });
   t.mock.method(console, "warn", () => {});
   state.loop = loop;
@@ -1267,7 +1268,10 @@ async function throughAcp(t, { script, seen = false, held = false, act, maxToolC
   await lose(first);
   first.clock.now += 120_000;
   const lists = box.lists;
-  const second = await scenario(t, { box: { ...box, hands: { ...box.hands, processes: { ...box.hands.processes } } }, on: first, real, tools });
+  // A failed turn ends the run unless something waits behind it. The later claim has that end from the record, so its last
+  // delivery waits for its first look to be over: the second starts only then.
+  const looked = () => until(() => box.lists >= lists + 2, "the later claim's first look over");
+  const second = await scenario(t, { box: { ...box, hands: { ...box.hands, processes: { ...box.hands.processes } } }, on: first, real, tools, ...(runEnds ? { deliverNow: looked } : {}) });
   await until(() => box.lists > lists, "the later claim's look", 20_000);
   if (expected) await until(async () => (await second.told()).length >= expected, "the end told", 20_000);
   await quiet(1_000);

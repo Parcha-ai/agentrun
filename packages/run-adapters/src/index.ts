@@ -9,10 +9,10 @@ export { ENV_NAME, KEY_NAME, LAUNCH_ENV, LAUNCH_ENV_PREFIXES, launchEnv, SHELL_E
 export { READ_SKILL_FILE, readSkillFileTool, SKILL_BYTES, skillProblems } from "./skill-files.js";
 export type { HostSkill, SkillFileList } from "./skill-files.js";
 export type { HarnessRunReason } from "./errors.js";
-export { CONTENT_FILTERED, HOST_CALL_STOP_MS, HOST_RESULT_MAX_CHARS, hostedTool, LET_GO_TEXT, letGoAfter, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS, PROVIDER_REFUSAL_CODES, TURN_UNANSWERED, withdrawnSince } from "./types.js";
+export { CONTENT_FILTERED, HOST_CALL_STOP_MS, HOST_RESULT_MAX_CHARS, hostedTool, LET_GO_TEXT, letGoAfter, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS, PROVIDER_REFUSAL_CODES, startsOver, TURN_UNANSWERED, withdrawnSince } from "./types.js";
 export { bookRequest, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "./booking.js";
 export type { Booked, Ended, InputRead, Priced } from "./booking.js";
 export type {
-  AdapterEvent, AdapterSession, AgentAdapter, AdapterFacts, GateAnswer, GateCall, SessionPort, HarnessWire, ProxyWire, Wire, HarnessEvent, InConversation, ChildEvent, ChildState, SubagentFacts, HostTool, McpCallResult, McpTool, NestedCalls, NestedResult, ToolImage, JsonValue, ModelPort, ModelTicket, CapCut, CapCutAgain, ModelRequest, ModelUsage, NoteRequest, OutputShare, PlanLimit, PlanRefusal,
+  AdapterEvent, AdapterSession, AgentAdapter, AdapterFacts, GateAnswer, GateCall, SessionPort, HarnessWire, ProxyWire, Wire, HarnessEvent, InConversation, ChildEvent, ChildState, SubagentFacts, HostTool, McpCallResult, McpTool, NestedCalls, NestedResult, ToolImage, EditHunk, JsonValue, ModelPort, ModelTicket, CapCut, CapCutAgain, ModelRequest, ModelUsage, NoteRequest, OutputShare, PlanLimit, PlanRefusal,
   NodeRequest, OwnCalls, HostNotes, SessionIO, SessionRecord, SessionSpec, SessionState, SessionStore, SessionWriter, ToolPermission, TurnStatus,
 } from "./types.js";

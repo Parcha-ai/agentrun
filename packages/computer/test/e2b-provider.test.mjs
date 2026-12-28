@@ -1011,7 +1011,7 @@ const downDial = () => ({
 			throw new Error("the token store is down");
 		},
 	},
-	hub: { revoke() {}, connection: () => undefined, online: () => false },
+	hub: { revoke() {}, connection: () => undefined, online: () => false, refused: () => false },
 });
 
 test("the conformance module hands onNote and dial to the drifted twin as to the run's provider: the same refusal on create, the same note on release", async () => {

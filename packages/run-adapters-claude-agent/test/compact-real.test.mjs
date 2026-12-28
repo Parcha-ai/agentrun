@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { claudeAgentAdapter, verifyClaudeAgent } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic } from '@parcha/agentrun-harness-claude/testing';
+import { SUMMARY_NOTE } from '../dist/harness.js';
 
 const required = process.env.AGENTRUN_CLAUDE_AGENT_REQUIRE_BINARY === '1';
 let problem;
@@ -21,11 +22,13 @@ test('a session that fills a 200K window: Claude Code compacts, in a turn, and t
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const read = [];
   let compactedAfter;
+  let asked;
   let turnReads = 0;
   const provider = await fakeAnthropic({ reply: (request) => {
     const last = request.messages.at(-1).content;
     if (/Respond with TEXT ONLY/.test(JSON.stringify(last))) {
       compactedAfter = read.length;
+      asked = [last].flat().map((part) => part.text ?? part).join('');
       return { text: '<summary>THE-SUMMARY of the files read</summary>' };
     }
     if (Object.keys(request.results).length && turnReads >= READS) return { text: 'all read' };
@@ -45,6 +48,8 @@ test('a session that fills a 200K window: Claude Code compacts, in a turn, and t
   await session.send('Read the twelve files.');
   assert.equal((await session.turnEnd()).status, 'completed');
   assert.ok(compactedAfter > 5, `it compacted near the end of its window, after ${compactedAfter} reads`);
+  assert.ok(asked.includes(`Additional Instructions:\n${SUMMARY_NOTE}`), 'the summary is asked for the answers the user got');
+  assert.ok(/\n9\. [^\n]+/.test(asked) && !/\n10\. /.test(asked.replace(SUMMARY_NOTE, '')), 'its own sections still end at 9');
   assert.equal(read.length, READS, 'no file was read twice');
   // The next turn is a new CLI on the same transcript: it starts from the summary, not from the whole history.
   turnReads = READS - 1;

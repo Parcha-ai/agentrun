@@ -19,7 +19,7 @@
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { rawPathOf } from "./http-request.js";
-import { HANDOFF_RETRY_S, requestIdOf } from "./listen-first.js";
+import { HANDOFF_RETRY_S, requestIdOf, RESTARTING } from "./listen-first.js";
 
 /** The handoff's switch. */
 export const HANDOFF_ENV = "AGENTRUN_HANDOFF";
@@ -123,7 +123,7 @@ export class HttpDrain {
           void this.#disk().catch(() => "cannot_check" as const).then((disk) => answer(req, res, { status: "draining", checks: { store: "draining", disk } }, false));
           return;
         }
-        if (this.#phase === "closing") return answer(req, res, { error: { code: "unavailable", message: `This AgentRun server is handing over to a new one, and did not start the request. Send it again in ${HANDOFF_RETRY_S} s.`, retryable: true } }, true);
+        if (this.#phase === "closing") return answer(req, res, { error: { code: "unavailable", message: `This AgentRun server is handing over to a new one, and did not start the request. Send it again in ${HANDOFF_RETRY_S} s.`, retryable: true, details: RESTARTING } }, true);
       }
       this.#open.set(res, req);
       res.once("close", () => this.#open.delete(res));

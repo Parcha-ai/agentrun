@@ -201,6 +201,7 @@ export function hostPlanOf(login: HostModelLogin, modelId: string): PlanReader {
     watch: () => {},
     hostLogin: {
       planRefused: (refusal) => (ended ??= new CredentialUnavailable(login.planRefused(refusal).message, { endsTurn: true })).message,
+      ...(login.egress === undefined ? {} : { egress: login.egress }),
       ...(login.testBaseUrl === undefined ? {} : { testBaseUrl: login.testBaseUrl }),
     },
   };
