@@ -37,7 +37,7 @@ export const PI = {
   options: { agent: { type: "string" }, run: { type: "string" }, task: { type: "string" }, "max-cost-usd": { type: "string" } },
   /** The TUI's module: all of pi-coding-agent, a second or more to import, so never loaded with the CLI's other commands. */
   loadTui: () => import("./pi-tui.mjs"),
-  /** How long dialing before the run's first frame may take (pane.mjs READY_MS; shortened in tests). */
+  /** How long the run has to send its first frame (pane.mjs READY_MS; shortened in tests). */
   readyMs: READY_MS,
   async run({ values, env, io, cli }) {
     const say = "agentrun pi";
@@ -125,8 +125,8 @@ export const PI = {
     watch = setTimeout(look, 0, true);
     // Whether the run has sent the TUI anything, on any of its connections: until it has, the person never saw the run.
     let heard = false;
-    // Before the run sends anything, dialing is bounded by READY_MS (as paneUp is), except while the run is paused or
-    // waiting on a person: once it has sent a frame, a lost server is dialed until it is back.
+    // Time to the run's first frame is bounded by READY_MS (as paneUp is), except while the run is paused or waiting
+    // on a person: once it has sent a frame, a lost server is dialed until it is back.
     const readyMs = this.readyMs ?? READY_MS;
     const unheard = new AbortController();
     const unheardWords = `run ${runId}'s pi session did not come up in time.`;
@@ -157,9 +157,12 @@ export const PI = {
         try {
           const ws = await (dial ??= attachOf(target, path, { signal: on }))({ wake });
           ws.addEventListener("message", () => {
+            if (unheard.signal.aborted) return;
             heard = true;
             holdUnheard();
           }, { once: true });
+          // Open and silent past the bound: closed, so the next dial ends it in plain words.
+          unheard.signal.addEventListener("abort", () => ws.close(), { once: true });
           waiting = undefined;
           return ws;
         } catch (error) {
