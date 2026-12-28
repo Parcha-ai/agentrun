@@ -789,3 +789,26 @@ test("after a 1006 cut, a line typed before reconnect waits with a notice and go
   await leaving.term.type("\x04");
   assert.deepEqual(await leaving.result, { left: "quit", unsent: true });
 });
+
+test("a stale completed read while a continuation send is reconnecting does not park or drop the new socket", async (t) => {
+  const hub = await hubOf(t);
+  let controls;
+  let proceed;
+  const attach = async ({ say, send }) => {
+    if (!send) return { park: "completed", notice: "ended notice" };
+    say("reconnecting", { sent: true });
+    await new Promise((resolve) => (proceed = resolve));
+    return hub.attach();
+  };
+  const { term } = await tuiOf(t, hub, { attach, pausing: (tui) => (controls = tui) });
+  await until(async () => (await term.screen()).includes("ended notice"), "parked completed");
+  await term.type("keep going");
+  await term.type("\r");
+  await until(() => proceed !== undefined, "send attach in flight after POST");
+  // Stale watcher read arrives after POST succeeded and cleared screen.sending, before the WebSocket connects.
+  controls.looking()({ status: "completed" });
+  proceed();
+  await until(async () => (await term.screen()).includes("Fixed add"), "new socket kept and history drawn");
+  await settle();
+  assert.doesNotMatch(await term.screen(), /ended, send a message to continue/);
+});

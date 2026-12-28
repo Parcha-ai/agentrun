@@ -687,7 +687,7 @@ export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal
       carried = undefined;
       if (leaving) return;
       parked = undefined;
-      waking = asked === true;
+      waking = Boolean(asked);
       let ws;
       try {
         ws = await attach({ say: (phase, opts) => screen.asleep || screen.setLink(phase, opts), signal: off.signal, wake: asked === true, send: typeof asked === "object" ? asked : undefined });
