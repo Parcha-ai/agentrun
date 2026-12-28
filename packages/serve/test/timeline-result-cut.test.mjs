@@ -93,3 +93,20 @@ test("a short result has no cut", async (t) => {
   const { row } = await resultOf(t, "codex", "short");
   assert.equal("tool_result_cut" in row, false);
 });
+
+test("only the result carries the cut after the timeline adds approval rows", async () => {
+  const { withApprovalRows } = await import("../dist/run-view.js");
+  const result = { id: "result", kind: "tool_result", tool_use_id: "c1", tool_status: "success", tool_result_cut: { kept: 10, whole: 50 } };
+  const asks = new Map([["c1", { id: "c1", call_id: "c1", tool: "lookup", args_json: "{}" }]]);
+  const rows = withApprovalRows([result], asks, { c1: { decision: "allow" } }, (text) => text);
+  assert.deepEqual(rows.filter((row) => "tool_result_cut" in row).map((row) => row.kind), ["tool_result"]);
+});
+
+test("a second Pi cut keeps the original length and counts only the final prefix", async () => {
+  const { boundPiResult } = await import("../dist/runner/adapters/pi.js");
+  const first = await boundPiResult({ output: [{ type: "text", text: large }] });
+  const second = await boundPiResult(first, 16_384);
+  const kept = /^x+/.exec(second.output[0].text)[0].length;
+  assert.ok(kept < first.details.agentrunResultCut.kept);
+  assert.deepEqual(second.details.agentrunResultCut, { kept, whole: large.length });
+});
