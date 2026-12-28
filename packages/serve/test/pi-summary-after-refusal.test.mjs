@@ -79,16 +79,57 @@ async function runPi(t, {
   let delegated = !child;
   let followUpSent = false;
   let activeSession;
+  const answeredSummaries = new Map();
+  const summaryWaiters = [];
+  const summaryKey = (who, turn) => `${who}:${turn}`;
+  const noteSummaryAnswered = (who, turn) => {
+    const key = summaryKey(who, turn);
+    const count = (answeredSummaries.get(key) ?? 0) + 1;
+    answeredSummaries.set(key, count);
+    for (let i = summaryWaiters.length - 1; i >= 0; i--) {
+      if (summaryWaiters[i].key === key && count >= summaryWaiters[i].need) {
+        const [hit] = summaryWaiters.splice(i, 1);
+        clearTimeout(hit.timer);
+        hit.resolve();
+      }
+    }
+  };
+  const waitForSummaries = (who, turn, need) => {
+    const key = summaryKey(who, turn);
+    if ((answeredSummaries.get(key) ?? 0) >= need) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const entry = {
+        key,
+        need,
+        resolve,
+        timer: setTimeout(() => {
+          const idx = summaryWaiters.indexOf(entry);
+          if (idx !== -1) summaryWaiters.splice(idx, 1);
+          reject(new Error(`timed out after 20s waiting for ${need} answered summary request(s) for ${key} (got ${answeredSummaries.get(key) ?? 0})`));
+        }, 20_000),
+      };
+      summaryWaiters.push(entry);
+    });
+  };
+  t.after(() => {
+    for (const entry of summaryWaiters.splice(0)) clearTimeout(entry.timer);
+  });
   const tool = {
     name: "read_big", description: "Reads a block of text.", replay: "safe",
     inputSchema: { type: "object", properties: { round: { type: "number" }, n: { type: "number" }, who: { type: "string" } } },
     call: async ({ round, who }) => {
-      const list = who === "child" ? childRounds : mainTurn === 2 ? followUpRounds : rounds;
+      const actor = who === "child" ? "child" : "main";
+      const turn = actor === "child" ? 1 : mainTurn;
+      const list = actor === "child" ? childRounds : mainTurn === 2 ? followUpRounds : rounds;
       const spec = list[round];
-      const prefix = who === "child" ? "CHILD_RESULT_MARKER " : "";
-      const text = prefix + (spec.dense ? DENSE : who === "child" ? "c" : "r").repeat(spec.size);
-      if (who === "child") childCompleted++;
+      if (spec.waitSummaries) await waitForSummaries(actor, turn, spec.waitSummaries);
+      const prefix = actor === "child" ? "CHILD_RESULT_MARKER " : "";
+      const text = prefix + (spec.dense ? DENSE : actor === "child" ? "c" : "r").repeat(spec.size);
+      if (actor === "child") childCompleted++;
       else completed++;
+      if (spec.onResult) {
+        spec.onResult({ summariesAsked: requests.filter((r) => r.kind === "summary" && r.of === actor && r.turn === turn).length });
+      }
       if (followUpRounds && !followUpSent && mainTurn === 1 && completed === rounds.length && activeSession) {
         followUpSent = true;
         await activeSession.steer("Follow-up turn.", "follow-1", "followUp");
@@ -112,7 +153,11 @@ async function runPi(t, {
     if (!childRounds && ofChild && refused) childRefused = true;
     const hasSummary = !summary && body.messages.some((message) => textOf(message.content).includes("<summary>"));
     requests.push({ of: ofChild ? "child" : "main", turn: mainTurn, kind: summary ? "summary" : "turn", tokens, refused, cut: summary && outcome === "cut", results, hasSummary });
-    if (summary && outcome === "refuse") return Response.json({ type: "error", error: { type: "invalid_request_error", message: "Summary refused" } }, { status: 400 });
+    if (summary && outcome === "refuse") {
+      const response = Response.json({ type: "error", error: { type: "invalid_request_error", message: "Summary refused" } }, { status: 400 });
+      noteSummaryAnswered(ofChild ? "child" : "main", ofChild ? 1 : mainTurn);
+      return response;
+    }
     if (refused) return Response.json({ type: "error", error: { type: "invalid_request_error", message: `prompt is too long: ${tokens} tokens > ${WINDOW} maximum` } }, { status: 400 });
     if (!summary && !ofChild && followUpSent && mainTurn === 1 && body.messages.some((message) => textOf(message.content).includes("Follow-up turn."))) {
       mainTurn = 2;
@@ -135,7 +180,9 @@ async function runPi(t, {
             ? { calls: Array.from({ length: activeRounds[round].calls }, (_, n) => ({ call: tool.name, args: { round, n } })) }
             : { say: mainTurn === 2 ? "done 2" : "done" };
     const step = body.messages.filter((message) => message.role === "assistant").length;
-    return scriptedOrigin(Array(step + 1).fill(next), [], { inputOf: () => tokens })(url, init);
+    const response = await scriptedOrigin(Array(step + 1).fill(next), [], { inputOf: () => tokens })(url, init);
+    if (summary) noteSummaryAnswered(ofChild ? "child" : "main", ofChild ? 1 : mainTurn);
+    return response;
   };
   const loop = createAdapterLoop(async (_claim, run) => {
     const base = piAdapter({ run, redact: run.redact, model: MODEL, like: { contextWindow: WINDOW }, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" }, fetch, price: () => 0, tools: child ? [subagentTool({ granted: [tool.name], sessionNames: (name) => [name], tier: () => ({ why: "none here." }) })] : [] });
@@ -194,7 +241,11 @@ test("a subagent that ends on a refusal leaves the main conversation's summaries
   keepsNewest(requests.slice(last + 1), false);
 });
 
-const backgroundRounds = (calls) => Array.from({ length: calls }, (_, step) => ({ calls: 1, size: step < 3 ? 30_000 : 100 }));
+const backgroundRounds = (calls) => Array.from({ length: calls }, (_, step) => ({
+  calls: 1,
+  size: step < 3 ? 30_000 : 100,
+  ...(step === 3 ? { waitSummaries: 1 } : step === 4 ? { waitSummaries: 2 } : {}),
+}));
 
 test("refused background summaries stop after two in one turn for 5 and 10 tool calls", { timeout: 90_000 }, async (t) => {
   for (const calls of [5, 10]) {
@@ -261,15 +312,18 @@ test("first background summary refused, second written: it is used and a later s
 
 test("after two refused background summaries, crossing the blocking threshold still asks for the blocking summary and goes on", { timeout: 60_000 }, async (t) => {
   // 54,000 + 3 * 7,500 = 76,500 tokens (above background threshold, below 83,616 blocking threshold).
-  // Steps 3 and 4 fail background summaries; step 5 is declined; step 6 adds 10,000 tokens (~86,500 > 83,616),
-  // triggering a blocking summary which must not be declined.
+  // Rounds 4 and 5 wait for the two refused background summaries; two more small rounds run with further
+  // background summaries declined; then the 40,000-character result crosses the blocking threshold.
+  let summariesAtLargeResult;
   const rounds = [
     { calls: 1, size: 30_000 },
     { calls: 1, size: 30_000 },
     { calls: 1, size: 30_000 },
+    { calls: 1, size: 100, waitSummaries: 1 },
+    { calls: 1, size: 100, waitSummaries: 2 },
     { calls: 1, size: 100 },
     { calls: 1, size: 100 },
-    { calls: 1, size: 40_000 },
+    { calls: 1, size: 40_000, onResult: ({ summariesAsked }) => { summariesAtLargeResult = summariesAsked; } },
     { calls: 1, size: 100 },
   ];
   const { end, requests, summarySteps } = await runPi(t, {
@@ -279,10 +333,11 @@ test("after two refused background summaries, crossing the blocking threshold st
     summaryOutcome: (n) => (n <= 2 ? "refuse" : "ok"),
   });
   assert.equal(end.state, "ended", end.summary);
+  assert.equal(summariesAtLargeResult, 2, `expected 2 summaries asked when the large result goes out, got ${summariesAtLargeResult}`);
   const summaries = requests.filter(({ kind }) => kind === "summary");
   assert.equal(summaries.length, 3, `expected 2 refused background summaries and 1 blocking summary, got ${JSON.stringify(summarySteps)}`);
   assert.deepEqual(summaries.map((summary) => summary.refused), [true, true, false]);
-  assert.deepEqual(summarySteps.map((step) => step.step), [3, 4, 6], "step 5 is declined; step 6 triggers the blocking summary");
+  assert.ok(summarySteps[2].step >= 8, `expected the third summary after the large result, got step ${summarySteps[2].step}`);
   const blockingIndex = requests.findIndex((request) => request === summaries[2]);
   assert.ok(requests.slice(blockingIndex + 1).some((request) => request.kind === "turn" && request.hasSummary), "turn goes on with the blocking summary");
 });
@@ -292,7 +347,11 @@ test("two refused background summaries in one turn leave the next message its ow
     first: 54_000,
     charsPerToken: 4,
     rounds: backgroundRounds(5),
-    followUpRounds: Array.from({ length: 5 }, () => ({ calls: 1, size: 100 })),
+    followUpRounds: Array.from({ length: 5 }, (_, step) => ({
+      calls: 1,
+      size: 100,
+      ...(step === 0 ? { waitSummaries: 1 } : step === 1 ? { waitSummaries: 2 } : {}),
+    })),
     summaryOutcome: () => "refuse",
   });
   assert.equal(end.state, "ended", end.summary);
@@ -304,8 +363,9 @@ test("two refused background summaries in one turn leave the next message its ow
 
 test("a subagent's two failed background summaries decline nothing in the main conversation", { timeout: 90_000 }, async (t) => {
   const childRounds = [
-    ...Array.from({ length: 8 }, () => ({ calls: 1, size: 30_000 })),
-    { calls: 1, size: 100 },
+    ...Array.from({ length: 7 }, () => ({ calls: 1, size: 30_000 })),
+    { calls: 1, size: 30_000, waitSummaries: 1 },
+    { calls: 1, size: 100, waitSummaries: 2 },
     { calls: 1, size: 100 },
   ];
   const { end, requests } = await runPi(t, {
