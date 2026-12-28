@@ -12,6 +12,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { retryAfterMs } from "./device.mjs";
 import { capPause, fundsLine, printable } from "./follow.mjs";
 import { refusalExit } from "./login.mjs";
+import { CLI_USER_AGENT } from "./own.mjs";
 import { consoleOf } from "./target.mjs";
 
 /** Exits: 0 the TUI ended (the session goes on); 1 the session never came up, or the TUI failed; 2 refused (the flags). */
@@ -985,7 +986,7 @@ export function probe(base, path, token, signal, { refusal = (status) => status 
     const closed = () => (refused ? words() : done(0));
     socket.once("close", closed);
     socket.once(ready, () => {
-      socket.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64")}`, "Sec-WebSocket-Version: 13", ...(wake ? ["AgentRun-Wake: 1"] : []), "", ""].join("\r\n"));
+      socket.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, `User-Agent: ${CLI_USER_AGENT}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64")}`, "Sec-WebSocket-Version: 13", ...(wake ? ["AgentRun-Wake: 1"] : []), "", ""].join("\r\n"));
     });
     let head = "";
     /** A refusal's status once its head is in (401, 403); 0 before. */

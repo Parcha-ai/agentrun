@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { attachOf, CLAUDE_INTEGRITY, CLAUDE_SDK_VERSION, CLAUDE_VERSION, claudeToRun, pinnedClaude } from "../lib/claude.mjs";
+import { CLI_USER_AGENT } from "../lib/own.mjs";
 import { PinError, cacheOf } from "../lib/pin.mjs";
 import { stranger } from "../../serve/test/fixtures/stranger.mjs";
 import { cli, refusedPort, scratch } from "./support.mjs";
@@ -144,7 +145,7 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
     res.writeHead(404).end();
   });
   server.on("upgrade", (req, socket) => {
-    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization });
+    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, agent: req.headers["user-agent"] });
     sockets.add(socket);
     socket.on("error", () => {}).on("data", () => {});
     // `unansweredAfter`: every upgrade past that many left unanswered (a server that took the wait's dial, then stalls).
@@ -186,7 +187,7 @@ test("agentrun claude --agent: a regular run, its socket opened on the CLI's tok
   assert.equal(out.code, 0, out.err);
   assert.deepEqual(seen.creates, [{ agent: "coder", body: { input: { content: "" }, max_cost_usd: 2 } }], "a regular run: no pane, its first turn the TUI's first message");
   assert.ok(seen.upgrades.length >= 2, "the wait for the session, then the shim's socket");
-  for (const upgrade of seen.upgrades) assert.deepEqual(upgrade, { url: "/v2/runs/run-7/attach/claude", authorization: `Bearer ${TOKEN}` });
+  for (const upgrade of seen.upgrades) assert.deepEqual(upgrade, { url: "/v2/runs/run-7/attach/claude", authorization: `Bearer ${TOKEN}`, agent: CLI_USER_AGENT });
   const tui = saw();
   assert.deepEqual(tui.args, ["--cloud", "session_run_7"]);
   assert.deepEqual([tui.env.AGENTRUN_API_KEY, tui.env.ANTHROPIC_API_KEY], [undefined, undefined]);
