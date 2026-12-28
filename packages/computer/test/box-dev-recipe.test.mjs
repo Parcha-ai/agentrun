@@ -92,14 +92,14 @@ test("Postgres comes with no system cluster, Valkey answers to Redis's names, th
   const packages = INSTALL.match(/^packages\(\) \{\n([^]*?)^\}$/m)?.[1] ?? "";
   assert.ok(packages.indexOf("create_main_cluster = false") < packages.indexOf('"postgresql-$PG_MAJOR"'), "createcluster.conf is set before postgresql-17 is installed");
   for (const name of ['"postgresql-$PG_MAJOR"', '"postgresql-$PG_MAJOR-pgvector"', "valkey-server", "build-essential"]) assert.ok(packages.includes(name), name);
-  assert.match(packages, /apt-get install [^\n]* tmux\b/, "tmux, which terminal tests need and a tool has no root to install");
+  for (const name of ["tmux", "iproute2", "strace"]) assert.match(packages, new RegExp(`apt-get install [^\\n]* ${name}\\b`), `${name}, which terminal tests need and a tool has no root to install`);
   assert.ok(packages.includes("rm -f /etc/ssl/private/ssl-cert-snakeoil.key"));
   assert.ok(packages.includes("ln -sf /usr/bin/valkey-server /usr/local/bin/redis-server"));
   assert.ok(!/docker|\bop\b|1password/i.test(packages), "no docker and no secret tool");
   const checked = INSTALL.match(/^checked\(\) \{\n([^]*?)^\}$/m)?.[1] ?? "";
   assert.ok(checked.includes('! command -v sudo >/dev/null 2>&1 || { echo "the image has sudo"'));
   assert.match(checked, /^\ttool_uid$/m, "the checks run the tool user's");
-  assert.match(checked, /^\tfor x in [^\n]* tmux [^\n]*; do$/m, "and look for tmux");
+  for (const name of ["tmux", "ip", "strace"]) assert.match(checked, new RegExp(`^\\tfor x in [^\\n]* ${name} [^\\n]*; do$`, "m"), `and look for ${name}`);
   assert.ok(checked.includes('added=$(setid | LC_ALL=C comm -13 "$SETID_BASE" -)'), "and fail on a setuid or setgid file the base did not have");
   assert.ok(checked.includes('[ ! -d "/var/lib/postgresql/$PG_MAJOR/main" ]'), "no system cluster in the image");
 });
