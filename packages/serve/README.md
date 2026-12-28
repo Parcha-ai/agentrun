@@ -5481,13 +5481,17 @@ agent the tool `wake`; the run then calls it itself, on every harness:
 { "action": "set", "reason": "Look whether the export is done.", "in_s": 3600 }
 ```
 
+A sleeping run holds no computer of its own: its folder is there when it wakes, and what it installed outside the folder or
+left running may not be, unless the computer is one the agent keeps (`computer.persistent`).
+
 While it sleeps, the run reads `completed`, with `wake: {trigger_id, why, at}` beside it (and `pull_requests`, those it waits for), and makes no model call. The
 console shows it as Sleeping, with why and until when, and a person can remove the wake there. Each wake is a turn of
 the run: a spend cap a person set on it holds over all of them, and pauses the run when it is reached. A run with no cap
 can wake itself too.
 
-A wake that came due and opened no turn stands on the run as `wake_missed: {at, reason}`, until the run goes on. `reason`
-is a sentence, or the code the launch hook's host refused it with. One a person removed or turned off is not missed.
+A wake that came due and opened no turn stands on the run as `wake_missed: {at, reason}`, until the run goes on or a
+newer wake comes due. `reason` is a sentence, or the code the launch hook's host refused it with. One a person removed or
+turned off is not missed.
 
 **Other wakes.** `at` for a date-time, `every_s` or `cron` for again and again, `pull_request` for a review, a failed
 check, the merge or the close of a pull request. A wake is 60 s away or more. One that repeats goes on until `until`, when
