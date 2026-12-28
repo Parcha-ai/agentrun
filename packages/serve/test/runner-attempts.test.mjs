@@ -15,7 +15,7 @@ import { viewOverStore } from "../dist/store-view.js";
 import { Fenced } from "../dist/store/store.js";
 import { leaseTicks, pauseAt } from "./runner-lease-ticks.mjs";
 import { fakeClock, queue, STEADY_LEASE, stores, until, within } from "./runner-support.mjs";
-import { PG_URL } from "./store-target.mjs";
+import { PG_URL, raw } from "./store-target.mjs";
 
 const ROOT = 1;
 const RUN = "run-1";
@@ -181,22 +181,11 @@ test("a claim that does not take over a cut turn starts the run's next turn, att
 /** Removes the attempt row of `runId`'s claim at `epoch` from the store at `file` (stores' `file`: a SQLite path, or
  *  `pg:<schema>`), as a runner of an earlier build, which writes none, would have left that claim. */
 async function forgetAttempt(file, runId, epoch) {
-  if (file.startsWith("pg:")) {
-    const { PgConnection } = await import("../dist/store/index.js");
-    const connection = await PgConnection.open({ url: PG_URL, schema: file.slice(3) });
-    try {
-      await connection.write([{ sql: "DELETE FROM run_attempts WHERE run_id = ? AND epoch = ?", params: [runId, epoch] }]);
-    } finally {
-      await connection.close();
-    }
-    return;
-  }
-  const { DatabaseSync } = await import("node:sqlite");
-  const db = new DatabaseSync(file, { timeout: 5_000 });
+  const db = await raw(file);
   try {
-    db.prepare("DELETE FROM run_attempts WHERE run_id = ? AND epoch = ?").run(runId, epoch);
+    await db.run("DELETE FROM run_attempts WHERE run_id = ? AND epoch = ?", runId, epoch);
   } finally {
-    db.close();
+    await db.close();
   }
 }
 
@@ -256,17 +245,19 @@ async function heldTakeover(file, runId) {
     await held;
     return { insert: (epoch) => insert(epoch), commit: () => commit() };
   }
-  const { DatabaseSync } = await import("node:sqlite");
-  const db = new DatabaseSync(file, { timeout: 5_000 });
-  db.exec("BEGIN IMMEDIATE");
+  const db = await raw(file);
+  await db.exec("BEGIN IMMEDIATE");
   return {
     insert: async (epoch) => {
       const { sql, params } = row(epoch);
-      db.prepare(sql).run(...params);
+      await db.run(sql, ...params);
     },
     commit: async () => {
-      db.exec("COMMIT");
-      db.close();
+      try {
+        await db.exec("COMMIT");
+      } finally {
+        await db.close();
+      }
     },
   };
 }
