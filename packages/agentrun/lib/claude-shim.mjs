@@ -10,10 +10,10 @@
 //
 // `agentrun claude` (claude.mjs) starts the run, opens the socket and launches the TUI with claudeLaunch's env and args.
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, timingSafeEqual } from "node:crypto";
-import { constants, copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttp } from "node:http";
 import { createServer as createHttps } from "node:https";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { createSecureContext } from "node:tls";
 import { printable } from "./follow.mjs";
@@ -902,8 +902,46 @@ function keepFiles(from, to) {
 /** The efforts the pinned CLI knows: its footer names the one in CLAUDE_CODE_EFFORT_LEVEL. */
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
+/** What the TUI keeps of the person's own Claude Code settings, each with its type: how it looks and how it types. None
+ *  runs a command or changes what the run is sent. `tui` is not one: drawn on the main screen, the TUI's sessions list
+ *  stays there after /exit. */
+const OWN_LOOK = {
+  theme: "string", editorMode: "string", viewMode: "string", timeFormat: "string", timeZone: "string", preferredNotifChannel: "string",
+  verbose: "boolean", axScreenReader: "boolean", prefersReducedMotion: "boolean", syntaxHighlightingDisabled: "boolean", showTurnDuration: "boolean",
+  spinnerTipsEnabled: "boolean", terminalProgressBarEnabled: "boolean", emojiCompletionEnabled: "boolean", autoScrollEnabled: "boolean", wheelScrollAccelerationEnabled: "boolean",
+};
+/** As OWN_LOOK, for what Claude Code reads from its .claude.json alone. */
+const OWN_STATE = { copyOnSelect: "boolean", copyFullResponse: "boolean", externalEditorContext: "boolean" };
+
+/** The person's own look (OWN_LOOK, OWN_STATE), key bindings and custom theme: `{ settings, state, files }`, `files` by
+ *  path in the config folder. A value of another type is left out, as Claude Code stops at a dialog for one, and so is a
+ *  file that is missing or doesn't parse. A theme neither file names is `auto`, the terminal's own light or dark. */
+function ownLook(env) {
+  const own = env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), ".claude");
+  const read = (path) => {
+    try {
+      const text = readFileSync(path, "utf8");
+      return { text, value: Object(JSON.parse(text)) };
+    } catch {
+      return { value: {} };
+    }
+  };
+  const pick = (from, types) => Object.fromEntries(Object.entries(types).filter(([key, type]) => typeof from[key] === type).map(([key]) => [key, from[key]]));
+  const state = read(env.CLAUDE_CONFIG_DIR ? join(own, ".claude.json") : `${own}.json`).value;
+  const user = read(join(own, "settings.json")).value;
+  // An older version kept some of OWN_LOOK in .claude.json: the settings file's goes first, as in Claude Code.
+  const settings = { theme: "auto", ...pick(state, OWN_LOOK), ...pick(user, OWN_LOOK) };
+  const remaps = user.vimInsertModeRemaps;
+  if (typeof remaps === "object" && remaps && !Array.isArray(remaps) && Object.values(remaps).every((to) => to === "<Esc>")) settings.vimInsertModeRemaps = remaps;
+  const theme = /^custom:([\w-][\w.-]*)$/.exec(settings.theme)?.[1];
+  const paths = ["keybindings.json", ...(theme ? [join("themes", `${theme}.json`)] : [])];
+  const files = Object.fromEntries(paths.map((path) => [path, read(join(own, path)).text]));
+  return { settings, state: pick(state, OWN_STATE), files };
+}
+
 /** How to launch the TUI on `shim`: `{ args, env, cwd, dir, keep(to), cleanup() }` (keep: keepFiles from its working folder). A throwaway folder (0700) with its config
- *  (onboarding done, its empty working folder trusted, so the person's own login, settings and hooks are never read), its
+ *  (onboarding done, its empty working folder trusted, the person's own look and keys (ownLook), never their login, hooks
+ *  or other settings), its
  *  data, state, cache and temporary files, and the shim's CA certificate, the dummy login, the proxy (every request goes through it), and the quiet list. Inherited
  *  ANTHROPIC_* and CLAUDE_* go. ANTHROPIC_MODEL is the run's model (the shim's), so the header is right as first drawn, in
  *  its 1M spelling: the TUI draws its header again only when the model's name changes, and the shim's init with the plain
@@ -917,12 +955,15 @@ export function claudeLaunch(shim, { env = process.env, effort } = {}) {
   const work = realpathSync(join(dir, "work"));
   // The account is PROFILE's: with a token from the env, `--cloud` reads its organization from here alone.
   const oauthAccount = { accountUuid: PROFILE.account.uuid, emailAddress: PROFILE.account.email, organizationUuid: PROFILE.organization.uuid, organizationName: PROFILE.organization.name };
-  const state = { hasCompletedOnboarding: true, theme: "dark", autoUpdates: false, hasSeenTasksHint: true, hasIdeOnboardingBeenShown: { vscode: true }, hasIdeAutoConnectDialogBeenShown: true, oauthAccount, projects: { [work]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true, allowedTools: [] } } };
+  const look = ownLook(env);
+  const state = { ...look.state, hasCompletedOnboarding: true, autoUpdates: false, hasSeenTasksHint: true, hasIdeOnboardingBeenShown: { vscode: true }, hasIdeAutoConnectDialogBeenShown: true, oauthAccount, projects: { [work]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true, allowedTools: [] } } };
   const own = { mode: 0o600, flag: "wx" };
   writeFileSync(join(config, ".claude.json"), JSON.stringify(state, null, 2), own);
   // Without this the TUI registers itself as this machine's claude-cli:// handler (a .desktop file and xdg-mime on Linux,
   // an app in ~/Applications on macOS, a registry key on Windows), taking it from the person's own Claude Code.
-  writeFileSync(join(config, "settings.json"), JSON.stringify({ disableDeepLinkRegistration: "disable", autoUpdates: false }, null, 2), own);
+  writeFileSync(join(config, "settings.json"), JSON.stringify({ ...look.settings, disableDeepLinkRegistration: "disable", autoUpdates: false }, null, 2), own);
+  mkdirSync(join(config, "themes"), { mode: 0o700 });
+  for (const [path, text] of Object.entries(look.files)) if (text !== undefined) writeFileSync(join(config, path), text, own);
   const caPath = join(dir, "ca.pem");
   writeFileSync(caPath, shim.caPem, own);
   const kept = Object.fromEntries(Object.entries(env).filter(([key]) => !STRIPPED.test(key)));

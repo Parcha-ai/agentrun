@@ -112,6 +112,10 @@ Idempotency-Key, and the terminal dials until the run's session is up. An answer
 meanwhile, nothing is sent and the terminal says so. At an approval a message is refused in words. A run
 that failed, was cancelled or expired, or that waits at its cap, closes the terminal.
 
+The terminal keeps how the person's own Claude Code looks and types (its theme, `auto` when none is set, editor mode, key
+bindings, motion and screen reader settings), and nothing else of its settings: never hooks, a status line, `env`,
+permissions, plugins, the login or the model.
+
 ## Next steps
 
 3. `agentrun claude [--run ID]`: a regular run, the shim (a loopback proxy with a per-install CA for the TUI's
