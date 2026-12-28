@@ -442,6 +442,108 @@ test("a run's `pane` still takes Codex's alone: a Claude pane is refused at crea
   assert.equal((await store.runs.list({ limit: 100 })).length, before);
 });
 
+// A terminal's message sent once more (`again`), through Claude's screen, the hub and the door to the store: the front's
+// own wiring of the door is in the whole path below.
+
+/** A run claimed and working on a server with no runner, and terminals on it: `dial(caller)` attaches one, whose
+ *  `say(id, words, again)` answers with that turn's ack. `store` is the door's: a test may step in between its calls. */
+async function terminals(t, { wrap = (store) => store } = {}) {
+  const { made, store, key } = await routeServer(t);
+  const claim = await made("run-again", "claude");
+  const door = wrap(store);
+  const hub = new ClaudeAttachHub({ history: async () => ({ lines: [], submissionOf: () => undefined }), open: () => false, used: () => false });
+  const front = await startRunFront({
+    session: { attach: (client, one) => hub.join(client, one) },
+    door: { submit: (words, id, caller, again) => attachMessage(door, key, "run-again", words, id, async () => {}, caller, undefined, undefined, again), interrupt: async () => {} },
+    listen: { bind: "127.0.0.1" },
+    redact,
+    screen: "claude",
+  });
+  t.after(() => front.close());
+  let acks = 0;
+  const dial = async (caller) => {
+    const client = await dialClaude(t, front, caller ? { "agentrun-caller": caller, "agentrun-caller-proof": callerProof(key, "run-again", caller) } : {});
+    const say = async (id, content, again) => {
+      const ack = `a${(acks += 1)}`;
+      client.send({ event: { type: "user", uuid: id, message: { role: "user", content } }, ack, ...(again === undefined ? {} : { again }) });
+      await until(() => client.got.some((f) => f.ack === ack), `${content}'s ack`);
+      return client.got.find((f) => f.ack === ack);
+    };
+    return { ...client, say };
+  };
+  const written = async () => (await store.commands("run-again", 0)).filter((row) => row.kind === "steer").map((row) => [row.body.message_id, row.body.text]);
+  const state = async () => (await store.runs.get("run-again")).state;
+  return { store, claim, dial, written, state };
+}
+
+/** `store` with `name` done by `instead(its own)`. */
+const stepped = (store, name, instead) => new Proxy(store, { get: (target, key) => (key === name ? instead(target[key].bind(target)) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+
+test("a second sending of a message that was never written is the only one, and the same id with the mark is one message however often it comes", async (t) => {
+  const { dial, written } = await terminals(t);
+  const tui = await dial("token:t1/user:alice");
+  assert.equal(tui.got[0].again, true, "the history says a second sending is taken");
+  const id = randomUUID();
+  for (let n = 0; n < 2; n += 1) assert.equal((await tui.say(id, "once", true)).error, undefined);
+  assert.equal((await (await dial("token:t1/user:alice")).say(id, "once", true)).error, undefined);
+  assert.deepEqual(await written(), [[id, "once"]]);
+});
+
+test("a second sending never opens a run that ended between the two: refused in the write itself, where a first sending opens it", async (t) => {
+  let end = false;
+  const at = await terminals(t, { wrap: (store) => stepped(store, "command", (command) => async (...args) => {
+    if (end) await at.store.runs.update(at.claim, { state: "ended" });
+    return command(...args);
+  }) });
+  const tui = await at.dial();
+  // The run ends after everything read it, as its row is about to be written.
+  end = true;
+  const id = randomUUID();
+  assert.match((await tui.say(id, "too late", true)).error.message, /^agentrun: Not sent:/);
+  assert.deepEqual([await at.written(), await at.state()], [[], "ended"]);
+  end = false;
+  assert.match((await tui.say(id, "too late", true)).error.message, /^agentrun: Not sent:/, "and once it reads as ended");
+  assert.deepEqual([await at.written(), await at.state()], [[], "ended"]);
+  assert.equal((await tui.say(randomUUID(), "go on")).error, undefined);
+  assert.notEqual(await at.state(), "ended", "a first sending opens it");
+});
+
+test("the same id with the mark and another text, or from another person, is refused and gets no first answer; without the mark it is a new message", async (t) => {
+  const { dial, written } = await terminals(t);
+  const alice = await dial("token:t1/user:alice");
+  const bob = await dial("token:t2/user:bob");
+  const id = randomUUID();
+  assert.equal((await alice.say(id, "hers")).error, undefined);
+  const refused = /^agentrun: another message was sent under this id/;
+  assert.match((await alice.say(id, "other words", true)).error.message, refused);
+  assert.match((await bob.say(id, "hers", true)).error.message, refused);
+  assert.match((await (await dial()).say(id, "hers", true)).error.message, refused, "a terminal the server names no one for");
+  assert.deepEqual(await written(), [[id, "hers"]]);
+  // Only `true` is the mark.
+  for (const again of [undefined, "true", 1]) assert.equal((await bob.say(id, "hers", again)).error, undefined);
+  const rows = await written();
+  assert.equal(rows.length, 4);
+  assert.equal(new Set(rows.map(([one]) => one)).size, 4, "each under an id of its own");
+});
+
+test("two connections that send one id with the mark at once make one message, both answered", async (t) => {
+  // Both read that nothing was written before either writes.
+  let asked = 0;
+  let both;
+  const read = new Promise((resolve) => (both = resolve));
+  const { dial, written } = await terminals(t, { wrap: (store) => stepped(store, "mutationReceipt", (receipt) => async (slot) => {
+    const found = await receipt(slot);
+    if (asked < 2 && (asked += 1) === 2) both();
+    await read;
+    return found;
+  }) });
+  const [one, two] = [await dial(), await dial()];
+  const id = randomUUID();
+  const answers = await Promise.all([one.say(id, "at once", true), two.say(id, "at once", true)]);
+  assert.deepEqual(answers.map((answer) => answer.error), [undefined, undefined]);
+  assert.deepEqual(await written(), [[id, "at once"]]);
+});
+
 // The whole path on the pinned Claude Code CLI (the Agent SDK's, a dev dependency here), against a fake Anthropic
 // endpoint on loopback: in the runner and in a run's own process.
 
@@ -467,6 +569,42 @@ const results = (client) => client.got.filter((f) => f.message?.type === "result
 const said = (client, type, words) => client.got.some((f) => f.message?.type === type && JSON.stringify(f.message).includes(words));
 
 for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+  test(`${where}: a message sent as the connection closes is sent once more after it is back, and is the one message and turn it was`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    const fake = await fakeAnthropic({ reply: () => ({ text: "Claude answered." }) });
+    t.after(() => fake.close());
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    const { api, url, token, store } = await serve(t, { faux: undefined, ...more });
+    assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}` }))).status, 201);
+    const run = await api("POST", "/agents/claude/runs", { input: { content: "" } });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    const id = run.body.run_id;
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
+    const uuid = randomUUID();
+    const turn = (words) => ({ type: "user", uuid, message: { role: "user", content: [{ type: "text", text: words }] } });
+    const written = async () => (await store.commands(id, 0)).filter((row) => row.kind === "steer").length;
+    const tui = await attachClaude(t, url, token, id);
+    await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
+    // Gone before the answer to its turn.
+    tui.send({ event: turn("said once"), ack: "a1" });
+    await tui.close();
+    await until(async () => (await written()) === 1, "the message written", 60_000);
+    const back = await attachClaude(t, url, token, id);
+    await until(() => back.got.some((f) => Array.isArray(f.history)), "its history again");
+    back.send({ event: turn("said once"), ack: "a2", again: true });
+    await until(() => back.got.some((f) => f.ack === "a2"), "the ack", 60_000);
+    assert.equal(back.got.find((f) => f.ack === "a2").error, undefined, JSON.stringify(back.got.find((f) => f.ack === "a2")));
+    assert.equal(await written(), 1, "one message in the run");
+    assert.equal(back.got.find((f) => Array.isArray(f.history)).again, true);
+    back.send({ event: turn("other words"), ack: "a3", again: true });
+    await until(() => back.got.some((f) => f.ack === "a3"), "refused", 60_000);
+    assert.match(back.got.find((f) => f.ack === "a3").error.message, /^agentrun: another message was sent under this id/);
+    assert.equal(await written(), 1);
+    await back.close();
+    const { rows } = await follow(api, id, ["completed"], { deadlineMs: 120_000 });
+    assert.equal(rows.findLast((row) => row.kind === "usage")?.usage?.requests, 1, "one turn");
+    assert.equal(fake.messages().length, 1);
+  });
+
   test(`${where}: a claude-agent run started with no input waits for its TUI, whose turn is the run's own; a console message streams to it; a second terminal reads both; it ends past the grace once they leave`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
     // Long enough that its redaction, live and in the history, is made in the worker (INLINE_CUT_CHARS).
     const fake = await fakeAnthropic({ reply: () => ({ text: `Claude answered. ${"At length. ".repeat(2_000)}` }) });
