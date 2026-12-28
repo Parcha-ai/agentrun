@@ -420,6 +420,16 @@ export function tableText(ops, map) {
   ].join('\n');
 }
 
+// TypeScript allows fields from either union member together unless the other member excludes them with never.
+function forTypeScript(op) {
+  if (op.operationId !== 'sendMessage' || op.body?.type?.oneOf?.[1]?.name !== 'QuestionAnswerCreate') return op;
+  const copy = structuredClone(op);
+  const [plain, answer] = copy.body.type.oneOf;
+  plain.properties.answers = { not: {} };
+  answer.properties.content = answer.properties.said = { not: {} };
+  return copy;
+}
+
 async function main() {
   const { values } = parseArgs({ options: { check: { type: 'boolean' }, out: { type: 'string' }, skill: { type: 'string' }, client: { type: 'string' }, python: { type: 'string' }, resources: { type: 'string' }, document: { type: 'string' }, types: { type: 'string' } } });
   const map = { secretBody: [], omit: {}, multiSegment: {}, publicFields: {}, bodyFill: {}, rawBody: [], ...JSON.parse(await readFile(resolve(root, values.resources ?? RESOURCES), 'utf8')) };
@@ -437,7 +447,7 @@ async function main() {
     process.exitCode = 1;
     return;
   }
-  const outputs = [[values.out ?? OUTPUT, tableText(ops, map)], ...Object.entries(skill.files).map(([file, text]) => [join(values.skill ?? SKILL, file), text]), [values.client ?? CLIENT, clientText(ops, map, commandOf)], [values.python ?? PYTHON, pythonText(ops, map, commandOf)], [values.types ?? TYPES, consoleTypesText(doc)]];
+  const outputs = [[values.out ?? OUTPUT, tableText(ops, map)], ...Object.entries(skill.files).map(([file, text]) => [join(values.skill ?? SKILL, file), text]), [values.client ?? CLIENT, clientText(ops.map(forTypeScript), map, commandOf)], [values.python ?? PYTHON, pythonText(ops, map, commandOf)], [values.types ?? TYPES, consoleTypesText(doc)]];
   if (values.check) {
     const stale = [];
     for (const [file, text] of outputs) if (await readFile(resolve(root, file), 'utf8').catch(() => '') !== text) stale.push(file);

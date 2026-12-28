@@ -1467,6 +1467,7 @@ export type MessageCreate = {
   };
   onepassword_token?: string;
   keys?: Record<string, string>;
+  answers?: never;
 };
 
 export type QuestionAnswerCreate = {
@@ -1501,6 +1502,8 @@ export type QuestionAnswerCreate = {
   };
   onepassword_token?: string;
   keys?: Record<string, string>;
+  said?: never;
+  content?: never;
 };
 
 export type MessageResult = {

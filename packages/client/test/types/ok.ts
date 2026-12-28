@@ -2,6 +2,12 @@
 import { AgentRun, AgentRunRefused, AgentRunTimeout, type Run, type TimelinePage } from "@parcha/agentrun-client";
 import { BackendLearningClient, type BackendLearningStart, type ExternalLearningStart } from "@parcha/agentrun-client/learning";
 
+type Message = Parameters<AgentRun["runs"]["message"]>[1];
+type Mixed = { content: string; answers: [{ question: 0; text: string }] };
+type AssertFalse<T extends false> = T;
+type UndatedMixedMessage = AssertFalse<Mixed extends Message ? true : false>;
+type DatedMixedMessage = AssertFalse<(Mixed & { question_asked_at: string }) extends Message ? true : false>;
+
 interface JobStart extends BackendLearningStart { jobId: string }
 export async function backendSource(): Promise<void> {
   const sdk = new BackendLearningClient({ agentId: "sdk" });
