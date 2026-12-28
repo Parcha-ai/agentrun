@@ -41,7 +41,7 @@ import type { Recording, RecordWatch } from "../computer-record.js";
 import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
 import { within } from "./computer-reconnect.js";
-import { COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncWords, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncWords, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, holdSynced, notingStore, type PushFigures, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { stderrLog } from "./computer-intervals.js";
@@ -818,8 +818,9 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         const open = openStep(told.runId, "computer.folder");
         try {
           const at = stepNow();
-          held.folder = again ? await pullFolder(noted, own, signal) : await holdSynced(noted, own, stored!, signal);
-          mark("computer.folder", at, { vendor: entry.id });
+          let pushed: PushFigures | undefined;
+          held.folder = again ? await pullFolder(noted, own, signal) : await holdSynced(noted, own, stored!, signal, (figures) => (pushed = figures));
+          mark("computer.folder", at, { vendor: entry.id, ...(pushed ? { files: pushed.files, bytes: pushed.bytes, largest: pushed.largest, disk_ms: pushed.diskMs, computer_ms: pushed.computerMs } : {}) });
         } catch (error) {
           const lead = `${entry.label} could not start a ${kind} computer`;
           if (diskSaid !== undefined) throw unavailable(`${lead}: the run's folder could not be kept on its disk: ${diskSaid}`);

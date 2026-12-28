@@ -175,7 +175,7 @@ async function joined(chunks: AsyncIterable<Uint8Array>, size: number): Promise<
  *  of its size from `budget`, let go once the tar took it; a larger one is read in ranges as the tar takes them, under a
  *  grant of SYNC_WINDOW_BYTES, and nothing is read ahead past it. So what is held is those few, never the folder or a
  *  large file, and every push and sync of the process together hold at most the budget. */
-async function* tarEntries(store: FolderStore, { entries, meta }: StoredFolder, budget: ByteBudget = syncBudget, signal?: AbortSignal): AsyncGenerator<TarEntry> {
+async function* tarEntries(store: Pick<FolderStore, "read">, { entries, meta }: StoredFolder, budget: ByteBudget = syncBudget, signal?: AbortSignal): AsyncGenerator<TarEntry> {
   const modeOf = (path: string, fallback: number): number => (Object.hasOwn(meta.modes, path) ? meta.modes[path]! : fallback);
   const sorted = [...entries].sort(byPath);
   const files = sorted.filter((entry) => entry.type === "file");
@@ -239,19 +239,61 @@ export type HeldFolder = {
   moved?: () => void;
 };
 
+/** What a push of the folder moved, and how long it waited: for the disk's bytes and for the computer's answers, each
+ *  added up over reads under way at once, so it may pass the time the push took. */
+export type PushFigures = { files: number; bytes: number; largest: number; diskMs: number; computerMs: number };
+
+/** `store`'s reads and `client`, with the time each is waited for added to `figures`: the client's in a push alone. */
+function timedPush(store: FolderStore, client: ComputerClient, figures: PushFigures): { readonly store: Pick<FolderStore, "read">; readonly client: ComputerClient } {
+  return {
+    store: {
+      async *read(path, size, signal) {
+        const chunks = store.read(path, size, signal)[Symbol.asyncIterator]();
+        try {
+          for (;;) {
+            const at = performance.now();
+            const step = await chunks.next().finally(() => (figures.diskMs += performance.now() - at));
+            if (step.done) return;
+            yield step.value;
+          }
+        } finally {
+          await chunks.return?.();
+        }
+      },
+    },
+    client: {
+      call: (method, params, options) => {
+        if (!method.startsWith("tar.push.")) return client.call(method, params, options);
+        const at = performance.now();
+        return client.call(method, params, options).finally(() => (figures.computerMs += performance.now() - at));
+      },
+      close: () => client.close(),
+    },
+  };
+}
+
 /**
  * The stored folder pushed into the computer's empty /workspace through `client` (the computer's own, under no sync),
  * one streaming tar (FolderSync.push), then the computer's listing read as the manifest: the sync the claim
  * holds from then on (the caller sets HeldFolder.folder to it), at the claim's start and for a new sandbox in place of a
  * lost one, whose files the old manifest does not describe. The links an exec made on the disk (linkObjects), now links
  * in the computer, are then removed from the disk. Throws in words where the push, the listing or a remove fails.
+ * `told`: what the push moved and waited for, once it landed (the computer.folder step's fields).
  */
-export async function holdSynced(store: FolderStore, client: ComputerClient, stored: StoredFolder, signal?: AbortSignal): Promise<FolderSync> {
-  const folder = new FolderSync(client, store);
+export async function holdSynced(store: FolderStore, client: ComputerClient, stored: StoredFolder, signal?: AbortSignal, told?: (figures: PushFigures) => void): Promise<FolderSync> {
+  const sizes = stored.entries.filter((entry) => entry.type === "file").map((entry) => entry.size);
+  const figures: PushFigures = { files: sizes.length, bytes: 0, largest: 0, diskMs: 0, computerMs: 0 };
+  for (const size of sizes) {
+    figures.bytes += size;
+    figures.largest = Math.max(figures.largest, size);
+  }
+  const timed = timedPush(store, client, figures);
+  const folder = new FolderSync(timed.client, store);
   const options = signal ? { signal } : {};
   // An empty folder is an empty tar, as conformance pushes it.
-  const held = await folder.push(tarEntries(store, stored, syncBudget, signal), options);
+  const held = await folder.push(tarEntries(timed.store, stored, syncBudget, signal), options);
   if (!held.ok) throw failedWith(`the run's folder ${held.error.message}`, held.error);
+  told?.({ ...figures, diskMs: Math.round(figures.diskMs), computerMs: Math.round(figures.computerMs) });
   for (const path of stored.linkObjects) {
     const removed = await store.remove(path, "file");
     if (!removed.ok) throw failedWith(`the link ${JSON.stringify(path)} an exec made on the run's disk could not be removed from it: ${removed.error.message}`, removed.error);
