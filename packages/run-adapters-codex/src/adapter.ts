@@ -265,8 +265,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
     }
   }
   // The binary is checked once, here, against the pins: a mismatch or a missing binary is the host's to report, before
-  // any run starts (CodexPinMismatch, CodexNotInstalled). A test's stand-in runs no Codex.
-  const checked = options.standIn ? undefined : verifyCodex(binary).path;
+  // any run starts (CodexPinMismatch, CodexNotInstalled). A test's stand-in runs no Codex. Where Codex's network is held,
+  // the check doesn't start it: it starts in its jail alone.
+  const checked = options.standIn ? undefined : verifyCodex(binary, undefined, { start: !options.provider?.egress }).path;
   // The seed is for the binary checked above: its pinned version and sha256 (a stand-in has none).
   const pinnedSha = CODEX_BINARY_SHA256[codexTarget()?.target ?? ""];
   // A seed is shared by every run after this one: only a process of another uid than its owner's may be given it, as it

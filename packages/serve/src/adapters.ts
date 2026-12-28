@@ -13,11 +13,12 @@ import { calculateCost, type Model, type ModelCost, type Usage } from "@earendil
 import type { AdapterFacts, AgentAdapter, HarnessWire, SessionSpec } from "@parcha/agentrun-kernel";
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { CODEX_VERSION, facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
-import type { HeldStateSeed } from "@parcha/agentrun-harness-codex";
+import type { CodexCheck, HeldStateSeed } from "@parcha/agentrun-harness-codex";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
 import { checkInstallParent, CLAUDE_SDK, claudeCliIn, codexBinaryIn, type HarnessPins, HarnessNotInstalled, harnessesOf, installDirOf, installLacking, installLine, installRoot, loadSdk, type LoadedSdk, runtimeFetchRefused, shellWord } from "./harness-install.js";
 import { commandData } from "./harness-owned.js";
 import { dropHeldCodexStateSeed, holdCodexStateSeed } from "./codex-seed-held.js";
+import { planOf } from "./chatgpt-plan.js";
 import { DATA_ENV, defaultData } from "./files.js";
 import { type HarnessEntry, harnessOf, onAdapter } from "./harness-table.js";
 import { GATEWAY_OUTPUT, gatewayBilledCost, MODEL_PROVIDER, type ModelRef } from "./model.js";
@@ -568,8 +569,9 @@ class CodexWithinReach extends Error {}
 /** The Codex binary installed for the data `env` names, checked against its pins (off the event loop): the one codexOf
  *  runs. Throws HarnessUnavailable, saying the command that installs it, when it is not installed there or not whole, or
  *  is not its pinned build. With `walk` (a runner about to run it as itself), the binary is walked first and nothing of
- *  it runs on a walk that says why (CodexWithinReach); it is checked, and returned, by the real path the walk ends at. */
-async function checkedCodex(env: NodeJS.ProcessEnv, codex: typeof import("@parcha/agentrun-harness-codex"), found?: string, vouch?: string, walk?: (path: string) => { real: string } | { why: string }) {
+ *  it runs on a walk that says why (CodexWithinReach); it is checked, and returned, by the real path the walk ends at.
+ *  `how`: whether the check may start Codex. */
+async function checkedCodex(env: NodeJS.ProcessEnv, codex: typeof import("@parcha/agentrun-harness-codex"), found?: string, vouch?: string, walk?: (path: string) => { real: string } | { why: string }, how?: CodexCheck) {
   const entry = harnessOf(env, codexFacts.id)!.installs!;
   const dir = installDirOf(dataOf(env), codexFacts.id);
   const pins = await codexPins();
@@ -597,7 +599,7 @@ async function checkedCodex(env: NodeJS.ProcessEnv, codex: typeof import("@parch
     if (vouch && found !== undefined) codex.keepCodexBinaryVouch(binary, vouch);
     // Off the event loop (the binary hashed and run as a child), so the server goes on answering; the adapter's own
     // check then answers from what this kept.
-    await codex.verifyCodexAsync(binary);
+    await codex.verifyCodexAsync(binary, undefined, how);
   } catch (error) {
     const line = installLine(dir, entry.lock);
     const message = (error as Error).message.split(codex.CODEX_INSTALL).join(line);
@@ -752,7 +754,8 @@ export function startCodexStateSeed(data: string, given: NodeJS.ProcessEnv, log:
 export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load: () => Promise<typeof import("@parcha/agentrun-harness-codex")> = () => import("@parcha/agentrun-harness-codex")): Promise<AgentAdapter> {
   const codex = await load();
   const standIn = codexStandIn(env);
-  const binary = standIn ? undefined : await checkedCodex(env, codex, needs.installRoot, needs.cliVouch);
+  // On a login whose Codex starts in its jail alone (runner/login-egress.ts), this check doesn't start it either.
+  const binary = standIn ? undefined : await checkedCodex(env, codex, needs.installRoot, needs.cliVouch, undefined, { start: !planOf(env)?.hostLogin?.egress });
   // The runner's seed of Codex's state databases, given only to a run of another uid than the data owner's (a slot's),
   // which can't write it; the adapter holds the same. A data folder not made yet holds no seed.
   const runsAs = process.getuid?.();

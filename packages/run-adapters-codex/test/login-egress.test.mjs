@@ -4,7 +4,7 @@
 // The jail is a Linux binary built from packages/serve/runas/jail: without it (AGENTRUN_SCRIPT_JAIL_PATH) these skip, and
 // with AGENTRUN_CODEX_REQUIRE_JAIL=1 (the CI job that builds it) a missing one fails.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createSocket } from 'node:dgram';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
@@ -248,6 +248,26 @@ for (const [why, make, words] of [
     assert.equal(existsSync(at.mark), true, 'positive control: without the hold it starts');
   });
 }
+
+test('a process that never checked Codex makes its adapter without starting it outside the jail', async () => {
+  // Every program a new process starts while it makes the adapter, by name: the functions are replaced before any module binds them.
+  const starts = (egress) => {
+    const script = `
+      import { createRequire, syncBuiltinESMExports } from 'node:module';
+      const cp = createRequire(import.meta.url)('node:child_process');
+      const started = [];
+      for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync']) { const was = cp[name]; cp[name] = (...args) => (started.push(args[0]), was(...args)); }
+      syncBuiltinESMExports();
+      const { codexAdapter } = await import(${JSON.stringify(new URL('../dist/index.js', import.meta.url).href)});
+      codexAdapter({ model: 'm', binary: ${JSON.stringify(findCodex())}, provider: { origin: 'https://provider.invalid', credential: () => 'made-up', plan: true, ...${JSON.stringify(egress ? { egress } : {})} }, price: () => null, sessionsDir: ${JSON.stringify(ROOT)} });
+      console.log(JSON.stringify(started));`;
+    const ran = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 120_000 });
+    assert.equal(ran.status, 0, ran.stderr);
+    return JSON.parse(ran.stdout.trim().split('\n').at(-1)).filter((command) => command === binary.path);
+  };
+  assert.deepEqual(starts({ jail: '/nonexistent/agentrun-jail' }), []);
+  assert.deepEqual(starts(undefined), [binary.path], 'positive control: with no hold its check asks its version');
+});
 
 nodeTest('the flags a host probes its jail with are the ones Codex starts with', nodeWhere, async (t) => {
   const dir = mkdtempSync(join(ROOT, 'jail-'));

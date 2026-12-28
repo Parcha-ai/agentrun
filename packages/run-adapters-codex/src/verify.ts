@@ -21,6 +21,12 @@ export interface CodexPins {
   hostSha256?: string | null;
 }
 
+/** How the check goes. `start: false`: Codex is never started, so no `--version`: for a process that may start Codex only
+ *  in its jail (host/egress.ts). The pinned sha256 says the version then, and a binary with none pinned is refused. */
+export interface CodexCheck {
+  readonly start?: boolean;
+}
+
 /** The pins for this platform's binary. */
 export function codexPins(target = codexTarget()): CodexPins {
   return { version: CODEX_VERSION, sha256: target ? CODEX_BINARY_SHA256[target.target] : undefined, packageVersion: target ? `${CODEX_VERSION}-${target.pkg}` : undefined, hostSha256: target ? CODE_MODE_HOST_SHA256[target.target] : undefined };
@@ -90,15 +96,15 @@ function checkKey(path: string, pins: CodexPins): string {
  * the same files, unchanged (the kernel's checkedOnce, keyed by the hosts too): a host that checks it for each model it resolves, and a run's process that makes its
  * adapter, check it once. Its reads hold the event loop: a host checks with verifyCodexBinaryAsync first.
  */
-export function verifyCodexBinary(found: { path: string; packageVersion?: string } | undefined, pins: CodexPins = codexPins()): { path: string } | CodexPinMismatch | CodexNotInstalled {
+export function verifyCodexBinary(found: { path: string; packageVersion?: string } | undefined, pins: CodexPins = codexPins(), how: CodexCheck = {}): { path: string } | CodexPinMismatch | CodexNotInstalled {
   const at = located(found, pins);
-  return at instanceof Error ? at : checkedOnce(at.path, checkKey(at.path, pins), () => checkBinary(at.path, pins), passed);
+  return at instanceof Error ? at : checkedOnce(at.path, checkKey(at.path, pins), () => checkBinary(at.path, pins, how), passed);
 }
 
 /** verifyCodexBinary without holding the event loop (the kernel's checkedOnceAsync), its pass kept for it too. */
-export async function verifyCodexBinaryAsync(found: { path: string; packageVersion?: string } | undefined, pins: CodexPins = codexPins()): Promise<{ path: string } | CodexPinMismatch | CodexNotInstalled> {
+export async function verifyCodexBinaryAsync(found: { path: string; packageVersion?: string } | undefined, pins: CodexPins = codexPins(), how: CodexCheck = {}): Promise<{ path: string } | CodexPinMismatch | CodexNotInstalled> {
   const at = located(found, pins);
-  return at instanceof Error ? at : checkedOnceAsync(at.path, checkKey(at.path, pins), () => checkBinary(at.path, pins), passed);
+  return at instanceof Error ? at : checkedOnceAsync(at.path, checkKey(at.path, pins), () => checkBinary(at.path, pins, how), passed);
 }
 
 const passed = (result: { path: string } | Error): boolean => !(result instanceof Error);
@@ -150,7 +156,7 @@ function located(found: { path: string; packageVersion?: string } | undefined, p
 
 /** The binary at `path` (absolute, there) against `pins`' sha256 and version, as the steps it reads (the kernel's
  *  BinaryCheck). */
-function* checkBinary(path: string, pins: CodexPins): Generator<BinaryProbe, { path: string } | CodexPinMismatch | CodexNotInstalled, string> {
+function* checkBinary(path: string, pins: CodexPins, { start = true }: CodexCheck): Generator<BinaryProbe, { path: string } | CodexPinMismatch | CodexNotInstalled, string> {
   if (pins.sha256) {
     let sha256: string;
     try {
@@ -160,6 +166,7 @@ function* checkBinary(path: string, pins: CodexPins): Generator<BinaryProbe, { p
     }
     if (sha256 !== pins.sha256) return new CodexPinMismatch("binary_sha256", pins.sha256, sha256, path);
   }
+  else if (!start) return new CodexPinMismatch("binary_sha256", "a pinned sha256", "unpinned on this platform", path);
   // No host pinned for this target: refused, since the host Codex would run is checked against nothing.
   if (pins.hostSha256 === undefined) return new CodexPinMismatch("code_mode_host_sha256", "a pinned sha256", "unpinned on this platform", codeModeHostOf(path));
   if (pins.hostSha256 !== null) {
@@ -182,6 +189,7 @@ function* checkBinary(path: string, pins: CodexPins): Generator<BinaryProbe, { p
     }
     if (wrapped && !isFile(wrapperAt!.host)) return new CodexNotInstalled(`its code-mode host's wrapper ${wrapperAt!.wrapper} runs ${wrapperAt!.host}, which is not there`);
   }
+  if (!start) return { path };
   let reported: string;
   try {
     reported = (yield { kind: "run", path, args: ["--version"], env: { PATH: env.PATH ?? "/usr/bin:/bin" }, timeoutMs: 10_000 }).trim();
@@ -194,16 +202,16 @@ function* checkBinary(path: string, pins: CodexPins): Generator<BinaryProbe, { p
 }
 
 /** This machine's Codex checked against the pins: its path, or the typed error thrown. */
-export function verifyCodex(found = findCodex(), pins: CodexPins = codexPins()): { path: string } {
-  const result = verifyCodexBinary(found, pins);
+export function verifyCodex(found = findCodex(), pins: CodexPins = codexPins(), how: CodexCheck = {}): { path: string } {
+  const result = verifyCodexBinary(found, pins, how);
   if (result instanceof Error) throw result;
   return result;
 }
 
 /** verifyCodex without holding the event loop: what a host awaits before it makes the adapter, whose own check then
  *  answers from what this kept. */
-export async function verifyCodexAsync(found = findCodex(), pins: CodexPins = codexPins()): Promise<{ path: string }> {
-  const result = await verifyCodexBinaryAsync(found, pins);
+export async function verifyCodexAsync(found = findCodex(), pins: CodexPins = codexPins(), how: CodexCheck = {}): Promise<{ path: string }> {
+  const result = await verifyCodexBinaryAsync(found, pins, how);
   if (result instanceof Error) throw result;
   return result;
 }
