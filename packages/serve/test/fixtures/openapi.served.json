@@ -1646,7 +1646,7 @@
             "$ref": "#/components/responses/Unavailable"
           }
         },
-        "description": "A host that queues runs before launching them may show a run's `created_at` as the time it was asked for, so `created_at` within a page need not be in order: dedupe by `run_id`, don't sort by it.",
+        "description": "A host that queues runs before launching them may show a run's `created_at` as the time it was asked for, so `created_at` within a page need not be in order: dedupe by `run_id`, don't sort by it. A page can hold fewer runs than `limit`, or none, while more follow: go on from `next_cursor` until it is null.",
         "x-agentrun-serve-changed": {
           "scope": "factory/1",
           "label": "runlabels/1",
@@ -3841,7 +3841,7 @@
           "runs"
         ],
         "summary": "Every agent's runs, newest first",
-        "description": "A host that queues runs before launching them may show a run's `created_at` as the time it was asked for, so `created_at` within a page need not be in order: dedupe by `run_id`, don't sort by it.",
+        "description": "A host that queues runs before launching them may show a run's `created_at` as the time it was asked for, so `created_at` within a page need not be in order: dedupe by `run_id`, don't sort by it. A page can hold fewer runs than `limit`, or none, while more follow: go on from `next_cursor` until it is null.",
         "parameters": [
           {
             "$ref": "#/components/parameters/Limit"
