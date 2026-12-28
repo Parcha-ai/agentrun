@@ -818,6 +818,33 @@ test("--run on a run that stopped with no session (its first client's wait lapse
   assert.ok(seen.probes <= 2, `${seen.probes} probes`);
 });
 
+test("--run on a run that waits for a person with no session: what it waits for is said once, and it is waited for past ten minutes", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-run-waits");
+  const finished = { run_id: "run-7", status: "input_required", pending: { kind: "approval", tool: "exec" } };
+  const { seen, base } = await standIn(t, { readyAfter: 1_000_000, finished });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  // A clock of the command's own, moved forward from here.
+  const ahead = join(dir, "ahead");
+  writeFileSync(ahead, "0");
+  writeFileSync(join(dir, "clock.mjs"), `import { readFileSync } from "node:fs";\nconst real = Date.now;\nDate.now = () => real() + Number(readFileSync(${JSON.stringify(ahead)}, "utf8"));\n`);
+  let ended = false;
+  const running = cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json"), NODE_OPTIONS: `--import=${join(dir, "clock.mjs")}` }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { cwd: dir, timeout: 30_000 }).finally(() => (ended = true));
+  for (let n = 1; n <= 3; n++) {
+    while (seen.reads < n && !ended) await new Promise((resolve) => setTimeout(resolve, 20));
+    writeFileSync(ahead, String(n * 11 * 60_000));
+  }
+  while (seen.reads < 4 && !ended) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(ended, false, "given up while it waits for a person");
+  Object.assign(finished, { status: "cancelled", pending: undefined });
+  writeFileSync(ahead, String(4 * 11 * 60_000));
+  const out = await running;
+  assert.equal(out.code, 1, out.err);
+  assert.equal(out.err.split("agentrun codex: the run waits for your approval of exec in the console\n").length, 2, out.err);
+  assert.match(out.err, /Run run-7 has ended \(cancelled\)/);
+});
+
 test("--task is never sent with --run, and says so", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-task-run");
   const { seen, base } = await standIn(t, { readyAfter: 0 });
