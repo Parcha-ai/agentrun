@@ -57,9 +57,9 @@ export const PI = {
     } catch (error) {
       throw cli.fail(1, `${say}: pi's TUI did not load: ${printable(error?.message ?? error)}`);
     }
-    const { inert, parkOf, runPiTui } = tui;
-    // The server's words, as this command prints them: cut as the TUI cuts a frame (inert), on one line (printable).
-    const shown = (words) => printable(inert(String(words ?? ""))).slice(0, 300);
+    const { inertPlain, parkOf, runPiTui } = tui;
+    // The server's words, as this command prints them: cut as names and refusals are (inertPlain), on one line (printable).
+    const shown = (words) => printable(inertPlain(words)).slice(0, 300);
     if (values.run !== undefined && values.task !== undefined) io.stderr.write(`${say}: --task is not sent with --run: send it with agentrun runs message RUN_ID --content TEXT\n`);
     let runId = values.run;
     let agent;
@@ -82,7 +82,7 @@ export const PI = {
       starting?.off();
       // A failure said by the code the TUI commands share (a refused start, a refused attach) holds the server's words, each
       // cut where it was read (pane.mjs spoken); the line as a whole is printed on one line, inert, as the server's words are.
-      throw Number.isInteger(error?.code) && typeof error.message === "string" ? cli.fail(error.code, printable(inert(error.message))) : error;
+      throw Number.isInteger(error?.code) && typeof error.message === "string" ? cli.fail(error.code, printable(inertPlain(error.message))) : error;
     }
     if (over !== undefined) {
       starting?.off();
