@@ -3,7 +3,7 @@
 // a computer's tools use it: as agentrun-tool (uid 2510), with only PATH and HOME=/tmp, no root. It starts Postgres and
 // Valkey with agentrun-dev-services, then reads, writes and stops them, and finds a port another server holds refused
 // and that server left running. It also compiles C and Go, runs bun, uv, pnpm
-// and both Nodes, and finds op to be the shim, not the 1Password CLI. Needs `npm run build` and network for the build.
+// and both Nodes, runs a tmux session, and finds op to be the shim, not the 1Password CLI. Needs `npm run build` and network for the build.
 // A build takes a few minutes, so it runs only with AGENTRUN_BOX_DEV_LIVE=1 too (or AGENTRUN_BOX_DEV_IMAGE), and only on
 // amd64, the one platform the box image is published for. The image it tags is removed after.
 import assert from "node:assert/strict";
@@ -148,6 +148,21 @@ describe("the dev box image on real Docker", { skip: SKIP }, () => {
 			cd /tmp && AGENTRUN_DEV_SERVICES_DIR=dev-data agentrun-dev-services start >/dev/null && AGENTRUN_DEV_SERVICES_DIR=dev-data agentrun-dev-services status
 			AGENTRUN_DEV_SERVICES_DIR=dev-data agentrun-dev-services stop`);
 		assert.deepEqual(out.trim().split("\n"), [".s.PGSQL.5440", ".s.PGSQL.5440.lock", "refused", "postmasters=0", "refused", "postmasters=0", "postgres: up on 127.0.0.1:5432", "valkey: up on 127.0.0.1:6379"]);
+	});
+
+	it("runs a tmux session as the tool user: starts it detached, types into it, captures its pane and ends it", () => {
+		const out = asTool(image, `
+			tmux -V
+			tmux -f /dev/null new-session -d -x 100 -y 30 -s t sh
+			tmux send-keys -t t 'echo pane-$((40 + 2))' Enter
+			for i in $(seq 100); do tmux capture-pane -p -t t | grep -qx pane-42 && break; sleep 0.1; done
+			tmux capture-pane -p -t t | grep -x pane-42
+			tmux kill-session -t t
+			tmux has-session -t t 2>/dev/null || echo ended
+			id -u`);
+		const lines = out.trim().split("\n");
+		assert.match(lines[0], /^tmux \d/);
+		assert.deepEqual(lines.slice(1), ["pane-42", "ended", "2510"]);
 	});
 
 	it("builds C and Go, runs bun, uv, pnpm and both Nodes at their pins, and has no way to root", () => {
