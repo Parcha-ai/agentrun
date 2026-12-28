@@ -223,11 +223,14 @@ test("messages behind one whose delivery threw wait for it, one that comes while
   await run;
 });
 
-test("a message given up on this claim holds the later ones with it: none is handed on, each left for the run's next claim", { timeout: 30_000 }, async (t) => {
-  const given = defer();
+test("a message no longer tried is tried again ahead of the next one: none passes it, and once it goes through the others follow in order, each once", { timeout: 30_000 }, async (t) => {
+  let given = defer();
   t.mock.method(console, "warn", (line) => void (/ times and not delivered/.test(line) && given.resolve()));
+  let failing = true;
+  const last = defer();
   const inner = startingLoop((command) => {
-    if (command.id === 3) throw new Error("this row can never be delivered");
+    if (command.id === 3 && failing) throw new Error("the store is away");
+    if (command.id === 6) last.resolve();
     return { taken: true };
   });
   const dispatch = createDispatchLoop({ launchOf: async () => ({ body: piBody }), resolve: () => inner.factory })(deps);
@@ -237,8 +240,16 @@ test("a message given up on this claim holds the later ones with it: none is han
   inner.open();
   await given.promise;
   await inner.depsOf().delivered;
-  assert.ok("later" in (await dispatch.command(steer(5))), "a message after it is not handed on");
-  assert.deepEqual(inner.log.filter(([, id]) => id === 4 || id === 5), []);
+  given = defer();
+  assert.deepEqual(await dispatch.command(steer(5)), { taken: true });
+  await given.promise;
+  await turnOver();
+  assert.deepEqual(inner.log.filter(([, id]) => id > 3), [], "it still throws: none after it is handed on");
+  failing = false;
+  assert.deepEqual(await dispatch.command(steer(6)), { taken: true });
+  await last.promise;
+  assert.deepEqual(inner.log.slice(-4).map(([, id]) => id), [3, 4, 5, 6]);
+  assert.equal(inner.log.filter(([, id]) => id > 3).length, 3, "each once");
   inner.finish();
   await run;
 });
