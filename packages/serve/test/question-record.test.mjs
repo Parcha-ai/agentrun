@@ -264,7 +264,7 @@ test("the question row redacts held words before clipping its summary length", a
   const pending = (await api("GET", "/runs/" + id)).body.pending;
   assert.equal((await api("POST", "/runs/" + id + "/messages", {
     answers: [{ question: 0, picked: ["Move"] }], question_asked_at: pending.asked_at,
-  })).status, 200);
+  })).status, 202);
   await follow(api, id, ["completed"]);
 
   const answeredRows = (await api("GET", "/runs/" + id + "/timeline")).body.rows;

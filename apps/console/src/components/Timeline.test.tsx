@@ -245,4 +245,15 @@ describe("Timeline question choices", () => {
     expect(el.innerHTML).toBe(show([{ ...ask, questions: undefined }, reply], true).innerHTML);
     expect(el.textContent).not.toMatch(/PDF|Picked/);
   });
+
+  it("never draws a question twice when its call row carries the question words", () => {
+    const call = row({ id: "c1", seq: 1, kind: "tool_use", tool_name: "ask_person", tool_use_id: "u1", summary: "Asked you: Which format?", questions: [format] });
+    const result = row({ id: "r1", seq: 2, kind: "tool_result", tool_name: "ask_person", tool_use_id: "u1", tool_status: "success", summary: "Asked you: Which format?: ok" });
+    const waiting = { ...ask, id: "r1:waiting", seq: 3 };
+    const whileWaiting = renderToStaticMarkup(<Timeline rows={[call, result, waiting]} live={false} asking={[waiting.id]} />);
+    expect(whileWaiting.match(/Which format\?/g) ?? []).toHaveLength(0);
+    expect(whileWaiting).toContain("Asked you the question above.");
+    const afterAnswer = show([call, result, waiting, { ...reply, id: "4", seq: 4 }]);
+    expect(afterAnswer.textContent?.match(/Which format\?/g)).toHaveLength(1);
+  });
 });

@@ -155,9 +155,23 @@ export function withOverCap(rows: TimelineEvent[], cap: number | undefined, { co
 /** A text clipped to `max` characters, with an ellipsis where it is cut (runs.ts' clip). */
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 const ASKED = "Asked you: ";
+/** The question words an `ask_person` call asked, without any choice labels, descriptions, previews, or headers. */
+function askedWords(args: Record<string, unknown>): string {
+  const words: string[] = [];
+  if (typeof args.question === "string" && args.question.trim()) words.push(args.question.trim());
+  if (Array.isArray(args.questions)) {
+    for (const item of args.questions) {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const text = (item as Record<string, unknown>).question;
+        if (typeof text === "string" && text.trim()) words.push(text.trim());
+      }
+    }
+  }
+  return words.length <= 1 ? (words[0] ?? "") : words.map((text, index) => `${index + 1}. ${text}`).join(" ");
+}
 // ask_person's label and that it ends its turn: a person's reply is their next message, never a steer (runs.ts). Registered
 // here so both the file path and the store-backed view render the call the same, whichever module loads first.
-registerLabel(ASK_TOOL, (args) => `${ASKED}${typeof args.question === "string" ? args.question : ""}`, undefined, { name: "Ask you a question" });
+registerLabel(ASK_TOOL, (args) => `${ASKED}${askedWords(args)}`, undefined, { name: "Ask you a question" });
 registerTurnEnding(ASK_TOOL);
 
 /** The waiting row of each answered `ask_person` call, which the timeline module does not know, after the last row of the

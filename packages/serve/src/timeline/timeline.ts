@@ -1166,7 +1166,7 @@ function createProjector(options: TimelineOptions) {
     if (name === "ask_person" && raw.questions !== undefined && !withheldArgs.has(args)) {
       const questions = questionsOf(raw, text => scrubUrls((options.questionRedact ?? redactText)(text)));
       const input = questions.length ? { questions } : {};
-      return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), { question: questions.map(q => q.question).join(" ") }, options.labels),
+      return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), input, options.labels),
         tool_name: name, tool_use_id: callId, ...input, ...(options.calls ? { tool_input: input } : {}), ...fields });
     }
     return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), shown(args), options.labels), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...inputOf(args, raw), ...fields });
@@ -1420,8 +1420,11 @@ function createProjector(options: TimelineOptions) {
           // their validated explicit parent.
           const nesting = (entry.recordedCall ? (entry.parentCall ?? nestingCallOf(id)) : undefined) ?? str(obj(entry.data)?.parentCallId);
           const use = useRow(conv, `${base}:${index}`, id, name, args, raw, { round, ...(nesting ? { parent_tool_use_id: nesting } : {}) });
+          const callArgs = name === "ask_person" && raw.questions !== undefined && !withheldArgs.has(args)
+            ? (use.questions ? { questions: use.questions } : {})
+            : args;
           const before = early.get(`${conv}:${id}`);
-          const opened: OpenCall = { conv, name, args, round, use, done: before !== undefined };
+          const opened: OpenCall = { conv, name, args: callArgs, round, use, done: before !== undefined };
           calls.set(`${conv}:${id}`, opened);
           if (BROWSER_STEPS.has(name)) browserCalls.set(conv, opened);
           add(use);
@@ -1431,7 +1434,7 @@ function createProjector(options: TimelineOptions) {
           // Its result came first: it is this call's, so it reads with the call's label and sits right after it.
           if (before) {
             early.delete(`${conv}:${id}`);
-            const named = nameFor(name, args, before.view, before.shown);
+            const named = nameFor(name, callArgs, before.view, before.shown);
             use.summary = clean(named, caps.summary);
             const fresh = resultRow(conv, before.row.id, { name, callId: id, round }, named, before.view, before.shown);
             Object.assign(before.row, { summary: fresh.summary, tool_name: fresh.tool_name, tool_status: fresh.tool_status, seq: (use.seq ?? 0) + 0.5, ...(round === undefined ? {} : { round }), ...(fresh.refused ? { refused: true as const } : {}) });
