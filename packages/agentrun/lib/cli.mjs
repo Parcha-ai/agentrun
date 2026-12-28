@@ -751,7 +751,8 @@ const parse = (argv, options, command) => {
       }
       if (!unknown && value !== undefined && (negated || options[name]?.type === "boolean")) break;
       if (!unknown && options[name]?.type === "string" && (value === undefined || (!inlineValue && /^-./.test(value)))) {
-        throw usageError(`${label}: ${rawName} needs a value.`);
+        const dash = value === undefined ? "" : ` One that begins with a dash is written ${rawName}="-...".`;
+        throw usageError(`${label}: ${rawName} needs a value.${dash}`);
       }
     }
     throw usageError(error.message);

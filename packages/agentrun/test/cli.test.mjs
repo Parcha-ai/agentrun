@@ -80,6 +80,7 @@ for (const [args, expected, helpArgs] of [
   [["claude", "--taks", "hi"], "agentrun claude has no flag --taks. Did you mean --task? agentrun claude --help lists its flags."],
   [["claude", "--modell", "x", "--task", "hi"], "agentrun claude has no flag --modell. agentrun claude --help lists its flags."],
   [["claude", "--task"], "agentrun claude: --task needs a value."],
+  [["runs", "message", "r1", "--content", "- first point"], 'agentrun runs message: --content needs a value. One that begins with a dash is written --content="-...".'],
   [["runs", "wait", "--time=5"], "agentrun runs wait has no flag --time. Did you mean --timeout? agentrun runs wait --help lists its flags."],
   [["api", "--he"], "agentrun api has no flag --he. agentrun api --help lists its flags."],
   ...["claude", "codex", "pi", "grok", "muse"].map((name) => [
