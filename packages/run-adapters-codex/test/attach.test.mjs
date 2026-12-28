@@ -377,7 +377,7 @@ test("a client's stop naming a turn that already ended stops nothing; one naming
   await s.session.turnEnd();
   const busy = await tui.ask('turn/start', { input: [{ type: 'text', text: 'busy lines' }] });
   const late = await tui.ask('turn/interrupt', { threadId: 'x', turnId: one.result.turn.id });
-  assert.match(late.error?.message ?? '', /not running/, JSON.stringify(late));
+  assert.deepEqual(late.error, { code: -32600, message: NOT_RUNNING });
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(s.events.filter((e) => e.type === 'turn_end').length, 1, 'the running turn was not stopped');
   assert.deepEqual((await tui.ask('turn/interrupt', { threadId: 'x', turnId: busy.result.turn.id })).result, {});
@@ -575,10 +575,14 @@ test("a correction naming a turn that is not running is refused and starts nothi
   await tick();
   hub.notify({ method: 'turn/started', params: { turn: { id: 'live' } } });
   attached.receive({ id: 2, method: 'turn/steer', params: { expectedTurnId: 'gone', input: [{ type: 'text', text: 'stale' }] } });
+  await tick();
+  assert.deepEqual(got, [
+    { id: 1, error: { code: -32600, message: 'no active turn to steer' } },
+    { id: 2, error: { code: -32600, message: 'expected active turn id `gone` but found `live`' } },
+  ]);
+  assert.deepEqual(submitted, []);
   attached.receive({ id: 3, method: 'turn/steer', params: { expectedTurnId: 'live', input: [{ type: 'text', text: 'on time' }] } });
   await tick();
-  assert.equal(got.find((m) => m.id === 1)?.error?.message, NOT_RUNNING);
-  assert.equal(got.find((m) => m.id === 2)?.error?.message, NOT_RUNNING);
   assert.deepEqual(got.find((m) => m.id === 3)?.result, { turnId: 'live' });
   assert.deepEqual(submitted, ['on time']);
   assert.deepEqual(got.filter((m) => m.method === 'warning'), []);
@@ -832,7 +836,7 @@ test("a turn the hub or the door refuses subscribes no one: a client whose stale
   await h.tick();
   const message = 'agentrun: a viewer: no turns';
   assert.deepEqual(viewer.got, [
-    { id: 1, error: { code: -32600, message: NOT_RUNNING } },
+    { id: 1, error: { code: -32600, message: 'no active turn to steer' } },
     { method: 'warning', params: { threadId: 'run-thread', message } },
     { id: 2, error: { code: -32000, message, data: envelope } },
   ]);

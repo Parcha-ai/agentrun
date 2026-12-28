@@ -1295,6 +1295,27 @@ async function heldBetweenTurns(t, server) {
   return { id, tui };
 }
 
+test("a joined terminal retries a late steer as a new turn under the same message id, once", { timeout: 240_000 }, async (t) => {
+  const server = await codexServe(t, { childRuns: {} });
+  const { id, tui } = await heldBetweenTurns(t, server);
+  const ended = tui.got.find((m) => m.method === "turn/completed").params;
+  const text = "follow up after the turn";
+  const message = { threadId: ended.threadId, clientUserMessageId: "tui-late", input: [{ type: "text", text }] };
+  const before = tui.got.length;
+  const late = await tui.ask("turn/steer", { ...message, expectedTurnId: ended.turn.id });
+  assert.deepEqual(late.error, { code: -32600, message: "no active turn to steer" });
+  assert.deepEqual(tui.got.slice(before), [late]);
+  assert.equal(server.gw.seen.length, 1);
+  const started = await tui.ask("turn/start", message);
+  assert.ok(started.result?.turn?.id);
+  await until(() => completed(tui) >= 2, "the retried turn ends", 60_000);
+  const { rows } = await follow(server.api, id, ["working", "completed"], { deadlineMs: 60_000, done: (now) => now.some((row) => row.kind === "user_message" && row.text === text) });
+  assert.equal(rows.filter((row) => row.kind === "user_message" && row.text === text).length, 1);
+  assert.equal(askedWith(server.gw, text), 1);
+  assert.equal(server.gw.seen.length, 2);
+  assert.equal(completed(tui), 2);
+});
+
 test("a joined terminal sees the message limit before the refusal and can send a shorter message once", { timeout: 240_000 }, async (t) => {
   const server = await codexServe(t, { childRuns: {} });
   const { tui } = await heldBetweenTurns(t, server);

@@ -145,6 +145,14 @@ class Refused extends Error {
   }
 }
 
+// Codex's TUI compares the exact words in active_turn_steer_race. It starts a new turn when none is
+// active, or retries the steer once against the running turn. The hub submits nothing in either case.
+class StaleSteer extends Refused {
+  constructor(...[expected, running]: [] | [string, string]) {
+    super(INVALID_REQUEST, running === undefined ? 'no active turn to steer' : `expected active turn id \`${expected}\` but found \`${running}\``);
+  }
+}
+
 /** A turn's text from a client's input items: text items alone (a file, an image or a mention names the client's machine). */
 function textOf(input: unknown): string {
   if (!Array.isArray(input) || input.length === 0) throw new Refused(INVALID_PARAMS, "agentrun: a turn's input is a list of text items");
@@ -381,9 +389,7 @@ export class CodexAttachHub implements AttachPoint {
           (error: unknown) => {
             if (open) {
               const reply = errorOf(error);
-              // The TUI hides submission errors, but handles a stale steer by starting a new turn itself.
-              const stale = error instanceof Refused && reply.message === NOT_RUNNING;
-              if (method === 'turn/start' || (method === 'turn/steer' && !stale)) {
+              if (method === 'turn/start' || (method === 'turn/steer' && !(error instanceof StaleSteer))) {
                 const threadId = child ?? this.live?.threadId ?? (message.params as { threadId?: unknown } | null)?.threadId;
                 this.deliver(client, { method: 'warning', params: { threadId, message: reply.message } });
               }
@@ -460,10 +466,9 @@ export class CodexAttachHub implements AttachPoint {
         const given = params.clientUserMessageId;
         const id = typeof given === 'string' && CLIENT_ID.test(given) && !this.starts.has(given) && !this.options.used?.(given) ? given : randomUUID();
         if (method === 'turn/steer') {
-          // A correction for a turn that already ended (sent late, or another turn runs now) is refused, as app-server
-          // refuses one whose expected turn is not the running one: it never starts work of its own.
           const expected = params.expectedTurnId;
-          if (this.turnId === undefined || (typeof expected === 'string' && expected !== this.turnId)) throw new Refused(INVALID_REQUEST, NOT_RUNNING);
+          if (this.turnId === undefined) throw new StaleSteer();
+          if (typeof expected === 'string' && expected !== this.turnId) throw new StaleSteer(expected, this.turnId);
           // Steered or not, it is the run's next message: answered once queued, with the turn the client named.
           await door.submit(text, id);
           took();
