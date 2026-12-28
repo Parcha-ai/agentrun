@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { constants as osConstants } from "node:os";
 import { join } from "node:path";
@@ -154,7 +155,7 @@ function pi(t, argv, { gitDir, readyMs } = {}) {
   let over = false;
   const code = runLocal(entry, ["pi", ...argv], { ...env, AGENTRUN_API_KEY: TOKEN, GIT_DIR: gitDir ?? join(dir, "no-checkout") }, io).finally(() => (over = true));
   t.after(async () => (over || (term.type("\x03"), term.type("\x04")), await code));
-  return { code, term, err: () => said.join(""), over: () => over };
+  return { code, term, env, err: () => said.join(""), over: () => over };
 }
 
 /** Until `run`'s TUI drew the history, or the command ended (its exit is the test's to check). */
@@ -583,6 +584,16 @@ test("a turn that ends before the terminal rejoins shows its final answer", { ti
   run.term.type("\r");
   await until(async () => run.over() || (await run.term.screen()).includes("Done before you rejoined."), "the final answer shown");
   assert.equal(run.over(), false, run.err());
+});
+
+test("a run opened on the question it asks, with no session, is the one --continue opens", { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, { answers: () => 404, status: "input_required", pending: PORT });
+  const run = pi(t, ["--run", "run-7", "--base-url", stand.base]);
+  await until(async () => run.over() || (await run.term.screen()).includes("Which port?"), "the question notice");
+  run.term.type("\x04");
+  assert.equal(await within(run.code), 0, run.err());
+  const last = join(run.env.XDG_CACHE_HOME, "agentrun", "last");
+  assert.deepEqual(readdirSync(last).map((file) => readFileSync(join(last, file), "utf8")), ["run-7"]);
 });
 
 test("a pending question says its words once, sends the typed line as one POST with a key, and rejoins with the answer once", { timeout: 60_000 }, async (t) => {

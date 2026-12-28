@@ -168,6 +168,7 @@ test("a TUI command's refused start says the server's words on one line, cut, at
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
     const json = (status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
     if (req.method === "POST" && req.url === "/v2/agents/box/runs") return json(409, { error: { code: `conflict${HOSTILE}`, message: HOSTILE } });
+    if (req.method === "GET" && req.url === "/v2/runs/run-8") return json(200, { run_id: "run-8", status: "input_required", pending: { kind: "stopped" } });
     if (req.method === "GET" && req.url === "/v2/runs/run-9") return json(200, { run_id: "run-9", status: "completed", result: { final_answer: `first‮ line‏\n${HOSTILE}\n${JOINED}` } });
     json(404, { error: { code: "not_found", message: "no such thing" } });
   });
@@ -193,6 +194,10 @@ test("a TUI command's refused start says the server's words on one line, cut, at
   assert.ok(answer.startsWith("first line\nbootevil\nnext line x"), JSON.stringify(answer.slice(0, 80)));
   assert.ok(answer.includes(`\n${JOINED}`), "the joiners are part of the text");
   assert.doesNotMatch(answer.replace(JOINED, "").replace(/\n/g, ""), ACTED_ON, "the answer's lines kept, nothing a terminal acts on");
+
+  err.length = 0;
+  assert.equal(await go((cli, target, io) => endedFirst({ cli, target, io, runId: "run-8", status: "stopped", flags: "", say: "agentrun claude" })), 0);
+  assert.ok(err.join("").endsWith("\n  To go on with it: agentrun claude --run run-8\n"), err.join(""));
 });
 
 /** What checkPaneAgent says, and the exit, for the agent `agent` on a server whose read of any agent is a 404 with `message`. */
@@ -443,13 +448,15 @@ for (const [what, reads, body, expected] of [
 }
 
 /** Run run-9 of a server, ended, with an answer: a message (`sent`) opens its session again, unless `refuse` is the words
- *  it is refused with. */
-async function endedRun(t, { status = "completed", refuse, later = [], after = [], pending } = {}) {
+ *  it is refused with. `then`: what the run reads as after its first read. `unread`: the words its reads are refused with. */
+async function endedRun(t, { status = "completed", refuse, later = [], after = [], pending, then, unread } = {}) {
   const sent = [];
   const keys = [];
+  let reads = 0;
   const server = createServer(async (req, res) => {
     const answer = (code, body) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(body));
-    if (req.method === "GET" && req.url === "/v2/runs/run-9") return answer(200, { run_id: "run-9", status, ended_at: "2026-12-01T09:00:00.000Z", result: { final_answer: "\u001b[2JThe first answer.\n" }, ...(pending ? { pending } : {}), ...(sent.length ? after.shift() : {}) });
+    if (req.method === "GET" && req.url === "/v2/runs/run-9" && unread) return answer(500, { error: { code: "internal", message: unread } });
+    if (req.method === "GET" && req.url === "/v2/runs/run-9") return answer(200, { run_id: "run-9", status, ended_at: "2026-12-01T09:00:00.000Z", result: { final_answer: "\u001b[2JThe first answer.\n" }, ...(pending ? { pending } : {}), ...(reads++ ? then : {}), ...(sent.length ? after.shift() : {}) });
     if (req.method !== "POST" || req.url !== "/v2/runs/run-9/messages") return res.writeHead(404).end();
     let body = "";
     for await (const chunk of req) body += chunk;
@@ -460,7 +467,7 @@ async function endedRun(t, { status = "completed", refuse, later = [], after = [
     sent.push(JSON.parse(body));
     answer(202, { run_id: "run-9", message_id: "m-1" });
   });
-  server.on("upgrade", (_req, socket) => socket.end((sent.length && !after.length) || pending ? "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" : "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"));
+  server.on("upgrade", (_req, socket) => socket.end((sent.length && !after.length) || pending?.kind === "question" || (then && reads > 1) ? "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" : "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
   return { base: `http://127.0.0.1:${server.address().port}/v2`, sent, keys };
@@ -521,7 +528,7 @@ test("a message the server can't take yet is sent once more after the wait it na
   const { env } = scratch("pane-up-later");
   const yet = { retryable: true, retry_after_ms: 300 };
   const rows = [
-    [[yet], 2, 0, "The run can't take it yet. Your message goes in by itself in about 1 s: keep this terminal open until then.\n"],
+    [[yet], 2, 0, "The run can't take it yet. It goes in by itself in about 1 s. Keep this terminal open until then.\n"],
     [[yet, yet], 2, 1],
     [[{ retryable: true, retry_after_ms: 1_200_000 }], 1, 1],
     [[{ retry_after_ms: 300 }], 1, 1],
@@ -561,12 +568,25 @@ test("--task never answers what the run asks: it is not sent, and the terminal o
   assert.deepEqual([code, sent, said], [0, [], "agentrun claude: --task is not sent: the run waits for you first.\n"]);
 });
 
+test("nothing answers a question the run came to ask after it was shown as ended, and --task is not sent on a run that was not read", { timeout: 30_000 }, async (t) => {
+  const { env } = scratch("pane-up-asks-by-then");
+  const asking = await endedRun(t, { then: { status: "input_required", pending: { kind: "question", question: "Which folder?" } } });
+  const typed = await opened(env, asking.base, ["--run", "run-9"], ["go on\r"]);
+  assert.deepEqual([typed.code, asking.sent, typed.said.endsWith("agentrun claude: your message is not sent: the run waits for you first.\n")], [0, [], true], typed.said);
+  const dark = await endedRun(t, { unread: "The store is down." });
+  const unread = await opened(env, dark.base, ["--run", "run-9", "--task", "go on"]);
+  assert.deepEqual([unread.code, dark.sent, unread.said.endsWith("agentrun claude: --task was not sent: run run-9 was not read: The store is down.\n")], [1, [], true], unread.said);
+});
+
 test("--task with --run or --continue is the run's next message; one the server refuses fails the command in its words", { timeout: 30_000 }, async (t) => {
   const { env } = scratch("pane-up-task");
   const { base, sent } = await endedRun(t);
   assert.equal((await opened(env, base, ["--run", "run-9", "--task", "Fix it"])).code, 0);
   assert.equal((await opened(env, base, ["--continue", "--task", "And that"])).code, 0);
   assert.deepEqual(sent, [{ content: "Fix it" }, { content: "And that" }]);
+  const quiet = await endedRun(t);
+  const blank = await opened(env, quiet.base, ["--run", "run-9", "--task", " \n"]);
+  assert.deepEqual([blank.code, blank.over, quiet.sent, blank.said.includes("Run run-9 has ended (completed)")], [1, undefined, [], true], blank.said);
   const refusing = await endedRun(t, { refuse: "Its files are gone." });
   const no = await opened(env, refusing.base, ["--run", "run-9", "--task", "Fix it"]);
   assert.deepEqual([no.code, no.said.endsWith("Run run-9 did not take the message: Its files are gone.\n")], [1, true], no.said);
