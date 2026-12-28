@@ -58,7 +58,7 @@ const resultOf = (n, size) => `result ${n} `.padEnd(size, "r");
 // Count answers outside the conversation so a summary never starts the script over.
 async function runPi(t, {
   contextWindow = WINDOW, held = 0, rounds = 1, calls = 1, size = 30_000, park = false,
-  largePrompt = false, shortFirst = false, dense = false, encoded, result = resultOf, usage,
+  largePrompt = false, shortFirst = false, dense = false, encoded, result = resultOf, usage, name = "read_big",
 } = {}) {
   const { server, runners: [store] } = await stores({ runners: 1 });
   await queue(server, "run-1");
@@ -74,7 +74,7 @@ async function runPi(t, {
   const extra = largePrompt ? (25_000 - 740) * CHARS_PER_TOKEN : 0;
   const system = "Follow the script." + "s".repeat(extra);
   const tool = {
-    name: "read_big", description: "Reads a block of text.",
+    name, description: "Reads a block of text.",
     inputSchema: { type: "object", properties: { n: { type: "number" } } },
     replay: "safe",
     call: async ({ n }) => {
@@ -318,3 +318,19 @@ test("Pi returns both parallel results whole when the provider reports zero inpu
   assert.deepEqual(received.map((text) => text.length), [30_000, 30_000]);
   for (const [n, text] of received.entries()) assert.equal(text, resultOf(n, 30_000));
 });
+
+for (const contextWindow of [36_667, 100_000]) {
+  test(`Pi read at ${contextWindow} tokens keeps whole lines and the next offset`, async (t) => {
+    const file = "x".repeat(63) + "\n";
+    const calls = contextWindow === 100_000 ? 5 : 1;
+    const { received } = await runPi(t, { name: "read", contextWindow, calls, result: () => file.repeat(750) });
+    assert.equal(received.length, calls);
+    for (const text of received) {
+      const note = /\[kept lines 1-(\d+): the rest was cut to fit this model's context window\. Use offset=(\d+) to continue\.\]$/.exec(text);
+      assert.ok(note, text.slice(-160));
+      assert.equal(Number(note[2]), Number(note[1]) + 1);
+      assert.equal(text.slice(0, note.index), file.repeat(Number(note[1])));
+      assert.ok(text.length <= (calls === 1 ? 27_500 : 30_000));
+    }
+  });
+}

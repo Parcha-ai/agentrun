@@ -24,7 +24,7 @@ const tokensOf = (request) => Math.ceil(JSON.stringify(request.body).length / 4)
 async function reading(t, { agents, files, atOnce, mainFiles = 0 }) {
   const root = mkdtempSync(join(tmpdir(), 'agentrun-claude-child-share-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const who = (name, count) => ({ name, queue: Array.from({ length: count }, (_, file) => ({ file, from: 0 })), asked: new Map(), requests: [], summaries: 0, cut: 0, withheld: 0, characters: Array(count).fill(0), turns: [] });
+  const who = (name, count) => ({ name, queue: Array.from({ length: count }, (_, file) => ({ file, offset: 1 })), asked: new Map(), requests: [], summaries: 0, cut: 0, withheld: 0, characters: Array(count).fill(0), turns: [] });
   const all = new Map([['main', who('main', mainFiles)], ...Array.from({ length: agents }, (_, i) => [`CHILD-${i}`, who(`CHILD-${i}`, files)])]);
   let ids = 0;
   const provider = await fakeAnthropic({ usage: (request) => ({ input_tokens: tokensOf(request), output_tokens: 100 }), reply: (request) => {
@@ -40,10 +40,10 @@ async function reading(t, { agents, files, atOnce, mainFiles = 0 }) {
       const text = textOf(block.content);
       handed += text.length;
       before = read.held;
-      const note = /\n\[kept (\d+) of (\d+) characters: [^\n]*read on from character \1 [^\n]*\]$/.exec(text);
+      const note = /\n\[kept lines \d+-\d+: [^\n]*Use offset=(\d+) to continue\.\]$/.exec(text);
       if (text.startsWith('[not shown')) { one.withheld += 1; one.queue.unshift(read); continue; }
-      one.characters[read.file] += note ? Number(note[1]) : text.length;
-      if (note) { one.cut += 1; one.queue.unshift({ file: read.file, from: read.from + Number(note[1]) }); }
+      one.characters[read.file] += note ? note.index + 1 : text.length;
+      if (note) { one.cut += 1; one.queue.unshift({ file: read.file, offset: Number(note[1]) }); }
     }
     if (handed) one.turns.push({ before, handed });
     if (/Respond with TEXT ONLY/.test(JSON.stringify(request.messages.slice(-3)))) {
@@ -55,13 +55,13 @@ async function reading(t, { agents, files, atOnce, mainFiles = 0 }) {
     for (const read of one.queue.splice(0, atOnce)) {
       const id = `toolu_${++ids}`;
       one.asked.set(id, { ...read, held });
-      calls.push({ id, name: 'mcp__hands__read', input: { from: read.from } });
+      calls.push({ id, name: 'mcp__hands__read', input: { offset: read.offset } });
     }
     return calls.length ? { tools: calls } : { text: `${one.name} read all` };
   } });
   t.after(() => provider.close());
-  const file = 'word '.repeat(SIZE / 5);
-  const tool = { name: 'read', description: 'Reads the next file, from a character on.', inputSchema: { type: 'object', properties: { from: { type: 'number' } } }, replay: 'safe', call: async ({ from = 0 }) => ({ text: file.slice(from) }) };
+  const file = ('word '.repeat(12) + 'end\n').repeat(SIZE / 64);
+  const tool = { name: 'read', description: 'Reads the next file, from a line on.', inputSchema: { type: 'object', properties: { offset: { type: 'number' } } }, replay: 'safe', call: async ({ offset = 1 }) => ({ text: file.slice((offset - 1) * 64) }) };
   const store = memorySessionStore();
   const events = [];
   const booked = [];

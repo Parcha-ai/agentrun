@@ -130,3 +130,66 @@ test("the bridge holds a call's result to its budget: the model's window, when t
   const refused = await toolBridge(await driveOf('bridge-tiny'), [bigTool(50_000)], { budget: { contextWindow: 100 } }).call('big', {}, 'c3');
   assert.ok(!refused.text.includes('rrrr') && refused.truncated === true, refused.text);
 });
+
+const lines = Array.from({ length: 750 }, (_, i) => String(i + 1).padEnd(63, '.'));
+const file = lines.join('\n');
+const budget = { contextWindow: 36_667 }; // 27,500 characters
+const fileTool = (name, text) => ({ ...bigTool(0), name, execute: async () => text });
+const lineNote = /\n\[kept lines (\d+)-(\d+): the rest was cut to fit this model's context window\. Use offset=(\d+) to continue\.\]$/;
+
+for (const offset of [undefined, 431]) {
+  test(`read keeps the last complete line within 27,500 characters starting at ${offset ?? 1}`, async () => {
+    const bridge = toolBridge(await driveOf('lines'), [fileTool('read', file)], { budget });
+    const { text, truncated } = await bridge.call('read', offset ? { offset } : {}, 'page');
+    assert.equal(truncated, true);
+    assert.ok(text.length <= 27_500);
+    const start = offset ?? 1;
+    assert.equal(text.slice(428 * 64 - 1), `\n[kept lines ${start}-${start + 427}: the rest was cut to fit this model's context window. Use offset=${start + 428} to continue.]`);
+    assert.equal(text.slice(0, 428 * 64 - 1), lines.slice(0, 428).join('\n'));
+  });
+}
+
+test('following read offsets returns every line exactly once', async () => {
+  const tool = { ...fileTool('read', file), execute: async ({ offset }) => lines.slice(offset - 1).join('\n') };
+  const bridge = toolBridge(await driveOf('pages'), [tool], { budget: SMALL });
+  const seen = [];
+  for (let offset = 1; offset <= lines.length;) {
+    const { text, truncated } = await bridge.call('read', { offset }, String(offset));
+    const note = lineNote.exec(text);
+    assert.equal(Boolean(note), Boolean(truncated));
+    seen.push(...text.slice(0, note?.index).split('\n'));
+    if (!note) break;
+    assert.equal(Number(note[1]), offset);
+    assert.equal(Number(note[2]), seen.length);
+    assert.ok(Number(note[3]) > offset);
+    offset = Number(note[3]);
+  }
+  assert.deepEqual(seen, lines);
+});
+
+for (const [name, whole] of [['read', 'x'.repeat(file.length)], ['bash', file]]) {
+  test(`${name} keeps the character cut for ${name === 'read' ? 'one oversized line' : 'shell output'}`, async () => {
+    const { text } = await toolBridge(await driveOf(name), [fileTool(name, whole)], { budget }).call(name, {}, 'cut');
+    cutOf(text, whole, WINDOW_NOTE);
+    assert.equal(text, boundResult(whole, budget).text);
+  });
+}
+
+test('read replays the recorded first line and preserves legacy character cuts', async () => {
+  const drive = await driveOf('replay');
+  const tools = [fileTool('read', file)];
+  const page = await toolBridge(drive, tools, { budget }).call('read', { offset: 431 }, 'new');
+  assert.ok(lineNote.test(page.text));
+  const replay = toolBridge(drive, tools);
+  assert.deepEqual(await replay.call('read', {}, 'new'), page);
+  const old = boundResult(file, budget).text;
+  await drive.effect('bound:old', { name: 'bound', replay: 'safe', input: null }, async () =>
+    ({ max: 27_500, kept: cutOf(old, file, WINDOW_NOTE), whole: file.length }));
+  assert.equal((await replay.call('read', {}, 'old')).text, old);
+});
+
+test('read at the host limit gives the next line without naming a window', async () => {
+  const { text } = await toolBridge(await driveOf('host'), [fileTool('read', (file + '\n').repeat(3))]).call('read', {}, 'host');
+  assert.ok(text.length <= HOST_RESULT_MAX_CHARS);
+  assert.match(text.slice(-80), /\n\[kept lines 1-1874: the rest was cut\. Use offset=1875 to continue\.\]$/);
+});

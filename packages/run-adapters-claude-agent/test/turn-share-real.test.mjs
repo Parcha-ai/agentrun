@@ -32,7 +32,7 @@ const price = (_model, u) => (u.input * RATES.input + u.output * RATES.output + 
 async function reading(t, { model, files, size, atOnce, fixedTokens = 0, readOn = false, window = WINDOW, capUsd }) {
   const root = mkdtempSync(join(tmpdir(), 'agentrun-claude-turn-share-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const queue = Array.from({ length: files }, (_, i) => ({ file: i + 1, from: 0 }));
+  const queue = Array.from({ length: files }, (_, i) => ({ file: i + 1, offset: 1 }));
   const asked = new Map();
   const seen = { summaries: 0, requests: [], withheld: 0, cut: 0, characters: new Map() };
   let ids = 0;
@@ -44,12 +44,12 @@ async function reading(t, { model, files, size, atOnce, fixedTokens = 0, readOn 
       if (!read) continue;
       asked.delete(block.tool_use_id);
       const text = textOf(block.content);
-      const note = /\n\[kept (\d+) of (\d+) characters: [^\n]*read on from character \1 [^\n]*\]$/.exec(text);
+      const note = /\n\[kept lines \d+-\d+: [^\n]*Use offset=(\d+) to continue\.\]$/.exec(text);
       if (text.startsWith('[not shown')) seen.withheld += 1;
-      else seen.characters.set(read.file, (seen.characters.get(read.file) ?? 0) + (note ? Number(note[1]) : text.length));
+      else seen.characters.set(read.file, (seen.characters.get(read.file) ?? 0) + (note ? note.index + 1 : text.length));
       if (!note) continue;
       seen.cut += 1;
-      if (readOn) queue.unshift({ file: read.file, from: read.from + Number(note[1]) });
+      if (readOn) queue.unshift({ file: read.file, offset: Number(note[1]) });
     }
     // Its words are in one of the last messages: a model's own token count may come after them.
     if (/Respond with TEXT ONLY/.test(JSON.stringify(request.messages.slice(-3)))) {
@@ -60,12 +60,12 @@ async function reading(t, { model, files, size, atOnce, fixedTokens = 0, readOn 
     return { tools: queue.splice(0, atOnce).map((read) => {
       const id = `toolu_${++ids}`;
       asked.set(id, read);
-      return { id, name: 'mcp__hands__read', input: { from: read.from } };
+      return { id, name: 'mcp__hands__read', input: { offset: read.offset } };
     }) };
   } });
   t.after(() => provider.close());
-  const file = 'word '.repeat(size / 5);
-  const tool = { name: 'read', description: 'Reads the next file, from a character on.', inputSchema: { type: 'object', properties: { from: { type: 'number' } } }, replay: 'safe', call: async ({ from = 0 }) => ({ text: file.slice(from) }) };
+  const file = ('word '.repeat(12) + 'end\n').repeat(Math.ceil(size / 64)).slice(0, size);
+  const tool = { name: 'read', description: 'Reads the next file, from a line on.', inputSchema: { type: 'object', properties: { offset: { type: 'number' } } }, replay: 'safe', call: async ({ offset = 1 }) => ({ text: file.slice((offset - 1) * 64) }) };
   const store = memorySessionStore();
   const spec = { key: 'step:share', label: 'share', system: [`Answer briefly.${' rule'.repeat((fixedTokens * 4) / 5)}`], tools: [tool], context: 'fresh', contextWindow: window };
   const writer = await store.open(spec.key);
