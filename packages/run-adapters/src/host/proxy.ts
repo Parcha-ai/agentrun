@@ -30,6 +30,7 @@ import { holderNote, peerCheckable, peerOf, peerOutcome, pinOf, socketInodeNow, 
 import { toolCallsIn, toolCallsInBody, type ChildTurns, type TurnBudget, type TurnSpan } from "../process/turn-budget.js";
 import { capCutOf, capCutTicketOf, capRefusal } from "../process/cap-cuts.js";
 import { type FinishEvent, initialFinish, moveFinish } from "./proxy-finish.js";
+import { askLineOf } from "./ask-again.js";
 
 /** The session proxy's own before-send verdict. Provider headers never pass it through. */
 export const REQUEST_OUTCOME_HEADER = "x-agentrun-request-outcome";
@@ -842,6 +843,9 @@ export function gatewayBudgetSpent(status: number, body: string): boolean {
   }
 }
 
+/** Whether a gateway's words, at `status`, refuse the key for a block on it or its team. */
+const keyBlocked = (status: number, words: string): boolean => status !== 429 && /^(?:authentication error, )?(?:team=\S+|key) is blocked\b/i.test(words);
+
 /** The gateway's own words when its error answer refuses the request's key for a spent budget or a block (LiteLLM's shapes),
  *  before any provider was called; undefined for every other answer: an upstream provider's refusal (LiteLLM passes one on
  *  under its own exception's name), a rate limit, a revoked key. */
@@ -851,15 +855,15 @@ export function gatewayKeyRefusalOf(status: number, body: string): string | unde
   if (words.startsWith("litellm.")) return undefined;
   // Its words are read from their start only: an answer that merely mentions a budget or a block is someone else's.
   const spent = type === "budget_exceeded" || gatewayBudgetSpent(status, body) || /^(?:authentication error, )?budget has been exceeded/i.test(words);
-  const blocked = status !== 429 && /^(?:authentication error, )?(?:team=\S+|key) is blocked\b/i.test(words);
-  return spent || blocked ? words || "Budget has been exceeded" : undefined;
+  return spent || keyBlocked(status, words) ? words || "Budget has been exceeded" : undefined;
 }
 
 export interface ModelProxyHooks {
   /** Given by a host whose run waits, rather than ends, when the gateway refuses the run's own key (gatewayKeyRefusalOf):
    *  told the gateway's words, the key cut from them. The refusal is then final: its client is answered those words and
    *  never asks again. Only the turn's own requests tell it, never a side call's; told nothing (undefined) when an answer to
-   *  one of them completes without an error, as a refusal before that answer no longer stands. */
+   *  one of them completes without an error, as a refusal before that answer no longer stands. On every host a refusal
+   *  while other requests of the run are open waits for them and is asked once more first (ask-again.ts); a block is not. */
   keySpent?(said?: string): void;
   /** Before a paid request leaves; a throw refuses it. What it returns (a ticket) is handed back to this request's
    *  `afterRequest`, since requests may be in flight together. A ticket's `outputTokensMax` limits the request's output
@@ -2463,6 +2467,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   let stopTold: string | undefined;
   const brokenCalls = brokenCallCount();
   const inflight = new Set<AbortController>();
+  /** The run's requests at the gateway, whose refusal of its key waits for the others open there (ask-again.ts). */
+  const atGateway = askLineOf(hooks);
   /** The requests taken and not yet answered to their end, each from its arrival (onInflight). */
   let taking = 0;
   let takingOwn = 0;
@@ -2976,6 +2982,15 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     } finally {
       res.off("close", onLeft);
     }
+    // Behind a request that waits to be asked again: a client that leaves meanwhile is released below, never sent.
+    if (!route.free) {
+      const gone = new AbortController();
+      const onGone = () => gone.abort();
+      res.once("close", onGone);
+      if (res.destroyed) onGone();
+      await atGateway.turn(gone.signal);
+      res.off("close", onGone);
+    }
     /** What its provider was expected to read from its cache as it left (inputTokensCached), when it was admitted while
      *  that cache was warm (inputTokensCachedUntil): a stop whose answer reported no input prices that share of its input
      *  at the cache-read rate, on every run: the same expectation its admission reads. */
@@ -3223,6 +3238,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       if (options.gateway === "litellm") stopCount?.start();
       // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
       const send = () => forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard: downstream.heard, inputRead, answeredError } as RequestInit);
+      if (!route.free) atGateway.sent(controller);
       let upstream = await send();
       downstream.waitProvider();
       /** The host's words where it has no credential in a refused one's place (CredentialUnavailable that endsTurn). */
@@ -3249,6 +3265,31 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           upstream = await send();
           downstream.waitProvider();
           if (upstream.status === 401) await renewedAfter(next, true);
+        }
+      }
+      // The gateway refused the run's key, spent, while others of the run are open: asked once more after them. A client that
+      // leaves during the wait leaves a refused request, booked at nothing.
+      if (!route.free && !upstream.ok && upstream.status < 500) {
+        const { status } = upstream;
+        // A copy is read: the answer itself is taken below as it came, one whose body breaks off too.
+        const words = gatewayKeyRefusalOf(status, await upstream.clone().text().catch(() => ""));
+        if (words !== undefined && !keyBlocked(status, words)) {
+          downstream.holdStall();
+          const again = await atGateway.again(controller, controller.signal);
+          if (controller.signal.aborted) {
+            move({ kind: "headers", reply: { ok: false, status } });
+            throw controller.signal.reason;
+          }
+          if (again) {
+            say(`model proxy (${policy.id}): refused while others of the run were open; asked once more after them`, { status, ...(ownIndex === undefined ? {} : { request: ownIndex }) });
+            tellResponse(status);
+            await upstream.body?.cancel().catch(() => {});
+            move({ kind: "send", at: clock() });
+            downstream.waitProvider();
+            upstream = await send();
+            atGateway.answered(controller);
+          }
+          downstream.waitProvider();
         }
       }
       const turnsOwn = answering && host === undefined && !route.free && asked === model;
@@ -3529,6 +3570,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       downstream.holdStall();
       downstream.stopKeepAlive();
       inflight.delete(controller);
+      atGateway.ended(controller);
       try { watchEnd?.(); } catch {}
     }
     // Every paid request the proxy forwarded is booked exactly once, after the client has its answer (or lost it):
