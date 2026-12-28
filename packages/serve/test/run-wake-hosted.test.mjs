@@ -12,7 +12,7 @@ import { mintSecret } from "../dist/standard-webhooks.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
-import { fakeClock, hookServer, keyOf, made, until } from "./trigger-support.mjs";
+import { armed, fakeClock, hookServer, keyOf, LOOK_MS, made, until } from "./trigger-support.mjs";
 import { killed, processOn } from "./webhook-support.mjs";
 
 const fixture = (name) => new URL(`./fixtures/${name}`, import.meta.url).pathname;
@@ -78,7 +78,8 @@ async function hosted(t, { wakes = true, cap = 1, ...more } = {}) {
      *  without that wait. */
     on: async (ms, n) => {
       await free();
-      await until(() => clock.timer !== null, 10_000, "the timer is armed");
+      // A restart at ms already looked then. Its next timer can be the next periodic look.
+      await armed(clock, ms === clock.now() ? ms + LOOK_MS : ms);
       const end = Date.now() + 300;
       const look = () => {
         clock.to(iso(ms));
@@ -1043,8 +1044,9 @@ async function daily(t, { wakes, tools }) {
   assert.equal(trigger.status, 201, JSON.stringify(trigger.body));
   const ended = [];
   for (const n of [1, 2]) {
-    await until(() => clock.timer !== null, 10_000, "the timer is armed");
-    await until(() => (clock.to(iso(T + MINUTE + (n - 1) * DAY)), runs.length === n), 10_000, `start ${n}`);
+    const at = T + MINUTE + (n - 1) * DAY;
+    await armed(clock, at);
+    await until(() => (clock.to(iso(at)), runs.length === n), 10_000, `start ${n}`);
     const { rows } = await follow(api, runs[n - 1], ["completed"], { deadlineMs: 60_000 });
     // The rows in their order: how far a row's number is from the one before it hangs on how the run's writes fell together.
     ended.push({ run: (await api("GET", `/runs/${runs[n - 1]}`)).body, rows: rows.map(({ seq, ...row }) => row) });

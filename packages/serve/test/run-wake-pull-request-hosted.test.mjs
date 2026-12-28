@@ -9,7 +9,7 @@ import { isMessageRow } from "../dist/timeline/index.js";
 import { branchCode } from "../dist/wake-pull-request.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
-import { fakeClock, hookServer, until } from "./trigger-support.mjs";
+import { armed, fakeClock, hookServer } from "./trigger-support.mjs";
 
 const FAUX_WAKE = new URL("./fixtures/faux-wake.mjs", import.meta.url).pathname;
 const REPO = "acme/widgets", RENAMED = "acme/gadgets", PULL = 12;
@@ -60,8 +60,9 @@ async function hosted(t, claim = json(200, { claimed: true })) {
     messages: () => hook.got.map((one) => one.sent).filter((sent) => sent.kind === "message"),
     read: async (run) => (await api("GET", `/runs/${run}`)).body,
     settle: async () => {
-      await until(() => clock.timer !== null, 30_000, "the timer is armed");
-      clock.to(new Date(clock.now() + 31_000).toISOString());
+      const at = clock.now() + 31_000;
+      await armed(clock, at, 30_000);
+      clock.to(new Date(at).toISOString());
     },
   };
 }
