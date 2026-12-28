@@ -76,6 +76,17 @@ class CleanRedactsShippedShapesTest(TestCase):
                 cleaned = json.loads(clean(serialized, ()))["command"]
                 self.assertEqual(cleaned, f"export X=1{separator}[redacted]{separator}echo done")
 
+    def test_a_token_after_a_terminals_colour_code_is_redacted_in_plain_and_serialized_text(self):
+        token = "hf_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+        for code in ("\x1b[32m", "\x1b[m", "\x1b[1;38;2;255;100;0;48;2;10;20;30m", "\x1b[01;31m\x1b[K"):
+            for before in ("", "Bear" + "er "):
+                text = f"found {code}{before}{token} here"
+                wanted = f"found {code}[redacted] here"
+                self.assertEqual(clean(text, ()), wanted)
+                self.assertEqual(json.loads(clean(json.dumps(text), ())), wanted)
+        for word in ("[32m", "5m", "1K"):
+            self.assertEqual(clean(word + token, ()), word + token)
+
     def test_a_quoted_bearer_token_in_serialized_tool_arguments_leaves_them_json(self):
         header = "X-Upstream: Bear" + "er abcdef0123456789abcdef"
         serialized = json.dumps({"command": f'curl -H "{header}" https://api.example/v1'})

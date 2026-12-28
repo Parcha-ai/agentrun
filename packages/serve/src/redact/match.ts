@@ -61,14 +61,24 @@ const isDigit = (code: number) => code >= 48 && code <= 57;
 
 // ---- Reading.
 
+/** A terminal's colour code (`ESC[1;32m`, and the `ESC[K` grep writes after its own) at a text's end, its ESC as it is or
+ *  as JSON writes it. COLOUR_MAX: the longest read. */
+const COLOUR_CODE = /(?:\u001b|\\u001[bB])\[[\d;]{0,40}[mK]$/;
+const COLOUR_MAX = 48;
+
 /** Whether a word can start at `at`: at the text's start, after a character not of `cls`, or after a JSON escape, which
- *  ends in a letter or digit that is not the text's (`\n`, `\t`, `\u001f`). An escaped character of `cls` (`\u0061`) is that
- *  character. Any number of backslashes counts: JSON inside a JSON string writes a line break with two of them. */
+ *  ends in a letter or digit that is not the text's (`\n`, `\t`, `\u001f`), or after a terminal's colour code, whose last
+ *  letter is not either. An escaped character of `cls` (`\u0061`) is that character. Any number of backslashes counts:
+ *  JSON inside a JSON string writes a line break with two of them. */
 function wordStart(text: string, at: number, cls: Class): boolean {
   scanned.chars += 1;
   if (at === 0 || !cls(text.charCodeAt(at - 1))) return true;
   scanned.chars += 6;
   if (text[at - 2] === "\\") return "nrtbf".includes(text[at - 1]!);
+  if (/[[;\d][mK]$/.test(text.slice(Math.max(0, at - 2), at))) {
+    scanned.chars += COLOUR_MAX;
+    if (COLOUR_CODE.test(text.slice(Math.max(0, at - COLOUR_MAX), at))) return true;
+  }
   const escaped = /^\\u([0-9a-f]{4})$/i.exec(text.slice(Math.max(0, at - 6), at));
   return escaped !== null && !cls(Number.parseInt(escaped[1]!, 16));
 }
