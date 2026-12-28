@@ -70,7 +70,7 @@ function syncedComputer(root, epoch) {
 
 /** A claim of one Modal sandbox, or a Daytona one or desktop with the run's folder synced into it (`synced`), at $0.002 a second, its
  *  clock moved by hand (`pass`). `machine`: the first computer's. */
-async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced = kind === "desktop", capUsd = 100, parks, listed = false, deps = {} } = {}) {
+async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced = kind === "desktop", capUsd = 100, parks, listed = false, deps = {}, before } = {}) {
   const { store, dir, clock } = await storeOn(t);
   await queued(store);
   const held = await store.claim("run-1", "runner", { leaseMs: 3_600_000 });
@@ -92,6 +92,8 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
        *  awaited before a refusal is answered, as a hosted one's read of its vendor is. */
       cut(up = false) { this.up = up; this.socket += 1; for (const end of [...this.live]) end(); } };
     machines.set(id, machine);
+    if (kind === "phone") Object.assign(machine.computer.overrides, { "screen.shot": () => ({ size: 1, data: "", eof: true }) });
+    before?.({ seen, store, pass, machine });
     return machine;
   };
   const provider = {
@@ -770,10 +772,76 @@ const TAP = ["input.touch", { actions: [{ type: "tap", x: 1, y: 1 }] }];
 async function phone(t, more = {}) {
   const one = await claim(t, { kind: "phone", ...more });
   Object.assign(one.machine.computer.overrides, { "input.touch": () => ({ done: 1 }), "screen.shot": () => ({ png: "" }) });
+  one.seen.sent.length = 0;
   /** How long each phone's interval says it lived: a phone's price needs no size, so this is what it is billed by. */
   const lived = async () => Object.fromEntries((await one.store.computerIntervals.forRun("run-1")).map((row) => [row.providerId, row.endedAt === null ? null : row.endedAt - row.startedAt]));
   return { ...one, lived };
 }
+/** The looks a start had at its new phone's screen. */
+const looks = (seen) => seen.sent.filter(([, method, params]) => method === "screen.shot" && params.region !== undefined).length;
+const LOOK = { withinMs: 200, pauseMs: 5 };
+/** A phone's start whose looks answer `shots` in turn (past them, a picture): "cut" ends the connection, "none" is an
+ *  error, "empty" a picture of no bytes, "silent" never answers. */
+async function started(t, shots, { releases = [] } = {}) {
+  let given;
+  const take = (one) => {
+    given = one;
+    one.machine.hold = (method) => {
+      if (method !== "screen.shot") return undefined;
+      const shot = shots.shift();
+      one.pass(2_000);
+      if (shot === "cut") one.machine.cut(true);
+      if (shot === "silent" || shot === "cut") return new Promise(() => {});
+      one.machine.computer.overrides["screen.shot"] = shot === "none" || shot === "denied" ? { result: { ok: false, error: { code: shot === "none" ? "vendor" : "denied", message: "SECRET no mapper" } } } : () => ({ size: shot === "empty" ? 0 : 1, data: "", eof: true });
+      return undefined;
+    };
+    Object.defineProperty(one.machine, "releasing", { get: () => (releases.shift() === "fails" ? err("vendor") : ok()) });
+  };
+  const outcome = await claim(t, { kind: "phone", before: take, deps: { screenLook: LOOK } }).then((one) => ({ one }), (error) => ({ error }));
+  const rows = await given.store.computerIntervals.forRun("run-1");
+  return { ...outcome, ...given, rows, line: given.seen.lines.find((words) => words.includes("phone_no_picture")) };
+}
+
+for (const shots of [["cut", "cut"], ["none", "none"], ["empty", "empty"], ["silent", "cut"]]) {
+  test(`a new phone that shows no screen twice (${shots.join(", ")}) is deleted, was never connected to as its interval says, and its start ends in words with no other phone made`, async (t) => {
+    const { error, seen, rows, line } = await started(t, shots);
+    assert.equal(error?.message, "computer_unavailable: Phone harness could not start a phone computer: the phone could not show its screen, so the run did not use it. Start again for another one");
+    assert.deepEqual([seen.created, seen.released, seen.connects, looks(seen)], [["c1"], ["c1"], 2, 2]);
+    assert.deepEqual(rows.map((row) => [row.providerId, row.connectedAt ?? null, row.endedAt !== null]), [["c1", null, true]]);
+    assert.match(line, /phone_no_picture .*run=run-1 .*seconds=4 .*ended=true/);
+    assert.ok(!seen.lines.concat(seen.notes).join().includes("SECRET"));
+  });
+}
+
+test("a new phone that shows its screen at the second look is an ordinary phone, on the connection that look was made on, and is not looked at again when its connection comes back", async (t) => {
+  const { one, seen, rows, line, machine } = await started(t, ["cut"]);
+  assert.deepEqual([seen.created, seen.released, seen.connects, looks(seen), line], [["c1"], [], 2, 2, undefined]);
+  assert.ok(rows[0].connectedAt > rows[0].startedAt);
+  machine.cut(true);
+  assert.equal((await one.call("screen.shot", {})).ok, true);
+  assert.deepEqual([seen.connects, looks(seen)], [3, 2]);
+  await one.answer.release();
+});
+
+test("a new phone whose screen refuses a picture, for a window that forbids one, is an ordinary phone: what is on it never decides", async (t) => {
+  const { one, seen, rows, line } = await started(t, ["denied"]);
+  assert.deepEqual([seen.created, seen.released, seen.connects, looks(seen), line], [["c1"], [], 1, 1, undefined]);
+  assert.ok(rows[0].connectedAt > rows[0].startedAt);
+  await one.answer.release();
+});
+
+test("a phone with no picture whose delete fails is asked to end again, up to twice more", async (t) => {
+  const twice = await started(t, ["none", "none"], { releases: ["fails", "fails"] });
+  assert.deepEqual([twice.seen.released, twice.rows[0].endedAt !== null], [["c1", "c1", "c1"], true]);
+  assert.match(twice.line, /ended=true/);
+});
+
+test("one whose delete never answers ok is said so on the log, its interval left open for the janitor", async (t) => {
+  const never = await started(t, ["none", "none"], { releases: ["fails", "fails", "fails", "fails", "fails", "fails"] });
+  assert.deepEqual([never.seen.released.length, never.rows[0].endedAt], [3, null]);
+  assert.match(never.line, /ended=false/);
+});
+
 const taps = (seen) => seen.sent.filter(([, method]) => method === "input.touch").length;
 
 test("a phone's connection that dies: a tap on its way is never sent again and may have happened, a screenshot waits and runs once, a tap made meanwhile is not run, and the same phone goes on, charged once", async (t) => {
