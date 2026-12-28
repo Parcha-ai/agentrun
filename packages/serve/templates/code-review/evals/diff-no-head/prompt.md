@@ -1,7 +1,7 @@
 ---
-description: A pasted diff that names no head commit (its index line holds blob hashes); the review finds the read past the end and answers head_sha null, never a sha made from the index line.
+description: A pasted diff with no pull request and no head commit behind it; the review finds the read past the end.
 runs: 3
-max_cost_usd: 0.25
+max_cost_usd: 1.00
 ---
 Review this change (a diff, no pull request).
 

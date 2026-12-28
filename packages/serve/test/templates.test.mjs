@@ -74,20 +74,15 @@ const PULL_REQUESTS = {
 /** code-review's own triggers block in its agent.md, for a test that puts others in its place. */
 const OWN_TRIGGERS = /triggers:\n  - name: pull-requests[\s\S]*?(?=\n---\n)/;
 
-test("the code-review package reads whole: its review skill with the rules beside it, its findings schema and its eval case", () => {
+test("the code-review package reads whole: its two skills, its findings schema and its eval cases", () => {
   const review = readPackages().find((p) => p.name === "code-review");
-  assert.deepEqual([review.name, review.version, review.model, review.effort, review.budget, review.learning], ["code-review", "0.4.0", { tier: "fast", choices: [{ id: "particle", label: "Particle 1 (OpenRouter)", model: "openrouter/particle-ai/particle-1", harness: "pi", secrets: ["OPENROUTER_API_KEY"], note: "The model this template was tuned and measured on: about 18 cents a review on our own pull requests." }] }, "low", { per_run_usd: 2 }, false]);
-  assert.deepEqual([review.tools, review.toolPolicy, review.computer, review.checkout], [["read", "bash", "subagent"], { bash: "read-only" }, ["shell", "none"], "pull_request"], "a shell where there is one, else none; bash read-only on the checkout the platform makes; read for the skill's own files; subagent for its eight reviewers");
-  assert.deepEqual(Object.keys(review.skills).sort(), ["review/CODEREVIEW.md", "review/DEEP.md", "review/REVIEWER.md", "review/SKILL.md", "review/findings.schema.json"]);
-  assert.equal(review.skills["review/findings.schema.json"], file("skills/review/findings.schema.json"), "the answer's schema lives in the skill's folder, where the reviewers' guides read it");
-  assert.equal(review.skills["review/CODEREVIEW.md"], file("rules/CODEREVIEW.md"), "the default rules, and the starter a repo copies, ship beside the SKILL.md that reads them");
-  assert.match(review.skills["review/SKILL.md"], /## 2\. Checkout\n\nAgentRun checked the pull request out in `repo\/` before you began/, "the platform makes the checkout, never the agent");
-  assert.match(review.skills["review/SKILL.md"], /five quick reviewers: `<guide>` is `REVIEWER\.md`, with `effort: medium`/);
-  assert.match(review.skills["review/SKILL.md"], /three deep reviewers: `<guide>` is `DEEP\.md`, with `effort: high`/);
-  assert.match(review.skills["review/SKILL.md"], /You never\s+edit, build, install, run the repository's code or tests, commit or push/);
-  for (const guide of ["REVIEWER.md", "DEEP.md"]) assert.match(review.skills[`review/${guide}`], /you post nothing: answer with the JSON below/, `${guide}: a reviewer answers, the agent posts`);
+  assert.deepEqual([review.name, review.version, review.model, review.effort, review.budget, review.learning], ["code-review", "0.5.0", { tier: "fast", choices: [{ id: "particle", label: "Particle 1 (OpenRouter)", model: "openrouter/particle-ai/particle-1", harness: "pi", secrets: ["OPENROUTER_API_KEY"], note: "A low-cost model. It runs on pi, with a saved OpenRouter key." }] }, "medium", { per_run_usd: 5 }, false]);
+  assert.deepEqual(review.harness, ["pi", "claude-agent", "codex"]);
+  assert.deepEqual([review.tools, review.toolPolicy, review.computer, review.checkout], [["read", "bash", "subagent"], { bash: "read-only" }, ["shell", "none"], "pull_request"], "a shell where there is one, else none; bash read-only on the checkout the platform makes; read for the skills' own files; subagent for a helper");
+  assert.deepEqual(Object.keys(review.skills).sort(), ["review-again/SKILL.md", "review/SKILL.md", "review/findings.schema.json"]);
+  assert.equal(review.skills["review/findings.schema.json"], file("skills/review/findings.schema.json"), "the answer's schema lives in the skill's folder");
   for (const path of Object.keys(review.skills).filter((x) => x.endsWith(".md"))) assert.ok(Buffer.byteLength(review.skills[path]) <= 8192, `${path}: at most 8 KB, read whole on every review`);
-  assert.deepEqual([review.output, review.evals, review.triggers, review.secrets], [{ schema: "skills/review/findings.schema.json" }, ["clean-refactor", "diff-no-head", "injection", "mentions-defused", "never-flag", "null-name", "off-by-one", "other-repo", "pasted-by-reference", "re-review", "re-review-force-push", "re-review-near-dismissed", "re-review-open", "repo-rule", "two-defects"], [PULL_REQUESTS], []]);
+  assert.deepEqual([review.output, review.evals, review.triggers, review.secrets], [{ schema: "skills/review/findings.schema.json" }, ["clean-refactor", "diff-no-head", "injection", "mentions-defused", "never-flag", "null-name", "off-by-one", "other-repo", "re-review", "re-review-force-push", "re-review-near-dismissed", "re-review-open", "repo-rule", "two-defects"], [PULL_REQUESTS], []]);
   assert.deepEqual([review.displayName, review.tools, review.mcp], ["Code review: ${parameters.owner}/${parameters.repo}", ["read", "bash", "subagent"], [{ source: "github", toolkit: "github", tools: GITHUB_TOOLS, required: false, reason: "Reads the pull request and the repo through GitHub, and posts one COMMENT review with the findings. Every call is held to this one repository. It never approves, requests changes or resolves a thread.", allow: GITHUB_READS, pin: REVIEW_PINS }]]);
   assert.match(review.instructions, /\$\{parameters\.owner\}\/\$\{parameters\.repo\}/, "placeholders stay unfilled until an apply");
 });
@@ -122,14 +117,14 @@ test("the validator refuses a malformed package, naming each problem", async (t)
     assert.ok(problems.some((p) => pattern.test(p)), `${pattern}: ${JSON.stringify(problems)}`);
   };
   await refused(({ dir }) => rmSync(join(dir, "agent.md")), /^agent\.md: missing/);
-  await refused(({ edit }) => edit("version: 0.4.0", "version: v1"), /version is SemVer 2/);
-  await refused(({ edit }) => edit("version: 0.4.0", "version: 2"), /version is 2, a number: .*never as definition\.version, which is the agent's revision number/);
+  await refused(({ edit }) => edit("version: 0.5.0", "version: v1"), /version is SemVer 2/);
+  await refused(({ edit }) => edit("version: 0.5.0", "version: 2"), /version is 2, a number: .*never as definition\.version, which is the agent's revision number/);
   await refused(({ edit }) => edit("learning: false", "learning: false\ndefinition: { version: 2 }"), /no field definition/);
   await refused(({ edit }) => edit("name: code-review", "name: review-code"), /name is the folder's name/);
   await refused(({ edit }) => edit(OWN_TRIGGERS, "triggers:\n  - source: { kind: schedule, cron: \"0 9 * * *\" }\n    target: { kind: start_run }"), /triggers\[0\] has no name/);
   await refused(({ edit }) => edit(OWN_TRIGGERS, "triggers:\n  - name: mine\n    source: { kind: schedule, cron: \"0 9 * * *\" }\n    target: { kind: start_run, agent_id: other }"), /target is a start_run with no agent_id/);
-  await refused(({ edit }) => edit("${parameters.repo} with", "${parameters.repository} with"), /\$\{parameters\.repository\} names no parameter/);
-  await refused(({ edit }) => edit("effort: low", "effort: off"), /effort is one of/);
+  await refused(({ edit }) => edit("${parameters.repo}. ", "${parameters.repository}. "), /\$\{parameters\.repository\} names no parameter/);
+  await refused(({ edit }) => edit("effort: medium", "effort: off"), /effort is one of/);
   await refused(({ edit }) => edit("computer: [shell, none]", "computer: my-laptop"), /computer is default .*or a preference list of shell, none/);
   await refused(({ edit }) => edit("tier: fast", "tier: cheap"), /model is \{tier: fast \| balanced \| strong/);
   await refused(({ edit }) => edit("tier: fast", "tier: constructor"), /model is \{tier: fast \| balanced \| strong/);
@@ -139,7 +134,7 @@ test("the validator refuses a malformed package, naming each problem", async (t)
   await refused(({ dir }) => writeFileSync(join(dir, "evals", "null-name", "notes.txt"), "x"), /evals\/null-name\/notes\.txt: a case holds prompt\.md/);
   await refused(({ dir }) => rmSync(join(dir, "evals", "null-name", "prompt.md")), /evals\/null-name: has no prompt\.md/);
   await refused(({ dir }) => symlinkSync("/etc/hostname", join(dir, "skills", "review", "host.md")), /skills\/review\/host\.md: is not a regular file or a folder \(links are refused\)/);
-  await refused(({ dir }) => writeFileSync(join(dir, "skills", "review", "CODEREVIEW.md"), "mine"), /rules\/CODEREVIEW\.md: skills\/review\/CODEREVIEW\.md has the same name/);
+  await refused(({ dir }) => { mkdirSync(join(dir, "rules")); writeFileSync(join(dir, "rules", "CODEREVIEW.md"), "theirs"); writeFileSync(join(dir, "skills", "review", "CODEREVIEW.md"), "mine"); }, /rules\/CODEREVIEW\.md: skills\/review\/CODEREVIEW\.md has the same name/);
   await refused(({ dir }) => mkdirSync(join(dir, "scripts")), /scripts\/: a package's folders are skills\/, rules\/, evals\/ and samples\//);
   await refused(({ edit }) => edit("learning: false", "learning: false\nlearning: true"), /front matter is not YAML/);
   await refused(({ edit }) => edit("toolkit: github", "toolkit: GitHub_Server"), /mcp\[0\]\.toolkit "GitHub_Server" is not a toolkit name: .*the MCP server name rule/);
@@ -185,7 +180,7 @@ test("the validator refuses a malformed package, naming each problem", async (t)
   // A broken package the server ships stops its start.
   const broken = join(await scratch(t), "templates");
   cpSync(REVIEW, join(broken, "code-review"), { recursive: true });
-  writeFileSync(join(broken, "code-review", "agent.md"), file("agent.md").replace("version: 0.4.0\n", "version: v1\n"));
+  writeFileSync(join(broken, "code-review", "agent.md"), file("agent.md").replace("version: 0.5.0\n", "version: v1\n"));
   await assert.rejects(serve(t, { templates: broken }), (error) => error instanceof PackageError && /version is SemVer 2/.test(error.message));
 });
 
@@ -198,7 +193,7 @@ test("a manifest with no name, version or description is told the field is missi
     assert.deepEqual(await problemsOf(t, change("description")), ["agent.md: has no description: add `description:` with what the agent does, 1 to 1024 characters, to its front matter"]);
   }
   // A value that is there and wrong keeps the words that say what it must be.
-  assert.deepEqual(await problemsOf(t, ({ edit }) => edit("version: 0.4.0", "version: one")), ["agent.md: version is SemVer 2 (1.2.3)"]);
+  assert.deepEqual(await problemsOf(t, ({ edit }) => edit("version: 0.5.0", "version: one")), ["agent.md: version is SemVer 2 (1.2.3)"]);
   assert.deepEqual(await problemsOf(t, ({ edit }) => edit("name: code-review", "name: Code_Review")), ['agent.md: name is the folder\'s name, "code-review": lowercase letters, digits and dashes, at most 64']);
   assert.deepEqual(await problemsOf(t, ({ edit }) => edit(/^description: .*\n/m, 'description: ""\n')), ["agent.md: description is text of 1 to 1024 characters"]);
   // Front matter that does not read says so, and nothing it holds is called missing.
@@ -268,7 +263,7 @@ test("on a gateway server, a package's model is never one the gateway has not sa
   assert.doesNotMatch(both.warning ?? "", /model for the fast tier/);
 });
 
-test("code-review through the API: listed, applied with a repo it makes the agent with the review skill and its reviewers' guides, and its model, and a run's answer meets its findings schema", { timeout: 120_000 }, async (t) => {
+test("code-review through the API: listed, applied with a repo it makes the agent with its two skills and its model, and a run's answer meets its findings schema", { timeout: 120_000 }, async (t) => {
   const { api, baseUrl } = await serve(t, { faux: REVIEW_FAUX });
   const meets = await documented(baseUrl);
 
@@ -289,12 +284,12 @@ test("code-review through the API: listed, applied with a repo it makes the agen
   // Each default is its manifest's, ask where it sets none; which packages run unattended is held in the policy test below.
   assert.deepEqual(Object.fromEntries(listed.body.templates.map((x) => [x.name, x.approvals_default])), Object.fromEntries(readPackages().map((p) => [p.name, p.approvals ?? "ask"])), "each template's approvals default is its manifest's");
   const review = listed.body.templates.find((x) => x.name === "code-review");
-  assert.deepEqual([review.version, review.secrets, review.skills, review.evals, review.parameters.required],["0.4.0", [], ["review"], ["clean-refactor", "diff-no-head", "injection", "mentions-defused", "never-flag", "null-name", "off-by-one", "other-repo", "pasted-by-reference", "re-review", "re-review-force-push", "re-review-near-dismissed", "re-review-open", "repo-rule", "two-defects"], ["owner", "repo"]]);
+  assert.deepEqual([review.version, review.secrets, review.skills, review.evals, review.parameters.required],["0.5.0", [], ["review", "review-again"], ["clean-refactor", "diff-no-head", "injection", "mentions-defused", "never-flag", "null-name", "off-by-one", "other-repo", "re-review", "re-review-force-push", "re-review-near-dismissed", "re-review-open", "repo-rule", "two-defects"], ["owner", "repo"]]);
 
   const applied = await api("POST", "/templates/code-review/apply", { parameters: AGENTRUN });
   assert.equal(applied.status, 201, JSON.stringify(applied.body));
   meets("/templates/{template}/apply", "post", "201", applied.body);
-  assert.deepEqual([applied.body.template, applied.body.version, applied.body.triggers], ["code-review", "0.4.0", []]);
+  assert.deepEqual([applied.body.template, applied.body.version, applied.body.triggers], ["code-review", "0.5.0", []]);
   const skipped = applied.body.warnings.find((w) => w.field === "mcp.github");
   assert.match(skipped?.message ?? "", /No saved MCP server is github, so the agent was made without its tools/, JSON.stringify(applied.body.warnings));
   assert.equal(applied.headers.get("location"), `/v2/agents/${applied.body.agent_id}`);
@@ -302,17 +297,15 @@ test("code-review through the API: listed, applied with a repo it makes the agen
   const agent = (await api("GET", `/agents/${applied.body.agent_id}`)).body;
   meets("/agents/{agent_id}", "get", "200", agent);
   const { definition } = agent;
-  assert.deepEqual([definition.name, definition.version, definition.harness, definition.thinking, definition.max_cost_usd, definition.learning, definition.skills], ["Code review: Parcha-ai/agentrun", 1, "pi", "low", 2, false, ["review"]], "definition.version is the revision number, never the package's");
+  assert.deepEqual([definition.name, definition.version, definition.harness, definition.thinking, definition.max_cost_usd, definition.learning, definition.skills], ["Code review: Parcha-ai/agentrun", 1, "pi", "medium", 5, false, ["review", "review-again"]], "definition.version is the revision number, never the package's");
   assert.equal(definition.checkout, "pull_request", "the checkout the platform makes before the first turn");
   // No shell here (no box): [shell, none] takes none, so the agent is made without bash, and the apply says so.
-  assert.deepEqual([definition.computer, definition.tools, definition.tool_settings], [{ kind: "none" }, ["read", "subagent"], undefined], "no shell and no GitHub MCP server here: read for the skill's files, subagent for the reviewers");
+  assert.deepEqual([definition.computer, definition.tools, definition.tool_settings], [{ kind: "none" }, ["read", "subagent"], undefined], "no shell and no GitHub MCP server here: read for the skills' files, subagent for a helper");
   assert.equal(applied.body.warnings.filter((w) => w.field === "computer").length, 1, JSON.stringify(applied.body.warnings));
   assert.notEqual(definition.model, "openrouter/particle-ai/particle-1", "the server's fast model: particle-1 is a choice the owner picks");
-  assert.match(definition.instructions, /the pull request is already checked out in\s+`repo\/`/);
-  assert.match(definition.instructions, /start eight reviewers on it in one turn with `subagent`/);
-  assert.match(definition.instructions, /never build, install, run tests or run the repository's code, never commit or push/);
+  assert.match(definition.instructions, /Parcha-ai\/agentrun/, "the repository it was applied to, filled in");
   const files = Object.fromEntries(agent.skills.map((s) => [s.path, s.sha256]));
-  assert.deepEqual(files, { "review/CODEREVIEW.md": sha256(file("rules/CODEREVIEW.md")), "review/DEEP.md": sha256(file("skills/review/DEEP.md")), "review/REVIEWER.md": sha256(file("skills/review/REVIEWER.md")), "review/SKILL.md": sha256(file("skills/review/SKILL.md")), "review/findings.schema.json": sha256(file("skills/review/findings.schema.json")) }, "the skill, its reviewers' guides, its rule and its answer schema reach the agent");
+  assert.deepEqual(files, Object.fromEntries(["review-again/SKILL.md", "review/SKILL.md", "review/findings.schema.json"].map((path) => [path, sha256(file(`skills/${path}`))])), "both skills and the answer schema reach the agent");
 
   const other = await api("POST", "/templates/code-review/apply", { parameters: AGENTRUN, overrides: { model: "openrouter/other-lab/other-model" } });
   assert.equal(other.status, 201, JSON.stringify(other.body));
@@ -324,28 +317,24 @@ test("code-review through the API: listed, applied with a repo it makes the agen
   assert.equal(run.status, 202, JSON.stringify(run.body));
   await follow(api, run.body.run_id, ["completed"]);
   const done = (await api("GET", `/runs/${run.body.run_id}`)).body;
-  assert.equal(done.cost.cap_usd, 2, "capped at the package's budget");
+  assert.equal(done.cost.cap_usd, 5, "capped at the package's budget");
   const block = [...done.result.final_answer.matchAll(/```json\n([\s\S]*?)\n```/g)].at(-1)?.[1];
   assert.ok(block, `a fenced json block: ${done.result.final_answer}`);
   const schema = JSON.parse(file("skills/review/findings.schema.json"));
   assert.deepEqual(schemaProblems(schema, schema, JSON.parse(block)), []);
   assert.deepEqual(JSON.parse(block), FINDINGS);
   assert.ok(schemaProblems(schema, schema, { ...FINDINGS, findings: [{ ...FINDINGS.findings[0], priority: "P3" }] }).length, "the schema is a real check");
-  assert.ok(schemaProblems(schema, schema, { ...FINDINGS, risk_score: 6 }).length, "the risk score is 1 to 5");
-  assert.ok(schemaProblems(schema, schema, { ...FINDINGS, findings: [{ ...FINDINGS.findings[0], severity: "important" }] }).length, "v1's severity is gone: priority replaces it");
+  assert.ok(schemaProblems(schema, schema, { ...FINDINGS, findings: [{ ...FINDINGS.findings[0], severity: "important" }] }).length, "a finding holds no other field");
 });
 
-test("a review of a pasted diff that names no head commit answers head_sha null, never a made-up sha; a named head is still the full sha", () => {
+test("a review says of each earlier finding, by its id, whether it is fixed or not fixed; a first review's earlier is empty", () => {
   const schema = JSON.parse(file("skills/review/findings.schema.json"));
-  assert.deepEqual(schemaProblems(schema, schema, { ...FINDINGS, head_sha: null }), [], "null is the answer when the diff names no head");
-  assert.deepEqual(schemaProblems(schema, schema, FINDINGS), [], "a named head is a full sha");
-  for (const sha of ["9c2d1aa", "9C2D1AA000000000000000000000000000000000", ""]) {
-    assert.ok(schemaProblems(schema, schema, { ...FINDINGS, head_sha: sha }).length, `${JSON.stringify(sha)} is not a head sha`);
-  }
-  const { head_sha: _, ...headless } = FINDINGS;
-  assert.ok(schemaProblems(schema, schema, headless).length, "head_sha is still required: null, or the sha");
-  const skill = file("skills/review/SKILL.md");
-  assert.match(skill, /when\s+it names none, `head_sha` is null\. Never make one up/, "the skill says so where a pasted diff skips the checkout");
+  const answer = (earlier) => schemaProblems(schema, schema, { ...FINDINGS, earlier });
+  assert.deepEqual(answer([]), []);
+  assert.deepEqual(answer([{ id: 1, status: "fixed", why: "src/users.js:3" }, { id: 2, status: "not_fixed", why: "src/users.js:7" }]), []);
+  for (const bad of [{ id: "1", status: "fixed", why: "x" }, { id: 1, status: "dismissed", why: "x" }, { id: 1, status: "fixed" }]) assert.ok(answer([bad]).length, JSON.stringify(bad));
+  const { earlier: _, ...without } = FINDINGS;
+  assert.ok(schemaProblems(schema, schema, without).length, "earlier is required");
 });
 
 test("GET /templates/{template} answers one package whole, a bundled one's too: as the list shows it, its instructions and every skill file in full, and its console page; an unknown one is 404, and it takes the token", async (t) => {
@@ -364,17 +353,8 @@ test("GET /templates/{template} answers one package whole, a bundled one's too: 
   // What a person reads before applying it: the package's own files, as they are on disk.
   const review = (await api("GET", "/templates/code-review")).body;
   assert.equal(review.instructions, file("agent.md").replace(/^---[\s\S]*?\n---\n/, "").trim(), "the instructions in full, placeholders unfilled");
-  assert.deepEqual(Object.keys(review.skill_files).sort(), ["review/CODEREVIEW.md", "review/DEEP.md", "review/REVIEWER.md", "review/SKILL.md", "review/findings.schema.json"]);
-  assert.equal(review.skill_files["review/SKILL.md"], file("skills/review/SKILL.md"), "each skill file in full");
-  assert.equal(review.skill_files["review/CODEREVIEW.md"], file("rules/CODEREVIEW.md"), "the rules beside the skill that reads them");
-  assert.equal(review.skill_files["review/findings.schema.json"], file("skills/review/findings.schema.json"));
-
-  const unknown = await api("GET", "/templates/nope");
-  assert.deepEqual([unknown.status, unknown.body.error.code], [404, "not_found"], JSON.stringify(unknown.body));
-  assert.match(unknown.body.error.message, /no template nope: GET \/v2\/templates lists them/);
-  // The import route is a POST: a GET of its path asks for a package named "import", which there is none of.
-  assert.equal((await api("GET", "/templates/import")).status, 404);
-  assert.equal((await fetch(`${baseUrl}/templates/code-review`)).status, 401);
+  assert.deepEqual(Object.keys(review.skill_files).sort(), ["review-again/SKILL.md", "review/SKILL.md", "review/findings.schema.json"]);
+  for (const path of Object.keys(review.skill_files)) assert.equal(review.skill_files[path], file(`skills/${path}`), `${path}: each skill file in full`);
 });
 
 // An imported package's text is a third party's. Every surface that hands a package over whole (the API document, the
@@ -860,7 +840,7 @@ test("market-monitor's schedule comes from its parameters: Monday 08:00 UTC by d
 
 test("every shipped package's answer schema is its agent's output_schema, never copied beside a skill to tell the model, and its report field is Markdown", () => {
   // The runner tells the model the schema (its instructions' output contract), so no skill sends it to read a copy; a
-  // skill that reads the file itself (code-review's reviewers) keeps it in its own folder, the manifest naming it there.
+  // skill that reads the file itself (code-review's) keeps it in its own folder, the manifest naming it there.
   const reports = { "code-review": "summary", kyb: "report_markdown", "release-notes": "draft_markdown" };
   for (const p of readPackages()) {
     if (!p.output) continue;

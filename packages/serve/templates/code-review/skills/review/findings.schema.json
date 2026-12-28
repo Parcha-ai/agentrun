@@ -5,46 +5,21 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "head_sha",
     "summary",
-    "risk_score",
-    "risk_reasons",
     "findings",
-    "coverage",
-    "dropped",
-    "resolve"
+    "earlier"
   ],
   "properties": {
-    "head_sha": {
-      "type": ["string", "null"],
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "The full sha of the head commit reviewed; null for a pasted diff that names no head commit."
-    },
     "summary": {
       "type": "string",
-      "contentMediaType": "text/markdown",
       "minLength": 1,
       "maxLength": 2400,
-      "description": "2-4 sentences: what the change does and the verdict"
-    },
-    "risk_score": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 5,
-      "description": "1 = safe to merge, 2 = minor issues, 3 = fix before merge, 4 = real defects likely to hit, 5 = do not merge; Greptile's confidence is 6 - risk_score"
-    },
-    "risk_reasons": {
-      "type": "array",
-      "maxItems": 3,
-      "items": {
-        "type": "string",
-        "minLength": 1,
-        "maxLength": 500
-      }
+      "contentMediaType": "text/markdown",
+      "description": "what the change does and the verdict, in a few sentences"
     },
     "findings": {
       "type": "array",
-      "maxItems": 15,
+      "maxItems": 30,
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -53,8 +28,7 @@
           "title",
           "path",
           "line",
-          "failure",
-          "fingerprint"
+          "failure"
         ],
         "properties": {
           "priority": {
@@ -67,8 +41,7 @@
           "title": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 240,
-            "description": "3-8 words naming the failure"
+            "maxLength": 240
           },
           "path": {
             "type": "string",
@@ -76,153 +49,51 @@
           },
           "line": {
             "type": "integer",
-            "minimum": 1
+            "minimum": 1,
+            "description": "the line in the head's file, inside the change"
           },
           "start_line": {
             "type": "integer",
             "minimum": 1,
-            "description": "first line when the finding spans more than one; <= line"
-          },
-          "existing_code": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 500,
-            "description": "one line copied exactly from the range, for re-anchoring"
+            "description": "the first line, when the finding spans more than one"
           },
           "failure": {
             "type": "string",
             "minLength": 1,
             "maxLength": 3000,
-            "description": "the input or state first, then what goes wrong, with path:line evidence"
-          },
-          "pre_existing": {
-            "type": "boolean",
-            "description": "the change did not write the defect but now triggers or exposes it; listed in the summary, never inline"
-          },
-          "category": {
-            "enum": [
-              "bug",
-              "security",
-              "data-loss",
-              "concurrency",
-              "performance",
-              "test",
-              "docs",
-              "other"
-            ]
-          },
-          "fingerprint": {
-            "type": "string",
-            "minLength": 3,
-            "maxLength": 300,
-            "pattern": "^\\S+$"
-          },
-          "confidence": {
-            "type": "number",
-            "minimum": 0,
-            "maximum": 1,
-            "description": "the probability a maintainer agrees it is a real defect; under 0.5 is not posted"
+            "description": "the input or order of events, what goes wrong and at which line, the fix if it is clear"
           }
         }
       }
     },
-    "coverage": {
-      "type": "array",
-      "maxItems": 200,
-      "description": "one line per changed, non-skipped file: every hunk gets a verdict",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "path",
-          "hunks",
-          "verdict"
-        ],
-        "properties": {
-          "path": {
-            "type": "string",
-            "minLength": 1
-          },
-          "hunks": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 500,
-            "description": "head line ranges, like 40-58,120-131"
-          },
-          "verdict": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 500,
-            "description": "at most 15 words: the premise, then why it holds or which candidate"
-          }
-        }
-      }
-    },
-    "dropped": {
+    "earlier": {
       "type": "array",
       "maxItems": 30,
-      "description": "candidates dropped: by a reviewer as duplicate or never-flag, by the merge as duplicate, limit or unverified",
+      "description": "each finding that was open when this review began",
       "items": {
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "path",
-          "line",
-          "title",
-          "reason"
+          "id",
+          "status",
+          "why"
         ],
         "properties": {
-          "path": {
-            "type": "string",
-            "minLength": 1
-          },
-          "line": {
+          "id": {
             "type": "integer",
-            "minimum": 1
+            "description": "its id in the first message, or its comment's id on GitHub"
           },
-          "title": {
+          "status": {
+            "enum": [
+              "fixed",
+              "not_fixed"
+            ]
+          },
+          "why": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 240
-          },
-          "reason": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 120,
-            "description": "a reviewer: duplicate or never-flag; the merge: duplicate, limit or unverified (other words are kept as given)"
-          },
-          "note": {
-            "type": "string",
-            "maxLength": 500
-          }
-        }
-      }
-    },
-    "resolve": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "pattern": "^\\S+$"
-      }
-    },
-    "skipped": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "path",
-          "reason"
-        ],
-        "properties": {
-          "path": {
-            "type": "string",
-            "minLength": 1
-          },
-          "reason": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 500
+            "maxLength": 600,
+            "description": "the line that settles it"
           }
         }
       }
