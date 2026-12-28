@@ -191,7 +191,7 @@ test("a message taken while files were on is delivered with them, once, by a ser
   // The refusal is not kept under its key: turned on again, the same request is taken, once.
   const third = await serve(t, { data, runner: false });
   // The runner of the server before is still on the store's list, of this build's own version: below the floor until the release that has it.
-  for (const row of await third.store.runners.live(30_000)) await third.store.runners.put({ ...row, version: "0.1.0-beta.1600" });
+  for (const row of await third.store.runners.live(30_000)) await third.store.runners.put({ ...row, version: "0.1.0-beta.1479" });
   const taken = await send(third, "another");
   assert.equal(taken.status, 202, JSON.stringify(taken.body));
   assert.deepEqual((await send(third, "another")).body, taken.body);
@@ -231,7 +231,7 @@ test("Mode 2: a message's files go from the server's uploads disk into the run's
     const early = await api("POST", `/runs/${runId}/messages`, { content: "Read it too soon.", file_ids: [file.file_id] });
     assert.equal(early.status, 503, JSON.stringify(early.body));
     assert.equal(marks(), 0, "kept for no run");
-    await store.runners.live(60_000).then((rows) => Promise.all(rows.map((row) => store.runners.put({ ...row, version: "0.1.0-beta.1600" }))));
+    await store.runners.live(60_000).then((rows) => Promise.all(rows.map((row) => store.runners.put({ ...row, version: "0.1.0-beta.1479" }))));
     // So does one refused because no run of its harness ever fits this host's memory (one of pi's always does).
     assert.equal((await whenFree(() => api("POST", "/agents", agent("message-files-big", { harness: "claude-agent" })))).status, 201);
     const big = (await whenFree(() => api("POST", "/agents/message-files-big/runs", { input: { content: "First question." } }))).body.run_id;

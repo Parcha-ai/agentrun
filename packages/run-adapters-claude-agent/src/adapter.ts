@@ -432,12 +432,12 @@ function claudeTool(tool: HostTool, io: SessionIO, maxImageBytes: number, calls:
 
 const turnsIn = (drive: Drive) => transcriptOf(drive.state()).filter((r) => r.data?.type === "turn");
 
-const stripPrefix = (value: unknown, prefix: string): unknown =>
-  typeof value === "string"
-    ? (value.startsWith(prefix) ? value.slice(prefix.length) : value)
-    : Array.isArray(value) && (value[0] as { type?: unknown; text?: unknown } | undefined)?.type === "text" && typeof value[0].text === "string" && value[0].text.startsWith(prefix)
-      ? [{ ...value[0], text: value[0].text.slice(prefix.length) }, ...value.slice(1)]
-      : value;
+const stripPrefix = (value: unknown, prefix: string): unknown => {
+  const cut = (text: string) => (text.startsWith(prefix) ? text.slice(prefix.length) : text);
+  if (typeof value === "string") return cut(value);
+  // A host's note stands before the words as a block of its own, so the line is not always in the first one.
+  return Array.isArray(value) ? value.map((block) => (block?.type === "text" && typeof block.text === "string" ? { ...block, text: cut(block.text) } : block)) : value;
+};
 
 const withoutDateLine = (line: TranscriptLine, dated: ReadonlyMap<string, string>): TranscriptLine => {
   const prefix = line.type === "user" && typeof line.uuid === "string" ? dated.get(line.uuid) : undefined;
@@ -636,6 +636,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         ...(io.models.cutRequest ? { cut: (text: string) => io.models.cutRequest!(text) } : {}),
         // The host's gate, asked about each host-tool call and each WebSearch before it is written or run.
         ...(io.gate ? { gate: (call: GateCall) => io.gate!(call) } : {}),
+        ...(io.hostNotes ? { hostNotes: io.hostNotes } : {}),
       });
 
       /** The calls of the CLI's own (its WebSearch, ToolSearch) opened on the host's record, by call id. */

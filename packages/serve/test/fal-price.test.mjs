@@ -447,7 +447,7 @@ test("every endpoint fal's catalog lists in a family billed by its settings is d
     ["google/nano-banana-2.1/fast", "google/nano-banana-2.1"],
   ]) {
     for (const input of [{ prompt: "x" }, undefined]) {
-      assert.deepEqual(rateOf(endpoint, "seconds", input), { unknown: `fal bills ${family} by its settings and ${endpoint} has no rate decided here` }, endpoint);
+      assert.deepEqual(rateOf(endpoint, "seconds", input), { unknown: `fal bills ${family} by its settings and ${endpoint} has no rate decided here`, gap: "no_table" }, endpoint);
     }
   }
   // Nano Banana 2.1, Lite and their edits are quoted by their token usage, only in units (fal-google.test.mjs,

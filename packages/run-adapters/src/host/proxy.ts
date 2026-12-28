@@ -145,8 +145,9 @@ export interface ProviderPolicy {
    *  next. `end` is called when the answer is over, however it ended. It only reads; one that throws is reported, `failed` is
    *  called (the answer was not watched to its end) and the answer goes on. A `watch` must not throw after it has told its
    *  sink the answer started (its sink counts open answers, and only `end` closes one): do that last. `conversation`: the
-   *  sub-agent's the answer is given in (`conversationFrom`); absent for the main one's. */
-  watch?(conversation?: string): { chunk(text: string): void; failed?(): void; end?(): void } | undefined;
+   *  sub-agent's the answer is given in (`conversationFrom`); absent for the main one's. `body`: the request answered, as
+   *  its client sent it. */
+  watch?(conversation?: string, body?: Record<string, unknown>): { chunk(text: string): void; failed?(): void; end?(): void } | undefined;
   /** Asked for each answer to a request of the harness's own, with the context `apply` had: what the answer's
    *  events are changed by before anything reads them for the client (`watch`, the relay), or undefined, and the answer
    *  passes as it came. The function is given each event's data and returns what goes in its place, or undefined to leave
@@ -3204,7 +3205,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       let watcher: { chunk(text: string): void; failed?(): void; end?(): void } | undefined;
       try {
         // The host's own side requests are never the harness's to watch.
-        watcher = host === undefined ? policy.watch?.(ofChild ? conversation : undefined) : undefined;
+        watcher = host === undefined ? policy.watch?.(ofChild ? conversation : undefined, sentBody as Record<string, unknown>) : undefined;
         watchEnd = watcher?.end?.bind(watcher);
       } catch (error) {
         say(`model proxy (${policy.id}): the response watcher could not start`, { error: String((error as Error)?.message ?? error).slice(0, 200) });

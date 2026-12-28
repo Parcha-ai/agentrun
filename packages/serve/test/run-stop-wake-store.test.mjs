@@ -10,7 +10,7 @@ import { isFinalRunState } from "../dist/store/run-states.js";
 import { Triggers } from "../dist/triggers.js";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
-import { fakeClock, until } from "./trigger-support.mjs";
+import { armed, fakeClock, until } from "./trigger-support.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 
 const FAUX_WAKE = new URL("./fixtures/faux-wake.mjs", import.meta.url).pathname;
@@ -32,8 +32,9 @@ async function server(t) {
   };
   /** Every wake set so far due, its timer fired. */
   const due = async () => {
-    await until(() => clock.timer !== null, 30_000, "the timer is armed");
-    clock.to(new Date(Math.max(clock.now(), Date.now()) + 75_000).toISOString());
+    const at = Math.max(clock.now(), Date.now()) + 75_000;
+    await armed(clock, at, 30_000);
+    clock.to(new Date(at).toISOString());
   };
   return { api, store, clock, asleep, due, requests: () => notedRequests(file).length };
 }

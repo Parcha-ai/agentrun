@@ -1,11 +1,13 @@
-// A server note (the replaced computer's, the spend cap's wrap-up, the free-model limit's wrap-up) counts as told only
-// once a request carrying it is answered by the model. pi through the runner's adapter loop and the session's model
+// A server note for one request (the spend cap's wrap-up, the free-model limit's wrap-up) counts as told only once a
+// request carrying it is answered by the model. pi through the runner's adapter loop and the session's model
 // proxy, its upstream scripted (Anthropic's for Sonnet 5.5, OpenRouter's for a free model):
 // - the request that carries the note fails (an upstream 429): pi's retry carries it, the run's timeline shows it once,
 //   and no later request carries it;
 // - the request that carries it is admitted, then the runner stops before the answer (a server's stop mid-request): the
 //   note is not told (no row), and the resumed claim's first request carries it, once;
 // - a request that is answered tells it once, as before.
+// The replaced computer's note is one of the conversation's messages instead: over the same three it has one row, from
+// before the first request, and every request carries it once.
 //
 // The desktop is --faux's (faux-computers.ts): nothing is rented. pi's retry runs 1 ms apart here, so the retry goes
 // out as soon as pi has the 429: the note is given back before the client hears the failure.
@@ -172,25 +174,27 @@ const count = (bodies, notes) => bodies.map((body) => (JSON.stringify(body).matc
 // input and a 4,096-token answer at Sonnet 5.5's price is over a third of it); the free limit's, due at once under a
 // limit of 3 requests (FREE_WRAP_UP_MARGIN: 3 left, the first request included).
 const NOTES = [
-  { note: "the replaced computer's note", run: { replaced: true }, notes: COMPUTER_NOTES, row: COMPUTER_ROW },
+  { note: "the replaced computer's note", run: { replaced: true }, notes: COMPUTER_NOTES, row: COMPUTER_ROW, stays: true },
   { note: "the cap's wrap-up", run: { maxCostUsd: 0.1 }, notes: WRAP_UP_NOTES, row: WRAP_UP_ROW, raiseTo: 0.2 },
   { note: "the free limit's wrap-up", run: { on: "free", env: { AGENTRUN_FREE_MODEL_REQUESTS: "3" } }, notes: FREE_NOTES, row: FREE_ROW },
 ];
 
-for (const { note, run, notes, row, raiseTo } of NOTES) {
+for (const { note, run, notes, row, raiseTo, stays = false } of NOTES) {
+  const later = stays ? 1 : 0;
+  const [out, after] = stays ? ["one row from before the request", "every later request carries it once"] : ["no row", "no later request carries it"];
   const rows = (said) => said.filter((summary) => row.test(summary)).length;
 
-  test(`pi, ${note}: the request carrying it gets a 429, pi's retry carries it, one row, and no later request carries it`, { timeout: 120_000 }, async (t) => {
+  test(`pi, ${note}: the request carrying it gets a 429, pi's retry carries it, one row, and ${after}`, { timeout: 120_000 }, async (t) => {
     const theRun = await opened(t, run);
     const bodies = [];
     await theRun.start("runner-a", { fails: 1 }, bodies);
     const said = await theRun.ended();
     assert.equal(bodies.length, 3, "the failed request, its retry (a read), then the answer");
-    assert.deepEqual(count(bodies, notes), [1, 1, 0], "the retry carries the note the failed request gave back; the request after the answer does not");
+    assert.deepEqual(count(bodies, notes), [1, 1, later], `the retry carries it too; ${after}`);
     assert.equal(rows(said), 1, `one row: ${JSON.stringify(said)}`);
   });
 
-  test(`pi, ${note}: the request carrying it is admitted, then the runner stops before its answer: no row, and the resumed claim's first request carries it, once`, { timeout: 120_000 }, async (t) => {
+  test(`pi, ${note}: the request carrying it is admitted, then the runner stops before its answer: ${out}, and the resumed claim's first request carries it, once`, { timeout: 120_000 }, async (t) => {
     const theRun = await opened(t, run);
     const before = [];
     let asked;
@@ -198,10 +202,10 @@ for (const { note, run, notes, row, raiseTo } of NOTES) {
     const first = await theRun.start("runner-a", { hang: true, asked }, before);
     await inFlight;
     // The request is admitted (the proxy sent it upstream) and unanswered: the note is not told yet.
-    assert.equal(rows(await theRun.summaries()), 0, "no row while the request is out");
+    assert.equal(rows(await theRun.summaries()), later, `${out} while the request is out`);
     await first.close();
     assert.deepEqual(count(before, notes), [1], "the first claim's request carried it");
-    assert.equal(rows(await theRun.summaries()), 0, `the stop told nothing: ${JSON.stringify(await theRun.summaries())}`);
+    assert.equal(rows(await theRun.summaries()), later, `the stop told nothing: ${JSON.stringify(await theRun.summaries())}`);
     const resumed = [];
     await theRun.start("runner-b", {}, resumed);
     if (raiseTo !== undefined) {
@@ -213,17 +217,17 @@ for (const { note, run, notes, row, raiseTo } of NOTES) {
       await theRun.leaves("parked");
     }
     const said = await theRun.ended();
-    assert.deepEqual(count(resumed, notes), [1, ...resumed.slice(1).map(() => 0)], "the resume's first request carries it once; no later one");
+    assert.deepEqual(count(resumed, notes), [1, ...resumed.slice(1).map(() => later)], `the resume's first request carries it once; ${after}`);
     assert.equal(rows(said), 1, `one row: ${JSON.stringify(said)}`);
   });
 
-  test(`pi, ${note}: the request carrying it is answered: told once, one row, and no later request carries it`, { timeout: 120_000 }, async (t) => {
+  test(`pi, ${note}: the request carrying it is answered: told once, one row, and ${after}`, { timeout: 120_000 }, async (t) => {
     const theRun = await opened(t, run);
     const bodies = [];
     await theRun.start("runner-a", {}, bodies);
     const said = await theRun.ended();
     assert.equal(bodies.length, 2, "a read, then the answer");
-    assert.deepEqual(count(bodies, notes), [1, 0], "the first request carries it, the next does not");
+    assert.deepEqual(count(bodies, notes), [1, later], `the first request carries it; ${after}`);
     assert.equal(rows(said), 1, `one row: ${JSON.stringify(said)}`);
   });
 }

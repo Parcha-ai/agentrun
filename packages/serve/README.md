@@ -3367,6 +3367,10 @@ accepts both picks and free text. Omitted questions remain unanswered in the age
 keeps the answer fields. A stale answer gets `412 question_not_pending`. An answer grants no tool approval.
 To answer in one message as before, send `content` alone or with `question_asked_at`.
 
+The row of a message that stands after such a list of questions, before the agent goes on, carries the round’s total
+`of` too, whether or not a choice is shown with them, and also when the answer is `content` alone or a trigger’s
+message. A message sent with `answers` always has it.
+
 **Reading an attachment in a workflow.** Add `"tools": ["read"]` to the model node that needs the file.
 Attach it with `file_ids` when starting the run and pass its path in the node's state. For example, the model
 calls `read` with `{"path":"inputs/notes.txt"}`. A grant on another node or the definition alone gives it no access.
@@ -3502,7 +3506,8 @@ is used in its place.
   `AGENT_FAL_ESTIMATE=off` skips this bound. If no quote is available, the job still goes through the usual
   budget check. It holds up to $3 while running and needs at least $0.01 of room under a cap. The gateway can
   still state a charge. With no quoted or reported price, usage shows an unknown cost and the cap counts
-  the hold. On a server using its own key, fal bills the server separately. The runner logs `fal_unpriced`.
+  the hold. On a server using its own key, fal bills the server separately. The runner logs `fal_unpriced`
+  with the model id and why: `no_price_read`, `no_table`, `unit_unknown` or `input_not_countable`.
   Session endpoints and the two OpenRouter
   video routers remain excluded from unpriced submission. A model fal bills by its token usage (its pricing API
   states it in "units" at $1, a dollar of usage known only after the job; Nano Banana 3) is quoted before it is sent

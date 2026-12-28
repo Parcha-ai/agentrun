@@ -1,6 +1,6 @@
 import { batchMembers } from "./runner/paid-receipts.js";
 import type { McpCallResult } from "@parcha/agentrun-kernel";
-import { FAL_UNPRICED_HOLD_USD, FAL_UNPRICED_LEAST_USD, falReplyBody, type FalBatchItem } from "./fal-price.js";
+import { FAL_UNPRICED_HOLD_USD, FAL_UNPRICED_LEAST_USD, falReplyBody, type FalBatchItem, type FalUnpriced } from "./fal-price.js";
 import { GIVEN_BACK, LEFT_OPEN, paidStep, type PaidBooking } from "./paid-calls.js";
 
 type Row = Record<string, unknown>;
@@ -99,7 +99,7 @@ export async function sendFalBatch(options: {
   call: string;
   capped: boolean;
   fee: { holdUsd: number; basis: string };
-  send(args: Row, unknown: number, project: FalProjection): Promise<McpCallResult>;
+  send(args: Row, unpriced: readonly FalUnpriced[], project: FalProjection): Promise<McpCallResult>;
   sent(): boolean;
   book(id: string, item: FalBatchItem, reply?: Row): Promise<void>;
 }): Promise<McpCallResult | { refused: string }> {
@@ -121,7 +121,6 @@ export async function sendFalBatch(options: {
   const held: Held[] = [];
   const replies = new Map<number, Row>();
   try {
-    let unknown = 0;
     for (const [at, share] of shares.entries()) {
       if ("rejected" in share) continue;
       const item = items[at]!;
@@ -129,7 +128,6 @@ export async function sendFalBatch(options: {
         async () => undefined, () => LEFT_OPEN));
       if ("refused" in step) return step;
       if (!step.open) return { refused: "A job could not be reserved. Nothing was sent." };
-      if (item.holdUsd === null || item.estimate) unknown++;
       held.push({ item, id: step.open, request: requests[at]! });
     }
     if (!held.length) return { refused: "No batch item fits the budget. Nothing was sent." };
@@ -137,7 +135,7 @@ export async function sendFalBatch(options: {
     const explicit = new Set(held.map(({ request }) => request.index));
     const collide = held.some(({ request }, i) => request.index === undefined && explicit.has(i));
     if (collide) for (const one of held) one.request = { ...one.request, index: one.item.index };
-    return await options.send({ ...args, requests: held.map((one) => one.request) }, unknown, {
+    return await options.send({ ...args, requests: held.map((one) => one.request) }, held.flatMap(({ item }) => item.unpriced ?? []), {
       reply: (raw) => batchReply(raw, held, items, shares, replies),
       indices: held.map(({ item }) => item.index),
       // Match only the exact rows sharesOf built for omitted jobs, including their original indices.

@@ -1,5 +1,6 @@
 // The conversation so far as a note, for a harness whose new session (or thread) stands in place of one that held it.
 import type { SessionState } from "../kernel/index.js";
+import { HOST_NOTE } from "./host-notes.js";
 import { openTurn, transcriptOf } from "./records.js";
 import { clip } from "./tools.js";
 
@@ -57,9 +58,13 @@ export function contextNote(state: SessionState): string | undefined {
       lines.push({ at, line: `- user: ${clip(submission.text, 2000).replace(/\n/g, "\n  ")}` });
     }
   });
+  const records = transcriptOf(state);
+  // The host's own notes (SessionIO.hostNotes), the open turn's too: a new session has them from nowhere else.
+  for (const { at, data } of records)
+    if (data?.type === "message" && data.role === "user" && data.synthetic === HOST_NOTE) lines.push({ at, line: `- ${data.text.replace(/\n/g, "\n  ")}` });
   // The last answer told, until its turn's end is read.
   let answer: { line: string } | undefined;
-  for (const record of transcriptOf(state)) {
+  for (const record of records) {
     if (since !== undefined && record.at > since) continue;
     const entry = record.data;
     if (entry?.type === "turn") {

@@ -64,7 +64,7 @@ export function dialed(first, { firsts, refuse } = {}) {
 
 /** The server: the agent `harness` on that harness, the run run-7, and its attach, whose run answers each message with a
  *  turn. */
-export async function standIn(t, harness) {
+export async function standIn(t, harness, { onCreate } = {}) {
   const seen = { creates: [], upgrades: [], cancels: 0, reads: 0, messages: [], status: "running" };
   const server = createServer(async (req, res) => {
     let body = "";
@@ -73,8 +73,14 @@ export async function standIn(t, harness) {
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
     if (req.method === "GET" && req.url === `/v2/agents/${harness}`) return json(200, { agent_id: harness, definition: { harness, model: "agent-model/m-1" }, home_etag: '"r"' });
     if (req.method === "GET" && req.url === "/v2/agents/coder") return json(200, { agent_id: "coder", definition: { harness: "codex" }, home_etag: '"r"' });
-    if (req.method === "POST" && req.url === `/v2/agents/${harness}/runs`) return seen.creates.push(JSON.parse(body)), json(201, { run_id: "run-7", status: "queued" });
+    if (req.method === "POST" && req.url === `/v2/agents/${harness}/runs`) {
+      const entry = JSON.parse(body);
+      seen.creates.push(entry);
+      if (onCreate) return onCreate(entry, { req, res, json, seen });
+      return json(201, { run_id: "run-7", status: "queued" });
+    }
     if (req.method === "GET" && req.url === "/v2/runs/run-7") return (seen.reads += 1), json(200, seen.old > 0 ? (seen.old--, { run_id: "run-7", status: "running" }) : { run_id: "run-7", status: seen.status, refused_messages: seen.refused });
+    if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) return json(200, { rows: [], has_more: false, next_after: 0 });
     if (req.method === "POST" && req.url === "/v2/runs/run-7/cancel") return (seen.cancels += 1), json(202, { already_terminal: false });
     res.writeHead(404).end();
   });
