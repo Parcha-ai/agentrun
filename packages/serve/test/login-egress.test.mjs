@@ -225,15 +225,23 @@ test("the real jail holds each login's network here", { skip: !real && "AGENTRUN
   for (const provider of ["claude", "chatgpt"]) assert.equal(await loginEgressProblem({ AGENTRUN_LOGIN_EGRESS: "required", AGENTRUN_SCRIPT_JAIL_PATH: real }, undefined, provider), undefined, provider);
 });
 
-/** Codex's app-servers on this machine whose config is under `folder`, each with the command line of its parent. */
+/** Codex's app-servers on this machine whose config is under `folder`, each as the command lines from it up to the first
+ *  that is no copy of it. A child Codex has just forked is one until it starts its own program. */
 function appServers(folder) {
-  const read = (path) => { try { return readFileSync(path, "utf8"); } catch { return ""; } };
+  const read = (pid, file) => { try { return readFileSync(`/proc/${pid}/${file}`, "utf8"); } catch { return ""; } };
+  const line = (pid) => read(pid, "cmdline");
+  const isServer = (pid, argv) => argv[0] !== real && argv.includes("app-server") && read(pid, "environ").includes(folder);
+  const parentOf = (pid) => { const stat = read(pid, "stat"); return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]; };
   return readdirSync("/proc").filter((name) => /^\d+$/.test(name)).flatMap((pid) => {
-    const argv = read(`/proc/${pid}/cmdline`).split("\0");
-    if (!argv.includes("app-server") || !read(`/proc/${pid}/environ`).includes(folder)) return [];
-    const stat = read(`/proc/${pid}/stat`);
-    return [{ argv, parent: read(`/proc/${stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]}/cmdline`).split("\0") }];
-  }).filter(({ argv }) => argv[0] !== real);
+    const own = line(pid); // Read once: a forked child may start its own program at any moment.
+    if (!isServer(pid, own.split("\0"))) return [];
+    const chain = [own];
+    for (let up = parentOf(pid); up; up = parentOf(up)) {
+      chain.push(line(up));
+      if (chain.at(-1) !== own || !isServer(up, own.split("\0"))) return [chain.map((one) => one.split("\0"))];
+    }
+    return []; // It ended while it was read.
+  });
 }
 
 const noHeldCodex = (!real && "AGENTRUN_SCRIPT_JAIL_PATH names no jail") || (!findCodex() && "no pinned Codex here");
@@ -251,8 +259,9 @@ test("a run on its host's ChatGPT login and its follow-up complete under AGENTRU
   assert.deepEqual(openai.tokens(), ["a", "a"]);
   assert.match(JSON.stringify(openai.requests[1].body.input), /Do the task\./);
   assert.ok(seen.length > 0, "positive control: Codex was seen");
-  for (const { parent } of seen) {
-    assert.deepEqual(parent.slice(0, 3), [real, "pane", "--network-only"]);
+  for (const chain of seen) {
+    const parent = chain.at(-1);
+    assert.deepEqual(parent.slice(0, 3), [real, "pane", "--network-only"], JSON.stringify(chain));
     assert.equal(parent.filter((flag) => flag === "--connect").length, 1);
   }
 });
