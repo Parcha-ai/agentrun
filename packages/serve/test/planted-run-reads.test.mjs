@@ -41,6 +41,7 @@ const RUN_READS = {
   getRunGraph: (run) => [`/runs/${run.id}/graph`],
   getRunTrace: (run) => [`/runs/${run.id}/trace`],
   listRunRecordings: (run) => [`/runs/${run.id}/recordings`],
+  getRunChanges: (run) => [`/runs/${run.id}/changes`],
   // A pane run's session-file pieces (rollouts.ts), cut by the run's one cut; a run that is no pane answers 404.
   listRunRollouts: (run) => [`/runs/${run.id}/rollouts`],
   getRunUsage: (run) => [`/runs/${run.id}/usage`],
@@ -89,6 +90,7 @@ const NOTHING_TO_FIND = {
     parked: [200, "its one call's preview leaves out a URL's query, where its words are"],
   },
   listRunRecordings: { all: [200, "no run here recorded its screen; a path's cut is run-recordings-read's"] },
+  getRunChanges: { all: [200, "no run here changes a file; run-changes.test.mjs reads one that does"] },
   listRunRollouts: { all: [404, "no run here is a pane run"] },
   getRunUsage: { all: [200, "its lines hold meters and amounts, none of the run's words"] },
   getLiveRunUsage: { all: [404, "no run here negotiated live usage; its own test above reads one that did"] },
@@ -454,6 +456,7 @@ test("no planted secret in a run's words shows on any run read route: a run hand
           sources.push({ where: `GET ${one} (${res.status})`, text: res.text });
           // A withheld run's trace is refused, as its graph is: none of its spans is served.
           if (/withheld|Withheld/.test(kind) && operation === "getRunTrace") assert.equal(res.status, 403, `${one}: a withheld run's trace is refused`);
+          if (/withheld|Withheld/.test(kind) && operation === "getRunChanges") assert.equal(res.status, 403, `${one}: a withheld run's changes are refused`);
           // Its usage too: its lines name what its record names (a model, a charger), read through the same cut.
           if (/withheld|Withheld/.test(kind) && operation === "getRunUsage") assert.equal(res.status, 403, `${one}: a withheld run's usage is refused`);
           // A withheld run's graph is refused (403), or it has none (404, an agentic run's): never served.

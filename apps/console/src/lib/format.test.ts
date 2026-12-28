@@ -108,7 +108,30 @@ describe("a cost that is an upper bound", () => {
     expect(costOfCap(bound, 1)).toBe("at most $0.25 est. of $1.00");
     expect(chargeWords({ usd: 0.25, upper_bound: true }, { ended: true })).toBe("at most $0.25");
   });
+  it.each([
+    [0.2349, "$0.24"],
+    [0.00123, "$0.0013"],
+    [0.00004, "$0.0001"],
+    [0.00996, "$0.01"],
+    [1.230000000001, "$1.24"],
+    [1234.560000000001, "$1234.57"],
+  ])("rounds %s up, so the figure is never below the bound", (usd, said) => {
+    expect(cost({ ...bound, usd })).toBe(`at most ${said} est.`);
+    expect(costOfCap({ ...bound, usd }, 1)).toBe(`at most ${said} est. of $1.00`);
+    expect(chargeWords({ usd, upper_bound: true })).toBe(`at most ${said}`);
+  });
+  it.each([
+    [0.25, "$0.25"],
+    [0.07, "$0.07"],
+    [0.29, "$0.29"],
+    [1.1, "$1.10"],
+    [0.1 + 0.2, "$0.30"],
+  ])("a guard: %s already fits its places and stays", (usd, said) => {
+    expect(chargeWords({ usd, upper_bound: true })).toBe(`at most ${said}`);
+    expect(chargeWords({ usd })).toBe(said);
+  });
   it("a guard: a cost the server does not mark reads as before", () => {
+    expect(chargeWords({ usd: 0.2349 })).toBe("$0.23");
     expect(cost({ ...bound, upper_bound: undefined })).toBe("$0.25 est.");
     expect(chargeWords({ usd: 0.25 })).toBe("$0.25");
   });

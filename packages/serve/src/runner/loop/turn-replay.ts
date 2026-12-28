@@ -1,5 +1,5 @@
 import { type MessageOrigin, originOf } from "../../timeline/index.js";
-import { KINDS } from "../journal-kinds.js";
+import { KINDS, type TurnRecordData } from "../journal-kinds.js";
 
 type Row = { readonly kind?: string; readonly data?: unknown };
 
@@ -53,4 +53,14 @@ export const continued = (entries: readonly Row[]): boolean => {
 export const continueRan = (entries: readonly Row[]): boolean => {
   const at = continueAt(entries);
   return continued(entries) || (at >= 0 && entries.slice(at + 1).some((entry) => entry.kind === KINDS.turnEnd));
+};
+
+/** How the newest turn on a CLI run's record ended, for a claim that finds the run with no end of its own: as the claim
+ *  that ran it had it. Undefined where the record does not say: no turn ended since the newest one opened, the run's end
+ *  or a pause (`paused`) came after it, or the host stopped it (`stop`: the refusal's words are not on the record). */
+export const recordedTurnEnd = (entries: readonly Row[], paused: (entry: Row) => boolean): Pick<TurnRecordData, "status" | "error" | "keySpent" | "usageStale"> | undefined => {
+  const last = entries.findLast((entry) => entry.kind === KINDS.turnStart || entry.kind === KINDS.turnEnd || entry.kind === KINDS.end || paused(entry));
+  if (last?.kind !== KINDS.turnEnd) return undefined;
+  const { status, error, keySpent, usageStale, stop } = last.data as TurnRecordData;
+  return stop ? undefined : { status, ...(error === undefined ? {} : { error }), ...(keySpent ? { keySpent } : {}), ...(usageStale ? { usageStale } : {}) };
 };

@@ -71,9 +71,10 @@ function inTurn<T>(store: Store, runId: string, calls: boolean, read: () => Prom
 
 /** Run `runId`'s Timeline rows as served: cut by its one cut set, its decision rows among them, its error rows in the
  *  run's error's words; none for a run withheld. `calls`: each call's arguments whole and its output whole to
- *  CALL_RESULT_CHARS too (TimelineOptions.calls), through the same cut, for a reader that grades the run. */
-export function servedTimelineRows(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls = false, bookings?: (read: TimelineBookings) => void): Promise<TimelineEvent[]> {
-  return inTurn(store, runId, calls, () => timelineRowsNow(deps, store, runId, context, calls, bookings));
+ *  CALL_RESULT_CHARS too (TimelineOptions.calls), through the same cut, for a reader that grades the run; `"inputs"`, the
+ *  arguments alone. */
+export function servedTimelineRows(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls: boolean | "inputs" = false, bookings?: (read: TimelineBookings) => void): Promise<TimelineEvent[]> {
+  return inTurn(store, runId, calls !== false, () => timelineRowsNow(deps, store, runId, context, calls, bookings));
 }
 
 /** A row that is a message to the run: a person's, or a trigger's (its row is a phase). */
@@ -166,7 +167,7 @@ function afterChoices(rows: readonly TimelineEvent[]): { marked: Map<TimelineEve
 const choicesOf = (uses: readonly TimelineEvent[]): number | undefined =>
   uses.some((use) => use.questions?.length) ? uses.reduce((sum, use) => sum + (use.questions?.length || 1), 0) : undefined;
 
-async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls: boolean, bookings?: (read: TimelineBookings) => void): Promise<TimelineEvent[]> {
+async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls: boolean | "inputs", bookings?: (read: TimelineBookings) => void): Promise<TimelineEvent[]> {
   // The run's rows, its decisions, its learning end and the triggers' names, all read in one snapshot of the store (one
   // moment, whatever the run's runner writes meanwhile): a row from before an answer never sits beside one from after it.
   // The snapshot makes the reads alone (timelineReadsAhead) and commits; the rows render after it, over the reads it kept
@@ -206,7 +207,7 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
       // A call's arguments, or a web call's output, split across two strings are withheld whole in every read, with calls
       // or without (TimelineOptions.holds).
       const costWords = deps.costWords !== false;
-      const options = { redact, holds, webHolds, held, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), ...(calls ? { calls: wholeCalls } : {}) };
+      const options = { redact, holds, webHolds, held, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), ...(calls ? { calls: calls === "inputs" ? { ...wholeCalls, noOutput: true as const } : wholeCalls } : {}) };
       const timeline = await wholeAnswers(snapshot, runId, context, await runTimeline(snapshot, runId, context, options), options, wholeAnswerFor(values), since);
       // A run whose booked spend passed its cap says so, by how much, after its usage row (run-view.ts withOverCap, as main's
       // served Timeline did): at the cap as it stands (a raise taken counts, capNowOf).

@@ -65,7 +65,7 @@ describe("each model", { concurrency: 4 }, () => {
       for (const at of summarisedAt) assert.ok(at > window * 0.55 && at < window - 16_384, `${at} tokens of ${window}`);
       assert.ok(Math.max(...sizes) < window, `${Math.max(...sizes)} tokens sent on ${window}`);
       assert.equal(withheld, 0);
-      assert.deepEqual(notices, []);
+      assert.deepEqual(notices, ["Summarized older context", "Summarized older context"], "one step of the run for each summary, and no other word");
       assert.deepEqual(logged.filter((line) => /could not summarise|: refused .*v1\/messages/.test(line)), [], "no request of the CLI was refused on the way");
     });
   }

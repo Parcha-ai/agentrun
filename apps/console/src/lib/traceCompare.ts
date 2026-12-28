@@ -4,7 +4,7 @@
 // never 0, and no difference is said of it. Nor of a figure that is not exact: a sum over the part of a run its trace
 // holds, or a ceiling.
 import { runEnded, soFar } from "./format";
-import { byModel, byTool, cacheShare, duration, inputTokens, percent, spanMs, traceTotals, usd } from "./trace";
+import { byModel, byTool, cacheShare, duration, inputTokens, percent, spanMs, traceTotals, usd, usdAtMost } from "./trace";
 import type { Run, RunTrace } from "./v2";
 
 /** The address's query key for the runs compared, and how many one page compares. */
@@ -90,7 +90,7 @@ export function compareFigures(sides: readonly Side[]): FigureRow[] {
       const known = soFar(cost);
       if (known) return { value: known.so_far_usd, words: `at least ${usd(known.so_far_usd)}`, exact: false };
       const value = typeof cost?.usd === "number" ? cost.usd : null;
-      return { value, words: value === null ? "–" : `${cost?.upper_bound ? "at most " : ""}${usd(value)}`, exact: value !== null && cost?.upper_bound !== true };
+      return { value, words: value === null ? "–" : cost?.upper_bound ? usdAtMost(value) : usd(value), exact: value !== null && cost?.upper_bound !== true };
     }), usd),
     row("Time", sum(duration, (i) => totals[i]!.time.wall, (i) => untimed[i]!.model + untimed[i]!.tool > 0), duration),
     // A harness whose record keeps no model request has no time of one to say: unknown, never none.
