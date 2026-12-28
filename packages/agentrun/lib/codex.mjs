@@ -20,7 +20,6 @@
 // no --agent, the command runs AGENTRUN_CODEX_AGENT, else the codex agent made for the caller, one each member of the
 // workspace (a teammate's plain start never lands on it, though they can name it as any agent), made once (pane.mjs ownAgent).
 import { spawn, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { constants as osConstants, homedir } from "node:os";
@@ -427,20 +426,21 @@ export function waitsFor(answer) {
 
 const UNSURE = "Not confirmed: no answer came, and the run may have it. Look before you send it again.";
 
-/** Hands a message typed in the TUI to a run with no session (`takes`, waitsFor's): why it was not taken, or undefined.
- *  One whose answer is lost is sent again under the same key, here and when it is typed again, so the run has it once. */
-export function messagePost({ cli, target, io, runId }) {
-  let last;
-  return async (content, { at }) => {
-    if (last?.content !== content || last.at !== at) last = { content, at, key: randomUUID() };
-    const send = () => call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(at ? { question_asked_at: at } : {}) }, { headers: { "idempotency-key": last.key }, signal: AbortSignal.timeout(POST_MS) }).catch(() => ({}));
+/** Whether a refusal says as little as no answer does of whether the message is written: a fault of the server's, or the
+ *  first send under its key still at work. */
+const unsaid = (refused) => refused.status >= 500 || refused.status === 408 || refused.code === "idempotency_in_progress";
+
+/** Hands a message typed in the TUI to a run with no session (codex-gap.mjs `post`; `takes`, waitsFor's). While no answer
+ *  says whether the run has it, it is sent again under the same key, so the run has it once. */
+export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS }) {
+  return async (content, { at }, key) => {
+    const send = () => call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(at ? { question_asked_at: at } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.timeout(POST_MS) }).catch(() => ({}));
     for (let n = 1; ; n++) {
       const { answer, refused } = await send();
-      if (answer) return void (last = undefined);
-      // A fault of the server's says as little of whether the message is written as no answer does.
-      if (refused && refused.status < 500) return `Not sent: ${printable(refused.message).slice(0, 300)}`;
-      if (n === POSTS) return UNSURE;
-      await sleep(POST_AGAIN_MS);
+      if (answer) return undefined;
+      if (refused && !unsaid(refused)) return { words: `Not sent: ${printable(refused.message).slice(0, 300)}` };
+      if (n === POSTS) return { words: UNSURE, unsure: true };
+      await sleep(againMs);
     }
   };
 }

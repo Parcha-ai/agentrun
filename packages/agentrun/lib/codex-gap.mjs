@@ -166,7 +166,8 @@ function pass(to, from, bytes) {
 /** The gaps of one TUI. `dialSession(signal)`: one dial of the run's session, `"up"`, `"away"` (dial again), `"over"`
  *  (the run ended or the attach is refused; the caller closes the TUI), or what the run waits for (dial again):
  *  `{ words, takes }`, its words for the TUI and, when the next message typed is what it waits for, `takes`, handed to
- *  `post(text, takes)`, which resolves to why the run did not take it, or undefined. `over(code, reason)`: whether a close
+ *  `post(text, takes, key)`, which resolves to undefined, or to why the run did not take it: `{ words, unsure }`, `unsure`
+ *  when it may have. `over(code, reason)`: whether a close
  *  the server sent is one the TUI is to be given (a refusal, a pause). `atEnd(code, reason)`: at a close for the run's end,
  *  a promise of whether the run goes on from a next message (false: the caller closes the TUI); undefined at any other.
  *  `holds()`: whether a TUI with its conversation is here to be told of it. `waits()`: the
@@ -179,6 +180,8 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ra
   let away = false;
   // What the run was last found waiting for, said once.
   let waits;
+  // The message the run may have, and its key: typed again before the session is back, it goes under the same one.
+  let sent;
   const sayers = new Set();
   const holders = new Set();
   const link = (local, remote) => {
@@ -223,7 +226,7 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ra
         if (found === "up") await posting;
         if (stop.signal.aborted) return;
         // Codex's own reconnect takes it from here, at once.
-        if (found === "up") return void ((waits = undefined), local.destroy());
+        if (found === "up") return void ((waits = sent = undefined), local.destroy());
         if (found === "away") sayAway();
         else if (found.words !== waits?.words && !posting) {
           note("Started", found.words);
@@ -239,9 +242,11 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ra
       if (!waits?.takes || posting) return refuse(id, -32600, waits && !posting ? `Not sent: ${waits.words}` : NOT_SENT);
       if (text === undefined || !text.trim()) return refuse(id, -32600, WORDS_ONLY);
       const { takes } = waits;
-      posting = post(text, takes).catch(() => NOT_SENT).then((why) => {
+      if (sent?.text !== text || sent.at !== takes.at) sent = { text, at: takes.at, key: randomUUID() };
+      posting = post(text, takes, sent.key).then((why) => {
         posting = undefined;
-        if (why !== undefined) return refuse(id, -32600, why);
+        if (!why?.unsure) sent = undefined;
+        if (why) return refuse(id, -32600, why.words);
         waits = undefined;
         n = 0;
         for (const message of taken({ id, method, params })) tell(message);
