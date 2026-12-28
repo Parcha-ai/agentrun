@@ -83,8 +83,8 @@ for (const [args, expected, helpArgs] of [
   [["runs", "message", "r1", "--content", "- first point"], 'agentrun runs message: --content needs a value. One that begins with a dash is written --content="-...".'],
   [["runs", "wait", "--time=5"], "agentrun runs wait has no flag --time. Did you mean --timeout? agentrun runs wait --help lists its flags."],
   [["api", "--he"], "agentrun api has no flag --he. agentrun api --help lists its flags."],
-  ...["claude", "codex", "pi", "grok", "muse"].map((name) => [
-    [name, "hello", ...(name === "codex" ? ["--codex", "missing-program", "--", "resume"] : [])],
+  ...["claude", "pi", "grok", "muse"].map((name) => [
+    [name, "hello"],
     `agentrun ${name}: unexpected "hello". For a first message, use --task "...".`,
   ]),
   [["runs", "get", "one", "two"], 'agentrun runs get RUN_ID takes 1 argument, given 2. Unexpected: "two".', ["runs", "get"]],

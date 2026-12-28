@@ -1241,15 +1241,13 @@ async function local(entry, argv, env, io) {
   if (values.help) return io.stdout.write(`${helpOf(entry, entry.help)}\n`), 0;
   const args = positionals.slice(entry.command.length);
   const count = entry.pathParams.length;
-  // Only words after the option terminator are passed through to the TUI (codex -- ARGS).
-  const end = entry.restArgs ? argv.indexOf("--") : -1;
-  const forwarded = end < 0 ? 0 : argv.length - end - 1;
-  const own = forwarded ? args.slice(0, -forwarded) : args;
-  if (own.length !== count && !(entry.argsOptional && own.length === 0)) {
-    if (["claude", "codex", "pi", "grok", "muse"].includes(entry.command[0])) {
-      throw usageError(`${usageOf(entry)}: unexpected ${quotedWords(own)}. For a first message, use --task "...".`);
+  // An entry whose arguments a flag can stand in for (`harness install --recipe FILE`) takes none too; its run checks.
+  // An entry that passes its arguments to a program of its own (`codex resume`, `codex -- ARGS`) takes any number.
+  if (!entry.restArgs && args.length !== count && !(entry.argsOptional && args.length === 0)) {
+    if (["claude", "pi", "grok", "muse"].includes(entry.command[0])) {
+      throw usageError(`${usageOf(entry)}: unexpected ${quotedWords(args)}. For a first message, use --task "...".`);
     }
-    throw argumentError(entry, own, helpOf(entry, entry.help));
+    throw argumentError(entry, args, helpOf(entry, entry.help));
   }
   // startAndWait, keyedStart and uploaded are `runs start` (with --wait or not) and --attach's upload, for a command that
   // starts runs of its own (team run): the same paths, never a copy of them, their words naming that command (`from`).
