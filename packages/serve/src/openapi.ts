@@ -95,6 +95,7 @@ import { HOOK_BODY_MS } from "./push-handler.js";
 import { CATCHUP_WINDOW_S, CONVERSATION_KEPT_MS, CONVERSATIONS_KEPT, DUE_KEPT, MAX_ACTIVE_RUNS, SEEN_KEPT, FAILURES_TO_PAUSE, FIRING_STATUSES, HISTORY_KEPT, MAX_EVERY_S, RELEASE_REASONS, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS } from "./triggers.js";
 import { BODY_FIELDS, MEDIA_REQUIRED } from "./body-fields.js";
 import { DEFINITION_FIELDS, EXTERNAL_NAME, MODEL_REF, RUN_ID_AHEAD_MS } from "./validate.js";
+import { CHECKS_HANDED, HANDED_KEY_MAX } from "./wake-pull-request.js";
 import { UUIDV7 } from "./ids.js";
 import { CATEGORIES, COMPUTER_ENTRIES, GRADER_TYPES, MODEL_TIERS, NOT_GRANTED } from "./templates.js";
 import { MARKETPLACE_ENV, MARKETPLACE_LIMITS, MARKETPLACE_RETRY_MS, MARKETPLACE_TTL_MS, MARKETPLACE_URL } from "./marketplace.js";
@@ -1975,11 +1976,14 @@ const TRIGGER_RUN_KEYS = "on a server started with AGENTRUN_RUN_KEYS=1, a target
 /** idlepause/1: on Run and on RunSummary alike (idle-pause.ts). */
 const IDLE_PAUSED: Json = { type: "boolean", enum: [true], description: "`true` while the run is paused with nothing to do: no runner holds it (`claim` null), it reads `working`/`idle`, and a message wakes it (`expect_mode` `steer` is taken). Absent otherwise. A host that ends a run no runner holds must read `idle_paused` first.", "x-agentrun-serve": "idlepause/1" };
 /** runwake/1: on Run and on RunSummary alike (run-wake-view.ts). */
+const WATCHED_PULL: Json = closed({ repository: { type: "string", pattern: "^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$", description: "owner/name" }, number: { type: "integer", minimum: 1 } });
 const RUN_WAKE: Json = {
-  ...closed({
+  ...closedWith({
     trigger_id: { type: "string", description: "The wake: a trigger the run set on itself. DELETE /triggers/{trigger_id} takes it away, and the run can't set it again until a person writes to it." },
     why: { type: "string", description: "The run's own reason, cut of every secret as its other words are." },
     at: { type: ["string", "null"], format: "date-time", description: "When it comes; null for one that waits on an event." },
+  }, {
+    pull_requests: { type: "array", minItems: 1, items: WATCHED_PULL, description: "Every pull request the run's live wakes wait for, as the run named it, also while the next wake is one set for a time. Absent when it waits for none.", "x-agentrun-serve": "runwake/2" },
   }),
   description: "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
   "x-agentrun-serve": "runwake/1",
@@ -3662,6 +3666,28 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         ...errors(401, 404, 409, 412, 422, 429, 500),
       },
       "x-agentrun-serve": "cappause/1",
+    },
+  },
+  "/runs/{run_id}/pull-request-events": {
+    post: {
+      operationId: "handPullRequestEvent", tags: ["runs"], summary: "The launch hook's host hands over what happened to a pull request a run waits for",
+      description: "On a server with a launch hook, a run of a workspace that sets a wake on a pull request (its `wake` tool) has it claimed by the hook's host: the server POSTs `{\"kind\": \"pull_request\", \"event_id\", \"run_id\", \"agent_id\", \"labels\", \"workspace\", \"repository\", \"number\", \"branch_code\"}`, signed as its firings are, and waits 10 s at most. The host answers 200 `{\"claimed\": true}`, the same for the same run asking again, or `{\"unavailable\": \"<code>\"}` (`branch_name`, `not_open`, `not_ours`, `fork`, `no_access`, `taken`, `try_later`); any other answer sets no wake. `branch_code` is what the name of the pull request's branch has to hold.\n\nWhat happens to it then comes here, each event cut down to the fields below, GitHub's own; a body with any other is refused. The host judges who may wake the run: nothing here asks again. A review and failed checks are gathered for 30 seconds and told in the run's next turn, as names and links; a new commit (`synchronize`) wakes nobody and takes back the checks of an older one not told yet; `closed` is the last thing the wake brings. Taken only from a server token that names no person.",
+      parameters: [ref("parameters/RunId")],
+      requestBody: { required: true, content: { "application/json": { schema: closed({
+        key: { type: "string", minLength: 1, maxLength: HANDED_KEY_MAX, pattern: "^[!-~]+$", description: "Names the event, the same each time it is sent: a wake takes a key once." },
+        pull_request: { ...WATCHED_PULL, description: "As the run named it when it was claimed, also once the repository is renamed." },
+        event: { type: "string", enum: ["pull_request_review", "check_runs", "pull_request"], description: "`check_runs` is every failed check of one commit, together." },
+        body: closedWith({
+          action: { type: "string", enum: ["submitted", "completed", "closed", "synchronize"], description: "`submitted` for a review, `completed` for checks, `closed` or `synchronize` for the pull request." },
+          repository: closed({ full_name: { type: "string", description: "Its name now: links are taken only under it." } }),
+          pull_request: closedWith({ number: { type: "integer", minimum: 1 } }, { html_url: { type: "string" }, merged: { type: "boolean" }, head: closed({ sha: { type: "string", pattern: "^[0-9a-f]{40}$" } }) }),
+        }, {
+          review: closedWith({ state: { type: "string", description: "`approved`, `changes_requested` or `commented`." }, user: closedWith({ login: { type: "string" } }, { type: { type: "string" } }) }, { html_url: { type: "string" } }),
+          check_runs: { type: "array", minItems: 1, maxItems: CHECKS_HANDED, items: closedWith({ name: { type: "string" }, conclusion: { type: "string", enum: ["failure", "timed_out", "startup_failure", "action_required"] } }, { html_url: { type: "string" } }) },
+        }),
+      }) } } },
+      responses: { "200": json(closed({ taken: { type: "boolean", description: "True: kept for the run's wake, or kept before under this key. False: the run has no live wake for this pull request now, or the event is no news." } }), "Read; the same event need not be sent again."), ...errors(401, 403, 404, 422, 429, 500) },
+      "x-agentrun-serve": "runwake/2",
     },
   },
   "/runs/{run_id}/pause": {
@@ -5527,15 +5553,42 @@ const RUN_FIELDS: Record<string, Json> = {
     "x-agentrun-serve": "stoppedfor/1",
   },
 };
+const ANSWERS = {
+  type: "array", minItems: 1, "x-agentrun-serve": "choices/1",
+  description: "Answers by zero-based place in pending.questions. Send with question_asked_at in place of content, without said. An omitted or blank answer leaves that place unanswered.",
+  items: closedWith({ question: { type: "integer", minimum: 0 } }, {
+    picked: { type: "array", uniqueItems: true, items: { type: "string" }, description: "Exact labels from the question, at most one unless multiSelect." },
+    text: { type: "string", description: "Your own answer, alongside picks only when multiSelect is true." },
+    note: { type: "string", description: "A note about your picks." },
+  }),
+};
+
+const QUESTIONS = {
+  type: "array", minItems: 1, "x-agentrun-serve": "choices/1",
+  description: "When pending.questions is present, the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
+  items: closedWith({ question: { type: "string", maxLength: 2000 }, multiSelect: { type: "boolean" } }, {
+    header: { type: "string", maxLength: 60 },
+    options: { type: "array", minItems: 2, maxItems: 4, items: closedWith({ label: { type: "string", maxLength: 120 } }, {
+      description: { type: "string", maxLength: 1000 }, preview: { type: "string", maxLength: 8000 },
+      left_out: { type: "array", items: { enum: ["description", "preview"] } },
+    }) },
+  }),
+};
+
 /** What a run waits on, one field for every kind, told apart by `kind`: a question it asked a person, or a tool call
  *  that waits for approval. */
-const PENDING: Json = {
+const pendingSchema = (listed: boolean): Json => ({
   oneOf: [
     {
       type: "object", additionalProperties: false, required: ["kind", "question", "asked_at"],
       properties: {
         kind: { const: "question" },
-        question: { type: "string", description: "What it asked, at most 2000 characters." },
+        question: { type: "string", description: "What it asked, including the offered labels." },
+        questions: QUESTIONS,
+        ...(listed ? {
+          first_question: { type: "string", maxLength: 2000, description: "The first open question without numbering or choice labels." },
+          question_count: { type: "integer", minimum: 1, description: "On lists when questions are omitted. Read the run for all questions." },
+        } : {}),
         asked_at: { type: "string", format: "date-time" },
         expires_at: { type: "string", format: "date-time", description: "When the question expires unanswered, where the backend sets it a deadline (the hosted API does). Absent where none is set, as on this server.", "x-agentrun-serve": "questionexpires/1" },
       },
@@ -5632,7 +5685,7 @@ const PENDING: Json = {
   ],
   description: "What the run waits on, told apart by kind; null when it waits on nothing. A run read from its stored row alone has ended, so null.",
   "x-agentrun-serve": "pending/1",
-};
+});
 /** This server's own properties on the contract's objects, outside the contract, by where they go (a schema of
  *  components.schemas, then property names down to the object that takes them). Each is marked x-agentrun-serve with
  *  the addition that made it: `harness/1` and `place/1` are ones a later contract version would take on; `model/1` and
@@ -5753,6 +5806,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     max_cost_usd: { type: "number", description: "The run's whole-run cap in USD after the message, when the message sent `max_cost_usd`; absent otherwise.", "x-agentrun-serve": "lowercap/1" },
   },
   MessageCreate: {
+    answers: ANSWERS,
     max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "The cap of the turn the message opens, for the whole run, written with the message and in force before that turn's first request. Today only a lower one is accepted. Only on a message to a run that is input_required, idle, with `pending.kind` stopped or model_key_spent (409 `not_continuable` otherwise, or when the run moved on meanwhile). 422, nothing written, the message included: not below the run's cap (raise it with PATCH), below what it spent, a spend that is not final yet (a bound, an unknown or unpriced cost, a call still held), a run started with `limits` or with no cap. From then on every PATCH of the run's cap sends `after_message_id`.", "x-agentrun-serve": "lowercap/1" },
     after_message_id: { type: ["string", "null"], description: "What the sender last read as the run's `after_message_id`: a run that has taken a message since is 409 `raise_superseded`, nothing written, so a message written for one stop never applies to a later one. Null: no message yet. Absent: not checked. A repeat of an accepted message (the same Idempotency-Key and body) is answered as the first time.", "x-agentrun-serve": "lowercap/1" },
     // messagequestion/1: a message that is the answer to one question, or nothing.
@@ -6118,7 +6172,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     computer: RUN_COMPUTER,
     learning: LEARNING,
     review: REVIEW,
-    pending: PENDING,
+    pending: pendingSchema(false),
     imported_from: {
       type: ["object", "null"],
       additionalProperties: false,
@@ -6158,7 +6212,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     error: { oneOf: [{ $ref: "#/components/schemas/RunError" }, { type: "null" }], description: "Set when `failed`, as the run's own.", "x-agentrun-serve": "serve/1" },
     learning: LEARNING_SHORT,
     review: REVIEW,
-    pending: PENDING,
+    pending: pendingSchema(true),
     imported_from: {
       type: ["object", "null"],
       additionalProperties: false,
@@ -6236,6 +6290,10 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   TimelineRow: {
+    answers: ANSWERS,
+    questions: QUESTIONS,
+    first: { type: "integer", minimum: 0, description: "Index of this waiting row's first question in the wait.", "x-agentrun-serve": "choices/1" },
+    of: { type: "integer", minimum: 1, description: "Total questions in this wait.", "x-agentrun-serve": "choices/1" },
     sandbox: {
       ...sandboxSchema,
       description: "A runner phase. Computer requested and selected network modes come from launch and spec. Only a provider read-back supplies enforced. A tool gate decision can refuse a retry whose earlier dispatch is unknown. An observation cannot prove a denial or non-dispatch. Reports are sampled per claim.",
@@ -7142,6 +7200,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   fields.push("Capabilities.budgets.pane_ceiling");
   // rates/1: a run's rates, inside its budgets (RUN_LIMITS, on RunCreate and Cost), and the capability that says so.
   fields.push("Capabilities.budgets.rates", "Cost.limits.rates", "RunCreate.limits.rates");
+  // runwake/2: the pull requests a sleeping run waits for, inside its next wake (RUN_WAKE).
+  fields.push("Run.wake.pull_requests", "RunSummary.wake.pull_requests");
   // email/1: the email read tools' scope, inside an agent's own tool settings (AGENT_TOOL_SETTINGS).
   fields.push(...SCOPED_TOOLS.map((name) => `DefinitionInput.tool_settings.${name}.scope`));
   // agentjev/1: an agent's own Jev off on its web tools, inside its tool settings (AGENT_TOOL_SETTINGS).
@@ -7395,6 +7455,11 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   changed.push("POST /runs/{run_id}/stop");
   // messagequestion/1: a message sent as the answer to one question (MessageCreate.question_asked_at) is 412 once that
   // question is not the one the run waits on.
+  const message = schemas.MessageCreate!;
+  delete message.required;
+  message.if = { required: ["answers"] };
+  message.then = { required: ["question_asked_at"], not: { anyOf: [{ required: ["content"] }, { required: ["said"] }] }, properties: { expect_mode: { const: "answer" } } };
+  message.else = { required: ["content"] };
   const sendMessage = (doc.paths["/runs/{run_id}/messages"] as Json).post as Json & { responses: Record<string, Json> };
   sendMessage.responses = { ...sendMessage.responses, ...errors(412) };
   sendMessage.description = `${String(sendMessage.description ?? "").trimEnd()}\nHere a hosted server (\`features.messages.durable_after_message\`) keeps a message's \`Idempotency-Key\` for seven days, not \`limits.idempotency_ttl_s\`: the same key and body answers the first message, and another body is \`409 idempotency_mismatch\`.\n`.trimStart();

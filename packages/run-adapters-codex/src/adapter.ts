@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, TURN_UNANSWERED, withdrawnSince, type HostSkill } from "@parcha/agentrun-kernel";
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
-import { pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
+import { holdsSubmission, pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, transcriptOf, TurnBudget } from "@parcha/agentrun-kernel/process";
 import { codexOffered, codexToolSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked, NESTED_CALL } from "./scripts.js";
@@ -714,6 +714,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           if (!turn) return own();
           void turn.then(own, own);
         },
+        holds: (id) => holdsSubmission(drive.state(), id),
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
           // Another stop, while the drive opens again, stops this turn too.

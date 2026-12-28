@@ -84,7 +84,7 @@ const until = async (done, what, ms = 60_000) => {
 };
 
 /** Each step's fields as `name=value`, every one a label, a count or an ordinal: never a path, a name or a key. */
-const FIELD = /^(vendor=[a-z0-9-]+|count=\d+|mode=[a-z0-9_]+|from=[a-z_]+|epoch=\d+|kept=1|lazy=1|pages=\d+|entries=\d+|ordinal=\d+|caller=(setup|attach_to|following|attached_in|hands|remake)|why=[a-z]+(\.[a-z]+)*|listed=\d+|put=\d+|coalesced=[01]|failed=1|bytes=\d+|files=\d+)$/;
+const FIELD = /^(vendor=[a-z0-9-]+|count=\d+|mode=[a-z0-9_]+|from=[a-z_]+|epoch=\d+|kept=1|lazy=1|pages=\d+|entries=\d+|ordinal=\d+|caller=(setup|attach_to|following|attached_in|hands|remake)|why=[a-z]+(\.[a-z]+)*|listed=\d+|put=\d+|coalesced=[01]|failed=1|bytes=\d+|files=\d+|largest=\d+|disk_ms=\d+|computer_ms=\d+)$/;
 
 /** The computerd calls a sync is asked by (mount-archil.ts syncingClient): one that may change the folder, or a read that
  *  saw its process end; `claim`, the claim's own (its release's final one). */
@@ -224,6 +224,13 @@ test("a Mode 2 run on a synced sandbox in a process of its own: its first bash c
   assert.ok(Number(stored.entries) >= FILES.length + 1, `the entries it listed, the three files and the folder above one among them: ${stored.entries}`);
   assert.deepEqual(one("computer.provider_attach").fields, { ordinal: "1", caller: "setup" }, "the claim's first read of its machine, by the sandbox's set-up");
   assert.deepEqual(one("computer.hop").fields, {}, "the hop says its length alone");
+  // What the folder's push moved and what it waited for: numbers alone beside the provider's label.
+  const { vendor, ...pushed } = one("computer.folder").fields;
+  assert.deepEqual(Object.keys(pushed), ["files", "bytes", "largest", "disk_ms", "computer_ms"], `beside ${vendor}`);
+  assert.ok(Object.values(pushed).every((value) => /^\d+$/.test(value)), JSON.stringify(pushed));
+  // The three files and the run's own message (inputs/message.md), no directory among them.
+  const sizes = [...FILES, "inputs/message.md"].map((name) => disk.files.get(`${runKey(AGENT, RUN)}/${name}`).length);
+  assert.deepEqual([pushed.files, pushed.bytes, pushed.largest], [sizes.length, sizes.reduce((sum, size) => sum + size, 0), Math.max(...sizes)].map(String));
   // The syncs inside the call: each after the scratch folder (set up unsynced) and before its beforeResult point.
   const at = (step) => marks.findIndex((mark) => mark.step === step);
   const syncs = marks.slice(at("computer.scratch"), at("loop.tool.before_result")).filter((mark) => mark.step === "computer.sync");

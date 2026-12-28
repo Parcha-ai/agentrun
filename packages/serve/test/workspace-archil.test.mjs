@@ -256,6 +256,41 @@ test("archil: the exec's status is its LAST marker line, and a timeout the progr
   assert.deepEqual([quick.timedOut, quick.code], [false, 124], "no timeout before the deadline: the exit code stands");
 });
 
+test("archil: a command that ran but whose writes the disk did not commit is no success: it fails in plain words, runs once, and Archil's words go to the log", async () => {
+  const lines = [];
+  const key = "made-up-value-0123456789-abcdefghij";
+  const { disk, workspace } = fresh({ tell: { runId: "run-1", log: (line) => lines.push(line), secrets: [key] } });
+  const exec = disk.exec.bind(disk);
+  let calls = 0;
+  let exitCode = 1;
+  // The key lies across the 300th character, where the log line's words are shortened.
+  const said = "archil: command output may not have been durably committed ".padEnd(285, ".") + key;
+  disk.exec = async (request) => (calls++, { ...(await exec(request)), exitCode, stderr: said });
+  for (exitCode of [1, -1]) {
+    await assert.rejects(workspace.exec(["bash", "-c", "echo work > kept.txt"], { env: ENV, timeoutMs: 10_000 }), (error) => {
+      assert.equal(error.code, "UNAVAILABLE");
+      assert.equal(error.message, "the command ran, but the disk did not confirm that what it wrote was saved. Check its files before running it again.");
+      return true;
+    });
+  }
+  assert.equal(calls, 2, "neither was run again");
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /^run run-1 exec: other: exit 1 after the line ended: archil: command output may not have been durably committed/);
+  for (const line of lines) assert.ok(!line.includes(key.slice(0, 10)), "no part of a key is in the log line");
+  // An answer without the line's own word: its text is in the error, and no part of a key is.
+  for (const answer of [{ stdout: "", stderr: said }, { stdout: said, stderr: "" }]) {
+    disk.exec = async () => ({ exitCode: 1, ...answer });
+    await assert.rejects(workspace.exec(["true"], { env: ENV, timeoutMs: 10_000 }), (error) => {
+      assert.match(error.message, /does not hold its line's \(exit 1\): archil: command output/);
+      assert.ok(!error.message.includes(key.slice(0, 10)), "no part of a key is in the error");
+      return true;
+    });
+  }
+  // The program's own exit code is never the call's: it stays a result.
+  disk.exec = async (request) => { const answer = await exec(request); assert.equal(answer.exitCode, 0); return answer; };
+  assert.equal((await workspace.exec(["bash", "-c", "exit 3"], { env: ENV, timeoutMs: 10_000 })).code, 3);
+});
+
 test("archil: sweep() queues behind execs and before later ones, removes empty folders, and takes what a failed cleanup left", async () => {
   const reports = [];
   const { disk, workspace } = fresh({ onCleanupFailed: (message) => reports.push(message) });

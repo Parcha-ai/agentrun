@@ -1,9 +1,10 @@
 import { when } from "./format";
+import { repoHref } from "./suggestions";
 import type { Run } from "./v2";
 
 /** What a completed run sleeps for (the run's `wake`): the trigger it set on itself, why in its own words, and the time
- *  it wakes, null while it waits for its pull request. */
-export type Wake = { trigger_id: string; why: string; at: string | null };
+ *  it wakes, null while it waits for its pull request. `pull_requests`: those it waits for, beside a time too. */
+export type Wake = { trigger_id: string; why: string; at: string | null; pull_requests?: { repository: string; number: number }[] };
 
 /** A wake that ended without waking its run (the run's `wake_missed`): when it was due, and why in the server's words, or
  *  as the bare code of the host that refused it. */
@@ -26,6 +27,21 @@ export const missedWords = ({ at, reason }: MissedWake) => `Its wake at ${when(a
 export const wakeOf = (run: Pick<Run, "status"> & { review?: unknown; wake?: Wake | null }): Wake | null =>
   run.status === "completed" && !run.review ? run.wake ?? null : null;
 
-/** Until when it sleeps, and why. A time that has come (an event sets its own) says that the run wakes now. */
-export const sleepWords = ({ at, why }: Wake) =>
-  `${at === null ? "Until its pull request changes" : Date.parse(at) <= Date.now() ? "Waking now" : `Until ${when(at)}`}: ${why}`;
+/** How long past its time a wake still reads as waking now. */
+const OVERDUE_MS = 120_000;
+
+type SleepPart = string | { label: string; href: string };
+
+/** Until when it sleeps, and why, with each pull request it waits for as a link. A time that has come (an event sets its
+ *  own) says that the run wakes now, and once it is overdue, when it was due. */
+export function sleepParts({ at, why, pull_requests: pulls = [] }: Wake): SleepPart[] {
+  const late = at === null ? -1 : Date.now() - Date.parse(at);
+  if (at !== null && late >= 0) return [`${late <= OVERDUE_MS ? "Waking now" : `Was due ${when(at)}, not woken yet`}: ${why}`];
+  const until = at === null ? "Until " : `Until ${when(at)}`;
+  if (pulls.length === 0) return [`${until}${at === null ? "its pull request changes" : ""}: ${why}`];
+  const named = pulls.flatMap(({ repository, number }, i): SleepPart[] => [...(i > 0 ? [" or "] : []), { label: `PR #${number} of ${repository}`, href: `${repoHref(repository)}/pull/${number}` }]);
+  return [at === null ? until : `${until}, or until `, ...named, ` changes: ${why}`];
+}
+
+/** `sleepParts` as plain text. */
+export const sleepWords = (wake: Wake) => sleepParts(wake).map((part) => (typeof part === "string" ? part : part.label)).join("");

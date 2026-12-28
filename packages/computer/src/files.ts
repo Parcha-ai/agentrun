@@ -90,12 +90,6 @@ export async function pushTar(
 				throw error;
 			},
 		);
-	// A source that stalls must not hold the push open past an abort: each piece races the signal.
-	let onAbort = () => {};
-	const stopped = new Promise<typeof STOPPED>((resolve) => {
-		onAbort = () => resolve(STOPPED);
-		signal?.addEventListener("abort", onAbort, { once: true });
-	});
 	try {
 		if (signal?.aborted) return fail("aborted", `the push into ${dir} was aborted`);
 		const begun = await client.call("tar.push.begin", { path: dir });
@@ -112,7 +106,7 @@ export async function pushTar(
 		};
 		try {
 			for (;;) {
-				const step = signal ? await Promise.race([next(), stopped]) : await next();
+				const step = signal ? await orStopped(next(), signal) : await next();
 				if (step === STOPPED) return abandon(client, id, fail("aborted", `the push into ${dir} was aborted`));
 				if (step.done) break;
 				const piece = step.value;
@@ -137,9 +131,19 @@ export async function pushTar(
 		if (signal?.aborted) return abandon(client, id, fail("aborted", `the push into ${dir} was aborted`));
 		return client.call("tar.push.end", { id }, options);
 	} finally {
-		signal?.removeEventListener("abort", onAbort);
 		if (open) letGo(iterator);
 	}
+}
+
+/** `piece`, or STOPPED once `signal` aborts: a source that stalls must not hold a push open past an abort. Each piece
+ *  waits on its own: a race of every piece against one promise for the whole push would keep them all until its end. */
+function orStopped<T>(piece: Promise<T>, signal: AbortSignal): Promise<T | typeof STOPPED> {
+	return new Promise((resolve, reject) => {
+		const onAbort = () => resolve(STOPPED);
+		if (signal.aborted) onAbort();
+		else signal.addEventListener("abort", onAbort, { once: true });
+		piece.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+	});
 }
 
 /** Calls a source's return() once, without waiting on it (a stalled source may never answer); its errors are dropped. */

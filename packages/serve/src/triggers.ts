@@ -48,6 +48,7 @@ import { MAX_EVERY_S } from "./trigger-schedule.js";
 import { shownReason } from "./run-wake-view.js";
 import type { RunCut } from "./run-cut.js";
 import { earlierFirings, hostKeptUntil, WAKE_AT_HOST, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_UNDELIVERED } from "./run-wakes-host.js";
+import { type HandedEvent, handedNews, newsTold, samePull, type WatchedPull } from "./wake-pull-request.js";
 import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, wakeToldWith } from "./run-wakes.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { GivenSecret } from "./trigger-signatures.js";
@@ -522,6 +523,8 @@ export class Triggers {
   /** Each run's wakes, told one message after another on this server (another server's wait on the run's turn in the
    *  store): the time between two is read, and the message written, with no other wake of the run in between. */
   private readonly waking = new Map<string, Promise<void>>();
+  /** The due firings another server had in hand when this one looked, by key: when this one looks again, at the soonest. */
+  private readonly elsewhere = new Map<string, number>();
   /** The due firings that wait for a place among those this server drives (DRIVEN_AT_ONCE), oldest first, by key: the
    *  trigger of each. */
   private readonly line = new Map<string, string>();
@@ -888,6 +891,16 @@ export class Triggers {
       const reaches = read?.state === "open" ? read.row!.runId : null;
       return { created: recorded.created, firing: talk ? { ...view, conversation: talk.key, run_id: view.run_id ?? reaches } : view, ...(settled ? { settled } : {}) };
     }
+  }
+
+  /** What the launch hook's host hands over of a pull request that run `runId` waits for: fired as the run's own wake is,
+   *  once for its key. False when the run has no live wake for it, or it is no news. */
+  async handedPull(agentId: string, runId: string, event: HandedEvent): Promise<boolean> {
+    const news = handedNews(event);
+    const row = news && (await this.store.triggers.list(agentId)).find((one) => one.enabled && wakeOf(one.target) && (one.target as { run_id?: unknown }).run_id === runId && samePull((one.source as { pull_request?: WatchedPull }).pull_request, event.pull));
+    if (!row || this.clock.now() >= lastOf(wakeOf(row.target)!)) return false;
+    await this.receive(row.id, event.key, ...newsTold(news));
+    return true;
   }
 
   /** receive, for a wake that waits for a pull request (wake-pull-request.ts): kept due for WAKE_SETTLE_MS, told with what
@@ -1552,7 +1565,7 @@ export class Triggers {
     try {
       const drive = (taken = await this.take(triggerId, key, "drive"));
       // Another server has it: that one's until it settles it, or goes down (the timer comes back to a firing still due).
-      if (drive.others.some((other) => other.key === key)) return;
+      if (drive.others.some((other) => other.key === key)) return void this.elsewhere.set(key, this.clock.now() + BACKOFF_MS[0]);
       const firing = await this.store.triggers.firing(triggerId, key);
       if (!firing || firing.status !== "due") return;
       // Its run already started (the store has its key) is its run, whatever runs now.
@@ -1617,7 +1630,11 @@ export class Triggers {
         let found = false;
         try {
           const now = await this.store.triggers.firing(triggerId, key);
-          if (!now || now.status !== "due" || this.starting.has(key) || room.others.some((other) => other.key === key)) return { gone: true as const };
+          if (!now || now.status !== "due" || this.starting.has(key)) return { gone: true as const };
+          if (room.others.some((other) => other.key === key)) {
+            this.elsewhere.set(key, this.clock.now() + BACKOFF_MS[0]);
+            return { gone: true as const };
+          }
           const busy = await this.busy(trigger, now, room.others);
           if (busy) return busy;
           found = true;
@@ -2550,14 +2567,16 @@ export class Triggers {
       if (atHost != null) soonest = Math.min(soonest, Math.max(atHost + 1, this.clock.now() + BACKOFF_MS[0]));
       const pending = await this.store.triggers.pending();
       const asleep = await this.asleep(pending);
+      for (const [key, at] of this.elsewhere) if (at <= this.clock.now()) this.elsewhere.delete(key);
       for (const f of pending) {
         if (asleep.has(f.triggerId)) continue;
         const { state } = f;
         if (state.kind === "failed") soonest = Math.min(soonest, this.clock.now() + BACKOFF_MS[0]);
         // A due firing not being driven: at its next try; one with none (its last write did not land, so it holds no retry
         // time) after the table's first wait, never left with no time to drive it. A waiting one is the poll's.
-        // One its host's start is writing is that start's until it ends (startHold arms again then).
-        else if (state.kind === "due" && !this.driving.has(f.key) && !this.line.has(f.key) && !this.starting.has(f.key) && state.waitsOn === null) soonest = Math.min(soonest, state.retryAt ?? this.clock.now() + BACKOFF_MS[0]);
+        // One its host's start is writing is that start's until it ends (startHold arms again then). One another server has
+        // in hand is looked at again after the table's first wait, however long its next try has been due.
+        else if (state.kind === "due" && !this.driving.has(f.key) && !this.line.has(f.key) && !this.starting.has(f.key) && state.waitsOn === null) soonest = Math.min(soonest, Math.max(state.retryAt ?? this.clock.now() + BACKOFF_MS[0], this.elsewhere.get(f.key) ?? 0));
       }
     } catch {
       soonest = this.clock.now() + BACKOFF_MS[0];

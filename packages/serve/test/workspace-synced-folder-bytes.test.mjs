@@ -96,6 +96,32 @@ test("a push into a new computer reads a large file as one streamed read the tar
   assert.ok(meter.peak <= SYNC_WINDOW_BYTES, `held ${(meter.peak / MiB).toFixed(1)} MiB of the folder at once, more than the ${SYNC_WINDOW_BYTES / MiB} MiB window`);
 });
 
+test("a push tells what it moved, and its waits for the disk and for the computer apart; one that failed tells nothing", async () => {
+  const disk = new FakeArchilDisk();
+  const store = archilWorkspace(disk, ROOT).syncStore();
+  for (const [path, size] of [["a.bin", 17 * MiB], ["d/b.txt", 5], ["empty", 0]]) await store.put(path, bytesOf(9, size));
+  const later = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const pushed = async (diskMs, computerMs, refuse, slowAt = "tar.push.end") => {
+    const slow = { ...store, async *read(path, size, signal) { await later(diskMs); yield* store.read(path, size, signal); } };
+    const { client } = pushedInto({ landed: 0 });
+    const call = async (method, params) => {
+      if (method === slowAt) await later(computerMs);
+      return refuse && method === "tar.push.end" ? { ok: false, error: { code: "gone", message: "it went" } } : client.call(method, params);
+    };
+    const told = [];
+    await holdSynced(slow, { call, close() {} }, await storedFolder(store), undefined, (figures) => told.push(figures)).catch(() => undefined);
+    return told;
+  };
+  const [disked, computed, listed, failed] = await Promise.all([pushed(1_500, 0), pushed(0, 1_500), pushed(0, 1_500, false, "files.list"), pushed(0, 0, true)]);
+  for (const told of [disked, computed, listed]) {
+    assert.equal(told.length, 1);
+    assert.deepEqual({ files: told[0].files, bytes: told[0].bytes, largest: told[0].largest }, { files: 3, bytes: 17 * MiB + 5, largest: 17 * MiB });
+  }
+  assert.ok(disked[0].diskMs >= 1_490 && disked[0].diskMs > disked[0].computerMs, JSON.stringify(disked[0]));
+  for (const [told] of [computed, listed]) assert.ok(told.computerMs >= 1_490 && told.computerMs > told.diskMs, JSON.stringify(told));
+  assert.deepEqual(failed, []);
+});
+
 test("the disk takes a file in pieces as a multipart upload of 8 MiB parts, or one put where it is one part; nothing is at its key until it completes", async () => {
   const disk = new FakeArchilDisk();
   const store = archilWorkspace(disk, ROOT).syncStore();

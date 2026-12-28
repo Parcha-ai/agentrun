@@ -17,6 +17,7 @@ import { importedTexts, passes, personSaid, personSaidBy, personScrubFailed, per
 import { journalEntries } from "./runner/journal-reader.js";
 import { servedSince, SERVED_JOURNAL } from "./store-reads/journal.js";
 import { type RunLaunch, readLaunchBody } from "./run-launch.js";
+import type { MadeAt } from "./token-made.js";
 import { type SignInReader, shownOf } from "./run-view.js";
 import { type RunRow, type Store } from "./store/store.js";
 
@@ -27,7 +28,7 @@ import { type RunRow, type Store } from "./store/store.js";
  *  can't be read back here (a sign-in's pointer, handed-values.ts handedValuesOf; its launch's sealed part, which
  *  doesn't open under `sealKey`, launchValuesOf; a launch row that can't be read), so it is withheld. `known`: its row
  *  and launch, when the caller has read them. */
-export async function runCutValues(deps: { serverSecrets: () => string[]; signIns?: SignInReader; sealKey: Buffer | undefined }, store: Pick<Store, "runs" | "commands" | "readJournal">, runId: string, known?: { readonly runRow: RunRow; readonly launch: RunLaunch | undefined }): Promise<RunCut> {
+export async function runCutValues(deps: { serverSecrets: () => string[]; madeAt?: MadeAt; signIns?: SignInReader; sealKey: Buffer | undefined }, store: Pick<Store, "runs" | "commands" | "readJournal">, runId: string, known?: { readonly runRow: RunRow; readonly launch: RunLaunch | undefined }): Promise<RunCut> {
   // Taken before the person's words are read: a purge after it keeps nothing of what they held (person-text.ts).
   const since = servedSince(store as Store);
   const row = await launchRowOf(store, runId);
@@ -68,7 +69,7 @@ export async function runCutValues(deps: { serverSecrets: () => string[]; signIn
     }
     throw error;
   }
-  return { values: [...deps.serverSecrets(), ...handed.refs.filter((ref) => ref.length >= MIN_SECRET), ...launch, ...said], ...(censusDigest !== null ? { censusDigest } : {}) };
+  return { values: [...deps.serverSecrets(), ...handed.refs.filter((ref) => ref.length >= MIN_SECRET), ...launch, ...said], ...(censusDigest !== null ? { censusDigest } : {}), ...(deps.madeAt ? { madeAt: deps.madeAt } : {}) };
 }
 
 /** How long a client waits before it reads a run whose cut was not read in time again (CutNotReadYet). */
@@ -82,8 +83,9 @@ export class CutNotReadYet extends ApiError {
   }
 }
 
-/** A run's cut (runCutValues): `censusDigest` names the census its files are cut by (run-census.ts censusDigest). */
-export type RunCut = { values: string[]; censusDigest?: string } | "unreadable";
+/** A run's cut (runCutValues): `censusDigest` names the census its files are cut by (run-census.ts censusDigest); `madeAt`
+ *  says of a value when it was made, where this server knows. */
+export type RunCut = { values: string[]; censusDigest?: string; madeAt?: MadeAt } | "unreadable";
 
 /** How many times `underCut` builds again against a cut that grew while it built, before it gives up and withholds. */
 const CUT_TRIES = 5;

@@ -59,6 +59,7 @@
         "POST /workflows/validate",
         "DELETE /runs/{run_id}",
         "PATCH /runs/{run_id}",
+        "POST /runs/{run_id}/pull-request-events",
         "POST /runs/{run_id}/pause",
         "POST /runs/{run_id}/resume",
         "GET /embedded-device",
@@ -316,6 +317,7 @@
         "Limits.sealed_model_login_max_bytes",
         "Limits.free_model_requests",
         "MessageResult.max_cost_usd",
+        "MessageCreate.answers",
         "MessageCreate.max_cost_usd",
         "MessageCreate.after_message_id",
         "MessageCreate.question_asked_at",
@@ -480,6 +482,10 @@
         "RunResult.artifact",
         "RunError.details",
         "RunError.limit",
+        "TimelineRow.answers",
+        "TimelineRow.questions",
+        "TimelineRow.first",
+        "TimelineRow.of",
         "TimelineRow.sandbox",
         "TimelineRow.paused",
         "TimelineRow.refused",
@@ -632,6 +638,8 @@
         "Capabilities.budgets.rates",
         "Cost.limits.rates",
         "RunCreate.limits.rates",
+        "Run.wake.pull_requests",
+        "RunSummary.wake.pull_requests",
         "DefinitionInput.tool_settings.email_search.scope",
         "DefinitionInput.tool_settings.email_read.scope",
         "DefinitionInput.tool_settings.email_file.scope",
@@ -9941,6 +9949,249 @@
           }
         },
         "x-agentrun-audience": "customer"
+      }
+    },
+    "/runs/{run_id}/pull-request-events": {
+      "post": {
+        "x-agentrun-serve": "runwake/2",
+        "operationId": "handPullRequestEvent",
+        "tags": [
+          "runs"
+        ],
+        "summary": "The launch hook's host hands over what happened to a pull request a run waits for",
+        "description": "On a server with a launch hook, a run of a workspace that sets a wake on a pull request (its `wake` tool) has it claimed by the hook's host: the server POSTs `{\"kind\": \"pull_request\", \"event_id\", \"run_id\", \"agent_id\", \"labels\", \"workspace\", \"repository\", \"number\", \"branch_code\"}`, signed as its firings are, and waits 10 s at most. The host answers 200 `{\"claimed\": true}`, the same for the same run asking again, or `{\"unavailable\": \"<code>\"}` (`branch_name`, `not_open`, `not_ours`, `fork`, `no_access`, `taken`, `try_later`); any other answer sets no wake. `branch_code` is what the name of the pull request's branch has to hold.\n\nWhat happens to it then comes here, each event cut down to the fields below, GitHub's own; a body with any other is refused. The host judges who may wake the run: nothing here asks again. A review and failed checks are gathered for 30 seconds and told in the run's next turn, as names and links; a new commit (`synchronize`) wakes nobody and takes back the checks of an older one not told yet; `closed` is the last thing the wake brings. Taken only from a server token that names no person.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RunId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "key",
+                  "pull_request",
+                  "event",
+                  "body"
+                ],
+                "properties": {
+                  "key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "pattern": "^[!-~]+$",
+                    "description": "Names the event, the same each time it is sent: a wake takes a key once."
+                  },
+                  "pull_request": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "repository",
+                      "number"
+                    ],
+                    "properties": {
+                      "repository": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$",
+                        "description": "owner/name"
+                      },
+                      "number": {
+                        "type": "integer",
+                        "minimum": 1
+                      }
+                    },
+                    "description": "As the run named it when it was claimed, also once the repository is renamed."
+                  },
+                  "event": {
+                    "type": "string",
+                    "enum": [
+                      "pull_request_review",
+                      "check_runs",
+                      "pull_request"
+                    ],
+                    "description": "`check_runs` is every failed check of one commit, together."
+                  },
+                  "body": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "action",
+                      "repository",
+                      "pull_request"
+                    ],
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "submitted",
+                          "completed",
+                          "closed",
+                          "synchronize"
+                        ],
+                        "description": "`submitted` for a review, `completed` for checks, `closed` or `synchronize` for the pull request."
+                      },
+                      "repository": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "full_name"
+                        ],
+                        "properties": {
+                          "full_name": {
+                            "type": "string",
+                            "description": "Its name now: links are taken only under it."
+                          }
+                        }
+                      },
+                      "pull_request": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "number"
+                        ],
+                        "properties": {
+                          "number": {
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "html_url": {
+                            "type": "string"
+                          },
+                          "merged": {
+                            "type": "boolean"
+                          },
+                          "head": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "sha"
+                            ],
+                            "properties": {
+                              "sha": {
+                                "type": "string",
+                                "pattern": "^[0-9a-f]{40}$"
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "review": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "state",
+                          "user"
+                        ],
+                        "properties": {
+                          "state": {
+                            "type": "string",
+                            "description": "`approved`, `changes_requested` or `commented`."
+                          },
+                          "user": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "login"
+                            ],
+                            "properties": {
+                              "login": {
+                                "type": "string"
+                              },
+                              "type": {
+                                "type": "string"
+                              }
+                            }
+                          },
+                          "html_url": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      "check_runs": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 100,
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "name",
+                            "conclusion"
+                          ],
+                          "properties": {
+                            "name": {
+                              "type": "string"
+                            },
+                            "conclusion": {
+                              "type": "string",
+                              "enum": [
+                                "failure",
+                                "timed_out",
+                                "startup_failure",
+                                "action_required"
+                              ]
+                            },
+                            "html_url": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Read; the same event need not be sent again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "taken"
+                  ],
+                  "properties": {
+                    "taken": {
+                      "type": "boolean",
+                      "description": "True: kept for the run's wake, or kept before under this key. False: the run has no live wake for this pull request now, or the event is no news."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-agentrun-audience": "machine"
       }
     },
     "/runs/{run_id}/pause": {
@@ -71898,6 +72149,31 @@
                 ],
                 "format": "date-time",
                 "description": "When it comes; null for one that waits on an event."
+              },
+              "pull_requests": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "repository",
+                    "number"
+                  ],
+                  "properties": {
+                    "repository": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$",
+                      "description": "owner/name"
+                    },
+                    "number": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
+                },
+                "description": "Every pull request the run's live wakes wait for, as the run named it, also while the next wake is one set for a time. Absent when it waits for none.",
+                "x-agentrun-serve": "runwake/2"
               }
             },
             "description": "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
@@ -72547,7 +72823,69 @@
                   },
                   "question": {
                     "type": "string",
-                    "description": "What it asked, at most 2000 characters."
+                    "description": "What it asked, including the offered labels."
+                  },
+                  "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "x-agentrun-serve": "choices/1",
+                    "description": "When pending.questions is present, the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "question",
+                        "multiSelect"
+                      ],
+                      "properties": {
+                        "question": {
+                          "type": "string",
+                          "maxLength": 2000
+                        },
+                        "multiSelect": {
+                          "type": "boolean"
+                        },
+                        "header": {
+                          "type": "string",
+                          "maxLength": 60
+                        },
+                        "options": {
+                          "type": "array",
+                          "minItems": 2,
+                          "maxItems": 4,
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "label"
+                            ],
+                            "properties": {
+                              "label": {
+                                "type": "string",
+                                "maxLength": 120
+                              },
+                              "description": {
+                                "type": "string",
+                                "maxLength": 1000
+                              },
+                              "preview": {
+                                "type": "string",
+                                "maxLength": 8000
+                              },
+                              "left_out": {
+                                "type": "array",
+                                "items": {
+                                  "enum": [
+                                    "description",
+                                    "preview"
+                                  ]
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
                   },
                   "asked_at": {
                     "type": "string",
@@ -74141,6 +74479,31 @@
                 ],
                 "format": "date-time",
                 "description": "When it comes; null for one that waits on an event."
+              },
+              "pull_requests": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "repository",
+                    "number"
+                  ],
+                  "properties": {
+                    "repository": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$",
+                      "description": "owner/name"
+                    },
+                    "number": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
+                },
+                "description": "Every pull request the run's live wakes wait for, as the run named it, also while the next wake is one set for a time. Absent when it waits for none.",
+                "x-agentrun-serve": "runwake/2"
               }
             },
             "description": "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
@@ -75212,7 +75575,79 @@
                   },
                   "question": {
                     "type": "string",
-                    "description": "What it asked, at most 2000 characters."
+                    "description": "What it asked, including the offered labels."
+                  },
+                  "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "x-agentrun-serve": "choices/1",
+                    "description": "When pending.questions is present, the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "question",
+                        "multiSelect"
+                      ],
+                      "properties": {
+                        "question": {
+                          "type": "string",
+                          "maxLength": 2000
+                        },
+                        "multiSelect": {
+                          "type": "boolean"
+                        },
+                        "header": {
+                          "type": "string",
+                          "maxLength": 60
+                        },
+                        "options": {
+                          "type": "array",
+                          "minItems": 2,
+                          "maxItems": 4,
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "label"
+                            ],
+                            "properties": {
+                              "label": {
+                                "type": "string",
+                                "maxLength": 120
+                              },
+                              "description": {
+                                "type": "string",
+                                "maxLength": 1000
+                              },
+                              "preview": {
+                                "type": "string",
+                                "maxLength": 8000
+                              },
+                              "left_out": {
+                                "type": "array",
+                                "items": {
+                                  "enum": [
+                                    "description",
+                                    "preview"
+                                  ]
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "first_question": {
+                    "type": "string",
+                    "maxLength": 2000,
+                    "description": "The first open question without numbering or choice labels."
+                  },
+                  "question_count": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "On lists when questions are omitted. Read the run for all questions."
                   },
                   "asked_at": {
                     "type": "string",
@@ -75929,6 +76364,115 @@
           "usage": {
             "$ref": "#/components/schemas/TimelineUsage",
             "x-agentrun-serve-note": "On the `usage` row, the run's cost so far. On a paid tool's charge row (a `phase` row, \"Tool cost: monid charged $0.0260 for monid:apollo/people/match\", `tool_name` the tool, `tool_use_id` the call), that charge alone. On a browser call's `tool_use` row (`tool_name` one of the browser's tools: snapshot, run, browser_read, ...), the browser session time booked under that call: what the session ran since its last charge, and, on the session's last call, its release's charge topped up to the provider's minimum. A browser charge has no row of its own. A charge booked after the row was served (a release after the answer) is served as a change of that row, with the same `id` and its new `usage`. `requests` is 0 on every row but the usage row; `usd` is null once a charge on the row has no price, with `so_far_usd` and `unpriced` saying what is known; on the usage row, `free` says a $0 is because every model request went to a free model (\"Cost: $0 · free model over 3 model requests\"). The run's cost counts each charge once, wherever it shows: summing every row's `usage` but the usage row's gives what its paid tools charged."
+          },
+          "answers": {
+            "type": "array",
+            "minItems": 1,
+            "x-agentrun-serve": "choices/1",
+            "description": "Answers by zero-based place in pending.questions. Send with question_asked_at in place of content, without said. An omitted or blank answer leaves that place unanswered.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "question"
+              ],
+              "properties": {
+                "question": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "picked": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Exact labels from the question, at most one unless multiSelect."
+                },
+                "text": {
+                  "type": "string",
+                  "description": "Your own answer, alongside picks only when multiSelect is true."
+                },
+                "note": {
+                  "type": "string",
+                  "description": "A note about your picks."
+                }
+              }
+            }
+          },
+          "questions": {
+            "type": "array",
+            "minItems": 1,
+            "x-agentrun-serve": "choices/1",
+            "description": "When pending.questions is present, the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "question",
+                "multiSelect"
+              ],
+              "properties": {
+                "question": {
+                  "type": "string",
+                  "maxLength": 2000
+                },
+                "multiSelect": {
+                  "type": "boolean"
+                },
+                "header": {
+                  "type": "string",
+                  "maxLength": 60
+                },
+                "options": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 4,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "label"
+                    ],
+                    "properties": {
+                      "label": {
+                        "type": "string",
+                        "maxLength": 120
+                      },
+                      "description": {
+                        "type": "string",
+                        "maxLength": 1000
+                      },
+                      "preview": {
+                        "type": "string",
+                        "maxLength": 8000
+                      },
+                      "left_out": {
+                        "type": "array",
+                        "items": {
+                          "enum": [
+                            "description",
+                            "preview"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "first": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Index of this waiting row's first question in the wait.",
+            "x-agentrun-serve": "choices/1"
+          },
+          "of": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Total questions in this wait.",
+            "x-agentrun-serve": "choices/1"
           },
           "sandbox": {
             "type": "object",
@@ -76687,15 +77231,47 @@
       "MessageCreate": {
         "type": "object",
         "additionalProperties": false,
-        "required": [
-          "content"
-        ],
         "properties": {
           "content": {
             "type": "string",
             "minLength": 1,
             "description": "At most `limits.max_message_chars`. Not only whitespace.",
             "pattern": "\\S"
+          },
+          "answers": {
+            "type": "array",
+            "minItems": 1,
+            "x-agentrun-serve": "choices/1",
+            "description": "Answers by zero-based place in pending.questions. Send with question_asked_at in place of content, without said. An omitted or blank answer leaves that place unanswered.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "question"
+              ],
+              "properties": {
+                "question": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "picked": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Exact labels from the question, at most one unless multiSelect."
+                },
+                "text": {
+                  "type": "string",
+                  "description": "Your own answer, alongside picks only when multiSelect is true."
+                },
+                "note": {
+                  "type": "string",
+                  "description": "A note about your picks."
+                }
+              }
+            }
           },
           "max_cost_usd": {
             "type": "number",
@@ -76894,6 +77470,40 @@
             "description": "The run's own tool keys, by name: a value for each tool key its revision reads (its tools', its workflow nodes' and decision providers', and those its template declares), which its tools use in place of the server's key of that name. Sealed into the run's launch, opened at each claim for its tools alone, erased from the store by the write that ends the run's turn; never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint, and cut from what the run writes. 422 at `keys.<NAME>` for a name that is not a tool key, or one no tool of the run's revision reads (a model key goes in `model_key`), and 422 `invalid` there for a value under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII). On a server started with AGENTRUN_RUN_KEYS=1, a run of an agent made from a template that declares a tool key the server does not hold is 409 `agent_not_runnable` at `keys.<NAME>` without it. On a message they replace the run's keys in the message's own write, read from the run's next claim on (a turn still going keeps the keys it opened); a message without them keeps the keys the run holds, which are none once its last turn ended.",
             "x-agentrun-serve": "runkeys/1"
           }
+        },
+        "if": {
+          "required": [
+            "answers"
+          ]
+        },
+        "then": {
+          "required": [
+            "question_asked_at"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "content"
+                ]
+              },
+              {
+                "required": [
+                  "said"
+                ]
+              }
+            ]
+          },
+          "properties": {
+            "expect_mode": {
+              "const": "answer"
+            }
+          }
+        },
+        "else": {
+          "required": [
+            "content"
+          ]
         }
       },
       "MessageResult": {

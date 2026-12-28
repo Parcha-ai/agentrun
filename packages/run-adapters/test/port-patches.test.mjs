@@ -122,6 +122,21 @@ test('recoverySystemNote, told which calls the conversation already shows the ou
   assert.doesNotMatch(all, /not shown here/);
 });
 
+test('recoverySystemNote, told which calls have their output in the conversation, counts the completed ones, so its size does not grow with them', async () => {
+  const drive = await openDrive({ writer: await memorySessionStore().open('run-8'), signal: new AbortController().signal });
+  await drive.submit({ id: 's1', kind: 'prompt', text: 'hello' });
+  await shared.placeSubmissions(drive, [drive.pending()[0]]);
+  const bridge = shared.toolBridge(drive, [{ name: 'read_page', description: 'Read.', inputSchema: { type: 'object' }, replay: 'safe', execute: async () => 'page' }], { live: false });
+  await bridge.call('read_page', {}, 'r1');
+  const one = shared.recoverySystemNote(drive.state(), undefined, new Map([['r1', 'own']]));
+  assert.match(one, /\n\n1 tool call of that turn completed, with the output in the conversation above\. What was done there is done: do not run it again\.\n\nCheck the actual state before repeating anything/);
+  assert.doesNotMatch(one, /not shown here|call r1/);
+  const ids = Array.from({ length: 60 }, (_, i) => `r${i + 1}`);
+  for (const id of ids.slice(1)) await bridge.call('read_page', {}, id);
+  const many = shared.recoverySystemNote(drive.state(), undefined, new Map(ids.map((id) => [id, 'own'])));
+  assert.equal(many.length, one.length + 2, 'one more digit and the plural');
+});
+
 test("the tool bridge holds a result to HOST_RESULT_MAX_CHARS: a longer one keeps its start and says where it was cut, flagged truncated, a failure's text too, never half a surrogate pair", async () => {
   const BOUND = 120_000;
   const drive = await openDrive({ writer: await memorySessionStore().open('run-3'), signal: new AbortController().signal });

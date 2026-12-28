@@ -454,6 +454,30 @@ export async function piReasoningOf(route: { readonly provider: { readonly api: 
   return Object.fromEntries(["thinking", "output_config", "reasoning"].filter((key) => built![key] !== undefined).map((key) => [key, built![key]]));
 }
 
+/** Appended to every compaction summary request Pi sends through `models.completeSimple`. Pi 1.12.0's compaction
+ *  shortens long tool results in the summary copy to 2,000 characters with `[... N more characters truncated]`, without
+ *  saying that only the summary copy was shortened, so summaries can wrongly describe tool results as truncated or
+ *  values the assistant reported as unverified or not seen. Drop this once Pi's own note says the assistant read past
+ *  the summary cut. */
+const SUMMARY_COPY_NOTE =
+  'Additional focus: Long tool results are shortened in this copy only, at each note "[... N more characters truncated]". The assistant read on past every such note. Record what it said about a result as it said it: the values it reported, and also where it said that a result was cut or incomplete. Never describe a result as truncated, or a value as unverified or not seen, because of such a note.';
+
+type SimpleContext = Parameters<Models["completeSimple"]>[1];
+
+/** Return a shallow copy of `context` with `SUMMARY_COPY_NOTE` appended to its trailing single-text user message,
+ *  without mutating `context`. Returns `context` unchanged for any other shape. */
+function withSummaryCopyNote(context: SimpleContext): SimpleContext {
+  const { messages } = context;
+  const last = messages.at(-1);
+  if (last?.role !== "user" || !Array.isArray(last.content) || last.content.length !== 1) return context;
+  const [part] = last.content;
+  if (part?.type !== "text") return context;
+  return {
+    ...context,
+    messages: [...messages.slice(0, -1), { ...last, content: [{ ...part, text: `${part.text}\n\n${SUMMARY_COPY_NOTE}` }] }],
+  };
+}
+
 /** The session on its proxy: pi's models through it, the host's tools and the gate as pi's extension, the root's state. */
 async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: SessionSpec, io: PiSessionIO, context: Context, tiers: TierProxies, broken: Set<string>): Promise<AdapterSession> {
   const { run, model, like } = options;
@@ -469,11 +493,13 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   for (const [tier, route, at] of tiers.each) models.setProvider(sessionProvider(route.provider.api, at, route.model, { provider: tierProvider(tier), keyName: "AGENTRUN_SESSION_KEY", ...(route.like ? { like: route.like } : {}), reasoning: false, keepOutcome: true, ...(tierStallMs(route) === undefined ? {} : { wait: tierStallMs(route) }) }));
   // A child made on an earlier claim keeps the tier's model it was made on; when the tier's model has changed since (the
   // server's AGENT_MODEL_STRONG, say), that one is not here, and the child resumes on the tier's model now, as a new call
-  // on the tier would run.
+  // on the tier would run. Compaction summaries (`completeSimple`) also append `SUMMARY_COPY_NOTE` here, covering both
+  // the root session and every tier model in one place.
   const tierModel = new Map(tiers.each.map(([tier, route]) => [tierProvider(tier), route.model]));
-  run.setModels(tierModel.size === 0 ? models : new Proxy(models, {
+  run.setModels(new Proxy(models, {
     get(target, key) {
-      if (key === "getModel") return (provider: string, id: string) => target.getModel(provider, id) ?? (tierModel.has(provider) ? target.getModel(provider, tierModel.get(provider)!) : undefined);
+      if (key === "getModel" && tierModel.size > 0) return (provider: string, id: string) => target.getModel(provider, id) ?? (tierModel.has(provider) ? target.getModel(provider, tierModel.get(provider)!) : undefined);
+      if (key === "completeSimple") return (m: Parameters<Models["completeSimple"]>[0], c: SimpleContext, o?: Parameters<Models["completeSimple"]>[2]) => target.completeSimple(m, withSummaryCopyNote(c), o);
       const value = Reflect.get(target, key, target);
       return typeof value === "function" ? value.bind(target) : value;
     },

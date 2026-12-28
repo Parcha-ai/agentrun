@@ -428,11 +428,11 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
           const waiting = [first, ...inbox.splice(0)];
           const m = waiting.at(-1);
           const consumed: string[] = waiting.map((one) => one.uuid);
-          const words = waiting.map((one) => (typeof one.message.content === 'string' ? one.message.content : ''));
+          const words = waiting.map((one) => (typeof one.message.content === 'string' ? one.message.content : one.message.content.map((block: any) => block?.text ?? '').join('\n\n')));
           const text = words.join('\n');
           waiting.forEach((one, i) => fake.onMessage?.({ uuid: one.uuid, text: words[i]!, ...(one.priority ? { priority: one.priority } : {}) }));
           parent = undefined;
-          const u = { type: 'user', uuid: m.uuid, parentUuid: null, sessionId, message: { role: 'user', content: text }, ...(waiting.length > 1 ? { mergedSendUuids: consumed.slice(0, -1) } : {}) };
+          const u = { type: 'user', uuid: m.uuid, parentUuid: null, sessionId, message: { role: 'user', content: waiting.length > 1 ? text : m.message.content }, ...(waiting.length > 1 ? { mergedSendUuids: consumed.slice(0, -1) } : {}) };
           parent = u.uuid;
           await mirror([{ type: 'queue-operation', operation: 'enqueue' }, u]);
           // A note the harness put before the message (the sandbox's: a lost Drive) is not part of the command.

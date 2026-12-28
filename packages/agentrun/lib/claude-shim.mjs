@@ -205,6 +205,8 @@ const FEATURES = { features: { tengu_remote_backend: { defaultValue: true } } };
 const REDIAL = new Set([1001, 1005, 1006, 1011, 1012, 1013, 1014]);
 const ACK_ID = () => randomBytes(12).toString("base64url");
 const LATE = Symbol("late");
+/** What the run puts above a new day's first message. */
+const DAY_LINE = /^Today is [^\n]+ \([^()\n]+\)\.\n\n/;
 /** Left (two Ctrl-C, or the left arrow twice), the TUI closes its stream, says so at /client/presence (`clear`), and with
  *  `--cloud` always goes on to its agents screen, whose new sessions no run would have. A leave with no stream open this
  *  long after is final: `closed` says `left`, and the TUI is to be ended. */
@@ -223,12 +225,18 @@ const RENAME_MS = 50;
  * conversation could not be read, or the socket closes first, or it is not in within `firstMs`: no TUI should open on an
  * empty conversation, nor wait on one that never comes. `started` is the model the run was started on, where the caller
  * knows it: the run's until its history names one. A connection lost and back within `quietMs` is not spoken of.
- * `idlePaused()` reads whether the run is paused with nothing to do: asked when a dial after a lost connection finds
- * no session (the throw's `status` 404), as one of a run that paused meanwhile does (a laptop asleep through the pause never
- * hears it said). Any other refusal (access taken away) is final, paused or not. `capped()` reads what is said of a run that
- * waits at its cap, else undefined: asked when a woken run has no session, as one that went straight to its cap has none.
+ * `state()` reads why the run has no session: asked when a dial after the first history finds none (the throw's `status`
+ * 404; any other refusal, as access taken away, is final), and at the close that says the run ended. It answers
+ * `{ paused: true }` (nothing to do: a turn typed here wakes it), `{ cap }` (what is said of a run at its cap),
+ * `{ asks, id, at }` (its question, what tells it from the next one, and when it was asked, which `post` sends along), `{ waits }` (what else it waits for a person for),
+ * `{ ended, answer }` (an end a message goes on from, "completed" or "stopped", and the run's last answer), `{ over: true }`
+ * (nothing more comes: final) or `{}` (its session is not up yet). The TUI stays through all but `over`, and through `cap`
+ * only where the run was paused before it. `post(text, key, was)` sends the run a message without a session, as the answer
+ * to the question `was` (`state`'s answer) names, or to go on after its end: `{ id }`, `{ moved: true }` when the run
+ * no longer waits on that question, or `{ refused }` in words, with `unsure` when no answer came and the run may have the
+ * message. The same key twice is one message.
  */
-export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, folderMs = 1_000, firstMs = 60_000, holdMs = 20_000, silentMs = silentMsOf(), idlePaused = async () => false, capped = async () => undefined }) {
+export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, folderMs = 1_000, firstMs = 60_000, holdMs = 20_000, silentMs = silentMsOf(), awayMs = 2_000, state = async () => ({}), post }) {
   const sessionId = sessionIdOf(runId);
   const ca = localCa();
   const secret = randomBytes(24).toString("base64url");
@@ -254,7 +262,17 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   let atCap;
   let wake;
   let live = [];
+  // The turns that wait for it, by their first words: for the one who closes the terminal first.
+  const held = new Map();
   const untilWoken = () => new Promise((resolve) => (wake = (asked) => ((wake = undefined), resolve(asked))));
+  // What the run was last read as while it has no session (`state`), with what was said of it; undefined while it has one.
+  let away;
+  let answered; // the question answered here, by its id: a read from before the answer names it once more
+  let unsure; // the last message `post` got no answer for: the same words typed again go under its key, so they are one message
+  // Said here with no session: the run's own copy comes in the next history under another uuid, on a new day with a line
+  // that names the day above it (DAY_LINE), and is not shown again.
+  const here = [];
+  let said; // the last answer drawn, its text
   let started = false;
   let last;
   let model = MODEL_NAME.test(startedOn ?? "") ? startedOn : undefined;
@@ -320,6 +338,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (uuids.has(message.uuid)) return;
       uuids.add(message.uuid);
     }
+    const text = toolOutput(message) ? "" : textOf(message.message?.content).trim();
+    const drawn = text ? here.findIndex((one) => one.type === message.type && text.replace(DAY_LINE, "") === one.text) : -1;
+    if (drawn >= 0) return void here.splice(drawn, 1);
+    if (text && message.type === "assistant") said = text;
     const shown = shownAs(message, tools);
     if (shown.type === "assistant" && typeof shown.message?.model === "string" && MODEL_NAME.test(shown.message.model)) {
       model = shown.message.model;
@@ -353,7 +375,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (frame.open === false && last !== "result") idle();
       started = true;
       paused = false;
-      atCap = undefined;
+      atCap = away = unsure = undefined;
       for (const resolve of live.splice(0)) resolve();
       return settleFirst.resolve();
     }
@@ -368,41 +390,78 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     clearTimeout(lost);
     lost = undefined;
     note(`agentrun: the run is ${PAUSED_WORDS} So does your next message here.`);
-    return untilWoken();
+    // A turn typed while the line was cut wakes it.
+    return live.length ? true : untilWoken();
+  };
+
+  // No session, and the run goes on or can: said once, and what is typed meanwhile goes in through `post` where that is an
+  // answer or goes on with an ended run. Dialed again in a moment; an ended run only once it goes on.
+  const awayHere = async (now) => {
+    clearTimeout(lost);
+    if (lost !== true) lost = undefined;
+    const asks = now.asks !== undefined && now.id !== answered;
+    const over = now.ended === "stopped" ? "was stopped from outside this terminal" : "ended while this terminal was away";
+    const words = asks ? `the run asks you: ${now.asks} Your next message here is the answer.` : now.ended ? `the run ${over}. Its conversation is kept, and your next message here goes on with it.` : now.waits && `the run ${now.waits}`;
+    // The answer this terminal was not there for, as the run's read has it (without the spaces around it).
+    const text = now.ended && now.answer?.trim();
+    if (text && text !== said) {
+      serve({ type: "assistant", message: { id: randomUUID(), role: "assistant", content: [{ type: "text", text }] }, uuid: randomUUID() });
+      here.push({ type: "assistant", text });
+    }
+    if (words && words !== away?.words) note(`agentrun: ${words}`), idle();
+    away = { ...now, asks, words };
+    // Paused before, and gone on without this terminal: what was typed for the wake is answered by what the run is now.
+    paused = false;
+    if (words) for (const resolve of live.splice(0)) resolve();
+    await (now.ended ? untilWoken() : new Promise((resolve) => setTimeout(resolve, awayMs)));
   };
 
   const dial = async () => {
     let asked = false;
+    let tries = 0; // for a turn that waits for the wake, since the last session
     while (!shut) {
       let ws;
       try {
         ws = await attach({ wake: asked });
       } catch (error) {
-        clearTimeout(lost);
-        const noSession = error.status === 404;
-        if (paused && noSession && !shut) {
-          // Not up yet (a woken run still waiting for a runner), or woken straight to its cap: paused still, and tried again
-          // when asked.
-          const waits = await capped().catch(() => undefined);
-          if (shut) return;
-          if (!waits) note(error.message);
-          else if (waits !== atCap) note(`agentrun: the run ${waits}`);
+        const now = error.status === 404 && started && !shut ? await state().catch(() => ({})) : { over: true };
+        if (shut) return;
+        const why = now.over || now.asks !== undefined || now.ended || now.waits;
+        if (paused && !why) {
+          // Not up yet (a woken run still waiting for a runner), or woken straight to its cap: paused still.
+          const waits = now.cap;
+          if (waits && waits !== atCap) note(`agentrun: the run ${waits}`);
           atCap = waits;
           // A turn that waits for the wake is answered now: no session comes before the cap is raised.
           if (atCap) for (const resolve of live.splice(0)) resolve();
+          // Tried again by itself while a turn typed here waits for it, a longer pause each time and at once for the next
+          // turn typed; else when asked.
+          if (live.length) {
+            await Promise.race([untilWoken(), new Promise((resolve) => setTimeout(resolve, Math.min(awayMs * 2 ** tries++, 60_000)).unref())]);
+            asked = true;
+            continue;
+          }
+          if (!waits) note(error.message);
           asked = await untilWoken();
           continue;
         }
-        if (started && noSession && !shut && (await idlePaused().catch(() => false)) && !shut) {
+        if (now.paused) {
           asked = await pausedHere();
           continue;
         }
+        if (!now.over && !now.cap) {
+          await awayHere(now);
+          asked = false;
+          continue;
+        }
+        clearTimeout(lost);
         settleFirst.reject(error);
         return endWith({ error });
       }
       // Closed here while it dialed: the new socket goes too, and nothing holds the CLI open.
       if (shut) return void ws.close(1000);
       socket = ws;
+      tries = 0;
       // A line that dies without a word sends no close for many minutes. Once this socket has pinged, silence for `silentMs`
       // (the clock jumping in a sleep counts) is a lost line: the socket is left, and nothing it says after is heard.
       let heard = Date.now();
@@ -439,6 +498,12 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         asked = await pausedHere();
         continue;
       }
+      // The close can come before the run's record says the end: dialed again then, and read again.
+      const now = started && reason === "the run ended" ? await state().catch(() => ({})) : { over: true };
+      if (!now.over) {
+        await awayHere(now);
+        continue;
+      }
       if (!started || !REDIAL.has(code)) {
         settleFirst.reject(new Error(reason || `agentrun: the run's attach closed (${code})`));
         return endWith({ code, reason });
@@ -461,18 +526,58 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (payload.type === "control_response") return void sendFrame({ event: payload });
     if (payload.type !== "user") return undefined;
     if (CLEARS.test(textOf(payload.message?.content).trim())) return CLEAR_REFUSAL;
-    if (!paused) return hand(payload);
-    // A woken run can take longer to come back than the TUI waits for this answer: after 30 s it says that the message was
-    // not delivered, and the run takes it all the same. So past `holdMs` the turn is answered, goes in once the run is
-    // back, and a refusal is said as a notice, with the TUI's wait for a reply ended.
-    const handed = new Promise((resolve) => live.push(resolve)).then(() => (paused ? `agentrun: ${atCap ? `the run ${atCap}` : "closed"}` : hand(payload)));
-    wake?.(true);
+    if (away?.words) return sayAway(payload);
+    if (!live.length && !paused && socket?.readyState === 1) return hand(payload);
+    // A woken run, or one whose line was cut, can take longer to come back than the TUI waits for this answer: after 30 s
+    // it says that the message was not delivered. So past `holdMs` the turn is answered, goes in once the run is back, and
+    // a refusal is said as a notice, with the TUI's wait for a reply ended.
+    const handed = goesIn(payload);
+    if (paused) wake?.(true);
     let timer;
     const answer = await Promise.race([handed, new Promise((resolve) => (timer = setTimeout(resolve, holdMs, LATE)))]);
     clearTimeout(timer);
     if (answer !== LATE) return answer;
-    if (paused) note("agentrun: the run is still waking: your message goes in as soon as it is back. Keep this terminal open until then.");
+    if (held.has(payload)) note(`agentrun: the run is still ${paused ? "waking" : "out of reach"}: your message goes in as soon as it is back. Keep this terminal open until then.`);
     void handed.then((refusal) => refusal && !shut && (note(refusal), idle()));
+    return undefined;
+  };
+  // A turn that waits until the run is back, or is read as ended, asking or at its cap.
+  const goesIn = async (payload) => {
+    held.set(payload, firstWords(payload.message?.content));
+    do await new Promise((resolve) => live.push(resolve));
+    while (!shut && !paused && away && !away.words);
+    if (shut) return "agentrun: closed";
+    held.delete(payload);
+    return paused ? `agentrun: the run ${atCap}` : away ? sayAway(payload, true) : hand(payload);
+  };
+  // A turn typed while the run has no session: its answer to the run's question (never one typed `before` it was shown), or
+  // the message an ended run goes on with.
+  const sayAway = async (payload, before = false) => {
+    const was = away;
+    if (before ? !was.ended : !was.asks && !was.ended) return `agentrun: your message was not sent: ${was.words}`;
+    const text = textOf(payload.message?.content);
+    if (blocksOf(payload, "image").length) return "agentrun: your message was not sent: a picture can't go in now. Send the words alone";
+    away = {};
+    answered = was.id;
+    // One whose answer was lost goes again under its key, to the same question or end alone.
+    const again = unsure?.text === text && unsure.to === was.id;
+    const key = again ? unsure.key : payload.uuid;
+    // The server refuses an answer to a question the run is past, but takes a message after an end whatever the run does
+    // by now, its next question's answer too. So the run is read once more first.
+    const now = was.at ? was : await state().catch(() => ({}));
+    const { id, refused, moved, unsure: lostAnswer } = now.id === was.id && now.ended === was.ended ? await post(text, key, was) : { moved: true };
+    if (!moved) unsure = lostAnswer ? { text, key, to: was.id } : undefined;
+    if (moved || refused) {
+      // The question or the end stands as before, unless a session came meanwhile, or the run is past it: read again then.
+      if (moved) wake?.(false);
+      else if (away) away = was;
+      answered = undefined;
+      for (const resolve of live.splice(0)) resolve();
+      return `agentrun: ${refused ?? `your message was not sent${again ? " a second time: the run has gone on meanwhile, maybe with it" : ": the run has gone on meanwhile, or could not be read"}. See where it is now, then send it again`}`;
+    }
+    if (id) typed.set(id, firstWords(payload.message?.content));
+    here.push({ type: "user", text: text.trim() });
+    wake?.(false);
     return undefined;
   };
   // A turn handed to the run: undefined once its door took it, else why not.
@@ -656,7 +761,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const proxyUrl = new URL(`http://127.0.0.1:${port}`);
   proxyUrl.username = "agentrun";
   proxyUrl.password = secret;
-  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, note };
+  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, get unsent() { return [...held.values()]; }, note };
 }
 
 /** The TUI's dummy login: valid at the shim alone, which never checks it. In the env, not a credentials file: on macOS

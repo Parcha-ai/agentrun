@@ -13,7 +13,8 @@ import { wireName } from "../catalog.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { Hearing } from "../heard.js";
 import { heldNumber, redactedAnswer, redactionWindow } from "../key-refusal.js";
-import { rowCut, type RowCutAsk } from "../row-cut.js";
+import type { MadeAt } from "../token-made.js";
+import { type RowCutAsk, rowCutRead } from "../row-cut.js";
 import { cutRowsOffLoop, inlineRoom, ROW_CUT_INLINE_CHARS } from "../row-cut-pool.js";
 import { LEARNED_NODES_MAX, learnedCallEntries } from "../learned-nodes.js";
 import { type ComputerCallRecord, computerCallsOf, shownName } from "../computer-calls.js";
@@ -684,7 +685,15 @@ export function forgetServedAnswers(store: Store, runId: string): string[] {
  *  (AGENTRUN_CUT_CACHE_MB, CUT_CACHE_MIB by default) of kept cuts per open store (a server opens one), whatever a run
  *  wrote: a made text is at most redacted's head (SHOWN plus 6 times the longest held value, and 16), most rows far
  *  less, and a run of 60 web searches keeps about 280 KB. */
-type CutsOf = { readonly sets: Map<string, { readonly texts: Map<string, string | boolean>; bytes: number }>; bytes: number };
+type CutsOf = { readonly sets: Map<string, CutSet>; bytes: number };
+/** One kept run and value set: its texts, and what the set was (CutFacts), so its cuts can be carried (carryCuts). */
+type CutSet = { readonly texts: Map<string, KeptCut>; readonly facts: CutFacts; bytes: number };
+/** What was made of a text, undefined for one to be cut again under this set (carryCuts); when the text was first read; and
+ *  whether nothing of it was cut (key-refusal.ts CutRead). */
+type KeptCut = { readonly made: string | boolean | undefined; readonly readAt: number; readonly whole: boolean; readonly chars: number };
+/** A value set as kept: its census mode, how much of a text its cuts read, the digest of its lasting values in their order,
+ *  and each short-lived one's digest with when it was made (token-made.ts); never a value. */
+type CutFacts = { readonly mode: string; readonly preview: number; readonly lasting: string; readonly tokens: ReadonlyMap<string, number> };
 const cutsKept = new WeakMap<Store, CutsOf>();
 /** The cut memo's bound when AGENTRUN_CUT_CACHE_MB does not say, in MiB: a run of 60 web searches of five results each
  *  keeps about 300 KiB (scripts/cut-memo-bench.mjs), so 128 MiB keeps about 440 such runs, read in turn, each cut once. */
@@ -711,8 +720,11 @@ export const CUT_ENTRY = 64;
  *  counted, and 2 bytes per UTF-16 unit of its key. Charged while the set is kept, so many sets of few texts are bounded
  *  too. */
 const CUT_SET_ENTRY = 256;
-const setCost = (set: string): number => CUT_SET_ENTRY + 2 * set.length;
-const cutCost = (slot: string, made: string | boolean): number => CUT_ENTRY + 2 * (slot.length + (typeof made === "string" ? made.length : 0));
+const setCost = (set: string, facts: CutFacts): number => CUT_SET_ENTRY + 2 * set.length + DIGEST_ENTRY * facts.tokens.size;
+/** What a kept cut's own record costs, and one token's digest, as counted. */
+const KEPT_CUT = 32;
+const DIGEST_ENTRY = 128;
+const cutCost = (slot: string, made: string | boolean | undefined): number => CUT_ENTRY + KEPT_CUT + 2 * (slot.length + (typeof made === "string" ? made.length : 0));
 /** A cut as kept: a string copied into one of its own, unit for unit (lone surrogates as written), so it holds no
  *  reference to the text it was sliced from; a boolean as it is. */
 const cutCopy = <T extends string | boolean>(made: T): T => (typeof made === "string" ? (Buffer.from(made, "utf16le").toString("utf16le") as T) : made);
@@ -730,7 +742,7 @@ function forgetCuts(origin: Store, runId: string): void {
 
 /** A run's cut as a reader holds it (run-cut.ts runCutValues): its held values and the census its files are cut by, or
  *  "unreadable" (its rows withheld, read under no values). */
-export type RowCut = { readonly values: readonly string[]; readonly censusDigest?: string } | "unreadable";
+export type RowCut = { readonly values: readonly string[]; readonly censusDigest?: string; readonly madeAt?: MadeAt } | "unreadable";
 
 /** The row redactor (`redact`), the whole-text check (`holds`) and the held-number check (`held`) of run `runId`'s rows
  *  under its `cut` (run-cut.ts runCutValues), as a reader's TimelineOptions takes them: each text cut once per cut, its values in their order and its
@@ -774,18 +786,20 @@ function cuttersOnce(store: Store, runId: string, cut: RowCut, since: number): C
   const values = cut === "unreadable" ? [] : cut.values;
   const mode = cut === "unreadable" ? "unreadable" : (cut.censusDigest ?? "none");
   const set = `${runId}\0${createHash("sha256").update(JSON.stringify([mode, values])).digest("hex")}`;
+  const facts = factsOf(mode, values, cut === "unreadable" ? undefined : cut.madeAt);
+  if (cut !== "unreadable") carryCuts(store, runId, set, since, facts);
+  // Each names the set it cuts by (cutOfRedactor), so a render by these alone is kept under that set (rendersKept) and
+  // sends its long texts to the worker (cutsSettled). A withheld run's are cut here, under no values: nothing of them is
+  // shown, and its view is served whatever the worker does.
+  const named: NamedCut = { store, set, facts, since, values, here: cut === "unreadable" };
   const cutters = cuttersOf(values, (ask) => {
     const slot = slotOf(ask);
     const kept = cutKept(store.origin, set, slot);
     if (kept !== undefined) return kept;
-    const made = rowCut(ask, values);
-    keepCut(store, set, since, slot, made);
+    const { made, whole } = rowCutRead(ask, values);
+    keepCut(named, slot, ask, made, whole);
     return made;
   });
-  // Each names the set it cuts by (cutOfRedactor), so a render by these alone is kept under that set (rendersKept) and
-  // sends its long texts to the worker (cutsSettled). A withheld run's are cut here, under no values: nothing of them is
-  // shown, and its view is served whatever the worker does.
-  const named = { store, set, since, values, here: cut === "unreadable" };
   for (const cutter of [cutters.redact, cutters.holds, cutters.held, cutters.calls.redact!]) cutOfRedactor.set(cutter, named);
   return cutters;
 }
@@ -798,41 +812,98 @@ function cutKept(origin: Store, set: string, slot: string): string | boolean | u
   const held = cutsKept.get(origin);
   const heldSet = held?.sets.get(set);
   const kept = heldSet?.texts.get(slot);
-  if (kept === undefined) return undefined;
+  if (kept?.made === undefined) return undefined;
   held!.sets.delete(set);
   held!.sets.set(set, heldSet!);
   heldSet!.texts.delete(slot);
   heldSet!.texts.set(slot, kept);
-  return kept;
+  return kept.made;
 }
 
-/** `made` kept for `slot` of `set`, unless a run's text was forgotten since `since` or it alone costs more than the bound. */
-function keepCut(store: Store, set: string, since: number, slot: string, made: string | boolean): void {
+/** The facts of a set of `values`, read once and only when a set is opened or carried to. */
+function factsOf(mode: string, values: readonly string[], madeAt: MadeAt = () => undefined): () => CutFacts {
+  let facts: CutFacts | undefined;
+  const read = (): CutFacts => {
+    const lasting: string[] = [];
+    const tokens = new Map<string, number>();
+    for (const value of values) {
+      const at = madeAt(value);
+      if (at === undefined) lasting.push(value);
+      else tokens.set(createHash("sha256").update(value, "utf16le").digest("base64"), at);
+    }
+    return { mode, preview: redactionWindow(values) + 1, lasting: createHash("sha256").update(JSON.stringify(lasting)).digest("base64"), tokens };
+  };
+  return () => (facts ??= read());
+}
+
+/** The cuts run `runId` has under the set it was last read by, moved to `set` where they are the same under it, so a token
+ *  made or gone while the run works does not have every text of it cut again. A cut moves only when
+ *  - nothing was cut of its text (`whole`): no value of the old set and no shape stands in it, so a token that is gone
+ *    changes nothing;
+ *  - where the two sets read previews of other lengths (their longest values differ), its text is shorter than both, so
+ *    each reads all of it;
+ *  - and every token `set` holds beside the old set's was made after the text was read (token-made.ts), so none can stand
+ *    in it.
+ *  Any other text is cut again, and keeps the time it was first read: tokens made one after another would else each find
+ *  every text just read. So is every text where a lasting value was saved, changed or removed (any whose time is not
+ *  known), and where the census is another. */
+function carryCuts(store: Store, runId: string, set: string, since: number, factsNow: () => CutFacts): void {
+  const cuts = cutsKept.get(store.origin);
+  if (!cuts || cuts.sets.has(set) || servedSince(store) !== since) return;
+  // The most recently read is the last in the map.
+  const last = [...cuts.sets].findLast(([key]) => key.startsWith(`${runId}\0`));
+  if (!last) return;
+  const [from, old] = last;
+  const facts = factsNow();
+  if (old.facts.mode !== facts.mode || old.facts.lasting !== facts.lasting) return;
+  const preview = old.facts.preview === facts.preview ? Number.POSITIVE_INFINITY : Math.min(old.facts.preview, facts.preview);
+  let before = Number.POSITIVE_INFINITY;
+  for (const [token, madeAt] of facts.tokens) if (!old.facts.tokens.has(token)) before = Math.min(before, madeAt);
+  const next: CutSet = { texts: new Map(), facts, bytes: setCost(set, facts) };
+  for (const [slot, kept] of old.texts) {
+    const now = kept.whole && kept.readAt < before && kept.chars < preview ? kept : { ...kept, made: undefined, whole: false };
+    next.texts.set(slot, now);
+    next.bytes += cutCost(slot, now.made);
+  }
+  cuts.sets.delete(from);
+  cuts.sets.set(set, next);
+  cuts.bytes += next.bytes - old.bytes;
+  withinBudget(cuts);
+}
+
+/** `made` of `ask` kept for `slot` of the named set, unless a run's text was forgotten since its `since` or it alone costs
+ *  more than the bound. */
+function keepCut({ store, set, facts, since }: NamedCut, slot: string, ask: RowCutAsk, made: string | boolean, whole: boolean): void {
   const origin = store.origin;
   const cost = cutCost(slot, made);
   // A set not kept yet costs its own entry too (setCost).
-  const opened = cutsKept.get(origin)?.sets.has(set) ? 0 : setCost(set);
+  const opened = cutsKept.get(origin)?.sets.has(set) ? 0 : setCost(set, facts());
   if (servedSince(store) !== since || cost + opened > cutBudget.bytes) return;
   const keep = cutCopy(made);
   let cuts = cutsKept.get(origin);
   if (!cuts) cutsKept.set(origin, (cuts = { sets: new Map(), bytes: 0 }));
-  const texts = cuts.sets.get(set) ?? { texts: new Map<string, string | boolean>(), bytes: opened };
+  const texts = cuts.sets.get(set) ?? { texts: new Map<string, KeptCut>(), facts: facts(), bytes: opened };
   cuts.sets.delete(set);
   cuts.sets.set(set, texts);
   // Two reads that cut one text at once keep it once.
   const before = texts.texts.get(slot);
-  const freedBefore = before === undefined ? 0 : cutCost(slot, before);
+  const freedBefore = before === undefined ? 0 : cutCost(slot, before.made);
   texts.texts.delete(slot);
-  texts.texts.set(slot, keep);
+  texts.texts.set(slot, { made: keep, readAt: before?.readAt ?? Date.now(), whole, chars: ask.how === "redact" ? ask.text.length : 0 });
   texts.bytes += cost - freedBefore;
   cuts.bytes += cost - freedBefore + opened;
+  withinBudget(cuts);
+}
+
+/** The cuts read longest ago dropped until `cuts` is within its bound. */
+function withinBudget(cuts: CutsOf): void {
   // The least recently used go first: the set read or written longest ago, its oldest texts (this set is the newest),
   // and a set left empty with them, its own entry's cost given back.
   for (const [oldSet, old] of cuts.sets) {
     if (cuts.bytes <= cutBudget.bytes) break;
     for (const [oldSlot, oldMade] of old.texts) {
       if (cuts.bytes <= cutBudget.bytes) break;
-      const freed = cutCost(oldSlot, oldMade);
+      const freed = cutCost(oldSlot, oldMade.made);
       old.texts.delete(oldSlot);
       old.bytes -= freed;
       cuts.bytes -= freed;
@@ -859,7 +930,7 @@ async function cutsSettled<T>(options: TimelineOptions, make: (options: Timeline
   const named = options.redact && cutOfRedactor.get(options.redact);
   const ours = (cutter: object | undefined) => cutter !== undefined && cutOfRedactor.get(cutter) === named;
   if (!named || named.here || !ours(options.holds) || !ours(options.held) || (options.calls && !ours(options.calls.redact))) return make(options);
-  const { store, set, since, values } = named;
+  const { store, set, values } = named;
   // What the worker made for these rows, whether or not it could be kept for the next read too.
   const answers = new Map<string, string | boolean>();
   for (;;) {
@@ -869,14 +940,14 @@ async function cutsSettled<T>(options: TimelineOptions, make: (options: Timeline
       const known = answers.get(slot) ?? cutKept(store.origin, set, slot);
       if (known !== undefined) return known;
       if (inlineRoom(ask.text.length)) {
-        const made = rowCut(ask, values);
-        keepCut(store, set, since, slot, made);
+        const { made, whole } = rowCutRead(ask, values);
+        keepCut(named, slot, ask, made, whole);
         return made;
       }
       missing.set(slot, ask);
       return standIn(ask);
     });
-    const made = await make({ ...options, redact, holds, held, ...(options.calls ? { calls } : {}) });
+    const made = await make({ ...options, redact, holds, held, questionRedact: calls.redact, ...(options.calls ? { calls } : {}) });
     if (!missing.size) return made;
     await cutMissing(named, missing, answers);
   }
@@ -889,7 +960,8 @@ const standIn = (ask: RowCutAsk): string | boolean =>
   ask.how === "holds" ? false : "x".repeat(Math.min(ask.text.length, "shown" in ask ? ask.shown + 1 : ask.text.length));
 
 /** Each of `missing` cut in the worker, or taken from the read already waiting for it, into `answers` and kept. */
-async function cutMissing({ store, set, since, values }: NamedCut, missing: ReadonlyMap<string, RowCutAsk>, answers: Map<string, string | boolean>): Promise<void> {
+async function cutMissing(named: NamedCut, missing: ReadonlyMap<string, RowCutAsk>, answers: Map<string, string | boolean>): Promise<void> {
+  const { store, set, since, values } = named;
   let under = cutting.get(store.origin);
   if (!under) cutting.set(store.origin, (under = new Map()));
   const theirs: Promise<unknown>[] = [];
@@ -906,9 +978,9 @@ async function cutMissing({ store, set, since, values }: NamedCut, missing: Read
     waited.then(over, over);
     under.set(key, waited);
   }
-  const own = cutRowsOffLoop([...mine.keys()], values, (ask, made) => {
+  const own = cutRowsOffLoop([...mine.keys()], values, (ask, made, whole) => {
     const { slot, resolve } = mine.get(ask)!;
-    keepCut(store, set, since, slot, made);
+    keepCut(named, slot, ask, made, whole);
     // As kept: a copy that holds no reference to the text it was cut from.
     const copy = cutCopy(made);
     answers.set(slot, copy);
@@ -923,7 +995,7 @@ async function cutMissing({ store, set, since, values }: NamedCut, missing: Read
 
 /** The value set (rowCutsOnce's `set`: the run and its whole cut's digest) and the `since` each of rowCutsOnce's redactors
  *  was made for, by the function: a render's options name the set they cut by only through these, never a caller's own. */
-type NamedCut = { readonly store: Store; readonly set: string; readonly since: number; readonly values: readonly string[]; readonly here: boolean };
+type NamedCut = { readonly store: Store; readonly set: string; readonly facts: () => CutFacts; readonly since: number; readonly values: readonly string[]; readonly here: boolean };
 const cutOfRedactor = new WeakMap<object, NamedCut>();
 
 /** What each store's readers last rendered of a run's rows (runTimeline's render, its rows before the passes after it),
@@ -993,7 +1065,7 @@ async function renderCost(key: string, at: string, rows: readonly TimelineEvent[
  *  each kept text (its set, its slot and what was made of it), so a test can read that nothing a run wrote is kept. */
 export function cutsKeptOf(store: Store): { bytes: number; texts: number; sets: number; kept: { set: string; slot: string; made: string | boolean }[] } {
   const cuts = cutsKept.get(store.origin);
-  const kept = [...(cuts?.sets ?? [])].flatMap(([set, of]) => [...of.texts].map(([slot, made]) => ({ set, slot, made })));
+  const kept = [...(cuts?.sets ?? [])].flatMap(([set, of]) => [...of.texts].flatMap(([slot, { made }]) => (made === undefined ? [] : [{ set, slot, made }])));
   return { bytes: cuts?.bytes ?? 0, texts: kept.length, sets: cuts?.sets.size ?? 0, kept };
 }
 

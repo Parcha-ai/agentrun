@@ -70,7 +70,7 @@ import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, setti
 import { capacityEndMessage, createRefusal, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
 import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, RESTARTED_WORDS, waitingWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
-import { callExecution, inToolCall, paidCallId, stopRun } from "../paid-calls.js";
+import { answerRead, callExecution, inToolCall, paidCallId, stopRun } from "../paid-calls.js";
 import { archilBoxRegion, archilRegionsEnabled } from "../archil-settings.js";
 import { withArchilKey } from "./archil-key.js";
 import { cleanupProviderOptions, type JanitorDeps, keptMountRevoke } from "./computer-janitor.js";
@@ -1577,6 +1577,11 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   /** The wait for the current one's connection, while one goes on: `done` settles once it is back (true), or the claim
    *  has gone on without it. `told`: a call of the run's was answered that it was cut, never yet that it was lost. */
   type Cut = { readonly held: ProviderComputer; readonly stop: AbortController; readonly done: Promise<boolean>; told: "nothing" | "cut" | "lost" };
+  /** A call was answered `how` of `one`. An answer nobody reads tells nobody: the next tool call is told then. Outside the
+   *  run's tool calls only a caller that asked to hear of a loss reads it (ComputerForClaimDeps.onLost). */
+  const tell = (one: Cut | undefined, how: "cut" | "lost"): void => {
+    if (one && one.told !== "lost" && answerRead(renewal.lost !== undefined)) one.told = how;
+  };
   let cut: Cut | undefined;
   /** The claim keeps its computer for a later one, or closed its line: a dead connection is its own doing from here, or
    *  the next claim's to find. Nothing waits for the computer, calls it lost or deletes it. */
@@ -1602,7 +1607,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
    *  of the loss `of`, but for a call answered already while it ran: the next tool call is told then. */
   const unsentAnswer = (held: ProviderComputer, why: string, of?: Cut): ComputerError => {
     const id = paidCallId();
-    if (of && !cutOn.has(callExecution() ?? "")) of.told = "lost";
+    if (!cutOn.has(callExecution() ?? "")) tell(of, "lost");
     // With no id, whether it sent something is not known.
     const none = id !== undefined && !sentBy.get(held)?.get(id);
     if (!none) over(held);
@@ -1646,10 +1651,10 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     const back = await within(going.done, [signal], renewal.bounds.sayMs);
     if (state.spent) return state.spent;
     if (back === false && lost.has(held)) {
-      going.told = "lost";
+      tell(going, "lost");
       return cutBy(held, why);
     }
-    if (going.told === "nothing") going.told = "cut";
+    tell(going, "cut");
     return cutError();
   };
   /** How long `held` has been silent, in ms: 0 while it answers, asked with a call of its own, so a quiet connection or a
@@ -1698,7 +1703,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
         if (unproven.has(held)) return { ok: false, error: lost.has(held) ? cutBy(held, { code: "gone", message: "" }) : { code: "gone", message: waitingWords(held.ref.name) } };
         const waiting = cutOf(held);
         if (waiting && !(await within(waiting.done, signals))) {
-          if (lost.has(held) && waiting.told === "nothing") waiting.told = "lost";
+          if (lost.has(held) && waiting.told === "nothing") tell(waiting, "lost");
           return { ok: false, error: lost.has(held) ? cutBy(held, { code: "gone", message: "" }) : { code: "gone", message: waitingWords(held.ref.name) } };
         }
         const turn = held.line.turn();
@@ -1711,7 +1716,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
         if (going) await within(going.done, signals, renewal.bounds.sayMs);
         if (state.spent) return { ok: false, error: state.spent };
         if (!lost.has(held)) return answered;
-        if (going?.told === "nothing") going.told = "lost";
+        if (going?.told === "nothing") tell(going, "lost");
         return { ok: false, error: cutBy(held, answered.error) };
       }
     },
@@ -1827,6 +1832,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
         // other answer stands, and starts nothing.
         if (superseded(state, held)) {
           if (answered.error.code !== "gone") return answered;
+          if (untold?.held === held) tell(untold, "lost");
           over(held);
           return { ok: false, error: cutBy(held, answered.error) };
         }

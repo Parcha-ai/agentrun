@@ -190,3 +190,46 @@ test("Postgres migration 0047 adds run_attempts.version to a store at 0046: null
   assert.equal(taken?.runId, "run-kept", "a drained claim of no build holds nothing, a new runner there or not");
   assert.deepEqual((await sql.query("SELECT runner, version FROM run_attempts ORDER BY epoch")).rows, [{ runner: "old-1", version: null }, { runner: "old-2", version: OLD }]);
 });
+
+/** A run handed back while the other build has a runner that is still there but draining. */
+async function drainingFleet(t, extra = []) {
+  const { store } = await storeOn(t);
+  await fleet(store, [["old-1", OLD], ["old-2", OLD], ["new-1", NEW], ...extra]);
+  await handedBack(store);
+  await store.settings.put("runner.draining.v1.inc-new-1", "new-1");
+  return store;
+}
+
+test("the only runner of the other build is draining, so the same build claims the hand-back at once", async (t) => {
+  const store = await drainingFleet(t);
+  assert.deepEqual(await store.runs.claimable({ runner: "old-2" }), ["run-1"], "the memory path sees the hand-back");
+  const [taken] = await store.runs.claimMany("old-2", 1, LEASE);
+  assert.equal(taken?.runId, "run-1");
+});
+
+test("one runner of the other build drains and the other still claims the hand-back", async (t) => {
+  const store = await drainingFleet(t, [["new-2", NEW]]);
+  assert.equal(await store.claim("run-1", "old-2", LEASE), null);
+  assert.equal((await store.claim("run-1", "new-2", LEASE))?.runId, "run-1");
+});
+
+test("a replacement with the draining runner's name holds the hand-back again", async (t) => {
+  const store = await drainingFleet(t);
+  await store.runners.put({ runner: "new-1", incarnation: "replacement", refused: null, version: NEW });
+  assert.equal(await store.claim("run-1", "old-2", LEASE), null);
+  assert.equal((await store.claim("run-1", "new-1", LEASE))?.runId, "run-1");
+});
+
+test("an earlier build that says nothing about draining still holds a hand-back", async (t) => {
+  const { store } = await storeOn(t);
+  await fleet(store, [["new-1", NEW], ["new-2", NEW], ["old-1", OLD]]);
+  await handedBack(store, { hander: "new-1" });
+  assert.equal(await store.claim("run-1", "new-2", LEASE), null);
+  assert.equal((await store.claim("run-1", "old-1", LEASE))?.runId, "run-1");
+});
+
+test("an untaken stop bypasses the hold even when only part of the other build is draining", async (t) => {
+  const store = await drainingFleet(t, [["new-2", NEW]]);
+  await store.command("run-1", { kind: "stop", body: {} });
+  assert.equal((await store.claim("run-1", "old-2", LEASE))?.runId, "run-1");
+});

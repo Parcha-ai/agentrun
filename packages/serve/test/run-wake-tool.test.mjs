@@ -630,7 +630,7 @@ test("a run's ended wakes: the newest five stay, spent and at rest together, and
     for (const [id, disabled] of kinds) {
       clock.now += 60_000;
       await store.triggers.create({ id: `${runId}-${id}`, agentId: "agent-1", name: `${runId} ${id}`, enabled: true, source: { kind: "schedule", at }, nextAt: NOW - 60_000, catchupWindowS: 3_600, target: wakeTarget(runId, { by: "run", reason: "Look." }) });
-      await store.triggers.update(`${runId}-${id}`, { enabled: false, nextAt: null, disabled });
+      await store.triggers.update(`${runId}-${id}`, { enabled: false, nextAt: null, disabled: disabled && { ...disabled, at: new Date(clock.now).toISOString() } });
     }
     await before();
     return next(runId);
@@ -642,6 +642,9 @@ test("a run's ended wakes: the newest five stay, spent and at rest together, and
   };
   assert.deepEqual(await left("rest", [1, 2, 3, 4, 5, 6, 7].map((n) => [`r${n}`, rests])), { ids: ["r3", "r4", "r5", "r6", "r7"], refused: undefined });
   assert.deepEqual(await left("both", [["s1", null], ["r2", rests], ["s3", null], ["r4", rests], ["r5", rests], ["s6", null], ["r7", rests]]), { ids: ["r4", "r5", "r7", "s3", "s6"], refused: undefined });
+  // A repeating wake set before all of them that ended after them.
+  const last = async () => store.triggers.update("last-r1", { enabled: false, nextAt: null, disabled: { ...rests, at: new Date(clock.now + 60_000).toISOString() } });
+  assert.deepEqual(await left("last", [1, 2, 3, 4, 5, 6].map((n) => [`r${n}`, rests]), last), { ids: ["r1", "r3", "r4", "r5", "r6"], refused: undefined }, "by when they ended, not by when they were set");
   const person = (reason) => ({ at, reason });
   const kept = await left("person", [["gone", person("removed_by_person")], ["off", person("turned_off_by_person")], ...[1, 2, 3, 4, 5, 6].map((n) => [`r${n}`, rests])]);
   assert.match(kept.refused, /a person took a wake of yours away/);

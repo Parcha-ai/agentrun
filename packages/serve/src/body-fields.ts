@@ -14,7 +14,7 @@ export const RUN_FIELDS = ["input", "host_scope", "turn_rates", "operator_system
 export const DEFINITION_BODY_FIELDS = ["definition", "skills", "note"] as const;
 
 /** A message to a run, beside the launch secrets. */
-export const MESSAGE_FIELDS = ["content", "said", "learn", "question_asked_at", "expect_mode", "follow_up_after", "resolve_only", "max_cost_usd", "after_message_id", "model_access"] as const;
+export const MESSAGE_FIELDS = ["content", "answers", "said", "learn", "question_asked_at", "expect_mode", "follow_up_after", "resolve_only", "max_cost_usd", "after_message_id", "model_access"] as const;
 
 /** An email account, saved or tested (email/account.ts accountOf). */
 const EMAIL_FIELDS = ["preset", "address", "user", "password", "imap", "smtp"] as const;
@@ -94,6 +94,7 @@ export const BODY_FIELDS = {
   saveSlack: ["url", "events"],
   createTrigger: TRIGGER_FIELDS,
   updateTrigger: TRIGGER_FIELDS,
+  handPullRequestEvent: ["key", "pull_request", "event", "body"],
   releaseTriggerFiring: ["error", "reason"],
   // Stream's secret, given to a trigger whose sender makes it (server.ts setTriggerSecret).
   setTriggerSecret: ["secret"],

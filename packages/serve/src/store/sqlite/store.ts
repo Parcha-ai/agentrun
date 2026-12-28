@@ -40,7 +40,7 @@ import {
   RevisionMoved, SignInHandedTo, SignInMissing, type SignIns, type SignInRow, type SignInTombstoneRow, type ViewerKind,
   type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type ComputerOwedRow, type OwedPrice, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
   OBSERVATION_MEASUREMENT_PREFIX, type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
-  DRAIN_HAND_BACK_HELD_MS, KEPT_PREFIX, RUNNER_ROWS_KEPT_MS, RUNNER_STALE_MS, type RunnerRow, type Runners, tombstoneMetrics,
+  DRAIN_HAND_BACK_HELD_MS, KEPT_PREFIX, RUNNER_DRAIN_PREFIX, RUNNER_ROWS_KEPT_MS, RUNNER_STALE_MS, type RunnerRow, type Runners, tombstoneMetrics,
   type RenewResult, agentComputerHoldKey, agentComputerRecordKey, endedReason, stopHolds,
 } from "../store.js";
 import { dropToolContent, toolAdmissions } from "../tool-admission.js";
@@ -326,7 +326,7 @@ const lockCommandsOf = (tx: Tx, runId: string): Promise<void> => tx.dialect.lock
  *  The SQL tells the branches apart by place: the stop/cancel EXISTS is OR'ed beside a parenthesis holding the wake and
  *  the answer, and only that parenthesis carries `AND NOT keptElsewhere`.
  *  With `claimer` too, a running run its runner handed back for its drain is left out while drainHeld says so: to a
- *  claimer of that claim's build, while a runner of another build is there (DRAIN_HAND_BACK_HELD_MS).
+ *  claimer of that claim's build, while a runner of another build still claims (DRAIN_HAND_BACK_HELD_MS).
  *  A run that waits for a runner of this build (new-runner-wait.ts) is in before its wait ends: every claimer that runs
  *  this rule is one. */
 const claimableIn = (d: Dialect, n: StoreNow, claimer?: string): { sql: string; params: SqliteValue[] } => {
@@ -350,15 +350,17 @@ const claimableIn = (d: Dialect, n: StoreNow, claimer?: string): { sql: string; 
 /** The run's latest claim handed it back for its runner's drain (its attempt's cut 'drain', at the epoch the release left
  *  one behind, so no lease that ran out or later claim reads so) within DRAIN_HAND_BACK_HELD_MS of the hand-back, and
  *  `claimer` is a runner of that claim's build (both runners rows' version, the claim's kept on its attempt), while a
- *  runner of another build is there (its row seen within RUNNER_STALE_MS, claiming) and the run has no untaken stop or
- *  cancel. In a roll, the claimer may be the next runner of the build being replaced to drain: the run waits for one of
+ *  runner of another build still claims (seen within RUNNER_STALE_MS, no refusal or drain mark for this incarnation).
+ *  A runner of an earlier build leaves no mark and counts as before. The run has no untaken stop or cancel.
+ *  In a roll, the claimer may be the next runner of the build being replaced to drain: the run waits for one of
  *  the build that replaces it. A null build on either side (a claim or row an earlier build wrote) holds nothing, and
  *  with no runner of another build there nothing is held, so no run waits on a runner that is not coming. */
 const drainHeld = (d: Dialect, n: StoreNow, claimer: string): { sql: string; params: SqliteValue[] } => ({
   sql: `EXISTS (SELECT 1 FROM run_attempts drained JOIN runners me ON me.runner = ? AND me.version = drained.version
       WHERE drained.run_id = runs.id AND drained.epoch = runs.epoch - 1 AND drained.cut = 'drain'
         AND EXISTS (SELECT 1 FROM hand_backs back WHERE back.run_id = runs.id AND back.epoch = drained.epoch AND back.at > ${n.sql} - ${d.bigintParam})
-        AND EXISTS (SELECT 1 FROM runners other WHERE other.version <> drained.version AND other.refused IS NULL AND other.seen_at >= ${n.sql} - ${d.bigintParam})
+        AND EXISTS (SELECT 1 FROM runners other WHERE other.version <> drained.version AND other.refused IS NULL AND other.seen_at >= ${n.sql} - ${d.bigintParam}
+          AND NOT EXISTS (SELECT 1 FROM settings WHERE key = '${RUNNER_DRAIN_PREFIX}' || other.incarnation))
         AND NOT EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind IN ('stop', 'cancel')))`,
   params: [claimer, ...n.params, DRAIN_HAND_BACK_HELD_MS, ...n.params, RUNNER_STALE_MS],
 });

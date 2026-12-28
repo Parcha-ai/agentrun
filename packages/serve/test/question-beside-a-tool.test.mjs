@@ -435,9 +435,10 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a question be
   });
 
   // The next runner goes on with the cut-off turn while the person's rows are still on their way to it: they are held for a
-  // time that turn needs to come to its next request.
-  for (const [name, sent, before] of [
+  // time that turn needs to come to its next request, or (`ms`) only until its session is open, its CLI yet to say it took one.
+  for (const [name, sent, before, ms = 3_000] of [
     ["", ["m-1"], true],
+    [" by less than its turn takes to begin", ["m-1"], true, 700],
     [", no turn holding it yet", ["m-1"], false],
     [", the same words sent twice", ["m-1", "m-2"], true],
   ]) test(`answered with the other call still running, its runner lost then, the answer late to the next one${name}: each message is asked once`, { timeout: 120_000 }, async (t) => {
@@ -450,7 +451,7 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a question be
     if (before) await new Promise((resolve) => setTimeout(resolve, 1_500));
     run.loseRunner(async () => {
       await until(async () => (await run.recordOf()).some((one) => one.kind === "agentrun.run_resumed"), "the next runner goes on");
-      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      await new Promise((resolve) => setTimeout(resolve, ms));
     });
     if (!before) await answer();
     await until(() => run.llm.seen.length >= 2, "the answer's request");
