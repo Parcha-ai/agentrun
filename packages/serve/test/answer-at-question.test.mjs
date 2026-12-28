@@ -200,6 +200,7 @@ async function play(t, harness, { when, holding = true, event = false, capped = 
     await server.runs.reopen(RUN, { kind: "steer", body: { text: SECOND, message_id: "m-next" } });
     await server.flush?.();
     await settled(endedAt);
+    assert.ok(llm.seen.at(-1).includes(SECOND), "the model reads the next message");
     return { asked: await asked(), read: read(), named: await rows() };
   }
   const said = await times("user_message", (one) => (one.text ?? one.summary)?.includes(WORDS));
