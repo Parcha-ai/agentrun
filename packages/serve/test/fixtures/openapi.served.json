@@ -42,6 +42,7 @@
         "GET /runs/{run_id}/graph",
         "GET /runs/{run_id}/recordings",
         "GET /runs/{run_id}/trace",
+        "GET /runs/{run_id}/changes",
         "GET /agents/{agent_id}/panes",
         "GET /rollouts",
         "GET /runs/{run_id}/rollouts",
@@ -7175,6 +7176,162 @@
                     "dropped": {
                       "type": "integer",
                       "description": "Spans left out past the 2,000 one read serves: the run's first 2,000 are served."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      }
+    },
+    "/runs/{run_id}/changes": {
+      "get": {
+        "x-agentrun-serve": "runchanges/1",
+        "operationId": "getRunChanges",
+        "tags": [
+          "runs"
+        ],
+        "summary": "What a run changed in files, step by step",
+        "description": "Each file the run's edits and writes changed, with the lines each call added and removed and a patch for each. Readable while the run goes. Its words are the run's Timeline's, cut the same way, so a text cut or withheld there has no numbers here. Only calls that succeeded count. What a command changed is not in it: `partial` says the run ran one. 403 `forbidden` while this server can't read the browser sign-in the run was handed, as its trace answers.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RunId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The run's changes as they stand.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "run_id",
+                    "files",
+                    "partial",
+                    "more",
+                    "final"
+                  ],
+                  "properties": {
+                    "run_id": {
+                      "$ref": "#/components/schemas/Id"
+                    },
+                    "files": {
+                      "type": "array",
+                      "description": "The files the run's edits and writes changed, in the order each was first changed. At most 200.",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "path",
+                          "added",
+                          "removed",
+                          "steps"
+                        ],
+                        "properties": {
+                          "path": {
+                            "type": "string",
+                            "description": "The file as the agent named it: plain text. Two spellings of one file are two entries."
+                          },
+                          "added": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "description": "The sum of its steps' known numbers. Null when none is known."
+                          },
+                          "removed": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "description": "The sum of its steps' known numbers. Null when none is known."
+                          },
+                          "steps": {
+                            "type": "array",
+                            "description": "Each call that changed the file, in order.",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "tool_use_id",
+                                "added",
+                                "removed",
+                                "whole"
+                              ],
+                              "properties": {
+                                "tool_use_id": {
+                                  "type": "string",
+                                  "description": "The call, as its Timeline rows name it."
+                                },
+                                "added": {
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ],
+                                  "minimum": 0,
+                                  "description": "The lines added, counted for each place the call changed; two places on one line count that line twice, since the record does not say where they stand. For a file written whole, its lines. Null when the text is not whole here (cut, withheld) or took too long to compare."
+                                },
+                                "removed": {
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ],
+                                  "minimum": 0,
+                                  "description": "The lines removed, counted as `added` is. Null where `whole` is true: what stood there before is not known."
+                                },
+                                "whole": {
+                                  "type": "boolean",
+                                  "description": "The file was written whole, or its texts could not be compared: there is no patch."
+                                },
+                                "patch": {
+                                  "type": "string",
+                                  "description": "The change as unified hunks, one for each place the call changed. A hunk's line numbers count from the start of the text the agent gave, since the record does not say where in the file that stands. Absent where `whole` is true, and past the bounds (100,000 characters for a step, 1,000,000 for the answer), where the numbers stay."
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "partial": {
+                      "type": "boolean",
+                      "description": "The run also made calls whose changes to files are not known (a command, another tool, one cut off), so more may have changed than is listed."
+                    },
+                    "more": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "The changed files left out past the most this lists."
+                    },
+                    "final": {
+                      "type": "boolean",
+                      "description": "Nothing works on the run now: it completed, failed, or was stopped or cancelled. False: read again to see new changes. A message can open a completed or a stopped run again, and it is then false: read again once the run's own `state` is `working`."
                     }
                   }
                 }
@@ -66613,7 +66770,7 @@
                 "chatgpt"
               ]
             },
-            "description": "The `provider` values `model_access` takes here (RunCreate `model_access`): `claude`, a Claude plan on claude-agent, and `chatgpt`, a ChatGPT plan on codex. Empty while `model_login` is false. The runner that claims a run reads the login, not the server: `chatgpt` is listed only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1800 or later or a canary of this server's own build, or while none is, and only while none of them leaves Codex's network less held than `AGENTRUN_LOGIN_EGRESS` asks. Where it is not listed, a start with it is 503 `unavailable`, nothing written. Absent on an earlier server, which takes `claude` alone where `model_login` is true.",
+            "description": "The `provider` values `model_access` takes here (RunCreate `model_access`): `claude`, a Claude plan on claude-agent, and `chatgpt`, a ChatGPT plan on codex. Empty while `model_login` is false. The runner that claims a run reads the login, not the server: `chatgpt` is listed only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1537 or later or a canary of this server's own build, or while none is, and only while none of them leaves Codex's network less held than `AGENTRUN_LOGIN_EGRESS` asks. Where it is not listed, a start with it is 503 `unavailable`, nothing written. Absent on an earlier server, which takes `claude` alone where `model_login` is true.",
             "x-agentrun-serve": "modellogin/1"
           },
           "model_login_store": {

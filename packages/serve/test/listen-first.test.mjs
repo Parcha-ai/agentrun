@@ -91,6 +91,7 @@ test("until the server is ready, it answers warming: health says so, the API ans
   const refused = await api.json();
   assert.equal(refused.error.code, "unavailable");
   assert.equal(refused.error.retryable, true);
+  assert.equal(refused.error.details?.reason, "server_unavailable", "a client waits out a restart by this");
   assert.match(refused.error.message, /starting/);
   assert.equal(refused.error.request_id, api.headers.get("x-request-id"), "the error names the id in the header");
   // A caller's own X-Request-Id (a proxy's UUID) is the warming answer's id too (requestIdOf).
@@ -171,6 +172,7 @@ test("after a standby takes over, a held read keeps its place until its answer e
   assert.equal(answers[2].retryAfter, "1");
   assert.equal(answers[2].body.error.code, "unavailable");
   assert.equal(answers[2].body.error.retryable, true);
+  assert.equal(answers[2].body.error.details?.reason, "server_unavailable");
 });
 
 test("a request held behind another caller's is served as its own at the takeover: never in that caller's workspace or account, which it would read, write and keep its idempotent answer in", async (t) => {

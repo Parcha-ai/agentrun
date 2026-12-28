@@ -239,6 +239,8 @@ const SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-acce
 
 /** Codex's command actions that only read: a command made of these alone is `safe` (the note says "safe to repeat"). */
 const READ_ACTIONS = new Set(['read', 'listFiles', 'search']);
+/** The run's step for a summary, in the words a Pi run's timeline has. */
+const SUMMARISED_STEP = 'Summarized older context';
 
 /** The native journal stream that keeps each provider search Codex reported (`{ id, input }`), before its call and row. */
 const WEB_SEARCH_STREAM = 'codex.web_search';
@@ -1785,6 +1787,11 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       const handlers: AppServerOptions = {
         onNotification: (n) => {
           const child = children?.of(n.params);
+          // A summary Codex finished, the main thread's or a sub-agent's: a step on that conversation, after any search
+          // still on its way into the log. One refused, cut off or stopped never completes its item.
+          if (n.method === 'item/completed' && n.params?.item?.type === 'contextCompaction') {
+            afterSearches(() => ctx.live({ type: 'notice', text: SUMMARISED_STEP, ...(child === undefined ? {} : { conversation: child }) }));
+          }
           if (children && child !== undefined) {
             heard(n.method);
             children.note(child, n);

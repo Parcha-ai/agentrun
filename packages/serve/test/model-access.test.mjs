@@ -332,6 +332,36 @@ test("a runner of an earlier build would run model_access on a key: a start with
   assert.equal((await chatgpt()).status, 422);
 });
 
+test("a ChatGPT login waits for every runner to be 0.1.0-beta.1537, the first release that can hold Codex's network; a Claude login does not", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t, { runner: false, runnerApart: true, launchHook: { url: "http://127.0.0.1:9/agentrun/firings", secret: mintSecret() } });
+  for (const [id, harness, model] of [["codex", "codex", "chatgpt/gpt-6.1-sol"], ["claude", "claude-agent", "anthropic/claude-sonnet-5-5"]]) assert.equal((await api("POST", "/agents", agent(id, { harness, model }))).status, 201);
+  const runner = async (name, version) => {
+    await store.runners.put({ runner: name, incarnation: `i-${name}`, refused: null, slots: 1, version });
+    await store.settings.put(`runner.run_isolation.v1.i-${name}`, "uid");
+  };
+  const providers = async () => (await api("GET", "/capabilities")).body.features.model_login_providers;
+  const start = (id, model_access) => api("POST", `/agents/${id}/runs`, { input: { content: "hi" }, model_access });
+  const runs = async (id) => (await api("GET", `/agents/${id}/runs`)).body.runs.length;
+
+  // One release below the floor, beside a runner at it.
+  await runner("new", "0.1.0-beta.1537");
+  await runner("old", "0.1.0-beta.1536");
+  assert.deepEqual(await providers(), ["claude"]);
+  const refused = await start("codex", CHATGPT);
+  assert.equal(refused.status, 503, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.code, "unavailable");
+  assert.ok(refused.body.error.retry_after_ms > 0, JSON.stringify(refused.body));
+  assert.match(refused.body.error.message, /old at 0\.1\.0-beta\.1536/);
+  assert.equal(await runs("codex"), 0, "nothing was written");
+  assert.equal((await start("claude", ACCESS)).status, 202, "a Claude login's start is taken");
+
+  await runner("old", "0.1.0-beta.1537");
+  assert.deepEqual(await providers(), ["claude", "chatgpt"]);
+  assert.equal((await start("codex", CHATGPT)).status, 202);
+  assert.equal((await start("claude", ACCESS)).status, 202);
+  assert.deepEqual([await runs("codex"), await runs("claude")], [1, 2]);
+});
+
 test("a server with no runner of its own goes by its runners: model_access is taken while each says its runs are users of their own, 422 while one says they share one, 503 while one says nothing; with none there it queues", { timeout: 120_000 }, async (t) => {
   const { api, store } = await serve(t, { runner: false, runnerApart: true, launchHook: { url: "http://127.0.0.1:9/agentrun/firings", secret: mintSecret() } });
   assert.equal((await api("POST", "/agents", agent("coder", { harness: "claude-agent", model: "anthropic/claude-sonnet-5-5" }))).status, 201);

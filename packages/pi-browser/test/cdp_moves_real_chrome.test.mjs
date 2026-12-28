@@ -20,12 +20,18 @@ const OPTIONS = { skip: NO_CHROME, timeout: 90_000 };
 const doc = (title, body, style = "body{margin:0}") => `<!doctype html><title>${title}</title><style>${style}</style>${body}`;
 const SHELL = "html,body{margin:0;height:100%;overflow:hidden}";
 const PAGES = {
-  "/one": doc("One", `<h1>One</h1><a href="/two">Two</a> <a href="/two" target="_blank">New tab</a>`),
+  "/one": doc("One", `<h1>One</h1><a href="/two">Two</a> <a href="/two" target="_blank">New tab</a> <a href="/late" target="_blank">Late tab</a>`),
+  // A page its server answers after a second, that asks for the rest of itself at once.
+  "/late": doc("Late", `<h1>Late</h1><p id="rest"></p><script>fetch("/rest").then(()=>{rest.textContent="All of it"})</script>`),
   "/two": doc("Two", `<h1>Two</h1><button>Here</button>`),
   "/long": doc("Long", `<button>Top</button><div style="height:5000px"></div>`, "html{scroll-behavior:smooth}body{margin:0}"),
   "/short": doc("Short", `<p>All of it.</p>`),
   // A page that asks for more a moment after its end comes into view, each time.
   "/feed": doc("Feed", `<div id="feed" style="height:3000px"></div><script>let busy=false;addEventListener("scroll",()=>{if(busy||innerHeight+scrollY<document.documentElement.scrollHeight-10)return;busy=true;setTimeout(async()=>{await fetch("/more");feed.style.height=feed.offsetHeight+1000+"px";busy=false},150)})</script>`),
+  // The same page with slow frames: it hears of a scroll at its next one.
+  "/slow-feed": doc("Slow feed", `<div id="feed" style="height:3000px"></div><script>const slow=()=>{for(const end=performance.now()+400;performance.now()<end;);requestAnimationFrame(slow)};requestAnimationFrame(slow);let busy=false;addEventListener("scroll",()=>{if(busy||innerHeight+scrollY<document.documentElement.scrollHeight-10)return;busy=true;setTimeout(async()=>{await fetch("/more");feed.style.height=feed.offsetHeight+1000+"px";busy=false},150)})</script>`),
+  // A page that opens a dialog as it is scrolled, and tells its server once it has loaded.
+  "/asks": doc("Asks", `<div style="height:3000px"></div><script>addEventListener("scroll",()=>alert("Seen"),{once:true});addEventListener("load",()=>fetch("/shown",{method:"POST"}))</script>`),
   // An app's shell: the document does not scroll; a list beside a larger main panel.
   "/app": doc("App", `<div style="display:flex;height:100%"><div id="side" style="width:200px;overflow:auto"><button>Item</button><div style="height:4000px"></div></div><div id="main" aria-label="Results" style="flex:1;overflow:auto"><button>Result</button><div style="height:6000px"></div></div></div>`, SHELL),
   // A chat kept at its newest message: its scrollTop counts down from 0 at its bottom.
@@ -43,11 +49,12 @@ async function site(t) {
   const server = http.createServer((req, res) => {
     const { pathname } = new URL(req.url, "http://x");
     res.setHeader("content-type", "text/html");
+    if (req.method === "POST") posts.push(pathname);
     if (pathname.startsWith("/sent")) {
-      if (req.method === "POST") posts.push(pathname);
       if (pathname === "/sent-unkept") res.setHeader("cache-control", "no-store");
       return res.end(doc("Sent", `<h1>Sent once</h1><a href="/two">Two</a>`));
     }
+    if (pathname === "/late" || pathname === "/rest") return void setTimeout(() => res.end(PAGES[pathname] ?? ""), 1_000);
     return res.end(PAGES[pathname] ?? "");
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -55,13 +62,14 @@ async function site(t) {
   return { base: `http://127.0.0.1:${server.address().port}`, posts };
 }
 
-/** A real Chrome on its blank page, the driver on it, and the local site. */
-async function open(t) {
+/** A real Chrome on its blank page, or on the site's page `first`, the driver on it, and the local site. */
+async function open(t, first) {
+  const { base, posts } = await site(t);
   const root = await scratch(t, "cdpm-", "/tmp");
   const profile = path.join(root, "profile");
   const tmp = path.join(root, "t");
   await mkdir(tmp);
-  const chrome = spawn(CHROME, ["--headless=new", "--no-first-run", "--no-default-browser-check", "--password-store=basic", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", "about:blank"], { stdio: "ignore", detached: true, env: { ...process.env, TMPDIR: tmp } }); // key-gate: loopback-rule a test Chrome's DevTools socket
+  const chrome = spawn(CHROME, ["--headless=new", "--no-first-run", "--no-default-browser-check", "--password-store=basic", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", first ? `${base}${first}` : "about:blank"], { stdio: "ignore", detached: true, env: { ...process.env, TMPDIR: tmp } }); // key-gate: loopback-rule a test Chrome's DevTools socket
   t.after(async () => {
     try { process.kill(-chrome.pid, "SIGKILL"); } catch { /* gone */ }
     await new Promise((resolve) => (chrome.exitCode !== null || chrome.signalCode !== null ? resolve() : chrome.once("exit", resolve)));
@@ -74,7 +82,6 @@ async function open(t) {
   assert.ok(at, "Chrome opened its debugging port");
   const driver = await cdpDriver()({ sdkCdpUrl: at });
   t.after(() => driver.close(), { timeout: 30_000 });
-  const { base, posts } = await site(t);
   const run = (...actions) => driver.run({ actions });
   return { driver, base, posts, run, goto: (to) => run({ op: "goto", url: `${base}${to}` }) };
 }
@@ -103,8 +110,19 @@ test("a real Chrome: scroll moves a screen, to the bottom and to the top, with n
 
 test("a real Chrome: bottom goes to a growing page's bottom once and says the page grew", OPTIONS, async (t) => {
   const { run, goto } = await open(t);
-  await goto("/feed");
-  assert.match(await run({ op: "scroll", to: "bottom" }), /the page is now \d+ px down, 1000 px more below; the page grew by 1000 px$/);
+  for (const page of ["/feed", "/slow-feed"]) {
+    await goto(page);
+    assert.match(await run({ op: "scroll", to: "bottom" }), /the page is now \d+ px down, 1000 px more below; the page grew by 1000 px$/, page);
+  }
+});
+
+test("a real Chrome: a page the driver has just come to may open a dialog as it is scrolled", OPTIONS, async (t) => {
+  const { run, posts } = await open(t, "/asks");
+  for (const end = Date.now() + 20_000; !posts.includes("/shown") && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(posts.includes("/shown"), "the page has loaded");
+  const from = Date.now();
+  assert.match(await run({ op: "scroll", to: "bottom" }), /the page is now at the bottom, \d{4} px down; the page did not grow/);
+  assert.ok(Date.now() - from < 15_000, `the dialog held it ${Date.now() - from} ms`);
 });
 
 test("a real Chrome: an id scrolls the panel that holds it; with none, a document that does not scroll leaves it to the main panel, a frame's and a reversed one's too", OPTIONS, async (t) => {
@@ -180,6 +198,14 @@ test("a real Chrome: back in a tab a link opened is refused with the opener's ad
   assert.match(await clickOn(own, "link", "New tab"), /the page opened a new tab; now driving it/);
   await assert.rejects(run({ op: "back" }), (error) => error.failure.code === "refused" && error.message.includes(`Another tab opened this one, from ${base}/one: to return to that page, open it with a goto action.`));
   assert.equal(await driver.url(), `${base}/two`);
+});
+
+test("a real Chrome: a tab a link opened is told with its address and shown with its page, its server slow to answer", OPTIONS, async (t) => {
+  const own = await open(t);
+  const { driver, base, goto } = own;
+  await goto("/one");
+  assert.match(await clickOn(own, "link", "Late tab"), new RegExp(`now driving it: ${base}/late\\.`));
+  assert.match((await driver.page()).text, /Late[^]*All of it/, "with what it asked for as it loaded");
 });
 
 test("a real Chrome: back to a form's result shows the browser's copy, or says it has none; the form is never sent again", OPTIONS, async (t) => {

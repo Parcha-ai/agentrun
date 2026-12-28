@@ -697,6 +697,35 @@ const RUN_USAGE = {
     purged_at: { type: "string", format: "date-time", description: "Beside `purged`: when the run was purged, its tombstone's `purged_at`.", "x-agentrun-serve": "runusage/8" },
   },
 };
+/** GET /runs/{run_id}/changes's answer (run-changes.ts). */
+const CHANGED_LINES = { type: ["integer", "null"], minimum: 0 };
+const RUN_CHANGES = closed({
+  run_id: ref("schemas/Id"),
+  files: {
+    type: "array", description: "The files the run's edits and writes changed, in the order each was first changed. At most 200.",
+    items: closed({
+      path: { type: "string", description: "The file as the agent named it: plain text. Two spellings of one file are two entries." },
+      added: { ...CHANGED_LINES, description: "The sum of its steps' known numbers. Null when none is known." },
+      removed: { ...CHANGED_LINES, description: "The sum of its steps' known numbers. Null when none is known." },
+      steps: {
+        type: "array", description: "Each call that changed the file, in order.",
+        items: {
+          type: "object", additionalProperties: false, required: ["tool_use_id", "added", "removed", "whole"],
+          properties: {
+            tool_use_id: { type: "string", description: "The call, as its Timeline rows name it." },
+            added: { ...CHANGED_LINES, description: "The lines added, counted for each place the call changed; two places on one line count that line twice, since the record does not say where they stand. For a file written whole, its lines. Null when the text is not whole here (cut, withheld) or took too long to compare." },
+            removed: { ...CHANGED_LINES, description: "The lines removed, counted as `added` is. Null where `whole` is true: what stood there before is not known." },
+            whole: { type: "boolean", description: "The file was written whole, or its texts could not be compared: there is no patch." },
+            patch: { type: "string", description: "The change as unified hunks, one for each place the call changed. A hunk's line numbers count from the start of the text the agent gave, since the record does not say where in the file that stands. Absent where `whole` is true, and past the bounds (100,000 characters for a step, 1,000,000 for the answer), where the numbers stay." },
+          },
+        },
+      },
+    }),
+  },
+  partial: { type: "boolean", description: "The run also made calls whose changes to files are not known (a command, another tool, one cut off), so more may have changed than is listed." },
+  more: { type: "integer", minimum: 0, description: "The changed files left out past the most this lists." },
+  final: { type: "boolean", description: "Nothing works on the run now: it completed, failed, or was stopped or cancelled. False: read again to see new changes. A message can open a completed or a stopped run again, and it is then false: read again once the run's own `state` is `working`." },
+});
 /** GET /runs/{run_id}/trace's answer (run-trace.ts). */
 const RUN_TRACE = {
   type: "object", additionalProperties: false, required: ["run_id", "model_requests", "spans", "dropped"],
@@ -3462,6 +3491,15 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "Each model request that answered and each tool call of the run as one span: when it started and ended, how it ended, a request's model, tokens (input, cache read, cache write, output) and cost, and a call's tool, the head of its arguments and output, and what was charged under it. Readable while the run goes: read it again to see new spans. Its words are the run's Timeline's, cut the same way. 403 `forbidden` while this server can't read the browser sign-in the run was handed, as its graph answers. A trace says only what the run's record keeps: see `model_requests`.",
       parameters: [ref("parameters/RunId")],
       responses: { "200": json(RUN_TRACE, "The run's spans as they stand."), ...errors(401, 403, 404, 429, 500) },
+    },
+  },
+  "/runs/{run_id}/changes": {
+    get: {
+      operationId: "getRunChanges", tags: ["runs"], summary: "What a run changed in files, step by step",
+      description: "Each file the run's edits and writes changed, with the lines each call added and removed and a patch for each. Readable while the run goes. Its words are the run's Timeline's, cut the same way, so a text cut or withheld there has no numbers here. Only calls that succeeded count. What a command changed is not in it: `partial` says the run ran one. 403 `forbidden` while this server can't read the browser sign-in the run was handed, as its trace answers.",
+      parameters: [ref("parameters/RunId")],
+      responses: { "200": json(RUN_CHANGES, "The run's changes as they stand."), ...errors(401, 403, 404, 429, 500) },
+      "x-agentrun-serve": "runchanges/1",
     },
   },
   "/agents/{agent_id}/panes": {
