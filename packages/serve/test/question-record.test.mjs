@@ -97,6 +97,26 @@ test("2, 3, 10. the file view, store view, full read and stream agree", async t 
   }
 });
 
+test("redaction keeps choice fields at their limits and omits only those that grow past them", async t => {
+  withEnv(t, { FAUX_HELD_API_KEY: "test-key" }, ["FAUX_HELD_API_KEY"]);
+  const { api } = await serve(t, { faux: new URL("./fixtures/faux-question-choices.mjs", import.meta.url).pathname });
+  assert.equal((await api("POST", "/agents", { definition: { id: "forms", name: "Forms", instructions: "Ask.", tools: ["ask_person"] } })).status, 201);
+  const form = (suffix, room) => {
+    const field = limit => "x".repeat(limit - room) + suffix;
+    return { ...one, header: field(60), options: [{ label: "Move", description: field(1000), preview: field(8000) }, options[1]] };
+  };
+  const questions = [form("HELD_VALUE", 8), form("HELD_VALUE", 10)];
+  const id = (await api("POST", "/agents/forms/runs", { input: { content: JSON.stringify([{ questions }]) } })).body.run_id;
+  const { rows } = await follow(api, id, ["input_required"]);
+  const pending = (await api("GET", "/runs/" + id)).body.pending;
+  const call = (await api("GET", "/runs/" + id + "/timeline?calls=whole")).body.rows.find(r => r.kind === "tool_use");
+  const expected = [
+    { ...one, options: [{ label: "Move", left_out: ["description", "preview"] }, options[1]] },
+    form("[redacted]", 10),
+  ];
+  for (const row of [pending, rows.find(r => r.kind === "waiting"), call, call.tool_input]) assert.deepEqual(row.questions, expected);
+});
+
 test("7, 11. the shared limit drops previews then choices across calls and preserves long plain questions", () => {
   const big = { question: "x".repeat(2000) };
   const choices = { ...big, options: ["A","B","C","D"].map(label => ({ label, description: "d".repeat(1000), preview: "p" })) };

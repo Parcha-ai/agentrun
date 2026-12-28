@@ -28,6 +28,13 @@ const clean = (value: unknown, lines = false) => typeof value === "string"
   ? value.replace(invisible, c => lines && /[\r\n]/.test(c) ? c : "") : "";
 const length = (text = "") => [...text].length;
 const clip = (text: string, max: number) => [...text].slice(0, max).join("");
+// A replacement can expand a valid field. Both the input and the displayed text must fit.
+function optionalText(text: string, max: number, redact: (s: string) => string): string | undefined {
+  if (!text.trim() || length(text) > max) return;
+  const shown = redact(text);
+  return length(shown) <= max ? shown : undefined;
+}
+
 function omit(option: Choice, key: "description" | "preview") {
   delete option[key];
   (option.left_out ??= []).push(key);
@@ -47,9 +54,10 @@ function choices(list: unknown, multi: boolean, redact: (s: string) => string): 
     const option: Choice = { label };
     for (const key of ["description", "preview"] as const) {
       if (item[key] === undefined) continue;
-      const text = clean(item[key], true);
-      if (!text.trim() || length(text) > (key === "description" ? 1000 : 8000) || (key === "preview" && multi)) omit(option, key);
-      else option[key] = redact(text);
+      const text = key === "preview" && multi ? undefined
+        : optionalText(clean(item[key], true), key === "description" ? 1000 : 8000, redact);
+      if (text === undefined) omit(option, key);
+      else option[key] = text;
     }
     options.push(option);
     if (options.length > 4) return;
@@ -72,9 +80,9 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
       continue;
     }
     const multiSelect = item.multiSelect === true;
-    const header = clean(item.header);
+    const header = optionalText(clean(item.header), 60, redact);
     const q: Question = { question: clip(question, 2000), multiSelect };
-    if (header.trim() && length(header) <= 60) q.header = redact(header);
+    if (header !== undefined) q.header = header;
     const options = length(text) <= 2000 && question === q.question && (item.multiSelect === undefined || typeof item.multiSelect === "boolean")
       ? choices(item.options, multiSelect, redact) : undefined;
     if (options) q.options = options;
