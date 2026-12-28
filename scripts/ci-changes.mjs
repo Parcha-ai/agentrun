@@ -42,7 +42,7 @@ export const JOBS = {
   // The lean pool's shards (the DSL's, Jev's, the examples' and the workflow tests) and the lean job that reads them,
   // with the action that gets its toolchain.
   lean: ['packages/dsl/', 'packages/jev/', 'spec/lean/', '.github/actions/lean-toolchain/', 'examples/', /^packages\/serve\/test\/(?:durable-|node-|record-|pi-runner|typed-submit-contract)[^/]*\.test\.mjs$/],
-  packages: [MANIFEST, 'scripts/verify-packages.mjs', 'pnpm-lock.yaml', 'pnpm-workspace.yaml'],
+  packages: [MANIFEST, 'scripts/verify-packages.mjs', 'scripts/package-allowlist.mjs', 'pnpm-lock.yaml', 'pnpm-workspace.yaml'],
   source: ['scripts/export-source.mjs', 'scripts/verify-source.mjs'],
 };
 
