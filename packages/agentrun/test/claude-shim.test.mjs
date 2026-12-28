@@ -845,7 +845,7 @@ test("the launch keeps how the person's own Claude Code looks and types, and not
   const { shim } = await shimOf(t);
   const home = mkdtempSync(join(tmpdir(), "agentrun-claude-own-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const launched = (files, env = { HOME: home }) => {
+  const launched = (files, env = { HOME: home }, slug = "sea") => {
     rmSync(home, { recursive: true, force: true });
     for (const [path, content] of Object.entries(files)) {
       mkdirSync(dirname(join(home, path)), { recursive: true });
@@ -857,7 +857,7 @@ test("the launch keeps how the person's own Claude Code looks and types, and not
       return existsSync(at) ? readFileSync(at, "utf8") : undefined;
     };
     const { disableDeepLinkRegistration, autoUpdates, ...settings } = JSON.parse(made("settings.json"));
-    const kept = { settings, copyOnSelect: JSON.parse(made(".claude.json")).copyOnSelect, keys: made("keybindings.json"), theme: made("themes/sea.json") };
+    const kept = { settings, copyOnSelect: JSON.parse(made(".claude.json")).copyOnSelect, keys: made("keybindings.json"), theme: made(`themes/${slug}.json`) };
     launch.cleanup();
     assert.deepEqual([disableDeepLinkRegistration, autoUpdates], ["disable", false]);
     return kept;
@@ -877,6 +877,9 @@ test("the launch keeps how the person's own Claude Code looks and types, and not
   for (const vimInsertModeRemaps of [5, true, "<Esc>", ["<Esc>"], null]) assert.deepEqual(launched({ ".claude/settings.json": { vimInsertModeRemaps } }), none, JSON.stringify(vimInsertModeRemaps));
   // One remap the program doesn't support takes none of the others with it.
   assert.deepEqual(launched({ ".claude/settings.json": { vimInsertModeRemaps: { jj: "<Esc>", jk: "<Tab>", kk: 5 } } }), { ...none, settings: { theme: "auto", vimInsertModeRemaps: { jj: "<Esc>" } } });
+  // Any file's name is a theme's, in any script, as in Claude Code.
+  const slug = "海 の.v2";
+  assert.deepEqual(launched({ ".claude/settings.json": { theme: `custom:${slug}` }, [`.claude/themes/${slug}.json`]: '{"base":"light"}' }, undefined, slug), { ...none, settings: { theme: `custom:${slug}` }, theme: '{"base":"light"}' });
   // A theme's name is a file's in their themes folder, never a path out of it.
   assert.deepEqual(launched({ ".claude/settings.json": { theme: "custom:../sea" }, ".claude/sea.json": "{}" }), { ...none, settings: { theme: "custom:../sea" } });
 });

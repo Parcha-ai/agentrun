@@ -935,7 +935,7 @@ function ownLook(env) {
   const remaps = user.vimInsertModeRemaps;
   const supported = Object.entries(typeof remaps === "object" && remaps && !Array.isArray(remaps) ? remaps : {}).filter(([, to]) => to === "<Esc>");
   if (supported.length) settings.vimInsertModeRemaps = Object.fromEntries(supported);
-  const theme = /^custom:([\w-][\w.-]*)$/.exec(settings.theme)?.[1];
+  const theme = /^custom:([^/\\]+)$/.exec(settings.theme)?.[1];
   const paths = ["keybindings.json", ...(theme ? [join("themes", `${theme}.json`)] : [])];
   const files = Object.fromEntries(paths.map((path) => [path, read(join(own, path)).text]));
   return { settings, state: pick(state, OWN_STATE), files };
