@@ -220,6 +220,8 @@ test("a person's stop while the round waits for the summary ends the turn at onc
   let reads = 0;
   let roundThreeDone;
   const reachedWait = new Promise((resolve) => (roundThreeDone = resolve));
+  let summaryAsked;
+  const summaryOut = new Promise((resolve) => (summaryAsked = resolve));
   const tools = () => hostTools({
     read: {
       name: "read",
@@ -235,10 +237,10 @@ test("a person's stop while the round waits for the summary ends the turn at onc
     summaryBeside: undefined,
     readBooked: false,
     tools,
-    onSummary: async (nth, signal) => { if (nth === 1) await waitOrAbort(new Promise(() => {}), signal); },
+    onSummary: async (nth, signal) => { if (nth === 1) { summaryAsked(); await waitOrAbort(new Promise(() => {}), signal); } },
     during: async (srv) => {
       await reachedWait;
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await summaryOut;
       await srv.command("run-1", { kind: "stop", body: {} });
     },
   });
