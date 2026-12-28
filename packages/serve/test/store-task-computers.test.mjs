@@ -137,6 +137,19 @@ test("a limit set late in a session ends with the session, however long it was a
   assert.equal((await a.get("c1")).limitAt, T0 + 36 * HOUR);
 });
 
+test("a computer whose wake failed keeps the machine it names, unless none is its own", async (t) => {
+  const { a } = await two(t);
+  const { machine } = await ready(a, 1);
+  assert.equal(machine.id, "vendor-1");
+  await a.begin("c1", pause());
+  await a.end("c1", "pause-1", { state: "paused", running: false });
+  assert.equal((await a.begin("c1", wake())).ok, true);
+  assert.deepEqual((await a.end("c1", "wake-1", { state: "failed", running: false, error: "refused" })).machine, machine);
+  assert.equal((await a.begin("c1", wake({ id: "wake-2", from: ["failed"] }))).ok, true);
+  const none = await a.end("c1", "wake-2", { state: "failed", running: false, error: "refused", noneOfItsOwn: true });
+  assert.deepEqual(none.machine, { name: machine.name, id: null });
+});
+
 test("a machine nobody could read as stopped goes on counting as running", async (t) => {
   const { a, clock } = await two(t);
   await ready(a, 1);

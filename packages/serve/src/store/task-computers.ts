@@ -22,7 +22,9 @@
 import { storeNow } from "./fence.js";
 import type { SqliteValue, StoreConnection, Tx } from "./sqlite/connection.js";
 
-/** new: no machine was asked for yet. failed: it has none that can be used, and the next start makes another. */
+/** new: no machine was asked for yet. failed: its last start or wake did not work, and nothing of it runs. Where the row
+ *  has a machine's id, that machine is the task's own, with its work on it, and the next wake goes on with it; else the
+ *  next start makes another. */
 export type TaskComputerState = "new" | "starting" | "ready" | "pausing" | "paused" | "waking" | "rebuilding" | "closing" | "closed" | "failed";
 export type TaskChangeKind = "start" | "wake" | "pause" | "rebuild" | "close";
 
@@ -121,6 +123,8 @@ export interface TaskChangeEnd {
   readonly state: TaskComputerState;
   readonly running: boolean;
   readonly error?: string;
+  /** Nobody was let in to the machine it names, so none is the task's own: the row forgets the machine's id. */
+  readonly noneOfItsOwn?: true;
 }
 
 export interface TaskComputerEvent {
@@ -308,9 +312,9 @@ export function taskComputers(db: StoreConnection, now: () => number) {
     },
 
     /** Ends the change. Undefined, and nothing written, once another change has the row. */
-    end(id: string, changeId: string, { state, running, error }: TaskChangeEnd): Promise<TaskComputer | undefined> {
+    end(id: string, changeId: string, { state, running, error, noneOfItsOwn }: TaskChangeEnd): Promise<TaskComputer | undefined> {
       return move<TaskComputer | undefined>(id, (row, at) => (!holds(row, changeId) ? { answer: undefined } : {
-        set: { state, ...noChange, ...(running ? { running_since: row.runningSince ?? at } : stopped(row, at)), error: error ?? null },
+        set: { state, ...noChange, ...(running ? { running_since: row.runningSince ?? at } : stopped(row, at)), ...(noneOfItsOwn ? { machine_id: null } : {}), error: error ?? null },
         event: { kind: state, cause: changeId, ...(error === undefined ? {} : { detail: error }) },
         answer: (after) => after,
       }), undefined);

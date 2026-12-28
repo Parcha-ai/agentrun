@@ -284,8 +284,79 @@ test("a wake that finds the machine gone makes another at the same address, and 
   it.clock.now += 30 * MINUTE;
   await it.a.sweep();
   bad = 2;
-  const other = await it.a.use(it.id, "visitor", "a visit");
-  assert.deepEqual([other.ok, other.computer.computerCount, own.status], [true, 2, "stopped"], "what is on the old one is kept until the task closes");
+  const refused = await it.a.use(it.id, "visitor", "a visit");
+  assert.deepEqual([refused.ok, refused.why, refused.computer.computerCount, refused.computer.machine.id, own.status], [false, "failed", 1, own.id, "stopped"], "it keeps its machine, with what is on it");
+});
+
+const NOT_WOKEN = [
+  ["its resume is refused for a while (429)", "paused", (it) => it.vendor.fail("resume", { status: 429, times: 4 })],
+  ["its resume is refused for want of funds (402)", "paused", (it) => it.vendor.fail("resume", { status: 402, times: 4 })],
+  ["its resume and any fork are refused (402)", "paused", (it) => (it.vendor.fail("resume", { status: 402, times: 4 }), it.vendor.fail("fork", { status: 402, times: 1 }))],
+  ["the check from inside can't connect", "stopped", (it) => (it.checks.error = new Error("connection closed"))],
+  ["the check from inside finds a way out, each time", "stopped", (it) => (it.checks.error = Object.assign(new Error("a way out"), { code: "refused" }))],
+];
+for (const [what, status, spoil] of NOT_WOKEN) {
+  test(`a wake that does not work keeps the task's own machine, and the next one brings it back: ${what}`, async (t) => {
+    const checks = {};
+    const it = Object.assign(await setup(t, { inside: async () => { if (checks.error) throw checks.error; } }), { checks });
+    const { machine } = await paused(it);
+    const as = async () => {
+      const row = await it.rows.get(it.id);
+      return [row.state, row.machine.id, row.computerCount, row.runningSince, row.change, machine.status, forks(it.vendor).length];
+    };
+    const kept = ["failed", machine.id, 1, null, null, status, 1];
+    spoil(it);
+    const used = await it.a.use(it.id, "visitor", "a visit", { waitMs: 5_000 });
+    assert.deepEqual([used.ok, used.why], [false, "failed"], "it is told, and does not wake it over and over");
+    assert.ok(used.error);
+    assert.deepEqual(await as(), kept);
+    // Left alone for a minute, whoever asks, and by the sweep: a paused one keeps its programs.
+    it.vendor.calls.length = 0;
+    assert.deepEqual([(await it.b.use(it.id, "agent", "at once")).why, (await it.a.use(it.id, "visitor", "at once")).error], ["failed", used.error]);
+    await it.b.sweep();
+    assert.deepEqual([sent(it.vendor), await as()], [[], kept]);
+    // Not woken once more: still the same machine.
+    it.clock.now += MINUTE;
+    spoil(it);
+    assert.equal((await it.b.use(it.id, "agent", "a minute on")).why, "failed");
+    assert.deepEqual(await as(), kept);
+    delete checks.error;
+    it.vendor.fail("fork", { status: 402, times: 9 });
+    it.clock.now += MINUTE;
+    const back = await it.b.use(it.id, "visitor", "all is well again");
+    assert.deepEqual([back.ok, back.computer?.machine.id, back.computer?.computerCount, machine.status, forks(it.vendor).length], [true, machine.id, 1, "running", 1]);
+  });
+}
+
+test("a computer whose wake failed is paused, not stopped, where the vendor runs it after all, and gets another machine only once the vendor lost its own", async (t) => {
+  const it = await setup(t);
+  const { machine } = await paused(it);
+  const refuse = () => it.vendor.fail("resume", { status: 402, times: 4 });
+  refuse();
+  assert.equal((await it.a.use(it.id, "visitor", "a visit")).why, "failed");
+  machine.status = "running";
+  await it.b.sweep();
+  assert.deepEqual([machine.status, (await it.rows.get(it.id)).state], ["paused", "paused"]);
+  refuse();
+  assert.equal((await it.a.use(it.id, "visitor", "a visit")).why, "failed");
+  machine.status = "failed";
+  it.clock.now += MINUTE;
+  const used = await it.a.use(it.id, "visitor", "a visit");
+  assert.deepEqual([used.ok, used.computer?.computerCount, used.computer?.machine.id === machine.id], [true, 2, false]);
+});
+
+test("a machine nobody was let in to is never woken later, also where it could not be deleted", async (t) => {
+  let out = true;
+  const it = await setup(t, { inside: async () => { if (out) throw Object.assign(new Error("a way out"), { code: "refused" }); } });
+  it.vendor.fail("delete", { status: 409, times: 4 });
+  assert.equal((await it.a.use(it.id, "agent", "claimed")).why, "failed");
+  const left = live(it.vendor);
+  assert.deepEqual([left.map(({ status }) => status), (await it.rows.get(it.id)).machine.id], [["stopped", "stopped"], null]);
+  out = false;
+  it.clock.now += MINUTE;
+  const used = await it.a.use(it.id, "agent", "a minute on");
+  assert.deepEqual([used.ok, used.computer?.computerCount, left.map(({ status }) => status)], [true, 3, ["stopped", "stopped"]]);
+  assert.equal((await it.rows.events(it.id)).some(({ kind }) => kind === "waking"), false);
 });
 
 test("a visitor who comes during a pause waits it out, and finds the programs as they were", async (t) => {
@@ -610,6 +681,28 @@ test("a close deletes every machine the task had, and one that fails is finished
   assert.match(row.error, /the delete of/);
   await it.b.sweep();
   assert.deepEqual([(await it.rows.get(it.id)).state, live(it.vendor).length], ["closed", 0]);
+});
+
+test("a closed task whose machine can't be deleted counts as running only while the machine may run", async (t) => {
+  const it = await setup(t, { settings: { mostRunning: 1 } });
+  const { machine } = await ready(it);
+  const other = await it.a.make({ ...TASK, taskId: "task-2", template: it.template.id });
+  // It is stopped before it is deleted.
+  it.vendor.fail("stop", { status: 429, times: 2 });
+  const row = await it.a.close(it.id, "merged");
+  assert.deepEqual([row.state, row.runningSince, machine.status], ["closing", T0, "running"]);
+  assert.equal((await it.a.use(other.id, "agent", "claimed")).why, "full");
+  for (const [status, call] of [["paused", "stop"], ["stopped", "delete"]]) {
+    machine.status = status;
+    it.vendor.fail(call, { status: 429, times: 2 });
+    await it.b.sweep();
+    const left = await it.rows.get(it.id);
+    assert.deepEqual([left.state, left.runningSince, machine.status], ["closing", null, status]);
+    assert.match(left.error, new RegExp(`the ${call} of`));
+  }
+  assert.equal((await it.a.use(other.id, "agent", "claimed")).ok, true);
+  await it.b.sweep();
+  assert.deepEqual([(await it.rows.get(it.id)).state, machine.status], ["closed", "deleted"]);
 });
 
 /** A machine of this store's, by its name and labels, that nobody asked this keeper for. */
