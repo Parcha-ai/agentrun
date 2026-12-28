@@ -14,9 +14,9 @@
 // The host applies the run's redactor to every frame it sends a client: the CLI's messages come as it wrote them, and
 // only the host holds the run's secrets. The frames are the ones docs/claude-attach.md lists.
 import { randomUUID } from 'node:crypto';
+import { STOPPED_BEGUN_CALL, STOPPED_CALL, withoutHostNotes } from '@parcha/agentrun-kernel/process';
 import { joinedUuids, type TranscriptLine } from './store.js';
 import { uuidFrom } from './ids.js';
-import { withoutHostNotes } from '@parcha/agentrun-kernel/process';
 
 export type Frame = Record<string, unknown>;
 
@@ -124,6 +124,22 @@ function notice(uuid: unknown, content: unknown, sessionId: unknown, level: 'inf
  *  that typed it finds its own prompt by it, live and on rejoining; else the transcript's own. */
 const wireId = (uuid: unknown, submission: string | undefined): unknown => (submission && UUID.test(submission) ? submission : uuid);
 
+const STOPPED_RESULT = new Set<unknown>([STOPPED_CALL, STOPPED_BEGUN_CALL]);
+const INTERRUPTED_RESULT = '[Request interrupted by user for tool use]';
+
+/** A user line whose one tool_result carries our stop text (resume.ts resultLine): in the terminal's own form for an
+ *  interrupted call, so a client joining later draws it as "Interrupted" rather than an error. The line itself stays. */
+function interruptedCall(message: unknown): { message: Frame; tool_result_meta: Frame[] } | undefined {
+  const inner = message as { content?: unknown } | undefined;
+  if (!Array.isArray(inner?.content) || inner.content.length !== 1) return undefined;
+  const [block] = inner.content as Frame[];
+  if (block?.type !== 'tool_result' || typeof block.tool_use_id !== 'string') return undefined;
+  const body = block.content;
+  const text = typeof body === 'string' ? body : Array.isArray(body) && body.length === 1 && (body[0] as Frame)?.type === 'text' ? (body[0] as Frame).text : undefined;
+  if (!STOPPED_RESULT.has(text)) return undefined;
+  return { message: { ...inner, content: [{ ...block, content: INTERRUPTED_RESULT }] }, tool_result_meta: [{ id: block.tool_use_id, non_execution_kind: 'cancelled' }] };
+}
+
 /** A transcript line as the SDK's message, or undefined for a line no client is shown: only the main thread's user and
  *  assistant lines (no sidechain, no meta line, no other attachment, queue, cost or summary line). A message taken
  *  mid-turn is a `queued_command` attachment naming the user message it was: it is shown as that message. */
@@ -138,13 +154,15 @@ export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) =
   if ((l.type !== 'user' && l.type !== 'assistant') || !l.message || typeof l.uuid !== 'string') return undefined;
   const content = withoutHostNotes((l.message as { content?: unknown }).content);
   if (l.type === 'user' && l.toolUseResult === undefined && fromRunner(submissionOf(l.uuid))) return notice(l.uuid, content, l.sessionId);
+  const stopped = l.type === 'user' ? interruptedCall(l.message) : undefined;
   return {
     type: l.type,
-    message: l.type === 'user' ? { ...l.message, content } : l.message,
+    message: stopped ? stopped.message : l.type === 'user' ? { ...l.message, content } : l.message,
     uuid: l.type === 'user' ? wireId(l.uuid, submissionOf(l.uuid)) : l.uuid,
     session_id: l.sessionId,
     parent_tool_use_id: null,
     ...(l.toolUseResult === undefined ? {} : { tool_use_result: l.toolUseResult }),
+    ...(stopped ? { tool_result_meta: stopped.tool_result_meta } : {}),
   };
 }
 

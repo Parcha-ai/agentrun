@@ -7,11 +7,13 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test as nodeTest } from 'node:test';
+import { STOPPED_BEGUN_CALL, STOPPED_CALL } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { CLAUDE_ATTACH_HISTORY_MAX, CLAUDE_ATTACH_NOT_OFFERED, CLAUDE_ATTACH_TEXT_ONLY, ClaudeAttachHub, claudeAgentAdapter } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic, fakeSdk } from '@parcha/agentrun-harness-claude/testing';
-import { submissionsByUuid } from '../dist/attach.js';
+import { lineMessage, submissionsByUuid } from '../dist/attach.js';
 import { uuidFrom } from '../dist/ids.js';
+import { resultLine } from '../dist/resume.js';
 
 process.env.AGENTRUN_CLAUDE_AGENT_STANDIN = '1';
 const test = (name, fn) => nodeTest(name, { timeout: 60_000 }, fn);
@@ -1175,4 +1177,58 @@ test('a sub-agent\'s message before the answer takes no name away', async () => 
   answer(hub, 'sub', 'toolu_agent');
   answer(hub, 'a1');
   assert.deepEqual(answers(one), [['a1', A, [A]]]);
+});
+
+const INTERRUPTED = '[Request interrupted by user for tool use]';
+const CALL = { callId: 'toolu_stopped_1', tool: 'bash', args: { command: 'sleep 10' } };
+const ASKED = [
+  { type: 'assistant', uuid: 'a-ask', sessionId: 's', message: { role: 'assistant', content: [{ type: 'tool_use', id: CALL.callId, name: 'mcp__hands__bash', input: CALL.args }] } },
+];
+
+test('a stopped call result line is handed to the terminal as interrupted, leaving the transcript line unchanged', () => {
+  for (const text of [STOPPED_CALL, STOPPED_BEGUN_CALL]) {
+    const line = resultLine(ASKED, CALL, { text, isError: true });
+    const before = structuredClone(line);
+    const shown = lineMessage(line, () => undefined);
+    assert.deepEqual(shown.message.content, [{ tool_use_id: CALL.callId, type: 'tool_result', content: INTERRUPTED, is_error: true }]);
+    assert.deepEqual(shown.tool_result_meta, [{ id: CALL.callId, non_execution_kind: 'cancelled' }]);
+    assert.deepEqual(line, before, 'the transcript line itself still holds the model words');
+  }
+});
+
+test('other tool errors and texts that only contain the stop words are handed on unchanged, with no cancel mark', () => {
+  for (const text of [
+    CLAUDE_ATTACH_NOT_OFFERED,
+    'exit code 1: command failed',
+    `before ${STOPPED_CALL} after`,
+    `${STOPPED_BEGUN_CALL} (more detail)`,
+  ]) {
+    const line = resultLine(ASKED, CALL, { text, isError: true });
+    const shown = lineMessage(line, () => undefined);
+    assert.deepEqual(shown.message.content, [{ tool_use_id: CALL.callId, type: 'tool_result', content: [{ type: 'text', text }], is_error: true }]);
+    assert.equal(shown.tool_result_meta, undefined);
+  }
+});
+
+test('a client joining a hub whose history holds a stopped call receives it in the interrupted form', async () => {
+  const stopped = resultLine(ASKED, CALL, { text: STOPPED_BEGUN_CALL, isError: true });
+  const hub = hubOn({ history: async () => ({ lines: [...ASKED, stopped], submissionOf: () => undefined }) });
+  const one = client();
+  hub.join(one, door());
+  await tick();
+  assert.equal(one.frames.length, 1);
+  const result = one.frames[0].history.at(-1);
+  assert.deepEqual(result.message.content, [{ tool_use_id: CALL.callId, type: 'tool_result', content: INTERRUPTED, is_error: true }]);
+  assert.deepEqual(result.tool_result_meta, [{ id: CALL.callId, non_execution_kind: 'cancelled' }]);
+});
+
+test("one transcript with a message sent beside a host's note and a call that was stopped: each is shown as its own change says", () => {
+  const note = '<system-reminder>AgentRun server note: your computer was replaced.</system-reminder>';
+  const said = { type: 'user', uuid: '0190a000-0000-7000-8000-000000000001', sessionId: 's', message: { role: 'user', content: [{ type: 'text', text: note }, { type: 'text', text: 'Run it.' }] } };
+  const stopped = resultLine(ASKED, CALL, { text: STOPPED_CALL, isError: true });
+  const shown = [said, ...ASKED, stopped].map((line) => lineMessage(line, () => undefined));
+  assert.equal(shown[0].message.content, 'Run it.');
+  assert.equal(shown[0].tool_result_meta, undefined);
+  assert.equal(shown.at(-1).message.content[0].content, INTERRUPTED);
+  assert.deepEqual(shown.at(-1).tool_result_meta, [{ id: CALL.callId, non_execution_kind: 'cancelled' }]);
 });
