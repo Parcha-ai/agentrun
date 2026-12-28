@@ -1,0 +1,95 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+import * as claude from "./conformance-claude-agent.mjs";
+import * as codex from "./conformance-codex.mjs";
+import * as opencode from "./conformance-opencode.mjs";
+import * as pi from "./conformance-pi-adapter.mjs";
+import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
+import { startRunner } from "../dist/runner/runner.js";
+import { runTimeline } from "../dist/store-reads/journal.js";
+
+const large = "x".repeat(200_000);
+const specs = { "claude-agent": claude.claudeAgentSpec, codex: codex.codexSpec, opencode: opencode.openCodeSpec, pi: pi.piAdapterSpec };
+
+async function resultOf(t, harness, text, { takeover, contextWindow } = {}) {
+  const { server, runners, clock } = await stores({ runners: takeover ? 2 : 1 });
+  await queue(server, "run-1");
+  const requests = [];
+  const echo = harness === "claude-agent";
+  // The Claude stand-in sends the tool's answer as the text of its remote model request.
+  const spec = specs[harness]({
+    script: [{ call: "lookup" }, echo ? { sayLastResult: true } : { say: "done" }],
+    tools: { lookup: { name: "lookup", replaySafe: true, run: async () => text } },
+    hooks: { beforeIntent: async () => {}, beforeResult: async () => {} },
+  }, echo ? { fetch: pi.scriptedOrigin([{ say: "done" }], requests), price: () => 0 } : { requests });
+  let held = false;
+  const createLoop = createAdapterLoop(async (...args) => {
+    const plan = await spec(...args);
+    if (contextWindow) plan.session.contextWindow = contextWindow;
+    if (takeover && !held) {
+      const open = plan.adapter.open.bind(plan.adapter);
+      plan.adapter.open = async (...args) => {
+        const session = await open(...args);
+        const end = session.turnEnd.bind(session);
+        session.turnEnd = async () => {
+          await end();
+          held = true;
+          return new Promise(() => {});
+        };
+        return session;
+      };
+    }
+    return plan;
+  });
+  const start = (i) => startRunner({ store: runners[i], createLoop, name: "runner-" + i, ...STEADY_LEASE, pollMs: 20 });
+  let runner = start(0);
+  t.after(async () => {
+    await runner.close();
+    await ({ "claude-agent": claude, codex, opencode, pi })[harness].closeOpenSessions();
+  });
+  if (takeover) {
+    await until(() => held, "first turn finished", 30_000);
+    runner.kill();
+    clock.skewMs += STEADY_LEASE.leaseMs * 2;
+    runner = start(1);
+  }
+  await until(async () => {
+    const run = await server.runs.get("run-1");
+    return run.state === "ended" && run.runner === null;
+  }, "run ended", 30_000);
+  const rows = await runTimeline(server, "run-1", BACKGROUND_CONTEXT, { calls: { result: text.length } });
+  const results = rows.filter((row) => row.kind === "tool_result");
+  assert.equal(results.length, 1);
+  const [row] = results;
+  const kept = Math.max(...requests.map((request) => /x{20,}/.exec(JSON.stringify(request))?.[0].length ?? 0));
+  if (harness !== "pi") assert.ok(row.tool_result_text === text);
+  assert.equal(row.tool_result_size_bytes, Buffer.byteLength(row.tool_result_text));
+  return { row, kept };
+}
+
+for (const harness of Object.keys(specs)) {
+  test(harness + ": the timeline counts the original characters in the model request", async (t) => {
+    const { row, kept } = await resultOf(t, harness, large);
+    assert.ok(kept > 0 && kept < large.length);
+    assert.deepEqual(row.tool_result_cut, { kept, whole: large.length });
+  });
+}
+
+test("a result too long for the model kept no characters", async (t) => {
+  const { row, kept } = await resultOf(t, "pi", large, { contextWindow: 100 });
+  assert.equal(kept, 0);
+  assert.deepEqual(row.tool_result_cut, { kept: 0, whole: large.length });
+});
+
+test("a replacement runner leaves one result with its cut", async (t) => {
+  const { row, kept } = await resultOf(t, "codex", large, { takeover: true });
+  assert.ok(kept > 0);
+  assert.deepEqual(row.tool_result_cut, { kept, whole: large.length });
+});
+
+test("a short result has no cut", async (t) => {
+  const { row } = await resultOf(t, "codex", "short");
+  assert.equal("tool_result_cut" in row, false);
+});
