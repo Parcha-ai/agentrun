@@ -7157,10 +7157,10 @@ with it the run's one harness and its models; `features.model_login_providers` l
 | `provider` | Harness | Model | The token goes to |
 |---|---|---|---|
 | `claude` | `claude-agent` | Anthropic's own Claude models | the run's Claude Code CLI |
-| `chatgpt` | `codex` | the agent's `chatgpt/<model id>` | the run's own model proxy, never Codex (item 8) |
+| `chatgpt` | `codex` | the agent's `chatgpt/<model id>` | the run's own model proxy, never Codex (item 11) |
 
 Any other harness is refused with `model_access_harness`, any other model with `model_access_model`. The items below hold
-for both; where one names Claude Code or Anthropic, item 8 says what a ChatGPT login does instead.
+for both; where one names Claude Code or Anthropic, item 11 says what a ChatGPT login does instead.
 
 The run's model requests then go to Anthropic or OpenAI on a login token the host hands for that run, never on a key. This server keeps no credential for it: each token is asked of
 the launch hook at the moment the run needs it, sealed by the host to a key pair that only the run's own process holds.
@@ -7294,8 +7294,8 @@ The server, the store's relay and the runner carry ciphertext alone.
    like any other. The host is asked for no login again, a runner that restarts included; the web tools rank as the
    agent and the server say; and the cap and the cost count what the key spends. The login's turns stay at zero. Later
    messages take a `model_key` as on any run, with no `model_access`.
-   - **Who and when.** A server token alone (403 `model_access_server_token`), once and in this direction only, between
-     turns: a run that waits for a message or is done. One whose turn has not ended answers 412, a failed or cancelled
+   - **Who and when.** A server token alone (403 `model_access_server_token`), once and in this direction only (a ChatGPT
+     login's run may go back: item 11), between turns: a run that waits for a message or is done. One whose turn has not ended answers 412, a failed or cancelled
      one 409. `follow_up_after` and `expected_turn_id` work with it.
    - **The key is checked first.** The run's model must go through the model gateway at `AGENT_MODEL_BASE_URL`, and the
      gateway must list the model to this key (`GET /v1/models`). A key it refuses, or lists other models to, is 422
@@ -7323,7 +7323,8 @@ The server, the store's relay and the runner carry ciphertext alone.
      same answers otherwise (403, 412, 409).
    - **What is refused**, with nothing written: another connection or provider (422 `model_access_connection`), a
      generation that is the run's own or lower (422 `model_access_generation`), a `model_key` beside it (422
-     `model_access_model_key`), and a run that already moved to a model key (409 `model_access_moved`).
+     `model_access_model_key`), and a run that already moved to a model key (409 `model_access_moved`; a ChatGPT login's
+     run goes back to its login instead: item 11).
    - **Send it first.** The host must send the new generation with the first message to each run after a new sign-in. A
      turn whose generation the host refuses fails the run (`model_login_refused`), and a failed run takes no message.
 
@@ -7370,6 +7371,31 @@ The server, the store's relay and the runner carry ciphertext alone.
      left, and once with the refused token's fingerprint when OpenAI answers HTTP 401. It sends the same request again on
      the new token, and Codex runs on without a restart. A new token refused too ends the turn with
      `model_login_token_refused`; a host that refuses or doesn't answer ends it with that item 5 code.
+   - **Refusals.** The three codes of item 5 that are not about the token read OpenAI's answer: a used-up plan is
+     `model_login_plan_limit`, HTTP 403 is `model_login_forbidden`, and 404 for the model is
+     `model_login_model_unavailable`. A limit reached after the answer began to stream counts too. `pending.plan_limit`
+     has `resets_at` only when OpenAI's answer gives the time. The run's own `plan_limit` is written by such a refusal
+     alone, as OpenAI's other answers don't say where the plan stands: it stays after a later turn that went well.
+   - **To a model key and back.** The move of item 8 takes the run to OpenAI's model of the same id
+     (`chatgpt/gpt-6.1-sol` goes on as `openai/gpt-6.1-sol`), through the model gateway the key is for. The message of item 9 takes it back to its login: the same connection, at the generation it left
+     or a later one. A run may move as often as its host asks, and only when it asks. `model_payer` then has `moves`,
+     oldest first:
+
+     ```json
+     {"now": "host_login", "moves": [
+       {"to": "model_key", "after_turn": "...", "message_id": "...", "at": "..."},
+       {"to": "host_login", "after_turn": "...", "message_id": "...", "at": "..."}]}
+     ```
+
+     Each turn's usage lines say who paid: `billing` `plan` at `usd` 0 on the login, the key's cost on a key. A run back on
+     its login holds no key any more, so a later move to a key sends one again.
+   - **Reasoning.** Codex sends the model's reasoning back with each request, sealed by OpenAI for the account that paid
+     for it. After a move, requests leave out what was sealed for the other payer. The messages, tool calls and results all
+     stay, and so does the run's journal.
+   - **Network.** `AGENTRUN_LOGIN_EGRESS` (item 10) can't hold Codex yet. The token is not Codex's to send, but its process
+     can open any connection the runner can. So while the server is set `required`, or a runner that claims has the
+     setting, `features.model_login_providers` leaves `chatgpt` out, a start or a move onto the login is `503 unavailable`
+     with `details.reason` `model_login_egress`, and a runner with the setting refuses the run at its claim.
 
 #### A sealed model login kept on the workspace's disk
 
