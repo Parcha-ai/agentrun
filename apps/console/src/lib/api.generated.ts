@@ -992,7 +992,13 @@ export interface components {
     free_model_requests?: number;
   };
   MessageCreate: {
-    content: string;
+    content?: string;
+    answers?: {
+      question: number;
+      picked?: string[];
+      text?: string;
+      note?: string;
+    }[];
     max_cost_usd?: number;
     after_message_id?: string | null;
     question_asked_at?: string;
@@ -1356,6 +1362,17 @@ export interface components {
     pending?: {
       kind: "question";
       question: string;
+      questions?: {
+        question: string;
+        multiSelect: boolean;
+        header?: string;
+        options?: {
+          label: string;
+          description?: string;
+          preview?: string;
+          left_out?: ("description" | "preview")[];
+        }[];
+      }[];
       asked_at: string;
       expires_at?: string;
     } | {
@@ -2039,6 +2056,19 @@ export interface components {
     pending?: {
       kind: "question";
       question: string;
+      questions?: {
+        question: string;
+        multiSelect: boolean;
+        header?: string;
+        options?: {
+          label: string;
+          description?: string;
+          preview?: string;
+          left_out?: ("description" | "preview")[];
+        }[];
+      }[];
+      first_question?: string;
+      question_count?: number;
       asked_at: string;
       expires_at?: string;
     } | {
@@ -2200,6 +2230,25 @@ export interface components {
     session?: string;
     path?: string;
     usage?: components["TimelineUsage"];
+    answers?: {
+      question: number;
+      picked?: string[];
+      text?: string;
+      note?: string;
+    }[];
+    questions?: {
+      question: string;
+      multiSelect: boolean;
+      header?: string;
+      options?: {
+        label: string;
+        description?: string;
+        preview?: string;
+        left_out?: ("description" | "preview")[];
+      }[];
+    }[];
+    first?: number;
+    of?: number;
     sandbox?: {
       policy_version: "sandbox/1";
       surface: "runner" | "computer" | "tool";

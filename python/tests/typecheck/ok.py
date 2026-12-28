@@ -14,6 +14,10 @@ def consumer() -> None:
     pending = run.get("pending")
     if run["status"] == "input_required" and pending is not None and pending["kind"] == "question":
         client.runs.message(run["run_id"], {"content": "Europe"})
+    if pending is not None and pending["kind"] == "question" and (questions := pending.get("questions")):
+        item = questions[0]
+        if not item["multiSelect"] and (options := item.get("options")) and not options[0].get("left_out"):
+            client.runs.message(run["run_id"], {"question_asked_at": pending["asked_at"], "answers": [{"question": 0, "picked": [options[0]["label"]]}]})
     if pending is not None and pending["kind"] == "budget":
         client.runs.raise_cap(run["run_id"], {"max_cost_usd": 1})
     listed = client.runs.list(limit=10, status="completed")

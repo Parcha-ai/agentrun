@@ -4745,7 +4745,7 @@ export const COMMANDS = [
       {
         "name": "content",
         "type": "string",
-        "required": true,
+        "required": false,
         "description": "At most `limits.max_message_chars`. Not only whitespace."
       },
       {

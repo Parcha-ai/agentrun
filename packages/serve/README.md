@@ -3322,6 +3322,51 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 `bash` and the background tools run only in a box: a runner agent, and a workflow, get no shell on this machine (see [Safety](#safety)). In a
 sandbox place `read`, `write` and `edit` run in the box too.
 
+**Questions with choices.** An agent can call `ask_person` with a single `question` as before, or with
+one to four `questions`. If it sends both, the single question comes first. For example,
+
+```json
+{
+  "questions": [
+    {"question": "Where should the files go?", "header": "Files", "options": [
+      {"label": "Move", "description": "Put them in the archive."},
+      {"label": "Stay", "description": "Leave them in the current folder."}
+    ]},
+    {"question": "What should the folder be called?"}
+  ]
+}
+```
+
+Each question can offer two to four distinct, single-line labels. Use `multiSelect: true` to allow several picks.
+An option can include a `description` and, for a single choice, a `preview` for comparison. A person can always
+write an answer, so leave “Other” out. A question with unusable choices stays open for a written answer.
+An option lists omitted descriptions or previews in `left_out`.
+
+Calls in one model reply share a wait. Only the first four places can offer choices. The wait holds 48,000
+characters, dropping previews from the end first, then choices. The run shows the whole list in `pending.questions`
+and a text version in `pending.question`. A waiting row shows its call’s questions, their zero-based starting
+place `first` and the total `of`. Run lists show the choices for one complete single-choice question without
+previews. Otherwise they give `question_count` for a structured wait. In both cases `first_question` gives the first
+question’s words without numbering or labels.
+
+When `pending.questions` is present, send `answers` to `POST /runs/{id}/messages` with the run’s
+`pending.asked_at` as `question_asked_at`. For example,
+
+```json
+{
+  "question_asked_at": "2026-01-01T12:00:00.000Z",
+  "answers": [
+    {"question": 0, "picked": ["Move"], "note": "Keep the originals."},
+    {"question": 1, "text": "Archive"}
+  ]
+}
+```
+
+Use the zero-based place and exact labels shown. A note goes with a pick. Only a multiple-choice question
+accepts both picks and free text. Omitted questions remain unanswered in the agent’s reply. The message row
+keeps the answer fields. A stale answer gets `412 question_not_pending`. An answer grants no tool approval.
+To answer in one message as before, send `content` alone or with `question_asked_at`.
+
 **Reading an attachment in a workflow.** Add `"tools": ["read"]` to the model node that needs the file.
 Attach it with `file_ids` when starting the run and pass its path in the node's state. For example, the model
 calls `read` with `{"path":"inputs/notes.txt"}`. A grant on another node or the definition alone gives it no access.

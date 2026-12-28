@@ -947,7 +947,7 @@ async function cutsSettled<T>(options: TimelineOptions, make: (options: Timeline
       missing.set(slot, ask);
       return standIn(ask);
     });
-    const made = await make({ ...options, redact, holds, held, ...(options.calls ? { calls } : {}) });
+    const made = await make({ ...options, redact, holds, held, questionRedact: calls.redact, ...(options.calls ? { calls } : {}) });
     if (!missing.size) return made;
     await cutMissing(named, missing, answers);
   }
