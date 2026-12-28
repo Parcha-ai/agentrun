@@ -22,29 +22,37 @@ const textOf = (content) => partsOf(content).map((part) => (part.type === "tool_
  *  characters, `dense` ones a token a character. With `child`, its first answer starts a subagent instead, which makes one
  *  call and is refused every request after it but its summary's. Returns how the run ended, and each request: whose it is,
  *  a summary or a turn, its tokens, whether it was refused, and how many tool results it carried. */
-async function runPi(t, { first, rounds, child = false }) {
+async function runPi(t, { first, rounds, child = false, refuseSummaries = false, charsPerToken = CHARS_PER_TOKEN }) {
   const { server, runners: [store] } = await stores({ runners: 1 });
   await queue(server, "run-1");
   const requests = [];
   let answers = 0;
+  let completed = 0;
+  const summarySteps = [];
   let childRefused = false;
   let delegated = !child;
   const tool = {
     name: "read_big", description: "Reads a block of text.", replay: "safe",
     inputSchema: { type: "object", properties: { round: { type: "number" }, n: { type: "number" } } },
-    call: async ({ round }) => ({ text: (rounds[round].dense ? DENSE : "r").repeat(rounds[round].size) }),
+    call: async ({ round }) => {
+      const text = (rounds[round].dense ? DENSE : "r").repeat(rounds[round].size);
+      completed++;
+      return { text };
+    },
   };
   const fetch = async (url, init) => {
     const body = JSON.parse(init.body);
     const text = textOf(body.system) + JSON.stringify(body.tools ?? []) + body.messages.map((message) => textOf(message.content)).join("");
     const dense = text.split(DENSE).length - 1;
-    const tokens = dense + Math.ceil((text.length - dense) / CHARS_PER_TOKEN);
+    const tokens = dense + Math.ceil((text.length - dense) / charsPerToken);
     const summary = textOf(body.system).includes("context summarization assistant");
     const results = body.messages.flatMap((message) => partsOf(message.content)).filter((part) => part.type === "tool_result").length;
     const ofChild = !summary && textOf(body.system).includes("You are a subagent.");
-    const refused = tokens > WINDOW || (ofChild && results > 0) || (ofChild && childRefused);
+    if (summary) summarySteps.push(completed);
+    const refused = (summary && refuseSummaries) || tokens > WINDOW || (ofChild && results > 0) || (ofChild && childRefused);
     if (ofChild && refused) childRefused = true;
     requests.push({ of: ofChild ? "child" : "main", kind: summary ? "summary" : "turn", tokens, refused, results });
+    if (summary && refuseSummaries) return Response.json({ type: "error", error: { type: "invalid_request_error", message: "Summary refused" } }, { status: 400 });
     if (refused) return Response.json({ type: "error", error: { type: "invalid_request_error", message: `prompt is too long: ${tokens} tokens > ${WINDOW} maximum` } }, { status: 400 });
     const starts = !summary && !ofChild && !delegated;
     if (starts) delegated = true;
@@ -60,7 +68,7 @@ async function runPi(t, { first, rounds, child = false }) {
   const loop = createAdapterLoop(async (_claim, run) => ({
     adapter: piAdapter({ run, redact: run.redact, model: MODEL, like: { contextWindow: WINDOW }, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" }, fetch, price: () => 0, tools: child ? [subagentTool({ granted: [tool.name], sessionNames: (name) => [name], tier: () => ({ why: "none here." }) })] : [] }),
     session: { key: "root", label: "root", system: ["Follow the script."], tools: [tool], context: "fresh", contextWindow: WINDOW },
-    input: "p".repeat(first * CHARS_PER_TOKEN),
+    input: "p".repeat(first * charsPerToken),
     hooks: { beforeIntent: async () => {}, beforeResult: async () => {} },
     gate: () => "allow",
     runCap: { capUsd: () => undefined, modelOf: () => undefined },
@@ -72,7 +80,7 @@ async function runPi(t, { first, rounds, child = false }) {
     return ["ended", "failed"].includes(now.state) && now.runner === null && now;
   }, "the run to end", 30_000);
   t.diagnostic(JSON.stringify(requests));
-  return { end, requests, answers };
+  return { end, requests, answers, summarySteps };
 }
 
 /** After the refusal, if there is one, a later summary is followed by turns that carry more than the last result. */
@@ -105,4 +113,18 @@ test("a subagent that ends on a refusal leaves the main conversation's summaries
   const last = requests.findLastIndex(({ of }) => of === "child");
   assert.deepEqual(requests.slice(1, last + 1).map(({ kind, refused }) => (refused ? "refused" : kind)), ["turn", "refused", "summary", "refused"]);
   keepsNewest(requests.slice(last + 1), false);
+});
+
+test("Pi bounds refused summary requests during a single turn", { timeout: 60_000 }, async (t) => {
+  const traces = [];
+  for (const calls of [5, 10]) {
+    const rounds = Array.from({ length: calls }, (_, step) => ({ calls: 1, size: step < 3 ? 30_000 : 100 }));
+    const { end, requests, summarySteps } = await runPi(t, { first: 54_000, charsPerToken: 4, rounds, refuseSummaries: true });
+    t.diagnostic(`${calls} calls: ${summarySteps.length} summary requests after steps ${summarySteps.join(", ")}`);
+    assert.equal(end.state, "ended", end.summary);
+    assert.deepEqual(requests.filter(({ kind }) => kind === "turn").map(({ results }) => results), Array.from({ length: calls + 1 }, (_, i) => i));
+    traces.push(summarySteps);
+  }
+  assert.ok(traces[0].length > 0);
+  assert.deepEqual(traces[1], traces[0]);
 });
