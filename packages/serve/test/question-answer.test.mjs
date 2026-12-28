@@ -6,6 +6,7 @@ import { openStore } from "../dist/store/index.js";
 import { agent, answered, asOwner, follow, serve, serverLog, withEnv } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
+import { journalSubmissions } from "../dist/runner/journal-reader.js";
 import { messagesOf, ownerWords } from "../dist/runner/learning-end.js";
 
 const one = { question: "Where?", options: [{ label: "Move" }, { label: "Stay" }] };
@@ -382,4 +383,31 @@ test("the agent's questions, picks and the person's typed words stay distinct ac
   assert.equal(JSON.parse(lines[2].slice(6)), text);
   assert.deepEqual(lines.slice(3), ['Question 2: "Why?"', "not answered"]);
   assert.deepEqual(run.seen, [text]);
+});
+
+test("answers with a file from the server's own backend: copied, read once, shown with its answers once", async t => {
+  const { server, seen } = await checkedServer(t, undefined, { messageFiles: true });
+  const { api, baseUrl, token } = server;
+  const up = await fetch(`${baseUrl}/files?path=plan.txt`, { method: "POST", body: "one plan", headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream" } });
+  const file = (await up.json()).file; assert.equal(up.status, 201);
+  await answered(api("POST", "/agents", agent("forms", { tools: ["read", "ask_person"] })), 201);
+  const id = (await answered(api("POST", "/agents/forms/runs", { input: { content: JSON.stringify([{ questions: [one, plain] }]) } }), 202)).body.run_id;
+  await follow(api, id, ["input_required", "failed"]);
+  const asked = (await api("GET", "/runs/" + id)).body.pending.asked_at;
+  const answers = [{ ...pick, note: "Go" }, { question: 1, text: "Because" }], body = { answers, question_asked_at: asked, file_ids: [file.file_id] };
+  assert.equal((await asOwner(server)("POST", `/runs/${id}/messages`, body)).status, 501, "a person's own message with files, on a server that checks");
+  assert.equal((await api("POST", `/runs/${id}/messages`, { ...body, content: "x" })).status, 422);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { ...body, question_asked_at: "2020-01-01T00:00:00.000Z" })).status, 412);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { ...body, file_ids: ["f_no"] })).status, 422);
+  assert.equal((await server.store.commands(id, 0)).length, 0, "nothing written by any of them");
+  const first = await answered(api("POST", `/runs/${id}/messages`, body, key), 202);
+  const { rows } = await follow(api, id, ["completed"]);
+  const said = (await api("GET", "/runs/" + id)).body.result.final_answer;
+  assert.deepEqual(seen, [], "its own backend's message is not sent back to it to be checked");
+  assert.match(said, /^The person answered the agent's questions:\nQuestion 1: "Where\?"\nPicked: "Move"\nNote: "Go"\nQuestion 2: "Why\?"\nText: "Because"\n\n/);
+  assert.equal(said.split(`inputs/${first.body.message_id}/plan.txt`).length, 2);
+  assert.deepEqual(rows.filter(r => r.answers).map(r => [r.kind, r.answers]), [["user_message", answers]]);
+  assert.deepEqual(ownerWords([], rows, messagesOf(await server.store.commands(id, 0)), await journalSubmissions(server.store.readJournal(id), BACKGROUND_CONTEXT)), ["Go\nBecause"], "learning keeps the person's words, no file line");
+  assert.deepEqual((await api("POST", `/runs/${id}/messages`, body, key)).body, first.body);
+  assert.equal((await server.store.commands(id, 0)).length, 1);
 });
