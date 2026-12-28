@@ -52,14 +52,14 @@ const apart = alone.length > 0 && alone.length < files.length;
 if (apart) files = files.filter((file) => !ALONE.includes(file));
 const counted = await countConnections(env.AGENTRUN_TEST_PG_URL, files);
 // The exit code is set, not process.exit: that would drop what stdout has not written yet.
-const flags = (atOnce) => ["--import=./test/fixtures/sqlite-guard-register.mjs", "--test-force-exit", `--test-concurrency=${atOnce}`, "--test-timeout=180000", ...args.filter((arg) => !shardArgs.includes(arg))];
-process.exitCode = await runTests({ root, files, flags: flags(alone.length && !apart ? 1 : 4), env, folder: process.env.AGENTRUN_TEST_RESULTS });
+const flags = ["--import=./test/fixtures/sqlite-guard-register.mjs", "--test-force-exit", `--test-concurrency=${alone.length && !apart ? 1 : 4}`, "--test-timeout=180000", ...args.filter((arg) => !shardArgs.includes(arg))];
+process.exitCode = await runTests({ root, files, flags, env, folder: process.env.AGENTRUN_TEST_RESULTS });
 console.log(await counted());
 if (apart) {
   console.log(`test-pg: one at a time: ${alone.join(", ")}`);
   const countedAlone = await countConnections(env.AGENTRUN_TEST_PG_URL, alone);
   const folder = process.env.AGENTRUN_TEST_RESULTS && join(process.env.AGENTRUN_TEST_RESULTS, "alone");
-  const code = await runTests({ root, files: alone, flags: flags(1), env, folder });
+  const code = await runTests({ root, files: alone, flags: [...flags, "--test-concurrency=1"], env, folder });
   process.exitCode ||= code;
   console.log(await countedAlone());
 }
