@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { generateKeyPairSync, randomBytes, sign, X509Certificate } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest, createServer as createHttps } from "node:https";
 import { connect as tcpConnect } from "node:net";
@@ -893,6 +893,49 @@ test("the launch: a throwaway config with onboarding done and its folder trusted
   const known = ["low", "medium", "high", "xhigh", "max"];
   assert.deepEqual(known.map(effortOf), known);
   assert.deepEqual([undefined, null, "", "minimal", "Low", 2].map(effortOf), Array(6).fill(undefined));
+});
+
+test("the launch keeps how the person's own Claude Code looks and types, and nothing else of its settings", async (t) => {
+  const { shim } = await shimOf(t);
+  const home = mkdtempSync(join(tmpdir(), "agentrun-claude-own-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const launched = (files, env = { HOME: home }, slug = "sea") => {
+    rmSync(home, { recursive: true, force: true });
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(home, path)), { recursive: true });
+      writeFileSync(join(home, path), typeof content === "string" ? content : JSON.stringify(content));
+    }
+    const launch = claudeLaunch(shim, { env });
+    const made = (path) => {
+      const at = join(launch.env.CLAUDE_CONFIG_DIR, path);
+      return existsSync(at) ? readFileSync(at, "utf8") : undefined;
+    };
+    const { disableDeepLinkRegistration, autoUpdates, ...settings } = JSON.parse(made("settings.json"));
+    const kept = { settings, copyOnSelect: JSON.parse(made(".claude.json")).copyOnSelect, keys: made("keybindings.json"), theme: made(`themes/${slug}.json`) };
+    launch.cleanup();
+    assert.deepEqual([disableDeepLinkRegistration, autoUpdates], ["disable", false]);
+    return kept;
+  };
+  const look = { theme: "custom:sea", editorMode: "vim", vimInsertModeRemaps: { jj: "<Esc>" }, axScreenReader: true, timeFormat: "%H:%M" };
+  const rest = { hooks: { SessionStart: [] }, statusLine: { type: "command", command: "x" }, env: { A: "1" }, model: "m", permissions: {}, tui: "default", autoUpdates: true, disableDeepLinkRegistration: "no" };
+  const files = { ".claude/settings.json": { ...look, ...rest }, ".claude.json": { copyOnSelect: false, theme: "light", oauthAccount: { emailAddress: "a@b.c" } }, ".claude/keybindings.json": '{"bindings":[]}', ".claude/themes/sea.json": '{"base":"light"}', ".claude/themes/other.json": "{}" };
+  assert.deepEqual(launched(files), { settings: look, copyOnSelect: false, keys: '{"bindings":[]}', theme: '{"base":"light"}' });
+  // Its own config folder, .claude.json in it too; a theme an older version kept there.
+  assert.deepEqual(launched({ "own/.claude.json": { theme: "light", copyOnSelect: false } }, { HOME: home, CLAUDE_CONFIG_DIR: join(home, "own") }), { settings: { theme: "light" }, copyOnSelect: false, keys: undefined, theme: undefined });
+  // None of their own, files that don't parse, and values of another type (Claude Code stops at a dialog for one): the
+  // terminal's own light or dark.
+  const none = { settings: { theme: "auto" }, copyOnSelect: undefined, keys: undefined, theme: undefined };
+  assert.deepEqual(launched({}), none);
+  assert.deepEqual(launched({ ".claude/settings.json": '{"theme":', ".claude.json": "null", ".claude/keybindings.json": "{" }), none);
+  assert.deepEqual(launched({ ".claude/settings.json": { theme: 5, editorMode: true, verbose: "yes", vimInsertModeRemaps: { jj: 5 } }, ".claude.json": { copyOnSelect: "no" } }), none);
+  for (const vimInsertModeRemaps of [5, true, "<Esc>", ["<Esc>"], null]) assert.deepEqual(launched({ ".claude/settings.json": { vimInsertModeRemaps } }), none, JSON.stringify(vimInsertModeRemaps));
+  // One remap the program doesn't support takes none of the others with it.
+  assert.deepEqual(launched({ ".claude/settings.json": { vimInsertModeRemaps: { jj: "<Esc>", jk: "<Tab>", kk: 5 } } }), { ...none, settings: { theme: "auto", vimInsertModeRemaps: { jj: "<Esc>" } } });
+  // Any file's name is a theme's, in any script, as in Claude Code.
+  const slug = "海 の.v2";
+  assert.deepEqual(launched({ ".claude/settings.json": { theme: `custom:${slug}` }, [`.claude/themes/${slug}.json`]: '{"base":"light"}' }, undefined, slug), { ...none, settings: { theme: `custom:${slug}` }, theme: '{"base":"light"}' });
+  // A theme's name is a file's in their themes folder, never a path out of it.
+  assert.deepEqual(launched({ ".claude/settings.json": { theme: "custom:../sea" }, ".claude/sea.json": "{}" }), { ...none, settings: { theme: "custom:../sea" } });
 });
 
 // The pinned TUI, unmodified, through the shim: history drawn, a typed turn sent as a `user` event, the run's live messages
