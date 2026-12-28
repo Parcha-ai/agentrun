@@ -1161,7 +1161,7 @@ test("an ended run that a message from elsewhere woke is dialed again, and all o
   assert.deepEqual(await drawn(), [["user", "one more"], ["assistant", "Done too."]]);
 });
 
-test("a line cut and back: each answer names the message the terminal missed, none it had, and the first history of all goes out unchanged", async (t) => {
+test("a line cut and back: each answer names the message it took, one the terminal had before the cut too, and the first history of all goes out unchanged", async (t) => {
   const first = [userSaid("u-1", "one"), modelSaid("a-1", "first"), userSaid("u-had", "typed before the cut")];
   const hub = standIn({ history: first, open: true });
   const { events } = await shimOf(t, hub);
@@ -1172,7 +1172,9 @@ test("a line cut and back: each answer names the message the terminal missed, no
   const messages = async () => (await events("limit=500&sort_order=asc")).data.map((event) => event.payload).filter((payload) => payload.type === "user" || payload.type === "assistant");
   for (const end = Date.now() + 3_000; (await messages()).length < 10 && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.deepEqual((await messages()).map((payload) => [payload.uuid, payload.user_message_uuid, payload.user_message_uuids]), [
-    ...["u-1", "a-1", "u-had", "a-had", "u-2"].map((uuid) => [uuid, undefined, undefined]),
+    ...["u-1", "a-1", "u-had"].map((uuid) => [uuid, undefined, undefined]),
+    ["a-had", "u-had", ["u-had"]],
+    ["u-2", undefined, undefined],
     ["a-call", "u-2", ["u-2"]],
     ...["u-result", "a-2", "u-3"].map((uuid) => [uuid, undefined, undefined]),
     ["a-3", "u-3", ["u-3"]],
@@ -1263,8 +1265,13 @@ test("the run refuses later a message sent without a session: it is named by its
 
 test("a turn that ended while the line was cut: its answer is shown from the run's read, once, before the words on the end; one drawn before the cut is not shown again", async (t) => {
   const { run, hub, shim, shown, drawn, type } = await sessionLost(t, { ended: "completed", answer: "All 12 pass.\n" });
+  const before = type("typed-0", "run them");
+  await until(() => hub.got.length === 1);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await before).status, 200);
   run.leave();
   await until(() => shim.paused);
+  assert.deepEqual((await shown())[0].user_message_uuids, ["typed-0"], "drawn above the answer, not under it");
   assert.deepEqual((await shown()).map((payload) => payload.message?.content[0].text ?? payload.content ?? payload.type), ["All 12 pass.", ENDED, "result"]);
   run.back(modelSaid("reply-1", "All 12 pass."), userSaid("copy-1", "thanks"), modelSaid("reply-2", "Any time."));
   await type("typed-1", "thanks");
