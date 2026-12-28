@@ -98,7 +98,7 @@ function syncedComputer() {
  * machine left as it was; `record.releaseFails`: a delete answers a failure. `signal`: the claim's. `runs`: the store's
  * runs, which the claim reads its own row from.
  */
-async function claim({ signal, runs, recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec, onLost, image, pins = {} } = {}) {
+async function claim({ signal, runs, recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec, onLost, onSandboxLost, image, pins = {} } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lost-computer-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -227,6 +227,7 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
     ...(noExec === undefined ? {} : { noExec }),
     ...(signal === undefined ? {} : { signal }),
     ...(onLost === undefined ? {} : { onLost }),
+    ...(onSandboxLost === undefined ? {} : { onSandboxLost }),
   });
   const answer = await at(3);
   const client = answer.computer.computer.client;
@@ -482,6 +483,19 @@ test("a loss found outside the run's tool calls tells onLost once, in serve's wo
   record.lose = (id) => id === "c2";
   await inCall(...STAT);
   assert.equal(told.length, 2, "the new one's loss is told as well");
+  await answer.release();
+});
+
+test("a run told of its sandbox's loss for its background commands still has its next tool call say it", async () => {
+  const told = [];
+  const { record, client, inCall, answer } = await claim({ onSandboxLost: () => void told.push(1) });
+  record.lose = (id) => id === "c1";
+  await client.call(...STAT); // Found outside a tool call, for example by the owner's channel.
+  assert.equal(told.length, 1);
+  const next = await inCall(...STAT);
+  assert.equal(next.ok, false);
+  assert.match(next.error.message, /^The computer was lost before this call ran\. It did not run\./);
+  assert.equal((await inCall(...STAT)).ok, true, "the call after it runs on the new one");
   await answer.release();
 });
 
