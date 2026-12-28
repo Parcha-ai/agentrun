@@ -26,9 +26,10 @@ export function keeper(newKey: () => string = uuid) {
 }
 
 /** Sends a message to a run under its request's key, and lets the key go only once the server took it: a message whose
- *  answer was lost or refused is resent as the same request, never taken twice. */
-export async function sendOnce<R>(keys: ReturnType<typeof keeper>, runId: string, content: string, send: (runId: string, content: string, key: string) => Promise<R>): Promise<R> {
-  const r = await send(runId, content, keys.keyFor(runId, { content }));
+ *  answer was lost or refused is resent as the same request, never taken twice. `askedAt`: the question it names, another
+ *  one of which makes it another request. */
+export async function sendOnce<R>(keys: ReturnType<typeof keeper>, runId: string, content: string, send: (runId: string, content: string, key: string) => Promise<R>, askedAt?: string): Promise<R> {
+  const r = await send(runId, content, keys.keyFor(runId, { content, question_asked_at: askedAt }));
   keys.done();
   return r;
 }

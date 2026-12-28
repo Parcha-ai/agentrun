@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useResumed } from "@/components/Connection";
 import { NotHere, ProblemCard } from "@/components/Problem";
+import { notSentWords, type Sent } from "@/components/Composer";
 import { RunDetail } from "@/components/RunDetail";
 import { paneFolderOf } from "@/components/RunFiles";
 import { decisionIn, type InFlightItem } from "@/components/InFlight";
@@ -196,12 +197,21 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   // A grade's answer goes back to the Grade control (what round it opened, or the refusal it throws); the run and its
   // timeline are read again after it, since a round opens the run again.
   const grade = (body: GradeBody) => thenReread(() => v2.gradeRun(runId, body));
-  const message = async (text: string) => {
-    let ok = true;
+  const message = async (text: string, askedAt?: string): Promise<Sent> => {
+    let sent: Sent = true;
     // The same text sent again after a lost or refused answer goes under the same key: the server never takes it twice.
-    try { await sendOnce(messageKeys, runId, text, v2.sendMessage); setError(null); } catch (e) { setError(failure(e)); ok = false; }
+    try {
+      const taken = await sendOnce(messageKeys, runId, text, (id, content, key) => v2.sendMessage(id, content, key, askedAt), askedAt);
+      if (taken.passed_on) sent = { passedOn: true };
+      setError(null);
+    } catch (e) {
+      // A run past the question the words were written to is said in the box, which keeps them.
+      const notSent = notSentWords(e, askedAt);
+      setError(notSent ? null : failure(e));
+      sent = notSent ? { notSent } : false;
+    }
     await completeReadback("restart-after-read");
-    return ok;
+    return sent;
   };
 
   // An answer to the call the run waits on the owner's approval of: what the run does next is the server's to say, so the

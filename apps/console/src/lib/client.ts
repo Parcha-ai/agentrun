@@ -326,9 +326,20 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
      *  whole where a value still shows in another form (a split literal, one piece a line). The share export and a grader
      *  read a run's file the same way. The raw bytes are the file's own route (fileUrl), a download alone. */
     readFile: async (id: string, path: string) => call<string>("GET", `${runFile(id, path)}?cut=run`, { text: true }),
-    /** One send, one key: a retry of the same send reuses its key, so the server keeps the first request's identity. */
-    sendMessage: (id: string, content: string, idempotencyKey: string) =>
-      call<{ mode: string; message_id: string }>("POST", `${run(id)}/messages`, { body: { content }, headers: { "idempotency-key": idempotencyKey } }),
+    /** One send, one key: a retry of the same send reuses its key, so the server keeps the first request's identity.
+     *  `askedAt`: the question the words were written to. Once another answered it, they are passed on (`passed_on`). A
+     *  server that knows no `if_answered` refuses that field alone: sent once more without it, under a key of its own,
+     *  still naming the question, never as a plain message, which would answer the next one. */
+    sendMessage: async (id: string, content: string, idempotencyKey: string, askedAt?: string) => {
+      const send = (body: unknown, key: string) => call<{ mode: string; message_id: string; passed_on?: true }>("POST", `${run(id)}/messages`, { body, headers: { "idempotency-key": key } });
+      if (askedAt === undefined) return send({ content }, idempotencyKey);
+      try {
+        return await send({ content, question_asked_at: askedAt, if_answered: "pass_on" }, idempotencyKey);
+      } catch (e) {
+        if (!(e instanceof ClientError && e.status === 422 && e.fields?.length === 1 && e.fields[0]?.field === "if_answered")) throw e;
+        return send({ content, question_asked_at: askedAt }, `${idempotencyKey}-2`);
+      }
+    },
     /** A workflow run's graph, live: each node's state, its decisions and tool calls, and the totals. */
     getRunGraph: (id: string, signal?: AbortSignal) => call<RunGraph>("GET", `${run(id)}/graph`, { signal }),
     /** A run's trace: each model request and tool call as a span, with its time, tokens and cost. */

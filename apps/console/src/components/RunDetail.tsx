@@ -3,7 +3,7 @@ import { CliLearningRun } from "@/components/CliLearningRun";
 import { cliRunOf, cliRunLabel } from "@/lib/cliLearning";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApprovalCard } from "@/components/ApprovalCard";
-import { Composer } from "@/components/Composer";
+import { Composer, type Sent } from "@/components/Composer";
 import { BudgetPaused, capWords, leastCap, NeedsYou, RaiseCap, suggestedCap } from "@/components/NeedsYou";
 import { type RunActions, RunHeader } from "@/components/RunHeader";
 import { RunError } from "@/components/RunError";
@@ -61,7 +61,7 @@ export type RunDetailProps = {
   /** The run beside another page, which has its own way back: the header has no breadcrumb and its title is a section's. */
   embedded?: boolean;
   /** Sends a message; resolves false when it failed, so the composer keeps the draft. */
-  onMessage?: (text: string) => void | boolean | Promise<void | boolean>;
+  onMessage?: (text: string, askedAt?: string) => Sent | Promise<Sent>;
   /** Answers the tool call the run waits on the owner's approval of (`pending.id`): resolves with the refusal to show,
    *  in words, or null once the server took it. */
   onApprove?: (approvalId: string, decision: "allow" | "deny", note?: string, confirmed?: true) => Promise<string | null>;
@@ -428,7 +428,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
       {sdk && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{backendSdkLabel(sdk)} runs in your backend. Start, stop and follow up through that application's controls. AgentRun records the result and checked learning.</p>}
       {/* While a call waits on an approval, a message declines it, as its reason: the box says so. */}
       {view.canMessage && (
-        <div className="border-t px-5 py-4 md:px-8"><div className="mx-auto max-w-4xl"><Composer mode={view.messageMode!} onSend={onMessage} purpose={approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div></div>
+        <div className="border-t px-5 py-4 md:px-8"><div className="mx-auto max-w-4xl"><Composer mode={view.messageMode!} question={run.status === "input_required" && run.pending?.kind === "question" ? run.pending.asked_at : undefined} onSend={onMessage} purpose={approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div></div>
       )}
       {open && <ArtifactViewer file={open.file} text={open.text} notice={open.notice} onClose={close} files={files} onOpen={show} src={fileUrl?.(open.file.path)} reads={frameReads} />}
     </div>
