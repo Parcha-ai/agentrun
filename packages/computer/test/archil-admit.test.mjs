@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -28,8 +28,8 @@ const TIMEOUTS = { requestMs: 2_000, createMs: 2_000, uploadMs: 2_000, execMs: 2
 const CTX = { timeoutMs: 2_000 };
 
 /** A fork of a stopped template, running. box: what the daemon reads inside it; daemon: the one on the template's disk. */
-async function forked({ box = {}, daemon, options = {}, ...fields } = {}) {
-	const vendor = fakeArchil();
+async function forked({ box = {}, daemon, options = {}, host = {}, ...fields } = {}) {
+	const vendor = fakeArchil({ host });
 	test.after(() => vendor.cleanup());
 	const provider = new ArchilProvider({ apiKey: KEY, region: REGION, Archil: vendor.Archil, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, ...options });
 	const template = vendor.seed({ name: "template-1", labels: { "example.template": "yes" }, status: "stopped", ...fields });
@@ -177,6 +177,19 @@ test("the network report is taken only whole: its verdict agrees with its result
 	assert.ok("not" in diagnosisOf("null"));
 });
 
+test("an abort while the last thing is kept lets nobody in; a machine that could not keep it is let in, and read again", async () => {
+	const stop = new AbortController();
+	const aborted = await forked({ daemon: DAEMON, host: { onStep: (step) => step === "exec closed" && stop.abort() } });
+	refusedAs(await aborted.provider.admit(aborted.id, { signal: stop.signal }), "aborted", /./);
+	const lost = (step) => {
+		if (step === "exec closed") throw new Error("the vendor lost it");
+	};
+	const { provider, id, ran } = await forked({ daemon: DAEMON, host: { onStep: lost } });
+	assert.equal((await provider.admit(id)).ok, true);
+	assert.equal((await provider.admit(id)).ok, true);
+	assert.equal(ran().filter((kind) => kind === "diagnose").length, 2);
+});
+
 test("only a machine of a vendor whose machines outlive a run is let in, by its id, and an abort is an abort", async () => {
 	const { provider, id } = await forked({ daemon: DAEMON });
 	refusedAs(await provider.admit("../other"), "invalid", /machine id/);
@@ -189,7 +202,13 @@ test("the check of the machine's own network runs only a daemon that is root's a
 	const sudo = join(dir, "sudo");
 	writeFileSync(sudo, '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n', { mode: 0o755 });
 	const kept = join(dir, "kept");
-	const shell = (command, args) => spawnSync(command[0], [...command.slice(1, 4), ...args], { env: { PATH: `${dir}:${process.env.PATH}` }, encoding: "utf8" });
+	// Here nothing in a test's folder is root's, so this ls says that all of it is, or that kept is OWNER's, and gives a
+	// file's own mode.
+	const asRoot = join(dir, "as-root");
+	mkdirSync(asRoot);
+	writeFileSync(join(asRoot, "ls"), `#!/bin/sh\nset -- "$2" $(PATH=\${PATH#*:} ls -ldn "$2")\n[ $# -gt 1 ] || exit 2\ncase "$2" in d*) m=drwxr-xr-x ;; *) m=$2 ;; esac\no=0\n[ "$1" != ${kept} ] || o=\${OWNER:-0}\necho "$m 1 $o 0"\n`, { mode: 0o755 });
+	let path = dir;
+	const shell = (command, args, env = {}) => spawnSync(command[0], [...command.slice(1, 4), ...args], { env: { PATH: `${path}:${process.env.PATH}`, ...env }, encoding: "utf8" });
 	const run = (daemon) => shell(diagnoseCommand(), [daemon, kept]);
 	assert.deepEqual(diagnoseCommand().slice(4), ["/opt/agentrun/computerd", "/run/agentrun-network-closed"]);
 	assert.deepEqual(closedCommand().slice(4), ["/run/agentrun-network-closed"]);
@@ -201,14 +220,31 @@ test("the check of the machine's own network runs only a daemon that is root's a
 	// echo stands in for the daemon: a file of root's in root's folders, which says what it was asked.
 	const ran = run("/usr/bin/echo");
 	assert.deepEqual([ran.status, ran.stdout], [0, "probe --diagnose\n"], ran.stderr);
-	// What is kept is this boot's id, for root's eyes alone; another boot's, or none, is no answer.
-	for (const other of ["", "another-boot\n"]) {
-		writeFileSync(kept, other);
-		assert.equal(run("/usr/bin/echo").stdout, "probe --diagnose\n");
+	// What is kept is this boot's id, in a new file of root's alone, whatever was at its path.
+	const BOOT = "/proc/sys/kernel/random/boot_id";
+	const elsewhere = join(dir, "elsewhere");
+	writeFileSync(elsewhere, "as it was", { mode: 0o666 });
+	for (const before of [() => {}, () => writeFileSync(kept, "", { mode: 0o666 }), () => symlinkSync(elsewhere, kept), () => mkdirSync(kept)]) {
+		rmSync(kept, { recursive: true, force: true });
+		before();
+		assert.equal(shell(closedCommand(), [kept]).status, 0);
+		assert.equal(readFileSync(kept, "utf8"), readFileSync(BOOT, "utf8"));
+		assert.deepEqual([lstatSync(kept).isFile(), lstatSync(kept).mode & 0o777, readFileSync(elsewhere, "utf8")], [true, 0o600, "as it was"]);
 	}
-	rmSync(kept);
-	assert.equal(shell(closedCommand(), [kept]).status, 0);
-	assert.equal(readFileSync(kept, "utf8"), readFileSync("/proc/sys/kernel/random/boot_id", "utf8"));
-	assert.equal(statSync(kept).mode & 0o777, 0o600);
-	assert.deepEqual([run("/usr/bin/echo").stdout, run(own).status], ["read closed in this boot\n", 0]);
+	const asked = (env) => shell(diagnoseCommand(), ["/usr/bin/echo", kept], env).stdout;
+	assert.equal(asked(), "probe --diagnose\n", "a file that is not root's is no answer");
+	path = `${asRoot}:${dir}`;
+	assert.equal(asked(), "read closed in this boot\n");
+	assert.equal(asked({ OWNER: "2510" }), "probe --diagnose\n");
+	for (const [what, put] of [
+		["another boot's", () => writeFileSync(kept, "another-boot\n", { mode: 0o600 })],
+		["an empty one", () => writeFileSync(kept, "", { mode: 0o600 })],
+		["one others may write", () => (writeFileSync(kept, readFileSync(BOOT)), chmodSync(kept, 0o666))],
+		["a link to the boot's own id", () => symlinkSync(BOOT, kept)],
+		["none", () => {}],
+	]) {
+		rmSync(kept, { force: true });
+		put();
+		assert.equal(asked(), "probe --diagnose\n", what);
+	}
 });

@@ -343,21 +343,22 @@ export const READ_CLOSED = "read closed in this boot";
 /**
  * diagnose: [d, c]. As root, in the machine's own network and not the programs': whether anything outside answers it
  * (computerd probe --diagnose), or READ_CLOSED where c holds this boot's id. It takes seconds where packets are dropped,
- * and a machine keeps its boot through a pause. It runs the daemon only when its path is root's alone, as init and every
- * bridge do.
+ * and a machine keeps its boot through a pause. It believes c, as it runs the daemon, only when its path is root's alone
+ * (held): a link to the boot's id, or a file another user can write, says nothing.
  */
 const DIAGNOSE_SCRIPT = [
 	"# agentrun-computer: diagnose",
 	"d=$1; c=$2",
 	ROOT,
-	`b=$(cat ${BOOT_ID}) && [ -n "$b" ] && [ "$($p cat "$c" 2>/dev/null)" = "$b" ] && { echo "${READ_CLOSED}"; exit 0; }`,
 	HELD,
+	`b=$(cat ${BOOT_ID}) && [ -n "$b" ] && held "$c" >/dev/null && [ "$($p cat "$c" 2>/dev/null)" = "$b" ] && { echo "${READ_CLOSED}"; exit 0; }`,
 	'held "$d" >&2 || exit 6',
 	`exec $p env -i PATH=${PATH} "$d" probe --diagnose`,
 ].join("\n");
 export const diagnoseCommand = (): string[] => argvOf(DIAGNOSE_SCRIPT, [DAEMON_IN_COMPUTER, NETWORK_CLOSED]);
-/** closed: [c]. Keeps this boot's id in c, once a diagnose of it was read and showed no way out. */
-const CLOSED_SCRIPT = ["# agentrun-computer: closed", ROOT, `exec $p sh -c 'umask 077; cat ${BOOT_ID} >"$0"' "$1"`].join("\n");
+/** closed: [c]. Keeps this boot's id in c, once a diagnose of it was read and showed no way out: in a new file of root's,
+ *  whatever was at its path. */
+const CLOSED_SCRIPT = ["# agentrun-computer: closed", ROOT, `exec $p sh -c 'rm -rf -- "$0" && umask 077 && set -C && cat ${BOOT_ID} >"$0"' "$1"`].join("\n");
 export const closedCommand = (): string[] => argvOf(CLOSED_SCRIPT, [NETWORK_CLOSED]);
 
 /** The last words init wrote to its log, as root; nothing when it wrote none. */

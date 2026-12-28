@@ -3213,7 +3213,8 @@ export class HostedProvider implements ComputerProvider {
 		if ("not" in read) return this.#fail("vendor", `${what} ${read.not}`);
 		if (read.answered.length > 0) return ok({ drift: [`the machine's own network: declared closed, read back an answer from ${read.answered.join(", ")}`], notes: [] });
 		// Where this is not kept, the next admit reads the network again.
-		await runToExit(this.host, ref.id, closedCommand(), { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `keeping that ${ref.name} has no way out` });
+		const kept = await runToExit(this.host, ref.id, closedCommand(), { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `keeping that ${ref.name} has no way out` });
+		if (!kept.ok && kept.error.code === "aborted") return kept;
 		return ok({
 			drift: [],
 			notes: read.accepted.length > 0 ? [`the machine's own network: accepted with no answer (no bytes came back): ${read.accepted.join(", ")}`] : [],
