@@ -1683,6 +1683,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
       holds,
     }, () => { remoteProjectCapture = true; }) } : {}),
     endCheckout: () => holds.endCheckout(),
+    backgroundEnded: () => tools?.backgroundEnded() ?? 0,
   };
 }
 

@@ -1555,6 +1555,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       holds,
     }, () => { remoteProjectCapture = true; }) } : {}),
     endCheckout: () => holds.endCheckout(),
+    backgroundEnded: () => tools?.backgroundEnded() ?? 0,
   };
 }
 
