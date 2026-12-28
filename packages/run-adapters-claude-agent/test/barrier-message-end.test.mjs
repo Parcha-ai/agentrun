@@ -31,13 +31,14 @@ const settle = async () => {
 };
 
 /** A clock the barrier and the scripted stream both wait on: time moves only when `advance` moves it. */
-function fakeClock() {
+function fakeClock(onTimer) {
   let now = 0;
   let seq = 0;
   const timers = new Map();
   const clock = {
     now: () => now,
     setTimeout: (fn, ms) => {
+      onTimer?.();
       const id = ++seq;
       timers.set(id, { at: now + ms, fn });
       return id;
@@ -63,8 +64,11 @@ function fakeClock() {
 
 /** One turn whose "model" makes one message of `batch` calls to `submit` (replay `never`), on a fake clock; past the
  *  turn's end, the clock keeps moving until `until(logs)` holds, when given (or the limit). */
-async function batchTurn(t, batch, { until } = {}) {
-  const clock = fakeClock();
+async function batchTurn(t, batch, { until, parent, cut, long } = {}) {
+  const waiting = Promise.withResolvers();
+  const answered = Promise.withResolvers();
+  const cancel = new AbortController();
+  const clock = fakeClock(waiting.resolve);
   const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
   t.after(() => provider.close());
   const ended = [];
@@ -74,6 +78,43 @@ async function batchTurn(t, batch, { until } = {}) {
   // MCP calls, the journal) is still settling, so on a loaded machine the harness can hear the stop a step or more after
   // the stream yielded it; a refusal is due BARRIER_MS after the harness heard it, never before the message ended.
   let stopTakenAt;
+  let block = 0;
+  const sdk = fakeSdk({
+    script: [`batch ${JSON.stringify({ tool: 'submit', args: { q: 'x' }, ...batch })}`],
+    sleep: cut ? async () => {} : long ? async (ms) => {
+      if (++block === 2) await waiting.promise;
+      await clock.advance(ms);
+    } : clock.sleep,
+    onCallEnd: (call) => {
+      ended.push({ ...call, at: clock.now() });
+      answered.resolve();
+    },
+    onMessageEnd: () => (stopTakenAt = clock.now()),
+  });
+  const query = sdk.query.bind(sdk);
+  sdk.query = (input) => {
+    const stream = query(input);
+    const next = stream.next.bind(stream);
+    stream.next = async () => {
+      const row = await next();
+      const m = row.value;
+      if (parent && m && 'parent_tool_use_id' in m) m.parent_tool_use_id = parent;
+      // The first handler has started but the SDK has mirrored nothing.
+      if (cut && m?.event?.type === 'content_block_start' && m.event.index === 1) {
+        await waiting.promise;
+        if (cut === 'stop') void session.interrupt();
+        if (cut === 'cancel') cancel.abort();
+        if (cut === 'stop' || cut === 'cancel') await answered.promise;
+        if (cut === 'turn') {
+          await stream.return();
+          return { done: false, value: { type: 'result', subtype: 'success', result: 'done', queued_turn_count: 0 } };
+        }
+        return stream.return();
+      }
+      return row;
+    };
+    return stream;
+  };
   const adapter = claudeAgentAdapter({
     model: 'claude-test',
     provider: { origin: provider.url, credential: () => 'provider-secret' },
@@ -81,17 +122,12 @@ async function batchTurn(t, batch, { until } = {}) {
     standIn: { command: process.execPath },
     barrierTimers: clock,
     log: (message, fields) => logs.push({ message, fields, at: clock.now() }),
-    sdk: fakeSdk({
-      script: [`batch ${JSON.stringify({ tool: 'submit', args: { q: 'x' }, ...batch })}`],
-      sleep: clock.sleep,
-      onCallEnd: (call) => ended.push({ ...call, at: clock.now() }),
-      onMessageEnd: () => (stopTakenAt = clock.now()),
-    }),
+    sdk,
   });
   const ran = [];
   const submit = { name: 'submit', description: 'Submit a job.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'never', call: async (args) => (ran.push(args), { text: 'submitted' }) };
   const store = memorySessionStore();
-  const io = { writer: await store.open('s1'), models: { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} }, signal: new AbortController().signal, dir: scratch(), onEvent: (event) => events.push(event) };
+  const io = { writer: await store.open('s1'), models: { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} }, signal: cancel.signal, dir: scratch(), onEvent: (event) => events.push(event) };
   const session = await adapter.open({ key: 's1', label: 'root', system: [], tools: [submit], context: 'fresh' }, io);
   try {
     let end;
@@ -100,8 +136,9 @@ async function batchTurn(t, batch, { until } = {}) {
       end = await session.turnEnd();
     })();
     turn.catch(() => {});
-    while (end === undefined && clock.now() < LIMIT_MS) await clock.advance(STEP_MS);
+    while (!cut && !long && end === undefined && clock.now() < LIMIT_MS) await clock.advance(STEP_MS);
     await turn;
+    if (cut) await answered.promise;
     const turnEndedAt = clock.now();
     while (until && !until(logs) && clock.now() < LIMIT_MS) await clock.advance(STEP_MS);
     return { end, ran, events, logs, stopTakenAt, turnEndedAt, ended: ended.sort((a, b) => a.index - b.index) };
@@ -188,13 +225,13 @@ test("the barrier's clock restarts only on its own message's stream: a subagent'
   store.heard(assistantCall('toolu_main'));
   const main = settledAt(clock, store.barrier('toolu_main', BARRIER_MS));
   // A subagent streams the whole time; its events are not the main message's.
-  for (let at = 0; at < 3 * BARRIER_MS; at += 500) {
+  for (let at = 0; at < OPEN_MS; at += 5000) {
     store.heard(streamEvent('toolu_task'));
-    await clock.advance(500);
+    await clock.advance(5000);
   }
   const outcome = await main;
   assert.equal(outcome.ok, false);
-  assert.equal(outcome.at, BARRIER_MS, 'refused the barrier after its own message last streamed');
+  assert.equal(outcome.at, OPEN_MS, 'refused the barrier after its own message last streamed');
 });
 
 test("the barrier's clock runs from the call when no stream names it, and its own stream's events restart it", async () => {
@@ -235,4 +272,49 @@ test("after its message's message_stop, a call's clock no longer restarts on its
   store.heard(messageStop());
   await clock.advance(BARRIER_MS);
   assert.deepEqual(await fresh, { ok: false, at: 1000 + 2 * BARRIER_MS + BARRIER_MS, error: `the transcript entry for tool call toolu_new did not reach the log within ${BARRIER_MS} ms` });
+});
+
+
+for (const parent of [null, 'toolu_child']) {
+  test(`three long calls in one ${parent ? 'subagent' : 'main'} message survive 25 s of silence between blocks`, async (t) => {
+    const { end, ended, ran, stopTakenAt } = await batchTurn(t, { n: 3, gapMs: 25_000 }, { parent, long: true });
+    assert.equal(end.status, 'completed');
+    assert.deepEqual(ended.map((call) => call.text), Array(3).fill('submitted'));
+    assert.ok(ended.every((call) => !call.isError && call.at >= stopTakenAt));
+    assert.equal(ran.length, 3);
+  });
+}
+
+for (const cut of ['exit', 'turn', 'stop', 'cancel']) {
+  test(`${cut} ends a pending call without advancing the clock`, async (t) => {
+    const { ended, ran, turnEndedAt } = await batchTurn(t, { n: 2, gapMs: 0 }, { cut });
+    assert.equal(turnEndedAt, 0);
+    assert.deepEqual(ended.map((call) => call.isError), [true]);
+    assert.deepEqual(ran, []);
+  });
+}
+
+test('a new message starts the ten seconds for a cut-off message in its stream', async () => {
+  const clock = fakeClock();
+  const store = await storeOn(clock);
+  store.heard(assistantCall('old'));
+  const old = settledAt(clock, store.barrier('old', BARRIER_MS));
+  await clock.advance(5000);
+  store.heard({ type: 'stream_event', event: { type: 'message_start' } });
+  await clock.advance(5000);
+  store.heard(streamEvent());
+  await clock.advance(BARRIER_MS);
+  assert.deepEqual(await old, { ok: false, at: 15000, error: 'the transcript entry for tool call old did not reach the log within 10000 ms' });
+});
+
+const OPEN_MS = 11 * 60_000;
+test('a stalled open message bounds a refused answer at eleven minutes from its last event', async () => {
+  const clock = fakeClock();
+  const store = await storeOn(clock);
+  store.heard(assistantCall('refused'));
+  const result = settledAt(clock, store.resultBarrier('refused', BARRIER_MS));
+  await clock.advance(25_000);
+  store.heard(streamEvent());
+  await clock.advance(OPEN_MS);
+  assert.deepEqual(await result, { ok: false, at: 25_000 + OPEN_MS, error: 'the transcript entry answering tool call refused did not reach the log within 660000 ms' });
 });
