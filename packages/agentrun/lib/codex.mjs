@@ -431,12 +431,12 @@ export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS })
       for (let n = 1; ; n++) {
         const { answer, refused } = await send();
         if (answer) return undefined;
-        // For now only, at the first try under this key: not taken, and given back at once, since Codex draws nothing and
-        // reads no key until its turn/start is answered.
-        const later = n === 1 && !unconfirmed.has(key) && refused?.code !== "idempotency_in_progress" ? notYet(refused) : undefined;
+        // A temporary refusal cannot settle an earlier send. Give the terminal back at once for a named wait.
+        const again = unconfirmed.has(key);
+        const later = (n === 1 || again) && refused?.code !== "idempotency_in_progress" ? notYet(refused) : undefined;
+        if (later && again) return { words: `${UNSURE} The server can't take it yet: wait about ${later.about} first.`, unsure: true };
         if (later) return { words: `Not sent: ${printable(refused.message).slice(0, 300)} Send it again in about ${later.about}.` };
-        // Turned away for its rate after a try with no answer: that says nothing of the first.
-        if (refused && !unsaid(refused) && !(refused.status === 429 && n > 1)) return { words: `Not sent: ${printable(refused.message).slice(0, 300)}` };
+        if (refused && !unsaid(refused) && !(refused.status === 429 && (n > 1 || again))) return { words: `Not sent: ${printable(refused.message).slice(0, 300)}` };
         if (n < POSTS) await sleep(againMs, undefined, { signal: left }).catch(() => {});
         if (n === POSTS || left?.aborted) return unconfirmed.add(key), { words: UNSURE, unsure: true };
       }
