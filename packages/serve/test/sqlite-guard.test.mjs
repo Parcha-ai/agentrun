@@ -1,13 +1,17 @@
-// The guard (fixtures/sqlite-guard.mjs): a DatabaseSync that could write the store a live serve() owns throws, so a test's
+// The guard (fixtures/sqlite-guard.mjs): a DatabaseSync that could write the store a server or runner owns throws, so a test's
 // write there goes through raw() (store-target.mjs) off the thread the server commits from.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { startRunnerProcess } from "../dist/runner/main.js";
+import { startRunner } from "../dist/runner/runner.js";
+import { openSqliteStore } from "../dist/store/index.js";
 import { GUARD_MESSAGE } from "./fixtures/sqlite-guard.mjs";
-import { serve } from "./support.mjs";
+import { scratch, serve } from "./support.mjs";
 import { raw } from "./store-target.mjs";
 
 const refused = (error) => error.message.startsWith(GUARD_MESSAGE) && /raw\(\) \(store-target\.mjs\)/.test(error.message);
@@ -35,6 +39,59 @@ test("a DatabaseSync that is not readOnly on a live server's store throws, sayin
   assert.throws(() => new DatabaseSync(file, { timeout: 10_000 }), refused);
   assert.throws(() => new DatabaseSync(file, { readOnly: false }), refused);
   assert.throws(() => new DatabaseSync(new URL(`file://${file}`)), refused);
+});
+
+function writeProbe(file) {
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("CREATE TABLE guard_probe (n INTEGER)");
+  } finally {
+    db.close();
+  }
+}
+
+const createLoop = () => assert.fail("no run is queued");
+
+test("startRunnerProcess guards its own store after the setup store closes", async (t) => {
+  const dataDir = await scratch(t);
+  const file = join(dataDir, "store.sqlite");
+  await (await openSqliteStore({ dataDir })).close();
+  const runner = await startRunnerProcess({ dataDir, createLoop, env: { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") } });
+  try {
+    assert.throws(() => writeProbe(file), refused);
+  } finally {
+    await runner.close();
+  }
+  writeProbe(file);
+});
+
+test("startRunner's store stays guarded after the server closes", async (t) => {
+  const dataDir = await scratch(t);
+  const file = join(dataDir, "store.sqlite");
+  const server = await openSqliteStore({ dataDir });
+  const store = await openSqliteStore({ dataDir, role: "runner" });
+  const runner = startRunner({ store, name: "runner-a", createLoop });
+  try {
+    await server.close();
+    assert.throws(() => writeProbe(file), refused);
+  } finally {
+    await runner.close();
+    await store.close();
+  }
+  writeProbe(file);
+});
+
+test("openSqliteStore guards the named file until close and leaves other files writable", async (t) => {
+  const dir = await scratch(t);
+  const file = join(dir, "named.db");
+  const store = await openSqliteStore({ file });
+  try {
+    writeProbe(join(dir, "other.sqlite"));
+    assert.throws(() => writeProbe(file), refused);
+  } finally {
+    await store.close();
+  }
+  writeProbe(file);
 });
 
 test("a readOnly DatabaseSync on a live server's store opens", async (t) => {
