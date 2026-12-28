@@ -241,11 +241,14 @@ for (const seed of [1, 2, 3, 4, 5, 6]) {
 test("a GitHub token's time is an hour before its expiry, less the clocks' slack, and unknown where that can't be said", () => {
   const now = T0;
   const hour = 60 * 60_000;
-  assert.equal(tokenMadeAt(TOKEN, now + hour, now), now - CLOCK_SLACK_MS);
-  assert.equal(tokenMadeAt(TOKEN, now + hour / 2, now), now - hour / 2 - CLOCK_SLACK_MS, "one handed on half an hour old");
-  assert.equal(tokenMadeAt(TOKEN, now + 8 * hour, now), undefined, "one that lasts longer than GitHub's hour");
-  assert.equal(tokenMadeAt(TOKEN, Number.NaN, now), undefined);
-  assert.equal(tokenMadeAt("short-token", now + hour, now), undefined);
+  const INSTALLATION = `ghs_${TOKEN}`;
+  assert.equal(tokenMadeAt(INSTALLATION, now + hour, now), now - CLOCK_SLACK_MS);
+  // A person's token lives longer than an hour, so its last hour says nothing of when it was made.
+  for (const other of [`ghu_${TOKEN}`, `gho_${TOKEN}`, `ghp_${TOKEN}`, TOKEN]) assert.equal(tokenMadeAt(other, now + hour, now), undefined);
+  assert.equal(tokenMadeAt(INSTALLATION, now + hour / 2, now), now - hour / 2 - CLOCK_SLACK_MS, "one handed on half an hour old");
+  assert.equal(tokenMadeAt(INSTALLATION, now + 8 * hour, now), undefined, "one that lasts longer than GitHub's hour");
+  assert.equal(tokenMadeAt(INSTALLATION, Number.NaN, now), undefined);
+  assert.equal(tokenMadeAt("ghs_short-token", now + hour, now), undefined);
 });
 
 test("ServerSecrets says when a value was made only for a source that knows, the earliest where two do", () => {
