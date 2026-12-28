@@ -25,7 +25,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionIO, type SessionSpec, TURN_UNANSWERED, type TurnStatus } from "@parcha/agentrun-kernel";
-import { backgroundLost, backgroundWatched, exitCodeOf } from "@parcha/agentrun-kernel/kernel";
+import { backgroundLost, backgroundWatched, exitCodeOf, stopBackground } from "@parcha/agentrun-kernel/kernel";
 import { modelWire, routed, wireOf } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { CLI_UNCONFINED, strictProcesses } from "../process-confinement.js";
@@ -1073,6 +1073,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     const redact = (text: string) => run.redact(cut(text));
     const opened = await openRunFront(session, interrupt, {
       cli: attachCli!,
+      ...(attachCli === CLAUDE_CLI ? { stopTask: (id: string) => stopBackground(tools.hands, id) } : {}),
       claim,
       deps,
       redact,

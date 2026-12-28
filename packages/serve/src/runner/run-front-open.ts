@@ -42,6 +42,8 @@ export interface RunFrontOpen {
   /** What differs by harness: its screen, a person's `!command` shell and its row, its bounds, its notice. */
   readonly options: Pick<RunFrontOptions, "screen" | "shell" | "shellRow" | "firstMs" | "graceMs" | "idleMs" | "heldSinceEnd" | "heldAt" | "woken" | "alive" | "backgroundMs" | "notice">;
   readonly log: (line: string) => void;
+  /** A client's stop of one background command (the door's `stopTask`); absent: it is told to ask the agent. */
+  readonly stopTask?: (id: string) => Promise<void>;
 }
 
 /** The front opened on `session`, a client's stop its `interrupt`: the front (none when its runner handed this process
@@ -71,6 +73,7 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
       // attach among them), cut as its words would be, before it runs.
       check: (text, caller) => (sealKey ? attachCheck(deps.store, sealKey, claim.runId, redact(text), refuseHarnessOff, caller, deps.data) : heldDoor(() => heldOrThrow("a Codex client's command").codexAttachCheck(redact(text), caller), CHECK_FAILED)),
       interrupt,
+      ...(open.stopTask ? { stopTask: open.stopTask } : {}),
     },
     ...open.options,
     listen: fd !== undefined ? { fd } : { bind: live?.bind ?? "127.0.0.1" },
