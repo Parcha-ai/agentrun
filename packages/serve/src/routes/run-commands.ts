@@ -5,6 +5,7 @@ import { BODY_FIELDS, MESSAGE_FIELDS } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "../errors.js";
 import { cutHanded, handedSecretValues } from "../handed-values.js";
 import { furtherCut, messageRefusal, UNCHECKED_TEXT } from "../message-check.js";
+import { answerText, answerWords, readAnswers, validateAnswers } from "../question-answers.js";
 import { DEFAULT_HARNESS } from "../harness.js";
 import { RUN_EGRESS_OPEN } from "../run-egress.js";
 import type { createIdempotency } from "../idempotency.js";
@@ -36,6 +37,7 @@ type Answer = { status: number; body: unknown; headers?: Record<string, string> 
 interface RunCommandDeps<Handed> extends MessageGuards {
   readonly store: RunsStore & Pick<Store, "agents" | "runners" | "mutationReceipt" | "fenceMessage" | "toolAdmissions" | "settings" | "triggers">;
   readonly beside: BesideRunner;
+  serverSecrets(): readonly string[];
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
   apiOnly(): boolean | undefined;
   readonly triggers: Pick<Triggers, "handedMessage" | "restWakes">;
@@ -79,7 +81,7 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
   bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal, keyMove, signInMove,
-  triggers, targets, runWrite, cutHeld, heldValues, beforeSubmit, env, purgeInTurn, checkMessage, messageFilesOn, filesUnchecked, messageFiles,
+  triggers, targets, runWrite, cutHeld, heldValues, serverSecrets, beforeSubmit, env, purgeInTurn, checkMessage, messageFilesOn, filesUnchecked, messageFiles,
 }: RunCommandDeps<Handed>) {
   /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
    *  retry after a restart, or on another server on the store, finds it there and never ends a turn started since. */
@@ -225,9 +227,11 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     const signIn = modelAccessOf(body[MODEL_ACCESS_FIELD]);
     const moveIssues = moveBodyIssues(body, sent.model_key !== undefined);
     if (moveIssues.length) throw invalid(moveIssues);
-    const given = body.content;
-    if (typeof given !== "string" || !/\S/.test(given)) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
-    if (given.length > MAX_MESSAGE) throw invalid([{ field: "content", reason: "too_long", message: `content is at most ${MAX_MESSAGE} characters` }]);
+    const answers = readAnswers(body, MAX_MESSAGE);
+    const structured = answers !== undefined;
+    const given = structured ? answerWords(answers) : body.content;
+    if (typeof given !== "string" || (!structured && !/\S/.test(given))) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
+    if (!structured && given.length > MAX_MESSAGE) throw invalid([{ field: "content", reason: "too_long", message: `content is at most ${MAX_MESSAGE} characters` }]);
     const fileIds = body.file_ids;
     if (fileIds !== undefined && !Array.isArray(fileIds)) throw invalid([{ field: "file_ids", reason: "wrong_type", message: "file_ids is a list of file ids" }]);
     if (fileIds !== undefined && hostFiring) throw invalid([{ field: "file_ids", reason: "not_allowed", message: "A message for a trigger firing carries no files: send it without file_ids." }]);
@@ -281,6 +285,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       // Before anything is read, sent or written for it. A repeat of a message taken while the setting was on is answered above.
       if (fileIds?.length && !messageFilesOn) throw unsupported("messages.files", `Files on a message are off on this server: its operator turns them on by starting it with ${MESSAGE_FILES_ENV}=1.`);
       if (fileIds?.length && filesUnchecked(req)) throw unsupported("messages.files", "This server checks each message's text before it is sent, and takes files only from its own backend: send the message without file_ids.");
+      if (structured) validateAnswers(run, asked, answers);
       // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
       const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
       const move = signIn ? await signInMove(run, signIn) : moves ? await keyMove(run, secrets.model!, Object.keys(secrets.keys ?? {})) : undefined;
@@ -306,11 +311,13 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       // The host's text is cut as it is made, of these and of what the run holds then (`cutFor`, read again: another
       // message may hand the run one while the check reads the run); what is written is cut of `cutFor` too, and shows
       // nothing the host's text did not (furtherCut).
-      let cutFor = [...handedSecretValues(secrets), ...(await heldValues(run.id))];
+      const heldNow = async () => [...(structured ? serverSecrets() : []), ...(await heldValues(run.id))];
+      let cutFor = [...handedSecretValues(secrets), ...(await heldNow())];
       let hostText: string | undefined;
       const checked = await checkMessage(req, run, async () => {
-        cutFor = [...cutFor, ...(await heldValues(run.id))];
-        return (hostText = cutHanded(given, cutFor));
+        cutFor = [...cutFor, ...(await heldNow())];
+        const text = structured ? answerWords(cutHanded(answers, cutFor)) : given;
+        return (hostText = cutHanded(text, cutFor));
       });
       // Its mcp_auth and model_key replace the run's in the steer's own write, so the turn it starts uses them.
       // In its agent's delete turn (runWrite): a message that may open the run again never lands under its purge.
@@ -326,7 +333,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       const before = key && !snapshot ? await runStatusState(run.id) : undefined;
       const acknowledge = (mode: MessageMode, messageId: string, view: { status: Status; state: State }) =>
         ({ status: 202, body: { ...messageBody(run.id, messageId, mode, view.status, view.state), ...(lowerTo !== undefined ? { max_cost_usd: lowerTo } : {}) } });
-      const { mode, messageId, acknowledgement } = await runWrite(run.agentId, run.id, async () => {
+      const write = (attempt: number): ReturnType<typeof message> => runWrite(run.agentId, run.id, async () => {
         // Capture the view version before reading the question. A second replica can
         // enter its own runWrite while this one is preparing the command.
         const question = asked ?? (expected === "answer" ? run.questionAskedAt : undefined);
@@ -334,15 +341,31 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         // The run as it is now when the host was asked: it may have moved on (ended, its agent archived, waiting on an
         // approval) while it answered, and the message goes to the run it finds, answered as what it became.
         const now = question === undefined && expected === undefined && !checked ? run : await needRun(run.id);
+        const questions = structured ? validateAnswers(now, asked, answers) : undefined;
         if (target && now.terminalKind !== "completed" && !now.loginStopped) throw turn ? staleTurn() : modeNotExpected(modeOf(now));
         if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
         if (question !== undefined && (mark === undefined || now.questionAskedAt !== question || now.ambiguousQuestion)) {
           const why = now.ambiguousQuestion ? "the question timestamp is ambiguous" : now.questionAskedAt === undefined ? "the run waits on no question now (answered meanwhile, or it went on)" : `the run waits on another question, asked at ${now.questionAskedAt}`;
           throw new ApiError("precondition_failed", `Not sent: ${why}. Read the run again.`, { details: { reason: "question_not_pending", question_asked_at: now.questionAskedAt ?? null } });
         }
-        const content = await cutHeld(run.id, given, cutFor);
-        if (hostText !== undefined && !furtherCut(content, hostText)) throw messageRefusal(UNCHECKED_TEXT)!;
-        const said = typeof words === "string" ? await cutHeld(run.id, words, cutFor) : undefined;
+        let content: string;
+        let said: string | undefined;
+        let forget = learn === false;
+        let kept: typeof answers;
+        if (structured && questions) {
+          const values = [...cutFor, ...(await heldNow())];
+          kept = cutHanded(answers, values);
+          validateAnswers(now, asked, kept);
+          const own = answerWords(kept);
+          if (cutHanded(own, values) !== own || (hostText !== undefined && !furtherCut(own, hostText))) throw messageRefusal(UNCHECKED_TEXT)!;
+          if (!own || [...own].length > SAID_MAX) forget = true;
+          if (!forget) said = own;
+          content = cutHanded(answerText(questions, kept), values);
+        } else {
+          content = await cutHeld(run.id, given, cutFor);
+          if (hostText !== undefined && !furtherCut(content, hostText)) throw messageRefusal(UNCHECKED_TEXT)!;
+          said = typeof words === "string" ? await cutHeld(run.id, words, cutFor) : undefined;
+        }
         if (after !== undefined) await refuseSuperseded(store, run.id, after as string | null);
         let lower: LowerCap | undefined;
         if (lowerTo !== undefined) {
@@ -361,15 +384,20 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           ...(move ? { relaunch: move.relaunch } : {}),
           ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
           ...(key && before ? { anyMode: true, receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, mode === "follow_up" ? { status: "queued", state: "working" } : before) }) } : {}),
-          ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}) });
+          ...(kept !== undefined ? { questionAnswers: kept, answers: "question" as const } : {}),
+          ...(said !== undefined ? { said } : {}), ...(forget ? { learn: false as const } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(!structured && (expected === "steer" || expected === "answer") ? { steerOnly: true } : {}) });
       }).catch(async (error: unknown) => {
         if (!(error instanceof CommandRaced)) throw error;
         const current = await needRun(run.id);
-        if (current.questionAskedAt && current.questionAskedAt === (asked ?? run.questionAskedAt)) {
+        if (current.questionAskedAt && !current.ambiguousQuestion && current.questionAskedAt === (asked ?? run.questionAskedAt)) {
+          // Releasing the runner's claim can move the mark without changing the question.
+          // CommandRaced rolled back the write. Recheck the run and text under a fresh mark.
+          if (attempt < 3) return write(attempt + 1);
           throw new ApiError("unavailable", "The run changed while answering. Retry the same answer with its original key.");
         }
         throw new ApiError("precondition_failed", "The question is no longer pending.", { details: { reason: "question_not_pending", question_asked_at: current.questionAskedAt ?? null } });
       });
+      const { mode, messageId, acknowledgement } = await write(1);
       return acknowledgement ?? acknowledge(mode, messageId, snapshot ?? await runStatusState(run.id));
     }, turn === undefined ? undefined : "message");
     return send(res, answer.status, answer.body, answer.headers);

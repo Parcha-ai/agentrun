@@ -406,6 +406,8 @@ export const planLimitNowOf = (entries: readonly { readonly kind?: string; reado
   (entries.findLast((entry) => entry.kind === KINDS.turnEnd && (entry.data as TurnRecordData | undefined)?.planLimit !== undefined)?.data as TurnRecordData | undefined)?.planLimit;
 
 export interface MessageData {
+  /** The command that delivered a person message after the previous turn. */
+  readonly commandId?: number;
   readonly role: MessageRole;
   readonly text: string;
   /** Who wrote a message the person did not type (a trigger's): the steer row's body.origin. */

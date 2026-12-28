@@ -58,7 +58,7 @@ export function createTurnMessages(live: {
   readonly stopped: boolean;
   readonly cliRecord: {
     sending(commandId: number): Promise<boolean>;
-    message(text: string, origin?: MessageOrigin, requestId?: string): Promise<void>;
+    message(text: string, origin?: MessageOrigin, commandId?: number, requestId?: string): Promise<void>;
     followUp(text: string, requestId: string, origin?: MessageOrigin): Promise<void>;
   } | undefined;
   readonly session: AdapterSession | undefined;
@@ -89,8 +89,6 @@ export function createTurnMessages(live: {
   /** The submissions a CLI's adapter said its model took (message_taken), and who waits on one of them. */
   const takenIds = new Set<string>();
   const takenWaiters = new Map<string, (() => void)[]>();
-  /** Whether the CLI has the message of this id. */
-  const tookIt = (id: string): boolean => takenIds.has(id);
   const modelTook = (id: string): Promise<void> =>
     takenIds.has(id) ? Promise.resolve() : new Promise<void>((resolve) => takenWaiters.set(id, [...(takenWaiters.get(id) ?? []), resolve]));
   const tookNow = (ids: readonly string[]): void => {
@@ -324,9 +322,9 @@ export function createTurnMessages(live: {
     // A client's message (sendId, adapter-loop.ts clientIdOf) goes under the client's id, which its turn/start waits on.
     await live.session!.send(next.text, { id: next.sendId ?? next.requestId, ...(next.origin ? { origin: next.origin } : {}) });
     await live.specNow?.hooks?.afterMessageSent?.();
-    if (next.commandId !== undefined) await live.cliRecord?.message(next.text, next.origin, next.requestId);
+    if (next.commandId !== undefined) await live.cliRecord?.message(next.text, next.origin, next.commandId, next.requestId);
     return live.session!.turnEnd();
   };
 
-  return { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, tookIt, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
+  return { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
 }

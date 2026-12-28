@@ -543,7 +543,7 @@ export class PiScreen {
  * test's own); the caller checks both are a TTY. `redialMs`: the first wait before a redial.
  *
  * Resolves how it ended: `{ left }` (the person left with Ctrl+D or /quit, "quit", or the process got SIGTERM or SIGHUP,
- * "signal"; the run goes on), `{ ended }` (`ended`'s value), `{ closed: { code, reason } }` (a close it does not redial
+ * "signal" with `signal`; the run goes on), `{ ended }` (`ended`'s value), `{ closed: { code, reason } }` (a close it does not redial
  * at: the run's end, a refusal), or `{ failed }` (`attach` threw it). A `left` of a paused run says `paused`, one with a
  * message still waiting for the run `unsent`. The screen is stopped before it resolves.
  */
@@ -675,15 +675,14 @@ export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal
   };
 
   screen.start();
-  const signals = ["SIGTERM", "SIGHUP"];
-  const onSignal = () => finished({ left: "signal" });
-  for (const signal of signals) process.on(signal, onSignal);
+  const signals = ["SIGTERM", "SIGHUP"].map((signal) => [signal, () => finished({ left: "signal", signal })]);
+  for (const [signal, onSignal] of signals) process.on(signal, onSignal);
   void ended?.then((value) => finished({ ended: value }), () => undefined);
   void dial();
   const result = await done;
   leaving = true;
   off.abort();
-  for (const signal of signals) process.off(signal, onSignal);
+  for (const [signal, onSignal] of signals) process.off(signal, onSignal);
   socket?.close(1000);
   await screen.stop();
   return { ...result, ...(result.left && screen.asleep ? { paused: true } : {}), ...(screen.queued ? { unsent: true } : {}) };

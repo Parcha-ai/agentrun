@@ -3,7 +3,7 @@ import { stripTypeScriptTypes } from 'node:module';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
-import { commandOf, commandsOf, operationsOf, problemsOf } from './generate-clients.mjs';
+import { commandOf, commandsOf, operationsOf, problemsOf, servedDocument } from './generate-clients.mjs';
 import { clientText } from './clients/typescript.mjs';
 import { offered } from './clients/offered.mjs';
 import { SDK_PATHS } from '../packages/serve/dist/sdk/schema.js';
@@ -13,6 +13,21 @@ const object = (properties, required = Object.keys(properties)) => ({ type: 'obj
 const command = schema => commandsOf(operationsOf({ paths: { '/things': { post: {
   operationId: 'createThing', tags: ['things'], requestBody: { required: true, content: { 'application/json': { schema } } }, responses: {},
 } } } }), map)[0];
+
+test('a message requires content or a dated answer and keeps every scalar flag', async () => {
+  const ops = operationsOf(await servedDocument()).filter(op => op.operationId === 'sendMessage');
+  const flags = commandsOf(ops, map)[0].bodyFlags;
+  assert.deepEqual(flags.map(f => f.name), ['content', 'max_cost_usd', 'after_message_id', 'question_asked_at',
+    'follow_up_after', 'expect_mode', 'said', 'learn', 'model_key', 'onepassword_token']);
+  assert.ok(flags.every(f => !f.required));
+  const [plain, answer] = ops[0].body.type.oneOf;
+  assert.deepEqual(plain.required, ['content']);
+  assert.equal(plain.properties.answers, undefined);
+  assert.deepEqual(answer.required, ['answers', 'question_asked_at']);
+  assert.equal(answer.properties.content, undefined);
+  assert.equal(answer.properties.said, undefined);
+  assert.equal(answer.properties.expect_mode.const, 'answer');
+});
 
 test('SDK start keeps the existing scalar flags and adds the start time, the title and the external platform label', () => {
   const operations = operationsOf({ paths: SDK_PATHS });

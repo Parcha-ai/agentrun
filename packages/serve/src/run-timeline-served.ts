@@ -21,17 +21,22 @@ import { runLearningEnd } from "./store-reads/learning.js";
 import { RowCutUnserved } from "./row-cut-pool.js";
 import { widestForm } from "./held-form.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
+import type { MadeAt } from "./token-made.js";
 import { answersOf, asksOf, CANCEL_PHASE_ID, type SignInReader, shownOf, stopAsked, withApprovalRows, withAsks, withBudgetRows, withOverCap } from "./run-view.js";
 import { launchOf } from "./handed-values.js";
 import { capNowOf, type EndData, KINDS } from "./runner/journal-kinds.js";
-import { journalRecords } from "./runner/journal-reader.js";
+import { redactedOutputWhole } from "./key-refusal.js";
+import { commandRequest } from "./runner/loop.js";
+import { type JournalRecords, journalRecords } from "./runner/journal-reader.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
 import { runKindAndState } from "./store-reads/runs.js";
 import { callCutsOnce, runTimeline, servedSince, wholeAnswerFor, wholeAnswers, paneReadsAhead, SERVED_JOURNAL } from "./store-reads/journal.js";
-import { FINAL_STATES, type Store } from "./store/store.js";
+import { FINAL_STATES, type Command, type Store } from "./store/store.js";
 
 export type ServedTimelineDeps = {
   readonly serverSecrets: () => string[];
+  /** When a short-lived one of them was made (token-made.ts). */
+  readonly madeAt?: MadeAt;
   readonly signIns?: SignInReader;
   /** The server's seal key (ViewDeps.sealKey). */
   readonly sealKey: Buffer | undefined;
@@ -70,6 +75,34 @@ export function servedTimelineRows(deps: ServedTimelineDeps, store: Store, runId
   return inTurn(store, runId, calls, () => timelineRowsNow(deps, store, runId, context, calls, bookings));
 }
 
+/** Link by the command request, never by message text (two identical messages can have different answers). */
+function withQuestionAnswers(rows: TimelineEvent[], commands: readonly Command[], records: JournalRecords, values: readonly string[]) {
+  const byRequest = new Map<string, TimelineEvent["answers"]>();
+  for (const command of commands) {
+    const answers = (command.body as { answers?: unknown } | null)?.answers;
+    if (command.kind !== "steer" || command.refused !== null || command.takenAt === null || !Array.isArray(answers)) continue;
+    const shown = redactedOutputWhole(answers, values);
+    if (Array.isArray(shown)) byRequest.set(commandRequest(command.id), shown);
+  }
+  if (!byRequest.size) return rows;
+  const requests = new Map<number, string>();
+  for (const item of records.submissions ?? []) {
+    if (item.type === "input" && item.entry !== undefined && item.requestId) requests.set(Number(item.entry), item.requestId);
+  }
+  for (const entry of records.entries) {
+    if (entry.kind !== KINDS.message) continue;
+    const data = entry.data as { requestId?: unknown; commandId?: unknown } | null;
+    if (typeof data?.requestId === "string") requests.set(Number(entry.id), data.requestId);
+    else if (typeof data?.commandId === "number") requests.set(Number(entry.id), commandRequest(data.commandId));
+  }
+  return rows.map(row => {
+    if (row.kind !== "user_message") return row;
+    const request = requests.get(Number(row.id.split(":")[1]));
+    const answers = request && byRequest.get(request.replace(/(:again)+$/, ""));
+    return answers ? { ...row, answers } : row;
+  });
+}
+
 async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls: boolean, bookings?: (read: TimelineBookings) => void): Promise<TimelineEvent[]> {
   // The run's rows, its decisions, its learning end and the triggers' names, all read in one snapshot of the store (one
   // moment, whatever the run's runner writes meanwhile): a row from before an answer never sits beside one from after it.
@@ -104,8 +137,9 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
       // state alone: the rows read no spend (a running run's is its whole journal's).
       const view = await runKindAndState(snapshot, runId);
       // And every call still waiting once a stop is asked and not yet taken, as the run's view reads it (stopAsked).
+      const commands = await snapshot.commands(runId, 0);
       const final = run?.state === "stopped" || run?.state === "failed" ? run.state
-        : stopAsked(view, run, await snapshot.commands(runId, 0)) ? "stopped" as const : undefined;
+        : stopAsked(view, run, commands) ? "stopped" as const : undefined;
       // A call's arguments, or a web call's output, split across two strings are withheld whole in every read, with calls
       // or without (TimelineOptions.holds).
       const costWords = deps.costWords !== false;
@@ -117,7 +151,7 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
       const overCap = capNow === undefined ? timeline : withOverCap(timeline, capNow, { costWords });
       // Each pause at its cap shown as the server's row, and the one it stands at now as its waiting row (withBudgetRows).
       const capped = withBudgetRows(overCap, records.entries as never, { ended });
-      const rows = withApprovalRows(withAsks(capped), asksOf(records.entries), answersOf(records.entries, { final }), redact);
+      const rows = withApprovalRows(withQuestionAnswers(withAsks(capped), commands, records, values), asksOf(records.entries), answersOf(records.entries, { final }), redact);
       // A workflow's decisions: their rows among the model nodes' by time, each text shown through the cut set, with as many
       // characters held back from a text stored cut as a held value takes in its widest form (main's decisionShown).
       const receipts = await decisionsOverStore(snapshot, runId, context).catch(() => null);

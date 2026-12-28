@@ -35,6 +35,8 @@ export type Ledger = {
   call: string;
   /** This one execution of the call, made where its work begins (bookedIn): a model may give two calls of a run one id. */
   execution?: string;
+  /** Aborted once nobody waits for the answers of the work it is set around any more (readUntil). */
+  unread?: AbortSignal;
   /** The run's one ledger (the kernel cap's paid tool calls, the adapter loop's): a paid request is admitted and settled
    *  there, in the run's runner records. With none, a paid request is refused unsent. */
   paid?: PaidBooking;
@@ -199,15 +201,27 @@ let paidSeq = 0;
  *  node's tool. A lost sandbox is started again only for one (computer-for-claim.ts lostAware), never for the run's end. */
 export const inToolCall = (): boolean => ledgers.getStore() !== undefined;
 
+/** `work`, a step of a tool call whose answer is read only until `unread` aborts: the call was answered without it. */
+export const readUntil = <T>(unread: AbortSignal, work: () => T): T => {
+  const ledger = ledgers.getStore();
+  return ledger ? ledgers.run({ ...ledger, unread }, work) : work();
+};
+/** Whether somebody still waits for what the current work answers: in a tool call, that call; outside one, as `outside` says. */
+export const answerRead = (outside: boolean): boolean => {
+  const ledger = ledgers.getStore();
+  return ledger ? ledger.unread?.aborted !== true : outside;
+};
+
 /** The ledger of the tool call the current work runs in, as a run's process hands it to its runner with each call it
  *  makes over its channel (run-channel.ts context): its call's id, the run's one ledger and its pause. None outside one. */
 export const carriedLedger = (): Ledger | undefined => {
   const ledger = ledgers.getStore();
   if (!ledger) return undefined;
-  const { paid, call, execution, pause, raises, refused } = ledger;
+  const { paid, call, execution, unread, pause, raises, refused } = ledger;
   return {
     call,
     ...(execution !== undefined ? { execution } : {}),
+    ...(unread ? { unread } : {}),
     ...(paid ? { paid: {
       admit: (request) => paid.admit(request),
       settle: (id, usd, options) => paid.settle(id, usd, options),
@@ -232,13 +246,13 @@ const carriedBookings = new WeakMap<PaidBooking, { runner: object; child: PaidBo
  *  run's cap and what the runner itself has spent for the run; with no `own`, it is not used, and a paid request is
  *  refused unsent. What does not read as a carried ledger runs outside any ledger, where a paid request is refused. */
 export const withinCarried = (carried: unknown, run: () => unknown, own?: { over(child: PaidBooking): PaidBooking }): unknown => {
-  const given = carried as { call?: unknown; execution?: unknown; paid?: { admit?: unknown; settle?: unknown }; pause?: unknown; raises?: unknown; refused?: unknown } | null;
+  const given = carried as { call?: unknown; execution?: unknown; unread?: unknown; paid?: { admit?: unknown; settle?: unknown }; pause?: unknown; raises?: unknown; refused?: unknown } | null;
   if (!given || typeof given !== "object" || typeof given.call !== "string") return run();
   const paid = own && given.paid && typeof given.paid.admit === "function" && typeof given.paid.settle === "function" ? own.over(given.paid as PaidBooking) : undefined;
   if (paid && own) carriedBookings.set(paid, { runner: own, child: given.paid as PaidBooking });
   const pause = typeof given.pause === "function" ? (given.pause as Ledger["pause"]) : undefined;
   const refused = typeof given.refused === "function" ? (given.refused as Ledger["refused"]) : undefined;
-  return ledgers.run({ call: given.call, ...(typeof given.execution === "string" ? { execution: given.execution } : {}), ...(paid ? { paid } : {}), ...(pause ? { pause } : {}), ...(given.raises === "never" ? { raises: "never" as const } : {}), ...(refused ? { refused } : {}) }, run);
+  return ledgers.run({ call: given.call, ...(typeof given.execution === "string" ? { execution: given.execution } : {}), ...(given.unread instanceof AbortSignal ? { unread: given.unread } : {}), ...(paid ? { paid } : {}), ...(pause ? { pause } : {}), ...(given.raises === "never" ? { raises: "never" as const } : {}), ...(refused ? { refused } : {}) }, run);
 };
 
 /** The run's one ledger the current call books on (Ledger.paid), when it has one: the runner's. */

@@ -244,6 +244,10 @@ export class ClaudeAttachHub implements AttachTap {
   private last: 'none' | 'turn' | 'result' = 'none';
   /** The session id of the last message sent live. */
   private sessionId: unknown;
+  /** The ids its clients know each message sent to the CLI by, under the uuid it was sent with, until the CLI takes it. */
+  private readonly sent = new Map<unknown, unknown[]>();
+  /** Those of the messages the CLI took since its last answer: the next one names them, so that a TUI draws them there. */
+  private taken: unknown[] = [];
   /** The background commands and the sub-agents at work now, as the terminal's list of tasks is filled (always sent, an
    *  empty list too). */
   private commands: Frame[] = [];
@@ -260,8 +264,20 @@ export class ClaudeAttachHub implements AttachTap {
   }
 
   message(message: Frame, submission?: string, carried: readonly string[] = []): void {
-    const shown = liveMessage(message, submission);
+    // The CLI stamps its own ids on a turn's first answer alone, and says by this frame when it takes each message.
+    if (message.type === 'command_lifecycle') {
+      if (message.state === 'started') this.taken.push(...(this.sent.get(message.command_uuid) ?? []));
+      if (message.state === 'started' || message.state === 'cancelled') this.sent.delete(message.command_uuid);
+      return;
+    }
+    let shown = liveMessage(message, submission);
     if (!shown) return;
+    if (shown.type === 'user' && submission !== undefined && !fromRunner(submission)) this.sent.set(message.uuid, [...new Set([shown.uuid, ...carried.filter((id) => UUID.test(id))])]);
+    if (shown.type === 'assistant') {
+      const { user_message_uuid: _own, user_message_uuids: _all, ...rest } = shown;
+      shown = this.taken.length > 0 ? { ...rest, user_message_uuid: this.taken.at(-1), user_message_uuids: this.taken } : rest;
+      this.taken = [];
+    }
     this.take(shown.uuid);
     this.last = shown.type === 'result' ? 'result' : 'turn';
     this.sessionId = shown.session_id;

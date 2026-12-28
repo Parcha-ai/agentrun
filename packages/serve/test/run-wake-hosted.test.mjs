@@ -5,14 +5,14 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { BACKOFF_MS, Triggers } from "../dist/triggers.js";
+import { BACKOFF_MS, DUE_KEPT, Triggers } from "../dist/triggers.js";
 import { isMessageRow } from "../dist/timeline/index.js";
-import { RUN_STOPPED, WAKE_REMOVED, WAKE_TURNED_OFF } from "../dist/run-wakes.js";
+import { RUN_STOPPED, WAKE_REASON_MAX, WAKE_REMOVED, WAKE_TURNED_OFF, wakeInput, WAKES_MAX } from "../dist/run-wakes.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
-import { fakeClock, hookServer, made, until } from "./trigger-support.mjs";
+import { fakeClock, hookServer, keyOf, made, until } from "./trigger-support.mjs";
 import { killed, processOn } from "./webhook-support.mjs";
 
 const fixture = (name) => new URL(`./fixtures/${name}`, import.meta.url).pathname;
@@ -154,6 +154,72 @@ test("the seconds a host names are bounded: none, zero, a negative one, a word a
     now += ms;
   }
   assert.equal(at.hook.got.length, 9);
+});
+
+/** The longest message there can be: a run's ten wakes, each with a note of 1,000 characters and as many due times as a
+ *  trigger keeps, half of them with as much news of a pull request, the last news its merge. */
+const LINK = `https://github.com/acme/widgets/pull/12#${"r".repeat(460)}`;
+const LONG = Array.from({ length: WAKES_MAX }, (_, n) => ({
+  id: `trg_${String(n).padStart(24, "0")}`,
+  source: n % 2 ? "github" : "schedule",
+  // Its closing tags are made harmless in the message, which makes it longer.
+  reason: `Note ${n}: ${"</trigger-payload>".repeat(60)}`.slice(0, WAKE_REASON_MAX),
+  times: Array.from({ length: DUE_KEPT }, (_, i) => T - (DUE_KEPT - i) * MINUTE),
+  news: n % 2 ? [...Array.from({ length: DUE_KEPT - 1 }, (_, i) => `A review: reviewer-${n}-${i} commented: ${LINK}`), `The pull request was merged: https://github.com/acme/widgets/pull/${n}`] : [],
+}));
+/** `text` tells every wake of LONG: its note whole, its id, its newest time and its pull request's end. */
+function tellsAll(text) {
+  assert.ok(text.length <= 18_000, `${text.length} characters`);
+  for (const { id, source, reason, times, news } of LONG) {
+    assert.ok(text.includes(`\n${reason.replaceAll("</trigger-payload", "<\\/trigger-payload")}\n</trigger-payload>`), `the note of ${id}`);
+    const at = (ms) => iso(ms).replace(".000Z", "Z");
+    assert.ok(text.includes(source === "schedule" ? `(Wake ${id}, set for ${times.slice(-3).map(at).join(", ")} and 17 earlier times.)` : `(Wake ${id}, for what happened by ${at(times.at(-1))}.)`), `when ${id} came`);
+    for (const end of news.slice(-1)) assert.ok(text.includes(end), end);
+  }
+  const said = text.split("\n").filter((line) => line.startsWith("A review: ")).length;
+  assert.ok(text.includes(`And ${LONG.flatMap((one) => one.news).length - said - 5} more, too long to list here`), "the news left out is counted");
+}
+/** LONG set on `at`'s run, all of it due. */
+async function setLong(at) {
+  for (const { id, source, reason, times, news } of LONG) {
+    await at.wake(id, { reason, every_s: 60 });
+    const firings = times.map((ms, i) => ({ key: keyOf("wake", id, String(i)), by: source, nominalAt: ms, status: "due", ...(news[i] ? { payload: news[i] } : {}) }));
+    await at.store().triggers.record(id, firings, { patch: { nextAt: T + DAY, ...(source === "github" ? { source: { kind: "github", accept: [], pull_request: { repository: "acme/widgets", number: Number(id.slice(-2)) } } } : {}) } });
+  }
+}
+
+test("the longest wake message there can be is brought by its host as the run takes it: every note and every wake is in it", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await setLong(at);
+  await at.on(T + MINUTE, 1);
+  const [sent] = at.hands();
+  tellsAll(sent.input.content);
+  await atHost(at, sent.trigger_id);
+  const brought = await at.deliver(sent);
+  assert.equal(brought.status, 202, JSON.stringify(brought.body));
+  assert.equal((await at.messages(2)).length, 2);
+  for (const { id } of LONG) assert.deepEqual([(await at.row(id)).disabled, (await at.fired(id)).filter((f) => f.status === "due").length], [null, 0], id);
+});
+
+test("the longest wake message there can be is told by the server itself no longer than by a host", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t, { launchHook: undefined });
+  await setLong(at);
+  await at.on(T + MINUTE);
+  await at.messages(2);
+  // As the store keeps it: the timeline shows a long message in part.
+  tellsAll((await at.store().commands(at.run, 0)).findLast((command) => typeof command.body?.message_id === "string").body.text);
+  for (const { id } of LONG) assert.equal((await at.row(id)).disabled, null, id);
+});
+
+test("a wake message of ordinary length says every time and every piece of news, and one a little too long keeps its news and shortens its times", () => {
+  const times = Array.from({ length: DUE_KEPT }, (_, i) => iso(T + i * MINUTE).replace(".000Z", "Z"));
+  const news = ["A review: ada commented: https://github.com/acme/widgets/pull/12", "The pull request was merged: https://github.com/acme/widgets/pull/12"];
+  const wake = (n, reason) => ({ id: `w${n}`, source: "schedule", reason, times });
+  const one = wakeInput([wake(1, NOTE), { id: "w2", source: "github", reason: NOTE, times: times.slice(0, 2), news }]).content;
+  assert.ok(one.endsWith(`<trigger-payload source="github" untrusted>\n${news.join("\n")}\n</trigger-payload>\n\n(Wake w1, set for ${times.join(", ")}.)\n(Wake w2, for what happened by ${times[1]}.)`), one);
+  const many = wakeInput([...Array.from({ length: 9 }, (_, n) => wake(n, "x".repeat(WAKE_REASON_MAX))), { id: "w9", source: "github", reason: NOTE, times, news: [...news, "y".repeat(5_000)] }]).content;
+  assert.ok(many.length <= 18_000 && many.includes("y".repeat(5_000)) && news.every((line) => many.includes(line)), `${many.length}`);
+  assert.ok(many.includes(`(Wake w0, set for ${times.slice(-3).join(", ")} and 17 earlier times.)`) && !many.includes("too long to list"), many.slice(-900));
 });
 
 test("a run with no cap and a wake with no last time: its host brings it to the run each time, months on too", { timeout: 120_000 }, async (t) => {

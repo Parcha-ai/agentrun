@@ -443,6 +443,10 @@ export type RunSummary = {
     trigger_id: string;
     why: string;
     at: string | null;
+    pull_requests?: Array<{
+      repository: string;
+      number: number;
+    }>;
   };
   wake_missed?: {
     at: string;
@@ -605,6 +609,19 @@ export type RunSummary = {
   pending?: {
     kind: "question";
     question: string;
+    questions?: Array<{
+      question: string;
+      multiSelect: boolean;
+      header?: string;
+      options?: Array<{
+        label: string;
+        description?: string;
+        preview?: string;
+        left_out?: Array<"description" | "preview">;
+      }>;
+    }>;
+    first_question?: string;
+    question_count?: number;
     asked_at: string;
     expires_at?: string;
   } | {
@@ -988,6 +1005,10 @@ export type Run = {
     trigger_id: string;
     why: string;
     at: string | null;
+    pull_requests?: Array<{
+      repository: string;
+      number: number;
+    }>;
   };
   wake_missed?: {
     at: string;
@@ -1082,6 +1103,17 @@ export type Run = {
   pending?: {
     kind: "question";
     question: string;
+    questions?: Array<{
+      question: string;
+      multiSelect: boolean;
+      header?: string;
+      options?: Array<{
+        label: string;
+        description?: string;
+        preview?: string;
+        left_out?: Array<"description" | "preview">;
+      }>;
+    }>;
     asked_at: string;
     expires_at?: string;
   } | {
@@ -1444,6 +1476,44 @@ export type MessageCreate = {
   };
   onepassword_token?: string;
   keys?: Record<string, string>;
+  answers?: never;
+};
+
+export type QuestionAnswerCreate = {
+  answers: Array<{
+    question: number;
+    picked?: Array<string>;
+    text?: string;
+    note?: string;
+  }>;
+  file_ids?: Array<Id>;
+  max_cost_usd?: number;
+  after_message_id?: string | null;
+  question_asked_at: string;
+  follow_up_after?: string;
+  resolve_only?: true;
+  expect_mode?: "answer";
+  learn?: boolean;
+  model_key?: string;
+  model_access?: {
+    kind: "model_key";
+  } | {
+    kind: "host_login";
+    provider: "claude";
+    connection_id: string;
+    generation: number;
+  };
+  mcp_auth?: Record<string, {
+    headers: Record<string, string>;
+  } | ComposioRunBinding>;
+  trigger_firing?: {
+    trigger_id: string;
+    firing_id: string;
+  };
+  onepassword_token?: string;
+  keys?: Record<string, string>;
+  said?: never;
+  content?: never;
 };
 
 export type MessageResult = {
@@ -1611,6 +1681,25 @@ export type TimelineRow = {
   session?: string;
   path?: string;
   usage?: TimelineUsage;
+  answers?: Array<{
+    question: number;
+    picked?: Array<string>;
+    text?: string;
+    note?: string;
+  }>;
+  questions?: Array<{
+    question: string;
+    multiSelect: boolean;
+    header?: string;
+    options?: Array<{
+      label: string;
+      description?: string;
+      preview?: string;
+      left_out?: Array<"description" | "preview">;
+    }>;
+  }>;
+  first?: number;
+  of?: number;
   sandbox?: {
     policy_version: "sandbox/1";
     surface: "runner" | "computer" | "tool";
@@ -7261,7 +7350,7 @@ export interface ListAllRunsParams {
 export type ListAllRunsResponse = RunList;
 
 /** Send the run a message (POST /runs/{run_id}/messages). */
-export type SendMessageBody = MessageCreate;
+export type SendMessageBody = MessageCreate | QuestionAnswerCreate;
 export interface SendMessageParams {
   "Idempotency-Key"?: string;
 }
