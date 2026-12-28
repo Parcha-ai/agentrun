@@ -7450,6 +7450,8 @@ curl -sX POST "$AGENTRUN_BASE_URL/runs/$RUN_ID/messages" -H "authorization: Bear
   `run_working` and comes again after that turn.
 - **Credentials.** `mcp_auth`, `keys` and `onepassword_token` are the run's whole: one left out leaves the run with none.
   A `model_key` left out is kept.
+- **Learning.** A run that began without it stays without it, whatever the version says. On a version that does not learn,
+  a run's learning ends, unless its start asked for it.
 - **What is refused.** Before anything is written, with a `details.reason`: `revision_unknown` (422), and as 409
   `revision_harness`, `revision_computer`, `revision_repo`, `revision_run_kind` and `revision_run_state`. The API
   reference says when each is given. A run on its host's model login stays on its version.

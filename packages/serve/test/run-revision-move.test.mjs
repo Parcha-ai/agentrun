@@ -1,6 +1,7 @@
 // A run goes on with another version of its agent by one message between two turns (MessageCreate `revision`,
 // run-revision-move.ts): the same run, conversation and folder, and from that turn on the new instructions, tools and model.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -10,9 +11,10 @@ import { RevisionMovedOn } from "../dist/store/store.js";
 import { WAKE_WORDS } from "../dist/run-wakes.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { agent, asOwner, follow, serve, withEnv } from "./support.mjs";
+import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { storeOn } from "./store-helpers.mjs";
-import { raw, serverStoreOnTarget } from "./store-target.mjs";
+import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
 import { fakeClock, hookServer, until } from "./trigger-support.mjs";
 
 const FAUX = new URL("./fixtures/faux-told.mjs", import.meta.url).pathname;
@@ -104,6 +106,39 @@ for (const harness of ["claude-agent", "codex"]) {
     assert.equal((await toldIn(run, 4)).conversation, sent.body.message_id);
   });
 }
+
+test("on codex a version whose server's tool alone was changed starts a new conversation: its body is the same", { timeout: 120_000 }, async (t) => {
+  const fake = await startFakeMcp();
+  t.after(() => fake.close());
+  const { api, token, edit, start, send, toldIn } = await server(t);
+  assert.equal((await api("PUT", "/settings/mcp-servers/gw", { url: fake.url, auth: { type: "none" } }, { authorization: `Bearer ${token}` })).status, 200);
+  assert.equal((await api("POST", "/agents", agent("mover", { ...V1, harness: "codex", model: "openai/gpt-5.5", tools: ["read", "mcp:gw/add"] }))).status, 201);
+  const run = await start("mover");
+  await toldIn(run, 1);
+  const from = (await api("GET", `/runs/${run}`)).body.revision;
+  fake.tools.add.description = "Add two whole numbers.";
+  const to = await edit("mover", {});
+  assert.notEqual(to, from, "the save pinned the server's tool anew");
+  const sent = await send(run, { content: "Go on.", revision: to });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const now = await toldIn(run, 2);
+  assert.deepEqual([now.changed, now.conversation], [true, sent.body.message_id]);
+});
+
+test("a run without learning stays without it on a version that learns, and a run's learning ends on one that does not", { timeout: 120_000 }, async (t) => {
+  const { api, store, edit, start, send } = await server(t, { runner: false, learning: "on" });
+  const learns = async (run) => (await store.runs.launch(run)).body.learning !== undefined;
+  for (const [id, first, second] of [["plain", undefined, true], ["learner", true, false]]) {
+    const made = await api("POST", "/agents", agent(id, { ...V1, ...(first ? { learning: first } : {}) }));
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+    const run = await start(id);
+    assert.equal(await learns(run), first === true);
+    await store.runs.update(await store.claim(run, "runner-a", { leaseMs: 60_000 }), { state: "ended", outcome: "completed", summary: "Done.", costUsd: 0 });
+    const sent = await send(run, { content: "Go on.", revision: await edit(id, { instructions: "Version two.", learning: second }) });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    assert.equal(await learns(run), false, id);
+  }
+});
 
 test("a run without a cap stays without one, whatever the new version's", { timeout: 120_000 }, async (t) => {
   const { api, edit, start, send, toldIn } = await server(t);
@@ -204,14 +239,14 @@ test("credentials a moving message leaves out are gone in its write: none is the
   await api("POST", "/agents", agent("mover", V1));
   const key = Buffer.from(readFileSync(join(data, "seal", "seal.key"), "utf8").split("\n")[0].trim(), "base64");
   const opened = async (run) => openRunLaunch(key, run, (await store.runs.launch(run)).sealed);
-  const [SERVER, TOOL, ACCOUNT] = ["not-a-secret-server", "not-a-secret-tool", "not-a-secret-account"];
+  const [SERVER, TOOL, ACCOUNT] = [1, 2, 3].map(() => randomBytes(16).toString("hex"));
   const HELD = { mcp: { gw: { headers: { authorization: `Bearer ${SERVER}` } } }, keys: { HELD_TOOL_KEY: TOOL }, onepassword: ACCOUNT };
-  // A turn's end erases what the run held; this one holds it still, as a run whose end did not.
+  // A turn's end erases what the run held, so no door of the store leaves one that holds it still: written to its row.
   const holding = async () => {
     const run = await start("mover");
     const claim = await store.claim(run, "runner-a", { leaseMs: 60_000 });
     await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Done.", costUsd: 0 });
-    const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+    const db = await raw(onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(data, "store.sqlite"), { timeout: 30_000 });
     await db.run("UPDATE run_launch SET sealed = ? WHERE run_id = ?", sealRunLaunch(key, run, HELD), run);
     await db.close();
     assert.deepEqual(await opened(run), HELD);

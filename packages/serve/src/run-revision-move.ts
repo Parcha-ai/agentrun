@@ -12,11 +12,14 @@ import type { Revision } from "./agent-rows.js";
 import { type ComputerSetting, computerOfPlace, type Definition, type PlaceView, sameComputer, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { harnessOfBody } from "./harness.js";
+import { harnessOf } from "./harness-table.js";
+import type { McpPin } from "./mcp-gateway.js";
 import type { AccessMove } from "./model-access-move.js";
 import { nativeOf } from "./native/binding.js";
 import { launchBody, readRevisionMoves, revisionMovesBody, type RunLaunch } from "./run-launch.js";
 import { limitsBody } from "./run-limits.js";
 import type { ModelKeyTarget } from "./run-model-key.js";
+import type { MonidPinBody } from "./store/agent-body.js";
 import { prepareLaunch, type StartDeps } from "./runs-over-store.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { isObject, type Json } from "./validate.js";
@@ -24,9 +27,6 @@ import { isObject, type Json } from "./validate.js";
 export const REVISION_FIELD = "revision";
 /** The `details.reason` of each refusal of a move. */
 export const REVISION_CODES = { unknown: "revision_unknown", harness: "revision_harness", computer: "revision_computer", repo: "revision_repo", kind: "revision_run_kind", run: "revision_run_state" } as const;
-/** The harnesses a run moves on: each takes the new instructions and tools at its next turn (Pi and Claude Code in the same
- *  conversation, Codex in a new one that is given the earlier turns as a note). */
-const MOVES_ON: ReadonlySet<string> = new Set(["pi", "claude-agent", "codex"]);
 /** What a version says that its agent is never told: a change of these alone leaves the conversation as it is. */
 const UNTOLD: ReadonlySet<string> = new Set(["model", "thinking", "maxCostUsd", "inputSchema", "learning", "approvals"]);
 
@@ -79,10 +79,17 @@ function keptKind(launch: RunLaunch, from: Revision, to: Revision): { kind: stri
 
 const stable = (value: unknown): string =>
   JSON.stringify(value, (_key, one: unknown) => (isObject(one) ? Object.fromEntries(Object.entries(one).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : one)) ?? "";
-/** What a run on `body` tells its agent: its instructions, tools, skills and all else but UNTOLD, with the tools its launch
- *  gave it or left out. */
-const told = (body: unknown, launch: Pick<RunLaunch, "defaultTools" | "toolsLeftOut">): string =>
-  stable([Object.fromEntries(Object.entries(body as Json).filter(([key]) => !UNTOLD.has(key))), [...(launch.defaultTools ?? [])].sort(), (launch.toolsLeftOut ?? []).map(({ tool }) => tool).sort()]);
+/** What a version pinned of its servers' tools when it was saved, as its agent is told them: a save after a server changed
+ *  one is another version with an equal body. A server's address and its prices are not told. */
+const pinned = (of: Revision): unknown => {
+  const { mcpPin, monidPin } = of as { mcpPin?: McpPin | null; monidPin?: MonidPinBody | null };
+  return [Object.entries(mcpPin ?? {}).map(([name, { tools }]) => [name, tools]), Object.entries(monidPin ?? {}).map(([name, { description, input }]) => [name, description, input])]
+    .map((rows) => rows.sort(([a], [b]) => (a as string < (b as string) ? -1 : 1)));
+};
+/** What a run on `of` tells its agent: its instructions, tools, skills and all else but UNTOLD, its servers' tools as it
+ *  pinned them, and the tools its launch gave it or left out. */
+const told = (of: Revision, launch: Pick<RunLaunch, "defaultTools" | "toolsLeftOut">): string =>
+  stable([Object.fromEntries(Object.entries(of.body as Json).filter(([key]) => !UNTOLD.has(key))), pinned(of), [...(launch.defaultTools ?? [])].sort(), (launch.toolsLeftOut ?? []).map(({ tool }) => tool).sort()]);
 
 const computerOf = (body: unknown, launch: Pick<RunLaunch, "place">): ComputerSetting =>
   settingOfDefinition(body as Definition)?.computer ?? computerOfPlace(launch.place as PlaceView);
@@ -106,14 +113,17 @@ export async function revisionMoveOf(
 ): Promise<RevisionMove> {
   if (!to) throw new ApiError("input_invalid", `${asked} is not a version of the agent ${entry.agent.id}.`, { fields: [issue(REVISION_FIELD, `${asked} is not a version of the agent ${entry.agent.id}.`, "not_an_option")], details: { reason: REVISION_CODES.unknown } });
   if (!launch) throw new ApiError("unavailable", `Run ${run.id}'s launch could not be read just now: send it again.`);
-  const { revision: next, version } = to;
+  const { version } = to;
+  let next = to.revision;
   const kept = keptKind(launch, from, next);
   if (kept) throw refused(REVISION_CODES.kind, `This run stays on the version it is on: ${kept.words}. Start a new run on the new version.`, { kind: kept.kind });
   const harness = launch.harness ?? harnessOfBody(from.body);
-  if (harnessOfBody(next.body) !== harness || !MOVES_ON.has(harness)) throw refused(REVISION_CODES.harness, harnessOfBody(next.body) !== harness ? `This run stays on the version it is on: it runs on ${harness}, and that version on ${harnessOfBody(next.body)}. Start a new run on the new version.` : `This run stays on the version it is on: a run on ${harness} does not move to another. Start a new run on the new version.`);
+  if (harnessOfBody(next.body) !== harness || !harnessOf(deps.planeEnv(), harness)?.movesRevision) throw refused(REVISION_CODES.harness, harnessOfBody(next.body) !== harness ? `This run stays on the version it is on: it runs on ${harness}, and that version on ${harnessOfBody(next.body)}. Start a new run on the new version.` : `This run stays on the version it is on: a run on ${harness} does not move to another. Start a new run on the new version.`);
   const [ownBody, nextBody] = [from.body as { repo?: string; maxCostUsd?: number }, next.body as { repo?: string; maxCostUsd?: number }];
   if (ownBody.repo !== nextBody.repo) throw refused(REVISION_CODES.repo, "This run stays on the version it is on: its folder holds the other version's repository. Start a new run on the new version.");
 
+  // Pinned as a start pins it, before what the two versions say of their tools is compared.
+  if (deps.pinFirst) next = await deps.pinFirst(next, entry.agent.id);
   // A start of the new version as this run would make it, for its checks and what it resolves: its own cap (or none, never
   // the version's), budgets and denies. Its input was checked when it came, its disk and its files are where they are.
   const { maxCostUsd: _cap, ...uncapped } = nextBody;
@@ -137,9 +147,10 @@ export async function revisionMoveOf(
   if (!sameMachine(computerOf(from.body, launch), computerOf(next.body, prepared))) throw refused(REVISION_CODES.computer, "This run stays on the version it is on: that version runs on another computer. Start a new run on the new version.");
 
   const moves = from.id !== next.id;
-  // What its host asked of its learning at its start is the run's own; any other is its version's, and ends with it.
+  // What its host asked of its learning at its start is the run's own; any other is its version's, and ends with it. A run
+  // that began without learning stays without: learning reads all of a run, and its earlier turns were another version's.
   const learns = prepared.learning !== undefined || launch.learning?.settings !== undefined || launch.learning?.use === true;
-  const anew = moves && told(from.body, launch) !== told(next.body, prepared);
+  const anew = moves && told(from, launch) !== told(next, prepared);
   const fresh = launchBody(prepared) as Json;
   return {
     revision: { from: from.id, to: next.id }, on: next, version,
