@@ -707,6 +707,13 @@ test("a result check takes its identity from the claim even when the call names 
   assert.deepEqual([sent.run_id, sent.agent_id, sent.labels], [identity.runId, identity.agentId, labels]);
 });
 
+test("two equal results checked at once write lines that name their calls", async t => {
+  const lines = [];
+  const { gateway } = await setup(t, { resultGuard: { ...moderate(async () => ({ verdict: "allow" })), log: line => lines.push(line) } });
+  await Promise.all(["call_a", "call_b"].map(callId => gateway.call("fake", "add", { a: 2, b: 3 }, { signal: signal(), callId })));
+  assert.deepEqual(lines.map(line => / call=(\S+)$/.exec(line.trimEnd())?.[1]).sort(), ["call_a", "call_b"]);
+});
+
 for (const ledger of ["runner", "journal"]) test(`MCP reports temporary pressure only for a live hold and delivers the next explicit read on the ${ledger} ledger`, async t => {
   const { storeOn } = await import("./store-helpers.mjs");
   const { heldJev } = await import("../dist/runner/held-jev.js");
