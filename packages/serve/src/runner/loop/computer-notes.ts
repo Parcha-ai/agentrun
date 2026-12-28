@@ -27,7 +27,7 @@ export const rowWords = (told: string): string => {
   return words.charAt(0).toUpperCase() + words.slice(1);
 };
 
-// pi leaves assistant messages with these stop reasons out of its next request (pi-durable context.ts).
+// pi leaves assistant messages with these stop reasons out of its next request.
 const UNANSWERED_STOPS = new Set<unknown>(["aborted", "error", "deferred"]);
 
 const answered = ({ kind, data, model }: Row): boolean =>
