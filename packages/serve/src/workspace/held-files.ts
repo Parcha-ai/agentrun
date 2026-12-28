@@ -86,7 +86,8 @@ function textOf(data: Uint8Array): string | undefined {
  *  loop: a cut of that many takes a few ms. Past it, in the worker. */
 export const HELD_INLINE_BYTES = 64 * 1024;
 const MIB = 1024 * 1024;
-/** How long a write of `size` bytes waits for its cut in the worker, its wait behind another included: two minutes and
+/** How long a write of `size` bytes waits for its cut: in the worker its wait behind another included, in a process of its
+ *  own (checks-apart.ts) from that process's start, its wait for one having a limit of its own. Two minutes and
  *  a second a MiB (a 200 MiB video: 320 s), several times what a healthy runner takes (about 0.2 s a MiB). */
 export const heldCutMs = (size: number): number => 120_000 + Math.ceil(size / MIB) * 1_000;
 /** The deadline a check in the worker is held to: heldCutMs, which a test sets shorter. */
