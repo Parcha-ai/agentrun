@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: feature
----
-serve prices five more Nano Banana 3 endpoints on fal: edit, upsample, segment, layer-decomposition and dense-perception. fal bills each by its token usage at the model's own rates, and a capped job on one was refused until now. Each job is quoted from its input, at its resolution's image tokens, a thinking cap for its level, its text, and each input image once at the most tokens Gemini takes for one (2,240). An edit is quoted as Nano Banana 3 is, every image of num_images a round of its own. Upsample (one image per input), segment (one cutout per object named), layer-decomposition (its layers) and dense-perception (one map) make all their outputs in one request, so their thinking and text are held once for the job and only the image tokens per output. A segment with no objects named, and an edit that sends a video or a PDF, stay refused, since what fal bills for them can't be counted before the job runs. svg-layering and video-to-image stay refused for the same reason.
