@@ -161,7 +161,7 @@ import { runnerSendDay } from "../browser-sends.js";
 import { launchOnItsDisk, personStarted, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { claimRefusal, MODEL_ACCESS_CODES, MODEL_LOGIN_FAILURES } from "../model-access.js";
 import { HostModelLoginRefused, runnerModelLogin } from "./host-model-login.js";
-import { loginEgressProblem } from "./login-egress.js";
+import { codexStartsFree, loginEgressProblem } from "./login-egress.js";
 import { routedSubagentTiers, SUBAGENT_TOOL } from "./subagent.js";
 import type { AlsoRow, JournalReads, RunRow, Store } from "../store/store.js";
 import type { MonidPinBody } from "../store/index.js";
@@ -1450,7 +1450,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   // claim, with what the process walks again by stat (harness-look.ts).
   const harnessLook = async (): Promise<HarnessLook> => {
     const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
-    return runnerHarnessLook(harness === undefined ? undefined : harnessOf(deps.env, harness), claim, process.env, reads.slotUid);
+    return runnerHarnessLook(harness === undefined ? undefined : harnessOf(deps.env, harness), claim, process.env, reads.slotUid, { start: codexStartsFree(deps.env ?? {}, launch.modelAccess) });
   };
   // The same look, begun as the run's process starts (lookAhead) and handed to its first ask alone.
   let ahead: Promise<HarnessLook> | undefined;
@@ -1823,6 +1823,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       wakeLine = call.then(() => undefined, () => undefined);
       return call;
     },
+    // After the claim's wake calls that came before it, so a wake one of them sets stands.
+    wakeStands: () => wakeLine.then(async () => runWakes(deps.env) && (await import("./wake-rows.js")).wakeStands(store, { runId: claim.runId, agentId: run.agentId }, Date.now())),
     install: async (name, signal) => {
       const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
       const entry = harness === undefined ? undefined : harnessOf(deps.env, harness);
@@ -2238,12 +2240,12 @@ async function claimPlaceOf(deps: Pick<AdapterSpecDeps, "store" | "data" | "env"
   // own login, never a key.
   if (launch.modelAccess) {
     const refusal = claimRefusal({
-      isolation: isolation.kind, harness, inRunner: runsInRunner(harness, launch), personStarted: personStarted(launch),
+      provider: launch.modelAccess.provider, isolation: isolation.kind, harness, inRunner: runsInRunner(harness, launch), personStarted: personStarted(launch),
       learns: launch.learning !== undefined, subagents: launch.subagents?.enabled === true, model: launch.model,
       modelKey: (await openRunModelKey({ store: deps.store, sealKey: deps.sealKey }, runId)) !== undefined,
       // This runner asks its server's launch hook for the login (heldFor modelLogin), so it has a source where the server
       // says it has a hook to ask (its learning_judge row's relay); a row that can't be read is none.
-      egress: await loginEgressProblem(deps.env ?? {}, launch.modelAccess.egress),
+      egress: await loginEgressProblem(deps.env ?? {}, launch.modelAccess.egress, launch.modelAccess.provider),
       source: await readLearningJudge(deps.store.settings).then((row) => row !== "unreadable" && row?.relay === true, () => false),
     });
     // Its login missing is the sign-in its harness needs: typed as every failure of the hand-off is (model_login_no_host,

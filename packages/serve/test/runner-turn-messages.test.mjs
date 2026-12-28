@@ -6,7 +6,7 @@ import { createTurnMessages, steerFailure } from "../dist/runner/loop/turn-messa
 
 const root = { id: 17 };
 const command = "agentrun:command:12";
-const input = requestId => ({ type: "input", requestId });
+const input = (requestId, id = 61) => ({ id, type: "input", requestId });
 const other = { type: "tool", requestId: command };
 
 test("a question's answer is the person's oldest waiting message, taken once and only as it is sent, never a trigger's or the runner's own", async () => {
@@ -63,18 +63,13 @@ test("idle recovery reads the current journal and context on each short page and
   const live = { gate: { journal: first }, context: "page 1" };
   const messages = createTurnMessages(live);
   const on = {
-    commit(read, context) {
-      calls.push(["commit", context]);
-      live.context = "submission";
-      return read({ submissionByRequest(id, requestId) {
-        calls.push(["lookup", id, requestId]);
-        return { id: 61 };
-      } });
+    commit() {
+      assert.fail("idleTurnOf should judge by submission id without a second lookup");
     },
     submission(id, context) {
       calls.push(["submission", id, context]);
       live.context = BACKGROUND_CONTEXT;
-      return { wait: () => ({ status: "failed" }) };
+      return { wait: () => ({ status: "unanswered", reason: "failed" }) };
     },
   };
   assert.deepEqual(await messages.idleTurnOf(on, root), { status: "failed" });
@@ -82,17 +77,13 @@ test("idle recovery reads the current journal and context on each short page and
   assert.deepEqual(calls, [
     ["first", query, 10, "page 1"],
     ["second", query, 8, "page 2"],
-    ["commit", "page 2"],
-    ["lookup", 17, command],
-    ["submission", 61, "submission"],
+    ["submission", 61, "page 2"],
   ]);
 });
 
 for (const [name, pages, limits] of [
   ["an empty page with a cursor", [{ items: [], next: 1 }], [10]],
   ["the last page", [{ items: [other] }], [10]],
-  ["a newer non-command input", [{ items: [input("agentrun:input"), input(command)] }], [10]],
-  ["an input without an id", [{ items: [input(), input(command)] }], [10]],
   ["a command only at eleven", [
     { items: Array(6).fill(other), next: 1 },
     { items: Array(4).fill(other), next: 2 },
@@ -111,6 +102,61 @@ for (const [name, pages, limits] of [
     assert.deepEqual(seen, limits);
   });
 }
+
+for (const [name, newest, abortedUnattached, abortedIdleAttached] of [
+  ["a newer non-command input", input("agentrun:continue", 71), "completed", "completed"],
+  ["an input without an id", input(undefined, 72), "completed", "completed"],
+  ["a command input", input(command, 73), "failed", "interrupted"],
+]) {
+  test("idle recovery judges " + name + " by its own submission (done, failed, aborted with and without clients)", async () => {
+    const journal = { scanSubmissions: () => ({ items: [newest, input("agentrun:command:11", 70)] }) };
+    for (const [attached, record, expected] of [
+      [undefined, { status: "done" }, "completed"],
+      [{ held: () => true }, { status: "done" }, "completed"],
+      [undefined, { status: "unanswered", reason: "failed" }, "failed"],
+      [{ held: () => true }, { status: "unanswered", reason: "failed" }, "failed"],
+      [undefined, { status: "unanswered", reason: "aborted" }, abortedUnattached],
+      [{ held: () => false }, { status: "unanswered", reason: "aborted" }, abortedIdleAttached],
+      [{ held: () => true, woken: true }, { status: "unanswered", reason: "aborted" }, abortedIdleAttached],
+      [{ held: () => true }, { status: "unanswered", reason: "aborted" }, "interrupted"],
+    ]) {
+      const seenIds = [];
+      const { idleTurnOf } = createTurnMessages({
+        gate: { journal },
+        context: BACKGROUND_CONTEXT,
+        specNow: attached ? { attached } : undefined,
+      });
+      const on = {
+        commit() { assert.fail("unexpected second lookup by requestId"); },
+        submission(id) {
+          seenIds.push(id);
+          return { wait: async () => record };
+        },
+      };
+      assert.deepEqual(await idleTurnOf(on, root), { status: expected });
+      assert.deepEqual(seenIds, [newest.id]);
+    }
+  });
+}
+
+test("turnOfRequest treats an aborted submission as interrupted whenever attached is set, and failed when not", async () => {
+  for (const [attached, expected] of [
+    [undefined, "failed"],
+    [{ held: () => false }, "interrupted"],
+    [{ held: () => true, woken: true }, "interrupted"],
+    [{ held: () => true }, "interrupted"],
+  ]) {
+    const { turnOfRequest } = createTurnMessages({
+      context: BACKGROUND_CONTEXT,
+      specNow: attached ? { attached } : undefined,
+    });
+    const on = {
+      commit: () => ({ id: 81 }),
+      submission: () => ({ wait: async () => ({ status: "unanswered", reason: "aborted" }) }),
+    };
+    assert.deepEqual(await turnOfRequest(on, root, command), { status: expected });
+  }
+});
 
 test("a missing row waits for idle with the current context, a missing handle completes directly", async () => {
   const live = { context: "lookup" };
@@ -132,7 +178,7 @@ test("a missing row waits for idle with the current context, a missing handle co
 });
 
 test("the tenth submission is in range and only done or an absent record completes", async () => {
-  const items = [...Array(9).fill(other), input(command)];
+  const items = [...Array(9).fill(other), input(command, 42)];
   const journal = { scanSubmissions: () => ({ items }) };
   const { idleTurnOf } = createTurnMessages({ gate: { journal }, context: BACKGROUND_CONTEXT });
   for (const [record, status] of [
@@ -142,7 +188,6 @@ test("the tenth submission is in range and only done or an absent record complet
     [{ status: "interrupted" }, "failed"],
   ]) {
     const on = {
-      commit: () => ({ id: 42 }),
       submission: () => ({ wait: async () => record }),
     };
     assert.deepEqual(await idleTurnOf(on, root), { status });

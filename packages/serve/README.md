@@ -3823,7 +3823,10 @@ either way.
 All windows of one read go to the host together under
 one 30-second deadline. A refusal on any window decides the read. The `result_guard` log records one
 decision per checked read, without content. Its fields include `surface` (`agentrun_web` or `agentrun_mcp`),
-`mode`, `action`, `reason_class`, `latency_ms`, `judged_chars`, `route` and `run_id`. With no host configured,
+`mode`, `action`, `reason_class`, `latency_ms`, `judged_chars`, `route` and `run_id`. A connected tool's line
+names its `call`. A check without an answer says why in `no_answer`: `stopped` (the caller stopped the call),
+`timeout`, `busy`, `ceiling` (the operator's Jev ceiling), `cut` (a web read ended by its deadline or a stop) or
+`error`; `stopped` only where no check had another cause. With no host configured,
 web reads pass through with `judge=none`. MCP result moderation stays off without a launch hook.
 
 Runners apart from the server share 8 result check slots. A check that finds them full waits for one inside
@@ -5496,12 +5499,18 @@ can wake itself too.
 
 A wake that came due and opened no turn stands on the run as `wake_missed: {at, reason}`, until the run goes on or a
 newer wake comes due. `reason` is a sentence, or the code the launch hook's host refused it with. One a person removed or
-turned off is not missed.
+turned off is not missed. A wake on a pull request whose `until` passes with no news of it is missed too, with that time
+as `at`.
 
 **Other wakes.** `at` for a date-time, `every_s` or `cron` for again and again, `pull_request` for a review, a failed
 check, the merge or the close of a pull request. A wake is 60 s away or more. One that repeats goes on until `until`, when
 the run names it, or until the run or a person removes it. A run has at most 10 wakes at once, since those due together
 are one message of 20,000 characters at most.
+
+**Questions.** With a wake set, `ask_person` doesn't hold the run. It answers at once, the agent writes its question as the
+last words of the turn, and the run sleeps. A person's message is the answer. The run doesn't read `input_required`
+meanwhile, and no `run.needs_input` is sent. With no wake set the run waits on its question, and so it does when the model
+asks and sets its first wake in one answer. Approvals, budgets and hand-overs hold a run with or without a wake.
 
 **What ends a wake.** Stopping, cancelling, archiving or deleting the run. After a person removes one, the run sets none
 like it until a person writes to it again.
@@ -7179,9 +7188,19 @@ once read; a background process's log) is not cut, and holds a token that stops 
 
 #### A run's model login from its host
 
-A host that supplies a model login (for example, a person's own Claude plan) starts a run with `model_access` (a server
-token's start alone; `features.model_login` says where it is taken). The run's model requests then go to Anthropic on a
-login token the host hands for that run, never on a key. This server keeps no credential for it: each token is asked of
+A host that supplies a model login (a person's own Claude or ChatGPT plan) starts a run with `model_access` (a server
+token's start alone; `features.model_login` says where it is taken). `model_access.provider` says whose login it is, and
+with it the run's one harness and its models; `features.model_login_providers` lists the ones taken here now:
+
+| `provider` | Harness | Model | The token goes to |
+|---|---|---|---|
+| `claude` | `claude-agent` | Anthropic's own Claude models | the run's Claude Code CLI |
+| `chatgpt` | `codex` | the agent's `chatgpt/<model id>` | the run's own model proxy, never Codex (item 11) |
+
+Any other harness is refused with `model_access_harness`, any other model with `model_access_model`. The items below hold
+for both; where one names Claude Code or Anthropic, item 11 says what a ChatGPT login does instead.
+
+The run's model requests then go to Anthropic or OpenAI on a login token the host hands for that run, never on a key. This server keeps no credential for it: each token is asked of
 the launch hook at the moment the run needs it, sealed by the host to a key pair that only the run's own process holds.
 The server, the store's relay and the runner carry ciphertext alone.
 
@@ -7313,8 +7332,8 @@ The server, the store's relay and the runner carry ciphertext alone.
    like any other. The host is asked for no login again, a runner that restarts included; the web tools rank as the
    agent and the server say; and the cap and the cost count what the key spends. The login's turns stay at zero. Later
    messages take a `model_key` as on any run, with no `model_access`.
-   - **Who and when.** A server token alone (403 `model_access_server_token`), once and in this direction only, between
-     turns: a run that waits for a message or is done. One whose turn has not ended answers 412, a failed or cancelled
+   - **Who and when.** A server token alone (403 `model_access_server_token`), once and in this direction only (a ChatGPT
+     login's run may go back: item 11), between turns: a run that waits for a message or is done. One whose turn has not ended answers 412, a failed or cancelled
      one 409. `follow_up_after` and `expected_turn_id` work with it.
    - **The key is checked first.** The run's model must go through the model gateway at `AGENT_MODEL_BASE_URL`, and the
      gateway must list the model to this key (`GET /v1/models`). A key it refuses, or lists other models to, is 422
@@ -7342,13 +7361,14 @@ The server, the store's relay and the runner carry ciphertext alone.
      same answers otherwise (403, 412, 409).
    - **What is refused**, with nothing written: another connection or provider (422 `model_access_connection`), a
      generation that is the run's own or lower (422 `model_access_generation`), a `model_key` beside it (422
-     `model_access_model_key`), and a run that already moved to a model key (409 `model_access_moved`).
+     `model_access_model_key`), and a run that already moved to a model key (409 `model_access_moved`; a ChatGPT login's
+     run goes back to its login instead: item 11).
    - **Send it first.** The host must send the new generation with the first message to each run after a new sign-in. A
      turn whose generation the host refuses fails the run (`model_login_refused`), and a failed run takes no message.
 
 10. **Network.** `AGENTRUN_LOGIN_EGRESS=required` (Linux) holds the network of the run's Claude Code CLI to
-   `api.anthropic.com:443`. Unset or `off` (the default) leaves the CLI on the runner's network. Set it on every runner
-   and on the server; any other value is refused as one that can't be held.
+   `api.anthropic.com:443` (Codex on a ChatGPT login: item 11). Unset or `off` (the default) leaves the CLI on the
+   runner's network. Set it on every runner and on the server; any other value is refused as one that can't be held.
    - **How.** The CLI starts in the network-only jail (`agentrun-jail`, the binary scripts run in;
      `AGENTRUN_SCRIPT_JAIL_PATH` names another). The kernel lets it open TCP to one loopback port and nothing else: no
      other host, no UDP, so no DNS. That port is a forwarder in the run's own process, on a key made for that CLI alone.
@@ -7378,6 +7398,52 @@ The server, the store's relay and the runner carry ciphertext alone.
      CLI does with the setting off.
 
    What it does not hold is in [docs/multi-tenant-runners.md](../../docs/multi-tenant-runners.md#what-is-not-covered).
+
+11. **A ChatGPT login.** The ask, the binding and the envelope carry `provider` `chatgpt`, and the sealed token is an
+   OpenAI access token. The server needs no ChatGPT sign-in of its own; where it has one, or a model key or gateway, such
+   a run uses none of them.
+   - **Held.** The token stays in the worker, whose model proxy puts it on each request it sends to OpenAI. Codex gets the
+     proxy's address and a key for that session alone, so the token is in no environment, configuration, argument or file
+     of its own. Usage lines say `billing: "plan"` and carry no price.
+   - **During a turn.** The proxy asks the host for a new token before a request when the one it holds has under a minute
+     left, and once with the refused token's fingerprint when OpenAI answers HTTP 401. It sends the same request again on
+     the new token, and Codex runs on without a restart. A new token refused too ends the turn with
+     `model_login_token_refused`; a host that refuses or doesn't answer ends it with that item 5 code.
+   - **Refusals.** The three codes of item 5 that are not about the token read OpenAI's answer: a used-up plan is
+     `model_login_plan_limit`, HTTP 403 (an account whose plan can't be used here, for one) is `model_login_forbidden`, and
+     a 400 or 404 that refuses the model is `model_login_model_unavailable`. OpenAI's own words are not kept. A limit
+     reached after the answer began to stream counts too: Codex is sent this server's words in place of OpenAI's error
+     event, which may name the person, and keeps what was said before it. `pending.plan_limit`
+     has `resets_at` only when OpenAI's answer gives the time. The run's own `plan_limit` is written by such a refusal
+     alone, as OpenAI's other answers don't say where the plan stands: it stays after a later turn that went well.
+   - **To a model key and back.** The move of item 8 takes the run to OpenAI's model of the same id
+     (`chatgpt/gpt-6.1-sol` goes on as `openai/gpt-6.1-sol`), through the model gateway the key is for. The message of item 9 takes it back to its login: the same connection, at the generation it left
+     or a later one. A run may move as often as its host asks, and only when it asks. `model_payer` then has `moves`,
+     oldest first:
+
+     ```json
+     {"now": "host_login", "moves": [
+       {"to": "model_key", "after_turn": "...", "message_id": "...", "at": "..."},
+       {"to": "host_login", "after_turn": "...", "message_id": "...", "at": "..."}]}
+     ```
+
+     Each turn's usage lines say who paid: `billing` `plan` at `usd` 0 on the login, the key's cost on a key. A run back on
+     its login holds no key any more, so a later move to a key sends one again.
+   - **Reasoning.** Codex sends the model's reasoning back with each request, sealed by OpenAI for the account that paid
+     for it. After a move, requests leave out what was sealed for the other payer. The messages, tool calls and results all
+     stay, and so does the run's journal.
+   - **Network.** `AGENTRUN_LOGIN_EGRESS=required` (item 10) holds Codex too, in the same jail and with the same needs.
+     - Codex and everything it starts can open TCP to one loopback port and nothing else. That port is the run's own
+       model proxy, so there is no forwarder: OpenAI's hosts are out of Codex's reach as any other host is.
+     - The run's tools work as before, as none goes through Codex's network. MCP servers, the computer and AgentRun's web
+       tools are called by the run's own process, which Codex asks over its pipe. Codex's own web search runs at OpenAI,
+       inside the model request.
+     - A runner says for each login whether its jail holds it. While one can't hold Codex, or the server is set `required`
+       and a runner has not said that it does, `features.model_login_providers` leaves `chatgpt` out, and a start or a
+       move onto the login is `503 unavailable` with `details.reason` `model_login_egress`. A runner that can't hold it
+       refuses the run at its claim, and a jail that fails later ends the turn with `model_login_egress`. Codex never
+       starts without the jail.
+     - After a move to a model key, Codex is on the runner's network, as on every run on a key.
 
 #### A sealed model login kept on the workspace's disk
 
@@ -9459,6 +9525,7 @@ keyless Exa, as a capped codex run does; pi's own search request is held at its 
 plus 125,000 (5 searches) and its most fee, 5 searches at $0.01. What the request
 cost, booked once it answers, stops the next request through the cap, and a run whose booked spend passes its cap shows
 one timeline row saying by how much (`Spent $X, $Y over the run's cap of $Z`, in cents).
+Y is X minus Z, or “less than $0.01” when the two figures round to the same cent.
 
 The server also checks the run's cost after each response, as a backstop, and stops a run whose cost passed its cap.
 Either way the run keeps the answer it paid for: a run the cap stopped has `result: {output: null, final_answer}`, the

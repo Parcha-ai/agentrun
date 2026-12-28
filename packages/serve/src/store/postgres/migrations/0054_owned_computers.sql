@@ -1,5 +1,5 @@
--- The store's schema on Postgres, version 53: the computers that belong to one person in one workspace (owned_computers),
--- and the codes that pair one (owned_pairing_codes), as store/schema.ts keeps them on SQLite. Applied once, after 0052,
+-- The store's schema on Postgres, version 54: the computers that belong to one person in one workspace (owned_computers),
+-- and the codes that pair one (owned_pairing_codes), as store/schema.ts keeps them on SQLite. Applied once, after 0053,
 -- inside the transaction migrate.ts opens. Never edit this file once applied: a change is a new file.
 --
 -- Expand only: two new tables no earlier build reads or writes. They are apart from paired_computers (0008) on purpose:

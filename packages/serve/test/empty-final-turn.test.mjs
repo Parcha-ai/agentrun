@@ -239,7 +239,8 @@ function silentAtCap({ id, content, answer, usd, basis, cap, room, tokens }) {
     learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
     workflow_calls: [], first_choice: null, approvals: "ask", recordings: [], poll_after_ms: 0, last_progress_at: null, learning_receipt: null,
   };
-  return { run, item };
+  // The row names its agent; the run itself does not.
+  return { run, item: { ...item, agent_name: id } };
 }
 
 const PAGES = { instructions: "Write the pages.", tools: ["write"] };

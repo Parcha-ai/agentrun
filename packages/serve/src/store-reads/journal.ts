@@ -16,7 +16,7 @@ import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { Hearing } from "../heard.js";
 import { heldNumber, redactedAnswer, redactionWindow } from "../key-refusal.js";
 import { type HeldApart, heldApart, type MadeAt } from "../token-made.js";
-import { type RowCutAsk, rowCutRead } from "../row-cut.js";
+import { askedWhether, readChars, type RowCutAsk, rowCutRead } from "../row-cut.js";
 import { cutRowsOffLoop, inlineRoom, ROW_CUT_INLINE_CHARS } from "../row-cut-pool.js";
 import { LEARNED_NODES_MAX, learnedCallEntries } from "../learned-nodes.js";
 import { type ComputerCallRecord, computerCallsOf, shownName } from "../computer-calls.js";
@@ -770,13 +770,13 @@ function forgetCuts(origin: Store, runId: string): void {
  *  "unreadable" (its rows withheld, read under no values). */
 export type RowCut = { readonly values: readonly string[]; readonly censusDigest?: string; readonly madeAt?: MadeAt } | "unreadable";
 
-/** The row redactor (`redact`), the whole-text check (`holds`) and the held-number check (`held`) of run `runId`'s rows
+/** The row redactor (`redact`), the whole-text check (`holds`), a web call's (`webHolds`) and the held-number check (`held`) of run `runId`'s rows
  *  under its `cut` (run-cut.ts runCutValues), as a reader's TimelineOptions takes them: each text cut once per cut, its values in their order and its
  *  census mode (cutsKept), what was cut kept only while no run's text was forgotten since `since` (servedSince, taken
  *  before the read began). */
-export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: number): Pick<Cutters, "redact" | "holds" | "held"> {
-  const { redact, holds, held } = cuttersOnce(store, runId, cut, since);
-  return { redact, holds, held };
+export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: number): Pick<Cutters, "redact" | "holds" | "webHolds" | "held"> {
+  const { redact, holds, webHolds, held } = cuttersOnce(store, runId, cut, since);
+  return { redact, holds, webHolds, held };
 }
 
 /** rowCutsOnce, with `calls` beside them for a read that shows each call whole (TimelineOptions.calls): its output and
@@ -787,7 +787,7 @@ export function callCutsOnce(store: Store, runId: string, cut: RowCut, since: nu
 }
 
 /** A run's redactors as TimelineOptions takes them. */
-type Cutters = Required<Pick<TimelineOptions, "redact" | "holds" | "held" | "calls">>;
+type Cutters = Required<Pick<TimelineOptions, "redact" | "holds" | "webHolds" | "held" | "calls">>;
 
 /** The cutters whose every text is answered by `cutOf`. */
 function cuttersOf(values: readonly string[], cutOf: (ask: RowCutAsk) => string | boolean): Cutters {
@@ -798,6 +798,7 @@ function cuttersOf(values: readonly string[], cutOf: (ask: RowCutAsk) => string 
   return {
     redact: (text) => cutOf({ how: "redact", text: text.slice(0, preview) }) as string,
     holds: (text) => cutOf({ how: "holds", text }) as boolean,
+    webHolds: (tool, text) => cutOf({ how: "web", tool, text }) as boolean,
     held,
     calls: {
       result: CALL_RESULT_CHARS,
@@ -826,11 +827,12 @@ function cuttersOnce(store: Store, runId: string, cut: RowCut, since: number): C
     keepCut(named, slot, ask, made, whole);
     return made;
   });
-  for (const cutter of [cutters.redact, cutters.holds, cutters.held, cutters.calls.redact!]) cutOfRedactor.set(cutter, named);
+  for (const cutter of [cutters.redact, cutters.holds, cutters.webHolds, cutters.held, cutters.calls.redact!]) cutOfRedactor.set(cutter, named);
   return cutters;
 }
 
-/** A kept cut's slot: which cut it is, and the digest of the text it read. */
+/** A kept cut's slot: which cut it is, and the digest of the text it read. A web call's tool is not in it: both tools'
+ *  outputs are read alike (web-calls.ts webHeld). */
 const slotOf = (ask: RowCutAsk): string => `${ask.how}${"shown" in ask ? ` ${ask.shown}` : ""}\0${createHash("sha256").update(ask.text, "utf16le").digest("base64")}`;
 
 /** What is kept for `slot` of `set`, now the most recently used, its set and itself. */
@@ -945,17 +947,17 @@ const cutting = new WeakMap<Store, Map<string, Promise<string | boolean>>>();
 async function cutsSettled<T>(options: TimelineOptions, make: (options: TimelineOptions) => Promise<T>): Promise<T> {
   const named = options.redact && cutOfRedactor.get(options.redact);
   const ours = (cutter: object | undefined) => cutter !== undefined && cutOfRedactor.get(cutter) === named;
-  if (!named || named.here || !ours(options.holds) || !ours(options.held) || (options.calls && !ours(options.calls.redact))) return make(options);
+  if (!named || named.here || !ours(options.holds) || (options.webHolds && !ours(options.webHolds)) || !ours(options.held) || (options.calls && !ours(options.calls.redact))) return make(options);
   const { store, set, values } = named;
   // What the worker made for these rows, whether or not it could be kept for the next read too.
   const answers = new Map<string, string | boolean>();
   for (;;) {
     const missing = new Map<string, RowCutAsk>();
-    const { redact, holds, held, calls } = cuttersOf(values, (ask) => {
+    const { redact, holds, webHolds, held, calls } = cuttersOf(values, (ask) => {
       const slot = slotOf(ask);
       const known = answers.get(slot) ?? cutKept(store.origin, set, slot);
       if (known !== undefined) return known;
-      if (inlineRoom(ask.text.length)) {
+      if (inlineRoom(readChars(ask))) {
         const { made, whole } = rowCutRead(ask, values);
         keepCut(named, slot, ask, made, whole);
         return made;
@@ -963,7 +965,7 @@ async function cutsSettled<T>(options: TimelineOptions, make: (options: Timeline
       missing.set(slot, ask);
       return standIn(ask);
     });
-    const made = await make({ ...options, redact, holds, held, questionRedact: calls.redact, ...(options.calls ? { calls } : {}) });
+    const made = await make({ ...options, redact, holds, webHolds, held, questionRedact: calls.redact, ...(options.calls ? { calls: { ...calls, ...(options.calls.noOutput ? { noOutput: true } : {}) } } : {}) });
     if (!missing.size) return made;
     await cutMissing(named, missing, answers);
   }
@@ -973,7 +975,7 @@ async function cutsSettled<T>(options: TimelineOptions, make: (options: Timeline
  *  the pass asks for the texts after it at the lengths the last pass will (timeline.ts inputShown shares its room in
  *  order). */
 const standIn = (ask: RowCutAsk): string | boolean =>
-  ask.how === "holds" ? false : "x".repeat(Math.min(ask.text.length, "shown" in ask ? ask.shown + 1 : ask.text.length));
+  askedWhether(ask) ? false : "x".repeat(Math.min(ask.text.length, "shown" in ask ? ask.shown + 1 : ask.text.length));
 
 /** Each of `missing` cut in the worker, or taken from the read already waiting for it, into `answers` and kept. */
 async function cutMissing(named: NamedCut, missing: ReadonlyMap<string, RowCutAsk>, answers: Map<string, string | boolean>): Promise<void> {
@@ -1051,9 +1053,9 @@ export function journalRevisionOf(entries: readonly EntryLike[]): string {
  *  options, or undefined when it is not kept (rendersKept). */
 function renderSlotOf(store: Store, given: TimelineOptions, asked: TimelineOptions, cwd: string | undefined, keep: number | undefined): { readonly key: string; readonly since: number } | undefined {
   const cut = given.redact && cutOfRedactor.get(given.redact);
-  if (!cut || !given.holds || cutOfRedactor.get(given.holds) !== cut || !given.held || cutOfRedactor.get(given.held) !== cut) return undefined;
+  if (!cut || !given.holds || cutOfRedactor.get(given.holds) !== cut || (given.webHolds && cutOfRedactor.get(given.webHolds) !== cut) || !given.held || cutOfRedactor.get(given.held) !== cut) return undefined;
   for (const [name, value] of Object.entries(asked)) {
-    if (name === "redact" || name === "holds" || name === "held" || ((name === "path" || name === "agentLabel") && !given[name])) continue;
+    if (name === "redact" || name === "holds" || name === "webHolds" || name === "held" || ((name === "path" || name === "agentLabel") && !given[name])) continue;
     if (typeof value === "function" || name === "calls" || name === "labels") return undefined;
   }
   if (servedSince(store) !== cut.since) return undefined;

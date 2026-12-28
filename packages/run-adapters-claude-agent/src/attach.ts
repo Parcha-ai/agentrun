@@ -64,6 +64,11 @@ export interface AttachTap {
   context?: (() => Promise<unknown>) | undefined;
 }
 
+/** The one `_meta` key of an MCP answer of ours that a client is sent: an edit's hunks (HostTool `hunks`), which the
+ *  CLI never shows its model. It hands them on live in the message's `tool_use_result`, and writes them into the
+ *  transcript line's `mcpMeta`. */
+export const EDIT_HUNKS_META = 'agentrun/editHunks';
+
 /** A client's ack or request id. A turn's id is kept only as a UUID (as a TUI makes one), so the user message comes back
  *  under it, live and in the history; else the hub makes one. */
 export const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -150,7 +155,7 @@ function interruptedCall(message: unknown): { message: Frame; tool_result_meta: 
  *  assistant lines (no sidechain, no meta line, no other attachment, queue, cost or summary line). A message taken
  *  mid-turn is a `queued_command` attachment naming the user message it was: it is shown as that message. */
 export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) => string | undefined): Frame | undefined {
-  const l = line as TranscriptLine & { isSidechain?: unknown; isMeta?: unknown; message?: unknown; sessionId?: unknown; toolUseResult?: unknown; attachment?: { type?: unknown; prompt?: unknown; source_uuid?: unknown; isMeta?: unknown } };
+  const l = line as TranscriptLine & { isSidechain?: unknown; isMeta?: unknown; message?: unknown; sessionId?: unknown; toolUseResult?: unknown; mcpMeta?: { _meta?: Frame }; attachment?: { type?: unknown; prompt?: unknown; source_uuid?: unknown; isMeta?: unknown } };
   if (l.isSidechain === true || l.isMeta === true) return undefined;
   const queued = l.type === 'attachment' ? l.attachment : undefined;
   if (queued?.type === 'queued_command' && queued.isMeta !== true && typeof queued.source_uuid === 'string' && (typeof queued.prompt === 'string' || Array.isArray(queued.prompt))) {
@@ -161,13 +166,16 @@ export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) =
   const content = withoutHostNotes((l.message as { content?: unknown }).content);
   if (l.type === 'user' && l.toolUseResult === undefined && fromRunner(submissionOf(l.uuid))) return notice(l.uuid, content, l.sessionId);
   const stopped = l.type === 'user' ? interruptedCall(l.message) : undefined;
+  // As the CLI says it live. Nothing else of `mcpMeta` goes to a client.
+  const hunks = l.mcpMeta?._meta?.[EDIT_HUNKS_META];
+  const result = hunks === undefined ? l.toolUseResult : { content: l.toolUseResult, _meta: { [EDIT_HUNKS_META]: hunks } };
   return {
     type: l.type,
     message: stopped ? stopped.message : l.type === 'user' ? { ...l.message, content } : l.message,
     uuid: l.type === 'user' ? wireId(l.uuid, submissionOf(l.uuid)) : l.uuid,
     session_id: l.sessionId,
     parent_tool_use_id: null,
-    ...(l.toolUseResult === undefined ? {} : { tool_use_result: l.toolUseResult }),
+    ...(result === undefined ? {} : { tool_use_result: result }),
     ...(stopped ? { tool_result_meta: stopped.tool_result_meta } : {}),
   };
 }
@@ -204,7 +212,9 @@ function shortLarge(message: Frame): Frame {
 function shortResults(message: Frame): Frame {
   const inner = message.message as { content?: unknown } | undefined;
   if (message.type !== 'user' || !Array.isArray(inner?.content)) return message;
-  let cut = JSON.stringify(message.tool_use_result ?? null).length > HISTORY_RESULT_MAX;
+  // An edit's hunks are held to their own bound where they are made: here the result's content alone is measured.
+  const own = message.tool_use_result as { content?: unknown; _meta?: Frame } | undefined;
+  let cut = JSON.stringify((own?._meta?.[EDIT_HUNKS_META] ? own.content : own) ?? null).length > HISTORY_RESULT_MAX;
   const content = (inner.content as Frame[]).map((block) => {
     const size = block?.type === 'tool_result' ? JSON.stringify(block.content ?? '').length : 0;
     if (size <= HISTORY_RESULT_MAX) return block;
@@ -212,7 +222,7 @@ function shortResults(message: Frame): Frame {
     return { ...block, content: omitted(size) };
   });
   if (!cut) return message;
-  const { tool_use_result: _own, ...rest } = message;
+  const { tool_use_result: _result, ...rest } = message;
   return { ...rest, message: { ...inner, content } };
 }
 
@@ -370,6 +380,16 @@ export class ClaudeAttachHub implements AttachTap {
   /** The drive started a turn: a joining client reads it as running, before its first message is sent. */
   turnStarted(): void {
     this.last = 'turn';
+  }
+
+  /** A late tool result looks like a new turn to the terminal. Restore rest only if no new turn has started. */
+  callsStopped(lines: readonly TranscriptLine[]): void {
+    const rested = this.last === 'result' || (this.last === 'none' && !this.source.open());
+    for (const line of lines) {
+      const message = lineMessage(line, () => undefined);
+      if (message) this.message(message);
+    }
+    if (rested) this.turnEnded();
   }
 
   /** The drive's turn ended. Clients not sent its result (a stop, a CLI that could not be started again, a turn that

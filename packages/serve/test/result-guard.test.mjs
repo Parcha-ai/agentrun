@@ -321,3 +321,80 @@ test("an MCP result is marked by the same lines as a page, and the record says w
     }
   }
 });
+
+/** The one line a gate check of `ask` with `deps` writes, and its outcome; `during` runs once the check has started. */
+async function lineOf(question, deps, during) {
+  const lines = [];
+  const checking = guardResult(question, { mode: "gate", ...deps, log: line => lines.push(line) });
+  during?.();
+  const result = await checking;
+  assert.equal(lines.length, 1);
+  return { result, line: lines[0], fields: logRecordOf(lines[0], "info").attributes };
+}
+const never = () => new Promise(() => {});
+
+for (const [name, given, word] of [
+  ["a run stopped while its check is open", { during: stop => stop.abort() }, "stopped"],
+  ["a run stopped before its check starts", { before: stop => stop.abort() }, "stopped"],
+  ["a caller's own time limit", { during: stop => stop.abort(new DOMException("late", "TimeoutError")) }, "timeout"],
+  ["a stopped web read, whose deadline looks the same", { surface: "web", during: stop => stop.abort() }, "cut"],
+]) test(`${name} is withheld as unjudged and its line says ${word}`, async () => {
+  const stop = new AbortController();
+  given.before?.(stop);
+  const { result, fields } = await lineOf({ ...ask, surface: given.surface ?? "mcp" }, { signal: stop.signal, check: never, decider: { guard: never } }, () => given.during?.(stop));
+  assert.equal(result.action, "withhold");
+  assert.equal(result.harm.verdict, "unjudged");
+  assert.equal(result.injection, "unjudged");
+  assert.equal(result.retryable, true);
+  assert.equal(fields["agentrun.harm"], "unjudged");
+  assert.equal(fields["agentrun.injection"], "unjudged");
+  assert.equal(fields["agentrun.no_answer"], word);
+});
+
+test("a check past its whole time says timeout", async t => {
+  const deadline = new AbortController();
+  t.mock.method(AbortSignal, "timeout", () => deadline.signal);
+  const { result, fields } = await lineOf(ask, { check: never }, () => deadline.abort(new DOMException("late", "TimeoutError")));
+  assert.equal(result.action, "withhold");
+  assert.equal(fields["agentrun.no_answer"], "timeout");
+});
+
+test("a failed check says error and nothing of what failed", async () => {
+  const planted = "PLANTED-secret-0123456789";
+  const fail = async () => { throw new Error(`stopped timeout ${planted}`); };
+  for (const deps of [{ check: fail }, { check: allow, decider: { guard: fail } }, { check: async () => ({ verdict: planted }) }]) {
+    const { result, line, fields } = await lineOf(ask, deps);
+    assert.equal(result.action, "withhold");
+    assert.equal(fields["agentrun.no_answer"], "error");
+    assert.ok(!line.includes(planted));
+  }
+});
+
+test("a stop never hides a check that had already failed", async () => {
+  const stop = new AbortController(), failed = Promise.withResolvers();
+  const check = async () => { setImmediate(failed.resolve); throw new Error("down"); };
+  const checking = lineOf(ask, { signal: stop.signal, check, decider: { guard: never } });
+  await failed.promise;
+  stop.abort();
+  const { result, fields } = await checking;
+  assert.equal(result.action, "withhold");
+  assert.equal(fields["agentrun.no_answer"], "error");
+});
+
+test("a check that found no room says busy, and an answered one gives no cause", async () => {
+  const busy = await lineOf(ask, { check: async () => ({ verdict: "unjudged", skipped: "busy" }) });
+  assert.equal(busy.result.action, "withhold");
+  assert.equal(busy.fields["agentrun.no_answer"], "busy");
+  for (const check of [allow, async () => ({ verdict: "refuse", reason_class: "sample" })]) {
+    const { line } = await lineOf(ask, { check, decider: score(0) });
+    assert.doesNotMatch(line, /no_answer/);
+  }
+});
+
+test("the line ends with the call it answers, and an id of another shape is left out", async () => {
+  const lines = await Promise.all(["call_a", "call_b"].map(async callId => (await lineOf({ ...ask, callId }, { check: allow })).line.trimEnd()));
+  assert.match(lines[0], / latency_ms=\d+ call=call_a$/);
+  assert.match(lines[1], / latency_ms=\d+ call=call_b$/);
+  for (const callId of ["call_a/step-1", "call_a|fc_a", "call_a|fc_a/s1"]) assert.ok((await lineOf({ ...ask, callId }, { check: allow })).line.trimEnd().endsWith(` call=${callId}`), callId);
+  for (const callId of ["a b", "x".repeat(201), 'a" b=c']) assert.doesNotMatch((await lineOf({ ...ask, callId }, { check: allow })).line, / call=/);
+});

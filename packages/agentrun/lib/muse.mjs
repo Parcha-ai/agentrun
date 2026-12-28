@@ -79,8 +79,9 @@ export const MUSE = {
   route: "POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/muse",
   help: [
     ["--agent AGENT_ID", "the agent to start a run of, on the muse harness (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_MUSE_AGENT, else the agent muse; on AgentRun cloud, AGENTRUN_MUSE_AGENT, else the muse agent made for you in the workspace, made when there is none)"],
-    ["--run RUN_ID", "attach to a run on the muse harness that is still going, at its conversation"],
-    ["--task TEXT", "the run's first message, its first turn (default: none: the run waits for the TUI's first message)"],
+    ["--run RUN_ID", "attach to a run on the muse harness at its conversation; one that ended goes on with your next message, asked for here"],
+    ["--continue", "attach to the run last open in this folder, as --run does"],
+    ["--task TEXT", "the run's first message, its first turn (default: none: the run waits for the TUI's first message); with --run or --continue, its next one"],
     ["--max-cost-usd USD", "the run's cap"],
   ],
   options: TUI_OPTIONS,

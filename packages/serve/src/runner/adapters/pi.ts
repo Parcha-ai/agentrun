@@ -19,7 +19,7 @@ import { AgentDoc, AssistantEntry, CompactionEntry, CompactionTask, type Convers
 // The policy alone, not the package's entry, which would load the Claude adapter (and yaml) into every pi run's process.
 import { anthropicPolicy, withWebSearches } from "@parcha/agentrun-harness-claude/policy";
 import { type AdapterSession, type AgentAdapter, HOST_RESULT_MAX_CHARS, type HostTool, type InConversation, LET_GO_TEXT, letGoAfter, type NestedCalls, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus, type Wire } from "@parcha/agentrun-kernel";
-import { conversationLabel, LOCAL_MODEL_STALL_MS, messagesBrokenRow, type ModelProxy, NATIVE_SEARCH_USD, peerModeOf, type ProviderPolicy, responsesBrokenRow, startModelProxy } from "@parcha/agentrun-kernel/host";
+import { conversationLabel, LOCAL_MODEL_STALL_MS, messagesBrokenRow, type ModelProxy, type ModelProxyOptions, NATIVE_SEARCH_USD, peerModeOf, type ProviderPolicy, responsesBrokenRow, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
 import { boundTo, firstLineOf, resultMaxChars, TurnBudget, type TurnRecord } from "@parcha/agentrun-kernel/process";
 import { randomBytes } from "node:crypto";
@@ -159,7 +159,7 @@ export interface PiAdapterOptions {
    *  Responses' is always a bearer token). `api` is the one source of the session's wire: its policy, pi-ai's client and
    *  its port all read it. `maxOutputTokens`: the most output its policy lets a request ask on Responses (a gateway
    *  model's ceiling: model-route.ts); absent, the policy's own. */
-  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly gateway?: "litellm"; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void>; readonly watch?: KeyWatch; readonly maxOutputTokens?: number };
+  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly gateway?: "litellm"; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: ModelProxyOptions["credentialRefused"]; readonly watch?: KeyWatch; readonly maxOutputTokens?: number };
   /** The model pi asks for. */
   readonly model: string;
   /** The catalog's entry for the model: whether it reasons, its window and its output ceiling, as pi-ai's model of it. */

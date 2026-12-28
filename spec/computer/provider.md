@@ -199,7 +199,8 @@ the computer's own `files` and `exec` calls, so no FUSE is needed and a GPU host
   come from the listing alone, never as bytes; a link is kept by its target as written, never followed. A path that is
   no plain relative path (absolute, a `.` or `..` segment, a backslash, a NUL) fails the sync in words.
 - A file whose mtime is within 1 s of the newest in its listing is read again at the first sync 1 s later (git's
-  racy rule). Bytes that equal the ones last put are not put again. A write that leaves both the size and the mtime as
+  racy rule). Bytes that equal the ones last put are not put again. Where half or more of a directory's files and bytes
+  are read, the directory is read as one tar. A write that leaves both the size and the mtime as
   they were is not seen.
 - Over `SYNC_MAX_ENTRIES` (20,000) entries or `SYNC_MAX_BYTES` (2 GiB), a sync fails with code `limit`. The entry cap
   is checked as each page arrives, so no listing past it is held. The byte cap holds for what a sync reads too: each

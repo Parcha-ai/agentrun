@@ -3,7 +3,7 @@
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { type EffectRecord, pendingSubmissions, type ReplayPolicy, type SessionState, type Submission } from '../kernel/index.js';
 import { type OpenTurn, openTurn } from './records.js';
-import { clip } from './tools.js';
+import { clip, withoutHunks } from './tools.js';
 
 export { type OpenTurn, openTurn };
 
@@ -165,7 +165,7 @@ function recoveryCall(e: EffectRecord, max: number): RecoveryCall {
     input: e.input,
     replay: e.replay,
   };
-  if (e.status === 'completed') return { ...base, status: 'completed', output: clip(text(e.output), max) };
+  if (e.status === 'completed') return { ...base, status: 'completed', output: clip(text(withoutHunks(e.output)), max) };
   if (e.status === 'pending') return { ...base, status: 'retryable' };
   if (e.status === 'running') return { ...base, status: 'running' };
   if (e.error?.interrupted) return { ...base, status: e.replay === 'safe' ? 'retryable' : 'interrupted' };

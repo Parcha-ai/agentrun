@@ -818,6 +818,33 @@ for (const ends of ['stopped', 'closed']) test(`a message that comes while the t
   assert.equal(saw.at(-1).split('and this?').length - 1, 1, `the model has the message, once: ${JSON.stringify(saw)}`);
 });
 
+test('a message sent again after settling the stopped turn reaches the model once', { timeout: 30_000 }, async (t) => {
+  const spec = { key: 'step:while-stopping-settled', label: 'stopping', system: [], tools: [], context: 'fresh' };
+  const store = memorySessionStore();
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const { writer, reached, release } = holdingWriter(await store.open(spec.key), placing('go'));
+  const { adapter: codex, provider: model } = adapter([]);
+  const a = await codex.open(spec, { store, writer, models, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => a.close());
+  await a.send('go');
+  await reached;
+  const stopping = a.interrupt();
+  const steered = a.steer('and this?', 'said-late');
+  release();
+  await Promise.all([stopping, steered]);
+  assert.equal(a.state, 'open_turn');
+  assert.equal(model.seen.length, 0);
+
+  await a.settleOpenTurn();
+  assert.equal(model.seen.length, 0);
+  await a.send('and this?', { id: 'said-late' });
+  assert.equal((await a.turnEnd()).status, 'completed');
+  await a.close();
+  const saw = seenBy(model);
+  assert.equal(saw.length, 1);
+  assert.equal(saw[0].split('and this?').length - 1, 1, JSON.stringify(saw));
+});
+
 test("a message that comes while a turn that had just ended is stopping begins nothing by itself; given again, it is the next turn, once", { timeout: 30_000 }, async (t) => {
   const spec = { key: 'step:while-stopping-ended', label: 'stopping', system: [], tools: [], context: 'fresh' };
   const store = memorySessionStore();

@@ -46,7 +46,7 @@ import {
 } from "../store.js";
 import { dropToolContent, toolAdmissions } from "../tool-admission.js";
 import { replayRecords } from "../replay-records.js";
-import { COMPUTER_LEASES, TOOL_ADMISSION } from "../schema.js";
+import { COMPUTER_LEASES, TASK_COMPUTERS, TOOL_ADMISSION } from "../schema.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { awaitsHost, FIRING_COLUMNS, firingOf, firingStateOf, holdsRoom, reopensRun, settledFiringTime, startable, type FiringRecord } from "../trigger-firing-state.js";
 import { deliverable, deviceCursor, deviceKey, linkConversation, recordFiring, recordStartedFiring, retireDeliveriesTo, skipDelivery, skipTold, startRecordedFiring, writeDelivery } from "../trigger-firings.js";
@@ -73,6 +73,7 @@ import { upgradeLearningChecks } from "./learning-upgrade.js";
 import { Connection, DEFAULT_BUSY_TIMEOUT_MS, type SqliteExecutor, type SqliteValue, type Statement, type StoreConnection, type Tx } from "./connection.js";
 import { agentImporter, keeperImporter } from "../lease-import.js";
 import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
+import { taskComputers } from "../task-computers.js";
 import { createRunIn } from "../run-create.js";
 import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner } from "../new-runner-wait.js";
 import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
@@ -937,6 +938,8 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
         { sql: AGENT_NAMED_PANES },
         // Nor any firing in a server's hand (schema.ts TRIGGER_HOLDS): one in hand when it went down is due again.
         { sql: TRIGGER_HOLDS },
+        // Nor any task's computer (schema.ts TASK_COMPUTERS).
+        ...TASK_COMPUTERS.map((sql) => ({ sql })),
         // Nor any computer that is one person's (schema.ts OWNED_COMPUTERS), nor the codes that pair one.
         { sql: OWNED_COMPUTERS },
         { sql: OWNED_PAIRING_CODES },
@@ -1276,6 +1279,10 @@ function markScrub(path: string): void {
   }
 }
 
+/** The name of a run's agent, for a list's row: null where the run is another workspace's than its agent, since who may
+ *  read a run by its own workspace may not read the agent. */
+const AGENT_NAME = "CASE WHEN runs.workspace IS NULL OR runs.workspace = agents.workspace THEN agents.name END";
+
 /** The store's domain code, written once for both databases: its SQL takes `?` parameters, and what a database says
  *  differently, or must lock where SQLite's one writer serializes, is the connection's Dialect (store/dialect.ts). */
 class SqliteStore implements Store, LeaseStore {
@@ -1297,6 +1304,7 @@ class SqliteStore implements Store, LeaseStore {
   readonly importKeptLeases: ReturnType<typeof keeperImporter>;
   readonly toolAdmissions: Store["toolAdmissions"];
   readonly replays: Store["replays"];
+  readonly taskComputers: Store["taskComputers"];
   readonly moveComputerLease: LeaseStore["moveComputerLease"];
   readonly computerIntervals: ComputerIntervals;
   readonly runAttempts: RunAttempts;
@@ -2331,7 +2339,7 @@ class SqliteStore implements Store, LeaseStore {
         const scope = `FROM runs JOIN agents ON agents.id = runs.agent_id WHERE ${where.join(" AND ")}`;
         const stale = `(${SETTLED_LIST_STATUS}) IS NULL AND ${behind.sql}`;
         const order = "ORDER BY runs.started_at DESC, runs.id DESC";
-        const columns = `${RUN_COLUMNS.split(", ").map((column) => `runs.${column}`).join(", ")}, agents.archived_at AS agent_archived_at, runs.listing, runs.list_status, runs.list_mark,
+        const columns = `${RUN_COLUMNS.split(", ").map((column) => `runs.${column}`).join(", ")}, agents.archived_at AS agent_archived_at, ${AGENT_NAME} AS agent_name, runs.listing, runs.list_status, runs.list_mark,
                   ${behind.sql} AS behind`;
         // orStale: the status's rows (runs_by_list_status) and the stale ones (each by its partial index), each read in
         // list order to the page's end, so neither part scans the history the other skips.
@@ -2344,11 +2352,11 @@ class SqliteStore implements Store, LeaseStore {
         const pageParams = parts.length > 0
           ? [...behind.params(n.params), ...params, ...(status === undefined ? [] : [status]), reach, ...STALE_CANDIDATES.flatMap(() => [...params, ...behind.params(n.params), reach]), limit + 1, offset]
           : [...behind.params(n.params), ...params, ...(going ? behind.params(n.params) : []), ...(status === undefined ? [] : [status]), limit + 1, offset];
-        type PageRow = RunRecord & { agent_archived_at: number | null; listing: string | null; list_status: string | null; list_mark: number; behind: number };
+        type PageRow = RunRecord & { agent_archived_at: number | null; agent_name: string | null; listing: string | null; list_status: string | null; list_mark: number; behind: number };
         const rows = await db.all<PageRow>(page, ...pageParams);
         return {
           rows: rows.slice(0, limit).map((row) => ({
-            row: runOf(row), agentArchivedAt: row.agent_archived_at, listStatus: row.list_status, listMark: Number(row.list_mark), behind: Boolean(Number(row.behind)),
+            row: runOf(row), agentArchivedAt: row.agent_archived_at, agentName: row.agent_name ?? "", listStatus: row.list_status, listMark: Number(row.list_mark), behind: Boolean(Number(row.behind)),
             listing: row.listing === null ? null : (JSON.parse(row.listing) as KeptListing),
           })),
           more: rows.length > limit,
@@ -2488,13 +2496,13 @@ class SqliteStore implements Store, LeaseStore {
         if (runIds.length === 0) return [];
         const n = clock();
         const behind = listingBehind(n.sql);
-        const rows = await db.all<{ id: string; agent_archived_at: number | null; listing: string | null; list_mark: number; behind: number }>(
-          `SELECT runs.id, agents.archived_at AS agent_archived_at, runs.listing, runs.list_mark, ${behind.sql} AS behind
+        const rows = await db.all<{ id: string; agent_archived_at: number | null; agent_name: string | null; listing: string | null; list_mark: number; behind: number }>(
+          `SELECT runs.id, agents.archived_at AS agent_archived_at, ${AGENT_NAME} AS agent_name, runs.listing, runs.list_mark, ${behind.sql} AS behind
              FROM runs JOIN agents ON agents.id = runs.agent_id WHERE runs.purged_at IS NULL AND runs.id IN (${runIds.map(() => "?").join(", ")})`,
           ...behind.params(n.params), ...runIds,
         );
         return rows.map((row) => ({
-          id: row.id, agentArchivedAt: row.agent_archived_at, listMark: Number(row.list_mark), behind: Boolean(Number(row.behind)),
+          id: row.id, agentArchivedAt: row.agent_archived_at, agentName: row.agent_name ?? "", listMark: Number(row.list_mark), behind: Boolean(Number(row.behind)),
           listing: row.listing === null ? null : (JSON.parse(row.listing) as KeptListing),
         }));
       },
@@ -3607,6 +3615,7 @@ class SqliteStore implements Store, LeaseStore {
 
     this.toolAdmissions = toolAdmissions(db, now);
     this.replays = replayRecords(db, now);
+    this.taskComputers = taskComputers(db, now);
     this.moveComputerLease = computerLeaseWriter(db);
     this.importAgentLeases = agentImporter(db, settingsPrefix);
     this.importKeptLeases = keeperImporter(db, settingsPrefix(KEPT_PREFIX));

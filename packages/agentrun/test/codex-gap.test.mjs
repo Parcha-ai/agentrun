@@ -51,7 +51,11 @@ function dial() {
     const header = n < 126 ? Buffer.from([0x81, 0x80 | n]) : Buffer.from([0x81, 0xfe, n >> 8, n & 0xff]);
     c.write(Buffer.concat([header, key, Buffer.from(body.map((byte, i) => byte ^ key[i & 3]))]));
   };
+  const type = (n, input) => send({ id: "words" + n, method: "turn/start", params: { threadId: "t1", clientUserMessageId: "mine-" + n, input } });
   const on = (message) => {
+    if (process.env.RETYPE && message.error && ["words0", "words1"].includes(message.id)) {
+      type(message.id === "words0" ? 1 : 2, JSON.parse(process.env.INPUTS)[0]);
+    }
     note({ got: message });
     if (message.id === "init") send({ id: "resume", method: "thread/resume", params: { threadId: "t1" } });
     if (message.id === "resume") {
@@ -74,7 +78,7 @@ function dial() {
       if (process.env.ANSWER && asked !== undefined) send({ id: asked, result: { answers: {} } });
       if (process.env.AT && message.params.message.startsWith(process.env.AT) && !log.some((event) => event.typed)) {
         note({ typed: true });
-        for (const [n, input] of JSON.parse(process.env.INPUTS).entries()) send({ id: "words" + n, method: "turn/start", params: { threadId: "t1", clientUserMessageId: "mine-" + n, input } });
+        for (const [n, input] of JSON.parse(process.env.INPUTS).entries()) type(n, input);
         if (process.env.LEAVE) setTimeout(() => process.exit(0), 300);
       }
       if (process.env.ENTER) send({ id: "enter", method: "turn/start", params: {} });
@@ -394,6 +398,41 @@ test("a refusal for now is one try and \"Not sent\", in seconds or minutes; afte
   for (const answers of [[undefined, later, later], [working, working, working]]) assert.match((await typed(...answers))[1], /^Not confirmed/);
 });
 
+const limited = (retry_after_ms) => ({ status: 429, body: { error: { code: "rate_limited", message: "Busy.", retryable: true, retry_after_ms } } });
+
+for (const refusal of [limited, busy]) {
+  for (const wait of [20_000, undefined]) {
+    const { status, body } = refusal(wait);
+    test(`a message not confirmed and typed again stays not confirmed after a ${status} ${wait ? "with" : "without"} a wait`, async () => {
+      const keys = [];
+      const request = async (client, { headers }) => {
+        keys.push(headers["idempotency-key"]);
+        if (keys.length <= 3) throw new Error("lost");
+        return { code: client.refused({ status, headers: { get: () => null } }, Buffer.from(JSON.stringify(body))) };
+      };
+      const post = messagePost({ cli: { clientOf: () => ({}), request }, target: {}, io: {}, runId: "run-7", againMs: 1 });
+      const first = await post("red", { at: ASKED_AT }, "k1");
+      assert.equal(first.unsure, true);
+      assert.match(first.words, /^Not confirmed/);
+      assert.equal(keys.length, 3);
+      const why = await post("red", { at: ASKED_AT }, "k1");
+      assert.equal(why.unsure, true);
+      assert.equal(why.words, wait ? first.words + " The server can't take it yet: wait about 20 s first." : first.words);
+      assert.deepEqual(keys, Array(wait ? 4 : 6).fill("k1"));
+    });
+  }
+}
+
+test("the terminal keeps one key through lost replies, a rate limit and acceptance", { timeout: 60_000 }, async (t) => {
+  const take = (n) => n <= 3 ? undefined : n === 4 ? limited(20_000) : TOOK;
+  const { seen, answer } = await attach(t, "waits-limited", { awayMs: 60_000, readAway: ASKS, take }, { AT: SAY_ASKS, INPUTS: JSON.stringify([words("red")]), RETYPE: "1" });
+  const keys = seen.posts.map(({ key }) => key);
+  assert.ok(keys[0]);
+  assert.deepEqual(keys, Array(5).fill(keys[0]));
+  assert.match(answer("words1").error.message, /^Not confirmed/);
+  assert.ok(answer("words2").result.turn.id);
+});
+
 test("a message not confirmed and typed again stays not confirmed when the server then says not yet with a 503", async () => {
   const answers = [];
   const request = async (client) => {
@@ -500,7 +539,7 @@ test("a run that waits for a yes: the TUI is told where, and a message typed is 
   assert.deepEqual([waits.seen.posts, waits.answer("words0").error.message], [[], `Not sent: ${say}`]);
   const left = await attach(t, "waits-left", { drop: ENDED, awayMs: 60_000, readAway: DONE }, { QUIT: "1" });
   assert.equal(left.out.code, 0);
-  assert.match(left.out.err, /run run-7 ended \(completed\).*\n {2}To continue it: agentrun runs message run-7/);
+  assert.match(left.out.err, /run run-7 ended \(completed\).*\n {2}To go on with it: agentrun codex --run run-7/);
 });
 
 const AT_CAP = /agentrun codex: run run-7 is paused at its cap\. To go on: agentrun runs raise-cap run-7 --max-cost-usd 5 --base-url \S+, then attach again\n {2}To attach again: agentrun codex --run run-7/;

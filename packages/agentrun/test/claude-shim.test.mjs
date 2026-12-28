@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { generateKeyPairSync, randomBytes, sign, X509Certificate } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest, createServer as createHttps } from "node:https";
 import { connect as tcpConnect } from "node:net";
@@ -266,6 +266,31 @@ test("display renames: each host tool to the TUI's native call and the input fie
   assert.deepEqual(result("toolu_mcp__hands__read"), [{ type: "text", text: "out" }]);
 });
 
+test("display of an edit: the run's hunks make the TUI's own edit result; without them, or for another tool, the result is as it came", () => {
+  const hunks = [{ oldStart: 3, oldLines: 2, newStart: 3, newLines: 2, lines: [" kept", "-a", "+b"] }];
+  const tools = new Map();
+  const call = (id, name, input) => shownAs({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } }, tools);
+  call("e", "mcp__hands__edit", { path: "a.ts", edits: [{ oldText: "a", newText: "b" }] });
+  call("w", "mcp__hands__write", { path: "b.md", content: "x" });
+  call("b", "mcp__hands__bash", { command: "x" });
+  call("o", "mcp__other__edit", { path: "a.ts" });
+  const content = [{ type: "text", text: "Successfully replaced 1 block(s) in a.ts." }];
+  const answer = (id, tool_use_result, is_error = false) => ({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error, content }] }, tool_use_result });
+  const sent = { content, _meta: { "agentrun/editHunks": hunks } };
+  assert.deepEqual(shownAs(answer("e", sent), tools).tool_use_result, { filePath: "a.ts", oldString: "a", newString: "b", originalFile: null, structuredPatch: hunks, userModified: false, replaceAll: false });
+  for (const unchanged of [
+    answer("e", content),
+    answer("e", sent, true),
+    answer("e", { content, _meta: { "other/key": hunks } }),
+    // Hunks the server's redaction withheld in their shape: no line of them says what it did.
+    answer("e", { content, _meta: { "agentrun/editHunks": [{ ...hunks[0], lines: ["[redacted]"] }] } }),
+    answer("w", sent),
+    answer("o", sent),
+    answer("unknown", sent),
+  ]) assert.equal(shownAs(unchanged, tools), unchanged);
+  assert.deepEqual(shownAs(answer("b", sent), tools).tool_use_result, { stdout: content[0].text, stderr: "", interrupted: false });
+});
+
 test("the stream: from_sequence_num or Last-Event-ID, then live messages as they come, with keepalives", async (t) => {
   const { call, hub } = await shimOf(t, standIn(), { keepaliveMs: 50 });
   const { status, res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=4`, undefined, { stream: true });
@@ -387,6 +412,24 @@ test("a lost connection: the shim dials again and serves only what it had not se
   await until(() => slow.sockets.length === 2);
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(await since(said), ["agentrun: the connection to the run was lost: reconnecting", "agentrun: connected to the run again"]);
+});
+
+test("a long run's line cut and back: that only its latest part is sent is said at the first history alone, and after it only for messages this terminal never had", async (t) => {
+  const hub = standIn({ history: fixture("history.jsonl").slice(-2), open: false, truncated: true });
+  const { events } = await shimOf(t, hub);
+  const reply = (n) => ({ type: "assistant", uuid: `u-late-${n}`, message: { id: `msg_late_${n}`, role: "assistant", content: [{ type: "text", text: `late ${n}` }] } });
+  const back = async (history) => {
+    hub.history = { history, open: false, truncated: true };
+    const dials = hub.sockets.length;
+    hub.drop(1006);
+    await until(() => hub.sockets.length === dials + 1);
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  await back([fixture("history.jsonl").at(-1), reply(1)]);
+  await back([reply(1), reply(2)]);
+  await back([reply(4), reply(5)]);
+  const drawn = (await events("sort_order=asc")).data.map(({ payload }) => payload.content ?? payload.uuid).filter((one) => /^(agentrun: |u-late)/.test(one));
+  assert.deepEqual(drawn, ["agentrun: only the latest part of this run's conversation is shown", "u-late-1", "u-late-2", "agentrun: more was said while this terminal was away than it can show: here is the latest part", "u-late-4", "u-late-5"]);
 });
 
 // A line that dies without a word sends no close for many minutes. The server pings; the shim leaves a socket
@@ -623,6 +666,42 @@ test("a refused turn shows the run's words (422, which the TUI prints); `/clear`
   assert.match((await post(turn("never acked"))).json.error.message, /did not answer in time/);
 });
 
+const NO_PICTURE = "agentrun: the run takes text alone from a terminal: no image or file is sent";
+const pictured = (bytes) => [{ type: "text", text: "like this" }, { type: "image", source: { type: "base64", media_type: "image/png", data: Buffer.alloc(bytes).toString("base64") } }];
+
+for (const [what, content, words] of [
+  ["a small picture", pictured(10), NO_PICTURE],
+  ["a picture over 1 MiB", pictured(1_200_000), NO_PICTURE],
+  ["a text over 1 MiB", "x".repeat(1_200_000), "agentrun: too large to send"],
+  ["a text under 1 MiB in characters and over it in bytes", "\u20ac".repeat(400_000), "agentrun: too large to send"],
+]) {
+  test(`${what}: refused here in words, and never sent`, async (t) => {
+    const { hub, post } = await shimOf(t, standIn(), { ackMs: 100 });
+    const answer = await post({ type: "user", uuid: "u-refused", message: { role: "user", content } });
+    assert.deepEqual([answer.status, answer.json.error.message, hub.got.length], [422, words, 0]);
+  });
+}
+
+test("a long text the connection takes is sent as it is", async (t) => {
+  const { hub, post } = await shimOf(t);
+  const content = "x\u20ac".repeat(9_500);
+  const answered = post({ type: "user", uuid: "u-long", message: { role: "user", content } });
+  await until(() => hub.got.length === 1);
+  assert.equal(hub.got[0].event.message.content, content);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await answered).status, 200);
+});
+
+test("a picture typed while the run is paused is refused without waking it", async (t) => {
+  const hub = standIn();
+  const { shim, post } = await shimOf(t, hub, { holdMs: 100 });
+  hub.sockets.at(-1).close(1000, "the run is paused");
+  await until(() => shim.paused);
+  const answer = await post({ type: "user", uuid: "u-asleep", message: { role: "user", content: pictured(10) } });
+  assert.deepEqual([answer.status, answer.json?.error.message], [422, NO_PICTURE]);
+  assert.deepEqual([hub.attaches, shim.paused], [1, true]);
+});
+
 // A message the run refused after it had it (a stop came before its turn), as the run's read names it.
 const WITHDRAWN = "the run was stopped before this message was taken, so it did not run: send it again";
 const refusal = (message_id, reason = WITHDRAWN) => ({ message_id, reason, refused_at: "2026-01-01T00:00:00.000Z" });
@@ -841,6 +920,49 @@ test("the launch: a throwaway config with onboarding done and its folder trusted
   assert.deepEqual([undefined, null, "", "minimal", "Low", 2].map(effortOf), Array(6).fill(undefined));
 });
 
+test("the launch keeps how the person's own Claude Code looks and types, and nothing else of its settings", async (t) => {
+  const { shim } = await shimOf(t);
+  const home = mkdtempSync(join(tmpdir(), "agentrun-claude-own-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const launched = (files, env = { HOME: home }, slug = "sea") => {
+    rmSync(home, { recursive: true, force: true });
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(home, path)), { recursive: true });
+      writeFileSync(join(home, path), typeof content === "string" ? content : JSON.stringify(content));
+    }
+    const launch = claudeLaunch(shim, { env });
+    const made = (path) => {
+      const at = join(launch.env.CLAUDE_CONFIG_DIR, path);
+      return existsSync(at) ? readFileSync(at, "utf8") : undefined;
+    };
+    const { disableDeepLinkRegistration, autoUpdates, ...settings } = JSON.parse(made("settings.json"));
+    const kept = { settings, copyOnSelect: JSON.parse(made(".claude.json")).copyOnSelect, keys: made("keybindings.json"), theme: made(`themes/${slug}.json`) };
+    launch.cleanup();
+    assert.deepEqual([disableDeepLinkRegistration, autoUpdates], ["disable", false]);
+    return kept;
+  };
+  const look = { theme: "custom:sea", editorMode: "vim", vimInsertModeRemaps: { jj: "<Esc>" }, axScreenReader: true, timeFormat: "%H:%M" };
+  const rest = { hooks: { SessionStart: [] }, statusLine: { type: "command", command: "x" }, env: { A: "1" }, model: "m", permissions: {}, tui: "default", autoUpdates: true, disableDeepLinkRegistration: "no" };
+  const files = { ".claude/settings.json": { ...look, ...rest }, ".claude.json": { copyOnSelect: false, theme: "light", oauthAccount: { emailAddress: "a@b.c" } }, ".claude/keybindings.json": '{"bindings":[]}', ".claude/themes/sea.json": '{"base":"light"}', ".claude/themes/other.json": "{}" };
+  assert.deepEqual(launched(files), { settings: look, copyOnSelect: false, keys: '{"bindings":[]}', theme: '{"base":"light"}' });
+  // Its own config folder, .claude.json in it too; a theme an older version kept there.
+  assert.deepEqual(launched({ "own/.claude.json": { theme: "light", copyOnSelect: false } }, { HOME: home, CLAUDE_CONFIG_DIR: join(home, "own") }), { settings: { theme: "light" }, copyOnSelect: false, keys: undefined, theme: undefined });
+  // None of their own, files that don't parse, and values of another type (Claude Code stops at a dialog for one): the
+  // terminal's own light or dark.
+  const none = { settings: { theme: "auto" }, copyOnSelect: undefined, keys: undefined, theme: undefined };
+  assert.deepEqual(launched({}), none);
+  assert.deepEqual(launched({ ".claude/settings.json": '{"theme":', ".claude.json": "null", ".claude/keybindings.json": "{" }), none);
+  assert.deepEqual(launched({ ".claude/settings.json": { theme: 5, editorMode: true, verbose: "yes", vimInsertModeRemaps: { jj: 5 } }, ".claude.json": { copyOnSelect: "no" } }), none);
+  for (const vimInsertModeRemaps of [5, true, "<Esc>", ["<Esc>"], null]) assert.deepEqual(launched({ ".claude/settings.json": { vimInsertModeRemaps } }), none, JSON.stringify(vimInsertModeRemaps));
+  // One remap the program doesn't support takes none of the others with it.
+  assert.deepEqual(launched({ ".claude/settings.json": { vimInsertModeRemaps: { jj: "<Esc>", jk: "<Tab>", kk: 5 } } }), { ...none, settings: { theme: "auto", vimInsertModeRemaps: { jj: "<Esc>" } } });
+  // Any file's name is a theme's, in any script, as in Claude Code.
+  const slug = "海 の.v2";
+  assert.deepEqual(launched({ ".claude/settings.json": { theme: `custom:${slug}` }, [`.claude/themes/${slug}.json`]: '{"base":"light"}' }, undefined, slug), { ...none, settings: { theme: `custom:${slug}` }, theme: '{"base":"light"}' });
+  // A theme's name is a file's in their themes folder, never a path out of it.
+  assert.deepEqual(launched({ ".claude/settings.json": { theme: "custom:../sea" }, ".claude/sea.json": "{}" }), { ...none, settings: { theme: "custom:../sea" } });
+});
+
 // The pinned TUI, unmodified, through the shim: history drawn, a typed turn sent as a `user` event, the run's live messages
 // drawn (the renamed host tool as Bash(...)), a refusal's words and `/clear`'s shown, and Esc sent as an interrupt. In
 // `unshare -rn`: no network but loopback, so nothing can leave the machine.
@@ -938,7 +1060,8 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.match(out.caps.history, /^[^\n]* \/workspace *$/m);
   assert.doesNotMatch(out.caps.history, /agentrun-claude-/);
   assert.match(out.caps.history, /● Bash\(npm test\)\s*\n\s*⎿\s+PASS 12 tests/);
-  assert.match(out.caps.history, /● Update\(\/workspace\/a\.ts\)/, "a file edit is drawn");
+  assert.match(out.caps.history, /● Update\(\/workspace\/a\.ts\)\s*\n\s*⎿\s+Added 2 lines, removed 2 lines/, "a file edit is drawn, its changes counted");
+  assert.match(out.caps.history, /\n\s*1\s+-\s*a\b[\s\S]*\n\s*1\s+\+\s*b\b[\s\S]*\n\s*3\s+-\s*c\b[\s\S]*\n\s*3\s+\+\s*d\b/, "and its lines numbered");
   assert.match(out.caps.turn, /❯ hello from the tui/);
   assert.match(out.caps.turn, /Conversation summarised\./);
   assert.equal(out.caps.turn.match(/❯ hello from the tui/g).length, 1, "the prompt once: never echoed under another uuid");
@@ -1511,7 +1634,7 @@ test("a message with a picture where the run takes words alone: refused in words
   await dialed();
   const refused = await type("typed-1", [{ type: "text", text: "like this" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } }]);
   assert.notEqual(refused.status, 200);
-  assert.match(refused.body, /your message was not sent: a picture can't go in now\. Send the words alone/);
+  assert.match(refused.body, /agentrun: the run takes text alone from a terminal: no image or file is sent/);
   assert.deepEqual(run.posts, []);
 });
 

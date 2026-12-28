@@ -45,7 +45,7 @@ import { AGENT_TOOLS, AGENT_TOOLS_WERE, Children, type HarnessSubagents } from '
 import { answerCutAgents, answeredCalls, releasedSearches, resumeDanglingCalls, danglingSearches, resumeDanglingSearches, searchKey, WEB_SEARCH } from './resume.js';
 import { JournalSessionStore, toolUseIds, type BarrierTimers } from './store.js';
 import { MCP_SERVER, SYNTHETIC_MODEL, TranscriptBuilder, type TurnEnd } from './transcript.js';
-import { NOTE, RUNNER_ID, type AttachTap } from './attach.js';
+import { EDIT_HUNKS_META, NOTE, RUNNER_ID, type AttachTap } from './attach.js';
 import { CLI_OOM_KILLED, cgroupOomKills, oomKilledCli } from './oom.js';
 import { CLAUDE_AGENT_CLI_SKILL_NAMES } from './cli-names.js';
 import { assertAgentSdkVersion, CLAUDE_VM_EXECUTABLE } from './versions.js';
@@ -368,6 +368,11 @@ export const NO_TOOLS_NOTE = 'You have no tools in this session: no shell, file,
 
 /** What follows the tools note when the session has sub-agents, for the same reason as the skills' one. */
 export const SUBAGENTS_NOTE = 'You also have Agent, SendMessage and TaskStop, for sub-agents of your own. Each has the same app tools as you.';
+
+/** What Claude Code is asked for beside its own nine sections when it summarises the conversation. Those list what the
+ *  user said, not what the user was told, so a summary may leave the answers out, and the model no longer has them. A
+ *  section of its own keeps them apart from the user's words. */
+export const SUMMARY_NOTE = 'After section 9 add one more, "10. Answers given": for each message of the user, in short, the answer the user got to it, with the names, numbers and values in it.';
 
 /** Instructions for enabled built-ins about the session workspace at `/workspace`. */
 export const DRIVE_NOTE =
@@ -752,7 +757,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             const images = (result.images ?? []).map((image) => ({ type: 'image' as const, data: image.data, mimeType: image.mimeType }));
             // The tool's structured content is not passed on: the pinned CLI replaces an MCP answer's content with
             // JSON.stringify(structuredContent), so sending both would hide the tool's text from the model.
-            return { content: [{ type: 'text' as const, text: result.text }, ...images], ...(result.isError ? { isError: true } : {}) };
+            // An edit's hunks go in `_meta`, which the CLI never shows the model and hands its readers (attach.ts).
+            return { content: [{ type: 'text' as const, text: result.text }, ...images], ...(result.isError ? { isError: true } : {}), ...(result.hunks ? { _meta: { [EDIT_HUNKS_META]: result.hunks } } : {}) };
           } catch (err) {
             // The barrier timed out (nothing ran), or the drive stopped (the bridge halted it).
             return errorResult(`${t.name} was not run: ${(err as Error)?.message ?? String(err)}`);
@@ -907,6 +913,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               ],
             },
           ],
+          // The pinned CLI adds this callback's message to its request for the summary, as "Additional Instructions".
+          PreCompact: [{ hooks: [async () => ({ systemMessage: SUMMARY_NOTE })] }],
         };
 
         // A login handed as a token: its token as the host reads it now, for this start of the CLI (a token the host

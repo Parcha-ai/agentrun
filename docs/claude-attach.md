@@ -19,6 +19,8 @@ stand-in session with the CLI's own recorded output:
   shim renames the run's tools for display only. The journal and the console keep their real names.
 - It draws the person's own prompt as they send it and drops a second copy with the same id. So a client's turn is sent
   back under the client's own id, live and in the history.
+- A message with a picture or a file, or too large for the run's connection (1 MiB), is refused in words by the shim
+  before it is sent or wakes the run; the terminal stays.
 - `!command` stays in the TUI's editor in this mode and is not sent. `@file` asks the session for suggestions and sends the text
   plain: no file of the person's machine is attached. `/model` asks the session (`list_models`, `set_model`): the list
   holds the run's model alone, and another is refused, as the run's model is set at its start. `/context` asks it too
@@ -72,7 +74,11 @@ Hub to client:
 - `{"history": [...], "open": bool, "again"?: true, "truncated"?: true, "error"?: "..."}`: once, first. `open`: a turn
   runs now and its result has not been sent. `again`: this server takes a `user` message sent a second time. The latest
   128 KB, a tool result past 4,000 characters as its size alone.
-- `{"message": <SDK message>}`: live, to every client; or a `control_response` to the one client that asked.
+- `{"message": <SDK message>}`: live, to every client; or a `control_response` to the one client that asked. The result
+  of an edit also carries its changed lines, for display alone (no model reads them), live and in the history:
+  `tool_use_result._meta["agentrun/editHunks"]`, a list of `{oldStart, oldLines, newStart, newLines, lines}`, each line
+  starting `" "`, `"-"` or `"+"`. A patch over 4,000 characters has none. The history takes that one key from the
+  transcript line's `mcpMeta`, and nothing else of it.
 - `{"ack": A}` or `{"ack": A, "error": {"message", "data"?}}`: the answer to a client's event that carried `ack`.
 
 Client to hub: `{"event": <payload as the TUI posted it>, "ack"?: A, "again"?: true}`, where the payload is a `user`
@@ -116,6 +122,10 @@ Idempotency-Key, and the terminal dials until the run's session is up. An answer
 (`question_asked_at`), and after an end the run is read once more before the message is sent: when the run has gone on
 meanwhile, nothing is sent and the terminal says so. At an approval a message is refused in words. A run
 that failed, was cancelled or expired, or that waits at its cap, closes the terminal.
+
+The terminal keeps how the person's own Claude Code looks and types (its theme, `auto` when none is set, editor mode, key
+bindings, motion and screen reader settings), and nothing else of its settings: never hooks, a status line, `env`,
+permissions, plugins, the login or the model.
 
 ## Next steps
 

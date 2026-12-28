@@ -143,6 +143,7 @@ const TABLE = {
   getRunGraph: { method: "GET", path: "/v2/runs/{run}/graph", row: "run" },
   getRunTrace: { method: "GET", path: "/v2/runs/{run}/trace", row: "run" },
   listRunRecordings: { method: "GET", path: "/v2/runs/{run}/recordings", row: "run" },
+  getRunChanges: { method: "GET", path: "/v2/runs/{run}/changes", row: "run" },
   listRunRollouts: { method: "GET", path: "/v2/runs/{run}/rollouts", row: "run" },
   // Served behind a launch hook alone, which this file's server has none of: another workspace's run is a missing one there.
   handPullRequestEvent: { apart: "run-wake-pull-request-hosted.test.mjs" },

@@ -28,7 +28,10 @@ history.splice(-1, 0, ...history.slice(-3, -1).map((recorded) => {
   message.uuid = randomUUID();
   const [block] = message.message.content;
   if (block.type === "tool_use") Object.assign(block, { id: "toolu_edit1", name: "mcp__hands__edit", input: { path: "/workspace/a.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] } }), (message.message.id = "msg_edit1");
-  else Object.assign(block, { tool_use_id: "toolu_edit1" });
+  else {
+    Object.assign(block, { tool_use_id: "toolu_edit1" });
+    message.tool_use_result = { content: block.content, _meta: { "agentrun/editHunks": [{ oldStart: 1, oldLines: 3, newStart: 1, newLines: 3, lines: ["-a", "+b", " kept", "-c", "+d"] }] } };
+  }
   return message;
 }));
 const got = [];
@@ -147,7 +150,10 @@ const { effort, ...options } = JSON.parse(optionsJson ?? "{}");
 const shim = await startClaudeShim({ runId: "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d", attach, log: (line) => log.push(line), ...options });
 let closed;
 shim.closed.then((how) => (closed = how));
-const launch = claudeLaunch(shim, { effort });
+// The person's own look is read from the row's scratch folder, never from the settings of whoever runs the tests. The TUI
+// keeps the HOME this was given, which its row checks it left as it found it.
+const launch = claudeLaunch(shim, { effort, env: { ...process.env, HOME: dir, CLAUDE_CONFIG_DIR: undefined } });
+launch.env.HOME = process.env.HOME;
 // The TUI under tmux, its env in a script: tmux would hand it the server's env, not this one.
 const script = join(dir, "tui.sh");
 const quote = (text) => `'${String(text).replace(/'/g, "'\\''")}'`;
