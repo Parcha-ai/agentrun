@@ -947,11 +947,19 @@ export class Triggers {
       return recorded.created ? { created: true, firing: firingView(recorded.firing), settled: true } : { created: false, firing: { ok: "duplicate" } };
     }
     if (recorded.created) {
-      await this.store.triggers.settle(id, key, place ? { retryAt: now + CONNECTION_GATHER_MS, reason: WAKE_GATHERS } : { retryAt: now + WAKE_SETTLE_MS });
+      await this.store.triggers.settle(id, key, place ? { retryAt: await this.gatheredAt(trigger, now), reason: WAKE_GATHERS } : { retryAt: now + WAKE_SETTLE_MS });
       if (closed) await this.store.triggers.update(id, { enabled: false, nextAt: null });
       await this.arm();
     } else if (recorded.firing.status === "ignored") return { created: false, firing: { ok: "duplicate" } };
     return { created: recorded.created, firing: firingView(recorded.firing) };
+  }
+
+  /** When an event that comes now to the wake `trigger` is told: with those its run's wakes gather already, else a minute on. */
+  private async gatheredAt(trigger: Trigger, now: number): Promise<number> {
+    const { run_id: runId } = trigger.target as { run_id: string };
+    const wakes = (await this.all(runId)).filter((t) => wakeOf(t.target) && (t.target as { run_id: string }).run_id === runId);
+    const waiting = (await Promise.all(wakes.map((t) => this.store.triggers.pending(t.id)))).flat().filter((f) => f.status === "due" && f.reason === WAKE_GATHERS && (f.retryAt ?? 0) > now);
+    return waiting.length ? Math.min(...waiting.map((f) => f.retryAt!)) : now + CONNECTION_GATHER_MS;
   }
 
   /** Conversation `key` of trigger `triggerId` as the store holds it now: its row, its run's status (an open row's) and

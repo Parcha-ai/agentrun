@@ -2,6 +2,8 @@
 // they alone began it is a quarter of an hour, and what ends that. And the wake's last day, which its run is told of once.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { CONNECTION_GATHER_LONG_MS, CONNECTION_GATHER_MS, connectionSource, gatherMs } from "../dist/wake-connection.js";
+import { wakeTarget, wakeToldWith } from "../dist/run-wakes.js";
 import { connected, inDays, setConnection } from "./connection-wake-support.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 
@@ -61,6 +63,7 @@ test("the fourth turn in a row that events alone begin waits a quarter of an hou
   assert.ok(at > one.clock.now() + 12 * MINUTE && at <= one.clock.now() + 14 * MINUTE, "it reads as waking when they are told");
   await one.restart();
   assert.equal(await one.tell({ about: "late" }), true);
+  assert.equal(Date.parse((await one.read(one.run)).wake.at), at, "one more event brings it no nearer");
   await one.pass(61_000);
   await one.quiet(3);
   await one.pass(13 * MINUTE);
@@ -84,6 +87,25 @@ test("an hour with no event brings the minute back", { timeout: 240_000 }, async
   await one.pass(62 * MINUTE);
   await one.quiet(3);
   await one.turns(1, 4);
+});
+
+test("the hour is from the last event itself, not from the message that told it, and one a timed wake told counts", async () => {
+  const at = (minute) => Date.parse("2026-12-01T12:00:00Z") + minute * MINUTE;
+  const row = { source: connectionSource({ name: "googlecalendar", event: "calendar_change" }), target: wakeTarget("run-1", { by: "run", reason: "See.", until: "2026-12-20T12:00:00Z" }) };
+  const event = (key, minute, reason = null) => ({ triggerId: "w", key, by: "connection", payload: null, nominalAt: at(minute), reason });
+  const message = (key, minute) => ({ kind: "steer", refused: null, createdAt: at(minute), body: { message_id: key, origin: { kind: "trigger", trigger_id: "w", source: "connection", owner: false } } });
+  /** How long an event at `next` gathers, after three turns: at 11:56, 11:58, and at 12:00 told at 12:15. `gone`: its wake is. */
+  const gathers = (next, more = [], gone = false) => {
+    const firings = [event("a", -4), event("b", -2), event("c", 0), ...more, event("n", next)];
+    const store = { triggers: { firings: async () => firings, firing: async (_, key) => firings.find((one) => one.key === key) }, commands: async () => [message("a", -3), message("b", -1), message("c", 15)] };
+    return gatherMs(store, "run-1", new Map(gone ? [] : [["w", row]]), at(next));
+  };
+  assert.equal(await gathers(65), CONNECTION_GATHER_MS, "65 minutes with no event, 50 since the message");
+  assert.equal(await gathers(55), CONNECTION_GATHER_LONG_MS, "55 minutes");
+  assert.equal(await gathers(65, [event("late", 14, wakeToldWith("c"))]), CONNECTION_GATHER_LONG_MS, "another came at 12:14, told with it");
+  assert.equal(await gathers(65, [event("timed", 40, wakeToldWith("timer"))]), CONNECTION_GATHER_LONG_MS, "one came at 12:40, told by a wake at its time");
+  assert.equal(await gathers(70, [], true), CONNECTION_GATHER_LONG_MS, "its wake is gone: from the message on");
+  assert.equal(await gathers(80, [], true), CONNECTION_GATHER_MS, "over an hour from the message on");
 });
 
 test("a wake that comes at its time takes the waiting events with it, counts for nothing and ends no row", { timeout: 240_000 }, async (t) => {

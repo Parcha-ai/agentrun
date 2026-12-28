@@ -24,7 +24,7 @@ export const CONNECTION_GATHER_MS = 60_000;
 export const CONNECTION_GATHER_LONG_MS = 15 * 60_000;
 export const CONNECTION_TURNS = 3;
 /** This long with no event ends such a row of turns. */
-const QUIET_MS = 60 * 60_000;
+export const CONNECTION_QUIET_MS = 60 * 60_000;
 
 /** A connection's or an event's name, and what names one thing there (a thread, an event's own id). */
 export const NAME_PATTERN = "^[a-z0-9][a-z0-9_-]{0,63}$";
@@ -100,9 +100,12 @@ export const heard = (firing: Pick<FiringRow, "by" | "payload">): boolean => fir
 
 /** How long events at connections are gathered before run `runId` is woken with them, `first` the time of the first that
  *  waits. Read from the messages the run was given, so that a restart and a new wake forget nothing: of the turns such
- *  events began, those in a row with no person's message between them and no quiet hour. A turn another wake began, or a
+ *  events began, those in a row with no person's message between them and no quiet hour: none from the last event, however
+ *  it was told, to the next that began a turn. Where the wake that heard it is gone, its message's time stands for it. A turn another wake began, or a
  *  last day, counts for nothing and ends no row. `rows`: the run's wakes, by id. */
-export async function gatherMs(store: Pick<Store, "commands" | "triggers">, runId: string, rows: ReadonlyMap<string, Pick<TriggerRow, "target">>, first: number): Promise<number> {
+export async function gatherMs(store: Pick<Store, "commands" | "triggers">, runId: string, rows: ReadonlyMap<string, Pick<TriggerRow, "source" | "target">>, first: number): Promise<number> {
+  // Every event the run's wakes heard: a firing before its wake's last day. One that was told keeps no payload.
+  const events = (await Promise.all([...rows].filter(([, row]) => connectionOf(row.source)).map(async ([id, row]) => (await store.triggers.firings(id)).map((firing) => firing.nominalAt).filter((at) => at < lastOf(wakeOf(row.target)!))))).flat();
   let next = first;
   let turns = 0;
   for (const command of (await store.commands(runId, 0)).toReversed()) {
@@ -114,7 +117,8 @@ export async function gatherMs(store: Pick<Store, "commands" | "triggers">, runI
     const row = rows.get(origin.trigger_id);
     const firing = row && typeof key === "string" ? await store.triggers.firing(origin.trigger_id, key) : undefined;
     if (firing && firing.nominalAt >= lastOf(wakeOf(row!.target)!)) continue;
-    if (next - command.createdAt > QUIET_MS) break;
+    const last = Math.max(firing ? -Infinity : command.createdAt, ...events.filter((at) => at < next));
+    if (next - last > CONNECTION_QUIET_MS) break;
     if (++turns === CONNECTION_TURNS) return CONNECTION_GATHER_LONG_MS;
     next = firing?.nominalAt ?? command.createdAt;
   }
