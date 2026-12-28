@@ -22,7 +22,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { constants as osConstants, homedir } from "node:os";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { codexGaps } from "./codex-gap.mjs";
@@ -30,7 +30,8 @@ import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
 import { PinError, cacheOf, socketIn } from "./pin.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, cancelUnattached, dial, endOf, END_READ_MS, endRead, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, probe, recordPace, REFUSED, refusedMessages, RUN_PAUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, dial, endOf, END_READ_MS, endRead, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, probe, QUIET, recordPace, REFUSED, refusedMessages, RUN_PAUSED, sayCapKept, signalled, silentMsOf, startingSignals, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
+export { QUIET, signalled, startingSignals };
 
 /** `text` with no terminal control in it: escape sequences (CSI, OSC, DCS and the rest) and every C0 and C1 control but a
  *  line break and a tab, so a run's answer printed to a terminal can't move its cursor, retitle it, or write its clipboard;
@@ -246,44 +247,6 @@ export function childSignals(child, killMs = KILL_MS) {
   signals.off = () => (process.off("SIGINT", ignore), process.off("SIGTERM", pass), process.off("SIGHUP", pass));
   return signals;
 }
-
-/** What a hung-up terminal is told: nothing (its writes would fail). */
-export const QUIET = Object.freeze({ stdout: { write: () => true }, stderr: { write: () => true } });
-
-/** While a command starts, before its TUI: a Ctrl-C, SIGTERM or SIGHUP calls `undo(signal)` (a run it started, cancelled),
- *  then each cleanup given to `also` (a folder made meanwhile), and exits as signalled says; a second signal meanwhile
- *  ends it at once. `go()`, just before the TUI is started, hands signals on to it (true), or says a stop is under way
- *  (false): then no TUI is started, and the stop ends the command (`stopping`, which never settles, is awaited). Handed
- *  on, its handlers stay, taking no signal, until `off()` once the TUI's own are in place (childSignals): a signal that
- *  met no handler between would end this process where it lands. */
-export function startingSignals(undo) {
-  const cleanups = [];
-  let stopping = false;
-  let handed = false;
-  const stop = async (signal) => {
-    if (handed) return;
-    stopping = true;
-    off();
-    try {
-      await undo(signal);
-    } finally {
-      for (const cleanup of cleanups) {
-        try {
-          cleanup();
-        } catch {
-          // Each tried; the exit is what matters.
-        }
-      }
-      process.exit(signalled(signal));
-    }
-  };
-  const off = () => ["SIGINT", "SIGTERM", "SIGHUP"].forEach((signal) => process.off(signal, stop));
-  ["SIGINT", "SIGTERM", "SIGHUP"].forEach((signal) => process.on(signal, stop));
-  return { also: (cleanup) => void cleanups.push(cleanup), go: () => !stopping && (handed = true), off, stopping: new Promise(() => {}) };
-}
-
-/** A command's exit status when a signal passed on to its TUI ended it: 128 and the signal's number, as a shell's. */
-export const signalled = (signal) => 128 + (osConstants.signals[signal] ?? 0);
 
 /** The server's close of a session for its run's end, a person's stop or cancel (serve's codex-front.ts RUN_ENDED): the
  *  TUI has nothing to attach to again, though the run may read ended only once its runner has let its sandbox go. */
@@ -551,11 +514,11 @@ export const CODEX = {
     let runId = values.run;
     // --task is a new run's first message: a run already started is sent none.
     if (values.run !== undefined && values.task !== undefined) io.stderr.write("agentrun codex: --task is not sent with --run: send it with agentrun runs message RUN_ID --content TEXT\n");
-    // The agent the start resolved.
+    // The agent the start resolved, and the cancel/signal handle for a run this command made (undefined for --run or existing).
     let agent;
-    // Whether this command made the run: a run it joined (one the server answered with as existing) is not its own.
-    let made = false;
-    if (runId === undefined) ({ runId, made, agent } = await startPaneRun({ cli, target, io, values, env, name: "codex", harness: "codex", label: "Codex", variable: "AGENTRUN_CODEX_AGENT", model: ownModel(ownConfig(env)), extra: effort ? { effort } : {} }));
+    let ownRun;
+    let starting;
+    if (runId === undefined) ({ runId, agent, ownRun, starting } = await startPaneRun({ cli, target, io, values, env, name: "codex", harness: "codex", label: "Codex", variable: "AGENTRUN_CODEX_AGENT", model: ownModel(ownConfig(env)), extra: effort ? { effort } : {} }));
     // A run this command did not start keeps the cap it has: a --max-cost-usd given is said not applied.
     const capLine = values.run !== undefined ? await sayCapKept({ cli, target, io, say: "agentrun codex", runId, cap }) : undefined;
     const base = new URL(target.base);
@@ -566,17 +529,8 @@ export const CODEX = {
     // A run this command started with a task that answered and ended before its session came up: its answer (else its
     // status) and its link, and how to go on with it. Any other end before the session is the command's failure.
     let over;
-    // A refused attach leaves no run of this command's going, billed with nobody there: one it started is cancelled while it
-    // holds no work but what this command gave it, its task's message if it had one (cancelUnattached counts its
-    // messages first). A task that says nothing (spaces, a byte-order mark) is no message: the server takes it as no input.
-    // A run named with --run is the person's own, never cancelled here.
-    // Once: a later call (a signal while a refusal's cancel is out) waits on the same cancel rather than ending first.
-    let cancelled;
-    const ownRun = made ? (said = io, why) => (cancelled ??= cancelUnattached({ cli, target, io: said, say: "agentrun codex", runId, ownMessages: values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0, ...(why ? { why } : {}) })) : undefined;
-    // Stopped while it starts (Ctrl-C, a SIGTERM, a closed terminal), before Codex: a run it started goes too.
-    let starting = ownRun ? startingSignals((signal) => ownRun(signal === "SIGHUP" ? QUIET : io, "its terminal never attached")) : undefined;
     const pace = recordPace();
-    await paneUp({ cli, target, io, runId, path, pace, name: "codex", label: "Codex session", flags: targetFlags(values), ...(ownRun ? { refused: ownRun } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
+    await paneUp({ cli, target, io, runId, path, pace, name: "codex", label: "Codex session", flags: targetFlags(values), ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
     if (over !== undefined) return await endedFirst({ cli, target, io, runId, status: over, flags: targetFlags(values) });
 
     // Not under a temp folder: Codex refuses to set its helper commands up in a CODEX_HOME there, and says so on screen.
