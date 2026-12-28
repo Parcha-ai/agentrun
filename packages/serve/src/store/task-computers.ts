@@ -173,6 +173,13 @@ export function taskComputers(db: StoreConnection, now: () => number) {
       await event(tx, id, after.revision, at, next.event);
       return next.answer(after, at);
     }, { full: true });
+  /** One write of a time, with no event. The clock is read once the row is held: a time read before a long wait for
+   *  another writer would be written as if it were now. True when it changed the row. */
+  const stamp = (id: string, write: (tx: Tx, at: number) => Promise<number>): Promise<boolean> =>
+    db.transaction(async (tx) => {
+      await tx.get(`SELECT id FROM task_computers WHERE id = ?${d.claimOneLock}`, id);
+      return (await write(tx, await clockIn(tx))) === 1;
+    });
   const holds = (row: TaskComputer, changeId: string): boolean => row.change?.id === changeId;
 
   return {
@@ -239,10 +246,8 @@ export function taskComputers(db: StoreConnection, now: () => number) {
     },
 
     /** Keeps the change's hold on the row for leaseMs from now. False once another change has it. */
-    async renew(id: string, changeId: string, leaseMs: number): Promise<boolean> {
-      const clock = storeNow(d, now);
-      const [renewed] = await db.write([{ sql: `UPDATE task_computers SET change_until = ${clock.sql} + ? WHERE id = ? AND change_id = ?`, params: [...clock.params, leaseMs, id, changeId] }]);
-      return renewed!.changes === 1;
+    renew(id: string, changeId: string, leaseMs: number): Promise<boolean> {
+      return stamp(id, (tx, at) => tx.runCounted("UPDATE task_computers SET change_until = ? WHERE id = ? AND change_id = ?", at + leaseMs, id, changeId));
     },
 
     /** Writes the vendor's id of the change's machine. False once another change has the row. */
@@ -281,9 +286,8 @@ export function taskComputers(db: StoreConnection, now: () => number) {
 
     /** Says that the agent or a visitor uses it now. */
     async seen(id: string, who: "agent" | "visitor"): Promise<void> {
-      const clock = storeNow(d, now);
       const column = who === "agent" ? "agent_seen_at" : "visitor_seen_at";
-      await db.write([{ sql: `UPDATE task_computers SET ${column} = ${d.greatest}(COALESCE(${column}, 0), ${clock.sql}) WHERE id = ?`, params: [...clock.params, id] }]);
+      await stamp(id, (tx, at) => tx.runCounted(`UPDATE task_computers SET ${column} = ${d.greatest}(COALESCE(${column}, 0), ?) WHERE id = ?`, at, id));
     },
 
     /** A runner takes the computer over for `runId`: runnerCount goes up, and what an older count asks is refused from now

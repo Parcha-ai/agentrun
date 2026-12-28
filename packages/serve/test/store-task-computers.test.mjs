@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { storeOn, T0 } from "./store-helpers.mjs";
-import { client, postgresOnly, raw, schemaOf, sqliteOnly } from "./store-target.mjs";
+import { client, onPostgres, postgresOnly, raw, schemaOf, sqliteOnly } from "./store-target.mjs";
 
 const HOUR = 3_600_000;
 const LEASE = 60_000;
@@ -202,6 +202,45 @@ test("every write says what was done, who asked and in what order", async (t) =>
   assert.deepEqual(events.map(({ revision }) => revision), [1, 2, 3, 4, 5, 6]);
   assert.deepEqual([events[1].cause, events[1].detail, events[2].detail], ["agent", "start-c1", "vendor-1"]);
   assert.equal((await a.get("c1")).revision, 6);
+});
+
+/** Asks while another writer holds computer c1's row, and lets it go 100 ms later with the clock moved on by `ms`. */
+async function heldUp(t, { file, clock }, ms, ask) {
+  const writer = await raw(file);
+  let open = true;
+  const letGo = async () => {
+    if (open) await writer.run("ROLLBACK");
+    open = false;
+  };
+  t.after(async () => {
+    await letGo();
+    await writer.close();
+  });
+  await writer.run(onPostgres ? "BEGIN" : "BEGIN IMMEDIATE");
+  if (onPostgres) await writer.get("SELECT id FROM task_computers WHERE id = ? FOR UPDATE", "c1");
+  const asked = ask();
+  await new Promise((done) => setTimeout(done, 100));
+  clock.now += ms;
+  await letGo();
+  return asked;
+}
+
+test("a renewal that waited for another writer holds the row from when it was written, not from when it was asked", async (t) => {
+  const { store, file, clock } = await storeOn(t);
+  const a = store.taskComputers;
+  await a.make(fresh(1));
+  await a.begin("c1", start("c1", { id: "one" }));
+  assert.equal(await heldUp(t, { file, clock }, 2 * LEASE, () => a.renew("c1", "one", LEASE)), true);
+  assert.equal((await a.get("c1")).change.until, T0 + 3 * LEASE);
+  assert.equal((await a.begin("c1", start("c1", { id: "two", from: ["starting"] }))).why, "busy", "the hold it was told it has is a hold");
+});
+
+test("a visitor whose sign waited for another writer was here when it was written", async (t) => {
+  const { store, file, clock } = await storeOn(t);
+  const a = store.taskComputers;
+  await a.make(fresh(1));
+  await heldUp(t, { file, clock }, LEASE, () => a.seen("c1", "visitor"));
+  assert.equal((await a.get("c1")).visitorSeenAt, T0 + LEASE);
 });
 
 /** Runs both asks so that each has got as far as it can before either ends: nothing writes an event until both wait. */
