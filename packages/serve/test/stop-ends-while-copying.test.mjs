@@ -274,16 +274,17 @@ describe("a stop while a copy is slow", { concurrency: true }, () => {
   }
 
   test("a copy that lands just after its limit: said once as not landed, the end written once by its own process, the late landing changing nothing of it", { timeout: 200_000 }, async (t) => {
+    const files = 20;
     const { promise: landed, resolve: land } = Promise.withResolvers();
-    const run = await stoppedRun(t, { where: "process", files: 20, landed, land });
-    t.diagnostic(`stop to rest ${run.tookMs} ms, ${run.puts.done} files landed`);
+    const run = await stoppedRun(t, { where: "process", files, landed, land });
     assert.equal(run.killed, false, run.lines.join("\n"));
     endedOnce(run);
     assert.equal(run.said.length, 1);
     await bookedOnce(run);
     await within(landed, "finalSync.copyLeft called to release the late writes");
     await sleep(1_500);
-    assert.equal(run.puts.done, run.puts.started, "all in-flight writes landed after the run rested");
+    t.diagnostic(`stop to rest ${run.tookMs} ms, ${run.puts.done} files landed`);
+    assert.equal(run.puts.done, files, "all files landed after the run rested");
     assert.deepEqual(await run.server.runs.get(RUN), run.row, "the ended run is as it was");
     assert.deepEqual(await run.server.computerIntervals.forRun(RUN), run.intervals, "nothing booked after the end");
   });
