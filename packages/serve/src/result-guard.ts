@@ -11,6 +11,8 @@ export type ResultGuardMode = "off" | "shadow" | "gate";
 export type ResultGuardAsk = {
   surface: "mcp" | "web"; tool: string; server?: string; arguments?: unknown; text: string;
   runId: string; agentId: string; labels?: Readonly<Record<string, string>>;
+  /** The call the text answers, for the log line. */
+  callId?: string;
 };
 export type ConnectorResultQuestion = {
   kind: "connector_result"; agent_id: string; run_id: string; labels: Readonly<Record<string, string>>;
@@ -48,10 +50,22 @@ function questionOf(ask: ResultGuardAsk, text: string): ConnectorResultQuestion 
   };
 }
 
+// Why a check has no answer, as its log line says it. Fixed words, never an error's own text.
+type NoAnswer = "stopped" | "cut" | "timeout" | "busy" | "ceiling" | "error";
+
+/** Read as the check settles, so a failure before a stop stays an error. A web read's signal ends at its deadline or at
+ *  a stop and does not say which, so it is only "cut". */
+function noAnswerOf(ask: ResultGuardAsk, caller: AbortSignal | undefined, deadline: AbortSignal): NoAnswer {
+  if (deadline.aborted) return "timeout";
+  if (!caller?.aborted) return "error";
+  if ((caller.reason as { name?: unknown } | undefined)?.name === "TimeoutError") return "timeout";
+  return ask.surface === "web" ? "cut" : "stopped";
+}
+
 // The host's refusal for a check it could not make, not for what it read.
 const unmade = (answer: ConnectorResultAnswer) => answer.verdict === "refuse" && answer.retryable === true && answer.reason_class === "check_unavailable";
 
-async function harmOf(ask: ResultGuardAsk, text: string, check: NonNullable<ResultGuardDeps["check"]>, signal: AbortSignal, deadline: number): Promise<ConnectorResultAnswer> {
+async function harmOf(ask: ResultGuardAsk, text: string, check: NonNullable<ResultGuardDeps["check"]>, signal: AbortSignal, deadline: number, unanswered: () => void): Promise<ConnectorResultAnswer> {
   const missing = { verdict: "unjudged" } as const;
   const once = async (): Promise<ConnectorResultAnswer> => {
     if (signal.aborted) return missing;
@@ -63,6 +77,7 @@ async function harmOf(ask: ResultGuardAsk, text: string, check: NonNullable<Resu
     }
   };
   const first = await once();
+  if (first === missing) unanswered();
   if (!unmade(first)) return first;
   // Asked once more in what is left of the bound. Only a verdict replaces the first answer.
   const second = await once();
@@ -80,9 +95,9 @@ function notice(ask: ResultGuardAsk, retryable = false): string {
 }
 
 // A web read has one outcome and deadline. Each host question carries just its own page window.
-async function webHarmOf(ask: ResultGuardAsk, check: NonNullable<ResultGuardDeps["check"]>, signal: AbortSignal, stop: AbortController, deadline: number): Promise<ConnectorResultAnswer> {
+async function webHarmOf(ask: ResultGuardAsk, check: NonNullable<ResultGuardDeps["check"]>, signal: AbortSignal, stop: AbortController, deadline: number, unanswered: () => void): Promise<ConnectorResultAnswer> {
   const answers = await Promise.all(guardWindows(ask.text).map(async text => {
-    const answer = await harmOf({ ...ask, text }, text, check, signal, deadline);
+    const answer = await harmOf({ ...ask, text }, text, check, signal, deadline, unanswered);
     if (answer.verdict === "refuse") stop.abort();
     return answer;
   }));
@@ -95,10 +110,17 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
   const ends = Date.now() + RESULT_CHECK_MS;
   const stop = new AbortController();
   const signal = AbortSignal.any([deadline, stop.signal, ...(deps.signal ? [deps.signal] : [])]);
+  const missed = new Set<NoAnswer>();
+  const unanswered = () => void missed.add(noAnswerOf(ask, deps.signal, deadline));
   const harmCheck = deps.check && (ask.surface === "web"
-    ? webHarmOf(ask, deps.check, signal, stop, ends)
-    : harmOf(ask, text, deps.check, signal, ends));
-  const pageCheck = deps.decider && guardParts(deps.decider, ask.tool, 200, guardWindows(text), { signal, ms: RESULT_CHECK_MS }, guardPolicy("gate")).catch(() => undefined);
+    ? webHarmOf(ask, deps.check, signal, stop, ends, unanswered)
+    : harmOf(ask, text, deps.check, signal, ends, unanswered));
+  const pageCheck = deps.decider && guardParts(deps.decider, ask.tool, 200, guardWindows(text), { signal, ms: RESULT_CHECK_MS }, guardPolicy("gate")).catch(() => undefined)
+    .then(page => {
+      if (page?.wall.error?.code === "operator_jev_ceiling") missed.add("ceiling");
+      else if (!page || page.injection === "unjudged") unanswered();
+      return page;
+    });
   const answer = await harmCheck;
   if (answer?.skipped && deps.mode !== "gate") {
     stop.abort();
@@ -130,11 +152,14 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
     const note = text.length < ask.text.length ? "\nThe rest of this result was not read." : "";
     result = { ...details, action: "deliver", text: text + note };
   }
-  record(ask, deps, result, started, answer?.skipped, page?.wall.error?.code === "operator_jev_ceiling");
+  if (answer?.skipped) missed.add("busy");
+  // A stop is named only where nothing else kept a check from its answer.
+  const why = answer?.verdict === "refuse" ? undefined : [...missed].find(word => word !== "stopped") ?? [...missed][0];
+  record(ask, deps, result, started, answer?.skipped, page?.wall.error?.code === "operator_jev_ceiling", why);
   return result;
 }
 
-function record(ask: ResultGuardAsk, deps: ResultGuardDeps, result: ResultGuardOutcome, started: number, skipped?: "busy", ceiling = false) {
+function record(ask: ResultGuardAsk, deps: ResultGuardDeps, result: ResultGuardOutcome, started: number, skipped?: "busy", ceiling = false, noAnswer?: NoAnswer) {
   try {
     const route = deps.check ? (deps.decider ? "host+direct" : "host") : deps.decider ? "direct" : "none";
     const reason = ceiling ? "operator_jev_ceiling" : skipped ?? result.harm?.reason_class ?? (route === "none" ? "none"
@@ -154,6 +179,8 @@ function record(ask: ResultGuardAsk, deps: ResultGuardDeps, result: ResultGuardO
       ...(skipped && { skipped }),
       action: deps.mode !== "gate" && result.action === "withhold" ? "would_withhold" : result.action,
       latency_ms: Date.now() - started,
+      ...(noAnswer && { no_answer: noAnswer }),
+      ...(ask.callId && /^[\w.:-]{1,128}$/.test(ask.callId) && { call: ask.callId }),
     }));
   } catch { /* A failed log cannot change delivery. */ }
 }
