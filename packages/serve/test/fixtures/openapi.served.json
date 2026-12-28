@@ -76478,7 +76478,7 @@
           "of": {
             "type": "integer",
             "minimum": 1,
-            "description": "Total questions in this wait.",
+            "description": "On a waiting row, the total questions in this wait. On a message's row (a person's, or a trigger's): the message stands after questions the agent asked as a list (`questions`, whether or not a choice is shown with them) and before the agent went on, and that round asked this many. A message sent with answers always has it.",
             "x-agentrun-serve": "choices/1"
           },
           "sandbox": {

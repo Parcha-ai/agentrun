@@ -18,6 +18,7 @@ const { sendCommand } = await import("../dist/runner/commands.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { DATA_ENV } = await import("../dist/server-fs.js");
+const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 const { askPerson } = await import("../dist/tools.js");
 const { viewOverStore } = await import("../dist/store-view.js");
 const { pendingOf, withAsks } = await import("../dist/run-view.js");
@@ -241,6 +242,8 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
     }, () => `${what}: ${JSON.stringify([last?.state, last?.summary, last?.runner, llm.seen.length])}`, 60_000);
   };
   const timeline = () => runTimeline(server, RUN, ctx);
+  /** The rows as a reader is served them. */
+  const served = () => servedTimelineRows({ serverSecrets: () => [], sealKey: Buffer.alloc(32, 7), keyEnv: () => ({}) }, server, RUN, ctx);
   const now = async () => ({ view: await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [] }), rows: await timeline() });
   /** `until`, and past its limit the error says where the run stood: each change it saw, once a second, by its second. Kinds
    *  and ids only. */
@@ -284,7 +287,7 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
       await command("stop", {});
       await until(async () => (await server.runs.get(RUN)).state === "stopped", "the run stopped", 30_000);
     },
-    reopen: () => server.runs.reopen(RUN, { kind: "steer", body: { text: WORDS, message_id: "m-1" } }), llm, look, untilSeen, command, recordOf, submitted, hung, now, timeline, usage: () => runUsageOverStore(server, RUN),
+    reopen: () => server.runs.reopen(RUN, { kind: "steer", body: { text: WORDS, message_id: "m-1" } }), llm, look, untilSeen, command, recordOf, submitted, hung, now, timeline, served, usage: () => runUsageOverStore(server, RUN),
     loseRunner: (late) => (runners[0].kill(), startOne(1, late)),
     answer: (id = "m-1", text = WORDS, more = {}) => command("steer", { text, message_id: id, ...more }),
     state: async () => (await server.runs.get(RUN)).state,
@@ -545,6 +548,23 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a question be
     assert.equal((await run.timeline()).filter((one) => one.kind === "user_message" && one.text.includes(WORDS)).length, 1, "the person sees it once");
     assert.equal(run.hung.length, 1, "the call ran once");
     bookedOnce(record);
+  });
+
+  for (const lost of [false, true]) test(`choices, answered in the person's own words with the other call still running${lost ? ", its runner lost then" : ""}: the message's row says so, and the next one's does not`, { timeout: 120_000 }, async (t) => {
+    const run = await open(t, harness, ["ask-choice", "write-1"], { lose: lost, hang: true });
+    await until(async () => run.hung.length > 0 && (await run.timeline()).some((one) => one.kind === "tool_result" && one.tool_name === "ask_person"), "the question asked, the other call running");
+    await run.answer();
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    if (lost) run.loseRunner();
+    else run.hung[0]();
+    await until(() => run.llm.seen.length >= 2, "the answer's request");
+    await run.look("answered");
+    const said = async () => (await run.served()).filter((row) => row.kind === "user_message" && row.text?.includes(WORDS));
+    const first = await said();
+    assert.ok(first.length >= 1 && first.every((row) => row.of === 1 && row.answers === undefined), JSON.stringify(first.map((row) => [row.id, row.of])));
+    await run.reopen();
+    await until(async () => (await said()).length > first.length, "the next message's row");
+    assert.deepEqual((await said()).slice(first.length).map((row) => row.of), [undefined], "nothing was asked then");
   });
 
   /** A run whose question was answered with its other call still running, its runner lost then: the next one's rows are on
