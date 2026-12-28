@@ -357,10 +357,10 @@ export class PiScreen {
 
   /** A line of the TUI's own in the chat. An error said while no history is drawn (a message the lost connection may
    *  have taken) is said again once one is: the history clears the chat. */
-  say(said, kind = "info", cut = inertPlain) {
+  say(said, kind = "info", cut = inertPlain, hold = true) {
     // Cut as a name or refusal is: the words may be the dial's (an error it threw, a phase), not this file's own.
     const text = cut(String(said));
-    if (kind === "error" && !this.synced) this.held.push(text);
+    if (kind === "error" && !this.synced && hold) this.held.push(text);
     this.chat.addChild(new T.Spacer(1));
     this.chat.addChild(new T.Text(kind === "error" ? RED(text) : kind === "warning" ? YELLOW(text) : DIM(text), 1, 0));
     this.ui.requestRender();
@@ -377,6 +377,7 @@ export class PiScreen {
   outgoing(raw, { mode, id, at } = {}) {
     const text = raw.trim();
     const { key, asked, had } = this.lost?.text === text ? this.lost : { asked: at, had: this.attached ? this.mine.get(text) ?? 0 : Infinity };
+    if (this.lost) this.held = this.held.filter((line) => line !== this.lost.said);
     this.lost = undefined;
     this.sending = text;
     return { text, raw, key, asked, had, park: mode, id, at };
@@ -389,8 +390,8 @@ export class PiScreen {
     if (this.sending === send.text) this.sending = undefined;
     if (!why) return;
     this.restore(raw);
-    this.say(why.say, "error");
-    if (why.lost) this.lost = { ...send, said: why.say };
+    this.say(why.say, "error", inertPlain, Boolean(why.lost));
+    if (why.lost) this.lost = { ...send, said: inertPlain(String(why.say)) };
     this.seen();
   }
 
@@ -763,8 +764,8 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
       if (!ws || ws.park || parked) {
         ws?.close?.(1000);
         if (ws?.restore) screen.restore(ws.restore);
-        if (ws?.say) screen.say(ws.say, ws.kind ?? "error");
-        if (ws?.lost) screen.lost = { ...asked, said: ws.say };
+        if (ws?.say) screen.say(ws.say, ws.kind ?? "error", inertPlain, Boolean(ws.lost));
+        if (ws?.lost) screen.lost = { ...asked, said: inertPlain(String(ws.say)) };
         // A read parked it while a connection came: its park stands.
         if (ws?.park || !parked) pause(ws?.park ?? "paused", ws ?? {});
         continue;
