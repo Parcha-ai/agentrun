@@ -786,6 +786,63 @@ test("an interrupt that lands after the prompt was placed and before Codex was s
   assert.match(modelSaw[0], /go[\s\S]*stopped before any work[\s\S]*and now\?/, "the follow-up's turn has the stopped prompt, then the stopped line, then the follow-up");
 });
 
+for (const ends of ['stopped', 'closed']) test(`a message that comes while the turn is stopping waits for its end: ${ends === 'stopped' ? "it is kept, and the turn that goes on has it once" : 'a session closed by then refuses it'}`, { timeout: 30_000 }, async (t) => {
+  const spec = { key: `step:while-stopping-${ends}`, label: 'stopping', system: [], tools: [], context: 'fresh' };
+  const store = memorySessionStore();
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const { writer, reached, release } = holdingWriter(await store.open(spec.key), placing('go'));
+  const { adapter: codex, provider: model } = adapter([]);
+  const a = await codex.open(spec, { store, writer, models, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => a.close());
+  await a.send('go');
+  await reached;
+  // The stopped turn cannot end while its write is held, so the message comes while it is stopping.
+  const stopping = a.interrupt();
+  const steered = a.steer('and this?', 'said-late').then(() => 'taken', (error) => error.message);
+  const closing = ends === 'closed' ? a.close() : undefined;
+  release();
+  await stopping;
+  if (closing) {
+    await closing;
+    assert.match(await steered, /the session is closed/);
+    return;
+  }
+  assert.equal(await steered, 'taken');
+  assert.equal((await a.turnEnd()).status, 'interrupted', 'the message starts nothing by itself');
+  assert.equal(a.state, 'open_turn');
+  assert.equal(model.seen.length, 0);
+  await a.recover();
+  assert.equal((await a.turnEnd()).status, 'completed');
+  await a.close();
+  const saw = seenBy(model);
+  assert.equal(saw.at(-1).split('and this?').length - 1, 1, `the model has the message, once: ${JSON.stringify(saw)}`);
+});
+
+test("a message that comes while a turn that had just ended is stopping begins nothing by itself; given again, it is the next turn, once", { timeout: 30_000 }, async (t) => {
+  const spec = { key: 'step:while-stopping-ended', label: 'stopping', system: [], tools: [], context: 'fresh' };
+  const store = memorySessionStore();
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const { writer, reached, release } = holdingWriter(await store.open(spec.key), (r) => JSON.stringify(r.data ?? {}).includes('"type":"turn"'));
+  const { adapter: codex, provider: model } = adapter([]);
+  const a = await codex.open(spec, { store, writer, models, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => a.close());
+  await a.send('go');
+  await reached;
+  const stopping = a.interrupt();
+  const steered = a.steer('and this?', 'said-late');
+  release();
+  await stopping;
+  await steered;
+  assert.equal(a.state, 'idle', 'setup: the turn had ended');
+  for (let i = 0; i < 40 && model.seen.length === 1; i += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(model.seen.length, 1, 'nothing begins after the stop');
+  await a.steer('and this?', 'said-late');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  await a.close();
+  assert.equal(model.seen.length, 2);
+  assert.equal(seenBy(model).at(-1).split('and this?').length - 1, 1);
+});
+
 test("an interrupt that lands after Codex recorded the prompt (mid-turn, in a tool call, where the rollout is mirrored): its rollout as the session keeps it holds the prompt, so the settle carries nothing and the next message's turn is its own", async () => {
   let inside;
   const reached = new Promise((resolve) => { inside = resolve; });
