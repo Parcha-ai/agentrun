@@ -16,6 +16,9 @@ import { closeOpenSessions, hostTools } from "./conformance-pi-adapter.mjs";
 import { hostToolsOf } from "./host-tools-of.mjs";
 import { until } from "./runner-support.mjs";
 
+const { openSqliteStore } = await import("../dist/store/index.js");
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
@@ -51,13 +54,25 @@ function answer(id, item, usage, cut) {
   return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
 }
 
+function waitOrAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException("aborted", "AbortError"));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException("aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+}
+
 /** A run of `calls` (one tool call an answer, then "all done") at high effort. `summaryTokens`: what a whole summary takes
  *  in output; one asked for with less is cut at what it was given. `summaryBeside`: the turn pi sends a summary beside, by
- *  its number: `tools` gets a wait that holds that turn's call until the summary is answered. Past it, the conversation
- *  comes so near the window that pi asks for a second summary while the first is on its way; `twoSummaries` makes sure of
- *  that, the first answered once the second is asked for. Returns the run, what each request was billed, and what the run
- *  booked. */
-async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside, twoSummaries, capUsd }) {
+ *  its number: `tools` gets a wait that holds that turn's call until the summary is answered. `onSummary`: called before a
+ *  summary answers (returning `"fail"` answers HTTP 400). `onTurn`: called when a non-summary turn reaches fetch. Returns
+ *  the run, what each request was billed, and what the run booked. */
+async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside, onSummary, onTurn, capUsd, during, readBooked = true }) {
   const bills = [];
   let made = 0;
   let turns = 0;
@@ -65,8 +80,16 @@ async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside,
   const fetch = async (_url, init) => {
     const body = JSON.parse(init.body);
     const summary = isSummary(body);
-    if (!summary) turns += 1;
-    else if ((summariesAsked += 1) === 1 && twoSummaries) await until(() => summariesAsked > 1, "a second summary asked for beside the first", 30_000);
+    if (!summary) {
+      turns += 1;
+      await onTurn?.(turns, init.signal);
+    } else {
+      summariesAsked += 1;
+      const action = await onSummary?.(summariesAsked, init.signal);
+      if (action === "fail") {
+        return new Response(JSON.stringify({ error: { message: "bad summary request", type: "invalid_request_error" } }), { status: 400, headers: { "content-type": "application/json" } });
+      }
+    }
     const id = `r${bills.length + 1}`;
     const sent = Math.ceil(JSON.stringify([body.instructions, body.tools, body.input]).length / 3.5);
     const output = summary ? Math.min(summaryTokens, body.max_output_tokens) : 200;
@@ -95,18 +118,21 @@ async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside,
     }),
     ...(capUsd ? { cap: specCap(capUsd) } : {}),
     runCap: { capUsd: () => capUsd, modelOf: () => ({ id: MODEL, api: "openai-responses", price: RATE, outputCeiling: 32_000 }) },
+    ...(during ? { during } : {}),
     ms: 60_000,
   });
-  const row = await ran.store.runs.get("run-1");
-  const harness = await Harness.open(ran.store.journal({ runId: "run-1", runner: "test-reader", epoch: row.epoch, until: 0, from: row.state }), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
   const booked = [];
-  try {
-    const sessions = journalSessions(harness, ctx, ran.store);
-    for (const key of await sessions.keys()) booked.push(...sessionSpendOf(await sessions.read(key)).figures.map((figure) => figure.usd));
-  } finally {
-    await harness.close(ctx);
+  if (readBooked) {
+    const row = await ran.store.runs.get("run-1");
+    const harness = await Harness.open(ran.store.journal({ runId: "run-1", runner: "test-reader", epoch: row.epoch, until: 0, from: row.state }), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
+    try {
+      const sessions = journalSessions(harness, ctx, ran.store);
+      for (const key of await sessions.keys()) booked.push(...sessionSpendOf(await sessions.read(key)).figures.map((figure) => figure.usd));
+    } finally {
+      await harness.close(ctx);
+    }
   }
-  return { row: ran.row, bills, booked, refused: ran.asked.map((ask) => ask.answer?.refuse).filter(Boolean) };
+  return { row: ran.row, bills, booked, refused: ran.asked.map((ask) => ask.answer?.refuse).filter(Boolean), summariesAsked, server: ran.server, store: ran.store };
 }
 const sum = (figures) => figures.reduce((total, usd) => total + usd, 0);
 const near = (actual, expected, what) => assert.ok(Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
@@ -132,14 +158,225 @@ test("a conversation at high effort whose summary takes 20,000 output tokens is 
   assert.equal(booked.filter((usd) => Math.abs(usd - summaries[0].usd) < 1e-9).length, 1, "the summary is booked once");
 });
 
-test("a summary still on its way when the conversation comes near its window: pi asks for a second, and each is booked once at its own price", { timeout: 90_000 }, async (t) => {
-  const { row, bills, booked } = await run(t, { ...LONG, summaryBeside: undefined, twoSummaries: true });
+test("a summary still on its way when the conversation comes near its window: pi waits for it, asks for one summary in all, carries it on the next request, and finishes", { timeout: 90_000 }, async (t) => {
+  let reads = 0;
+  let releaseSummary;
+  const held = new Promise((resolve) => (releaseSummary = resolve));
+  const tools = () => hostTools({
+    read: {
+      name: "read",
+      replaySafe: true,
+      run: async () => {
+        if ((reads += 1) === 3) setTimeout(releaseSummary, 250);
+        return tokens(20_000);
+      },
+    },
+  });
+  const { row, bills, booked } = await run(t, {
+    ...LONG,
+    summaryBeside: undefined,
+    tools,
+    onSummary: async (nth, signal) => { if (nth === 1) await waitOrAbort(held, signal); },
+  });
   const summaries = bills.filter((bill) => bill.summary);
   assert.equal(row.state, "ended", JSON.stringify(row));
-  assert.equal(summaries.length, 2);
+  assert.equal(summaries.length, 1, `one summary in all: ${summaries.length}`);
+  assert.ok(JSON.stringify(bills.at(-1).input).includes("THE-SUMMARY"), "the next request carries the summary");
   assert.equal(booked.length, bills.length, "each request is booked once");
-  for (const { usd } of summaries) assert.equal(booked.filter((one) => Math.abs(one - usd) < 1e-9).length, 1, `the summary of ${usd} is booked once`);
   near(sum(booked), sum(bills.map((bill) => bill.usd)), "what the run booked");
+});
+
+test("when the first summary fails for good while the round waits, pi makes its blocking summary and goes on", { timeout: 90_000 }, async (t) => {
+  let reads = 0;
+  let releaseSummary;
+  const held = new Promise((resolve) => (releaseSummary = resolve));
+  const tools = () => hostTools({
+    read: {
+      name: "read",
+      replaySafe: true,
+      run: async () => {
+        if ((reads += 1) === 3) setTimeout(releaseSummary, 150);
+        return tokens(20_000);
+      },
+    },
+  });
+  const { row, bills, summariesAsked } = await run(t, {
+    ...LONG,
+    summaryBeside: undefined,
+    tools,
+    onSummary: async (nth, signal) => {
+      if (nth !== 1) return;
+      await waitOrAbort(held, signal);
+      return "fail";
+    },
+  });
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  assert.equal(summariesAsked, 2, "the failed summary, then the blocking one");
+  assert.ok(JSON.stringify(bills.at(-1).input).includes("THE-SUMMARY"), "the next request carries the blocking summary");
+});
+
+test("when the waiting summary is refused at the run's spend cap, the run parks at its cap in the cap's words", { timeout: 90_000 }, async (t) => {
+  const capUsd = 0.5;
+  const { row, bills, booked, refused } = await run(t, {
+    ...LONG,
+    calls: Array.from({ length: 4 }, () => ({ name: "read", args: {} })),
+    summaryBeside: undefined,
+    summaryTokens: 20_000,
+    capUsd,
+    tools: () => hostTools({ read: { name: "read", replaySafe: true, run: async () => tokens(20_000) } }),
+    onSummary: async (nth, signal) => {
+      if (nth === 1) await waitOrAbort(new Promise((resolve) => setTimeout(resolve, 250)), signal);
+    },
+  });
+  assert.equal(row.state, "parked", JSON.stringify(row));
+  assert.match(String(refused.at(-1)), /spend_cap_reached.*Raise the cap to at least \$\d/s);
+  const summaries = bills.filter((bill) => bill.summary);
+  assert.equal(summaries.length, 1);
+  assert.ok(summaries[0].asked < 20_000, `the cap's own limit on its output: ${summaries[0].asked}`);
+  near(sum(booked), sum(bills.map((bill) => bill.usd)), "what the run booked");
+  assert.ok(sum(booked) <= capUsd, `$${sum(booked)} of $${capUsd}`);
+});
+
+test("a person's stop while the round waits for the summary ends the turn at once, and the next message is answered", { timeout: 90_000 }, async (t) => {
+  let reads = 0;
+  let roundThreeDone;
+  const reachedWait = new Promise((resolve) => (roundThreeDone = resolve));
+  const tools = () => hostTools({
+    read: {
+      name: "read",
+      replaySafe: true,
+      run: async () => {
+        if ((reads += 1) === 3) roundThreeDone();
+        return tokens(20_000);
+      },
+    },
+  });
+  const { row, bills, server } = await run(t, {
+    ...LONG,
+    summaryBeside: undefined,
+    readBooked: false,
+    tools,
+    onSummary: async (nth, signal) => { if (nth === 1) await waitOrAbort(new Promise(() => {}), signal); },
+    during: async (srv) => {
+      await reachedWait;
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      await srv.command("run-1", { kind: "stop", body: {} });
+    },
+  });
+  assert.equal(row.state, "stopped", JSON.stringify(row));
+  await server.runs.reopen("run-1", { kind: "steer", body: { text: "What now?" } });
+  const afterReopen = await until(async () => {
+    const current = await server.runs.get("run-1");
+    return current.runner === null && current.state === "ended" && current;
+  }, "the follow-up message to be answered", 30_000);
+  assert.equal(afterReopen.state, "ended", JSON.stringify(afterReopen));
+  assert.ok(JSON.stringify(bills.at(-1).input).includes("What now?"), "the next message reached the model");
+});
+
+test("the runner lost while the round waits for the summary: the next runner takes the run up and finishes with no tool call run twice", { timeout: 90_000 }, async (t) => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-summary-takeover-"));
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const storeA = await openSqliteStore({ dataDir: dir, role: "runner" });
+  const storeB = await openSqliteStore({ dataDir: dir, role: "runner" });
+  const runners = [];
+  t.after(async () => {
+    for (const runner of runners) await runner.close().catch(() => {});
+    for (const store of [storeB, storeA, server]) await store.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await server.agents.create({ id: "agent-1", name: "Takeover" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer." } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
+
+  let readCalls = 0;
+  let roundThreeDone;
+  const reachedWait = new Promise((resolve) => (roundThreeDone = resolve));
+  let releaseSummary;
+  const heldSummary = new Promise((resolve) => (releaseSummary = resolve));
+  const bills = [];
+  let made = 0;
+  let summariesAsked = 0;
+  const fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const summary = isSummary(body);
+    if (summary && (summariesAsked += 1) === 1) await waitOrAbort(heldSummary, init.signal);
+    const id = `r${bills.length + 1}`;
+    const sent = Math.ceil(JSON.stringify([body.instructions, body.tools, body.input]).length / 3.5);
+    const output = 200;
+    bills.push({ summary, input: body.input });
+    const say = (text) => ({ type: "message", role: "assistant", id: `m_${id}`, status: "completed", content: [{ type: "output_text", text, annotations: [] }] });
+    const call = summary ? undefined : LONG.calls[made];
+    if (call) made += 1;
+    const item = summary ? say("THE-SUMMARY")
+      : call ? { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name: call.name, arguments: JSON.stringify(call.args), status: "completed" }
+        : say("all done");
+    return answer(id, item, { input_tokens: sent, input_tokens_details: { cached_tokens: 0 }, output_tokens: output, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: sent + output }, false);
+  };
+  const route = await routeOf(undefined, { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1", AGENT_MODEL_GATEWAY_IDS: "bare", AGENT_MODEL: MODEL, AGENT_MODEL_PRICE: "1,10,0.1" }, "default", PI_WIRES);
+  const tools = hostTools({
+    read: {
+      name: "read",
+      replaySafe: true,
+      run: async () => {
+        if ((readCalls += 1) === 3) roundThreeDone();
+        return tokens(20_000);
+      },
+    },
+  });
+  const spec = (_claim, held) => ({
+    adapter: piAdapter({ redact: heldRedactor((text) => text), run: held, model: route.model, provider: route.provider, ...(route.like ? { like: route.like } : {}), price: priceOf, fetch }),
+    session: { key: "root", label: "root", system: ["Answer."], tools, context: "fresh", thinking: "high" },
+    input: LONG.input,
+    hooks: quiet,
+    gate: () => "allow",
+    runCap: { capUsd: () => undefined, modelOf: () => ({ id: MODEL, api: "openai-responses", price: RATE, outputCeiling: 32_000 }) },
+  });
+  const opts = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
+  const runnerA = startRunner({ store: storeA, createLoop: createAdapterLoop(spec), name: "runner-a", ...opts });
+  runners.push(runnerA);
+  await reachedWait;
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  await runnerA.close();
+  releaseSummary();
+  const runnerB = startRunner({ store: storeB, createLoop: createAdapterLoop(spec), name: "runner-b", ...opts });
+  runners.push(runnerB);
+  const final = await until(async () => {
+    const current = await server.runs.get("run-1");
+    return current.runner === null && current.state === "ended" && current;
+  }, "runner-b to finish the run", 30_000);
+  assert.equal(final.state, "ended", JSON.stringify(final));
+  assert.equal(readCalls, 3, `no tool call run twice: ${readCalls}`);
+  assert.ok(JSON.stringify(bills.at(-1).input).includes("THE-SUMMARY"), "the resumed run carries the summary");
+});
+
+test("below the context-window reserve line, the next turn is asked while the summary is still being written", { timeout: 90_000 }, async (t) => {
+  let summaryInFlight = false;
+  let turn3SawSummaryInFlight = false;
+  let releaseSummary;
+  const turn3Arrived = new Promise((resolve) => (releaseSummary = resolve));
+  const { row, bills } = await run(t, {
+    input: tokens(60_000),
+    tools: () => hostTools({ read: { name: "read", replaySafe: true, run: async () => tokens(20_000) } }),
+    calls: Array.from({ length: 2 }, () => ({ name: "read", args: {} })),
+    onSummary: async (nth, signal) => {
+      if (nth !== 1) return;
+      summaryInFlight = true;
+      try {
+        await waitOrAbort(turn3Arrived, signal);
+      } finally {
+        summaryInFlight = false;
+      }
+    },
+    onTurn: async (turn) => {
+      if (turn === 3) {
+        turn3SawSummaryInFlight = summaryInFlight;
+        releaseSummary();
+      }
+    },
+  });
+  const summaries = bills.filter((bill) => bill.summary);
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  assert.equal(summaries.length, 1, `one summary: ${summaries.length}`);
+  assert.equal(turn3SawSummaryInFlight, true, "turn 3 was asked while the background summary was still in flight");
 });
 
 for (const capUsd of [0.45, 0.5]) {
