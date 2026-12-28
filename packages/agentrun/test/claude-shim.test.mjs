@@ -941,6 +941,48 @@ test("the terminal closes while a turn waits for its run: `unsent` names it by i
   assert.deepEqual(shim.unsent, ["fix the tests"]);
 });
 
+test("a wake answered before the run is up again: a turn that waits for it is dialed for by itself until it goes in, once, and nothing says that it was refused", async (t) => {
+  const hub = standIn();
+  const attach = hub.attach;
+  const asked = [];
+  let up = true;
+  hub.attach = async ({ wake }) => {
+    asked.push(wake);
+    if (!up) throw Object.assign(new Error("no session yet"), { status: 404 });
+    return attach();
+  };
+  const { shim, post, events } = await shimOf(t, hub, { holdMs: 50, awayMs: 20, state: async () => ({}) });
+  up = false;
+  hub.sockets.at(-1).close(1000, "the run is paused");
+  await until(() => shim.paused);
+  assert.equal((await post({ type: "user", uuid: "typed-1", message: { role: "user", content: "go on" } })).status, 200);
+  await until(() => asked.length > 3);
+  assert.equal(hub.got.length, 0, "nothing went in yet");
+  up = true;
+  await until(() => hub.got.length > 0);
+  hub.send({ ack: hub.got[0].ack });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.deepEqual(hub.got.map((frame) => frame.event.uuid), ["typed-1"]);
+  assert.deepEqual([shim.paused, asked[0], ...new Set(asked.slice(1))], [false, false, true], "each dial for it asks to wake the run");
+  const said = JSON.stringify(await events());
+  assert.equal(said.match(/still waking: your message goes in as soon as it is back/g)?.length, 1, said);
+  assert.doesNotMatch(said, /no session yet/);
+  // The next turn typed doesn't wait for the pause between two dials.
+  const slow = standIn();
+  const first = slow.attach;
+  let gone = false;
+  slow.attach = async () => (gone ? Promise.reject(Object.assign(new Error("no session yet"), { status: 404 })) : first());
+  const { shim: other, post: type } = await shimOf(t, slow, { holdMs: 50, awayMs: 60_000, state: async () => ({}) });
+  gone = true;
+  slow.sockets.at(-1).close(1000, "the run is paused");
+  await until(() => other.paused);
+  assert.equal((await type({ type: "user", uuid: "typed-1", message: { role: "user", content: "one" } })).status, 200);
+  gone = false;
+  void type({ type: "user", uuid: "typed-2", message: { role: "user", content: "two" } }).catch(() => {});
+  await until(() => slow.got.length === 2);
+  assert.deepEqual(slow.got.map((frame) => frame.event.uuid), ["typed-1", "typed-2"]);
+});
+
 test("a paused run woken straight to its cap: the cap is said once however often it is dialed, a turn typed is answered with it at once, and the raise brings the session back", async (t) => {
   const hub = standIn();
   const attach = hub.attach;
