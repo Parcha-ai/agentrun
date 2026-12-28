@@ -9,7 +9,7 @@ const KINDS: readonly (readonly [string, RegExp])[] = [
   ["ping", /"PING" errored|connection unresponsive/],
   ["frame", /"frameError" received/],
   ["idle", /idle timeout/],
-  ["closed", /stream (?:half-)?closed|other side closed/],
+  ["closed", /[Ss]tream (?:half-)?closed|other side closed/],
 ];
 /** The most broken tries told one by one; those past it are only counted. */
 const BREAKS_MAX = 20;
@@ -49,27 +49,32 @@ export class SyncTally {
   broke(call: string, failed: { readonly error: unknown } | { readonly status: number }): void {
     const why = "status" in failed ? `http_${failed.status}` : codeOf(failed.error);
     this.#why.set(why, (this.#why.get(why) ?? 0) + 1);
-    if (this.#breaks.length >= BREAKS_MAX) return;
     const now = stepNow();
+    const answeredAt = this.#answeredAt;
+    // Such a status is an answer too: the store is not silent.
+    if ("status" in failed) this.#answeredAt = now;
+    if (this.#breaks.length >= BREAKS_MAX) return;
     const kind = "status" in failed ? "other" : kindOf(failed.error);
-    this.#breaks.push(`${seconds(now - this.#begunAt)}s/${seconds(now - this.#answeredAt)}s/${this.#tries.get(call) ?? 1}/${kind}`);
+    this.#breaks.push(`${seconds(now - this.#begunAt)}s/${seconds(now - answeredAt)}s/${this.#tries.get(call) ?? 1}/${kind}`);
   }
-  /** A check of a large file, of `bytes`, waited `waitMs` for its turn and for room, and ran `ms`. */
-  checked(bytes: number, waitMs: number, ms: number): void {
+  /** A check of a large file, of `bytes`, waited `waitMs` for its turn and for room, and ran `ms`: undefined where it
+   *  never started, and then only its wait is told. */
+  checked(bytes: number, waitMs: number, ms: number | undefined): void {
+    this.#checks.waitMs += waitMs;
+    if (ms === undefined) return;
     this.#checks.files += 1;
     this.#checks.bytes += bytes;
-    this.#checks.waitMs += waitMs;
     this.#checks.ms += ms;
   }
 
   /** `broke`, `broke_why` (their codes) and `broke_at` (each as seconds into the sync / seconds since a store call was
-   *  last answered / which try / its kind) where a try broke off. Where large files were checked (checks-apart.ts): `checks`, how many files or
-   *  pieces of one, `check_bytes`, `check_ms`, and `check_wait_ms`, the sum of what each waited, several at once. */
+   *  last answered / which try / its kind) where a try broke off. Where large files were to be checked (checks-apart.ts): `checks`, how many files
+   *  or pieces of one a check started on, `check_bytes`, `check_ms`, and `check_wait_ms`, the sum of what each waited, several at once. */
   fields(): StepFields {
     const { files, bytes, waitMs, ms } = this.#checks;
     return {
       ...(this.#why.size === 0 ? {} : { broke: [...this.#why.values()].reduce((sum, tries) => sum + tries, 0), broke_why: [...this.#why.keys()].join(","), broke_at: this.#breaks.join(",") }),
-      ...(files === 0 ? {} : { checks: files, check_bytes: bytes, check_ms: Math.round(ms), check_wait_ms: Math.round(waitMs) }),
+      ...(files === 0 && waitMs === 0 ? {} : { checks: files, check_bytes: bytes, check_ms: Math.round(ms), check_wait_ms: Math.round(waitMs) }),
     };
   }
 }

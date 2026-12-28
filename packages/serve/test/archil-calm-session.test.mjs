@@ -20,6 +20,7 @@ import { after, test } from "node:test";
 import { archilDisk, archilWorkspace } from "../dist/workspace/index.js";
 import { syncOf } from "../dist/workspace/synced-folder.js";
 import { stepMarks } from "../dist/step-marks.js";
+import { SyncTally } from "../dist/workspace/sync-tally.js";
 import { stepMarksOf } from "../scripts/run-steps.mjs";
 
 // The gateway's certificate is a throwaway self-signed one, made for this process alone, which trusts it as no
@@ -238,9 +239,22 @@ test("a sync whose puts were reset and landed on a later try says how many tries
   assert.equal(said.run_a.broke, "3", JSON.stringify(said));
   assert.deepEqual(said.run_a.broke_why.split(",").sort(), ["ERR_HTTP2_STREAM_ERROR", "UND_ERR_INFO"]);
   const breaks = said.run_a.broke_at.split(",").map((one) => one.split("/"));
-  assert.deepEqual(breaks.map(([, , tried, kind]) => `${tried} ${kind}`).sort(), ["1 closed", "1 other", "2 other"]);
+  assert.deepEqual(breaks.map(([, , tried, kind]) => `${tried} ${kind}`).sort(), ["1 closed", "1 closed", "2 closed"]);
   for (const [at, still] of breaks) assert.match(`${at} ${still}`, /^\d+s \d+s$/);
   assert.ok(!lines.join("\n").includes("secret"), "no call's key is in the line");
   for (const field of ["broke", "broke_why", "broke_at", "checks"]) assert.ok(!(field in said.run_b), JSON.stringify(said.run_b));
   for (const line of lines) assert.ok(!/secret|runs\/|dsk-|loopback/.test(line), `a sync line carries a path, a disk or a key: ${line}`);
+});
+
+test("a 503 is a broken-off try and an answer too: a reset after it is told as so long since that answer, not since the sync began", (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const tally = new SyncTally();
+  tally.asked("PUT a");
+  now = 30_000;
+  tally.broke("PUT a", { status: 503 });
+  tally.asked("PUT a");
+  now = 35_000;
+  tally.broke("PUT a", { error: new Error("other side closed") });
+  assert.equal(tally.fields().broke_at, "30s/30s/1/other,35s/5s/2/closed");
 });

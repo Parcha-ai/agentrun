@@ -301,3 +301,14 @@ test("a sync says how many large files were checked, their bytes, how long the c
   assert.ok(Number(fields.check_ms) > 0);
   assert.ok(Number(fields.check_wait_ms) > 0, "one at a time: the second waited for the first");
 });
+
+test("a check that never got its turn is told by its wait alone, not as a file or bytes checked", async () => {
+  const { checkApart } = await import("../dist/workspace/checks-apart.js");
+  const { SyncTally, syncTally } = await import("../dist/workspace/sync-tally.js");
+  pct = 100;
+  const tally = new SyncTally();
+  await assert.rejects(syncTally.run(tally, () => checkApart({}, {}, APART_BYTES + 1, 150, (why) => new Error(why))), /did not finish/);
+  const { checks, check_bytes, check_ms, check_wait_ms } = tally.fields();
+  assert.deepEqual([checks, check_bytes, check_ms], [0, 0, 0]);
+  assert.ok(check_wait_ms >= 140, `${check_wait_ms} ms`);
+});

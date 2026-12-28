@@ -149,8 +149,8 @@ export function checkApart(owner: object, job: object, bytes: number, ms: number
     pump();
   }).finally(() => {
     const now = performance.now();
-    const begunAt = check.begunAt ?? now;
-    syncTally.getStore()?.checked(bytes, begunAt - askedAt, now - begunAt);
+    const { begunAt } = check;
+    syncTally.getStore()?.checked(bytes, (begunAt ?? now) - askedAt, begunAt === undefined ? undefined : now - begunAt);
   });
 }
 
