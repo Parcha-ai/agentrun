@@ -7,7 +7,9 @@ import { inspect } from "node:util";
 import { visitRows } from "../rows.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { EntryLike, SideSpend, TimelineEvent, TimelineOptions } from "../timeline/index.js";
-import { CALL_ENDED_WITH_RUN, CALL_INTERRUPTED, CALL_REFUSED, CALL_RESULT_CHARS, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, MODEL_REQUEST_UNSENT, questionAsked, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
+import { CALL_ENDED_WITH_RUN, CALL_INTERRUPTED, CALL_REFUSED, CALL_RESULT_CHARS, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, MODEL_REQUEST_UNSENT, questionAsked, resultCut, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
+import { KERNEL_RECORDS } from "@parcha/agentrun-kernel/kernel";
+import { boundKey } from "@parcha/agentrun-kernel/process";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
@@ -127,6 +129,21 @@ function childShaped(entry: EntryLike, { first, last, facts, said }: Child, chil
  *  and final answer as a pi run of the same conversation. A run's own pi entries and its end-of-run turn (already model
  *  shaped) pass through unchanged, so a pi run is untouched. */
 export function piShaped(entries: readonly EntryLike[]): EntryLike[] {
+  // The bridge commits the bound in the session conversation, separately from the loop's call end.
+  // Step ids are local to a session. The visible record identifies calls across the run by call id.
+  const starts = new Map<string, string>();
+  const cuts = new Map<string, unknown>();
+  for (const entry of entries) {
+    if (entry.kind !== KERNEL_RECORDS.start && entry.kind !== KERNEL_RECORDS.end) continue;
+    const data = entry.data as { stepId?: string; name?: string; key?: string; status?: string; output?: unknown } | undefined;
+    if (!data?.stepId) continue;
+    const step = entry.conversationId + ":" + data.stepId;
+    if (entry.kind === KERNEL_RECORDS.start && data.name === "bound" && data.key) starts.set(step, data.key);
+    if (entry.kind === KERNEL_RECORDS.end && data.status === "completed") {
+      const key = starts.get(step);
+      if (key) cuts.set(key, data.output);
+    }
+  }
   const children = childrenOf(entries);
   return entries.flatMap((entry) => {
     const data = (entry.data ?? {}) as Record<string, unknown>;
@@ -164,7 +181,9 @@ export function piShaped(entries: readonly EntryLike[]): EntryLike[] {
       // outcome, never as a call that failed.
       // Any other cut off before it ended (a stop while it ran, a crash) carries its own: failed, and by no fault of its own.
       const cut = data.status === "interrupted" ? { details: { [data.withRun === true ? CALL_ENDED_WITH_RUN : CALL_INTERRUPTED]: true } } : {};
-      return { ...entry, kind: "pi.tool-result", model: [{ role: "tool", toolCallId: String(data.callId ?? ""), content, ...(failed ? { isError: true } : {}), ...refused, ...cut, ...timestamp }] };
+      const callId = String(data.callId ?? "");
+      const lengths = !callId.includes("/") && resultCut(cuts.get(boundKey(callId)));
+      return { ...entry, kind: "pi.tool-result", model: [{ role: "tool", toolCallId: callId, content, ...(lengths ? { details: { agentrunResultCut: lengths } } : {}), ...(failed ? { isError: true } : {}), ...refused, ...cut, ...timestamp }] };
     }
     return entry;
   });

@@ -29,7 +29,7 @@ import { durableWait } from "../../workflow/pi-versions.js";
 import { HOSTED_SEARCH_ALLOWANCE_TOKENS } from "../../hosted-search.js";
 import { sessionProvider, sessionRequestOutcome, type SessionLike, type SessionModelPort, tierProvider } from "../../port-models.js";
 import { type CallStatus, KINDS } from "../journal-kinds.js";
-import { CALL_REFUSED } from "../../timeline/index.js";
+import { CALL_REFUSED, resultCut } from "../../timeline/index.js";
 import { ENDS_READ, withoutEndsRead } from "../loop/background-ended.js";
 import { type ComputerCallRecord, recordingCalls } from "../../computer-calls.js";
 import { TOOL_VALUE } from "../../result.js";
@@ -1028,12 +1028,19 @@ export async function boundPiResult<R extends { readonly output?: readonly { rea
   if (!parts) return undefined;
   const whole = parts.map((part) => (part.type === "text" ? (part.text ?? "") : "")).join("");
   const max = await maxOf(contextWindow, claim);
-  const { text, truncated, charge } = await boundText(whole, max, Boolean(result.isError), claim, firstLine);
+  const { text, truncated, charge, bound } = await boundText(whole, max, Boolean(result.isError), claim, firstLine);
   claim?.turn.settle(claim.callId, charge);
   const changed = truncated ? withoutEndsRead({ ...result, output: [{ type: "text", text }, ...parts.filter((part) => part.type !== "text")] }) : undefined;
   const details = (changed ?? result).details;
-  if (charge !== text.length && (details === undefined || (details && typeof details === "object" && !Array.isArray(details)))) {
-    return { ...(changed ?? result), details: { ...details, [TURN_CHARGE]: charge } } as R;
+  if ((bound || charge !== text.length) && (details === undefined || (details && typeof details === "object" && !Array.isArray(details)))) {
+    // A host tool may already have cut its answer. Never count any of its notice as original text.
+    const first = resultCut((details as { agentrunResultCut?: unknown } | undefined)?.agentrunResultCut);
+    const cut = bound && { kept: Math.min(bound.kept, first?.kept ?? bound.kept), whole: first?.whole ?? bound.whole };
+    return { ...(changed ?? result), details: {
+      ...details,
+      ...(cut ? { agentrunResultCut: cut } : {}),
+      ...(charge !== text.length ? { [TURN_CHARGE]: charge } : {}),
+    } } as R;
   }
   return changed as R | undefined;
 }
@@ -1134,7 +1141,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
       }), letGo);
       // The answer's text within the bound for the calling agent's model (its window, when the host knows it), as the
       // tool bridge holds a bridged harness's; the host's record of the call (its tool_end) carries the same text.
-      const { text, truncated } = await boundText(answer.text, max, Boolean(answer.isError), claim, firstLineOf(tool.inputSchema, args));
+      const { text, truncated, bound } = await boundText(answer.text, max, Boolean(answer.isError), claim, firstLineOf(tool.inputSchema, args));
       // A call let go while the session stops its turn has no outcome: it gets no tool_end, so the stopped turn's end closes
       // it as interrupted, never as failed. One let go while the turn goes on (a script's deadline cut a nested call) ends
       // here, an error in the let-go words, so its record closes.
@@ -1144,7 +1151,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
       // with it: what tools_call or a script reads (piNested). A call the model made itself keeps its result as it was.
       // A nesting tool that ended at a refused nested call (a script stopped there) carries the refusal mark, as the
       // nested call's result does (refusalWords): its rows read refused, never as a call that ran and failed.
-      const details = { ...(answer.endsRead && !truncated && !api.callId.includes("/") ? { [ENDS_READ]: answer.endsRead } : {}), ...(answer.structured !== undefined && api.callId.includes("/") ? { [TOOL_VALUE]: answer.structured } : {}), ...(answer.refused && answer.isError ? { [CALL_REFUSED]: true } : {}) };
+      const details = { ...(bound && !api.callId.includes("/") ? { agentrunResultCut: resultCut(bound) } : {}), ...(answer.endsRead && !truncated && !api.callId.includes("/") ? { [ENDS_READ]: answer.endsRead } : {}), ...(answer.structured !== undefined && api.callId.includes("/") ? { [TOOL_VALUE]: answer.structured } : {}), ...(answer.refused && answer.isError ? { [CALL_REFUSED]: true } : {}) };
       return { output: [{ type: "text" as const, text }, ...images], ...(answer.isError ? { isError: true } : {}), ...(Object.keys(details).length ? { details } : {}) } as never;
     },
   });
