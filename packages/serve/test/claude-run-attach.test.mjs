@@ -79,6 +79,19 @@ test("out: a message the redactor leaves no longer JSON, or too large, goes in i
   assert.equal(claudeFrameOut({ ack: "a b" }, redact, WITHHELD_ANSWER), undefined);
 });
 
+test("out: an edit's changed lines go with a held value in one of them cut; they stay behind where one runs over more than one line, live and in a history", () => {
+  // Two lines held as one value: line by line it is not found.
+  const held = (text) => redact(text).replaceAll("left-half\nright-half", "[redacted]");
+  const edit = (...lines) => ({ type: "user", uuid: "u-1", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t-1", content: "ok" }] }, tool_use_result: { content: [{ type: "text", text: "ok" }], _meta: { "agentrun/editHunks": [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines }] } } });
+  const both = (message) => [JSON.parse(claudeFrameOut({ message }, held, WITHHELD_ANSWER)).message, ...JSON.parse(claudeFrameOut({ history: [message], open: false }, held, WITHHELD_ANSWER)).history];
+  for (const { tool_use_result: result } of both(edit(" a hold-me", "-left-half", "+right-half"))) assert.deepEqual(result._meta["agentrun/editHunks"][0].lines, [" a [redacted]", "-left-half", "+right-half"]);
+  for (const [lines, row] of [[["-a", "+b", " left-half", " right-half"], "beside the edit"], [[" left-half", "-right-half", "+b"], "in the file as it was"], [[" left-half", "-a", "+right-half"], "in the file as it is"], [[" left-half", "+b", " right-half"], "parted by the edit"]]) {
+    const out = both(edit(...lines));
+    assert.equal(out.length, 2, row);
+    for (const { message, tool_use_result: result } of out) assert.deepEqual([message.content[0].content, result], ["ok", { content: [{ type: "text", text: "ok" }] }], row);
+  }
+});
+
 /** A Claude client whose frames are cut by `ahead`: what it was sent, and the hub's side of it. */
 function screened(redact, ahead) {
   const sent = [];
