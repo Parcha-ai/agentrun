@@ -1113,7 +1113,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (t.resting) return over(t, t.resting);
         if (t.id) void rpc.request('turn/interrupt', { threadId, turnId: t.id }).catch((err) => log('codex: the turn whose script did not run could not be interrupted', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
       };
-      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), waitMs: () => barrierWaitMs(), declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
+      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), waitMs: () => barrierWaitMs(), declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls, inOrder: (work: () => void) => afterSearches(work) } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
         // The code-mode host did not run a script (Codex answered it with no script status, or the host went quiet on it):
         // Codex would end the turn completed, or wait on the host past any bound. The turn is stopped here, and fails naming
         // the host. A turn the harness already stopped (its answer's cut, a command past the deadline) is not: what Codex
@@ -1495,6 +1495,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       const untaken = new Set<string>();
       const onNotification = (n: RpcNotification) => {
         const p = n.params ?? {};
+        code.note(n);
         // The turn took the message: the model's next request holds it, and a stop from here on keeps it on the thread.
         if (n.method === 'item/completed' && p.item?.type === 'userMessage' && untaken.delete(p.item.clientId)) ctx.live({ type: 'message_taken', ids: [p.item.clientId] });
         if (n.method === 'item/started' && p.item) void beginItem(p.item, typeof p.turnId === 'string' ? p.turnId : undefined);
@@ -1948,6 +1949,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           idleStop();
           clearTimeout(t.restTimer);
           t.over = true;
+          code.wordsOver();
+          children?.wordsOver();
           await steering.stop();
         }
         // A turn that did not come to its own end takes its sub-agents with it; what they said is out before its end is.

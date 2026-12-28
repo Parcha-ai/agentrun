@@ -397,7 +397,7 @@ function threadView() {
   let script: { callId: string; input: string } | undefined;
   let open = 0;
   const rolloutListeners: ((line: string) => void)[] = [];
-  const answerListeners: ((exec?: string) => void)[] = [];
+  const answerListeners: ((exec?: string, after?: readonly string[]) => void)[] = [];
   const answeredListeners: ((callIds: readonly string[]) => void)[] = [];
   let unclear: ((answer: string) => Promise<boolean>) | undefined;
   const announce: Announce = {
@@ -411,10 +411,10 @@ function threadView() {
       announced = open > 1 ? UNWATCHED : undefined;
       for (const listener of answerListeners) listener();
     },
-    exec: (callId, input) => {
+    exec: (callId, input, after) => {
       script = { callId, input: input ?? "" };
       announced = open > 1 || announced === UNWATCHED ? UNWATCHED : callId;
-      for (const listener of answerListeners) listener(callId);
+      for (const listener of answerListeners) listener(callId, after);
     },
     failed: () => void (announced = UNWATCHED),
     end: () => void (open = Math.max(0, open - 1)),

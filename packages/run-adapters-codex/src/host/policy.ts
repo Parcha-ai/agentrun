@@ -114,7 +114,8 @@ export function withWebSearches(price: NonNullable<ModelProxyOptions["price"]>):
 /** What a session is told of its model's answers as they pass (CodexPolicyOptions.announce). */
 export interface Announce {
   response(): void;
-  exec(callId: string, input?: string): void;
+  /** `after`: the ids of the messages with words the same answer held before the script. */
+  exec(callId: string, input?: string, after?: readonly string[]): void;
   failed(): void;
   end(): void;
   /** Told, as one of Codex's own requests is shaped, the call ids of the custom tool outputs its input carries: Codex
@@ -542,6 +543,7 @@ function watchResponse(announce: NonNullable<CodexPolicyOptions["announce"]>): {
   let data: string[] = [];
   let size = 0;
   let broken = false;
+  const words: string[] = [];
   const fail = () => {
     if (broken) return;
     broken = true;
@@ -551,7 +553,7 @@ function watchResponse(announce: NonNullable<CodexPolicyOptions["announce"]>): {
     const text = data.join("\n");
     data = [];
     size = 0;
-    if (!text.includes("custom_tool_call")) return;
+    if (!text.includes("response.output_item.done")) return;
     let event: unknown;
     try {
       event = JSON.parse(text);
@@ -559,8 +561,9 @@ function watchResponse(announce: NonNullable<CodexPolicyOptions["announce"]>): {
       return;
     }
     const item = isPlain(event) && event.type === "response.output_item.done" && isPlain(event.item) ? event.item : undefined;
+    if (item?.type === "message" && typeof item.id === "string" && Array.isArray(item.content) && item.content.some((part) => isPlain(part) && typeof part.text === "string" && part.text !== "")) words.push(item.id);
     // A script held (holdScripts) is none of the model's that runs: no nested call is ever its.
-    if (item?.type === "custom_tool_call" && item.name === "exec" && typeof item.call_id === "string" && !isHeld(item.input)) announce.exec(item.call_id, typeof item.input === "string" ? item.input : "");
+    if (item?.type === "custom_tool_call" && item.name === "exec" && typeof item.call_id === "string" && !isHeld(item.input)) announce.exec(item.call_id, typeof item.input === "string" ? item.input : "", [...words]);
   };
   const endLine = () => {
     const done = line;
