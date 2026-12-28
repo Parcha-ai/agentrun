@@ -63,7 +63,12 @@ describe("the Dev tools tab", () => {
     expect([...host.querySelectorAll("section[aria-label='What stands out'] li")][0]!.textContent).toBe("The run stopped short for its budgetIts model was told to answer soon, to stay under its $0.75 cap, and it answered from what it had. 3 tool calls were refused, unrun, for its budget.");
     // A cost that is a ceiling is at most that share of the cap, never an exact one.
     const held = await open(TRACE, { run: { ...RUN, cost: { ...RUN.cost!, cap_usd: 0.75, upper_bound: true } } });
-    expect(tile(held, "Cost, estimated")?.textContent ?? tile(held, "Cost")?.textContent).toMatch(/at most 84% of its \$0\.75 cap/);
+    expect(tile(held, "Cost, estimated")?.textContent ?? tile(held, "Cost")?.textContent).toMatch(/at most 85% of its \$0\.75 cap/);
+    // The share rounds up too: under 1% is at most 1%, just under the whole at most 100%, one that fits stays.
+    for (const [usd, cap, said] of [[0.001, 0.75, "1%"], [0.7499, 0.75, "100%"], [0.0525, 0.75, "7%"]] as const) {
+      const at = await open(TRACE, { run: { ...RUN, cost: { ...RUN.cost!, usd, cap_usd: cap, upper_bound: true } } });
+      expect(at.textContent).toContain(`at most ${said} of its $0.75 cap`);
+    }
     // A run with no cap says none, and one that never came near its cap says nothing of a stop.
     const plain = await open(TRACE, { run: { ...RUN, cost: { ...RUN.cost!, cap_usd: 5 } }, view: "breakdown" });
     expect(tile(plain, "Cost, estimated")?.textContent).toMatch(/13% of its \$5\.00 cap/);
