@@ -133,7 +133,7 @@ async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside,
       await harness.close(ctx);
     }
   }
-  return { row: ran.row, bills, booked, refused: ran.asked.map((ask) => ask.answer?.refuse).filter(Boolean), summariesAsked, server: ran.server, store: ran.store };
+  return { row: ran.row, bills, booked, refused: ran.asked.map((ask) => ask.answer?.refuse).filter(Boolean), summariesAsked, requestCount: () => turns + summariesAsked, server: ran.server, store: ran.store };
 }
 const sum = (figures) => figures.reduce((total, usd) => total + usd, 0);
 const near = (actual, expected, what) => assert.ok(Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
@@ -216,10 +216,30 @@ test("when the first summary fails for good while the round waits, pi makes its 
   assert.ok(JSON.stringify(bills.at(-1).input).includes("THE-SUMMARY"), "the next request carries the blocking summary");
 });
 
+test("until reports what it saw once on timeout and keeps the original error if reporting fails", async () => {
+  const message = "not within 0 ms: ready";
+  const wait = (...args) => until(() => false, "ready", 0, ...args);
+  await assert.rejects(wait(), { message });
+  await assert.rejects(wait(() => { throw new Error("unavailable"); }), { message });
+
+  let calls = 0;
+  const report = () => {
+    calls += 1;
+    return { state: "waiting" };
+  };
+  assert.equal(await until(() => "done", "ready", 0, report), "done");
+  assert.equal(calls, 0);
+  await assert.rejects(wait(report), { message: `${message} {"state":"waiting"}` });
+  assert.equal(calls, 1);
+  await assert.rejects(wait(() => "x".repeat(1_000)), { message: `${message} "${"x".repeat(999)}` });
+});
+
 test("a person's stop while the round waits for the summary ends the turn at once, and the next message is answered", { timeout: 90_000 }, async (t) => {
   let reads = 0;
   let roundThreeDone;
   const reachedWait = new Promise((resolve) => (roundThreeDone = resolve));
+  let summaryAsked;
+  const summaryOut = new Promise((resolve) => (summaryAsked = resolve));
   const tools = () => hostTools({
     read: {
       name: "read",
@@ -230,24 +250,29 @@ test("a person's stop while the round waits for the summary ends the turn at onc
       },
     },
   });
-  const { row, bills, server } = await run(t, {
+  const { row, bills, server, requestCount } = await run(t, {
     ...LONG,
     summaryBeside: undefined,
     readBooked: false,
     tools,
-    onSummary: async (nth, signal) => { if (nth === 1) await waitOrAbort(new Promise(() => {}), signal); },
+    onSummary: async (nth, signal) => { if (nth === 1) { summaryAsked(); await waitOrAbort(new Promise(() => {}), signal); } },
     during: async (srv) => {
       await reachedWait;
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await summaryOut;
       await srv.command("run-1", { kind: "stop", body: {} });
     },
   });
   assert.equal(row.state, "stopped", JSON.stringify(row));
   await server.runs.reopen("run-1", { kind: "steer", body: { text: "What now?" } });
+  let current;
   const afterReopen = await until(async () => {
-    const current = await server.runs.get("run-1");
+    current = await server.runs.get("run-1");
     return current.runner === null && current.state === "ended" && current;
-  }, "the follow-up message to be answered", 30_000);
+  }, "the follow-up message to be answered", 30_000, () => ({
+    state: current.state,
+    runner: current.runner,
+    requests: requestCount(),
+  }));
   assert.equal(afterReopen.state, "ended", JSON.stringify(afterReopen));
   assert.ok(JSON.stringify(bills.at(-1).input).includes("What now?"), "the next message reached the model");
 });
