@@ -5434,7 +5434,7 @@ agent the tool `wake`; the run then calls it itself, on every harness:
 { "action": "set", "reason": "Look whether the export is done.", "in_s": 3600 }
 ```
 
-While it sleeps, the run reads `completed`, with `wake: {trigger_id, why, at}` beside it, and makes no model call. The
+While it sleeps, the run reads `completed`, with `wake: {trigger_id, why, at}` beside it (and `pull_requests`, those it waits for), and makes no model call. The
 console shows it as Sleeping, with why and until when, and a person can remove the wake there. Each wake is a turn of
 the run: a spend cap a person set on it holds over all of them, and pauses the run when it is reached. A run with no cap
 can wake itself too.
@@ -5457,10 +5457,16 @@ For whoever runs the server:
 - **Triggers.** A wake is a row of `GET /v2/triggers`. While the switch is on, any `message_run` trigger also opens a
   completed run again, once per firing. It never opens a run a person stopped: that firing is `skipped`. With a launch
   hook, only a run's own wake opens a completed run: any other trigger's message to it fails, as with the switch off.
-- **Pull requests** need a GitHub App connected here and a run in no workspace. A run can name any repository the App is
+- **Pull requests** need a GitHub App connected here, for a run in no workspace. A run can name any repository the App is
   installed on; it hears names and links only. An App connected before the switch was on needs Checks: read and the
   events "Pull request review" and "Check run" added on GitHub. The run hears nothing of a new conflict, of all checks
   having passed, or of a check of a fork's, so it sets a time too when it waits for one of them.
+- **Pull requests in a workspace** need a launch hook, whose host has the GitHub App. When a run sets such a wake, the
+  server asks the host whether the pull request is the run's own (kind `pull_request`); no other answer than
+  `{"claimed": true}` sets it. The host tells it by the branch: its name holds the `branch_code` that the ask carries and
+  the tool's `list` shows. The host then sends what happens to `POST /v2/runs/{run_id}/pull-request-events`, and it alone
+  judges whose review counts. It may send no failed checks, so the tool tells such a run to set a time as well and to
+  look. `GET /v2/openapi.json` has both shapes.
 - **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
   untrusted, so they never pass for a person's words.
 

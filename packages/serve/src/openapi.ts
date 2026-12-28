@@ -95,6 +95,7 @@ import { HOOK_BODY_MS } from "./push-handler.js";
 import { CATCHUP_WINDOW_S, CONVERSATION_KEPT_MS, CONVERSATIONS_KEPT, DUE_KEPT, MAX_ACTIVE_RUNS, SEEN_KEPT, FAILURES_TO_PAUSE, FIRING_STATUSES, HISTORY_KEPT, MAX_EVERY_S, RELEASE_REASONS, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS } from "./triggers.js";
 import { BODY_FIELDS, MEDIA_REQUIRED } from "./body-fields.js";
 import { DEFINITION_FIELDS, EXTERNAL_NAME, MODEL_REF, RUN_ID_AHEAD_MS } from "./validate.js";
+import { CHECKS_HANDED, HANDED_KEY_MAX } from "./wake-pull-request.js";
 import { UUIDV7 } from "./ids.js";
 import { CATEGORIES, COMPUTER_ENTRIES, GRADER_TYPES, MODEL_TIERS, NOT_GRANTED } from "./templates.js";
 import { MARKETPLACE_ENV, MARKETPLACE_LIMITS, MARKETPLACE_RETRY_MS, MARKETPLACE_TTL_MS, MARKETPLACE_URL } from "./marketplace.js";
@@ -1975,11 +1976,14 @@ const TRIGGER_RUN_KEYS = "on a server started with AGENTRUN_RUN_KEYS=1, a target
 /** idlepause/1: on Run and on RunSummary alike (idle-pause.ts). */
 const IDLE_PAUSED: Json = { type: "boolean", enum: [true], description: "`true` while the run is paused with nothing to do: no runner holds it (`claim` null), it reads `working`/`idle`, and a message wakes it (`expect_mode` `steer` is taken). Absent otherwise. A host that ends a run no runner holds must read `idle_paused` first.", "x-agentrun-serve": "idlepause/1" };
 /** runwake/1: on Run and on RunSummary alike (run-wake-view.ts). */
+const WATCHED_PULL: Json = closed({ repository: { type: "string", pattern: "^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$", description: "owner/name" }, number: { type: "integer", minimum: 1 } });
 const RUN_WAKE: Json = {
-  ...closed({
+  ...closedWith({
     trigger_id: { type: "string", description: "The wake: a trigger the run set on itself. DELETE /triggers/{trigger_id} takes it away, and the run can't set it again until a person writes to it." },
     why: { type: "string", description: "The run's own reason, cut of every secret as its other words are." },
     at: { type: ["string", "null"], format: "date-time", description: "When it comes; null for one that waits on an event." },
+  }, {
+    pull_requests: { type: "array", minItems: 1, items: WATCHED_PULL, description: "Every pull request the run's live wakes wait for, as the run named it, also while the next wake is one set for a time. Absent when it waits for none.", "x-agentrun-serve": "runwake/2" },
   }),
   description: "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
   "x-agentrun-serve": "runwake/1",
@@ -3662,6 +3666,28 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         ...errors(401, 404, 409, 412, 422, 429, 500),
       },
       "x-agentrun-serve": "cappause/1",
+    },
+  },
+  "/runs/{run_id}/pull-request-events": {
+    post: {
+      operationId: "handPullRequestEvent", tags: ["runs"], summary: "The launch hook's host hands over what happened to a pull request a run waits for",
+      description: "On a server with a launch hook, a run of a workspace that sets a wake on a pull request (its `wake` tool) has it claimed by the hook's host: the server POSTs `{\"kind\": \"pull_request\", \"event_id\", \"run_id\", \"agent_id\", \"labels\", \"workspace\", \"repository\", \"number\", \"branch_code\"}`, signed as its firings are, and waits 10 s at most. The host answers 200 `{\"claimed\": true}`, the same for the same run asking again, or `{\"unavailable\": \"<code>\"}` (`branch_name`, `not_open`, `not_ours`, `fork`, `no_access`, `taken`, `try_later`); any other answer sets no wake. `branch_code` is what the name of the pull request's branch has to hold.\n\nWhat happens to it then comes here, each event cut down to the fields below, GitHub's own; a body with any other is refused. The host judges who may wake the run: nothing here asks again. A review and failed checks are gathered for 30 seconds and told in the run's next turn, as names and links; a new commit (`synchronize`) wakes nobody and takes back the checks of an older one not told yet; `closed` is the last thing the wake brings. Taken only from a server token that names no person.",
+      parameters: [ref("parameters/RunId")],
+      requestBody: { required: true, content: { "application/json": { schema: closed({
+        key: { type: "string", minLength: 1, maxLength: HANDED_KEY_MAX, pattern: "^[!-~]+$", description: "Names the event, the same each time it is sent: a wake takes a key once." },
+        pull_request: { ...WATCHED_PULL, description: "As the run named it when it was claimed, also once the repository is renamed." },
+        event: { type: "string", enum: ["pull_request_review", "check_runs", "pull_request"], description: "`check_runs` is every failed check of one commit, together." },
+        body: closedWith({
+          action: { type: "string", enum: ["submitted", "completed", "closed", "synchronize"], description: "`submitted` for a review, `completed` for checks, `closed` or `synchronize` for the pull request." },
+          repository: closed({ full_name: { type: "string", description: "Its name now: links are taken only under it." } }),
+          pull_request: closedWith({ number: { type: "integer", minimum: 1 } }, { html_url: { type: "string" }, merged: { type: "boolean" }, head: closed({ sha: { type: "string", pattern: "^[0-9a-f]{40}$" } }) }),
+        }, {
+          review: closedWith({ state: { type: "string", description: "`approved`, `changes_requested` or `commented`." }, user: closedWith({ login: { type: "string" } }, { type: { type: "string" } }) }, { html_url: { type: "string" } }),
+          check_runs: { type: "array", minItems: 1, maxItems: CHECKS_HANDED, items: closedWith({ name: { type: "string" }, conclusion: { type: "string", enum: ["failure", "timed_out", "startup_failure", "action_required"] } }, { html_url: { type: "string" } }) },
+        }),
+      }) } } },
+      responses: { "200": json(closed({ taken: { type: "boolean", description: "True: kept for the run's wake, or kept before under this key. False: the run has no live wake for this pull request now, or the event is no news." } }), "Read; the same event need not be sent again."), ...errors(401, 403, 404, 422, 429, 500) },
+      "x-agentrun-serve": "runwake/2",
     },
   },
   "/runs/{run_id}/pause": {
@@ -7142,6 +7168,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   fields.push("Capabilities.budgets.pane_ceiling");
   // rates/1: a run's rates, inside its budgets (RUN_LIMITS, on RunCreate and Cost), and the capability that says so.
   fields.push("Capabilities.budgets.rates", "Cost.limits.rates", "RunCreate.limits.rates");
+  // runwake/2: the pull requests a sleeping run waits for, inside its next wake (RUN_WAKE).
+  fields.push("Run.wake.pull_requests", "RunSummary.wake.pull_requests");
   // email/1: the email read tools' scope, inside an agent's own tool settings (AGENT_TOOL_SETTINGS).
   fields.push(...SCOPED_TOOLS.map((name) => `DefinitionInput.tool_settings.${name}.scope`));
   // agentjev/1: an agent's own Jev off on its web tools, inside its tool settings (AGENT_TOOL_SETTINGS).

@@ -58,7 +58,7 @@ async function waiting(t, { hold, until: last, desktop } = {}) {
 
 test("a review wakes the run with names and links alone, and it sleeps on; the merge is the last it hears", { timeout: 180_000 }, async (t) => {
   const { api, store, run, wake, send, settle, told, read } = await waiting(t);
-  assert.deepEqual((await read()).wake, { trigger_id: wake.id, why: "Mend what the review asks.", at: null });
+  assert.deepEqual((await read()).wake, { trigger_id: wake.id, why: "Mend what the review asks.", at: null, pull_requests: [{ repository: REPO, number: PULL }] });
   assert.equal(wake.source.webhook_secret ?? wake.hook_secret, undefined);
   const payload = review();
   assert.equal((await send("pull_request_review", payload)).firings.length, 1);
@@ -190,7 +190,7 @@ test("a run whose wake is past its last time no longer reads as one that will wa
     const lists = await Promise.all(["/runs", "/agents/mender/runs"].map(async (path) => (await api("GET", path)).body.runs.find((one) => one.run_id === run)));
     return [(await api("GET", `/runs/${run}`)).body, ...lists].map((one) => [one.status, one.wake]);
   };
-  const waits = ["completed", { trigger_id: wake.id, why: "Mend what the review asks.", at: null }];
+  const waits = ["completed", { trigger_id: wake.id, why: "Mend what the review asks.", at: null, pull_requests: [{ repository: REPO, number: PULL }] }];
   assert.deepEqual(await reads(60_000), [waits, waits, waits]);
   const over = ["completed", undefined];
   assert.deepEqual(await reads(-1_000), [over, over, over]);

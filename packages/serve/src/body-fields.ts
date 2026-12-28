@@ -94,6 +94,7 @@ export const BODY_FIELDS = {
   saveSlack: ["url", "events"],
   createTrigger: TRIGGER_FIELDS,
   updateTrigger: TRIGGER_FIELDS,
+  handPullRequestEvent: ["key", "pull_request", "event", "body"],
   releaseTriggerFiring: ["error", "reason"],
   // Stream's secret, given to a trigger whose sender makes it (server.ts setTriggerSecret).
   setTriggerSecret: ["secret"],
