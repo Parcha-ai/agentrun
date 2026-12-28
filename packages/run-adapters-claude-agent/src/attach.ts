@@ -9,7 +9,8 @@
 //   blocks, tool results, and each turn's result. Never a stream event (a TUI draws a block only once it ends, as it
 //   does with a local loop) and never a system message (it names the runner's folders and config).
 // - A client's `user` event is the run's next message, through the host's door (the console's own way in), under the
-//   client's id. Its `interrupt` is the host's stop of the run's turn. Every other control request is refused in words.
+//   client's id. Its `interrupt` is the host's stop of the run's turn. `get_context_usage` and `list_models` are answered
+//   (the context by the run's program, the run's one model). Every other control request is refused in words.
 // The host applies the run's redactor to every frame it sends a client: the CLI's messages come as it wrote them, and
 // only the host holds the run's secrets. The frames are the ones docs/claude-attach.md lists.
 import { randomUUID } from 'node:crypto';
@@ -52,6 +53,8 @@ export interface AttachTap {
   turnEnded(): void;
   /** Words of the harness's own for the person (a summary that failed): every client is sent them as a notice. */
   said(words: string): void;
+  /** What the run's program says fills the context, or the last it said: a client's `get_context_usage`. */
+  context?: (() => Promise<unknown>) | undefined;
 }
 
 /** A client's ack or request id. A turn's id is kept only as a UUID (as a TUI makes one), so the user message comes back
@@ -75,6 +78,7 @@ const SHOWN = new Set(['user', 'assistant', 'result']);
 
 export const STOP_TASK_REFUSED = 'agentrun: ask the agent to stop it';
 export const NOT_OFFERED = 'agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc';
+const MODEL_KEPT = 'agentrun: this run keeps the model it was started with. For another one, start another run';
 export const TEXT_ONLY = 'agentrun: the run takes text alone from a terminal: no image or file is sent';
 export const COMPACT_REFUSED = 'agentrun: the run shortens its conversation by itself when it gets long, so /compact does nothing here. Nothing was sent';
 export const MCP_REFUSED = "agentrun: the run's tools are set on its agent, so /mcp does nothing here. Nothing was sent";
@@ -89,6 +93,8 @@ export interface AttachSource {
   /** The session already holds a submission, or a transcript line, with this id: a client's repeated id is replaced, so
    *  no turn is sent under an id another client already has for another message. */
   used(id: string): boolean;
+  /** The run's model, the one entry of a client's model list. */
+  model?: string;
   log?: (message: string, fields?: Record<string, unknown>) => void;
 }
 
@@ -228,6 +234,7 @@ const said = (error: unknown): string => {
 };
 
 export class ClaudeAttachHub implements AttachTap {
+  context?: (() => Promise<unknown>) | undefined;
   /** Clients sent their history, to whom each live message goes. */
   private readonly live = new Set<AttachClient>();
   /** Clients whose history is being read: the frames for them meanwhile are kept, and sent after it, a message only if the
@@ -469,8 +476,17 @@ export class ClaudeAttachHub implements AttachTap {
     if (event.type === 'control_request') {
       const requestId = event.request_id;
       if (typeof requestId !== 'string' || !CLIENT_ID.test(requestId)) return false;
-      const subtype = (event.request as { subtype?: unknown } | undefined)?.subtype;
-      const reply = (error?: string) => this.reply(client, { message: { type: 'control_response', response: error === undefined ? { subtype: 'success', request_id: requestId } : { subtype: 'error', request_id: requestId, error } } });
+      const request = event.request as { subtype?: unknown; detail?: unknown } | undefined;
+      const subtype = request?.subtype;
+      const reply = (error?: string, response?: unknown) => this.reply(client, { message: { type: 'control_response', response: error === undefined ? { subtype: 'success', request_id: requestId, ...(response === undefined ? {} : { response }) } : { subtype: 'error', request_id: requestId, error } } });
+      // With a `detail` it is `/memory`'s: refused, as the program's list names no memory file (the run reads CLAUDE.md itself).
+      if (subtype === 'get_context_usage' && request?.detail === undefined && this.context) {
+        // Not waited for: the client's next request (a stop) goes at once.
+        void this.context().then((usage) => (reply(undefined, usage), done()), () => (reply(NOT_OFFERED), done()));
+        return false;
+      }
+      if (subtype === 'list_models' && this.source.model) return (reply(undefined, { models: [{ value: this.source.model, displayName: this.source.model, description: "The run's model. For another one, start another run" }] }), done(), false);
+      if (subtype === 'set_model') return (reply(MODEL_KEPT), done(), false);
       if (subtype === 'stop_task') return (reply(STOP_TASK_REFUSED), done(), false);
       if (subtype !== 'interrupt') return (reply(NOT_OFFERED), done(), false);
       try {

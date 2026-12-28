@@ -170,16 +170,77 @@ test('Esc is the door\'s interrupt; every other control request is refused to it
   hub.join(other, door());
   await tick();
   attached.receive({ event: { type: 'control_request', request_id: 'r1', request: { subtype: 'interrupt' } } });
-  for (const [id, subtype] of [['r2', 'set_model'], ['r3', 'list_models'], ['r4', 'file_suggestions'], ['r5', 'mcp_status']]) attached.receive({ event: { type: 'control_request', request_id: id, request: { subtype, model: 'sonnet', query: 'no' } } });
+  for (const [id, subtype] of [['r4', 'file_suggestions'], ['r5', 'mcp_status']]) attached.receive({ event: { type: 'control_request', request_id: id, request: { subtype, model: 'sonnet', query: 'no' } } });
   attached.receive({ event: { type: 'control_response', response: { subtype: 'success', request_id: 'x' } } });
   await tick();
   assert.deepEqual(open.calls, [['interrupt']]);
   const answers = one.frames.slice(1).map((f) => f.message.response).sort((x, y) => x.request_id.localeCompare(y.request_id));
   assert.deepEqual(answers, [
     { subtype: 'success', request_id: 'r1' },
-    ...['r2', 'r3', 'r4', 'r5'].map((id) => ({ subtype: 'error', request_id: id, error: CLAUDE_ATTACH_NOT_OFFERED })),
+    ...['r4', 'r5'].map((id) => ({ subtype: 'error', request_id: id, error: CLAUDE_ATTACH_NOT_OFFERED })),
   ]);
   assert.equal(other.frames.length, 1, 'the other client hears none of it');
+});
+
+const asks = (attached, id, request) => attached.receive({ event: { type: 'control_request', request_id: id, request } });
+const responses = (one) => one.frames.slice(1).map((f) => f.message.response);
+const refused = (id) => ({ subtype: 'error', request_id: id, error: CLAUDE_ATTACH_NOT_OFFERED });
+
+test('get_context_usage is answered with what the run\'s program says, to its client alone; with a detail, with no program to ask, or when the count fails, it is refused', async () => {
+  const hub = hubOn();
+  const [one, other] = [client(), client()];
+  const attached = hub.join(one, door());
+  hub.join(other, door());
+  await tick();
+  asks(attached, 'none', { subtype: 'get_context_usage' });
+  let asked = 0;
+  hub.context = async () => (asked++, { totalTokens: 7 });
+  asks(attached, 'r1', { subtype: 'get_context_usage' });
+  asks(attached, 'memory', { subtype: 'get_context_usage', detail: 'full' });
+  await tick();
+  hub.context = async () => {
+    throw new Error('no such method');
+  };
+  asks(attached, 'fails', { subtype: 'get_context_usage' });
+  await tick();
+  assert.equal(asked, 1);
+  assert.deepEqual(responses(one).sort((x, y) => x.request_id.localeCompare(y.request_id)), [
+    refused('fails'),
+    refused('memory'),
+    refused('none'),
+    { subtype: 'success', request_id: 'r1', response: { totalTokens: 7 } },
+  ]);
+  assert.equal(other.frames.length, 1, 'the other client hears none of it');
+});
+
+test('a stop sent after a context question that is never answered still reaches the door', async () => {
+  const hub = hubOn();
+  let asked = false;
+  hub.context = () => ((asked = true), new Promise(() => {}));
+  const open = door();
+  const attached = hub.join(client(), open);
+  await tick();
+  asks(attached, 'r1', { subtype: 'get_context_usage' });
+  asks(attached, 'esc', { subtype: 'interrupt' });
+  await tick();
+  assert.equal(asked, true, 'the question went to the program');
+  assert.deepEqual(open.calls, [['interrupt']]);
+});
+
+test('list_models names the run\'s model alone, and set_model is refused in words', async () => {
+  const hub = hubOn({ model: 'claude-haiku-4-5' });
+  const one = client();
+  const open = door();
+  const attached = hub.join(one, open);
+  await tick();
+  asks(attached, 'r1', { subtype: 'list_models' });
+  asks(attached, 'r2', { subtype: 'set_model', model: 'sonnet' });
+  await tick();
+  assert.deepEqual(responses(one), [
+    { subtype: 'success', request_id: 'r1', response: { models: [{ value: 'claude-haiku-4-5', displayName: 'claude-haiku-4-5', description: "The run's model. For another one, start another run" }] } },
+    { subtype: 'error', request_id: 'r2', error: 'agentrun: this run keeps the model it was started with. For another one, start another run' },
+  ]);
+  assert.deepEqual(open.calls, []);
 });
 
 test('a history that cannot be read is said, never shown as an empty conversation; a long one sends its latest messages whole', async () => {
