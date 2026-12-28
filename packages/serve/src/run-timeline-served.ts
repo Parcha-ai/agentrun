@@ -180,7 +180,7 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
     if (cut === "unreadable") return undefined;
     const { values } = cut;
     // Each text cut once per held value set (callCutsOnce): a reader that follows the run cuts only what an earlier read had not.
-    const { redact, holds, held, calls: wholeCalls } = callCutsOnce(store, runId, cut, since);
+    const { redact, holds, webHolds, held, calls: wholeCalls } = callCutsOnce(store, runId, cut, since);
     return { values, redact, ...(await outsideSnapshot(store, (snapshot) => timelineReadsAhead(snapshot, runId, context, !!bookings), async (snapshot) => {
       // The rows a person reads: each call that waited for approval in order (held, your approval, what came of it), its
       // arguments and the person's notes through the cut (run-view.ts withApprovalRows), as main's served Timeline read them.
@@ -206,7 +206,7 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
       // A call's arguments, or a web call's output, split across two strings are withheld whole in every read, with calls
       // or without (TimelineOptions.holds).
       const costWords = deps.costWords !== false;
-      const options = { redact, holds, held, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), ...(calls ? { calls: wholeCalls } : {}) };
+      const options = { redact, holds, webHolds, held, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), ...(calls ? { calls: wholeCalls } : {}) };
       const timeline = await wholeAnswers(snapshot, runId, context, await runTimeline(snapshot, runId, context, options), options, wholeAnswerFor(values), since);
       // A run whose booked spend passed its cap says so, by how much, after its usage row (run-view.ts withOverCap, as main's
       // served Timeline did): at the cap as it stands (a raise taken counts, capNowOf).
