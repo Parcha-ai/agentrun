@@ -1006,7 +1006,7 @@ const ANOTHER = "agentrun: another message was sent under this id, or by another
 
 async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean): Promise<void> {
   // The server's own modules, loaded where this runs (the runner), never in a run's own process.
-  const [{ MAX_MESSAGE }, { message }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { furtherCut, messageCheckOf, messageRefusal, refuseUnlessAllowed, UNCHECKED_TEXT }, { ApiError }, { cutHanded }, { messageScope }, { IDEMPOTENCY_TTL_S }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js"), import("../errors.js"), import("../handed-values.js"), import("../store/mutation-receipt.js"), import("../validate.js")]);
+  const [{ MAX_MESSAGE }, { message }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { furtherCut, messageCheckOf, messageRefusal, refuseUnlessAllowed, UNCHECKED_TEXT }, { ApiError }, { cutHanded }, { messageScope, AlreadyCommitted }, { IDEMPOTENCY_TTL_S }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js"), import("../errors.js"), import("../handed-values.js"), import("../store/mutation-receipt.js"), import("../validate.js")]);
   if (typeof text !== "string" || !/\S/.test(text)) throw new Error("agentrun: a turn needs some text");
   if (text.length > MAX_MESSAGE) throw new Error(`agentrun: a message is at most ${MAX_MESSAGE} characters`);
   if (typeof id !== "string" || !CLIENT_ID.test(id)) throw new Error("agentrun: a turn's id is not a client's");
@@ -1056,7 +1056,12 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
     if (hostSent !== undefined && !furtherCut(written, hostSent)) enveloped(messageRefusal(UNCHECKED_TEXT));
     // `anyMode`: the client names no mode. `steerOnly`, a second sending's: its write never opens a run that has ended. A
     // first sending under an id that has a receipt is written as any is, with none of its own.
-    return message(store, now, written, { requestId: id, env, anyMode: true, steerOnly: again, ...(first ? {} : { receipt: (_mode, messageId) => ({ ...slot, answer: { status: 202, body: { messageId } } }) }) });
+    const write = (keyed: boolean) => message(store, now, written, { requestId: id, env, anyMode: true, steerOnly: again, ...(keyed ? { receipt: (_mode, messageId) => ({ ...slot, answer: { status: 202, body: { messageId } } }) } : {}) });
+    // Two first sendings under one id at once are two messages: the one the receipt refuses is written with none.
+    return write(!first).catch((error: unknown) => {
+      if (!again && error instanceof AlreadyCommitted) return write(false);
+      throw error;
+    });
   }).catch(async (error: unknown) => {
     if (!again) throw error;
     // The first sending may have been written meanwhile. A refusal keeps its code, so "not yet" is told from "no".

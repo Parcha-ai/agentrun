@@ -472,7 +472,8 @@ async function terminals(t, { wrap = (store) => store } = {}) {
   };
   const written = async () => (await store.commands("run-again", 0)).filter((row) => row.kind === "steer").map((row) => [row.body.message_id, row.body.text]);
   const state = async () => (await store.runs.get("run-again")).state;
-  return { store, claim, dial, written, state };
+  const submit = (words, id) => attachMessage(door, key, "run-again", words, id, async () => {});
+  return { store, claim, dial, submit, written, state };
 }
 
 /** `store` with `name` done by `instead(its own)`. */
@@ -527,10 +528,12 @@ test("a message sent as the connection closes is sent once more after it is back
 
 test("a message sent as the connection closes is sent once more after it is back (4)", async (t) => {
   // Both read that nothing was written before either writes.
-  let asked = 0;
+  let asked;
   let both;
-  const read = new Promise((resolve) => (both = resolve));
-  const { dial, written } = await terminals(t, { wrap: (store) => stepped(store, "mutationReceipt", (receipt) => async (slot) => {
+  let read;
+  const hold = () => ((asked = 0), (read = new Promise((resolve) => (both = resolve))));
+  hold();
+  const { dial, submit, written } = await terminals(t, { wrap: (store) => stepped(store, "mutationReceipt", (receipt) => async (slot) => {
     const found = await receipt(slot);
     if (asked < 2 && (asked += 1) === 2) both();
     await read;
@@ -541,6 +544,11 @@ test("a message sent as the connection closes is sent once more after it is back
   const answers = await Promise.all([one.say(id, "at once", true), two.say(id, "at once", true)]);
   assert.deepEqual(answers.map((answer) => answer.error), [undefined, undefined]);
   assert.deepEqual(await written(), [[id, "at once"]]);
+  // Without the mark, two at once under one id are two messages.
+  hold();
+  const other = randomUUID();
+  await Promise.all([submit("one", other), submit("two", other)]);
+  assert.deepEqual((await written()).slice(1).sort((a, b) => a[1].localeCompare(b[1])), [[other, "one"], [other, "two"]]);
 });
 
 // The whole path on the pinned Claude Code CLI (the Agent SDK's, a dev dependency here), against a fake Anthropic
