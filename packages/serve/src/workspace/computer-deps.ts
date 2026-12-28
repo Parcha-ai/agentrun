@@ -379,8 +379,8 @@ export const computerReadyTells = ({ replaced, kept }: ComputerSaid): HostStep =
   kept ? "computer_kept" : !replaced ? "computer_ready" : replaced.folderKept ? "computer_replaced_folder_kept" : "computer_replaced";
 
 /** The run's timeline phase as its run parks with its computer kept (ClaimComputer.keeps), such as "The desktop is kept
- *  for 10 minutes while you decide." */
-export const computerKeptWords = (kind: KeptKind): string => `The ${kind} is kept for ${KEEP_WORDS} while you decide.`;
+ *  for up to 10 minutes while the run waits.": true of every park, and of a run ended early. */
+export const computerKeptWords = (kind: KeptKind): string => `The ${kind} is kept for up to ${KEEP_WORDS} while the run waits.`;
 
 /** What the run's model is told, once, on its next request after its claim gave it a computer that replaced an earlier
  *  claim's (the adapter loop's computer note), labelled as the server's (SERVER_NOTE_LABEL): a desktop's or a phone's

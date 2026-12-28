@@ -142,6 +142,7 @@ const TABLE = {
   raiseRunCap: { method: "PATCH", path: "/v2/runs/{run}", row: "run", body: { max_cost_usd: 5 } },
   getRunGraph: { method: "GET", path: "/v2/runs/{run}/graph", row: "run" },
   getRunTrace: { method: "GET", path: "/v2/runs/{run}/trace", row: "run" },
+  listRunRecordings: { method: "GET", path: "/v2/runs/{run}/recordings", row: "run" },
   listRunRollouts: { method: "GET", path: "/v2/runs/{run}/rollouts", row: "run" },
   // Served behind a launch hook alone, which this file's server has none of: another workspace's run is a missing one there.
   handPullRequestEvent: { apart: "run-wake-pull-request-hosted.test.mjs" },

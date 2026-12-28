@@ -30,6 +30,7 @@ import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNow
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { openRound, piShaped, turnEndedOnAsk, turnStandsAtAsk } from "../store-reads/journal.js";
 import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
+import { PARKED_BEFORE_SEND } from "./cap-terminal.js";
 import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
 import { armBackground, backgroundAlive, backgroundLost, type Hands, lookBackground, onBackgroundChange } from "@parcha/agentrun-kernel/kernel";
 import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundAhead, backgroundIn, backgroundKeys, backgroundRequest, backgroundWords, commandLine, TOLD_AT_END } from "./loop/background-ended.js";
@@ -1274,7 +1275,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The tools this claim offered its agent: none until it has opened them. */
   let offeredTools: readonly string[] = [];
   const closeParkAdmission = (theGate: Gate): void => {
-    modelPasses.get(theGate)!.parkClosed ??= new AdmissionClosed("the run parked before the request could be sent");
+    modelPasses.get(theGate)!.parkClosed ??= new AdmissionClosed(PARKED_BEFORE_SEND);
   };
   /** The raises this claim has: the state the ones before left (the kernel cap's takeRaises, in arrival order), the rows
    *  to take in the raise entry's commit, whether any resumes a paused run, and the budget it answered. `landing`: the raise
@@ -5246,17 +5247,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   }
 
   /** At a park for `cause`, before its seal: a pass whose spec keeps its computer (AdapterRunSpec.keptWords) has it kept
-   *  for the resume at its release (closeSession), once the run's timeline says so, for the person deciding; its owner's
+   *  for the resume at its release (closeSession), once the run's timeline says so; its owner's
    *  live view is closed saying the cause. The keep's row is written first (AdapterRunSpec.keep), under the claim's
    *  fence: a park that keeps nothing (another runner's row still there, a write that failed, a claim that lost the run
    *  and so writes nothing) says nothing of a keep, and its computer goes as at
    *  the run's end. A commit that fails (the fence's refusal: a lost claim, whose run a later claim may hold already)
    *  keeps nothing either: the computer goes as at the run's end, and its row with it. */
   async function keepAtPark(on: Harness, cause: ParkCause): Promise<void> {
-    const kept = specNow?.keptWords?.();
-    if (!kept) return;
-    // An idle pause waits on no one's decision.
-    const summary = cause === "idle" ? kept.replace(/ while you decide\.$/, ".") : kept;
+    const summary = specNow?.keptWords?.();
+    if (!summary) return;
     const keep = specNow?.keep;
     if (keep && !(await keep(undefined, on).catch(() => false))) return;
     parkedNow = await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: Date.now(), tells: "computer_held" satisfies HostStep } as unknown as JsonValue }), context).then(() => cause, () => undefined);

@@ -495,6 +495,20 @@ const STATS = closed({
 });
 const NODE_STATUS = { enum: ["pending", "working", "done", "failed", "stopped", "escalated", "not_run", "needs_review"] };
 const nullable = (type: string) => ({ type: [type, "null"] });
+/** One recording, as the run read and GET /runs/{run_id}/recordings list it (run-recordings.ts RecordingView). */
+const RUN_RECORDING = closed({
+  path: { type: "string", description: "Where it is read: `GET /runs/{run_id}/files/{path}` with this path (`recordings/<computer>.mp4`), `video/mp4`, its byte ranges answered; `?download=1` for an attachment." },
+  computer: { type: "string", description: "The computer it recorded: its id, as the file is named. A computer's later files (a resumed run's, a phone's frames that changed format) are `<computer>-2.mp4` and on." },
+  seconds: { type: "number", minimum: 0, description: "How long it plays, to a tenth of a second, as far as it is written." },
+  bytes: { type: "integer", minimum: 0, description: "Its size now." },
+  finished: { type: "boolean", description: "false while it is still being written: it plays up to its last whole fragment. true once its recording stopped, and for every file once the run has ended and the file has stopped changing (a few seconds after the end)." },
+}, "One video of a computer's screen during the run (H.264 in fragmented MP4).");
+/** GET /runs/{run_id}/recordings's answer (run-recordings-read.ts). */
+const RUN_RECORDINGS = closed({
+  run_id: { type: "string" },
+  computer: { ...closed({ kind: { enum: ["sandbox", "desktop", "phone", "browser", "embedded"] } }), type: ["object", "null"], description: "The kind of computer the run was started with, from the revision it runs on and its start; null for a run with none. A person's own computer says its kind only." },
+  recordings: { type: "array", items: RUN_RECORDING, description: "The run read's `recordings`: each computer's files in the order they were recorded; empty when nothing was recorded, and for a run whose words are withheld." },
+});
 /** GET /runs/{run_id}/graph's answer (graph-view.ts). */
 const RUN_GRAPH = {
   type: "object", additionalProperties: false, required: ["run", "workflow", "graph", "nodes", "decisions", "effects", "totals", "read_at"],
@@ -3433,6 +3447,15 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       responses: { "200": json(RUN_GRAPH, "The run's graph as it stands."), ...errors(401, 403, 404, 429, 500) },
     },
   },
+  "/runs/{run_id}/recordings": {
+    get: {
+      operationId: "listRunRecordings", tags: ["runs"], summary: "A run's computer, by kind, and the videos recorded of it",
+      description: "What the run read's `computer.kind` and `recordings` say, without the rest of the run, so it answers as fast for a long run as for a short one. The same callers may read it. Read afresh each time, also while the run goes. Served where `features.runs.recordings` is true. 410 `purged` for a deleted run.",
+      parameters: [ref("parameters/RunId")],
+      responses: { "200": json(RUN_RECORDINGS, "The run's computer and its recordings as they stand."), ...errors(401, 403, 404, 410, 429, 500) },
+      "x-agentrun-serve": "runrecordings/1",
+    },
+  },
   "/runs/{run_id}/trace": {
     get: {
       operationId: "getRunTrace", tags: ["runs"], summary: "A run's trace: each model request and tool call, with its time, tokens and cost",
@@ -6141,13 +6164,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     recordings: {
       type: "array",
-      items: closed({
-        path: { type: "string", description: "Where it is read: `GET /runs/{run_id}/files/{path}` with this path (`recordings/<computer>.mp4`), `video/mp4`, its byte ranges answered; `?download=1` for an attachment." },
-        computer: { type: "string", description: "The computer it recorded: its id, as the file is named. A computer's later files (a resumed run's, a phone's frames that changed format) are `<computer>-2.mp4` and on." },
-        seconds: { type: "number", minimum: 0, description: "How long it plays, to a tenth of a second, as far as it is written." },
-        bytes: { type: "integer", minimum: 0, description: "Its size now." },
-        finished: { type: "boolean", description: "false while it is still being written: it plays up to its last whole fragment. true once its recording stopped, and for every file once the run has ended and the file has stopped changing (a few seconds after the end)." },
-      }, "One video of a computer's screen during the run (H.264 in fragmented MP4)."),
+      items: RUN_RECORDING,
       description: "On the run read (and an archive's or unarchive's answer) alone, never in a list: the videos of the run's screen, where its agent's computer says `record: true` (a desktop, a phone or a browser, whose every session is a computer of its own), each computer's files in the order they were recorded; empty when nothing was recorded, and for a run whose words are withheld. Read from the files on the server's machine, where a runner beside it records, and on an Archil server (Mode 2) from the run's disk, where its runner puts each file once it is finished: a server apart from its runner lists a file once its recording has stopped. The video shows everything on the screen: see the agent's `computer.record`.",
       "x-agentrun-serve": "runvideo/1",
     },
@@ -6409,6 +6426,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       type: "object", additionalProperties: true,
       description: `On a \`tool_use\` row of a timeline read with \`calls=whole\` alone: the call's arguments as the agent sent them, each string through the run's redaction (a value this server holds, or text shaped like a key, reads \`[redacted]\`). Its names, values and brackets together are cut at ${CALL_RESULT_CHARS} characters, the bound \`tool_result_text\` has, in order, each name and value at least one character and each array or object its two brackets: the name or string that reaches it is cut there, a number, boolean or null that would pass it shows as \`...\`, an array or object then ends with one \`...\` (an item, or a \`...\` name), and a value past it shows as \`...\`. Its URLs keep their query values, as an approval's arguments do. Absent when the call's arguments are withheld whole, as they are when a held value is split across two of their strings, or across a property name and its value (the row's \`tool_input_preview\` then reads \`[redacted]\`), and absent otherwise.`,
       "x-agentrun-serve": "callswhole/1",
+    },
+    tool_result_cut: {
+      ...closed({ kept: { type: "integer", minimum: 0 }, whole: { type: "integer", minimum: 1 } }),
+      description: "Only on a tool_result row when AgentRun shortened the result for the model. Counts original characters kept (zero if refused as too long) and the whole length before shortening. Excludes any shortening by external programs.",
+      "x-agentrun-serve": "toolresultcut/1",
     },
     tool_result_text: {
       type: ["string", "null"],
@@ -6978,6 +7000,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   "Features/runs": {
     pause_workflow_runs: { type: "boolean", description: "POST /runs/{run_id}/pause and /resume hold and release a workflow run.", "x-agentrun-serve": "pause/1" },
     graph: { type: "boolean", description: "GET /runs/{run_id}/graph draws a workflow run, live.", "x-agentrun-serve": "pause/1" },
+    recordings: { type: "boolean", description: "GET /runs/{run_id}/recordings reads a run's computer, by kind, and its recordings alone.", "x-agentrun-serve": "runrecordings/1" },
     list: { type: "boolean", description: "`GET /runs`.", "x-agentrun-serve": "serve/1" },
     kinds: { type: "array", items: { enum: ["agentic", "workflow"] }, description: "The kinds of run this server starts.", "x-agentrun-serve": "serve/1" },
   },

@@ -104,7 +104,7 @@ import { approvalsOf, type Approvals } from "./approvals.js";
 import { type Command, FINAL_STATES, type KeptListing, lastMessageId, type RunListing, type RunRow, stopHolds, stoppedByPerson, type Store } from "./store/store.js";
 import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
 import { createHash } from "node:crypto";
-import type { RecordingView } from "./run-recordings.js";
+import { type RecordingView, shownRecordings } from "./run-recordings.js";
 import { workflowReport, type WorkflowBody } from "./workflow-run.js";
 import { runArtifactOf, withArtifactFile } from "./run-artifact.js";
 import { learningWorkOf, type OwnLearning } from "./learning-work.js";
@@ -1562,7 +1562,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // Its screen recordings (computer.record), from the files on this machine, where its read asks for them; none for a
     // withheld run, whose files are refused. A run that left running with no end stamped (parked) ends now, each read: only
     // a file's trailer finishes it there.
-    ...(deps.recordings ? { recordings: unshown ? [] : await deps.recordings(row.agent, row.id, ended ? (runRow.endedAt ?? Date.now()) : null) } : {}),
+    ...(deps.recordings ? { recordings: unshown ? [] : shownRecordings(await deps.recordings(row.agent, row.id, ended ? (runRow.endedAt ?? Date.now()) : null), values) } : {}),
     poll_after_ms: settled ? 0 : 1000,
     last_progress_at: run.lastProgressAt,
   };

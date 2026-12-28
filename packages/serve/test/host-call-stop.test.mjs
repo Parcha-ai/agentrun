@@ -26,6 +26,7 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
+const { refusedMessagesOf } = await import("../dist/store-view.js");
 const { genAiTracing } = await import("../dist/otel/tracer.js");
 const { InMemorySpanExporter } = await import("@opentelemetry/sdk-trace");
 const { monidForClaim } = await import("../dist/runner/monid-run.js");
@@ -52,8 +53,10 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Run-1 on `host` with the script `script` and the host tools `tools`, a person's stop sent once `ready()` holds. Its
  *  usage and paid-tools records at its end, its row, and the milliseconds from the stop to its end. With `exporter`, the
- *  claim's trace goes there (in memory; the endpoint only turns tracing on), and its spans come back once it has ended. */
-async function stoppedRun(t, host, { script = [{ call: "lookup" }, { say: "done" }], tools, ready, options, exporter }) {
+ *  claim's trace goes there (in memory; the endpoint only turns tracing on), and its spans come back once it has ended.
+ *  With `waiting`, a person's message for the turn in flight alone is sent once `ready()` holds and the stop 2 s later:
+ *  the reasons it was refused for come back too. */
+async function stoppedRun(t, host, { script = [{ call: "lookup" }, { say: "done" }], tools, ready, options, exporter, waiting }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `agentrun-host-stop-${host}-`));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -83,12 +86,17 @@ async function stoppedRun(t, host, { script = [{ call: "lookup" }, { say: "done"
   let stoppedAt;
   for (;;) {
     const row = await server.runs.get("run-1");
-    if (stoppedAt === undefined && (await ready())) (stoppedAt = Date.now()), await sendCommand(server, "run-1", { kind: "stop", body: {} });
+    if (stoppedAt === undefined && (await ready())) {
+      if (waiting) await server.command("run-1", { kind: "steer", body: { text: waiting, message_id: "m-waiting", reopens: false } }), await sleep(2_000);
+      stoppedAt = Date.now();
+      await sendCommand(server, "run-1", { kind: "stop", body: {} });
+    }
     if (["ended", "stopped", "failed"].includes(row.state) && row.runner === null) {
       assert.ok(stoppedAt !== undefined, `the run ended before its stop: ${JSON.stringify(row)}`);
       const took = Date.now() - stoppedAt;
       if (tracing && (await tracing)) for (const until = Date.now() + 10_000; !traceEnded; await sleep(20)) if (Date.now() > until) throw new Error("the claim's trace never ended");
-      return { row, took, usage: await runUsageOverStore(server, "run-1"), records: await paidRecordsOf(store), spans: exporter?.getFinishedSpans() ?? [] };
+      const refused = refusedMessagesOf((await server.commands("run-1", 0)).filter((one) => one.refused !== null), (text) => text).map((one) => one.reason);
+      return { row, took, refused, usage: await runUsageOverStore(server, "run-1"), records: await paidRecordsOf(store), spans: exporter?.getFinishedSpans() ?? [] };
     }
     if (Date.now() > deadline) throw new Error(`the run did not end: ${JSON.stringify(row)}`);
     await sleep(20);
@@ -171,6 +179,16 @@ for (const host of Object.keys(HOSTS)) {
     assert.deepEqual(records, []);
   });
 }
+
+// Codex takes a message into its turn once the calls in flight are in: one waiting for that never holds the stop's end.
+test("codex: a person's stop with a message waiting behind a host call that ignores its abort: the run ends stopped at the bound, the message refused once", { timeout: 90_000 }, async (t) => {
+  const lookup = neverAnswers(t);
+  const { took, row, refused } = await stoppedRun(t, "codex", { tools: lookup.tools, ready: lookup.out, waiting: "and one more thing" });
+  assert.ok(took >= HOST_CALL_STOP_MS - 1_000 && took < HOST_CALL_STOP_MS + 1_000, `let go at the ${HOST_CALL_STOP_MS} ms bound: ${took} ms after the stop`);
+  assert.equal(row.state, "stopped", row.summary);
+  assert.deepEqual(refused, ["the run was stopped before this command was taken"]);
+  assert.equal(lookup.runs(), 1);
+});
 
 test("pi: the call a person's stop let go ends its trace span interrupted, never as a tool error", { timeout: 90_000 }, async (t) => {
   const lookup = neverAnswers(t);

@@ -40,6 +40,7 @@ const RUN_READS = {
   readRunFile: (run) => [`/runs/${run.id}/files/${run.file}`, `/runs/${run.id}/files/${run.file}?cut=run`],
   getRunGraph: (run) => [`/runs/${run.id}/graph`],
   getRunTrace: (run) => [`/runs/${run.id}/trace`],
+  listRunRecordings: (run) => [`/runs/${run.id}/recordings`],
   // A pane run's session-file pieces (rollouts.ts), cut by the run's one cut; a run that is no pane answers 404.
   listRunRollouts: (run) => [`/runs/${run.id}/rollouts`],
   getRunUsage: (run) => [`/runs/${run.id}/usage`],
@@ -87,6 +88,7 @@ const NOTHING_TO_FIND = {
     workflow: [200, "this workflow run has no spans"],
     parked: [200, "its one call's preview leaves out a URL's query, where its words are"],
   },
+  listRunRecordings: { all: [200, "no run here recorded its screen; a path's cut is run-recordings-read's"] },
   listRunRollouts: { all: [404, "no run here is a pane run"] },
   getRunUsage: { all: [200, "its lines hold meters and amounts, none of the run's words"] },
   getLiveRunUsage: { all: [404, "no run here negotiated live usage; its own test above reads one that did"] },

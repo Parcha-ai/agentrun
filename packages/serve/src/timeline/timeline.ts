@@ -6,8 +6,15 @@ import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scr
 import { BESIDE_SUFFIX, COMPUTER_NOTE, isMessageRow, isPersonShellRow, NOTE_SUFFIX, originMatcher, SERVER_REASONS, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
 import { type FailureCause, isFailureCause } from "../runner/failure-cause.js";
-import { webHeld, webShownOf, webWithin } from "./web-calls.js";
+import { isWebCall, webHeld, webShownOf, webWithin } from "./web-calls.js";
 import { moveRequestUsage, usageRead, type Clamp, type RequestCostEvent, type RequestPrice, type RequestUsageState, type Tokens, type UsageRead } from "./request-usage.js";
+
+/** The bridge records its limit too. Only the lengths of the original text belong on the timeline. */
+export function resultCut(value: unknown): TimelineEvent["tool_result_cut"] {
+  const { kept, whole } = obj(value) ?? {};
+  return typeof kept === "number" && Number.isSafeInteger(kept) && kept >= 0 &&
+    typeof whole === "number" && Number.isSafeInteger(whole) && whole > kept ? { kept, whole } : undefined;
+}
 
 export type TimelineKind =
   | "thinking" | "text_block" | "tool_use" | "tool_result" | "phase"
@@ -41,6 +48,8 @@ export type TimelineEvent = {
   tool_input_preview: string | null;
   tool_result_preview: string | null;
   tool_result_size_bytes: number | null;
+  /** Original characters kept for the model and total before AgentRun cut the result. External cuts are unknown. */
+  tool_result_cut?: { kept: number; whole: number };
   text: string | null;
   sandbox?: SandboxEvent;
   /** Log order inside the run; a page sorts by it, never by time. */
@@ -423,6 +432,9 @@ export type TimelineOptions = {
    *  withholds them whole: the call's rows read it as one with no arguments, or its output's preview, summary and a
    *  `calls` read's text read "[redacted]". Default: none withheld. */
   holds?: (text: string) => boolean;
+  /** `holds`' answer for a web call's output (web-calls.ts webHeld), for a host that keeps it by the output: asked in
+   *  place of each view webHeld reads. Asked of a web call alone, and only beside `holds`. */
+  webHolds?: (tool: string, text: string) => boolean;
   /** Whether a number in a call's arguments shows a held value (a key that is all digits): where a row shows the arguments
    *  as they are (a catalog tool's input preview, a `calls` read's `tool_input` when `calls.held` is not given), such a
    *  number reads "[redacted]". Default: none held. */
@@ -1131,7 +1143,7 @@ function createProjector(options: TimelineOptions) {
     : options.redact ? { ...view, text: view.text ? options.redact(view.text) : view.text, details: redactValue(view.details) } : view;
   /** Whether a call of `tool`'s output is withheld whole before any row shows it: a web call's output, read as it came
    *  through `holds` (TimelineOptions.holds, web-calls.ts webHeld). */
-  const withheld = (tool: string, text: string): boolean => (options.holds && text ? webHeld(tool, text, options.holds) : false);
+  const withheld = (tool: string, text: string): boolean => (options.holds && text && isWebCall(tool) ? (options.webHolds?.(tool, text) ?? webHeld(tool, text, options.holds)) : false);
   const failure = (text: string) => scrubUrls(firstLine(str(json(text)?.message) ?? diagnosticOf(text) ?? text)) || "no detail";
   /** A call's name on its rows: a refused one's in plain words (refusedLabel), else its label. */
   const nameFor = (tool: string, args: Obj, view: ToolResultView, result: ToolResultView) => (refused(view) ? refusedLabel(labelled(tool), shown(args)) : label(tool, args, result));
@@ -1220,11 +1232,13 @@ function createProjector(options: TimelineOptions) {
     const unended = endedWithRun(view);
     const interrupted = view.isError && !refused(view) && (cut || unended || obj(view.details)?.[CALL_INTERRUPTED] === true);
     const bytes = obj(view.details)?.workflowReadBytes;
+    const lengths = resultCut(obj(view.details)?.agentrunResultCut);
     return make("tool_result", conv, rowId, {
       summary: interrupted ? `${named} interrupted` : !view.isError && pageChanged(tool.name, view) ? PAGE_CHANGED_ROW : view.isError ? failedSummary() : worded ? `${named}: ${saidOf(worded.text)}` : outcome?.failed ? `${named}: failed` : `${named}: ok`, tool_name: tool.name, tool_use_id: tool.callId,
       tool_status: unended ? null : failedWith(view, outcome) ? "failed" : "success", tool_result_preview: shown.text ? scrubbedCut(shown.text, caps.preview) : null,
       tool_result_size_bytes: typeof bytes === "number" ? bytes : utf8Bytes(view.text), round: tool.round, parent_tool_use_id: parent, ...(refused(view) ? { refused: true as const } : {}),
       ...(interrupted ? { interrupted: true as const } : {}),
+      ...(lengths ? { tool_result_cut: lengths } : {}),
       ...(options.calls ? { tool_result_text: resultText(tool.name, view.text) } : {}),
     });
   };

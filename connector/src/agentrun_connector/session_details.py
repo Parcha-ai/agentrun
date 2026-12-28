@@ -29,7 +29,7 @@ MAX_PAGE_WIRE = 50000
 CODEX_CONTEXT = re.compile(r"(?:#[^\n]*\n\s*)?<(environment_context|user_instructions|INSTRUCTIONS|turn_aborted|subagent_notification|skill|user_shell_command|user_action|recommended_plugins|codex_internal_context)(?:\s[^>]*)?>[\s\S]*?</\1>\s*")
 CLAUDE_REMINDER = re.compile(r"<system-reminder>[\s\S]*?(?:</system-reminder>|$)")
 SECRET_NAME = re.compile(r"token|password|passwd|secret|api.?key|access.?key|private.?key|authorization", re.I)
-SECRET_VALUE = re.compile(r"\b(?:Bearer\s+[^\s\"',;}]+|(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|arc_|agk_)[\w./+=-]{8,}|AKIA[A-Z0-9]{16})", re.I)
+SECRET_VALUE = re.compile(r"\b(?:Bearer\s+(?:[^\s\\\"',;}]|\\+(?:/|u00(?:2[bf]|3d)))+|(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|arc_|agk_)[\w./+=-]{8,}|AKIA[A-Z0-9]{16})", re.I)
 SECRET_ASSIGNMENT = re.compile(r"""(?ix)(?<![\w.-])(["']?[\w.-]*(?:token|password|passwd|secret|api[_-]?key|private[_-]?key|access[_-]?key|authorization)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)""")
 PRIVATE_KEY = re.compile(r'-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z ]+ )?PRIVATE KEY-----|$)')
 

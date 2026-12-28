@@ -147,7 +147,8 @@ test("a park for having nothing to do says its computer is kept, and asks no one
   assert.equal(row.state, "parked", JSON.stringify(row));
   assert.deepEqual(releases, [{ parked: "idle" }]);
   const said = timelineOf(await rootEntries(store), { settled: true }).map((r) => String(r.summary ?? ""));
-  assert.deepEqual(said.filter((summary) => summary.includes("is kept")), ["The sandbox is kept for 10 minutes."], JSON.stringify(said));
+  // Whatever words the spec gives are written whole: the loop cuts nothing off them for an idle pause.
+  assert.deepEqual(said.filter((summary) => summary.includes("is kept")), ["The sandbox is kept for 10 minutes while you decide."], JSON.stringify(said));
 });
 
 for (const persistent of [false, true]) test(`model admission waits for fresh usage, persistent=${persistent}`, async t => {

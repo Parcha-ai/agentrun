@@ -212,7 +212,7 @@ test("a desktop run parked on its question: GET /computer is none and closed, th
   const get = async () => (await call(server.port, { path: `/v2/runs/${runId}/computer`, headers: { cookie: owner.cookie } })).json;
   assert.deepEqual(await get(), { state: "none", kind: "desktop", hold: "agent", session: "closed" });
   const rows = (await server.api("GET", `/runs/${runId}/timeline`)).body.rows ?? [];
-  const parkRow = rows.find((row) => row.kind === "phase" && row.summary === "The desktop is kept for 10 minutes while you decide.");
+  const parkRow = rows.find((row) => row.kind === "phase" && row.summary === "The desktop is kept for up to 10 minutes while the run waits.");
   assert.ok(parkRow, `the park's row: ${JSON.stringify(rows.map((row) => row.summary))}`);
   const at = Date.parse(parkRow.timestamp);
   assert.ok(at >= parkedAt - 1000 && at <= Date.now(), `the park's row at the park: ${parkRow.timestamp}`);
