@@ -54,7 +54,7 @@ const LOST = "The desktop wasn't kept: the runner that kept it is gone.";
 /** Why, while that runner is there but could not take the run back: it ends the kept one itself. */
 const HELD = "The desktop wasn't kept: another runner kept it and couldn't take the run, so that runner ends it.";
 /** The run's timeline as a park keeps its desktop (computer-deps.ts computerKeptWords). */
-const KEPT = "The desktop is kept for 10 minutes while you decide.";
+const KEPT = "The desktop is kept for up to 10 minutes while the run waits.";
 
 /** What a wait in this file waits on, in place of a clock: `fire()` after anything that can change what a test reads (a
  *  runner's event, each call into a runner's store once it settles, a host's create or release), `next()` the next one. */
