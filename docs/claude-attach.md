@@ -21,8 +21,9 @@ stand-in session with the CLI's own recorded output:
 - It draws the person's own prompt as they send it and drops a second copy with the same id. So a client's turn is sent
   back under the client's own id, live and in the history.
 - `!command` is refused by the TUI itself in this mode. `@file` asks the session for suggestions and sends the text
-  plain: no file of the person's machine is attached. `/model` asks the session (`list_models`, `set_model`): refused,
-  the run's model is set at its start. `/compact`, `/mcp` and `/agents` arrive as plain text and are refused in words: none
+  plain: no file of the person's machine is attached. `/model` asks the session (`list_models`, `set_model`): the list
+  holds the run's model alone, and another is refused, as the run's model is set at its start. `/context` asks it too
+  (`get_context_usage`); after a turn stopped with Esc `/context` is refused until the next turn. `/compact`, `/mcp` and `/agents` arrive as plain text and are refused in words: none
   reaches the run. `/clear` arrives as plain text too, and the harness sends its turns as typed text (`client_composed`),
   so the CLI in the run reads it as words, never as a command. Esc is an `interrupt`.
 
@@ -48,8 +49,12 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
   under the client's id when that is a UUID no message has (else a new one); its text only (an image or a file names
   the client's machine). A client's turns go one after another, in its order. Its `interrupt` (the host's stop of the
   turn) goes at once, and again once the door has taken the turns it sent before it, so it stops what it typed. Any
-  attached client may stop the run's turn, as with Codex. The turns it sends after a stop wait for it. Every
-  other control request is refused in words, to that client alone; nothing a client sends reaches the CLI.
+  attached client may stop the run's turn, as with Codex. The turns it sends after a stop wait for it.
+- **Other control requests.** `get_context_usage` with no `detail` is answered with what the run's CLI says fills its
+  context (a summary that asks no model), or between turns with what it last said; before the first turn, and with a
+  `detail` (`/memory`), it is refused. `list_models` names the run's model alone, and `set_model` is refused. Every
+  other control request is refused. Each answer goes to the client that asked alone; no frame of a client's is passed
+  on to the CLI.
 - **No hold of its own.** The host already holds a run between turns while a client is attached. Between turns the CLI
   exits and the run waits; the next turn resumes the CLI from the journal, as any turn does.
 
@@ -82,8 +87,8 @@ Client to hub: `{"event": <payload as the TUI posted it>, "ack"?: A}`, where the
   is refused again.
 - **One door.** A client's turn is the console's message (`attachMessage`), with its checks, as the person named at the
   attach. A failure on the server's side (its store, its network) is refused in plain words; the server's own refusals
-  keep theirs. The hub refuses `set_model` and every other request but `interrupt` in words for the person at the
-  terminal.
+  keep theirs. The hub answers `interrupt`, `get_context_usage` and `list_models`, and refuses `set_model` and every
+  other control request in words for the person at the terminal.
 - **The route.** `GET /v2/runs/{run_id}/attach/claude` takes a regular `claude-agent` run, with the checks of Codex's
   route and no experiment flag. A run of any other harness is answered there as a missing run, and a `claude-agent`
   run at Codex's route. A run's `pane` still takes `codex` alone: the CLIs a run's TUI attaches to
