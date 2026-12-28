@@ -21,6 +21,7 @@ import { runLearningEnd } from "./store-reads/learning.js";
 import { RowCutUnserved } from "./row-cut-pool.js";
 import { widestForm } from "./held-form.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
+import type { MadeAt } from "./token-made.js";
 import { answersOf, asksOf, CANCEL_PHASE_ID, type SignInReader, shownOf, stopAsked, withApprovalRows, withAsks, withBudgetRows, withOverCap } from "./run-view.js";
 import { launchOf } from "./handed-values.js";
 import { capNowOf, type EndData, KINDS } from "./runner/journal-kinds.js";
@@ -32,6 +33,8 @@ import { FINAL_STATES, type Store } from "./store/store.js";
 
 export type ServedTimelineDeps = {
   readonly serverSecrets: () => string[];
+  /** When a short-lived one of them was made (token-made.ts). */
+  readonly madeAt?: MadeAt;
   readonly signIns?: SignInReader;
   /** The server's seal key (ViewDeps.sealKey). */
   readonly sealKey: Buffer | undefined;

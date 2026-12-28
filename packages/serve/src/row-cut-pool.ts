@@ -6,7 +6,7 @@
 // or there is no memory for it, it is refused (RowCutUnserved, a 503 a client may retry), never answered uncut.
 import { ApiError } from "./errors.js";
 import { SERVER_MIB } from "./host.js";
-import { answerPasses, cutPasses } from "./key-refusal.js";
+import { answerPasses, type CutRead, cutPasses } from "./key-refusal.js";
 import type { RowCutAsk } from "./row-cut.js";
 import type { RowCutReply } from "./row-cut-worker.js";
 import { serveFile } from "./serve-file.js";
@@ -65,7 +65,7 @@ const REST_CHARS = 1024 * 1024;
 const WITHHELD = "[redacted]";
 
 type Job = { asks: readonly RowCutAsk[]; values: readonly string[] };
-type Made = readonly (string | boolean)[];
+type Made = readonly CutRead<string | boolean>[];
 const OPTIONS: PoolOptions<Made> = {
   noun: "row cut",
   unserved: (why) => new RowCutUnserved(why),
@@ -91,10 +91,10 @@ const apartPool = () => (apart ??= new WorkerPool<Job, Made>(serveFile("dist/row
 /** `asks` cut under `values` in the thread or the process, each told to `made` as its job ends: jobs are sent one after
  *  another, so another run's wait between them, and what an earlier job made stands when a later one is refused. A text
  *  that is never cut (neverCut) is told withheld whole. A refusal is said once, by how many characters its job held and why, never a word of them. */
-export async function cutRowsOffLoop(given: readonly RowCutAsk[], values: readonly string[], made: (ask: RowCutAsk, cut: string | boolean) => void): Promise<void> {
+export async function cutRowsOffLoop(given: readonly RowCutAsk[], values: readonly string[], made: (ask: RowCutAsk, cut: string | boolean, whole: boolean) => void): Promise<void> {
   const asks: RowCutAsk[] = [];
   for (const ask of given) {
-    if (neverCut(ask.text.length)) made(ask, ask.how === "holds" ? true : WITHHELD);
+    if (neverCut(ask.text.length)) made(ask, ask.how === "holds" ? true : WITHHELD, false);
     else asks.push(ask);
   }
   let sent = 0;
@@ -113,11 +113,11 @@ export async function cutRowsOffLoop(given: readonly RowCutAsk[], values: readon
       const cuts = await (chars > ROW_CUT_THREAD_CHARS ? apartPool() : poolOf()).run({ asks: texts, values }, rowCutBudget.ms);
       texts.forEach((ask, at) => {
         const cut = cuts[at];
-        if (typeof cut !== (ask.how === "holds" ? "boolean" : "string")) throw new RowCutUnserved("the row cut's answer does not fit what was asked");
+        if (typeof cut?.made !== (ask.how === "holds" ? "boolean" : "string")) throw new RowCutUnserved("the row cut's answer does not fit what was asked");
         // Counted here as a read made here is.
         if (ask.how === "answer") answerPasses.count++;
         else if (ask.how === "redact" || ask.how === "holds") cutPasses.count++;
-        made(ask, cut!);
+        made(ask, cut!.made, cut!.whole);
       });
       from = to;
     }
