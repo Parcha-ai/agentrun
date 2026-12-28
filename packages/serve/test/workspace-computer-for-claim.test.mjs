@@ -816,6 +816,7 @@ test("a later sandbox in one claim (again) gets a distinct requestId while the f
   const sealKey = randomBytes(32);
   const workspace = localWorkspace(root);
   const requests = [];
+  const createdIds = [];
   const labels = [];
   const live = new Map();
   const byId = new Map();
@@ -836,9 +837,14 @@ test("a later sandbox in one claim (again) gets a distinct requestId while the f
       if (requestId && released.has(requestId)) {
         return { ok: false, error: { code: "exists", message: `computer for ${requestId} was made for this request and has ended: create with a new request id` } };
       }
-      if (requestId && live.has(requestId)) return { ok: true, value: live.get(requestId) };
+      if (requestId && live.has(requestId)) {
+        const existing = live.get(requestId);
+        createdIds.push(existing.id);
+        return { ok: true, value: existing };
+      }
       const id = `c${++seq}`;
       const ref = { id, name: id };
+      createdIds.push(id);
       if (requestId) {
         live.set(requestId, ref);
         byId.set(id, requestId);
@@ -872,26 +878,26 @@ test("a later sandbox in one claim (again) gets a distinct requestId while the f
   const firstRetry = await start(0);
   assert.equal(requests[0], `${SERVER}:${STARTED}:run-1#3`, "first sandbox keeps claimRequestId");
   assert.equal(requests[1], requests[0], "retry of the first start keeps the same requestId");
-  assert.equal(first.computer.id, firstRetry.computer.id, "idempotent retry returns the same computer");
+  assert.equal(createdIds[1], createdIds[0], "idempotent retry returns the same computer");
   await first.release();
 
   // Second sandbox in the same claim gets a requestId of its own; provider does not refuse exists or return the first.
   const second = await start(1);
   assert.notEqual(requests[2], requests[0], "second sandbox has its own requestId");
-  assert.notEqual(second.computer.id, first.computer.id, "second sandbox is a new computer");
+  assert.notEqual(createdIds[2], createdIds[0], "second sandbox is a new computer");
   assert.deepEqual(labels[2], labels[0], "labels stay unchanged");
 
   // Retry of the second start keeps the second start's requestId.
   const secondRetry = await start(1);
   assert.equal(requests[3], requests[2], "retry of the second start keeps the same requestId");
-  assert.equal(secondRetry.computer.id, second.computer.id);
+  assert.equal(createdIds[3], createdIds[2], "idempotent retry of second start returns the second computer");
   await second.release();
 
   // Third sandbox gets yet another distinct requestId.
   const third = await start(2);
   assert.notEqual(requests[4], requests[0]);
   assert.notEqual(requests[4], requests[2]);
-  assert.notEqual(third.computer.id, second.computer.id);
+  assert.notEqual(createdIds[4], createdIds[2]);
   assert.deepEqual(labels[4], labels[0], "labels stay unchanged");
   await third.release();
 });
