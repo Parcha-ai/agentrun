@@ -8,8 +8,9 @@
 // computer and sees a rewrite in the push's own clock tick, skipped in words where the host has no daemon build or
 // refuses the namespace.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,7 +21,7 @@ import { archilWorkspace, resolveComputer, runKey } from "../dist/workspace/inde
 import { heldRedactorOf } from "../dist/runner/redact.js";
 import { heldCutsPooled, heldFilesWorkspace } from "../dist/workspace/held-files.js";
 import { apartWith } from "../dist/workspace/checks-apart.js";
-import { recordMeta, recordWords } from "../dist/workspace/synced-folder.js";
+import { holdSynced, recordMeta, recordWords, storedFolder } from "../dist/workspace/synced-folder.js";
 import { computerdListening } from "../../computer/test/computerd-listening.mjs";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
 import { holdChecks } from "./fixtures/checks-held.mjs";
@@ -522,6 +523,33 @@ describe("a synced folder against computerd in a user namespace", { skip }, () =
     assert.equal(disk.files.has(`${ROOT}/secret`), false);
     assert.deepEqual(JSON.parse(text(disk.files.get(META))), { modes: { "bin/run": 0o755 }, links: { go: "bin/run" } });
     await three.release();
+  });
+
+  it("large files side by side land as they are, in new folders they share, one of them read-only at the end; a path through a link is refused and nothing lands outside", async () => {
+    const disk = new FakeArchilDisk();
+    disk.pageSize = 1000;
+    const store = archilWorkspace(disk, ROOT).syncStore();
+    const sums = {};
+    for (let i = 0; i < 7; i++) {
+      const bytes = Buffer.alloc(17 * 1024 * 1024 + i, i + 1), path = `deep/er/${i % 2 ? "odd" : "even"}/${i}.bin`;
+      await store.put(path, bytes);
+      sums[path] = createHash("sha256").update(bytes).digest("hex");
+    }
+    await store.meta({ modes: { "deep/er/odd": 0o555, "deep/er/odd/1.bin": 0o700 }, links: { go: "deep/er/even/0.bin" } });
+    const computer = computerd();
+    await holdSynced(store, computer.client, await storedFolder(store));
+    const got = await sh(computer.client, "find deep -type f | sort | xargs sha256sum");
+    assert.deepEqual(Object.fromEntries(got.trim().split("\n").map((line) => line.split(/ +/).reverse())), sums);
+    assert.deepEqual([(await stat(computer, "deep/er/odd")).mode, (await stat(computer, "deep/er/odd/1.bin")).mode, (await stat(computer, "deep/er/even")).mode], [0o555, 0o700, 0o755]);
+    assert.deepEqual([(await stat(computer, "go")).type, (await stat(computer, "go")).target], ["symlink", "deep/er/even/0.bin"]);
+    await sh(computer.client, "chmod 755 deep/er/odd");
+
+    const outside = join(dir, "outside");
+    mkdirSync(outside);
+    const other = computerd();
+    symlinkSync(outside, join(other.root, "deep"));
+    await assert.rejects(holdSynced(store, other.client, await storedFolder(store)), /outside the target directory|already there|symlink/);
+    assert.deepEqual(readdirSync(outside), []);
   });
 
   it("a command that makes more than 20,000 files saves them all, and the next claim's new computer holds every one", async () => {

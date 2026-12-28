@@ -252,13 +252,38 @@ export class FolderSync {
 	 * not be listed: ..."), its code kept; a source that throws or an abort ends it as any push ends.
 	 */
 	async push(entries: AsyncIterable<TarEntry> | Iterable<TarEntry>, options: { signal?: AbortSignal } = {}): Promise<Result<void>> {
+		const pushed = await this.#pushOne(entries, options);
+		if (!pushed.ok) return pushed;
+		const listed = await this.baseline(options);
+		return listed.ok ? listed : failAs(listed.error, `pushed into the computer could not be listed: ${listed.error.message}`);
+	}
+
+	/**
+	 * Pushes each of `sources` as a tar of its own, all at once (at most the 8 pushes a connection may have open), ahead
+	 * of the push() that takes the baseline. No two may need the same missing directory: push those first. The first that
+	 * fails stops the others, through the signal each was made with, and is the answer once every one of them ended.
+	 */
+	async pushBeside(sources: readonly ((signal: AbortSignal) => AsyncIterable<TarEntry>)[], options: { signal?: AbortSignal } = {}): Promise<Result<void>> {
+		const stop = new AbortController();
+		const signal = options.signal ? AbortSignal.any([options.signal, stop.signal]) : stop.signal;
+		let failed: Result<void> | undefined;
+		await Promise.all(
+			sources.map(async (source) => {
+				const pushed = await this.#pushOne(source(signal), { signal });
+				if (pushed.ok) return;
+				failed ??= pushed;
+				stop.abort();
+			}),
+		);
+		return failed ?? ok(undefined);
+	}
+
+	async #pushOne(entries: AsyncIterable<TarEntry> | Iterable<TarEntry>, options: { signal?: AbortSignal }): Promise<Result<void>> {
 		const stamped = (async function* () {
 			for await (const entry of entries) yield entry.type === "file" ? { ...entry, mtime: PUSHED_MTIME } : entry;
 		})();
 		const pushed = await pushTar(this.#client, this.#root, tarStream(stamped), options);
-		if (!pushed.ok) return failAs(pushed.error, `could not be pushed into the computer: ${pushed.error.message}`);
-		const listed = await this.baseline(options);
-		return listed.ok ? listed : failAs(listed.error, `pushed into the computer could not be listed: ${listed.error.message}`);
+		return pushed.ok ? ok(undefined) : failAs(pushed.error, `could not be pushed into the computer: ${pushed.error.message}`);
 	}
 
 	/**
