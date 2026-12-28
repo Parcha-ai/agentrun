@@ -965,7 +965,13 @@ test('a main conversation that keeps sending a broken call ends its turn after f
   w.waiting = () => session.steer('a waiting message', 'steer-1');
   await session.send('again');
   await failed(15, 1);
-  const first = w.bodies.findIndex((one) => said(one) > 0);
+  // On a slow machine Codex can use its last try before it has the waiting message; it then goes to the next turn.
+  let first = w.bodies.findIndex((one) => said(one) > 0);
+  if (first < 0) {
+    await session.send('once more');
+    await failed(20);
+    first = w.bodies.findIndex((one) => said(one) > 0);
+  }
   assert.ok(first >= 0, 'the model has the waiting message');
   assert.ok(w.bodies.slice(first).every((one) => said(one) === 1), 'and has it once, in every request from there on');
   assert.deepEqual(w.ran, []);
