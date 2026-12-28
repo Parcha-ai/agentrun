@@ -376,6 +376,58 @@ test("a computer past its task's time is not let in though the vendor still runs
   assert.deepEqual([machine.status, sent(it.vendor)], ["paused", ["pause"]]);
 });
 
+test("a computer whose task's time runs out while it comes up is paused, not let in, and no other is made for it", async (t) => {
+  /** A call that takes the last minute of the task's time, once, after the vendor has done it. */
+  const slow = (name) => {
+    const it = {};
+    it.change = over({ [name]: async (real, _vendor, ...args) => {
+      const answer = await real(...args);
+      if (it.armed) it.clock.now += MINUTE;
+      it.armed = false;
+      return answer;
+    } });
+    return it;
+  };
+  for (const name of ["resume", "deny"]) {
+    const last = slow(name);
+    const it = await setup(t, { settings: { limitMs: 31 * MINUTE }, change: last.change });
+    const { machine } = await paused(it);
+    Object.assign(last, { armed: true, clock: it.clock });
+    const used = await it.a.use(it.id, "agent", "claimed");
+    assert.deepEqual([used.ok, used.why, used.computer.state, used.computer.machine.id, machine.status], [false, "time_up", "paused", machine.id, "paused"], name);
+    assert.deepEqual([it.vendor.named("fork").length, it.vendor.named("stop").length, it.vendor.named("inside").length], [0, 0, 0], `${name}: what was on it is kept`);
+  }
+  for (const name of ["fork", "deny"]) {
+    const last = slow(name);
+    const it = await setup(t, { settings: { limitMs: MINUTE }, change: last.change });
+    Object.assign(last, { armed: true, clock: it.clock });
+    const used = await it.a.use(it.id, "agent", "claimed");
+    assert.deepEqual([used.ok, used.why, used.computer.state], [false, "time_up", "paused"], name);
+    assert.deepEqual([forks(it.vendor).map(({ status }) => status), it.checked], [["paused"], []], name);
+  }
+});
+
+test("time that runs out during the last check of a computer, or while a running one is read, lets nobody in", async (t) => {
+  let clock;
+  const checked = await setup(t, { settings: { limitMs: MINUTE }, inside: async () => void (clock.now += MINUTE) });
+  clock = checked.clock;
+  const used = await checked.a.use(checked.id, "agent", "claimed");
+  assert.deepEqual([used.ok, used.why, used.computer.state, forks(checked.vendor)[0].status], [false, "time_up", "paused", "paused"]);
+
+  let armed = false;
+  const running = await setup(t, { change: over({ read: async (real, _vendor, ...args) => {
+    const answer = await real(...args);
+    if (armed) clock.now += 6 * HOUR;
+    armed = false;
+    return answer;
+  } }) });
+  clock = running.clock;
+  const { machine } = await ready(running);
+  armed = true;
+  const late = await running.b.use(running.id, "visitor", "a visit");
+  assert.deepEqual([late.ok, late.why, late.computer.state, machine.status], [false, "time_up", "paused", "paused"]);
+});
+
 test("a pause whose port tokens could not be deleted stays open, its machine paused, until a later sweep has deleted them", async (t) => {
   const it = await setup(t, { settings: { mostRunning: 1 } });
   const { machine } = await ready(it);

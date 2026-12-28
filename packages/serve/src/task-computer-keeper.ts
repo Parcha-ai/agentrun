@@ -87,6 +87,8 @@ const FINAL = new Set<unknown>(["invalid", "denied", "refused", "not_found"]);
 
 /** Another change has the row, or may have it: this one stops where it is. */
 class Lost extends Error {}
+/** The task's time ran out while a change brought its machine up. */
+class TimeUp extends Error {}
 
 interface HoldOptions {
   readonly leaseMs: number;
@@ -201,7 +203,7 @@ export class TaskComputerKeeper {
       let next: "start" | "wake" | "rebuild" | "pause";
       if (row.state === "ready") {
         try {
-          if (!overdue(row, await this.#rows.now()) && (await this.#runs(row))) {
+          if ((await this.#runs(row)) && !overdue(row, await this.#rows.now())) {
             // Its task may have closed, or another change begun, while the vendor was asked.
             if ((await this.#rows.get(id))?.revision === row.revision) return { ok: true, computer: row };
             continue;
@@ -219,9 +221,9 @@ export class TaskComputerKeeper {
         if (ended === "late") return no("busy", begun.row);
         // Its task closed while it came up: a sweep deletes the machine.
         if (ended !== undefined && ended.closingAt !== null) return no("closing", ended);
-        if (ended?.state === "ready") return { ok: true, computer: ended };
+        if (ended?.state === "ready" && !overdue(ended, await this.#rows.now())) return { ok: true, computer: ended };
         if (ended?.state === "failed") return no("failed", ended);
-        if (ended !== undefined && ended.state !== "paused") return no("unclear", ended);
+        if (ended !== undefined && ended.state !== "paused" && ended.state !== "ready") return no("unclear", ended);
         continue;
       }
       if (begun.why === "missing" || begun.why === "closing" || begun.why === "time_up" || begun.why === "full") return no(begun.why);
@@ -335,10 +337,15 @@ export class TaskComputerKeeper {
     const { id, kind } = row.change!;
     const hold = new Hold(this.#rows, row, id, this.#options);
     try {
-      const end = await (kind === "close" ? this.#delete(hold) : kind === "pause" ? this.#pause(hold) : kind === "wake" ? this.#wake(hold) : this.#make(hold)).catch((error: unknown): TaskChangeEnd => {
-        if (error instanceof Lost) throw error;
-        return { state: hold.row.state, running: true, error: wordsOf(error) };
-      });
+      const end = await (kind === "close" ? this.#delete(hold) : kind === "pause" ? this.#pause(hold) : kind === "wake" ? this.#wake(hold) : this.#make(hold))
+        .catch(async (error: unknown): Promise<TaskChangeEnd> => {
+          if (error instanceof TimeUp) return { ...(await this.#pause(hold)), error: wordsOf(error) };
+          throw error;
+        })
+        .catch((error: unknown): TaskChangeEnd => {
+          if (error instanceof Lost) throw error;
+          return { state: hold.row.state, running: true, error: wordsOf(error) };
+        });
       if (end.error !== undefined) this.#options.log(`the task computer ${row.id} is ${end.state} after a ${kind}: ${end.error}`);
       return hold.kept(await this.#rows.end(row.id, id, end));
     } catch (error) {
@@ -426,9 +433,10 @@ export class TaskComputerKeeper {
   async #forked(hold: Hold): Promise<{ readonly why: string; readonly final: boolean } | undefined> {
     const { id, template, machine } = hold.row;
     const name = machine!.name;
+    const limitMs = await this.#left(hold);
     let made: LastingMachine;
     try {
-      made = await hold.call(async (ctx) => this.#machines.fork(template, { name, labels: this.#mine(id).labels, limitMs: await this.#left(hold) }, ctx));
+      made = await hold.call((ctx) => this.#machines.fork(template, { name, labels: this.#mine(id).labels, limitMs }, ctx));
     } catch (error) {
       if (error instanceof Lost || error instanceof UnclearAnswer) throw error;
       // A clear no to this call says nothing of an earlier one under the same name.
@@ -448,6 +456,7 @@ export class TaskComputerKeeper {
   /** Runs the machine and checks it before anybody is let in. Why not, with the machine read as not running. */
   async #up(hold: Hold, { id, state }: LastingMachine): Promise<string | undefined> {
     const { row } = hold;
+    await this.#left(hold);
     try {
       await hold.call((ctx) => (state === "paused" || state === "pausing" ? this.#machines.resume(id, ctx) : this.#machines.start(id, ctx)));
       await hold.call((ctx) => this.#machines.deny(id, ctx));
@@ -457,7 +466,7 @@ export class TaskComputerKeeper {
       await hold.call((ctx) => this.#options.inside(id, ctx));
       return undefined;
     } catch (error) {
-      if (error instanceof Lost) throw error;
+      if (error instanceof Lost || error instanceof TimeUp) throw error;
       await this.#halt(hold, id);
       return wordsOf(error);
     }
@@ -482,9 +491,11 @@ export class TaskComputerKeeper {
     return (await hold.call((ctx) => this.#machines.list({ ...this.#mine(hold.row.id), namePrefix: name }, ctx))).find((machine) => machine.name === name);
   }
 
-  /** How long the machine may run from now: what the task has left, within what the vendor takes. */
+  /** How long the machine may run from now: what the task has left, within what the vendor takes. Throws a TimeUp where
+   *  nothing is left. */
   async #left({ row }: Hold): Promise<number> {
     const left = row.limitMs - ranBy({ ...row, limitAt: null }, await this.#rows.now());
+    if (left <= 0) throw new TimeUp("the task's computer has run for as long as it may");
     return Math.min(Math.max(left, LEAST_LIMIT_MS), this.#machines.maxLimitMs);
   }
 
