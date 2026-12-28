@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { withToolSearch } from "./fixtures/claude-tool-search.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
+import { KEY } from "./fixtures/faux-monid.mjs";
 import { agent, follow, responsesEndpoint, retried, serve as serveOf, withEnv } from "./support.mjs";
 import { wireName } from "../dist/catalog.js";
 
@@ -110,7 +111,21 @@ test("a granted tool whose server handed the run no credential was never offered
   assert.equal((await api("PUT", "/settings/mcp-servers/later", { url: fake.url, auth: { type: "per_run", headers: { authorization: `Bearer ${TOKEN}` } } })).status, 200);
   await make(api, "unconnected", { tools: [`mcp:later/${POST}`], tool_settings: { "mcp:later/*": { permission: "allow" } } });
   needsReview((await ran(api, "unconnected", "Answer only.")).run);
+  await make(api, "unconnected-whole-server", { tools: ["mcp:later/*"], tool_settings: { "mcp:later/*": { permission: "allow" } } });
+  needsReview((await ran(api, "unconnected-whole-server", "Answer only.")).run);
   assert.equal(fake.log.filter((entry) => entry.method === "tools/call").length, 0);
+});
+
+test("a monid endpoint, named as it is granted, lands by its own name, its grant or its provider's", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { MONID_API_KEY: KEY });
+  const { api } = await setUp(t, { fauxMonid: new URL("./fixtures/faux-monid.mjs", import.meta.url).pathname });
+  const ENRICH = "monid:faux/person/enrich";
+  const output_schema = { ...SCHEMA, "x-landed": { any_of: [{ tool: ENRICH }], unless: UNLESS } };
+  for (const [id, grant] of [["endpoint", ENRICH], ["provider", "monid:faux/*"]]) {
+    await make(api, id, { tools: [grant], tool_settings: { [grant]: { permission: "allow" } }, output_schema });
+    completed((await ran(api, id, `Call ${wireName(ENRICH)} with ${JSON.stringify({ body: { name: "Ada" } })}`)).run);
+    needsReview((await ran(api, id, "Answer only.")).run);
+  }
 });
 
 test("a follow-up message to a run that needs review is taken, and a call that lands then clears it", { timeout: 120_000 }, async (t) => {

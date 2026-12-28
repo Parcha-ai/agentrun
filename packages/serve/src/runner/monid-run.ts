@@ -478,6 +478,7 @@ export function withMonid(mcp: ClaimMcp | undefined, monid: ClaimMonid | undefin
     ...(mcp?.recoverCuts && { recoverCuts: mcp.recoverCuts }),
     unconnected: mcp?.unconnected ?? [],
     ...(mcp?.leftOut ? { leftOut: mcp.leftOut } : {}),
+    ...(mcp?.leftOutTools ? { leftOutTools: mcp.leftOutTools } : {}),
     catalogOf: (tool) => mcp?.catalogOf(tool) ?? monid.catalogOf(tool),
     argumentsOf: (name) => mcp?.argumentsOf(name),
     schemaOf: (name) => mcp?.schemaOf?.(name) ?? monid.schemaOf?.(name),

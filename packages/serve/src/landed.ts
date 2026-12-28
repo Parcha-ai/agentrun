@@ -11,8 +11,8 @@ const MAX_CALLS = 8;
 const MAX_UNLESS = 200;
 
 export interface LandedRule {
-  /** A call of any one of these lands the run. `tool`: an MCP tool's own name, whatever its server, else a tool's plain
-   *  name. `args`: the values the call's arguments hold, each exactly. */
+  /** A call of any one of these lands the run. `tool`: an MCP tool's own name, whatever its server, a monid
+   *  endpoint's catalog name (`monid:<provider>/<endpoint>`), else a tool's plain name. `args`: the values the call's arguments hold, each exactly. */
   readonly any_of: readonly { readonly tool: string; readonly args?: Readonly<Record<string, unknown>> }[];
   /** Why the run waits for a person when none landed. */
   readonly unless: string;
@@ -40,12 +40,15 @@ export function landedProblem(schema: Record<string, unknown>): string | undefin
 
 /** Why a run waits for a person, when it does: `schema`'s `unless`, for a run given one of its `x-landed` tools (`tools`,
  *  the names its tools are offered by and the catalog names it was granted) whose `entries` (its whole journal) show no call of one that landed: run to
- *  a good end, never an error result, with every `args` value. `catalogOf`: an MCP tool's catalog name by the name the
+ *  a good end, never an error result, with every `args` value. `catalogOf`: an MCP tool's or a monid endpoint's catalog name by the name the
  *  journal records (ClaimMcp.catalogOf). Undefined too for a schema with no rule, or one a save would refuse. */
 export function notLanded(schema: unknown, entries: Parameters<typeof toolCalls>[0], tools: readonly string[], catalogOf: (name: string) => string | undefined): string | undefined {
   if (!isObject(schema) || schema[X_LANDED] === undefined || landedProblem(schema)) return undefined;
   const { any_of: calls, unless } = schema[X_LANDED] as LandedRule;
-  const named = (tool: string) => (name: string) => (mcpNameOf(catalogOf(name) ?? name)?.tool ?? name) === tool;
+  const named = (tool: string) => (name: string) => {
+    const catalog = catalogOf(name) ?? name;
+    return (mcpNameOf(catalog)?.tool ?? catalog) === tool;
+  };
   const given = calls.filter((call) => tools.some(named(call.tool)));
   if (given.length === 0) return undefined;
   const landed = given.some((call) => {

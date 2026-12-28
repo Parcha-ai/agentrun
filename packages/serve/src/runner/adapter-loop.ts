@@ -4972,12 +4972,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   }
 
   /** The reason this run's end waits for a person: its agent was given a tool its output schema names in `x-landed`
-   *  (offered this claim, or granted and its server not there to offer it) and no call landed. A replay or an audit's
+   *  (offered this claim, or left out of it for want of its server's credential, or granted by name) and no call landed. A replay or an audit's
    *  shadow (learningChild) makes no outside call to check. */
   async function missedCall(theGate: Gate): Promise<string | undefined> {
     const spec = specNow;
     if (!spec || spec.learningChild || !namesLanded(spec.outputSchema)) return undefined;
-    return notLanded(spec.outputSchema, await journalEntries(theGate.journal, context), [...offeredTools, ...(spec.grantedTools ?? [])], (name) => mcp.current?.catalogOf(name));
+    return notLanded(spec.outputSchema, await journalEntries(theGate.journal, context), [...offeredTools, ...(mcp.current?.leftOutTools ?? []), ...(spec.grantedTools ?? [])], (name) => mcp.current?.catalogOf(name));
   }
 
   /** The end's patch from the run's spec (AdapterRunSpec.endPatch), bounded (END_PATCH_MS): late or failing, the end says
