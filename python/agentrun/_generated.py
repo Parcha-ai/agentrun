@@ -11362,6 +11362,7 @@ class MessageCreate(_MessageCreateRequired, total=False):
     max_cost_usd: float
     after_message_id: str | None
     question_asked_at: str
+    if_answered: Literal["pass_on"]
     follow_up_after: str
     resolve_only: Literal[True]
     expect_mode: Literal["steer", "answer", "follow_up"]
@@ -11404,6 +11405,7 @@ class QuestionAnswerCreate(_QuestionAnswerCreateRequired, total=False):
     file_ids: list[Id]
     max_cost_usd: float
     after_message_id: str | None
+    if_answered: Literal["pass_on"]
     follow_up_after: str
     resolve_only: Literal[True]
     expect_mode: Literal["answer"]
@@ -11460,6 +11462,7 @@ class _MessageResultRequired(TypedDict):
 
 class MessageResult(_MessageResultRequired, total=False):
     max_cost_usd: float
+    passed_on: Literal[True]
 
 
 class PauseRunResponse(TypedDict):

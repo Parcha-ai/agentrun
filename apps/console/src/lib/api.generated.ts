@@ -1091,6 +1091,7 @@ export interface components {
     max_cost_usd?: number;
     after_message_id?: string | null;
     question_asked_at?: string;
+    if_answered?: "pass_on";
     follow_up_after?: string;
     resolve_only?: true;
     expect_mode?: "steer" | "answer" | "follow_up";
@@ -1123,6 +1124,7 @@ export interface components {
     state: components["RunState"];
     poll_after_ms: number;
     max_cost_usd?: number;
+    passed_on?: true;
   };
   Meter: "tokens" | "agent_time" | "browser_time" | "disk" | "tools" | "learning" | "compute_time";
   NextAction: components["RequestAction"] | components["PersonAction"];

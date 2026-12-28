@@ -318,11 +318,13 @@
         "Limits.sealed_model_login_max_bytes",
         "Limits.free_model_requests",
         "MessageResult.max_cost_usd",
+        "MessageResult.passed_on",
         "MessageCreate.answers",
         "MessageCreate.file_ids",
         "MessageCreate.max_cost_usd",
         "MessageCreate.after_message_id",
         "MessageCreate.question_asked_at",
+        "MessageCreate.if_answered",
         "MessageCreate.follow_up_after",
         "MessageCreate.resolve_only",
         "MessageCreate.expect_mode",
@@ -78042,6 +78044,13 @@
             "description": "The `asked_at` of the question this message answers, as the run's `pending` (kind `question`) read it: the message is sent only as that answer. While the run waits on another question, or on none (answered meanwhile, by this route or on its page, or it went on), it is 412 `precondition_failed` with `details.reason` `question_not_pending` and `details.question_asked_at` the question it waits on now (null for none), and nothing is written. Checked in the same turn as the message's write on this server, so two answers to one question sent to it at once write one. A client that answers a form for the question sends it, so its answer never lands as a steer or a follow-up. 422 `input_invalid` at `question_asked_at` for a value that is not a non-empty string, or beside `trigger_firing`.",
             "x-agentrun-serve": "messagequestion/1"
           },
+          "if_answered": {
+            "enum": [
+              "pass_on"
+            ],
+            "description": "What becomes of an answer whose question was already answered. Absent: 412, as `question_asked_at` says. `pass_on`: while the question it names still waits, an ordinary answer; once it was answered and the run waits on nothing, the words are written once as a plain message with one sentence in front, \"This came after the question was answered. It is not the answer.\", and the reply is the 202 with `passed_on: true` and `mode` `follow_up`. That message answers no question and no approval asked later: it runs as a turn of its own after the one at work. A completed run takes it as its next turn. While the run waits on another question, an approval, its budget cap, a sign-in or hand-over, or a turn a person stopped, it is 412 `precondition_failed` with `details.reason` `question_not_pending` as without the field, and nothing is written; a cancelled or failed run, or an archived agent's, refuses it as it refuses any message. With `answers`, the question's wording may be gone, so each is written by its number (\"Question 1:\") with its picks, text and note, the picks not checked against the options; the written message is at most 20000 characters. A repeat with the same Idempotency-Key answers as the first. Learning keeps the person's words without the sentence. Needs `question_asked_at`; 422 `input_invalid` at `if_answered` without it, for another value, or with `trigger_firing`, `follow_up_after`, `max_cost_usd`, `model_access` or an `expect_mode` other than `answer`. An earlier server refuses the field (422).",
+            "x-agentrun-serve": "messagepasson/1"
+          },
           "follow_up_after": {
             "type": "string",
             "description": "With an Idempotency-Key and expect_mode follow_up, reopen only this completed_turn. Never deliver to a later turn.",
@@ -78297,6 +78306,11 @@
             "type": "number",
             "description": "The run's whole-run cap in USD after the message, when the message sent `max_cost_usd`; absent otherwise.",
             "x-agentrun-serve": "lowercap/1"
+          },
+          "passed_on": {
+            "const": true,
+            "description": "Set when a message with `if_answered` came after its question was answered and was passed on as a plain message (`mode` `follow_up`); absent when it was the answer, or sent without the field.",
+            "x-agentrun-serve": "messagepasson/1"
           }
         }
       },

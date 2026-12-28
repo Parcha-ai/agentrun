@@ -1545,6 +1545,7 @@ export type MessageCreate = {
   max_cost_usd?: number;
   after_message_id?: string | null;
   question_asked_at?: string;
+  if_answered?: "pass_on";
   follow_up_after?: string;
   resolve_only?: true;
   expect_mode?: "steer" | "answer" | "follow_up";
@@ -1582,6 +1583,7 @@ export type QuestionAnswerCreate = {
   max_cost_usd?: number;
   after_message_id?: string | null;
   question_asked_at: string;
+  if_answered?: "pass_on";
   follow_up_after?: string;
   resolve_only?: true;
   expect_mode?: "answer";
@@ -1616,6 +1618,7 @@ export type MessageResult = {
   state: RunState;
   poll_after_ms: number;
   max_cost_usd?: number;
+  passed_on?: true;
 };
 
 export type RunCreate = {
