@@ -842,6 +842,115 @@ test("a lost answer, sent again and refused with 429: the next send keeps the ke
   assert.equal(new Set(stand.seen.messages.map((m) => m.key)).size, 1, "one key");
 });
 
+const later = (retry_after_ms, message = "The server is busy.") => ({ error: { code: "unavailable", message, retryable: true, retry_after_ms } });
+const GOES_IN = "It goes in by itself in about 1 s. Keep this terminal open until then.";
+/** A completed run whose POSTs are answered by `refusals` ([status, body]) in turn, then taken; its history holds what
+ *  was taken. */
+async function endedRun(t, refusals) {
+  const taken = [];
+  const stand = await standIn(t, {
+    answers: (n) => (n === 1 || taken.length ? undefined : 404),
+    status: "completed",
+    history: () => ({ ...HISTORY, history: [...HISTORY.history, ...taken.map((content, i) => ({ role: "user", content, timestamp: i + 2 }))] }),
+    onMessage: (entry, { json, run }) => {
+      const next = refusals.shift();
+      if (next) return json(...next);
+      taken.push(entry.body.content);
+      run.status = "running";
+      return json(202, { message_id: "m-1", status: "queued" });
+    },
+  });
+  const run = joined(t, stand);
+  await shows(run, ENDED_NOTICE);
+  return { stand, run };
+}
+
+test("a message the server can't take yet is kept: its words and the wait said, then sent once more under the same key", { timeout: 60_000 }, async (t) => {
+  const { stand, run } = await endedRun(t, [[503, later(200)]]);
+  say(run, "go on");
+  await shows(run, `The server is busy. ${GOES_IN}`);
+  await until(() => run.over() || stand.seen.messages.length === 2, "sent once more");
+  assert.deepEqual(stand.seen.messages[1], stand.seen.messages[0], "the same words and key");
+  await drawn(run);
+  await sleep(300);
+  const screen = await onOneLine(run);
+  assert.equal(screen.split("go on").length - 1, 1, screen);
+  assert.doesNotMatch(screen, /may have your message/);
+});
+
+test("a message refused again after its wait is not sent a third time: the server's words, the text in the editor", { timeout: 60_000 }, async (t) => {
+  for (const second of [[503, later(200, "Still busy.")], [500, { error: { code: "internal", message: "Still busy." } }]]) {
+    const { stand, run } = await endedRun(t, [[503, later(200)], second]);
+    say(run, "go on");
+    await shows(run, "agentrun: Still busy.");
+    await sleep(600);
+    assert.equal(stand.seen.messages.length, 2);
+    assert.match(await run.term.screen(), /go on/);
+    assert.doesNotMatch(await onOneLine(run), /Still busy\. It goes in|may have your message/);
+  }
+});
+
+test("a fault keeps its words and a wait past 10 minutes is not waited for: one POST each, the text in the editor", { timeout: 60_000 }, async (t) => {
+  for (const [refusal, words] of [
+    [[503, { error: { code: "unavailable", message: "The server is busy." } }], "may have your message"],
+    [[429, later(20 * 60_000, "Come back later.")], "agentrun: Come back later."],
+    [[503, later(20 * 60_000, "Come back later.")], "agentrun: Come back later."],
+  ]) {
+    const { stand, run } = await endedRun(t, [refusal]);
+    say(run, "go on");
+    await shows(run, words);
+    await sleep(300);
+    assert.equal(stand.seen.messages.length, 1);
+    assert.match(await run.term.screen(), /go on/);
+    assert.doesNotMatch(await onOneLine(run), /goes in by itself/);
+  }
+});
+
+test("a second message typed while one is kept stays in the editor; left during the wait, nothing more is sent and the last line says so", { timeout: 60_000 }, async (t) => {
+  const { stand, run } = await endedRun(t, [[503, later(3_000)]]);
+  say(run, "go on");
+  await shows(run, "It goes in by itself in about 3 s.");
+  say(run, "and then this");
+  await shows(run, "your message before this one goes in first");
+  assert.match(await run.term.screen(), /and then this/);
+  run.term.type("\x04");
+  // Ctrl+D leaves an editor with text in it alone, as pi's does.
+  run.term.type("\x03");
+  run.term.type("\x04");
+  assert.equal(await within(run.code), 0, run.err());
+  await sleep(3_300);
+  assert.equal(stand.seen.messages.length, 1);
+  assert.equal(run.err().trimEnd().split("\n").at(-1), "agentrun pi: your last message was not sent: the run was not ready.", run.err());
+});
+
+test("left while words whose first answer was lost are kept: the run may have them, and they are never said not sent", { timeout: 60_000 }, async (t) => {
+  // Sent again from the ended notice, and sent again once back on the run.
+  await Promise.all(["ended", "running"].map(async (after) => {
+    const stand = await standIn(t, {
+      answers: () => (stand.run.status === "completed" ? 404 : undefined),
+      onMessage: (_entry, { req, json, run, seen }) => {
+        if (seen.messages.length > 1) return json(503, later(3_000));
+        run.status = after === "ended" ? "completed" : "running";
+        req.socket.destroy();
+      },
+    });
+    const run = joined(t, stand);
+    await drawn(run);
+    stand.run.status = "completed";
+    await shows(run, ENDED_NOTICE);
+    say(run, "go on");
+    if (after === "ended") await shows(run, "the server did not answer");
+    else await until(async () => stand.seen.messages.length === 1 && !(await onOneLine(run)).includes(ENDED_NOTICE), "back on the run");
+    await sleep(300);
+    run.term.type("\r");
+    await shows(run, "It goes in by itself in about 3 s.");
+    run.term.type("\x04");
+    assert.equal(await within(run.code), 0, run.err());
+    assert.equal(run.err().trimEnd().split("\n").at(-1), "agentrun pi: the run may still have taken your last message: read it before you send it again.", `${after}: ${run.err()}`);
+    assert.doesNotMatch(run.err(), /was not sent/, after);
+  }));
+});
+
 /** Spawn `agentrun pi` as its own process so signals reach it as a person's do. */
 const PI_CHILD = `
 import { runLocal } from ${JSON.stringify(new URL("../lib/cli.mjs", import.meta.url).href)};

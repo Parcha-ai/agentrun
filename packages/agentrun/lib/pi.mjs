@@ -16,7 +16,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { attachOf, refusal, refusedClose } from "./claude.mjs";
 import { endedFirst } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, call, endOf, endRead, goOn, ID, paneUp, PAUSED_POLL_MS, QUIET, READY_MS, REFUSED, refusedMessages, sayCapKept, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, call, endOf, endRead, goOn, ID, notYet, paneUp, PAUSED_POLL_MS, QUIET, READY_MS, REFUSED, refusedMessages, sayCapKept, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
 
 /** The model of the agent this command makes on AgentRun cloud when there is none to run, by its provider there: the
  *  cloud takes no bare id on pi. Any other server's own model is the one its agents are made on: it may reach no other. */
@@ -149,16 +149,30 @@ export const PI = {
     let lastAnswer;
     // A message of the TUI's to the run without its session: undefined once taken, else why not. `send` keeps its key, so the
     // same one sent again after a lost answer is still one message.
-    const post = async (send, signal) => {
-      const again = send.key !== undefined;
-      send.key ??= randomUUID();
+    const sendOnce = async (send, signal, again) => {
       const body = { content: send.text, ...(send.asked ? { question_asked_at: send.asked } : {}) };
       const said = await call(cli, target, QUIET, "POST", `/runs/${encodeURIComponent(runId)}/messages`, body, { headers: { "Idempotency-Key": send.key }, signal: AbortSignal.any([signal, AbortSignal.timeout(POST_MS)]) }).catch(() => undefined);
       if (said?.answer) return;
       const { status, code, message } = said?.refused ?? {};
-      if (!(status < 500) || status === 408 || (status === 409 && code === "idempotency_in_progress")) return { lost: true, say: "agentrun: the server did not answer, and may have your message: send the same words again, and it is still one message" };
+      const later = notYet(said?.refused);
+      // For now only. One sent again after a lost answer keeps its key: this says nothing of the first try.
+      if (later) return { ...(again ? { lost: true } : {}), say: `agentrun: ${shown(message)}`, ...later };
+      if (!(status < 500) || status === 408 || (status === 409 && code === "idempotency_in_progress")) return { lost: true, say: "agentrun: the server did not answer, and may have your message: send the same words again, and it is still one message", ...(said?.refused ? { words: `agentrun: ${shown(message)}` } : {}) };
       // A 429 comes before the key is looked at: it says nothing of the first try, whose answer was lost.
       return { ...(again && status === 429 ? { lost: true } : {}), say: `agentrun: ${shown(message)}` };
+    };
+    // One the server can't take yet is kept for the wait it names, then sent once more under its key.
+    const post = async (send, signal) => {
+      const again = send.key !== undefined;
+      send.key ??= randomUUID();
+      const why = await sendOnce(send, signal, again);
+      if (!why?.ms) return why;
+      pausing?.keeping(`${why.say} ${why.sentence}`, why.lost);
+      await sleep(why.ms, undefined, { signal }).catch(() => {});
+      if (signal.aborted) return why;
+      pausing?.keeping();
+      const second = await sendOnce(send, signal, again);
+      return second && { ...second, say: second.words ?? second.say };
     };
     const attach = async ({ signal, say: link, wake, send }) => {
       const on = AbortSignal.any([signal, unheard.signal]);
@@ -234,6 +248,12 @@ export const PI = {
       if (!heard && ownRun) await ownRun("its terminal never attached", how.signal === "SIGHUP" ? QUIET : io);
       return 1;
     }
+    // What became of the last message typed is the last line said.
+    const done = (code) => {
+      if (how.unsent) io.stderr.write(`${say}: your last message was not sent: the run was not ready.\n`);
+      if (how.unsure) io.stderr.write(`${say}: the run may still have taken your last message: read it before you send it again.\n`);
+      return code;
+    };
     if (capLine) io.stderr.write(`${capLine}\n`);
     // A socket the server closed with 1000: the run's end when its read says so (read for its words alone, END_READ_MS),
     // or the server's close said it.
@@ -246,16 +266,14 @@ export const PI = {
       if (status || runEnded) finished = { status };
     }
     for (const line of unsaid) io.stderr.write(`${line}\n`);
-    if (how.unsent) io.stderr.write(`${say}: your last message was not sent: the run was not ready.\n`);
-    if (how.unsure) io.stderr.write(`${say}: the run may still have taken your last message: read it before you send it again.\n`);
     if (finished) {
       io.stderr.write(`${say}: run ${runId} ended${finished.status ? ` (${finished.status})` : ""}: its pi session with it${goOn(finished.status, runId, targetFlags(values))}\n`);
-      return 0;
+      return done(0);
     }
     const back = againCommand(say, values, runId, agent);
     if (how.paused) {
       io.stderr.write(`${say}: run ${runId} stays paused; a message wakes it. To attach again: ${back}\n`);
-      return 0;
+      return done(0);
     }
     if (how.closed || how.failed) {
       const { code, reason } = how.closed ?? {};
@@ -265,13 +283,13 @@ export const PI = {
       const cancelled = !heard && ownRun;
       if (cancelled) await ownRun(unheard.signal.aborted ? "its terminal never attached" : undefined);
       io.stderr.write(`${say}: ${words}\n${cancelled || refused ? "" : `  To attach again: ${back}\n`}`);
-      return 1;
+      return done(1);
     }
     if (waiting || how.parked === "question") {
       io.stderr.write(`${say}: run ${runId} ${waiting ?? "waits for you in the console"}, and goes on once it has your answer. To attach again then: ${back}\n`);
-      return 0;
+      return done(0);
     }
     io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId} --content TEXT${targetFlags(values)}, or the console\n`);
-    return 0;
+    return done(0);
   },
 };

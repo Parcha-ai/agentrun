@@ -30,7 +30,7 @@ import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
 import { PinError, cacheOf, socketIn } from "./pin.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, dial, endOf, END_READ_MS, endRead, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, probe, QUIET, recordPace, REFUSED, refusedMessages, RUN_PAUSED, sayCapKept, signalled, silentMsOf, startingSignals, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, dial, endOf, END_READ_MS, endRead, goOn, ID, notYet, paneUp, PAUSED_WORDS, pausedWait, probe, QUIET, recordPace, REFUSED, refusedMessages, RUN_PAUSED, sayCapKept, signalled, silentMsOf, startingSignals, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
 export { QUIET, signalled, startingSignals };
 
 /** `text` with no terminal control in it: escape sequences (CSI, OSC, DCS and the rest) and every C0 and C1 control but a
@@ -418,6 +418,7 @@ const unsaid = (refused) => refused.status >= 500 || refused.status === 408 || r
  *  says whether the run has it, it is sent again under the same key, so the run has it once. Once Codex is left (`left`),
  *  the send under way has POST_LEFT_MS more, and there is no other. */
 export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS }) {
+  const unconfirmed = new Set(); // the keys of messages left not confirmed
   return async (content, { at }, key, left) => {
     const late = new AbortController();
     let timer;
@@ -430,10 +431,14 @@ export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS })
       for (let n = 1; ; n++) {
         const { answer, refused } = await send();
         if (answer) return undefined;
+        // For now only, at the first try under this key: not taken, and given back at once, since Codex draws nothing and
+        // reads no key until its turn/start is answered.
+        const later = n === 1 && !unconfirmed.has(key) && refused?.code !== "idempotency_in_progress" ? notYet(refused) : undefined;
+        if (later) return { words: `Not sent: ${printable(refused.message).slice(0, 300)} Send it again in about ${later.about}.` };
         // Turned away for its rate after a try with no answer: that says nothing of the first.
         if (refused && !unsaid(refused) && !(refused.status === 429 && n > 1)) return { words: `Not sent: ${printable(refused.message).slice(0, 300)}` };
         if (n < POSTS) await sleep(againMs, undefined, { signal: left }).catch(() => {});
-        if (n === POSTS || left?.aborted) return { words: UNSURE, unsure: true };
+        if (n === POSTS || left?.aborted) return unconfirmed.add(key), { words: UNSURE, unsure: true };
       }
     } finally {
       left?.removeEventListener("abort", onLeave);

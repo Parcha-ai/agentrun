@@ -18,7 +18,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
 import { childSignals, endedFirst, keptTerminal, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, endOf, goOn, ID, paneUp, probe, QUIET, recordPace, REFUSED, sayCapKept, signalled, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, endOf, goOn, ID, notYet, paneUp, probe, QUIET, recordPace, REFUSED, sayCapKept, signalled, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
 
 /** The ends a message goes on from, with the conversation as it was. */
@@ -252,8 +252,9 @@ export const CLAUDE = {
         if (said?.answer) return { id: said.answer.message_id };
         // The run is past the question the person saw: these words never answer another.
         if (said?.refused?.status === 412) return { moved: true };
-        if (said?.refused?.status < 500) return { refused: printable(said.refused.message) };
-        return { refused: "the server did not answer, and may have your message: send the same words again, and it is still one message", unsure: true };
+        const later = notYet(said?.refused);
+        if (said?.refused?.status < 500 || later) return { refused: printable(said.refused.message), ...later };
+        return { refused: "the server did not answer, and may have your message: send the same words again, and it is still one message", unsure: true, ...(said?.refused ? { words: printable(said.refused.message) } : {}) };
       };
       shim = await startClaudeShim({ runId, silentMs: silentMsOf(env), attach: attachOf(target, path, { signal: attaching.signal }), state: async () => awayOf(await readNow()), post, started: model?.split("/").at(-1).replace(/^(claude-[a-z]+-\d+)\.(\d+)$/, "$1-$2") });
     } catch (error) {
@@ -329,6 +330,9 @@ export const CLAUDE = {
     const sayKept = () => {
       if (kept.saved.length) io.stderr.write(`  Saved in this folder: ${kept.saved.map((name) => printable(name)).join(", ")}\n`);
       if (kept.left.length) io.stderr.write(`  Not saved in this folder, still at: ${kept.left.map((path) => printable(path)).join(", ")}\n`);
+      // Last, so that one of these is the command's last line.
+      if (shim.unsure) io.stderr.write(`${say}: the run may still have taken your message "${shim.unsure}": read it before you send it again\n`);
+      for (const words of shim.unsent) io.stderr.write(`${say}: your message "${words}" was not sent: the terminal closed before the run was back\n`);
     };
     if (unstarted) {
       await ownRun?.("its terminal never started");
@@ -359,7 +363,6 @@ export const CLAUDE = {
     for (const until = Date.now() + END_WRITTEN_MS; runEnded && !endOf(read) && !atCap(read, runId, "") && Date.now() < until; read = (await endRead()) ?? read) await sleep(250);
     const waits = atCap(read, runId, targetFlags(values));
     for (const line of shim.refusedHere(ended?.refused ?? read?.refused_messages)) io.stderr.write(`${say}: ${line}\n`);
-    for (const words of shim.unsent) io.stderr.write(`${say}: your message "${words}" was not sent: the terminal closed before the run was back\n`);
     if (!waits) {
       const status = endOf(read);
       if (status || runEnded) ended = { status };

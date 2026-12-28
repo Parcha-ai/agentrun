@@ -367,6 +367,9 @@ export class PiScreen {
   }
 
   get asleep() { return this.park !== undefined; }
+  /** A message is kept for the server's wait, said in `line`, until it is sent once more (no `line`). `lost`: an earlier
+   *  send of it got no answer, so the run may have it. */
+  keep(line, lost) { this.kept = line === undefined ? undefined : lost ? "unsure" : "unsent"; if (line) this.say(line, "warning"); }
   restore(text) { if (text) this.editor.setText([text, this.editor.getText()].filter(Boolean).join("\n")), this.ui.requestRender(); }
 
   /** What a POST sends. The words of a message whose answer was lost go again as they went, under its key, so they are
@@ -478,6 +481,7 @@ export class PiScreen {
     if (asked.local === "quit") return this.quit("quit");
     if (asked.local === "help") return this.say(HELP);
     if (asked.refused) return this.say(asked.refused, "warning");
+    if (this.kept) return this.editor.setText(text), this.say("agentrun: your message before this one goes in first", "warning");
     // Before the first attach or while reconnecting: one line waits and goes in once the history is drawn.
     if (!this.synced && !this.queued && !this.blocked && !this.sending) {
       this.queued = { text, followUp };
@@ -700,6 +704,7 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
   pausing?.({
     asleep: () => screen.asleep,
     told: (line) => screen.say(line, "error"),
+    keeping: (line, lost) => screen.keep(line, lost),
     looking: () => {
       const at = turn;
       return (answer) => {
@@ -806,5 +811,5 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
   for (const [signal, onSignal] of signals) process.off(signal, onSignal);
   socket?.close(1000);
   await screen.stop();
-  return { ...result, ...(result.left && screen.park ? (screen.park.mode === "paused" ? { paused: true } : { parked: screen.park.mode }) : {}), ...(screen.queued ? { unsent: true } : {}), ...(screen.sending ? { unsure: true } : {}) };
+  return { ...result, ...(result.left && screen.park ? (screen.park.mode === "paused" ? { paused: true } : { parked: screen.park.mode }) : {}), ...(screen.queued || screen.kept === "unsent" ? { unsent: true } : {}), ...(screen.kept === "unsure" || (screen.sending && !screen.kept) ? { unsure: true } : {}) };
 }

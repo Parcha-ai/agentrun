@@ -1548,3 +1548,93 @@ test("'/agents is the folder' at a question goes in as the answer", async (t) =>
   assert.equal((await type("typed-1", "/agents is the folder")).status, 200);
   assert.deepEqual(run.posts, [{ content: "/agents is the folder", key: "typed-1" }]);
 });
+
+/** A refusal for now only, as `post` answers it. */
+const notNow = (ms = 30) => ({ refused: "The server is busy.", ms, sentence: "It goes in by itself in about 1 s. Keep this terminal open until then." });
+const BEHIND = "agentrun: your message was not sent: the one before it did not go in";
+const untilRead = async (check) => {
+  for (const end = Date.now() + 3000; !(await check()); await sleep(10)) if (Date.now() > end) throw new Error("timed out");
+};
+/** A shim on an ended run, its first POSTs answered by `answers`. */
+async function endedShim(t, answers, options) {
+  const made = await sessionLost(t, {}, options);
+  made.run.now = { ended: "completed" };
+  made.run.answers.push(...answers);
+  made.run.leave();
+  await untilRead(async () => (await made.notices()).some((words) => words.includes("ended while this terminal was away")));
+  return made;
+}
+
+test("a message kept for the server's wait, longer than the TUI waits: answered at once, sent once more, and drawn once", async (t) => {
+  const { run, type, drawn, notices } = await endedShim(t, [notNow(150)], { holdMs: 20 });
+  assert.equal((await type("typed-1", "fix the tests")).status, 200);
+  await until(() => run.posts.length === 2);
+  assert.deepEqual(run.posts, [{ content: "fix the tests", key: "typed-1" }, { content: "fix the tests", key: "typed-1" }]);
+  run.back({ type: "user", uuid: "theirs", message: { role: "user", content: "fix the tests" } });
+  await sleep(200);
+  assert.equal((await drawn()).filter(([, text]) => text === "fix the tests").length, 0, "the TUI drew it as typed: no copy of the run's");
+  assert.equal((await notices()).filter((words) => words === "agentrun: The server is busy. It goes in by itself in about 1 s. Keep this terminal open until then.").length, 1);
+  assert.doesNotMatch((await notices()).join("\n"), /out of reach|still waking/);
+});
+
+test("a second message typed while one is kept goes in after it, and not at all when the first is given back", async (t) => {
+  const taken = await endedShim(t, [notNow(200)]);
+  const first = taken.type("typed-1", "one");
+  await until(() => taken.run.posts.length === 1);
+  const second = taken.type("typed-2", "two");
+  await sleep(50);
+  assert.deepEqual([taken.run.posts.length, taken.hub.got.length], [1, 0]);
+  assert.equal((await first).status, 200);
+  taken.run.back();
+  await until(() => taken.hub.got.length === 1);
+  taken.hub.send({ ack: taken.hub.got[0].ack });
+  assert.equal((await second).status, 200);
+  assert.deepEqual([taken.run.posts.map((post) => post.content), taken.hub.got[0].event.uuid], [["one", "one"], "typed-2"]);
+
+  const back = await endedShim(t, [notNow(200), { refused: "Still busy." }]);
+  const one = back.type("typed-1", "one");
+  await until(() => back.run.posts.length === 1);
+  const two = back.type("typed-2", "two");
+  assert.match((await one).body, /Still busy\./);
+  assert.ok((await two).body.includes(BEHIND), (await two).body);
+  assert.equal(back.run.posts.length, 2);
+  // What is typed after that is a message like any other.
+  assert.equal((await back.type("typed-3", "three")).status, 200);
+  assert.equal(back.run.posts.at(-1).content, "three");
+});
+
+test("a kept message is not sent again once the run has gone on, or the terminal closed", async (t) => {
+  const moved = await endedShim(t, [notNow(100)]);
+  const answer = moved.type("typed-1", "go on");
+  await until(() => moved.run.posts.length === 1);
+  moved.run.now = {};
+  assert.match((await answer).body, /your message was not sent: the run has gone on meanwhile/);
+  assert.equal(moved.run.posts.length, 1);
+
+  const left = await endedShim(t, [notNow(100)], { holdMs: 20 });
+  assert.equal((await left.type("typed-1", "go on")).status, 200);
+  assert.deepEqual(left.shim.unsent, ["go on"]);
+  left.shim.close();
+  await sleep(250);
+  assert.deepEqual([left.run.posts.length, left.shim.unsent], [1, ["go on"]]);
+});
+
+test("words sent again after a lost answer and then kept are not named as not sent: `unsure` names them", async (t) => {
+  const { shim, type } = await endedShim(t, [{ refused: "no answer came", unsure: true }, notNow(5_000)], { holdMs: 20 });
+  assert.equal((await type("typed-1", "go on")).status, 422);
+  assert.equal((await type("typed-2", "go on")).status, 200);
+  await sleep(100);
+  assert.deepEqual([shim.unsent, shim.unsure], [[], "go on"]);
+  shim.close();
+  assert.deepEqual([shim.unsent, shim.unsure], [[], "go on"]);
+});
+
+test("words sent again after a lost answer keep their key when the server then says not yet, however long the wait", async (t) => {
+  const lost = { refused: "no answer came", unsure: true };
+  for (const [refusal, posts] of [[[{ refused: "Come back later.", about: "20 min" }], 3], [[notNow(), { refused: "Still busy.", about: "1 s", ms: 30 }], 4]]) {
+    const { run, type } = await endedShim(t, [lost, ...refusal]);
+    for (const uuid of ["typed-1", "typed-2"]) assert.equal((await type(uuid, "go on")).status, 422);
+    assert.equal((await type("typed-3", "go on")).status, 200);
+    assert.deepEqual(run.posts.map((post) => post.key), Array(posts).fill("typed-1"));
+  }
+});
