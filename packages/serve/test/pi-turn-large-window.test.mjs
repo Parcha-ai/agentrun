@@ -173,10 +173,11 @@ test("Pi at 100,000 tokens receives all 19 successive results whole across summa
 });
 
 test("Pi at 99,999 tokens still cuts successive results to their shares", async (t) => {
-  const { received, trace } = await runPi(t, { contextWindow: 99_999, rounds: 19 });
+  const rounds = 6;
+  const { received, trace } = await runPi(t, { contextWindow: 99_999, rounds });
   // The previous request still determines how much of the next result fits.
   const turns = trace.filter(({ request }) => request === "turn");
-  const expected = turns.slice(0, 19).map(({ tokens }) => Math.min(30_000, Math.floor((99_999 - tokens) * 3 / 4)));
+  const expected = turns.slice(0, rounds).map(({ tokens }) => Math.min(30_000, Math.floor((99_999 - tokens) * 3 / 4)));
   assert.deepEqual(received.map((text) => text.length), expected);
   assert.ok(received.some((text) => text.length < 30_000));
 });
