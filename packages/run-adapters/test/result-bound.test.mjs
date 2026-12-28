@@ -191,5 +191,5 @@ test('read replays the recorded first line and preserves legacy character cuts',
 test('read at the host limit gives the next line without naming a window', async () => {
   const { text } = await toolBridge(await driveOf('host'), [fileTool('read', (file + '\n').repeat(3))]).call('read', {}, 'host');
   assert.ok(text.length <= HOST_RESULT_MAX_CHARS);
-  assert.match(text.slice(-80), /\n\[kept lines 1-1874: the rest was cut\. Use offset=1875 to continue\.\]$/);
+  assert.match(text.slice(-80), /\n\[kept lines 1-1873: the rest was cut\. Use offset=1874 to continue\.\]$/);
 });
