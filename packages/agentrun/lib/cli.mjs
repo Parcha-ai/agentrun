@@ -19,6 +19,7 @@ import { basename, delimiter, isAbsolute, join, resolve, win32 } from "node:path
 import { parseArgs } from "node:util";
 import { COMMANDS, SECRET_ROUTES } from "./commands.generated.mjs";
 import { ALL, FLAGS, MAX_PAGES, REQUEST_MS, START_ANSWER_MS, START_MS, WAIT, backoff, followTimeline, fundsLine, pause, timelineMark, timerMs, waitRun } from "./follow.mjs";
+import { proxied, throughProxy } from "./https-proxy.mjs";
 import { guarded, refusalExit } from "./login.mjs";
 import { LOCAL } from "./local.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
@@ -38,6 +39,8 @@ const ACCEPT = "application/json, */*";
 const JSON_TYPE = /^application\/(?:[\w.+-]+\+)?json\b/;
 // A header value fetch takes: no line break or other control character, nothing outside Latin-1.
 const BAD_HEADER = /[\0-\x08\x0a-\x1f\x7f]|[^\0-\xff]/;
+// OpenSSL's codes for a certificate whose signer Node.js doesn't know.
+const UNTRUSTED = /SELF_SIGNED_CERT|^UNABLE_TO_(GET_ISSUER_CERT|VERIFY_LEAF_SIGNATURE)/;
 
 class Exit extends Error {
   constructor(code, message) {
@@ -307,7 +310,10 @@ function targetOf(values, env) {
   if (BAD_HEADER.test(token)) throw new Exit(4, "The API key is not a valid header value (it holds a line break, a control character or a character outside Latin-1).");
   // A server that isn't this machine's, not reached: its address and the setting that named it, never advice to start
   // one here.
-  const far = !isLocal && named ? (code) => `Cannot reach the server at ${base} (${code}), the address ${named.setting} names. Check this machine's network, or ${named.fix}.` : undefined;
+  const check = (code) => UNTRUSTED.test(code) ? "Node.js does not trust the certificate it answered with: where a company's proxy signs its own, set NODE_USE_SYSTEM_CA=1 to trust what this machine trusts"
+    : proxied(base) ? "It is reached through the proxy HTTPS_PROXY names: check that proxy, name the server in NO_PROXY"
+    : "Check this machine's network";
+  const far = !isLocal && named ? (code) => `Cannot reach the server at ${base} (${code}), the address ${named.setting} names. ${check(code)}, or ${named.fix}.` : undefined;
   // The key's source by name, and the file that holds it when one does (`agentrun whoami`): never the key.
   const source = keyFrom === "env" ? { key: "AGENTRUN_API_KEY", file: null }
     : keyFrom === "config" ? { key: "agentrun login", file: configFile }
@@ -1321,11 +1327,14 @@ export async function main(argv, env = process.env, io = process) {
     if (error.code !== "EPIPE") throw error;
     process.exit(0);
   });
+  const direct = throughProxy(env);
   try {
     return await run(argv, env, io);
   } catch (error) {
     if (!(error instanceof Exit)) throw error;
     io.stderr.write(`${error.message}\n`);
     return error.code;
+  } finally {
+    direct();
   }
 }

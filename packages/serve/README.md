@@ -3823,7 +3823,10 @@ either way.
 All windows of one read go to the host together under
 one 30-second deadline. A refusal on any window decides the read. The `result_guard` log records one
 decision per checked read, without content. Its fields include `surface` (`agentrun_web` or `agentrun_mcp`),
-`mode`, `action`, `reason_class`, `latency_ms`, `judged_chars`, `route` and `run_id`. With no host configured,
+`mode`, `action`, `reason_class`, `latency_ms`, `judged_chars`, `route` and `run_id`. A connected tool's line
+names its `call`. A check without an answer says why in `no_answer`: `stopped` (the caller stopped the call),
+`timeout`, `busy`, `ceiling` (the operator's Jev ceiling), `cut` (a web read ended by its deadline or a stop) or
+`error`; `stopped` only where no check had another cause. With no host configured,
 web reads pass through with `judge=none`. MCP result moderation stays off without a launch hook.
 
 Runners apart from the server share 8 result check slots. A check that finds them full waits for one inside
