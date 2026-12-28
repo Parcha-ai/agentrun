@@ -258,11 +258,14 @@ test("archil: the exec's status is its LAST marker line, and a timeout the progr
 
 test("archil: a command that ran but whose writes the disk did not commit is no success: it fails in plain words, runs once, and Archil's words go to the log", async () => {
   const lines = [];
-  const { disk, workspace } = fresh({ tell: { runId: "run-1", log: (line) => lines.push(line) } });
+  const key = "made-up-value-0123456789-abcdefghij";
+  const { disk, workspace } = fresh({ tell: { runId: "run-1", log: (line) => lines.push(line), secrets: [key] } });
   const exec = disk.exec.bind(disk);
   let calls = 0;
   let exitCode = 1;
-  disk.exec = async (request) => (calls++, { ...(await exec(request)), exitCode, stderr: "archil: command output may not have been durably committed" });
+  // The key lies across the 300th character, where the log line's words are shortened.
+  const said = "archil: command output may not have been durably committed ".padEnd(285, ".") + key;
+  disk.exec = async (request) => (calls++, { ...(await exec(request)), exitCode, stderr: said });
   for (exitCode of [1, -1]) {
     await assert.rejects(workspace.exec(["bash", "-c", "echo work > kept.txt"], { env: ENV, timeoutMs: 10_000 }), (error) => {
       assert.equal(error.code, "UNAVAILABLE");
@@ -273,6 +276,7 @@ test("archil: a command that ran but whose writes the disk did not commit is no 
   assert.equal(calls, 2, "neither was run again");
   assert.equal(lines.length, 2);
   assert.match(lines[0], /^run run-1 exec: other: exit 1 after the line ended: archil: command output may not have been durably committed/);
+  for (const line of lines) assert.ok(!line.includes(key.slice(0, 10)), "no part of a key is in the log line");
   // The program's own exit code is never the call's: it stays a result.
   disk.exec = async (request) => { const answer = await exec(request); assert.equal(answer.exitCode, 0); return answer; };
   assert.equal((await workspace.exec(["bash", "-c", "exit 3"], { env: ENV, timeoutMs: 10_000 })).code, 3);

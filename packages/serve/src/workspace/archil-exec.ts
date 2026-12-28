@@ -37,7 +37,7 @@
 // was not cut, measured live).
 import { randomBytes } from "node:crypto";
 import type { ArchilDisk, ArchilExecNetwork, ArchilImage } from "./archil-disk.js";
-import { asOwnWords, providerErrorLine, type ProviderTell } from "./provider-error-words.js";
+import { asOwnWords, providerErrorLine, type ProviderTell, redactedProviderText } from "./provider-error-words.js";
 import { archilSaid } from "./archil-again.js";
 import { type ExecResult, WorkspaceError } from "./workspace.js";
 
@@ -274,7 +274,9 @@ export async function archilExec(disk: ArchilDisk, job: ExecJob): Promise<ExecRe
       // The line itself ends with 0. Archil answers another code when it could not commit what the line wrote, the
       // output files among them: the program ran, and its work may not be on the disk.
       if (answer.exitCode !== 0) {
-        job.tell.log(providerErrorLine(job.tell.runId, "exec", "other", new Error(`exit ${answer.exitCode} after the line ended: ${describe(answer.stderr)}`), job.tell.secrets));
+        // Cut of every secret before it is shortened: a key across the border would stay in part.
+        const said = describe(redactedProviderText(answer.stderr, job.tell.secrets));
+        job.tell.log(providerErrorLine(job.tell.runId, "exec", "other", new Error(`exit ${answer.exitCode} after the line ended: ${said}`), job.tell.secrets));
         throw asOwnWords(new WorkspaceError("UNAVAILABLE", "the command ran, but the disk did not confirm that what it wrote was saved. Check its files before running it again.", { path }));
       }
       const keys = spillKeys(job.spill, job.name);
