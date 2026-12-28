@@ -133,7 +133,7 @@ function runProcess(dir) {
  *  written. Each write of one of them to the run's disk takes `putMs`, and waits for `landed` when given. `where` runs it:
  *  the runner's own loop ("runner") or a process of its own ("process"). `frozen`: the run's process stands still from the
  *  stop on, and its grace is short. */
-async function stoppedRun(t, { where, files, putMs = 0, landed, land, refuse = 0, frozen = false }) {
+async function stoppedRun(t, { where, files, putMs = 0, landed, onCopyLeft, refuse = 0, frozen = false }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "stop-copying-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -182,13 +182,13 @@ async function stoppedRun(t, { where, files, putMs = 0, landed, land, refuse = 0
   const computerDeps = { kinds: KINDS, providers: { daytona: () => box.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 600_000, network: "none", cpus: 2, memoryMb: 4096 }), check: { readBackOf }, log };
   const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf, computerForClaim: claimComputer, computerDeps, makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch }, log };
   // The stop can start writing long before the last copy is asked for. Release the writes only once it is given up.
-  if (land) deps.computerForClaim = async (...args) => {
+  if (onCopyLeft) deps.computerForClaim = async (...args) => {
     const claimed = await claimComputer(...args);
     const final = claimed.finalSync;
     const copyLeft = final.copyLeft.bind(final);
     final.copyLeft = () => {
       copyLeft();
-      setTimeout(land, 500);
+      onCopyLeft();
     };
     return claimed;
   };
@@ -212,7 +212,7 @@ async function stoppedRun(t, { where, files, putMs = 0, landed, land, refuse = 0
     return !["queued", "running"].includes(now.state) && now.runner === null && now;
   }, "the run rests", 150_000);
   const restedAt = Date.now();
-  if (land) {
+  if (onCopyLeft) {
     assert.equal(puts.done, 0, "no file landed before the run rested");
     assert.ok(puts.started > 0, "writes were in flight at rest");
   }
@@ -276,12 +276,16 @@ describe("a stop while a copy is slow", { concurrency: true }, () => {
   test("a copy that lands just after its limit: said once as not landed, the end written once by its own process, the late landing changing nothing of it", { timeout: 200_000 }, async (t) => {
     const files = 20;
     const { promise: landed, resolve: land } = Promise.withResolvers();
-    const run = await stoppedRun(t, { where: "process", files, landed, land });
+    const { promise: left, resolve: onCopyLeft } = Promise.withResolvers();
+    const delay = left.then(() => sleep(500));
+    const run = await stoppedRun(t, { where: "process", files, landed, onCopyLeft });
     assert.equal(run.killed, false, run.lines.join("\n"));
     endedOnce(run);
     assert.equal(run.said.length, 1);
     await bookedOnce(run);
-    await within(landed, "finalSync.copyLeft called to release the late writes");
+    // The run and its intervals may take longer to settle than the delay after copyLeft.
+    await within(delay, "finalSync.copyLeft called to release the late writes");
+    land();
     await sleep(1_500);
     t.diagnostic(`stop to rest ${run.tookMs} ms, ${run.puts.done} files landed`);
     assert.equal(run.puts.done, files, "all files landed after the run rested");
