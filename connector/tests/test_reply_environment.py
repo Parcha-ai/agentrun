@@ -96,8 +96,8 @@ class RemoteEnvironmentTest(TestCase):
     def test_settings_preserve_text_and_identifiers_while_private_values_stay_redacted(self):
         settings = {"CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_USE_VERTEX": "0",
                     "FORMAT": "on", "RETRIES": "2", "TIMEOUT": "0.5", "AWS_REGION": "us-east-1", "CUSTOM": "sample-local",
-                    "SERVICE_TOKEN": "p4ss"}
-        text = "1 of 20 sessions on us-east-1 took 0.5 seconds"
+                    "AWS_PROFILE": "default", "SERVICE_TOKEN": "p4ss"}
+        text = "1 of 20 sessions on us-east-1 took 0.5 seconds with the defaults"
         private = "sample-local p4ss https://u:p@proxy.example:8443 proxy.example api."
         row = {"type": "result", "model": "foundation-1.0", "session_id": "session-102",
                "usage": {"input_tokens": 21}, "result": f"{text} {private}"}

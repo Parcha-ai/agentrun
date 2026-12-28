@@ -42,7 +42,10 @@ def reply_environment(harness, pass_env, *, own_permissions):
 
 
 SECRET_NAME = re.compile(r"token|password|passwd|secret|api.?key|access.?key|private.?key|authorization", re.I)
-_CLOUD_SETTINGS = {"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "AWS_REGION", "AWS_DEFAULT_REGION", "CLOUD_ML_REGION"}
+_CLOUD_SETTINGS = {
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "AWS_PROFILE", "AWS_DEFAULT_PROFILE",
+    "AWS_REGION", "AWS_DEFAULT_REGION", "CLOUD_ML_REGION",
+}
 _SCALAR = re.compile(r"[+-]?(?:\d+|\d*\.\d+)|true|false|on|off|yes|no", re.I)
 
 
