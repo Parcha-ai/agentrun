@@ -10546,7 +10546,7 @@
                         "properties": {
                           "id": {
                             "type": "string",
-                            "description": "Its id: an agent's `computer.provider` names it (`{kind: \"desktop\", provider: <id>}`), and DELETE /computers/{computer_id} removes it."
+                            "description": "Its id: an agent's `computer.provider` names it (`{kind: \"desktop\", provider: <id>}`), and DELETE /owned-computers/{provider} removes it."
                           },
                           "name": {
                             "type": "string",
@@ -11123,7 +11123,7 @@
                   "properties": {
                     "id": {
                       "type": "string",
-                      "description": "Its id: an agent's `computer.provider` names it (`{kind: \"desktop\", provider: <id>}`), and DELETE /computers/{computer_id} removes it."
+                      "description": "Its id: an agent's `computer.provider` names it (`{kind: \"desktop\", provider: <id>}`), and DELETE /owned-computers/{provider} removes it."
                     },
                     "name": {
                       "type": "string",

@@ -1590,7 +1590,10 @@ const PAIRED_COMPUTER = closed({
 });
 const EMBEDDED_PROVIDER = { type: "string", pattern: "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$" };
 /** A person's computer (computer-attach.ts ownedView): PAIRED_COMPUTER less what names the operator's runners. */
-const OWNED_COMPUTER = closed(Object.fromEntries((["id", "name", "kind", "os", "os_version", "device", "arch", "screen", "groups", "driver", "online", "held_by_run", "created_at", "seen_at"] as const).map((key) => [key, PAIRED_COMPUTER.properties[key]])));
+const OWNED_COMPUTER = closed({
+  id: { type: "string", description: "Its id: an agent's `computer.provider` names it (`{kind: \"desktop\", provider: <id>}`), and DELETE /owned-computers/{provider} removes it." },
+  ...Object.fromEntries((["name", "kind", "os", "os_version", "device", "arch", "screen", "groups", "driver", "online", "held_by_run", "created_at", "seen_at"] as const).map((key) => [key, PAIRED_COMPUTER.properties[key]])),
+});
 const OWNED_BACKEND = "Only with AGENTRUN_OWNED_COMPUTERS=1, and a server token listed in AGENTRUN_WORKSPACE_TOKENS, with AgentRun-Workspace and AgentRun-Caller `user:<name>`: the computers are that person's in that workspace.";
 const OWNED_TEXT = (description: string) => ({ type: "string", minLength: 1, maxLength: OWNED_TEXT_MAX, description });
 const OWNER_MARK = { type: "string", pattern: "^[0-9a-f]{64}$", description: "Marks whom the code is for, as POST /owned-computers/pairings/owner answered it." };
