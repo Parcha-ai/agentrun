@@ -954,8 +954,9 @@ export class FolderSync {
 				}
 				if (!page.ok) return fail(page.error.code, `files.list of ${dir} at ${entries.length}: ${page.error.message}`);
 				this.#moved?.();
-				// Up to the last place in it another page was asked for from: that page gives what comes after.
-				const next = page.value.entries.findLastIndex((entry) => ahead.has(entry.path));
+				// Up to the last place in it another page was asked for from: that page gives what comes after. One that says
+				// nothing comes after it is taken whole, and no other is waited for.
+				const next = page.value.truncated ? page.value.entries.findLastIndex((entry) => ahead.has(entry.path)) : -1;
 				for (const entry of next < 0 ? page.value.entries : page.value.entries.slice(0, next + 1)) entries.push(entry);
 				if (entries.length > room) return fail("limit", TOO_MANY);
 				if (next < 0 && !page.value.truncated) {

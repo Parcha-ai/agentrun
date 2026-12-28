@@ -199,6 +199,19 @@ test("a folder listed again: one of its pages failed fails the sync, and nothing
 	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 0, meta: false } });
 });
 
+test("a folder listed again: a page that says it is the last is taken whole, whatever became of one asked for from a place in it", async () => {
+	const state = { entries: Array.from({ length: 30 }, (_, i) => file(`f${10 + i}`)) };
+	const client = walked(state, 10);
+	const sink = fakeSink();
+	const sync = new FolderSync(client, sink);
+	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
+	// f19 ended a page of the first listing.
+	state.entries = ["f10", "f19", "f20", "f21"].map((name) => file(name));
+	state.fails = "/workspace/f19";
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 26, meta: false } });
+	assert.ok(client.calls.includes("/workspace/f19"), "it was asked for");
+});
+
 test("a folder listed again: a file rewritten at the same size in the same second is still read again and put", async () => {
 	const entries = Array.from({ length: 30 }, (_, i) => ({ ...file(`f${10 + i}`), mtimeMs: 50_000 }));
 	const state = { entries: [] };
