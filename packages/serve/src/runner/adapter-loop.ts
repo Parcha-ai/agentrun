@@ -3713,6 +3713,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (usagePaused) reopen = {};
           }
         }
+        // A turn read from the record (below) is over: a message handed over from here on is the next turn's, never a steer.
+        holding = spec.record === "loop" && !reopen && recordedTurnEnd(foundEntries, isUsagePause as never) !== undefined;
         opened();
         // A channel call a fault's restart cut off from its pass: its record is written through this one.
         settleCalls();
@@ -4031,6 +4033,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const recorded = found && (session!.state === "idle" || (session!.state === "open_turn" && found.status !== "completed")) ? found : undefined;
         if (recorded?.keySpent) spentKey = recorded.keySpent;
         if (recorded?.usageStale) staleReads = 1;
+        const fromRecord = recorded ? Promise.resolve(recorded) : undefined;
+        holding = fromRecord !== undefined;
         const placed = served !== undefined || followedUp || (session!.state !== "idle" && !firstUnplaced);
         // A run started with no input whose session takes clients: nothing is sent until a client's first message.
         let firstFromClient = !served && !followedUp && !firstUnplaced && !pendingLookBack && session!.state === "new" && !spec.input.trim() && spec.attached !== undefined;
@@ -4119,7 +4123,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           void tick();
           stopLooking = () => (clearInterval(look), unsubscribe());
         }
-        let turn: Promise<TurnEnd | "lapsed"> = alone ? new Promise<never>(() => {}) : firstFromClient ? firstClientTurn(gate) : recorded ? Promise.resolve(recorded) : placed ? session!.turnEnd() : usagePaused ? Promise.resolve({ status: "failed" }) : idleTurnOf(harness, root);
+        let turn: Promise<TurnEnd | "lapsed"> = alone ? new Promise<never>(() => {}) : firstFromClient ? firstClientTurn(gate) : fromRecord ?? (placed ? session!.turnEnd() : usagePaused ? Promise.resolve({ status: "failed" }) : idleTurnOf(harness, root));
         // Set on every way out of the loop below but parkOn's, which returns before it is read.
         let data!: EndData;
         /** The first client's message, waited for while the run holds for its clients (codex-run-front.ts
@@ -4154,6 +4158,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         }
         else if (alone) data = { state: "ended" };
         else for (;;) {
+          // A turn sent after the recorded one is in flight: a message may steer it.
+          if (fromRecord && turn !== fromRecord) holding = false;
           let end = await Promise.race([turn.then((ended) => (ended === "lapsed" ? ("lapsed" as const) : ("answered" as const))), parking.then(() => "parked" as const), stopping.then(() => "stop" as const), harness.closed.then(() => "closed" as const), askCut.asked.then(() => "cut" as const)]);
           // Parked on a call held at the gate (a CLI's at its tool bridge): the answer that made the call may still be
           // streaming, and its booking lands before the claim goes (parkClaim). pi's calls already running beside it end

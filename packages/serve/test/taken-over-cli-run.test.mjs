@@ -323,6 +323,8 @@ function folders(t) {
   return () => (made.push(mkdtempSync(join(tmpdir(), "taken-over-"))), made.at(-1));
 }
 const priced = (model) => (_id, used) => (used.input * model.price.input + used.output * model.price.output) / 1e6;
+/** The reply to the next request: one for all, or each in turn, the last for the rest. */
+const replyTo = (reply, sent) => [reply].flat()[Math.min(sent.length, [reply].flat().length - 1)];
 /** Claude Code on a key, or on a login's token (`login`, made for each run). Each model request is counted in `sent`. */
 const claude = (reply, login) => async (t, sent) => {
   const server = createServer((req, res) => {
@@ -330,8 +332,9 @@ const claude = (reply, login) => async (t, sent) => {
     req.on("end", () => {
       if (req.method !== "POST" || !req.url.startsWith("/v1/messages")) return void res.writeHead(404).end();
       if (req.url.includes("count_tokens")) return void res.writeHead(200, { "content-type": "application/json" }).end('{"input_tokens":10}');
+      const one = replyTo(reply, sent);
       sent.push("request");
-      res.writeHead(reply.status, { "content-type": reply.type }).end(reply.body);
+      res.writeHead(one.status, { "content-type": one.type }).end(one.body);
     });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -346,7 +349,11 @@ const claude = (reply, login) => async (t, sent) => {
 };
 const codex = (reply) => async (t, sent) => {
   const folder = folders(t);
-  const fetch = async () => (sent.push("request"), new Response(reply.body, { status: reply.status, headers: { "content-type": reply.type } }));
+  const fetch = async () => {
+    const one = replyTo(reply, sent);
+    sent.push("request");
+    return new Response(one.body, { status: one.status, headers: { "content-type": one.type } });
+  };
   return () => ({
     adapter: codexAdapter({ model: CODEX.id, sessionsDir: folder(), price: priced(CODEX), fetch, provider: { origin: "https://provider.invalid", credential: () => "not-a-secret-key" } }),
     runCap: { capUsd: () => undefined, modelOf: () => CODEX },
@@ -385,4 +392,14 @@ for (const [program, name, spec, expected] of [
   assert.equal(over.state, expected);
   // An answered and a filtered turn are priced: sent once, at what the first runner's request used.
   if (name === "an answer" || name === "a content-filter stop") assert.deepEqual([over.sent.length, over.cost.usd > 0, over.cost.tokens.requests], [1, true, 1]);
+});
+
+// Their adapters take a message into a turn under way. One no turn took is the next turn, never put into the ended one.
+for (const [program, name, spec, answered] of [
+  ["claude", "a content-filter stop", claude([messages("Half", "refusal"), messages("Five.", "end_turn")]), "Five."],
+  ["codex", "a content-filter stop", codex([filtered, responses]), "Four."],
+  ["codex", "a 400", codex([refusal(400, "invalid_request_error"), responses]), "Four."],
+]) test(`taken over, ${program}: a message waits behind ${name}`, { skip: SKIP[program], timeout: 200_000 }, async (t) => {
+  const over = await play(t, [], { spec, lost: 1, between: steer });
+  assert.deepEqual([over.state, over.status, over.answer, over.sent.length], ["ended", "completed", answered, 2]);
 });
