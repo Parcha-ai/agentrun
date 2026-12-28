@@ -16,7 +16,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { attachOf, refusal, refusedClose } from "./claude.mjs";
 import { endedFirst } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, call, endOf, endRead, goOn, ID, joinRun, notYet, paneUp, PAUSED_POLL_MS, QUIET, READY_MS, REFUSED, refusedMessages, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, call, endOf, endRead, goOn, ID, joinRun, keepLastRun, notYet, paneUp, PAUSED_POLL_MS, QUIET, READY_MS, REFUSED, refusedMessages, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
 
 /** The model of the agent this command makes on AgentRun cloud when there is none to run, by its provider there: the
  *  cloud takes no bare id on pi. Any other server's own model is the one its agents are made on: it may reach no other. */
@@ -78,7 +78,8 @@ export const PI = {
       // 429), but for its 404: a session not up yet. A --run already waiting on a pending question skips paneUp so the TUI
       // can show and answer it even if the session was released (404).
       const initial = values.run !== undefined ? (await call(cli, target, QUIET, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, { signal: AbortSignal.timeout(WATCH_MS) }).catch(() => undefined))?.answer : undefined;
-      if (parkOf(initial)?.park !== "question") await paneUp({ cli, target, io, env, joined: values.run !== undefined, sent, runId, path, name: "pi", label: "pi session", flags: targetFlags(values), refusal: (status) => status !== 404 && refusal(status), ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined ? { ended: (status) => void (over = status) } : {}) });
+      if (parkOf(initial)?.park === "question") keepLastRun(env, "pi", target, runId);
+      else await paneUp({ cli, target, io, env, joined: values.run !== undefined, sent, runId, path, name: "pi", label: "pi session", flags: targetFlags(values), refusal: (status) => status !== 404 && refusal(status), ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined ? { ended: (status) => void (over = status) } : {}) });
     } catch (error) {
       await ownRun?.("its terminal never attached");
       starting?.off();

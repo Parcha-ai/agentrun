@@ -43,7 +43,7 @@ export async function endedFirst({ cli, target, io, runId, status, flags, say = 
   if (shown) io.stdout.write(shown.endsWith("\n") ? shown : `${shown}\n`);
   const why = typeof run.error?.message === "string" && run.error.message ? `: ${printable(run.error.message)}` : "";
   const link = typeof run.console_url === "string" ? ` ${printable(run.console_url)}` : "";
-  io.stderr.write(`${say}: run ${runId} ${printable(run.status ?? status)} before the TUI attached${why}.${link}${goOn(run.status ?? status, `${say} --run ${runId}${flags}`)}\n`);
+  io.stderr.write(`${say}: run ${runId} ${printable(run.status ?? status)} before the TUI attached${why}.${link}${goOn(status, `${say} --run ${runId}${flags}`)}\n`);
   return 0;
 }
 

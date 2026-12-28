@@ -189,27 +189,34 @@ const typedHere = (io) =>
     typing.prompt();
   });
 
-/** The longest wait a server may name for a message it can't take yet, for it to be sent once more after that. */
-const NOT_YET_MS = 600_000;
-
 /** How long a run may still read as it ended before a message it took. */
 const OLD_END_MS = 10_000;
 
-/** Sends run `runId` a person's next message; a run that ended goes on with it. One the server can't take yet, and says when
- *  it can, is sent once more then, under the same key. A refusal is the command's failure. Returns what paneUp asks each
- *  later read (`sent`), by `run`, the read before the message: whether it still shows the end from before. A run that took
- *  the message and then refused it is the command's failure too. */
-async function sendNext({ cli, target, io, say, runId, run, content }) {
+/** Sends run `runId` a person's next message (`what` names it); a run that ended goes on with it. One the server can't take
+ *  yet, and says when it can (notYet), is sent once more then, under the same key. The run is read before each send: one
+ *  that waits for an answer or an approval by then gets nothing, since the person has not seen what it asks. A refusal is
+ *  the command's failure. Returns what paneUp asks each later read (`sent`): whether it still shows the end from before; a
+ *  run that took the message and then refused it is the command's failure too. Undefined when nothing was sent. */
+async function sendNext({ cli, target, io, say, what, runId, content }) {
+  const path = `/runs/${encodeURIComponent(runId)}`;
   const headers = { "idempotency-key": randomUUID() };
-  const post = async () => (await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content }, { headers })).refused;
-  let refused = await post();
-  if (refused?.retryable === true && refused.waitMs > 0 && refused.waitMs <= NOT_YET_MS) {
-    const seconds = Math.ceil(refused.waitMs / 1000);
-    io.stderr.write(`${say}: ${spoken(refused.message)} Your message goes in by itself in about ${seconds < 90 ? `${seconds} s` : `${Math.ceil(seconds / 60)} minutes`}: keep this terminal open until then.\n`);
-    await sleep(refused.waitMs);
-    refused = await post();
+  let run;
+  const post = async () => {
+    const read = await call(cli, target, io, "GET", path);
+    if (read.refused) throw cli.fail(1, `${say}: ${what} was not sent: run ${runId} was not read: ${spoken(read.refused.message)}`);
+    run = read.answer ?? {};
+    if (run.pending && !endOf(run)) return;
+    return call(cli, target, io, "POST", `${path}/messages`, { content }, { headers });
+  };
+  let posted = await post();
+  const later = notYet(posted?.refused);
+  if (later?.ms) {
+    io.stderr.write(`${say}: ${spoken(posted.refused.message)} ${later.sentence}\n`);
+    await sleep(later.ms);
+    posted = await post();
   }
-  if (refused) throw cli.fail(1, `Run ${runId} did not take the message: ${spoken(refused.message)}`);
+  if (!posted) return void io.stderr.write(`${say}: ${what} is not sent: the run waits for you first.\n`);
+  if (posted.refused) throw cli.fail(1, `Run ${runId} did not take the message: ${spoken(posted.refused.message)}`);
   const end = ({ status, ended_at, pending, result }) => JSON.stringify([status, ended_at, pending?.kind, result?.final_answer]);
   const before = end(run);
   const until = Date.now() + OLD_END_MS;
@@ -225,10 +232,21 @@ async function sendNext({ cli, target, io, say, runId, run, content }) {
 /** Where this machine keeps which run a terminal command had open last in this folder, on this server: a file of its own,
  *  so two terminals never write over each other's. */
 const lastRunFile = (env, name, target) => join(cacheOf(env), "last", createHash("sha256").update(JSON.stringify([name, target.base, process.cwd()])).digest("hex").slice(0, 32));
+/** Keeps `runId` as that run. Without `env`, or where no file can be written, only --continue misses it. */
+export function keepLastRun(env, name, target, runId) {
+  if (!env) return;
+  try {
+    const file = lastRunFile(env, name, target);
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, runId, { mode: 0o600 });
+  } catch {
+    // Only --continue misses it.
+  }
+}
 
 /** The run a terminal command opens (`values.run`), and what is done with it before its session: `--continue` names the
- *  run last open in this folder, --task is sent as its next message, never as the answer to something the run asks, which
- *  the person has not seen, and the cap it keeps is said. Returns that line (sayCapKept) and `sent` (sendNext); neither
+ *  run last open in this folder, --task is sent as its next message (sendNext; a blank one is none, and taken out of
+ *  `values`), and the cap it keeps is said. Returns that line (sayCapKept) and `sent` (sendNext); neither
  *  for a new run. */
 export async function joinRun({ cli, target, io, env, name, values, cap }) {
   const say = `agentrun ${name}`;
@@ -244,12 +262,8 @@ export async function joinRun({ cli, target, io, env, name, values, cap }) {
     }
   }
   if (values.run === undefined) return {};
-  let sent;
-  if (values.task?.trim()) {
-    const run = (await call(cli, target, io, "GET", `/runs/${encodeURIComponent(values.run)}`)).answer ?? {};
-    if (run.pending && !endOf(run)) io.stderr.write(`${say}: --task is not sent: the run waits for you first.\n`);
-    else sent = await sendNext({ cli, target, io, say, runId: values.run, run, content: values.task });
-  }
+  if (!values.task?.trim()) delete values.task;
+  const sent = values.task === undefined ? undefined : await sendNext({ cli, target, io, say, what: "--task", runId: values.run, content: values.task });
   return { sent, capLine: await sayCapKept({ cli, target, io, say, runId: values.run, cap }) };
 }
 /** What is said of a run that waits at its cap (its read's pending kind budget), with the raise its server suggests and what
@@ -1292,16 +1306,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
   // What the last answer said that this wait goes by.
   let last;
   const stop = new AbortController();
-  const kept = () => {
-    if (!env) return;
-    try {
-      const file = lastRunFile(env, name, target);
-      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-      writeFileSync(file, runId, { mode: 0o600 });
-    } catch {
-      // Only --continue misses it.
-    }
-  };
+  const kept = () => keepLastRun(env, name, target, runId);
   try {
     for (;;) {
       if (signal?.aborted) return;
@@ -1372,7 +1377,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
           io.stderr.write(`${answer ? `${answer}\n\n` : ""}agentrun ${name}: run ${runId} has ended (${over}). Your next message goes on with it:\n`);
           const content = await typedHere(io);
           if (content) {
-            sent = await sendNext({ cli, target, io, say: `agentrun ${name}`, runId, run, content });
+            sent = await sendNext({ cli, target, io, say: `agentrun ${name}`, what: "your message", runId, content });
             until = Date.now() + READY_MS;
             nextAt = 0;
             last = undefined;
