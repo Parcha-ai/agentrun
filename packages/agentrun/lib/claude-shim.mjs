@@ -384,7 +384,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       lost = undefined;
       if (typeof frame.error === "string") return started ? note(frame.error) : settleFirst.reject(new Error(frame.error));
       takesAgain = frame.again === true;
-      if (frame.truncated === true) note("agentrun: only the latest part of this run's conversation is shown");
+      // A later history cut at its start is whole here when it begins within what was served: only a gap is said.
+      if (frame.truncated === true && !frame.history.some((message) => uuids.has(message?.uuid))) note(started ? "agentrun: more was said while this terminal was away than it can show: here is the latest part" : "agentrun: only the latest part of this run's conversation is shown");
       // The TUI keeps a person's message back until an answer names it, or its turn ends: one answered while the line was
       // cut, typed here or not, would be drawn under that answer.
       let taken = [];
