@@ -30,7 +30,7 @@ const times = (text, words) => text.split(words).length - 1;
  *  it was launched with (SAW, once its signal handlers are in place), writes in its temp folder as the TUI does
  *  ($TMPDIR/claude-<uid>), stays FAKE_STAY_MS (FAKE_LEAVES: having left its session at once), and on SIGTERM or SIGHUP
  *  prints the resume hint Claude Code prints and writes there again a moment before it exits. With FAKE_SENDS too,
- *  FAKE_LEAVES leaves once the message is sent. */
+ *  FAKE_LEAVES leaves once the message is sent. FAKE_WRITES: a file of that name written into its working folder first. */
 const FAKE_CLAUDE = `#!/usr/bin/env node
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
 import { connect } from "node:net";
@@ -48,6 +48,7 @@ if (process.env.FAKE_HANG) process.on("SIGTERM", () => {});
 else for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => (writeSync(1, "Resume this session with:\\nclaude --cloud " + args[1] + "\\n"), setTimeout(() => (mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true }), writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/at-exit", "x"), process.exit(0)), 300)));
 mkdirSync(tmpdir() + "/claude-" + process.getuid(), { recursive: true });
 writeFileSync(tmpdir() + "/claude-" + process.getuid() + "/telemetry", "x");
+if (process.env.FAKE_WRITES) writeFileSync(process.env.FAKE_WRITES, "the talk\\n");
 writeFileSync(process.env.SAW, JSON.stringify({ args, self: process.argv[1], cwd: process.cwd(), env: process.env, pid: process.pid }));
 setTimeout(() => process.exit(0), Number(process.env.FAKE_STAY_MS || 0));
 // Left as the TUI leaves a session: said to the shim through the proxy, and the program goes on (to its agents screen).
@@ -201,6 +202,7 @@ test("agentrun claude --agent: a regular run, its socket opened on the CLI's tok
   assert.ok(out.err.includes(`agentrun claude: run run-7 holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: agentrun claude --run run-7 --base-url ${base}\n  To continue it later: agentrun runs message run-7 --base-url ${base} --content TEXT, or the console\n`), out.err);
   assert.ok(out.err.includes("\n  A command still running in the background goes on for up to 60 minutes, then stops. To stop it now: agentrun runs stop run-7 --base-url " + base + "\n"), out.err);
   assert.ok(!`${out.out}${out.err}`.includes(TOKEN));
+  assert.doesNotMatch(out.err, /saved in this folder/i, "nothing saved, nothing said of it");
 
   const again = await cli(env, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
   assert.equal(again.code, 0, again.err);
@@ -230,6 +232,58 @@ test("a plain start on AgentRun cloud is on the model a plain claude would start
   const byDefault = (settings, more) => (writeFileSync(join(dir, "settings.json"), settings), ownModel({ CLAUDE_CONFIG_DIR: dir, ANTHROPIC_DEFAULT_MODEL: "claude-x-3[1m]", ...more }));
   assert.deepEqual([byDefault("{}"), byDefault('{"model":"default"}'), byDefault("not json"), byDefault('{"model":"opus"}'), byDefault("{}", { ANTHROPIC_MODEL: "claude-x-2" })], ["claude-x-3", "claude-x-3", "claude-x-3", "opus", "claude-x-2"], "ANTHROPIC_DEFAULT_MODEL names what no setting, or default, means");
   assert.deepEqual([byDefault('{"model":"opus","env":{"ANTHROPIC_MODEL":"claude-x-4"}}', { ANTHROPIC_MODEL: "claude-x-2" }), byDefault('{"env":{"ANTHROPIC_DEFAULT_MODEL":"claude-x-5"}}'), byDefault('{"model":"opus","env":7}')], ["claude-x-4", "claude-x-5", "opus"], "the settings' env goes over the shell's");
+});
+
+/** setUp with a start folder of its own, and `agentrun claude` run there, its program writing talk.txt. */
+function exporting(name) {
+  const set = setUp(name);
+  const start = join(set.dir, "start");
+  mkdirSync(start);
+  const run = (base, args = ["--agent", "coder"], more = {}) => cli({ ...set.env, FAKE_WRITES: "talk.txt", ...more }, ["claude", ...args, "--base-url", base, "--claude", set.claude], { cwd: start });
+  return { ...set, start, run };
+}
+
+test("a file the program wrote into its working folder is in the folder the person started in, and the words name it at each end: left, run ended, connection closed", { timeout: 60_000 }, async (t) => {
+  for (const [name, options, args, code] of [
+    ["left", {}, undefined, 0],
+    ["ended", { closeWith: { code: 1000, reason: "the run ended", afterMs: 300 }, endsWith: "cancelled" }, undefined, 0],
+    ["closed", { closeWith: { code: 1009, reason: "", afterMs: 300 } }, ["--run", "run-7"], 1],
+  ]) {
+    const { dir, start, run, env, saw } = exporting(`claude-export-${name}`);
+    // Closed from outside, the program stays till then, having written its file before it says it is up.
+    const { base } = await standIn(t, options.closeWith ? { ...options, closeWith: { ...options.closeWith, once: env.SAW } } : options);
+    const out = await run(base, args, options.closeWith ? { FAKE_STAY_MS: "30000" } : {});
+    assert.equal(out.code, code, out.err);
+    assert.equal(readFileSync(join(start, "talk.txt"), "utf8"), "the talk\n", name);
+    assert.deepEqual(readdirSync(start), ["talk.txt"], name);
+    assert.ok(out.err.endsWith("\n  Saved in this folder: talk.txt\n"), out.err);
+    assert.ok(saw().cwd !== start && !existsSync(saw().cwd), "the program's folder is its own, and gone");
+    assert.deepEqual(readdirSync(join(dir, "tmp")), [], name);
+  }
+});
+
+test("a file of the person's is never written over: the saved one takes the next name", { timeout: 60_000 }, async (t) => {
+  const { start, run } = exporting("claude-export-taken");
+  const { base } = await standIn(t);
+  writeFileSync(join(start, "talk.txt"), "mine\n");
+  const out = await run(base);
+  assert.equal(out.code, 0, out.err);
+  assert.equal(readFileSync(join(start, "talk.txt"), "utf8"), "mine\n");
+  assert.equal(readFileSync(join(start, "talk-2.txt"), "utf8"), "the talk\n");
+  assert.match(out.err, /^ {2}Saved in this folder: talk-2\.txt$/m);
+});
+
+test("a start folder that takes no writes: the launch folder stays, and the words say where the file is", { timeout: 60_000, skip: (process.getuid?.() === 0 || process.platform === "win32") && "needs a folder this user cannot write" }, async (t) => {
+  const { start, run, saw } = exporting("claude-export-readonly");
+  const { base } = await standIn(t);
+  chmodSync(start, 0o500);
+  t.after(() => chmodSync(start, 0o700));
+  const out = await run(base);
+  assert.equal(out.code, 0, out.err);
+  const kept = join(saw().cwd, "talk.txt");
+  assert.ok(out.err.endsWith(`\n  Not saved in this folder, still at: ${kept}\n`), out.err);
+  assert.equal(readFileSync(kept, "utf8"), "the talk\n");
+  assert.doesNotMatch(out.err, /Saved in this folder:/);
 });
 
 test("left while its program goes on (Claude Code's own agents screen, whose sessions no run has): the TUI is ended, and the CLI says how to come back", { timeout: 60_000 }, async (t) => {

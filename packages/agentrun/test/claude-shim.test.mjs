@@ -655,6 +655,23 @@ test("the person left the session: `closed` says so once the TUI has said it and
   assert.deepEqual(how, { left: true });
 });
 
+test("the launch keeps what was written in its working folder: each file copied whole, never over one already there", async (t) => {
+  const { shim } = await shimOf(t);
+  const to = mkdtempSync(join(tmpdir(), "agentrun-claude-kept-"));
+  t.after(() => rmSync(to, { recursive: true, force: true }));
+  const launch = claudeLaunch(shim);
+  t.after(launch.cleanup);
+  assert.deepEqual(launch.keep(to), { saved: [], left: [] });
+  for (const name of ["talk.txt", "notes", ".env"]) writeFileSync(join(launch.cwd, name), `new ${name}`);
+  for (const name of ["talk.txt", "talk-2.txt", "notes"]) writeFileSync(join(to, name), "mine");
+  const { saved, left } = launch.keep(to);
+  assert.deepEqual([saved.sort(), left], [[".env", "notes-2", "talk-3.txt"], []]);
+  assert.deepEqual(["talk.txt", "talk-2.txt", "notes", "talk-3.txt", "notes-2", ".env"].map((name) => readFileSync(join(to, name), "utf8")), ["mine", "mine", "mine", "new talk.txt", "new notes", "new .env"]);
+  // A folder that takes no copy (here, none at all): each file is left, by its path.
+  const none = launch.keep(join(to, "gone"));
+  assert.deepEqual([none.saved, none.left.sort()], [[], [".env", "notes", "talk.txt"].map((name) => join(launch.cwd, name)).sort()]);
+});
+
 test("the launch: a throwaway config with onboarding done and its folder trusted, the dummy login in the env (no credentials file), the proxy and CA, nothing inherited of Claude's or Anthropic's", async (t) => {
   const { shim } = await shimOf(t);
   const given = { PATH: "/usr/bin", HOME: "/home/user", XDG_DATA_HOME: "/home/user/.local/share", XDG_STATE_HOME: "/home/user/.local/state", ANTHROPIC_API_KEY: "fake", ANTHROPIC_BASE_URL: "https://elsewhere", CLAUDE_CONFIG_DIR: "/home/user/.claude", CLAUDECODE: "1", CLAUDE_CODE_USE_BEDROCK: "1", https_proxy: "http://corp:3128", ALL_PROXY: "socks5://corp", NO_PROXY: "anthropic.com", NODE_EXTRA_CA_CERTS: "/corp.pem", NODE_OPTIONS: "--require /x.js", BUN_OPTIONS: "--preload /x.ts", DISABLE_TELEMETRY: "1", AGENTRUN_API_KEY: "ar-key", AGENTRUN_TOKEN: "ar-token", Anthropic_Api_Key: "fake", Bun_Options: "--preload /x.ts", agentrun_token: "ar-token" };
