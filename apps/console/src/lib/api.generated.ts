@@ -5470,6 +5470,9 @@ export interface operations {
             models: string[] | Record<string, number>;
             only_listed?: true;
           };
+          web_fetch?: "deny";
+          web_search?: "deny";
+          browser?: "deny";
         } | null;
         computer: ("shell" | "none")[] | null;
         needs: string[] | null;
@@ -6207,6 +6210,9 @@ export interface operations {
             models: string[] | Record<string, number>;
             only_listed?: true;
           };
+          web_fetch?: "deny";
+          web_search?: "deny";
+          browser?: "deny";
         } | null;
         computer: ("shell" | "none")[] | null;
         needs: string[] | null;
@@ -7660,6 +7666,9 @@ export interface operations {
             models: string[] | Record<string, number>;
             only_listed?: true;
           };
+          web_fetch?: "deny";
+          web_search?: "deny";
+          browser?: "deny";
         } | null;
         computer: ("shell" | "none")[] | null;
         needs: string[] | null;

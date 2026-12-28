@@ -37,8 +37,10 @@ const REVIEW_PIN = { method: ["create", "submit_pending", "delete_pending"], eve
 const REVIEW_PINS = Object.fromEntries(GITHUB_TOOLS.map((tool) => [tool, tool === "pull_request_review_write" ? { ...SCOPE, ...REVIEW_PIN } : SCOPE]));
 /** code-review's and release-notes' parameters for one repository, as an apply gives them. */
 const AGENTRUN = { owner: "Parcha-ai", repo: "agentrun" };
-/** code-review's pins as an apply on AGENTRUN writes them into the agent's tool settings (lists sorted), by tool name. */
-const REVIEW_SETTINGS = Object.fromEntries(GITHUB_TOOLS.map((tool) => [`mcp:github/${tool}`, { pin: tool === "pull_request_review_write" ? { ...AGENTRUN, event: [null, "COMMENT"], method: ["create", "delete_pending", "submit_pending"] } : AGENTRUN }]));
+/** What code-review denies of the tools every agent gets by default, in its agent's tool settings. */
+const NO_WEB = Object.fromEntries(["web_fetch", "web_search", "browser"].map((tool) => [tool, { permission: "deny" }]));
+/** code-review's denies and its pins as an apply on AGENTRUN writes them into the agent's tool settings (lists sorted), by tool name. */
+const REVIEW_SETTINGS = { ...NO_WEB, ...Object.fromEntries(GITHUB_TOOLS.map((tool) => [`mcp:github/${tool}`, { pin: tool === "pull_request_review_write" ? { ...AGENTRUN, event: [null, "COMMENT"], method: ["create", "delete_pending", "submit_pending"] } : AGENTRUN }])) };
 const sha256 = (text) => createHash("sha256").update(text).digest("hex");
 const file = (path) => readFileSync(join(REVIEW, path), "utf8");
 
@@ -77,7 +79,7 @@ const OWN_TRIGGERS = /triggers:\n  - name: pull-requests[\s\S]*?(?=\n---\n)/;
 test("the code-review package reads whole: its review skill with the rules beside it, its findings schema and its eval case", () => {
   const review = readPackages().find((p) => p.name === "code-review");
   assert.deepEqual([review.name, review.version, review.model, review.effort, review.budget, review.learning], ["code-review", "0.4.0", { tier: "fast", choices: [{ id: "particle", label: "Particle 1 (OpenRouter)", model: "openrouter/particle-ai/particle-1", harness: "pi", secrets: ["OPENROUTER_API_KEY"], note: "The model this template was tuned and measured on: about 18 cents a review on our own pull requests." }] }, "low", { per_run_usd: 2 }, false]);
-  assert.deepEqual([review.tools, review.toolPolicy, review.computer, review.checkout], [["read", "bash", "subagent"], { bash: "read-only" }, ["shell", "none"], "pull_request"], "a shell where there is one, else none; bash read-only on the checkout the platform makes; read for the skill's own files; subagent for its eight reviewers");
+  assert.deepEqual([review.tools, review.toolPolicy, review.computer, review.checkout], [["read", "bash", "subagent"], { bash: "read-only", web_fetch: "deny", web_search: "deny", browser: "deny" }, ["shell", "none"], "pull_request"], "a shell where there is one, else none; no web and no browser; bash read-only on the checkout the platform makes; read for the skill's own files; subagent for its eight reviewers");
   assert.deepEqual(Object.keys(review.skills).sort(), ["review/CODEREVIEW.md", "review/DEEP.md", "review/REVIEWER.md", "review/SKILL.md", "review/findings.schema.json"]);
   assert.equal(review.skills["review/findings.schema.json"], file("skills/review/findings.schema.json"), "the answer's schema lives in the skill's folder, where the reviewers' guides read it");
   assert.equal(review.skills["review/CODEREVIEW.md"], file("rules/CODEREVIEW.md"), "the default rules, and the starter a repo copies, ship beside the SKILL.md that reads them");
@@ -305,7 +307,7 @@ test("code-review through the API: listed, applied with a repo it makes the agen
   assert.deepEqual([definition.name, definition.version, definition.harness, definition.thinking, definition.max_cost_usd, definition.learning, definition.skills], ["Code review: Parcha-ai/agentrun", 1, "pi", "low", 2, false, ["review"]], "definition.version is the revision number, never the package's");
   assert.equal(definition.checkout, "pull_request", "the checkout the platform makes before the first turn");
   // No shell here (no box): [shell, none] takes none, so the agent is made without bash, and the apply says so.
-  assert.deepEqual([definition.computer, definition.tools, definition.tool_settings], [{ kind: "none" }, ["read", "subagent"], undefined], "no shell and no GitHub MCP server here: read for the skill's files, subagent for the reviewers");
+  assert.deepEqual([definition.computer, definition.tools, definition.tool_settings], [{ kind: "none" }, ["read", "subagent"], NO_WEB], "no shell and no GitHub MCP server here: read for the skill's files, subagent for the reviewers");
   assert.equal(applied.body.warnings.filter((w) => w.field === "computer").length, 1, JSON.stringify(applied.body.warnings));
   assert.notEqual(definition.model, "openrouter/particle-ai/particle-1", "the server's fast model: particle-1 is a choice the owner picks");
   assert.match(definition.instructions, /the pull request is already checked out in\s+`repo\/`/);
@@ -741,7 +743,7 @@ test("every package this server ships applies on a server with nothing saved: no
     const keyed = keyedWarnings(applied.body);
     assert.deepEqual(keyed, [], `${name} grants a tool that needs a key, so its runs would be refused here`);
     const agent = (await api("GET", `/agents/${applied.body.agent_id}`)).body;
-    assert.equal(agent.definition.tool_settings, undefined, `${name}: no grant was given, so no setting is written`);
+    assert.deepEqual(agent.definition.tool_settings, name === "code-review" ? NO_WEB : undefined, `${name}: no grant was given, so no setting is written but the package's own denies`);
     // KYB's OpenSanctions source is off unless the owner turns it on, its licence said where they choose.
     if (name === "kyb") assert.match(agent.definition.instructions, /OpenSanctions index: false\./);
   }
@@ -1224,7 +1226,7 @@ test("a package's fal models are refused where they could not hold: no fal in it
   assert.match(await problems({ policy: '{ fal: { models: { "fal-ai/flux/schnell": "cheap" } } }' }), /tool_policy\.fal\.models is a list of fal model ids/);
   assert.match(await problems({ policy: "{ fal: { models: [] } }" }), /lists at least one model/);
   assert.match(await problems({ policy: '{ fal: { models: ["fal-ai/flux/schnell"], key: x } }' }), /tool_policy\.fal is \{models/);
-  assert.match(await problems({ policy: "{ web_search: off }" }), /tool_policy is \{bash\?/);
+  assert.match(await problems({ policy: "{ write: off }" }), /tool_policy is \{bash\?/);
   assert.equal(await problems({}), "", "a well-formed one reads");
 });
 

@@ -51301,9 +51301,21 @@
                                   }
                                 },
                                 "description": "fal's models: apply writes them as fal's models in the agent's tool_settings, the models its fal tool lists: on the model gateway its fal tool also makes jobs on any other model fal's catalog has that this server can price, unless only_listed (written beside them) holds it to these; on a server's own fal key, the only ones. Only beside fal in the package's tools."
+                              },
+                              "web_fetch": {
+                                "const": "deny",
+                                "description": "The agent is made without web_fetch, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside web_fetch in the package's tools."
+                              },
+                              "web_search": {
+                                "const": "deny",
+                                "description": "The agent is made without web_search, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside web_search in the package's tools."
+                              },
+                              "browser": {
+                                "const": "deny",
+                                "description": "The agent is made without browser, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside browser in the package's tools."
                               }
                             },
-                            "description": "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models. Null: none.",
+                            "description": "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models; `deny` as the tool's permission. Null: none.",
                             "x-agentrun-serve": "bash-policy/1"
                           },
                           "computer": {
@@ -52208,9 +52220,21 @@
                                 }
                               },
                               "description": "fal's models: apply writes them as fal's models in the agent's tool_settings, the models its fal tool lists: on the model gateway its fal tool also makes jobs on any other model fal's catalog has that this server can price, unless only_listed (written beside them) holds it to these; on a server's own fal key, the only ones. Only beside fal in the package's tools."
+                            },
+                            "web_fetch": {
+                              "const": "deny",
+                              "description": "The agent is made without web_fetch, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside web_fetch in the package's tools."
+                            },
+                            "web_search": {
+                              "const": "deny",
+                              "description": "The agent is made without web_search, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside web_search in the package's tools."
+                            },
+                            "browser": {
+                              "const": "deny",
+                              "description": "The agent is made without browser, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside browser in the package's tools."
                             }
                           },
-                          "description": "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models. Null: none.",
+                          "description": "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models; `deny` as the tool's permission. Null: none.",
                           "x-agentrun-serve": "bash-policy/1"
                         },
                         "computer": {
@@ -53067,9 +53091,21 @@
                                 }
                               },
                               "description": "fal's models: apply writes them as fal's models in the agent's tool_settings, the models its fal tool lists: on the model gateway its fal tool also makes jobs on any other model fal's catalog has that this server can price, unless only_listed (written beside them) holds it to these; on a server's own fal key, the only ones. Only beside fal in the package's tools."
+                            },
+                            "web_fetch": {
+                              "const": "deny",
+                              "description": "The agent is made without web_fetch, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside web_fetch in the package's tools."
+                            },
+                            "web_search": {
+                              "const": "deny",
+                              "description": "The agent is made without web_search, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside web_search in the package's tools."
+                            },
+                            "browser": {
+                              "const": "deny",
+                              "description": "The agent is made without browser, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside browser in the package's tools."
                             }
                           },
-                          "description": "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models. Null: none.",
+                          "description": "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models; `deny` as the tool's permission. Null: none.",
                           "x-agentrun-serve": "bash-policy/1"
                         },
                         "computer": {
@@ -54152,9 +54188,21 @@
                                 }
                               },
                               "description": "fal's models: apply writes them as fal's models in the agent's tool_settings, the models its fal tool lists: on the model gateway its fal tool also makes jobs on any other model fal's catalog has that this server can price, unless only_listed (written beside them) holds it to these; on a server's own fal key, the only ones. Only beside fal in the package's tools."
+                            },
+                            "web_fetch": {
+                              "const": "deny",
+                              "description": "The agent is made without web_fetch, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside web_fetch in the package's tools."
+                            },
+                            "web_search": {
+                              "const": "deny",
+                              "description": "The agent is made without web_search, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside web_search in the package's tools."
+                            },
+                            "browser": {
+                              "const": "deny",
+                              "description": "The agent is made without browser, which every agent gets by default: apply writes `permission: deny` for it in the agent's tool_settings, and the owner can take it away again. Never beside browser in the package's tools."
                             }
                           },
-                          "description": "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models. Null: none.",
+                          "description": "A policy by tool, which apply writes into the agent's tool_settings: bash's as the tool's policy, so the tool gate refuses any command it does not allow, whatever bash's permission; fal's models as fal's models; `deny` as the tool's permission. Null: none.",
                           "x-agentrun-serve": "bash-policy/1"
                         },
                         "computer": {

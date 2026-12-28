@@ -31,7 +31,8 @@ checkout: pull_request
 tools: [read, bash, subagent]
 # bash is read-only (bash-read-only.ts): the gate refuses any command that could write, run code or read outside the
 # run's folder, before it runs. A subagent's bash goes through the same gate, so the eight reviewers are held to it too.
-tool_policy: { bash: read-only }
+# No web and no browser, which every agent gets by default: all it reads is the pull request and its repository.
+tool_policy: { bash: read-only, web_fetch: deny, web_search: deny, browser: deny }
 mcp:
   - source: github
     toolkit: github
