@@ -89,9 +89,10 @@ function filesText(dir) {
     }
     for (const name of names) {
       const path = join(at, name);
-      const stat = lstatSync(path);
-      if (stat.isDirectory()) walk(path);
-      else if (stat.isFile() && stat.size < 64 * 1024 * 1024) {
+      // Gone since the listing (an install's staging folder): passed over. Any other error still throws.
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (stat?.isDirectory()) walk(path);
+      else if (stat?.isFile() && stat.size < 64 * 1024 * 1024) {
         try {
           out.push(readFileSync(path).toString("latin1"));
         } catch {
@@ -1144,9 +1145,10 @@ function fileHolders(dir, tokens) {
     }
     for (const name of names) {
       const path = join(at, name);
-      const stat = lstatSync(path);
-      if (stat.isDirectory()) walk(path);
-      else if (stat.isFile() && stat.size < 64 * 1024 * 1024) {
+      // Gone since the listing (an install's staging folder): passed over. Any other error still throws.
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (stat?.isDirectory()) walk(path);
+      else if (stat?.isFile() && stat.size < 64 * 1024 * 1024) {
         try {
           const text = readFileSync(path).toString("latin1");
           if (tokens.some((token) => spellings(token).some((form) => text.includes(form)))) found.push(path.slice(dir.length + 1));
