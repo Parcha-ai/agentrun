@@ -68,7 +68,7 @@ import { type RecordInput, type Recording, type RecordWatch, startRecording } fr
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
 import { capacityEndMessage, createRefusal, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
-import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, RESTARTED_WORDS, waitingWords } from "../computer-lost.js";
+import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, RESTARTED_WORDS, UNASKED_LOSS_WORDS, waitingWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { answerRead, callExecution, inToolCall, paidCallId, stopRun } from "../paid-calls.js";
 import { archilBoxRegion, archilRegionsEnabled } from "../archil-settings.js";
@@ -102,7 +102,7 @@ import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js"
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
 import { logLine } from "../print.js";
 import type { DialHandover } from "../dial-handover.js";
-import { comeBack, dialedBack, type Ended, type Line, lineOf, RECONNECT, type ReconnectBounds, type Renewed, type Tried, within } from "./computer-reconnect.js";
+import { comeBack, dialedBack, type Ended, type Line, lineOf, RECONNECT, type ReconnectBounds, type Renewed, type Tried, UNASKED_LAST, within } from "./computer-reconnect.js";
 import { claimHolds, type CopyLost, FINAL_SYNC_MS, fencedStore, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, finalSyncFailedLine, type LostCopy, lostWithin, type ReleaseCopyBounds, type SyncHow } from "./synced-folder.js";
 import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, redactedProviderText, reworded } from "./provider-error-words.js";
 import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
@@ -1559,12 +1559,17 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   const lose = async (held: ProviderComputer, why: ComputerError, end: Ended & { readonly is: "lost" | "foreign" }): Promise<void> => {
     // Read before anything waits: from here every other call sees the loss.
     const told = end.is === "foreign" ? FOREIGN_WORDS : end.gaveUp ? gaveUpWords(renewal.bounds.withinMs) : end.error.code === "stale" ? RESTARTED_WORDS : undefined;
-    const own = told === undefined ? undefined : ofLoss(told);
+    // Lost over lines nobody asked for: no new one, and the run goes on without a computer.
+    const refused = why.unasked === true || end.error.unasked === true;
+    const own = refused ? UNASKED_LOSS_WORDS : told === undefined ? undefined : ofLoss(told);
     if (own !== undefined) lossWords.set(held, own);
     const words = own ?? ofLoss(renewal.said(why, "lost"));
     lost.add(held);
     const spent = renewal.replaces && state.made >= renewal.max;
-    if (spent) record({ type: "spent", error: { code: "gone", message: lostEnd(renewal.max, words) } });
+    // The loss is recorded too, so the let go below is, and the release asks for no second delete.
+    if (refused) record({ type: "lost", error: { code: why.code, message: words } });
+    if (refused) record({ type: "spent", error: { code: "gone", message: `The computer was lost: ${words}` } });
+    else if (spent) record({ type: "spent", error: { code: "gone", message: lostEnd(renewal.max, words) } });
     else record({ type: "lost", error: { code: why.code, message: words } });
     // Never this claim's to delete: excused from every let go.
     if (end.is === "foreign") {
@@ -1578,8 +1583,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     await renewal.untimed(held).catch(() => undefined);
     // Given up with no word of what became of it: it may run on, so it goes now, not at the next call. One that is not
     // replaced has no next call to let it go, whatever its provider said of it.
-    if (end.is === "lost" && (end.gaveUp || !renewal.replaces)) void letGoAside(held);
-    if (spent) await renewal.stop(state.spent!.message);
+    if (end.is === "lost" && (end.gaveUp || !renewal.replaces || refused)) void letGoAside(held);
+    if (spent && !refused) await renewal.stop(state.spent!.message);
   };
   const lost = new WeakSet<ProviderComputer>();
   const foreign = new WeakSet<ProviderComputer>();
@@ -1636,7 +1641,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     const run = async (): Promise<boolean> => {
       await Promise.resolve();
       if (why.goneReason !== "provider_deleted") noted = setTimeout(() => renewal.note(connectionCutWords(bounds.withinMs)), bounds.sayMs);
-      const end: Ended = why.goneReason === "provider_deleted"
+      const twice = why.unasked === true && held.line.strikes() >= UNASKED_LAST;
+      const end: Ended = why.goneReason === "provider_deleted" || twice
         ? { is: "lost", error: why }
         : await comeBack(held.line, { bounds, signal: stop.signal, resume: (signal) => renewal.provider.attach({ id: held.ref.id }, { signal }), asked: (tried, ms) => renewal.asked(held, tried, ms), renewed: (how, ms) => renewal.renewed(held, how, ms) });
       clearTimeout(noted);

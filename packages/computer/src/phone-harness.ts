@@ -1689,6 +1689,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		if (fields) this.#lastPhoned.set(endpoint, { pid: Number(fields[1]), start: fields[2] });
 		if (!hello.ok) {
 			await end();
+			if (hello.error.unasked) return hello;
 			return vendorFail("phone-harness",`phoned did not say hello on the phone (${hello.error.code}: ${redactWords(hello.error.message)}); its log on the phone is ${base}.log`);
 		}
 		if (!fields) {
