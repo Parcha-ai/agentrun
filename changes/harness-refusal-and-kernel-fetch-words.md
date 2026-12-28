@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: fix
----
-A run a runner refuses at its claim because that runner does not run its harness (its own `AGENTRUN_SERVE_HARNESSES`, or the drop on a server that serves others) now fails `harness_not_allowed` in the runner's own words: `Harness opencode is not run by the runner that claimed this run.` Before, it used the server's words, `is not offered on this server`, which could be wrong where the server still offers the harness and only that runner does not. The server's own 409 `harness_not_allowed` keeps its words. The provider field of the web_fetch and browser tool settings, in an agent's `definition.tool_settings` and in the server's `/settings/tools`, now says what `kernel` is for that tool. On web_fetch it is AgentRun's own guarded direct fetch, pages read from the host that runs the run (a fetch's result says `via: direct`), not Kernel's hosted browser and no Kernel key. On browser it is Kernel's hosted browser, on a Kernel key set in the server's environment or saved as a key.
