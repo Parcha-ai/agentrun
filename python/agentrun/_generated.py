@@ -1432,6 +1432,7 @@ __all__ = [
     "RunResultArtifactProblem",
     "RunResultCut",
     "RunReview",
+    "RunRevisionMovesItem",
     "RunSdk",
     "RunSdk2",
     "RunSdk2Usage",
@@ -8348,6 +8349,7 @@ class Run(_RunRequired, total=False):
     tool_quotas: list[RunToolQuotasItem]
     tool_settings: dict[str, RunToolSettingsValue]
     web_ranking: RunWebRanking
+    revision_moves: list[RunRevisionMovesItem]
     model_payer: RunModelPayer
     plan_limit: RunPlanLimit
     github: Literal["operator"]
@@ -8582,6 +8584,9 @@ class RunWebRanking(TypedDict):
     enabled: Literal[False]
     reason: Literal["host_login"]
     message: str
+
+
+RunRevisionMovesItem = TypedDict("RunRevisionMovesItem", {"from": "str", "to": "str", "after_turn": "str", "message_id": "str", "at": "str"})
 
 
 class _RunModelPayerRequired(TypedDict):
@@ -11398,6 +11403,8 @@ class MessageCreate(_MessageCreateRequired, total=False):
     learn: bool
     model_key: str
     model_access: MessageCreateModelAccess1 | MessageCreateModelAccess2
+    revision: str
+    effort: str
     mcp_auth: dict[str, MessageCreateMcpAuthValue | ComposioRunBinding]
     trigger_firing: MessageCreateTriggerFiring
     onepassword_token: str
@@ -11439,6 +11446,8 @@ class QuestionAnswerCreate(_QuestionAnswerCreateRequired, total=False):
     learn: bool
     model_key: str
     model_access: QuestionAnswerCreateModelAccess1 | QuestionAnswerCreateModelAccess2
+    revision: str
+    effort: str
     mcp_auth: dict[str, QuestionAnswerCreateMcpAuthValue | ComposioRunBinding]
     trigger_firing: QuestionAnswerCreateTriggerFiring
     onepassword_token: str
@@ -11488,6 +11497,7 @@ class _MessageResultRequired(TypedDict):
 
 
 class MessageResult(_MessageResultRequired, total=False):
+    agent_version: int
     max_cost_usd: float
 
 
@@ -12496,6 +12506,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
+    revision: bool
     files: bool
     durable_after_message: bool
     durable_answer: bool

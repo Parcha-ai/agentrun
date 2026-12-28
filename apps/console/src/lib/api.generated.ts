@@ -802,6 +802,7 @@ export interface components {
       answer: boolean;
       follow_up: boolean;
       steer_workflow_runs: boolean;
+      revision?: boolean;
       files?: boolean;
       durable_after_message?: boolean;
       durable_answer?: boolean;
@@ -1105,6 +1106,8 @@ export interface components {
       connection_id: string;
       generation: number;
     };
+    revision?: string;
+    effort?: string;
     mcp_auth?: Record<string, {
       headers: Record<string, string>;
     } | components["ComposioRunBinding"]>;
@@ -1122,6 +1125,7 @@ export interface components {
     status: components["RunStatus"];
     state: components["RunState"];
     poll_after_ms: number;
+    agent_version?: number;
     max_cost_usd?: number;
   };
   Meter: "tokens" | "agent_time" | "browser_time" | "disk" | "tools" | "learning" | "compute_time";
@@ -1329,6 +1333,13 @@ export interface components {
       reason: "host_login";
       message: string;
     };
+    revision_moves?: {
+      from: string;
+      to: string;
+      after_turn: string;
+      message_id: string;
+      at: string;
+    }[];
     model_payer?: {
       now: "host_login" | "model_key";
       moved?: {

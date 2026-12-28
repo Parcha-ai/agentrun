@@ -1067,6 +1067,13 @@ export type Run = {
     reason: "host_login";
     message: string;
   };
+  revision_moves?: Array<{
+    from: string;
+    to: string;
+    after_turn: string;
+    message_id: string;
+    at: string;
+  }>;
   model_payer?: {
     now: "host_login" | "model_key";
     moved?: {
@@ -1559,6 +1566,8 @@ export type MessageCreate = {
     connection_id: string;
     generation: number;
   };
+  revision?: string;
+  effort?: string;
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
   } | ComposioRunBinding>;
@@ -1595,6 +1604,8 @@ export type QuestionAnswerCreate = {
     connection_id: string;
     generation: number;
   };
+  revision?: string;
+  effort?: string;
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
   } | ComposioRunBinding>;
@@ -1615,6 +1626,7 @@ export type MessageResult = {
   status: RunStatus;
   state: RunState;
   poll_after_ms: number;
+  agent_version?: number;
   max_cost_usd?: number;
 };
 
@@ -2147,6 +2159,7 @@ export type Features = {
     answer: boolean;
     follow_up: boolean;
     steer_workflow_runs: boolean;
+    revision?: boolean;
     files?: boolean;
     durable_after_message?: boolean;
     durable_answer?: boolean;

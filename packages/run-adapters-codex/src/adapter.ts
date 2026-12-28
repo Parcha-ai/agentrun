@@ -12,7 +12,7 @@
 import { existsSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, TURN_UNANSWERED, withdrawnSince, type HostSkill } from "@parcha/agentrun-kernel";
+import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, startsOver, TURN_UNANSWERED, type HostSkill } from "@parcha/agentrun-kernel";
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, PlanLimit, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { holdsSubmission, pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
@@ -225,10 +225,10 @@ function skillsSeed(skills: readonly HostSkill[]): MachineSeed {
  * The settle reads only this, so it and the next Codex agree on what Codex has. The copied harness keeps its own copy
  * of the rule: its own patch budget has no room for a call here.
  */
-export async function resumedRollout(journal: NativeJournal, withdrawable?: readonly string[]): Promise<string[]> {
+export async function resumedRollout(journal: NativeJournal, now: Pick<SessionSpec, "withdrawable" | "conversation"> = {}): Promise<string[]> {
   const thread = journal.records<ThreadRecord>(THREAD_STREAM).at(-1)?.data;
   const restored = thread ? (await journal.read<string>(rolloutStream(thread.threadId))).map((r) => r.data) : [];
-  return thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) && !withdrawnSince(thread.withdrawable, withdrawable) ? restored : [];
+  return thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) && !startsOver(thread, now) ? restored : [];
 }
 
 export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
@@ -415,6 +415,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         model: modelFor(spec),
         ...(spec.system.length ? { instructions: spec.system.join("\n\n") } : {}),
         ...(spec.withdrawable ? { withdrawable: spec.withdrawable } : {}),
+        ...(spec.conversation !== undefined ? { conversation: spec.conversation } : {}),
         ...(effort ? { effort } : {}),
         credential: async () => options.provider.credential(),
         gatewayUrl: options.provider.origin,
@@ -776,7 +777,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           // mirror, which a stopped drive adds nothing to), the rollout the next Codex is resumed from: a prompt it lacks the
           // next turn's model never saw, so carrying it never sends it twice.
           const folded = drive.state();
-          const rollout = await resumedRollout(new NativeJournal(drive), spec.withdrawable);
+          const rollout = await resumedRollout(new NativeJournal(drive), spec);
           const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout)).map((s) => s.id);
           // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
           if (options.stopped) await answerStoppedCalls(drive, rollout);
@@ -789,7 +790,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         async stopCalls() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no open turn");
           await ready();
-          await answerStoppedCalls(drive, await resumedRollout(new NativeJournal(drive), spec.withdrawable));
+          await answerStoppedCalls(drive, await resumedRollout(new NativeJournal(drive), spec));
         },
         turnEnd: session.turnEnd,
         owedTurn() {

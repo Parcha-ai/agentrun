@@ -7442,6 +7442,35 @@ curl -sX PUT "$AGENTRUN_BASE_URL/workspace/disk/model-logins/conn-0001" -H "auth
   version in the seal's authenticated data, and check them against your own record when you open it. This server keeps the
   bytes, never opens them and never hands them to a run: a run's token comes from the hook above.
 
+#### A run on an edited agent
+
+A run stays on the version of its agent it was started on. The hook's host can let it go on with another
+(`features.messages.revision`): a message with `revision`, the version's id, to a run that has completed.
+
+```sh
+curl -sX POST "$AGENTRUN_BASE_URL/runs/$RUN_ID/messages" -H "authorization: Bearer $AGENTRUN_API_KEY" \
+  -H "content-type: application/json" -H "idempotency-key: $KEY" \
+  -d '{"content": "Go on.", "revision": "<revision id>"}'
+```
+
+- **What stays, what changes.** The run keeps its id, conversation, folder, spend and cap. From this message's turn on it
+  has the version's model, instructions, tools and skills. `effort` beside it picks the reasoning effort; without it the
+  version's own holds. The cap is never the version's: a run without one stays without.
+- **What the agent is told.** Where its instructions or tools changed, its instructions say so, and that it reads its
+  notes before it goes on. On Pi and Claude Code the conversation goes on; Codex starts a new one, given the conversation
+  so far as a note.
+- **Who and when.** A server token that names no person (403 otherwise), between two turns: any other run is 412
+  `mode_not_expected`. With `trigger_firing` it is that firing's message, and a wake that finds its run at work is 409
+  `run_working` and comes again after that turn.
+- **Credentials.** `mcp_auth`, `keys` and `onepassword_token` are the run's whole: one left out leaves the run with none.
+  A `model_key` left out is kept.
+- **Learning.** A run that began without it stays without it, whatever the version says. On a version that does not learn,
+  a run's learning ends, unless its start asked for it.
+- **What is refused.** Before anything is written, with a `details.reason`: `revision_unknown` (422), and as 409
+  `revision_harness`, `revision_computer`, `revision_repo`, `revision_run_kind` and `revision_run_state`. The API
+  reference says when each is given. A run on its host's model login stays on its version.
+- **Afterwards.** `GET /runs/{id}` has the new `revision` and `agent_version`, and `revision_moves` lists each move.
+
 ## Uploads
 
 A run's input files. Send one in one call, its bytes the body and its path in the query:

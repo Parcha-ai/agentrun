@@ -318,6 +318,7 @@
         "Limits.fal_quote_max_body_bytes",
         "Limits.sealed_model_login_max_bytes",
         "Limits.free_model_requests",
+        "MessageResult.agent_version",
         "MessageResult.max_cost_usd",
         "MessageCreate.answers",
         "MessageCreate.file_ids",
@@ -331,6 +332,8 @@
         "MessageCreate.learn",
         "MessageCreate.model_key",
         "MessageCreate.model_access",
+        "MessageCreate.revision",
+        "MessageCreate.effort",
         "MessageCreate.mcp_auth",
         "MessageCreate.trigger_firing",
         "MessageCreate.onepassword_token",
@@ -416,6 +419,7 @@
         "Run.tool_quotas",
         "Run.tool_settings",
         "Run.web_ranking",
+        "Run.revision_moves",
         "Run.model_payer",
         "Run.plan_limit",
         "Run.github",
@@ -633,6 +637,7 @@
         "Features.runs.recordings",
         "Features.runs.list",
         "Features.runs.kinds",
+        "Features.messages.revision",
         "Features.messages.files",
         "Features.messages.durable_after_message",
         "Features.messages.durable_answer",
@@ -66469,6 +66474,11 @@
                 "type": "boolean",
                 "description": "Whether a steer reaches a run of a definition with a `workflow`. Hosted false today."
               },
+              "revision": {
+                "type": "boolean",
+                "description": "Whether `POST /runs/{run_id}/messages` takes `revision`, from the launch hook's host, with `trigger_firing` and without it: the run goes on with another version of its agent. True only while every runner seen in the last 30 seconds takes it too, or while none is there.",
+                "x-agentrun-serve": "revisionmove/1"
+              },
               "files": {
                 "type": "boolean",
                 "description": "Whether `POST /runs/{run_id}/messages` takes `file_ids`: files copied into the run's `inputs/` before the message is delivered. False unless the server was started with AGENTRUN_MESSAGE_FILES=1. While `features.message_check` is true they are taken from a server token alone, and refused (501) to anyone else. The runner copies them, not the server: true only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1479 or later or is this server's own, or while none is there.",
@@ -72838,6 +72848,44 @@
             "description": "On the run read alone, never a list's: that Jev ranks no search results and picks no passages for this run's web tools, whatever its agent's `tool_settings` say. `host_login`: the run is on a model login its host supplies (RunCreate `model_access`). The page safety check is not part of it. Absent for any other run: its agent's `jev` and the server decide, as they say.",
             "x-agentrun-serve": "webranking/1"
           },
+          "revision_moves": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "from",
+                "to",
+                "after_turn",
+                "message_id",
+                "at"
+              ],
+              "properties": {
+                "from": {
+                  "type": "string",
+                  "description": "The version the run left, by id."
+                },
+                "to": {
+                  "type": "string",
+                  "description": "The version it went on with."
+                },
+                "after_turn": {
+                  "type": "string",
+                  "description": "The last turn before the move (its `completed_turn`)."
+                },
+                "message_id": {
+                  "type": "string",
+                  "description": "The message that moved the run: its turn is the first on the new version."
+                },
+                "at": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              }
+            },
+            "description": "Each time a message moved the run to another version of its agent (MessageCreate `revision`), oldest first. Absent for a run that has stayed on its first.",
+            "x-agentrun-serve": "revisionmove/1"
+          },
           "model_payer": {
             "type": "object",
             "additionalProperties": false,
@@ -78290,6 +78338,17 @@
             "description": "One of two moves of a run on its host's model login. `host_login`: to a newer sign-in of the same connection (that form's own description). `model_key`: moves the run from the model login its host supplies (RunCreate `model_access`) to the `model_key` sent in the same message: the run goes on in the same conversation, with its files, and that key pays from this message's turn on. One direction, once (a `chatgpt` login's run may go back with `host_login`, and move again), and only when asked: a login that fails or a plan that is used up never moves a run. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. The run must wait for a message or be done: one whose turn has not ended is 412 `precondition_failed` with `details.reason` `mode_not_expected`, and one that failed or was cancelled is 409 `not_continuable`. It goes on on the same model (`chatgpt/<model-id>` as `openai/<model-id>`). From the move on it is a run on a key like any other: no login is asked for, its web tools rank as its agent and the server say, and its cap and cost count what the key spends; what its earlier turns used on the login stays at zero. Later messages take a `model_key` with no `model_access`. Refused before anything is written: 422 with a field `code` of `model_access_invalid` (another `kind`, or not in its shape), `model_access_key_missing` (no `model_key`), `model_access_turn` (with `question_asked_at`, `trigger_firing`, or an `expect_mode` other than `follow_up`), `model_access_no_login` (the run is on no such login) or, at `model_key`, `model_access_key_model` (the server has no route that takes a key for the model, the model gateway refused the key, or it lists its models to the key and not this one; a list that can't be read refuses nothing); 409 `not_continuable` with `details.reason` `model_access_moved` for a second move of a `claude` login's run; 503 `unavailable` (retryable) while a runner of an earlier build is there. Send an `Idempotency-Key`: a retry under it answers as the first did. The run's `model_payer` says which turns ran on which. Taken where `capabilities.features.model_login_move` is true.",
             "x-agentrun-serve": "modelloginmove/1"
           },
+          "revision": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The version of its agent the run goes on with, by id (GET /agents/{agent_id}/revisions): the run, its conversation, its folder, its spend and its cap stay, and from this message's turn on its model, instructions, tools and skills are that version's. Taken only from the launch hook's host (403 otherwise), with or without `trigger_firing`, and only for a run that has completed (412 `precondition_failed`, `details.reason` `mode_not_expected`, otherwise). The version the run is on already changes nothing. With `revision`, `mcp_auth`, `keys` and `onepassword_token` are the run's whole: one left out leaves the run with none. A `model_key` left out is kept. A run that began without learning stays without it; on a version that does not learn, its own learning ends. The run's cap is never the version's: a run without one stays without, and what the turn may spend is what is left of the run's own.\n\nRefused with nothing written, by `details.reason`: `revision_unknown` (422 `input_invalid`), no version of this run's agent; and 409 `not_continuable`: `revision_harness`, the version runs on another harness, or the run's harness moves to none; `revision_computer`, on another kind of computer or provider, or on other settings of a computer kept between runs; `revision_repo`, on another repository; `revision_run_kind`, a run that stays on its version, `details.kind` saying why (`workflow`, `native`, `pane`, `held`, `media`, `project`, `model_login`); `revision_run_state`, a run that takes no message now, the message saying why. A refusal any message can get keeps its own reason (`archived`, `run_working`). What that version lacks here (a tool's key, a model) is refused as a start of it is. The run read's `revision_moves` lists each move.",
+            "x-agentrun-serve": "revisionmove/1"
+          },
+          "effort": {
+            "type": "string",
+            "description": "Only beside `revision`: the reasoning effort the run goes on at, as RunCreate `effort` takes it. Absent: the version's own.",
+            "x-agentrun-serve": "revisionmove/1"
+          },
           "mcp_auth": {
             "type": "object",
             "maxProperties": 8,
@@ -78449,6 +78508,12 @@
           "poll_after_ms": {
             "type": "integer",
             "minimum": 0
+          },
+          "agent_version": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The number of the version of its agent the run is on after the message, when the message sent `revision`; absent otherwise.",
+            "x-agentrun-serve": "revisionmove/1"
           },
           "max_cost_usd": {
             "type": "number",
