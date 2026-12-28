@@ -1015,6 +1015,12 @@ export function pemBlocks(text: string, spans: readonly (readonly [number, numbe
   // The first character no block holds at or after the header's end, kept while headers come before it: each found once.
   let off = -1;
   for (const [start, spanEnd] of spans) {
+    // Lines of a key with no BEGIN line before them (redact/match.ts) are cut as they were found.
+    if (!text.startsWith("-----BEGIN", start)) {
+      if (spanEnd > last) out.push({ start: Math.max(start, last), end: spanEnd });
+      last = Math.max(last, spanEnd);
+      continue;
+    }
     if (start < last) continue;
     PEM_BEGIN.lastIndex = start;
     const headerEnd = start + (PEM_BEGIN.exec(text)?.[0].length ?? spanEnd - start);

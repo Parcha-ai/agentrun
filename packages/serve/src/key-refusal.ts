@@ -8,7 +8,7 @@ import { harnessOf } from "./harness-table.js";
 import { endsInScheme, foldsHeld, heldNeedles, redactSecrets, secretShapes } from "./redact/secrets.js";
 import { hostModel, MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
 import { modelWire, openRouterOnly, WIRES } from "./provider.js";
-import { holds, type Marks, marksOf, planCutApart, privateKeyEnd, scanned, SECRET_SHAPES, shortRun, shownIn, type Span } from "./redact/match.js";
+import { holds, keyPartAcross, type Marks, marksOf, planCutApart, privateKeyEnd, scanned, SECRET_SHAPES, shortRun, shownIn, type Span } from "./redact/match.js";
 import { savedGatewayIn } from "./model-gateway.js";
 
 /** The key a run's model requests carry, and who reads it: a provider's (saved in Settings → Model keys, or set where
@@ -528,9 +528,12 @@ function keyWhole(text: string, from: number, end: number): number {
   const window = text.slice(start, end);
   const begin = window.lastIndexOf("-----BEGIN");
   scanned.chars += window.length;
-  if (begin < 0) return end;
-  const block = privateKeyEnd(text, start + begin);
-  if (block <= end) return end;
+  const block = begin < 0 ? -1 : privateKeyEnd(text, start + begin);
+  if (block <= end) {
+    // A key's lines with no BEGIN line before them: the piece ends where they start, or, started by them, where they end.
+    const part = keyPartAcross(text, end, end - start);
+    return part ? (part[0] > from ? part[0] : part[1]) : end;
+  }
   const before = window.slice(0, begin);
   const space = before.search(/\s\S*$/);
   if (before.includes("-----", space + 1)) return start + begin;
