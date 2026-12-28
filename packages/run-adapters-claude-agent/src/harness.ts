@@ -1200,13 +1200,16 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               throw ctx.signal.reason ?? mirrorUnmapped('a batch the Agent SDK could not keep in the log');
             }
             // The CLI could not summarise its conversation to make room, or could (its `compact_result`). It says so nowhere
-            // else, and goes on: a joined terminal is told each time, the run's timeline of a failure alone, and the turn ends
-            // once the CLI tries no more.
+            // else, and goes on: a joined terminal and the run's timeline are told each time (of a failure in its words), and the
+            // turn ends once the CLI tries no more.
             if (m.type === 'system' && m.subtype === 'status') {
               const { compact_result: summary, compact_error: why } = m as { compact_result?: unknown; compact_error?: unknown };
               if (summary === 'success') {
                 failedSummaries = 0;
-                if (!ctx.signal.aborted) options.attach?.said(SUMMARISED);
+                if (!ctx.signal.aborted) {
+                  options.attach?.said(SUMMARISED);
+                  ctx.live({ type: 'notice', text: SUMMARISED_STEP });
+                }
               }
               // `too_few_groups`: nothing to summarise yet (a long first message). It tries again by itself: no failure to tell.
               else if (summary === 'failed' && why !== 'too_few_groups' && !ctx.signal.aborted && !options.rests?.()) {
@@ -1442,6 +1445,9 @@ export class LoginRestart extends Restart {}
 
 /** The summaries in a row that fail before the pinned CLI tries no more in its process (measured). */
 const SUMMARY_TRIES = 3;
+
+/** The run's step for a summary, in the words a Pi run's timeline has. */
+const SUMMARISED_STEP = 'Summarized older context';
 
 /** What a joined terminal reads when the CLI summarised the conversation. */
 const SUMMARISED = 'The conversation got long, so its earlier part was summarised to make room. The work goes on from the summary.';
