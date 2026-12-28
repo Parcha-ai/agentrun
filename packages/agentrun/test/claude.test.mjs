@@ -464,6 +464,14 @@ test("a message typed here that a stop withdrew: said in the TUI, once, while th
   await Promise.all([goesOn(), endsWithIt(0), endsWithIt(3)]);
 });
 
+test("left while a message typed in a cut still waits for the run: it is named by its words, never silent", async (t) => {
+  const { dir, claude, env } = setUp("claude-unsent");
+  const { base, seen } = await standIn(t, { first: "running", closeWith: { code: 1012, reason: "restarting", afterMs: 0, once: env.SAW }, endsWith: { status: "running" } });
+  const out = await cli({ ...env, FAKE_SENDS: join(dir, "sent"), FAKE_STAY_MS: "3000" }, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
+  assert.match(out.err, /agentrun claude: your message "fix the tests" was not sent: the terminal closed before the run was back/);
+  assert.deepEqual(seen.messages, []);
+});
+
 test("a run that asks, or has ended, while its session is gone: the TUI stays and says so, and what is typed goes to the run under its own id; a refusal is said in the server's words", { timeout: 90_000 }, async (t) => {
   const asks = { status: "input_required", pending: { kind: "question", question: "Which\u001b color?", asked_at: "2026-01-01T00:00:00.000Z" } };
   const said = async (name, endsWith, words, as, messageAnswers = []) => {

@@ -262,6 +262,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   let atCap;
   let wake;
   let live = [];
+  // The turns that wait for it, by their first words: for the one who closes the terminal first.
+  const held = new Map();
   const untilWoken = () => new Promise((resolve) => (wake = (asked) => ((wake = undefined), resolve(asked))));
   // What the run was last read as while it has no session (`state`), with what was said of it; undefined while it has one.
   let away;
@@ -388,7 +390,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     clearTimeout(lost);
     lost = undefined;
     note(`agentrun: the run is ${PAUSED_WORDS} So does your next message here.`);
-    return untilWoken();
+    // A turn typed while the line was cut wakes it.
+    return live.length ? true : untilWoken();
   };
 
   // No session, and the run goes on or can: said once, and what is typed meanwhile goes in through `post` where that is an
@@ -409,7 +412,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     away = { ...now, asks, words };
     // Paused before, and gone on without this terminal: what was typed for the wake is answered by what the run is now.
     paused = false;
-    for (const resolve of live.splice(0)) resolve();
+    if (words) for (const resolve of live.splice(0)) resolve();
     await (now.ended ? untilWoken() : new Promise((resolve) => setTimeout(resolve, awayMs)));
   };
 
@@ -515,26 +518,35 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (payload.type === "control_response") return void sendFrame({ event: payload });
     if (payload.type !== "user") return undefined;
     if (CLEARS.test(textOf(payload.message?.content).trim())) return CLEAR_REFUSAL;
-    if (away) return sayAway(payload);
-    if (!paused) return hand(payload);
-    // A woken run can take longer to come back than the TUI waits for this answer: after 30 s it says that the message was
-    // not delivered, and the run takes it all the same. So past `holdMs` the turn is answered, goes in once the run is
-    // back, and a refusal is said as a notice, with the TUI's wait for a reply ended.
-    const handed = new Promise((resolve) => live.push(resolve)).then(() => (paused ? `agentrun: ${atCap ? `the run ${atCap}` : "closed"}` : away ? sayAway(payload, true) : hand(payload)));
-    wake?.(true);
+    if (away?.words) return sayAway(payload);
+    if (!live.length && !paused && socket?.readyState === 1) return hand(payload);
+    // A woken run, or one whose line was cut, can take longer to come back than the TUI waits for this answer: after 30 s
+    // it says that the message was not delivered. So past `holdMs` the turn is answered, goes in once the run is back, and
+    // a refusal is said as a notice, with the TUI's wait for a reply ended.
+    const handed = goesIn(payload);
+    if (paused) wake?.(true);
     let timer;
     const answer = await Promise.race([handed, new Promise((resolve) => (timer = setTimeout(resolve, holdMs, LATE)))]);
     clearTimeout(timer);
     if (answer !== LATE) return answer;
-    if (paused) note("agentrun: the run is still waking: your message goes in as soon as it is back. Keep this terminal open until then.");
+    if (held.has(payload)) note(`agentrun: the run is still ${paused ? "waking" : "out of reach"}: your message goes in as soon as it is back. Keep this terminal open until then.`);
     void handed.then((refusal) => refusal && !shut && (note(refusal), idle()));
     return undefined;
+  };
+  // A turn that waits until the run is back, or is read as ended, asking or at its cap.
+  const goesIn = async (payload) => {
+    held.set(payload, firstWords(payload.message?.content));
+    do await new Promise((resolve) => live.push(resolve));
+    while (!shut && !paused && away && !away.words);
+    if (shut) return "agentrun: closed";
+    held.delete(payload);
+    return paused ? `agentrun: the run ${atCap}` : away ? sayAway(payload, true) : hand(payload);
   };
   // A turn typed while the run has no session: its answer to the run's question (never one typed `before` it was shown), or
   // the message an ended run goes on with.
   const sayAway = async (payload, before = false) => {
     const was = away;
-    if (before ? !was.ended : !was.asks && !was.ended) return `agentrun: your message was not sent: ${was.words ?? "the run is not back yet: send it again in a moment"}`;
+    if (before ? !was.ended : !was.asks && !was.ended) return `agentrun: your message was not sent: ${was.words}`;
     const text = textOf(payload.message?.content);
     if (blocksOf(payload, "image").length) return "agentrun: your message was not sent: a picture can't go in now. Send the words alone";
     away = {};
@@ -552,6 +564,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (moved) wake?.(false);
       else if (away) away = was;
       answered = undefined;
+      for (const resolve of live.splice(0)) resolve();
       return `agentrun: ${refused ?? `your message was not sent${again ? " a second time: the run has gone on meanwhile, maybe with it" : ": the run has gone on meanwhile, or could not be read"}. See where it is now, then send it again`}`;
     }
     if (id) typed.set(id, firstWords(payload.message?.content));
@@ -740,7 +753,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const proxyUrl = new URL(`http://127.0.0.1:${port}`);
   proxyUrl.username = "agentrun";
   proxyUrl.password = secret;
-  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, note };
+  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, get unsent() { return [...held.values()]; }, note };
 }
 
 /** The TUI's dummy login: valid at the shim alone, which never checks it. In the env, not a credentials file: on macOS
