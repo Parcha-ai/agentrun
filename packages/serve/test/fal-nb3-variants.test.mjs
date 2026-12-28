@@ -107,7 +107,7 @@ test("video-to-image stays refused as its family's", async () => {
   for (const variant of ["/video-to-image"]) {
     const endpoint = `${NB3}${variant}`;
     assert.equal(falRateDecided(endpoint), false, endpoint);
-    assert.deepEqual(rateOf(endpoint, "units", { prompt: "x" }), { unknown: `fal bills ${NB3} by its settings and ${endpoint} has no rate decided here` });
+    assert.deepEqual(rateOf(endpoint, "units", { prompt: "x" }), { unknown: `fal bills ${NB3} by its settings and ${endpoint} has no rate decided here`, gap: "no_table" });
     assert.ok("unpriceable" in (await falQuote(endpoint, { prompt: "x", video_url: A }, PRICE)), endpoint);
   }
 });

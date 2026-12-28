@@ -3502,7 +3502,8 @@ is used in its place.
   `AGENT_FAL_ESTIMATE=off` skips this bound. If no quote is available, the job still goes through the usual
   budget check. It holds up to $3 while running and needs at least $0.01 of room under a cap. The gateway can
   still state a charge. With no quoted or reported price, usage shows an unknown cost and the cap counts
-  the hold. On a server using its own key, fal bills the server separately. The runner logs `fal_unpriced`.
+  the hold. On a server using its own key, fal bills the server separately. The runner logs `fal_unpriced`
+  with the model id and why: `no_price_read`, `no_table`, `unit_unknown` or `input_not_countable`.
   Session endpoints and the two OpenRouter
   video routers remain excluded from unpriced submission. A model fal bills by its token usage (its pricing API
   states it in "units" at $1, a dollar of usage known only after the job; Nano Banana 3) is quoted before it is sent

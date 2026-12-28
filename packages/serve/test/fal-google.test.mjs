@@ -147,7 +147,7 @@ test("Nano Banana 2.1's other variants and video-to-image stay refused as their 
   const { falRateDecided, rateOf } = await load();
   for (const [endpoint, family] of [[`${NB21}/fast`, NB21], ["google/nano-banana-3/video-to-image", "google/nano-banana-3"]]) {
     assert.equal(falRateDecided(endpoint), false, endpoint);
-    assert.deepEqual(rateOf(endpoint, "units", { prompt: "x" }), { unknown: `fal bills ${family} by its settings and ${endpoint} has no rate decided here` });
+    assert.deepEqual(rateOf(endpoint, "units", { prompt: "x" }), { unknown: `fal bills ${family} by its settings and ${endpoint} has no rate decided here`, gap: "no_table" });
   }
 });
 

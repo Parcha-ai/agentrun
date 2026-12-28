@@ -791,7 +791,7 @@ test("submit_jobs is held at the sum of its jobs; a mixed batch holds the priced
   const short = await setup(t, { capUsd: 0.02 });
   await short.call("submit_jobs", { requests: mixed });
   assert.deepEqual(short.asked.jobs[0].args.requests, [mixed[1]]);
-  assert.deepEqual(lines, Array(2).fill("event=fal_unpriced run=unknown route=mcp jobs=1"));
+  assert.deepEqual(lines, Array(2).fill("event=fal_unpriced run=unknown route=mcp jobs=1 model=fal-ai/whisper reason=unit_unknown"));
 });
 
 test("an unpriced MCP job logs after approval and before the server answers", async (t) => {
@@ -806,8 +806,42 @@ test("an unpriced MCP job logs after approval and before the server answers", as
   assert.equal(run.received("run_model"), 0);
   assert.deepEqual(lines, []);
   await run.call("run_model", job);
-  assert.deepEqual(atServer, ["event=fal_unpriced run=kite-run route=mcp jobs=1"]);
+  assert.deepEqual(atServer, ["event=fal_unpriced run=kite-run route=mcp jobs=1 model=fal-ai/whisper reason=unit_unknown"]);
   assert.deepEqual(lines, atServer);
+});
+
+const NB3 = "google/nano-banana-3";
+for (const [name, endpoint_id, price, input, model, reason] of [
+  ["a price fal does not answer", "fal-ai/unlisted", undefined, {}, "fal-ai/unlisted", "no_price_read"],
+  ["an id that is no model id", "a prompt, by mistake", undefined, {}, "unknown", "no_price_read"],
+  ["a family's undecided variant", `${NB3}/video-to-image`, [1, "units"], {}, `${NB3}/video-to-image`, "no_table"],
+  ["fal's generic unit with no table", "fal-ai/unlisted", [1, "units"], {}, "fal-ai/unlisted", "no_table"],
+  ["characters with no counted field", "fal-ai/unlisted", [0.1, "1000 characters"], {}, "fal-ai/unlisted", "no_table"],
+  ["a unit counted after the job", "fal-ai/unlisted", [0.1, "compute seconds"], {}, "fal-ai/unlisted", "unit_unknown"],
+  ["another unit than its table's", NB3, [1, "images"], {}, NB3, "unit_unknown"],
+  ["another unit than its bound's", "alibaba/happy-wan/prime/reference-to-video", [1, "videos"], {}, "alibaba/happy-wan/prime/reference-to-video", "unit_unknown"],
+  ["a count that is no number", NB3, [1, "units"], { num_images: "two" }, NB3, "input_not_countable"],
+  ["a setting held at an estimate", NB3, [1, "units"], { enable_web_search: true }, NB3, "input_not_countable"],
+]) {
+  test(`an unpriced job logs its model and reason: ${name}`, async (t) => {
+    const lines = safetyLog(t);
+    const pricing = () => ({ content: [{ type: "text", text: JSON.stringify({ prices: price ? [{ endpoint_id, unit_price: price[0], unit: price[1], currency: "USD" }] : [] }) }] });
+    const run = await setup(t, { capUsd: 10, pricing });
+    await run.call("run_model", { endpoint_id, input: { prompt: "private words", ...input } });
+    assert.equal(run.received("run_model"), 1);
+    assert.deepEqual(lines, [`event=fal_unpriced run=unknown route=mcp jobs=1 model=${model} reason=${reason}`]);
+  });
+}
+
+test("a batch logs one line for each model and reason, for the unpriced jobs it sends", async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t, { capUsd: 10, run: (args) => ({ content: [{ type: "text", text: JSON.stringify({ results: args.requests.map((_, index) => ({ index, status: "submitted", request_id: `r${index}` })) }) }] }) });
+  const whisper = { endpoint_id: "fal-ai/whisper", input: { audio_url: "https://media.example/a.mp3" } };
+  await run.call("submit_jobs", { requests: [whisper, imageJob, { endpoint_id: "fal-ai/unlisted", input: {} }, whisper] });
+  assert.deepEqual(lines, [
+    "event=fal_unpriced run=unknown route=mcp jobs=2 model=fal-ai/whisper reason=unit_unknown",
+    "event=fal_unpriced run=unknown route=mcp jobs=1 model=fal-ai/unlisted reason=no_price_read",
+  ]);
 });
 
 test("estimates for settings reserve room without changing the request or billing the estimate", async (t) => {
