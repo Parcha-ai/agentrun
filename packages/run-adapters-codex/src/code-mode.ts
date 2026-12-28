@@ -20,7 +20,7 @@ import { boundKey, boundResult, failureText, openTurn, recoveryNote, recoverySys
 import { repairOutput } from "./harness.js";
 import { untilLogged } from "./barrier.js";
 import { parseLine, type RolloutSummary, summarizeRollout } from "./rollout.js";
-import { callKey, completedNested, cutOffText, execRecovery, LOST_SCRIPT, NESTED_CALL, type NestedFact, outputTextOf, parkedKey, recoveredFailed, recoveredRowText, recoveryFacts, Scripts, settle, UNWATCHED, waitResumed } from "./scripts.js";
+import { answeredCalls, callKey, completedNested, cutOffText, execRecovery, LOST_SCRIPT, NESTED_CALL, type NestedFact, outputTextOf, parkedKey, recoveredFailed, recoveredRowText, recoveryFacts, Scripts, settle, UNWATCHED, waitResumed } from "./scripts.js";
 
 /** The stream that ties each nested call to the `exec` it ran under: `{ callId, exec, since }` (`since`: the turn it ran in), written before the call runs. */
 export const NESTED_STREAM = "codex.nested";
@@ -691,14 +691,18 @@ export function codeMode(deps: CodeModeDeps) {
      *  the model as a developer message, injected once for this interrupted turn on each thread (every turn opens with `thread/resume`, so
      *  injecting on each would repeat it; a thread started in place of the one told, harness.ts CONVERSATION_RESTARTED, holds none of it and is
      *  told again). A record that names no thread counts for none. With no statuses-only note to give, nothing is injected: the full note
-     *  carries tool outputs and goes in no slot of the model's. */
-    async resumeTurn(note: { turn: { since: number }; pending: { text?: string }[] }, owed: { text?: string }[]): Promise<string> {
+     *  carries tool outputs and goes in no slot of the model's. `lines`: the rollout the thread resumed from, none for a new thread. */
+    async resumeTurn(note: { turn: { since: number }; pending: { text?: string }[] }, owed: { text?: string }[], lines: readonly string[] = []): Promise<string> {
       await arm(note.turn.since);
       const thread = deps.threadId();
       // The calls whose outcome a recovered script output of this turn tells, on this thread: the note says it is there, not that
       // it is not shown.
       const shown = new Set((await journal.read<{ since: number; callIds: string[]; threadId?: string }>(SHOWN_STREAM)).filter((r) => r.data.since === note.turn.since && r.data.threadId === thread).flatMap((r) => r.data.callIds));
-      const system = recoverySystemNote(ctx.state(), shown);
+      // The other calls whose output the thread holds. A script that yielded and went with its Codex has told only what came before.
+      const above = new Map<string, "own" | "script">([...answeredCalls(lines)].map((id) => [id, "own"]));
+      const cut = new Set(scripts.cutOff().map(({ exec }) => exec));
+      for (const { callId, exec } of (await journal.read<Tie>(NESTED_STREAM)).map((r) => r.data)) if (typeof exec === "string" && above.has(exec) && !cut.has(exec)) above.set(callId, "script");
+      const system = recoverySystemNote(ctx.state(), shown, above);
       const noted = (await journal.read<{ since: number; threadId?: string }>(RECOVERY_NOTE_STREAM)).some((r) => r.data.since === note.turn.since && r.data.threadId === thread);
       if (system !== undefined && !noted) {
         await deps.guard(deps.rpc().request("thread/inject_items", { threadId: thread, items: [{ type: "message", role: "developer", content: [{ type: "input_text", text: system }] }] }));
