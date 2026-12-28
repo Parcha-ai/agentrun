@@ -76,11 +76,11 @@
       "where": "/usr/include, /usr/lib"
     },
     {
-      "name": "jq, zip, unzip, openssh-client, procps, lsof, less, gpgv, tmux",
+      "name": "jq, zip, unzip, openssh-client, procps, lsof, less, gpgv, tmux, iproute2, strace",
       "version": "Debian 13",
-      "license": "MIT, Info-ZIP, Info-ZIP, BSD-2-Clause and others, GPL-2.0-or-later, lsof, GPL-3.0-or-later OR BSD-2-Clause, GPL-3.0-or-later, ISC",
+      "license": "MIT, Info-ZIP, Info-ZIP, BSD-2-Clause and others, GPL-2.0-or-later, lsof, GPL-3.0-or-later OR BSD-2-Clause, GPL-3.0-or-later, ISC, GPL-2.0-only, LGPL-2.1-or-later and others",
       "source": "Debian 13 main",
-      "where": "/usr/bin"
+      "where": "/usr/bin, /usr/sbin"
     },
     {
       "name": "1Password CLI (op)",

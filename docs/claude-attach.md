@@ -76,7 +76,11 @@ Hub to client:
 - `{"history": [...], "open": bool, "again"?: true, "truncated"?: true, "error"?: "..."}`: once, first. `open`: a turn
   runs now and its result has not been sent. `again`: this server takes a `user` message sent a second time. The latest
   128 KB, a tool result past 4,000 characters as its size alone.
-- `{"message": <SDK message>}`: live, to every client; or a `control_response` to the one client that asked.
+- `{"message": <SDK message>}`: live, to every client; or a `control_response` to the one client that asked. The result
+  of an edit also carries its changed lines, for display alone (no model reads them), live and in the history:
+  `tool_use_result._meta["agentrun/editHunks"]`, a list of `{oldStart, oldLines, newStart, newLines, lines}`, each line
+  starting `" "`, `"-"` or `"+"`. A patch over 4,000 characters has none. The history takes that one key from the
+  transcript line's `mcpMeta`, and nothing else of it.
 - `{"live": {"id", "at", "text"}}`: more of the answer the model is writing now: the message's id, its block, and the text
   that follows what was sent of that block. The whole message comes as a `message` after it. A client may pass it over.
 - `{"ack": A}` or `{"ack": A, "error": {"message", "data"?}}`: the answer to a client's event that carried `ack`.

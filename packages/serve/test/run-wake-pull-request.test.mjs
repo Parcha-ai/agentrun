@@ -186,15 +186,17 @@ test("a run whose wake is past its last time no longer reads as one that will wa
   const { api, store, run, wake } = await waiting(t);
   const { target } = await store.triggers.get(wake.id);
   // The reads go by the machine's clock, so the last time is moved and not the clock.
-  const reads = async (ms) => {
-    await store.triggers.update(wake.id, { target: { ...target, wake: { ...target.wake, until: new Date(Date.now() + ms).toISOString() } } });
+  const reads = async (last) => {
+    await store.triggers.update(wake.id, { target: { ...target, wake: { ...target.wake, until: last } } });
     const lists = await Promise.all(["/runs", "/agents/mender/runs"].map(async (path) => (await api("GET", path)).body.runs.find((one) => one.run_id === run)));
-    return [(await api("GET", `/runs/${run}`)).body, ...lists].map((one) => [one.status, one.wake]);
+    return [(await api("GET", `/runs/${run}`)).body, ...lists].map((one) => [one.status, one.wake, one.wake_missed]);
   };
   const waits = ["completed", { trigger_id: wake.id, why: "Mend what the review asks.", at: null, pull_requests: [{ repository: REPO, number: PULL }] }];
-  assert.deepEqual(await reads(60_000), [waits, waits, waits]);
-  const over = ["completed", undefined];
-  assert.deepEqual(await reads(-1_000), [over, over, over]);
+  const toCome = [...waits, undefined];
+  assert.deepEqual(await reads(new Date(Date.now() + 60_000).toISOString()), [toCome, toCome, toCome]);
+  const last = new Date(Date.now() - 1).toISOString();
+  const over = ["completed", undefined, { at: last, reason: "Nothing was heard of its pull request by then." }];
+  assert.deepEqual(await reads(last), [over, over, over]);
 });
 
 test("a run on a server with no GitHub App is told so, and no body can name a pull request", { timeout: 120_000 }, async (t) => {

@@ -64,12 +64,33 @@ export interface ScreenRules {
   readonly answer?: string;
   /** A history says its conversation's model (pi's terminal UI shows it). */
   readonly model?: true;
+  /** A message that holds a file's lines, each a string of its own, without them where the redactor would cut something
+   *  that runs over more than one: string by string it is not found. */
+  readonly lines?: (message: Frame, redact: (text: string) => string) => Frame;
   /** A client's event (an object) as its hub takes it, its ack (a client's id) or none (frameIn's answer). */
   readonly take: (event: Frame, ack: string | undefined) => FrameIn;
   /** The events that are a client's turn: the run's idle bound counts from each. */
   readonly turns: ReadonlySet<string>;
   /** What a client is told of an event refused with no words of its own. */
   readonly refusal: string;
+}
+
+/** An edit's result, without its hunks (`agentrun/editHunks`: lines of the file, those around the edit too) where the
+ *  redactor would cut something that runs over more than one line of the file as it was, or as it is now. */
+function editLines(message: Frame, redact: (text: string) => string): Frame {
+  const result = isObject(message.tool_use_result) ? message.tool_use_result : undefined;
+  const hunks = isObject(result?._meta) ? result._meta["agentrun/editHunks"] : undefined;
+  if (!Array.isArray(hunks)) return message;
+  const whole = hunks.every((hunk) => {
+    const lines = (isObject(hunk) && Array.isArray(hunk.lines) ? hunk.lines : []).map(String);
+    return ["-", "+"].every((side) => {
+      const text = lines.filter((line) => line[0] === " " || line[0] === side).map((line) => line.slice(1));
+      return redact(text.join("\n")) === text.map(redact).join("\n");
+    });
+  });
+  if (whole) return message;
+  const { _meta: _lines, ...rest } = result!;
+  return { ...message, tool_use_result: rest };
 }
 
 /** Claude Code's attach frames (the Agent SDK's messages): a history's user and assistant messages and the runner's notices;
@@ -84,6 +105,7 @@ export const CLAUDE_SCREEN: ScreenRules = {
     if (isBackground(message)) return { type: "system", subtype: "background_tasks_changed", tasks: Array.isArray(message.tasks) ? message.tasks.filter(isObject).map((one) => ({ task_id: String(one.task_id), task_type: one.task_type === "local_agent" ? "local_agent" : "local_bash", description: String(one.description) })) : [] };
     return LIVE.has(message.type as string) || isNotice(message) ? claudeCapWords(message) : undefined;
   },
+  lines: editLines,
   shape: (message) => (isBackground(message) ? { ...message, tasks: (message.tasks as Frame[]).map((one) => ({ ...one, description: "[redacted]" })) } : undefined),
   kept: KEPT,
   frameMax: CLAUDE_FRAME_MAX,
@@ -144,8 +166,9 @@ const shown = (message: Frame, redact: (text: string) => string, kept: ReadonlyS
  *  each rebuilt from its own fields and redacted (above), by `rules`. `withheld`: an answer's words in place of ones the
  *  redactor left no longer JSON. */
 export function frameOut(frame: Frame, rules: ScreenRules, redact: (text: string) => string, withheld: string): string | undefined {
+  const lined = (message: Frame): Frame => rules.lines?.(message, redact) ?? message;
   if (Array.isArray(frame.history) && typeof frame.open === "boolean") {
-    const history = frame.history.flatMap((one) => (isObject(one) && rules.past(one) ? [shown(rules.words?.(one) ?? one, redact, rules.kept)].filter((kept): kept is Frame => kept !== undefined) : []));
+    const history = frame.history.flatMap((one) => (isObject(one) && rules.past(one) ? [shown(lined(rules.words?.(one) ?? one), redact, rules.kept)].filter((kept): kept is Frame => kept !== undefined) : []));
     const model = rules.model && typeof frame.model === "string" ? redactedWhole(frame.model, redact) : undefined;
     const error = typeof frame.error === "string" ? redactedWhole(frame.error, redact) : undefined;
     const out = JSON.stringify({ history, open: frame.open, ...(model !== undefined ? { model: JSON.parse(model) as string } : {}), ...(frame.again === true ? { again: true } : {}), ...(frame.truncated === true ? { truncated: true } : {}), ...(typeof frame.error === "string" ? { error: error === undefined ? HISTORY_WITHHELD : (JSON.parse(error) as string) } : {}) });
@@ -157,8 +180,9 @@ export function frameOut(frame: Frame, rules: ScreenRules, redact: (text: string
     return JSON.stringify({ history: [], open: frame.open, error: HISTORY_WITHHELD });
   }
   if (isObject(frame.message)) {
-    const message = rules.live(frame.message);
-    if (!message) return undefined;
+    const live = rules.live(frame.message);
+    if (!live) return undefined;
+    const message = lined(live);
     const text = redactedWhole({ message }, redact);
     if (text !== undefined && Buffer.byteLength(text) <= rules.frameMax) return text;
     const own = text === undefined ? rules.shape?.(message) : undefined;

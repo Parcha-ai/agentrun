@@ -17,6 +17,7 @@
 import type { DriveContext } from '../kernel/index.js';
 import { openTurn } from './records.js';
 import { type ToolBridge, toolKey } from './tools.js';
+import type { EditHunk } from '../types.js';
 
 /** A tool use the CLI's transcript left with no result: its id, the host tool it calls and its input. */
 export interface DanglingCall {
@@ -29,6 +30,8 @@ export interface DanglingCall {
 export interface CallOutcome {
   text: string;
   isError: boolean;
+  /** An edit's hunks, for the transcript's display field, never its content. */
+  hunks?: EditHunk[];
 }
 
 /** The dangling calls that never reached their intent: no effect of theirs in the drive's records. */
@@ -93,7 +96,7 @@ export async function resumeUnstartedCalls(
   for (const call of dangling) {
     if (!taken.has(call)) continue;
     const result = await bridge.call(call.tool, call.args, call.callId);
-    await settle(call, { text: result.text, isError: result.isError });
+    await settle(call, { text: result.text, isError: result.isError, ...(result.hunks ? { hunks: result.hunks } : {}) });
   }
 }
 

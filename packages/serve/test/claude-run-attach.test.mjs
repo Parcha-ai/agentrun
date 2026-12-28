@@ -31,6 +31,7 @@ import { journalEntries } from "../dist/runner/journal-reader.js";
 import { LEARNING_JUDGE_KEY } from "../dist/learning-judge.js";
 import { heldRedactor, runProcessRedactor, secretRedactor } from "../dist/runner/redact.js";
 import { cutAhead, runCuts } from "../dist/runner/run-cut-pool.js";
+import { redactSecrets } from "../dist/redact/secrets.js";
 import { runFolder } from "../dist/workspace/index.js";
 
 const until = async (check, what, ms = 30_000) => {
@@ -77,6 +78,34 @@ test("out: a message the redactor leaves no longer JSON, or too large, goes in i
   assert.deepEqual(JSON.parse(claudeFrameOut({ ack: "a1", error: { message: "agentrun: no hold-me", data: { error: { code: "conflict" } } } }, redact, WITHHELD_ANSWER)), { ack: "a1", error: { message: "agentrun: no [redacted]", data: { error: { code: "conflict" } } } });
   assert.deepEqual(JSON.parse(claudeFrameOut({ ack: "a2", error: { message: "a hold-me" } }, broken, WITHHELD_ANSWER)), { ack: "a2", error: { message: WITHHELD_ANSWER } });
   assert.equal(claudeFrameOut({ ack: "a b" }, redact, WITHHELD_ANSWER), undefined);
+});
+
+test("out: an edit's changed lines go with a held value in one of them cut; they stay behind where one runs over more than one line, live and in a history", () => {
+  // Two lines held as one value: line by line it is not found.
+  const held = (text) => redact(text).replaceAll("left-half\nright-half", "[redacted]");
+  const edit = (...lines) => ({ type: "user", uuid: "u-1", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t-1", content: "ok" }] }, tool_use_result: { content: [{ type: "text", text: "ok" }], _meta: { "agentrun/editHunks": [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines }] } } });
+  const both = (message) => [JSON.parse(claudeFrameOut({ message }, held, WITHHELD_ANSWER)).message, ...JSON.parse(claudeFrameOut({ history: [message], open: false }, held, WITHHELD_ANSWER)).history];
+  for (const { tool_use_result: result } of both(edit(" a hold-me", "-left-half", "+right-half"))) assert.deepEqual(result._meta["agentrun/editHunks"][0].lines, [" a [redacted]", "-left-half", "+right-half"]);
+  for (const [lines, row] of [[["-a", "+b", " left-half", " right-half"], "beside the edit"], [[" left-half", "-right-half", "+b"], "in the file as it was"], [[" left-half", "-a", "+right-half"], "in the file as it is"], [[" left-half", "+b", " right-half"], "parted by the edit"]]) {
+    const out = both(edit(...lines));
+    assert.equal(out.length, 2, row);
+    for (const { message, tool_use_result: result } of out) assert.deepEqual([message.content[0].content, result], ["ok", { content: [{ type: "text", text: "ok" }] }], row);
+  }
+});
+
+test("out: a private key whose BEGIN line stands before the edit and whose body is in its changed lines sends none of them, in the old text and the new, live and in a history", () => {
+  // Known by its shape alone, and made up at each run.
+  const cut = (text) => redactSecrets(text, [], 1 << 20);
+  const body = () => Array.from({ length: 3 }, () => randomBytes(48).toString("base64"));
+  const line = (word) => `${"-".repeat(5)}${word} ${"PRIVATE"} KEY${"-".repeat(5)}`;
+  for (const [row, lines] of [["old", (at) => at.map((one) => `-${one}`)], ["new", (at) => ["-none", ...at.map((one) => `+${one}`)]], ["both", (at, more) => [...at.map((one) => `-${one}`), ...more.map((one) => `+${one}`)]]]) {
+    const [first, second] = [body(), body()];
+    const message = { type: "user", uuid: "u-1", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t-1", content: "ok" }] }, tool_use_result: { content: [], _meta: { "agentrun/editHunks": [{ oldStart: 1, oldLines: 4, newStart: 1, newLines: 4, lines: [" name: a", ` ${line("BEGIN")}`, ...lines(first, second)] }] } } };
+    const live = claudeFrameOut({ message }, cut, WITHHELD_ANSWER);
+    const past = claudeFrameOut({ history: [message], open: false }, cut, WITHHELD_ANSWER);
+    assert.deepEqual([JSON.parse(live).message.message.content[0].content, JSON.parse(past).history[0].message.content[0].content], ["ok", "ok"], row);
+    for (const one of [...first, ...second]) assert.ok(!live.includes(one) && !past.includes(one), row);
+  }
 });
 
 /** A Claude client whose frames are cut by `ahead`: what it was sent, and the hub's side of it. `held`: the values `redact` cuts. */

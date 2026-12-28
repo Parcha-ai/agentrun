@@ -386,7 +386,7 @@ function checkedAnswers(call: MonidCall, check: MonidCheck, runId: string | unde
     const shaped = checkedArguments(args ?? {}, monidSchemaOf(pin, name), ARGUMENTS_VIEW);
     const json = JSON.stringify(shaped);
     const redacted = check.redact(json);
-    const ask = { surface: "mcp" as const, server: MONID_PROVIDER, tool: name, arguments: redacted === json ? shaped : redacted, text: check.redact(JSON.stringify(answer)), runId: guard.runId, agentId: guard.agentId, labels: guard.labels };
+    const ask = { surface: "mcp" as const, server: MONID_PROVIDER, tool: name, arguments: redacted === json ? shaped : redacted, text: check.redact(JSON.stringify(answer)), runId: guard.runId, agentId: guard.agentId, labels: guard.labels, ...(context.callId ? { callId: context.callId } : {}) };
     const deps = { ...guard, ...(guard.mode === "gate" && context.signal ? { signal: context.signal } : {}) };
     const started = Date.now();
     let checked = await guardResult(ask, deps);

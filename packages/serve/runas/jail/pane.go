@@ -60,7 +60,9 @@
 //
 // With --network-only, for a CLI its caller would otherwise run without the jail (pane_network.go): no file rule and no
 // signal tier, so no --read or --write, and its network held as here, TCP to its --connect ports on loopback alone. Its
-// gate refuses where it can't hold that.
+// gate refuses where it can't hold that. With --hold-stops too, for a CLI that must live until its caller ends it (Codex,
+// whose turn its runner finishes while the platform stops the machine): a SIGTERM or SIGHUP ends the jail only once its
+// caller has gone. The CLI's own signals are its caller's to block (env --block-signal in front of it).
 package main
 
 import (
@@ -99,6 +101,8 @@ type panePolicy struct {
 	terminalSession string
 	// listens: how many listening sockets the jail makes for a pane's CLI (--listen N, pane_listen.go).
 	listens int
+	// holdStops (--hold-stops, a network-only pane's): a stop signal ends the jail only once its caller has gone (firstEnd).
+	holdStops bool
 }
 
 const (
@@ -157,6 +161,11 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 		}
 		if args[0] == "--network-only" {
 			p.networkOnly = true
+			args = args[1:]
+			continue
+		}
+		if args[0] == "--hold-stops" {
+			p.holdStops = true
 			args = args[1:]
 			continue
 		}
@@ -244,6 +253,9 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 	if p.terminalSession != "" && p.paneUID == 0 {
 		return refuse("--terminal-session requires --pane-uid")
 	}
+	if p.holdStops && !p.networkOnly {
+		return refuse("--hold-stops needs --network-only: a terminal's pane ends on its hangup")
+	}
 	if p.networkOnly && p.paneUID != 0 {
 		return refuse("--pane-uid requires a tiered pane")
 	}
@@ -308,7 +320,13 @@ func cmdPane(args []string, stderr io.Writer) int {
 		// A uid-wide signal would also reach the runner or the other terminals of this pane.
 		kill = killDescendants
 	}
-	return reapPane(child, kill, sigs, died, stderr)
+	holds := func() bool { return false }
+	if p.holdStops {
+		// The kernel gives a process its new parent before it sends the parent-death signal, so the parent says whether the
+		// caller has gone. Its pidfd doesn't: it takes signal 0 until the caller is reaped.
+		holds = func() bool { return os.Getppid() == p.parent }
+	}
+	return reapPane(child, kill, sigs, holds, died, stderr)
 }
 
 // childFiles is the child's descriptor table: stdio, and each kept descriptor at its own number; every other closed.
@@ -329,7 +347,7 @@ func childFiles(keep []int) []uintptr {
 
 // reapPane waits for the CLI to end, for a signal that ends the pane, or for its sockets' listener to fail (`died`),
 // then kills what the pane left and reaps it all. It answers firstEnd's code.
-func reapPane(cli int, kill func() error, sigs chan os.Signal, died <-chan struct{}, stderr io.Writer) int {
+func reapPane(cli int, kill func() error, sigs chan os.Signal, holds func() bool, died <-chan struct{}, stderr io.Writer) int {
 	exited := make(chan syscall.WaitStatus, 1)
 	gone := make(chan struct{})
 	// Any thread reaps: wait4 takes the children of every thread of the process, the orphans it adopts included.
@@ -349,7 +367,7 @@ func reapPane(cli int, kill func() error, sigs chan os.Signal, died <-chan struc
 			}
 		}
 	}()
-	code := firstEnd(exited, sigs, died)
+	code := firstEnd(exited, sigs, holds, died)
 	// On the main goroutine, so on the main thread: the one the layers hold (kill -1 from another thread would reach
 	// past the pane).
 	tick := time.NewTicker(50 * time.Millisecond)
@@ -369,14 +387,14 @@ func reapPane(cli int, kill func() error, sigs chan os.Signal, died <-chan struc
 
 // firstEnd waits for the first end of a pane: its CLI's exit (its status, 128 + its signal), a signal that ends it
 // (128 + that signal), or its sockets' listener failing (exitRefused: a pane whose sockets the jail no longer holds
-// to loopback doesn't run on).
-func firstEnd(exited <-chan syscall.WaitStatus, sigs <-chan os.Signal, died <-chan struct{}) int {
+// to loopback doesn't run on). A signal that comes while the pane `holds` its stops ends nothing.
+func firstEnd(exited <-chan syscall.WaitStatus, sigs <-chan os.Signal, holds func() bool, died <-chan struct{}) int {
 	for {
 		select {
 		case st := <-exited:
 			return exitCode(st)
 		case s := <-sigs:
-			if s == syscall.SIGTERM || s == syscall.SIGHUP {
+			if (s == syscall.SIGTERM || s == syscall.SIGHUP) && !holds() {
 				return 128 + int(s.(syscall.Signal))
 			}
 		case <-died:

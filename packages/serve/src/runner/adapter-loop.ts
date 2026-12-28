@@ -58,7 +58,7 @@ import { claimMcpLifetime } from "./loop/claim-mcp.js";
 import { type ComputerNote, computerNoteRow, dueComputerNotes, piComputerNote, rowWords } from "./loop/computer-notes.js";
 import { observeTrace } from "./loop/observe.js";
 import { messageEntries, unansweredMessages } from "./loop/unanswered.js";
-import { createTurnMessages, deferUntilRunEnd, deliveryRace, openAsk, steerFailure, writesCliMessage, type TurnEnd } from "./loop/turn-messages.js";
+import { createTurnMessages, deferUntilRunEnd, deliveryRace, openAsk, orderedSteers, steerFailure, writesCliMessage, type TurnEnd } from "./loop/turn-messages.js";
 import { answeredPauseOf, foldCapRaiseState } from "./cap-raise-state.js";
 
 /** How long a claim that ends a stopped run waits for pi to cut the turn left open, before it hands the claim back. */
@@ -1239,7 +1239,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     get gate() { return gate; },
     get root() { return root; },
     get context() { return context; },
-    get leftForNextTurn() { return leftForNextTurn; },
+    // An earlier steer still waiting for placement must reach the next claim before a new answer.
+    get leftForNextTurn() { return leftForNextTurn || hasWaitingSteers(); },
     get reopen() { return reopen; },
     set reopen(value) { reopen = value; },
     get waitTurn() { return waitTurn; },
@@ -1716,8 +1717,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     return rest.length ? [...groups, rest] : groups;
   };
 
+  const { inOrder: placeSteer, place: placeInSession, hasWaiting: hasWaitingSteers } = orderedSteers({
+    placeNext: (command) => placeNext(command),
+    canPlace: () => !loopStop.snapshot.reason && !deps.signal.aborted && !turnsOver && !askParking && !!gate && !gate.sealed,
+    track: (work) => void placed(work),
+    refuse: async (id, reason) => deps.refuse?.(id, reason),
+    said,
+  });
+
   /** A person's message placed (steer): as the run's next turn, into the turn in flight, or after it. */
-  const placeSteer = async (command: Command): Promise<CommandOutcome> => {
+  const placeNext = async (command: Command): Promise<CommandOutcome> => {
     if (!gate || !session || gate.sealed || askParking) return { later: "the run is parking: the steer waits for its resume" };
     // The session is still new and this is no reopen's message: the claim has yet to send the run's input. Placed now,
     // the message would be the session's first prompt and the input would follow it; it waits for the input instead, then
@@ -1756,9 +1765,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // first. It is an await, so a wait may start meanwhile: every path below is chosen after it, with nothing awaited
     // between that choice and the message's placing.
     const reopenedBefore = reopen;
-    // Whether a call of a CLI's open turn still waits for its approval (steerCli).
+    // Whether a call of a CLI's turn still waits for its approval (steerCli). Read from the record alone: a message before
+    // this one may have started that turn again, and its session then reads idle.
     const record = cliRecord;
-    const askOpen = record !== undefined && session.state === "open_turn" && root !== undefined && openAsk(await entriesOf(gate.journal, root.id, context), (callId) => record.endOf(callId) !== undefined);
+    const askOpen = record !== undefined && root !== undefined && openAsk(await entriesOf(gate.journal, root.id, context), (callId) => record.endOf(callId) !== undefined);
     if (!gate || !session || gate.sealed) return { later: "the run is parking: the steer waits for its resume" };
     const endedOnAsk = (session.state === "idle" || askCut.cutting) && (await endsOnAsk());
     // An earlier claim's turn, resumed with this very message in it, waits at its question (askCut): the message is that
@@ -1871,7 +1881,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       afterTurn.push({ commandId: command.id, text, requestId, ...(clientId ? { sendId: clientId } : {}), ...(origin ? { origin } : {}), ...(followUp ? { answersNothing: true } : {}) });
       return { taken: true };
     }
-    if (cliRecord) return placed(steerCli(session, cliRecord, gate, command.id, text, requestId, origin, clientId, askOpen));
+    if (cliRecord) return placed(steerCli(session, cliRecord, gate, command.id, text, requestId, origin, clientId, askOpen, placeInSession));
     // The claim's last turn has ended and nothing more is sent (turnsOver): a steer placed now would start a turn the run's
     // end then cuts, so it waits for the run's end, as a CLI's message does.
     if (turnsOver && !askedLast) return deferUntilRunEnd();
@@ -1884,21 +1894,25 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // A seal while the steer is placed fails it before it is awaited: handled here.
     taken.catch(() => undefined);
     const theGate = gate;
-    // The session idle after a question (askedLast), no wait taking messages yet: this places a turn no one tracks.
-    const steering = session.steer(text, requestId, followUp ? "followUp" : "steer", origin ? { origin } : undefined);
-    // Placed in the turn in flight: the turn's end waits for it to be answered (steeredIn), never ending the run first. One
-    // that answers the question the last turn ended on is found there before the run waits on it (answerHeld).
-    const placedIn = placed(steering.then(() => void ((!askedLast || !followUp) && steeredPi({ commandId: command.id, text, requestId, ...(origin ? { origin } : {}) }))));
-    try {
-      await placedIn;
-    } catch (error) {
-      // Sealed while it was placed (the run parked meanwhile): left for the resume, as above.
-      return steerFailure(theGate, error);
-    }
-    if (askedLast) await taken.catch(() => {});
-    // Queued by an earlier claim, it may have been placed before its row came to this one.
-    else if (harness && root) there = await isPlaced(harness, root, requestId).catch(() => false);
-    return { taken: true };
+    const theSession = session;
+    return placed(placeInSession(async () => {
+      if (theGate.sealed) return { later: "the run is parking: the steer waits for its resume" };
+      try {
+        await theSession.steer!(text, requestId, followUp ? "followUp" : "steer", origin ? { origin } : undefined);
+      } catch (error) {
+        // A placement can outlast the wait for it at the end of the asking turn. Once the run waits
+        // for an answer, leave this row untaken. Its next message starts the answer turn with send.
+        if (waitTurn && !waitTurn.sent) return { later: "the turn ended on a question before the steer was placed" };
+        return steerFailure(theGate, error);
+      }
+      // The turn's end waits for this message, including an answer to a question (answerHeld).
+      if (!askedLast || !followUp) steeredPi({ commandId: command.id, text, requestId, ...(origin ? { origin } : {}) });
+      if (askedLast) await taken.catch(() => {});
+      // Queued by an earlier claim, it may have been placed before its row came to this one.
+      else if (harness && root) there = await isPlaced(harness, root, requestId).catch(() => false);
+      return { taken: true };
+      // An answer left waiting would wake the parked run again at once, with nothing changed: it is refused instead.
+    }, askedLast ? command.id : undefined));
   };
 
   /** The output contract's one retry (AdapterRunSpec.outputSchema): the server's message saying why the answer missed the

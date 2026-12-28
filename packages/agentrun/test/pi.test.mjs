@@ -141,7 +141,7 @@ async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith
 /** `agentrun pi ARGV` in this process, as main runs it, on a terminal of its own (a TTY) where the real TUI draws:
  *  `{ code, term, err }`, `code` its exit once it ends. Ended at the test's end whatever happened (Ctrl+D). `gitDir`: the
  *  checkout it runs in (none: no GitHub repo). */
-function pi(t, argv, { gitDir, readyMs } = {}) {
+function pi(t, argv, { gitDir, readyMs, awayMs = 80, postMs = 1_000, watchMs = 500, pausedPollMs = 700, attachBackoffMs = 30, redialMs = 50 } = {}) {
   const { dir, env } = scratch("pi");
   const term = terminal();
   const said = [];
@@ -149,7 +149,12 @@ function pi(t, argv, { gitDir, readyMs } = {}) {
   const entry = {
     ...PI,
     ...(readyMs !== undefined ? { readyMs } : {}),
-    loadTui: async () => ((tui) => ({ ...tui, runPiTui: (options) => tui.runPiTui({ ...options, terminal: term }) }))(await import("../lib/pi-tui.mjs")),
+    awayMs,
+    postMs,
+    watchMs,
+    pausedPollMs,
+    attachBackoffMs,
+    loadTui: async () => ((tui) => ({ ...tui, runPiTui: (options) => tui.runPiTui({ ...options, terminal: term, redialMs }) }))(await import("../lib/pi-tui.mjs")),
   };
   let over = false;
   const code = runLocal(entry, ["pi", ...argv], { ...env, AGENTRUN_API_KEY: TOKEN, GIT_DIR: gitDir ?? join(dir, "no-checkout") }, io).finally(() => (over = true));
@@ -272,7 +277,7 @@ test("the server's close of the TUI's socket is said with its reason made inert,
 test("a run with no session to dial again is read for why: one that waits for an approval keeps the TUI, which says so and attaches once it goes on; at its cap, the raise is said; ended, its end", { timeout: 60_000 }, async (t) => {
   const gone = { status: 404 };
   const asked = await standIn(t, { agents: { box: SANDBOX }, answers: [101, gone, gone], status: "input_required", pending: { kind: "approval", tool: "bash" } });
-  const run = pi(t, ["--run", "run-7", "--base-url", asked.base]);
+  const run = pi(t, ["--run", "run-7", "--base-url", asked.base], { awayMs: 250 });
   await until(async () => run.over() || (await run.term.screen()).includes("waits for your approval of bash in the console"), "the approval said");
   await drawn(run);
   assert.equal(run.over(), false, run.err());
@@ -308,7 +313,7 @@ test("a paused run keeps the TUI open and undialed; Enter wakes it, its dial alo
   stand.run.idle_paused = true;
   const run = pi(t, ["--run", "run-7", "--base-url", stand.base]);
   await saidPaused(run);
-  await sleep(1_000);
+  await sleep(800);
   assert.equal(run.over(), false, run.err());
   assert.deepEqual(stand.seen.wakes, [true, false], "the command's own wait, then the TUI's dial: none since the pause");
   delete stand.run.idle_paused;
@@ -342,9 +347,9 @@ test("a pause the TUI did not hear is found by a read, the socket still open or 
   // The connection lost: the dial finds no session, and its read says why. No dial follows it.
   const lost = await standIn(t, { answers: [undefined, undefined, ...Array(20).fill({ status: 404 })], closeWith: { code: 1012, reason: "restarting" }, closeOnce: true });
   lost.run.idle_paused = true;
-  const gone = pi(t, ["--run", "run-7", "--base-url", lost.base]);
+  const gone = pi(t, ["--run", "run-7", "--base-url", lost.base], { watchMs: 1_000 });
   await saidPaused(gone);
-  await sleep(3_000);
+  await sleep(400);
   assert.deepEqual(lost.seen.wakes, [true, false, false], "one dial found it paused");
   gone.term.type("\x04");
   assert.equal(await within(gone.code), 0, gone.err());
@@ -375,7 +380,7 @@ test("a run just woken that still reads as paused at the first read keeps its hi
   const run = pi(t, ["--run", "run-7", "--base-url", base]);
   await drawn(run);
   await until(() => run.over() || first !== undefined, "the first read");
-  await sleep(1_000);
+  await sleep(600);
   assert.equal(run.over(), false, run.err());
   const screen = await run.term.screen();
   assert.ok(screen.includes("hello from the history") && !screen.includes(PAUSED_FOOTER), screen);
@@ -386,7 +391,7 @@ test("an attach that opens, closes with no frame, and is then refused 503 for go
   const answers = (n) => (n === 1 ? undefined : n === 2 ? "silent-drop" : 503);
   for (const argv of [["--agent", "box"], ["--run", "run-7"]]) {
     const { seen, base } = await standIn(t, { agents: { box: SANDBOX }, answers });
-    const run = pi(t, [...argv, "--base-url", base], { readyMs: 1_000 });
+    const run = pi(t, [...argv, "--base-url", base], { readyMs: 400 });
     assert.equal(await within(run.code, 5_000), 1, run.err());
     assert.ok(seen.upgrades.length >= 3, `expected 503 dials after silent close, saw ${seen.upgrades.length}`);
     assert.match(run.err(), /^agentrun pi: run run-7's pi session did not come up in time\.$/m);
@@ -419,18 +424,18 @@ test("SIGTERM or SIGHUP after the terminal is drawn and before the first frame c
 
 test("paused runs and runs waiting for a person before the first frame are not bounded by the first-frame timeout", { timeout: 60_000 }, async (t) => {
   const waiting = await standIn(t, { answers: (n) => (n === 1 ? undefined : 404), status: "input_required", pending: { kind: "approval", tool: "bash" } });
-  const asked = pi(t, ["--run", "run-7", "--base-url", waiting.base], { readyMs: 500 });
+  const asked = pi(t, ["--run", "run-7", "--base-url", waiting.base], { readyMs: 250 });
   await until(async () => asked.over() || (await asked.term.screen()).includes("waits for your approval of bash"), "the approval said");
-  await sleep(800);
+  await sleep(400);
   assert.equal(asked.over(), false, asked.err());
   asked.term.type("\x04");
   assert.equal(await within(asked.code, 5_000), 0, asked.err());
 
   const asleep = await standIn(t, { answers: (n) => (n === 1 ? undefined : 404) });
   asleep.run.idle_paused = true;
-  const paused = pi(t, ["--run", "run-7", "--base-url", asleep.base], { readyMs: 500 });
+  const paused = pi(t, ["--run", "run-7", "--base-url", asleep.base], { readyMs: 250 });
   await saidPaused(paused);
-  await sleep(800);
+  await sleep(400);
   assert.equal(paused.over(), false, paused.err());
   paused.term.type("\x04");
   assert.equal(await within(paused.code, 5_000), 0, paused.err());
@@ -728,7 +733,7 @@ const onOneLine = async (run) => (await run.term.screen()).replace(/\s+/g, " ");
 const withMessages = (_n, seen) => ({ ...HISTORY, history: [...HISTORY.history, ...seen.messages.map((m, i) => ({ role: "user", content: m.body.content, timestamp: i + 2 }))] });
 const say = (run, words) => (run.term.type(words), run.term.type("\r"));
 const shows = (run, words, ms) => until(async () => run.over() || (await onOneLine(run)).includes(words), words, ms);
-const joined = (t, stand) => pi(t, ["--run", "run-7", "--base-url", stand.base]);
+const joined = (t, stand, opts) => pi(t, ["--run", "run-7", "--base-url", stand.base], opts);
 const PORT = { kind: "question", question: "Which port?", asked_at: "2026-12-28T00:00:00Z" };
 
 test("a connection that stays open with nothing on it once the run completed is let go: the ended notice, and the next message is a POST", { timeout: 60_000 }, async (t) => {
@@ -765,7 +770,7 @@ test("a lost answer, back on the run with the message not in its history: Enter 
 
 test("a message never answered is given back after a bound; left while it is sent again, stderr says the run may have taken it", { timeout: 60_000 }, async (t) => {
   const stand = await standIn(t, { answers: (n) => (n === 1 ? undefined : 404), status: "completed", onMessage: () => {} });
-  const run = joined(t, stand);
+  const run = joined(t, stand, { postMs: 400 });
   await shows(run, ENDED_NOTICE);
   say(run, "go on");
   await shows(run, "the server did not answer", 25_000);
@@ -1026,8 +1031,10 @@ test("left while words whose first answer was lost are kept: the run may have th
 const PI_CHILD = `
 import { runLocal } from ${JSON.stringify(new URL("../lib/cli.mjs", import.meta.url).href)};
 import { PI } from ${JSON.stringify(new URL("../lib/pi.mjs", import.meta.url).href)};
+import { inertPlain } from ${JSON.stringify(new URL("../lib/run-line.mjs", import.meta.url).href)};
+const entry = { ...PI, loadTui: async () => ({ inertPlain, parkOf: () => undefined, runPiTui: () => { throw new Error("unexpected TUI"); } }) };
 const io = { stdin: { isTTY: true }, stdout: { isTTY: true, write: (s) => process.stdout.write(s) }, stderr: process.stderr };
-process.exit(await runLocal(PI, process.argv.slice(1), process.env, io));
+process.exit(await runLocal(entry, process.argv.slice(1), process.env, io));
 `;
 function piProcess(t, base, { extraEnv = {}, detached = false } = {}) {
   const { dir, env } = scratch("pi-create-stop");

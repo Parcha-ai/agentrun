@@ -266,6 +266,31 @@ test("display renames: each host tool to the TUI's native call and the input fie
   assert.deepEqual(result("toolu_mcp__hands__read"), [{ type: "text", text: "out" }]);
 });
 
+test("display of an edit: the run's hunks make the TUI's own edit result; without them, or for another tool, the result is as it came", () => {
+  const hunks = [{ oldStart: 3, oldLines: 2, newStart: 3, newLines: 2, lines: [" kept", "-a", "+b"] }];
+  const tools = new Map();
+  const call = (id, name, input) => shownAs({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } }, tools);
+  call("e", "mcp__hands__edit", { path: "a.ts", edits: [{ oldText: "a", newText: "b" }] });
+  call("w", "mcp__hands__write", { path: "b.md", content: "x" });
+  call("b", "mcp__hands__bash", { command: "x" });
+  call("o", "mcp__other__edit", { path: "a.ts" });
+  const content = [{ type: "text", text: "Successfully replaced 1 block(s) in a.ts." }];
+  const answer = (id, tool_use_result, is_error = false) => ({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error, content }] }, tool_use_result });
+  const sent = { content, _meta: { "agentrun/editHunks": hunks } };
+  assert.deepEqual(shownAs(answer("e", sent), tools).tool_use_result, { filePath: "a.ts", oldString: "a", newString: "b", originalFile: null, structuredPatch: hunks, userModified: false, replaceAll: false });
+  for (const unchanged of [
+    answer("e", content),
+    answer("e", sent, true),
+    answer("e", { content, _meta: { "other/key": hunks } }),
+    // Hunks the server's redaction withheld in their shape: no line of them says what it did.
+    answer("e", { content, _meta: { "agentrun/editHunks": [{ ...hunks[0], lines: ["[redacted]"] }] } }),
+    answer("w", sent),
+    answer("o", sent),
+    answer("unknown", sent),
+  ]) assert.equal(shownAs(unchanged, tools), unchanged);
+  assert.deepEqual(shownAs(answer("b", sent), tools).tool_use_result, { stdout: content[0].text, stderr: "", interrupted: false });
+});
+
 test("the stream: from_sequence_num or Last-Event-ID, then live messages as they come, with keepalives", async (t) => {
   const { call, hub } = await shimOf(t, standIn(), { keepaliveMs: 50 });
   const { status, res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=4`, undefined, { stream: true });
@@ -1103,7 +1128,8 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.match(out.caps.history, /^[^\n]* \/workspace *$/m);
   assert.doesNotMatch(out.caps.history, /agentrun-claude-/);
   assert.match(out.caps.history, /● Bash\(npm test\)\s*\n\s*⎿\s+PASS 12 tests/);
-  assert.match(out.caps.history, /● Update\(\/workspace\/a\.ts\)/, "a file edit is drawn");
+  assert.match(out.caps.history, /● Update\(\/workspace\/a\.ts\)\s*\n\s*⎿\s+Added 2 lines, removed 2 lines/, "a file edit is drawn, its changes counted");
+  assert.match(out.caps.history, /\n\s*1\s+-\s*a\b[\s\S]*\n\s*1\s+\+\s*b\b[\s\S]*\n\s*3\s+-\s*c\b[\s\S]*\n\s*3\s+\+\s*d\b/, "and its lines numbered");
   assert.match(out.caps.turn, /❯ hello from the tui/);
   assert.match(out.caps.turn, /Conversation summarised\./);
   assert.equal(out.caps.turn.match(/❯ hello from the tui/g).length, 1, "the prompt once: never echoed under another uuid");
