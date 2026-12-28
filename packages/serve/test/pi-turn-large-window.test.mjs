@@ -319,18 +319,19 @@ test("Pi returns both parallel results whole when the provider reports zero inpu
   for (const [n, text] of received.entries()) assert.equal(text, resultOf(n, 30_000));
 });
 
-for (const contextWindow of [36_667, 100_000]) {
-  test(`Pi read at ${contextWindow} tokens keeps whole lines and the next offset`, async (t) => {
-    const file = "x".repeat(63) + "\n";
+for (const [contextWindow, character] of [[36_667, "x"], [100_000, "x"], [100_000, "語"]]) {
+  test(`Pi read at ${contextWindow} tokens keeps whole lines and the next offset for rows of ${character}`, async (t) => {
+    const line = character.repeat(63) + "\n";
     const calls = contextWindow === 100_000 ? 5 : 1;
-    const { received } = await runPi(t, { name: "read", contextWindow, calls, result: () => file.repeat(750) });
+    const { received } = await runPi(t, { name: "read", contextWindow, calls, result: () => line.repeat(750) });
     assert.equal(received.length, calls);
     for (const text of received) {
       const note = /\[kept lines 1-(\d+): the rest was cut to fit this model's context window\. Use offset=(\d+) to continue\.\]$/.exec(text);
       assert.ok(note, text.slice(-160));
       assert.equal(Number(note[2]), Number(note[1]) + 1);
-      assert.equal(text.slice(0, note.index), file.repeat(Number(note[1])));
+      assert.equal(text.slice(0, note.index), line.repeat(Number(note[1])));
       assert.ok(text.length <= (calls === 1 ? 27_500 : 30_000));
+      if (character === "語") assert.ok(await o200kTokens(text) <= 10_000, "the recut and its note fit the token share");
     }
   });
 }
