@@ -763,7 +763,9 @@ const extraWords = (args) => args.length ? ` Unexpected: ${quotedWords(args)}.` 
 
 function argumentError(entry, args, help) {
   const count = entry.pathParams.length;
-  return usageError(`${help}\n\n${usageOf(entry)} takes ${count || "no"} argument${count === 1 ? "" : "s"}, given ${args.length}.${extraWords(args.slice(count))}`);
+  // A misplaced login argument may be the token intended for stdin.
+  const extra = entry.command[0] === "login" ? "" : extraWords(args.slice(count));
+  return usageError(`${help}\n\n${usageOf(entry)} takes ${count || "no"} argument${count === 1 ? "" : "s"}, given ${args.length}.${extra}`);
 }
 
 const checkHeader = (name, value) => {

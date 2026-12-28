@@ -76,7 +76,7 @@ function cliOf(env, seen) {
   }, { beside });
 }
 
-for (const [args, expected] of [
+for (const [args, expected, helpArgs] of [
   [["claude", "--taks", "hi"], "agentrun claude has no flag --taks. Did you mean --task? agentrun claude --help lists its flags."],
   [["claude", "--modell", "x", "--task", "hi"], "agentrun claude has no flag --modell. agentrun claude --help lists its flags."],
   [["claude", "--task"], "agentrun claude: --task needs a value."],
@@ -86,13 +86,15 @@ for (const [args, expected] of [
     [name, "hello", ...(name === "codex" ? ["--codex", "missing-program", "--", "resume"] : [])],
     `agentrun ${name}: unexpected "hello". For a first message, use --task "...".`,
   ]),
-  [["runs", "get", "one", "two"], 'agentrun runs get RUN_ID takes 1 argument, given 2. Unexpected: "two".'],
+  [["runs", "get", "one", "two"], 'agentrun runs get RUN_ID takes 1 argument, given 2. Unexpected: "two".', ["runs", "get"]],
+  [["login", "sample"], "agentrun login takes no arguments, given 1.", ["login"]],
+  [["login", "--share", "https://example.test", "--", "first", "second"], "agentrun login takes no arguments, given 2.", ["login"]],
 ]) {
   test(`usage error before any request: ${args.join(" ")}`, async (t) => {
     const { env } = scratch();
     const { base, connections } = await dropping(t);
     const target = { ...env, AGENTRUN_BASE_URL: base };
-    const help = args[1] === "get" ? (await run(target, ["runs", "get", "--help"])).out + "\n" : "";
+    const help = helpArgs ? (await run(target, [...helpArgs, "--help"])).out + "\n" : "";
     const { code, out, err } = await run(target, args);
     assert.equal(connections(), 0);
     assert.equal(code, 2);
