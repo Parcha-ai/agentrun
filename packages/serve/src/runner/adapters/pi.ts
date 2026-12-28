@@ -15,7 +15,7 @@ import type { Models } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, createModels, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
 import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
-import { AgentDoc, AssistantEntry, CompactionTask, type Conversation, type Cursor, DEFAULT_COMPACTION_POLICY, defineExtension, type EntryId, type EntryRecord, defineTool, type Extension, GenerationTask, type Harness, hook, type JsonObject, LiveDoc, ProviderDoc, type Registry, ROOT_CONVERSATION_ID, type Submission, type ToolExecutionApi, ToolResultEntry, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
+import { AgentDoc, AssistantEntry, CompactionEntry, CompactionTask, type Conversation, type Cursor, DEFAULT_COMPACTION_POLICY, defineExtension, type EntryId, type EntryRecord, defineTool, type Extension, GenerationTask, type Harness, hook, InboxDoc, type JsonObject, LiveDoc, ProviderDoc, type Registry, ROOT_CONVERSATION_ID, type Submission, type ToolExecutionApi, ToolResultEntry, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
 // The policy alone, not the package's entry, which would load the Claude adapter (and yaml) into every pi run's process.
 import { anthropicPolicy, withWebSearches } from "@parcha/agentrun-harness-claude/policy";
 import { type AdapterSession, type AgentAdapter, HOST_RESULT_MAX_CHARS, type HostTool, type InConversation, LET_GO_TEXT, letGoAfter, type NestedCalls, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus, type Wire } from "@parcha/agentrun-kernel";
@@ -689,7 +689,22 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
         },
         onRunEnd: (_end, api) => summariseAll(api.conversationId, false),
       }),
-      hook(CompactionTask, { beforeCompact: (_compaction, api) => void summariseAll(api.conversationId, false) }),
+      hook(CompactionTask, {
+        // A background summary that finished between a tool round and the next request waits in pi's inbox for the next
+        // round, and that request still looks long: pi would start a second one of the same messages beside it. It is
+        // declined. One a request waits for (blocking), one after a request refused as too long and one asked for by hand
+        // are never declined.
+        beforeCompact: async ({ reason }, api, hookContext: Context) => {
+          if (reason === "threshold") {
+            const live = await api.snapshot(LiveDoc, api.conversationId, hookContext);
+            const inbox = await api.snapshot(InboxDoc, api.conversationId, hookContext);
+            const waits = inbox?.items.some((item) => item.mode === "write" && item.entry.kind === CompactionEntry.kind);
+            if (waits && !live?.compactions?.some((compaction) => compaction.blocking)) return { kind: "decline" };
+          }
+          summariseAll(api.conversationId, false);
+          return undefined;
+        },
+      }),
     ],
   });
   run.registry.install(extension);
