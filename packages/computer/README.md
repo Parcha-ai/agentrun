@@ -4160,8 +4160,9 @@ which settles once the SDK is done. Keep your lock on the sandbox until then, an
 
 Once such a sandbox runs and denies outbound traffic, `HostedProvider.admit(id)` says whether anybody may be let in. It
 starts computerd where none runs: the one on the disk if it reads this release's sha256, else this release's, put there
-first. A computerd that runs is kept, whatever release started it, because ending it ends the programs under it. Then it
-checks, from inside, what a computer with network `none` is held to:
+first. Until then it runs nothing that is on the disk at computerd's path. A computerd that runs is kept, whatever release
+started it, because ending it ends the programs under it. Then it checks, from inside, what a computer with network
+`none` is held to:
 
 - Archil starts no program of its own in the sandbox.
 - computerd is as declared: its user, its fence, no capability.

@@ -361,6 +361,20 @@ export const diagnoseCommand = (): string[] => argvOf(DIAGNOSE_SCRIPT, [DAEMON_I
 const CLOSED_SCRIPT = ["# agentrun-computer: closed", ROOT, `exec $p sh -c 'rm -rf -- "$0" && umask 077 && set -C && cat ${BOOT_ID} >"$0"' "$1"`].join("\n");
 export const closedCommand = (): string[] => argvOf(CLOSED_SCRIPT, [NETWORK_CLOSED]);
 
+/**
+ * running-stdio: [d, r]. stdio's bridge where a program whose file is d runs, whatever is at that path since. Where none
+ * does, it ends (exit 7) and runs nothing of the disk's: what a fork's disk holds at d was not read yet, and a bridge
+ * would run it as root. Its look takes none of the bridge's stdin.
+ */
+const RUNNING_STDIO_SCRIPT = [
+	"# agentrun-computer: running-stdio",
+	"d=$1; r=$2",
+	ROOT,
+	`$p sh -c 'ls -l /proc/[0-9]*/exe 2>/dev/null' </dev/null | grep -q -e "-> $d\\$" -e "-> $d (deleted)\\$" || { echo "no computerd runs" >&2; exit 7; }`,
+	`exec sh -c ${quote(STDIO_SCRIPT)} sh "$d" "$r"`,
+].join("\n");
+export const runningStdioCommand = (): string[] => argvOf(RUNNING_STDIO_SCRIPT, [DAEMON_IN_COMPUTER, SOCKET_DIR]);
+
 /** The last words init wrote to its log, as root; nothing when it wrote none. */
 const LOG_SCRIPT =["# agentrun-computer: log", "l=$1", ROOT, '$p tail -c 2000 "$l" 2>/dev/null || true'].join("\n");
 

@@ -883,7 +883,12 @@ export function fakeHost({
 			});
 			return proc;
 		}
-		if (kind === "stdio") {
+		// running-stdio: the bridge where a computerd runs; where none does, it ends and runs nothing of the disk's.
+		if (kind === "running-stdio" && m.init === undefined) {
+			queueMicrotask(() => proc.exit(7, "no computerd runs\n"));
+			return proc;
+		}
+		if (kind === "stdio" || kind === "running-stdio") {
 			bridgeOn(m, proc);
 			return proc;
 		}

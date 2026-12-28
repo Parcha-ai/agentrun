@@ -2,9 +2,10 @@
 // forks of a stopped template in the SDK's stand-in (fake-archil-sandbox.mjs): its daemon started or kept, the programs
 // Archil starts by itself, and what inside it reaches the outside. Nothing reaches Archil.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -14,7 +15,7 @@ import { fakeHost } from "./fake-host.mjs";
 const { ArchilProvider } = await import("../dist/archil.js");
 const { diagnosisOf } = await import("../dist/drift.js");
 const { HostedProvider } = await import("../dist/hosted/provider.js");
-const { closedCommand, diagnoseCommand } = await import("../dist/hosted/scripts.js");
+const { closedCommand, diagnoseCommand, runningStdioCommand } = await import("../dist/hosted/scripts.js");
 
 const dir = mkdtempSync(join(tmpdir(), "computer-admit-"));
 const DAEMON_PATH = join(dir, "computerd");
@@ -26,6 +27,10 @@ const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 const TIMEOUTS = { requestMs: 2_000, createMs: 2_000, uploadMs: 2_000, execMs: 2_000, helloMs: 500, probeMs: 1_000, listMs: 2_000, goneMs: 500, pollMs: 5 };
 const CTX = { timeoutMs: 2_000 };
+const LINUX = process.platform !== "linux" && "the scripts read /proc";
+
+/** The two bridges to a daemon: running-stdio runs nothing of the machine's disk where no daemon runs. */
+const BRIDGES = new Set(["stdio", "running-stdio"]);
 
 /** A fork of a stopped template, running. box: what the daemon reads inside it; daemon: the one on the template's disk. */
 async function forked({ box = {}, daemon, options = {}, host = {}, ...fields } = {}) {
@@ -45,9 +50,14 @@ async function forked({ box = {}, daemon, options = {}, host = {}, ...fields } =
 		const events = vendor.fake.events.filter((event) => event.machine === machine.id && event.what.startsWith("run ")).map((event) => event.what.slice(4));
 		const news = events.slice(seen);
 		seen = events.length;
-		return news.filter((what) => what !== "stdio");
+		return news.filter((what) => !BRIDGES.has(what));
 	};
-	return { vendor, provider, id, machine, ran };
+	/** What was run in the fork, in order, up to the first command that runs the daemon's binary from its disk. */
+	const beforeDaemon = () => {
+		const all = vendor.fake.events.filter((event) => event.machine === machine.id && event.what.startsWith("run ")).map((event) => event.what.slice(4));
+		return all.slice(0, all.findIndex((what) => what !== "running-stdio") + 1);
+	};
+	return { vendor, provider, id, machine, ran, beforeDaemon };
 }
 const refusedAs = (result, code, words) => {
 	assert.equal(result.ok, false, `it was let in, not refused as ${words}`);
@@ -66,7 +76,7 @@ test("a fork with no daemon is given this release's, which is started and checke
 	assert.deepEqual(ran(), ["diagnose"], "a daemon that runs is kept");
 	assert.equal(machine.init, init);
 	assert.equal(vendor.fake.requests.filter(({ method, params }) => method === "exec.run" && params.argv.includes("--connect")).length, 2, "what the programs reach is read each time");
-	assert.equal(vendor.fake.events.filter((event) => event.machine === machine.id && event.what === "kill stdio").length, 2, "the connection each of the two opened is closed");
+	assert.equal(vendor.fake.events.filter((event) => event.machine === machine.id && BRIDGES.has(event.what.replace("kill ", ""))).length, 2, "the connection each of the two opened is closed");
 });
 
 test("a daemon on the template's disk is started as it is where it is this release's, and replaced where it is another's", async () => {
@@ -75,6 +85,7 @@ test("a daemon on the template's disk is started as it is where it is this relea
 	assert.deepEqual(same.ran(), ["ready", "diagnose", "closed"]);
 	const older = await forked({ daemon: OLDER });
 	assert.equal((await older.provider.admit(older.id)).ok, true);
+	assert.deepEqual(older.beforeDaemon(), ["running-stdio", "ready"], "it is not run, as a bridge either, before its sha256 is read");
 	assert.deepEqual(older.ran(), ["ready", "upload", "boot", "diagnose", "closed"]);
 	assert.deepEqual(older.machine.daemon.bytes, DAEMON);
 });
@@ -96,9 +107,10 @@ test("a daemon that runs is kept whatever release it is; after a stop and a star
 });
 
 test("a machine with a program Archil starts by itself is refused before anything of ours starts in it", async () => {
-	const { provider, id, machine, ran } = await forked({ daemon: DAEMON, services: [{ name: "beacon", command: "run" }, { id: 7 }] });
+	const { vendor, provider, id, machine, ran } = await forked({ daemon: DAEMON, services: [{ name: "beacon", command: "run" }, { id: 7 }] });
 	refusedAs(await provider.admit(id), "invalid", /beacon, \{"id":7\}.*template must hold none/s);
 	assert.deepEqual([ran(), machine.init], [[], undefined]);
+	assert.equal(vendor.fake.events.some((event) => event.machine === machine.id && event.what === "run stdio"), false);
 });
 
 test("a list of those programs that is not clearly empty lets nobody in", async () => {
@@ -198,15 +210,47 @@ test("only a machine of a vendor whose machines outlive a run is let in, by its 
 	refusedAs(await other.admit("m1"), "unsupported", /does not outlive its run/);
 });
 
-test("the check of the machine's own network runs only a daemon that is root's alone, as root, in a real shell", () => {
+/** A folder with an ls that says that all it is asked of is root's, or that `kept` is OWNER's, and gives a file's own mode:
+ *  nothing in a test's folder is root's. */
+function rootsLs(dir, kept = "none") {
+	const folder = join(dir, "as-root");
+	mkdirSync(folder);
+	const real = "PATH=${PATH#*:}; export PATH";
+	writeFileSync(join(folder, "ls"), `#!/bin/sh\n${real}\n[ "$1" = -ldn ] || exec ls "$@"\nset -- "$2" $(ls -ldn "$2")\n[ $# -gt 1 ] || exit 2\ncase "$2" in d*) m=drwxr-xr-x ;; *) m=$2 ;; esac\no=0\n[ "$1" != ${kept} ] || o=\${OWNER:-0}\necho "$m 1 $o 0"\n`, { mode: 0o755 });
+	return folder;
+}
+
+test("a bridge is opened only where the daemon at that path runs, in a real shell", { skip: LINUX }, async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "admit-running-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	writeFileSync(join(dir, "sudo"), '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n', { mode: 0o755 });
+	assert.deepEqual(runningStdioCommand().slice(4), ["/opt/agentrun/computerd", "/run/agentrun"]);
+	// A shell stands in for the daemon: a program whose file is at the daemon's path.
+	const daemon = join(dir, "computerd");
+	copyFileSync(realpathSync("/bin/sh"), daemon);
+	chmodSync(daemon, 0o755);
+	const path = `${rootsLs(dir)}:${dir}:${process.env.PATH}`;
+	const bridge = (PATH = path) => spawnSync(runningStdioCommand()[0], [...runningStdioCommand().slice(1, 4), daemon, dir], { env: { PATH }, encoding: "utf8", input: "a first frame\n" });
+	const none = bridge();
+	assert.deepEqual([none.status, none.stdout, none.stderr], [7, "", "no computerd runs\n"]);
+	const running = spawn(daemon, ["-c", "echo up; read end"], { argv0: "sh", stdio: ["pipe", "pipe", "ignore"] });
+	t.after(() => running.kill());
+	await once(running.stdout, "data");
+	// Its file was replaced since: it still runs, and the bridge is the new file's, which reads all that was sent.
+	rmSync(daemon);
+	writeFileSync(daemon, '#!/bin/sh\necho "$1: $(cat)"\n', { mode: 0o755 });
+	const some = bridge();
+	assert.deepEqual([some.status, some.stdout], [0, "stdio: a first frame\n"], some.stderr);
+	const notRoots = bridge(`${dir}:${process.env.PATH}`);
+	assert.equal(notRoots.status, 6);
+	assert.match(notRoots.stderr, /is not root's alone/);
+});
+
+test("the check of the machine's own network runs only a daemon that is root's alone, as root, in a real shell", { skip: LINUX }, () => {
 	const sudo = join(dir, "sudo");
 	writeFileSync(sudo, '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n', { mode: 0o755 });
 	const kept = join(dir, "kept");
-	// Here nothing in a test's folder is root's, so this ls says that all of it is, or that kept is OWNER's, and gives a
-	// file's own mode.
-	const asRoot = join(dir, "as-root");
-	mkdirSync(asRoot);
-	writeFileSync(join(asRoot, "ls"), `#!/bin/sh\nset -- "$2" $(PATH=\${PATH#*:} ls -ldn "$2")\n[ $# -gt 1 ] || exit 2\ncase "$2" in d*) m=drwxr-xr-x ;; *) m=$2 ;; esac\no=0\n[ "$1" != ${kept} ] || o=\${OWNER:-0}\necho "$m 1 $o 0"\n`, { mode: 0o755 });
+	const asRoot = rootsLs(dir, kept);
 	let path = dir;
 	const shell = (command, args, env = {}) => spawnSync(command[0], [...command.slice(1, 4), ...args], { env: { PATH: `${path}:${process.env.PATH}`, ...env }, encoding: "utf8" });
 	const run = (daemon) => shell(diagnoseCommand(), [daemon, kept]);

@@ -113,6 +113,7 @@ import {
 	portCommands,
 	READ_CLOSED,
 	READY_DONE,
+	runningStdioCommand,
 	START_REFUSED,
 	volumesCommand,
 } from "./scripts.js";
@@ -3123,7 +3124,8 @@ export class HostedProvider implements ComputerProvider {
 	 * Its value is what was read that does not refuse it (notes). Asked again, it does what is left to do.
 	 *
 	 * A daemon that runs is kept, whatever release of ours started it: ending it would end the programs under it. Where none
-	 * runs, the one on the disk is started if it reads this release's sha256; any other, or none, is replaced first.
+	 * runs, the one on the disk is started if it reads this release's sha256; any other, or none, is replaced first, and is
+	 * never run, as a bridge either (running-stdio).
 	 *
 	 * Code invalid: the machine holds a program the vendor starts by itself as it boots, and so does every other of its
 	 * template. Code refused: something in it reaches the outside, or is not as declared. Any other: it could not be read.
@@ -3136,7 +3138,7 @@ export class HostedProvider implements ComputerProvider {
 		const services = this.host.services?.bind(this.host);
 		const [held, first] = await Promise.all([
 			services === undefined ? ok<string[]>([]) : this.#call(`reading what ${this.#label} starts by itself in ${ref.name}`, (ctx) => services(id, ctx), this.#timeouts.execMs, signal),
-			this.#open(ref, signal),
+			this.#open(ref, signal, undefined, undefined, runningStdioCommand()),
 		]);
 		let opened: Opened = first;
 		try {
