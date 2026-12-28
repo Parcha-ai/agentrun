@@ -413,6 +413,17 @@ function s3Client(apiKey: string, userAgent: string): S3Client {
 }
 const escapeXml = (text: string): string => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
+/** How long a body whose every byte is here is still read for its end. */
+const BODY_END_MS = 1_000;
+/** Reads on to the end of a body whose bytes all came, so its stream closes by the end the endpoint sends and other
+ *  reads on the connection are left alone. One that sends no end in time is let go; a stopped read is the caller's
+ *  to refuse. */
+async function toItsEnd(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<void>((resolve) => (timer = setTimeout(resolve, BODY_END_MS)));
+  await Promise.race([reader.read().then(() => undefined, () => undefined), late]);
+  clearTimeout(timer);
+}
 /** At most `limit` bytes of `response`'s body after its first `skip` bytes, which are dropped as they stream; once
  *  `limit` is reached the rest is not read (the stream is cancelled). Only the bytes kept are held, in a buffer of
  *  exactly their size. */
@@ -437,6 +448,7 @@ async function slice(response: Response, skip: number, limit: number): Promise<U
       kept.push(take);
       filled += take.length;
     }
+    if (response.status === 206) await toItsEnd(reader);
   } finally {
     await reader.cancel().catch(() => undefined);
   }
@@ -546,6 +558,7 @@ class SdkArchilDisk implements ArchilDisk {
         try {
           // A 200 ignored the range: the same slice, the bytes before it dropped as they stream, and nothing read past it.
           const body = await slice(response, skip, limit);
+          signal?.throwIfAborted();
           if (response.status !== 206 || body.length === limit) return { status: response.status, body };
           broke = endedShort(body.length, limit);
         } catch (error) {
@@ -640,6 +653,10 @@ class SdkArchilDisk implements ArchilDisk {
           taken += piece.length;
           sent += piece.length;
           yield piece;
+        }
+        if (broke === undefined && got.response.status === 206) {
+          await toItsEnd(reader);
+          signal?.throwIfAborted();
         }
       } finally {
         clearTimeout(timer);

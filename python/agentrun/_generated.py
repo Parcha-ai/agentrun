@@ -1445,6 +1445,7 @@ __all__ = [
     "RunSummarySdkUsage",
     "RunSummaryTrigger",
     "RunSummaryWake",
+    "RunSummaryWakeMissed",
     "RunSummaryWorkflow",
     "RunSummaryWorkflowCallsItem",
     "RunToolQuotasItem",
@@ -1452,6 +1453,7 @@ __all__ = [
     "RunTrigger",
     "RunWaiting",
     "RunWake",
+    "RunWakeMissed",
     "RunWebRanking",
     "RunWorkflow",
     "RunWorkflowCallsItem",
@@ -4018,6 +4020,7 @@ class _RunSummaryRequired(TypedDict):
 class RunSummary(_RunSummaryRequired, total=False):
     idle_paused: Literal[True]
     wake: RunSummaryWake
+    wake_missed: RunSummaryWakeMissed
     computer: RunSummaryComputer
     sdk: RunSummarySdk | RunSummarySdk2
     cli_learning: RunSummaryCliLearning
@@ -4130,6 +4133,11 @@ class RunSummaryWake(TypedDict):
     trigger_id: str
     why: str
     at: str | None
+
+
+class RunSummaryWakeMissed(TypedDict):
+    at: str
+    reason: str
 
 
 class _RunSummaryComputerRequired(TypedDict):
@@ -8039,6 +8047,7 @@ class Run(_RunRequired, total=False):
     raises: Literal["never"]
     idle_paused: Literal[True]
     wake: RunWake
+    wake_missed: RunWakeMissed
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
     after_message_id: str | None
@@ -8293,6 +8302,11 @@ class RunWake(TypedDict):
     trigger_id: str
     why: str
     at: str | None
+
+
+class RunWakeMissed(TypedDict):
+    at: str
+    reason: str
 
 
 RunWaiting = TypedDict("RunWaiting", {"for": "Literal[\"runner\"]", "ahead": "int", "message": "str"})
@@ -11432,7 +11446,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     interrupted: Literal[True]
     reason: Literal["model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "model_not_answering", "workflow_failed", "internal"]
     turn_error: Literal[True]
-    phase: Literal["runner_claimed", "model_note", "computer_starting", "computer_ready"]
+    phase: Literal["runner_claimed", "model_note", "computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held", "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended", "approval_declined"]
     origin: Literal["server", "trigger"]
     source: Literal["user_shell"]
     trigger: TimelineRowTrigger
@@ -11754,7 +11768,7 @@ class GetRunUsageResponseBrowserSends(TypedDict):
     refused: int
 
 
-class GetRunUsageResponseComputerIntervalsItem(TypedDict):
+class _GetRunUsageResponseComputerIntervalsItemRequired(TypedDict):
     provider: str
     provider_id: str
     kind: str | None
@@ -11768,6 +11782,10 @@ class GetRunUsageResponseComputerIntervalsItem(TypedDict):
     booked_seconds: float
     attempt: int | None
     billable: bool
+
+
+class GetRunUsageResponseComputerIntervalsItem(_GetRunUsageResponseComputerIntervalsItemRequired, total=False):
+    connected_at: str | None
 
 
 class GetRunUsageResponseComputerIntervalsItemGpu(TypedDict):
@@ -14305,9 +14323,12 @@ class CreateTriggerResponseTarget2Input(TypedDict):
     content: str
 
 
-class CreateTriggerResponseTarget2Wake(TypedDict):
+class _CreateTriggerResponseTarget2WakeRequired(TypedDict):
     by: Literal["run"]
     reason: str
+
+
+class CreateTriggerResponseTarget2Wake(_CreateTriggerResponseTarget2WakeRequired, total=False):
     until: str
 
 
@@ -14708,9 +14729,12 @@ class GetTriggerResponseTarget2Input(TypedDict):
     content: str
 
 
-class GetTriggerResponseTarget2Wake(TypedDict):
+class _GetTriggerResponseTarget2WakeRequired(TypedDict):
     by: Literal["run"]
     reason: str
+
+
+class GetTriggerResponseTarget2Wake(_GetTriggerResponseTarget2WakeRequired, total=False):
     until: str
 
 
@@ -15051,9 +15075,12 @@ class ListTriggersResponseTriggersItemTarget2Input(TypedDict):
     content: str
 
 
-class ListTriggersResponseTriggersItemTarget2Wake(TypedDict):
+class _ListTriggersResponseTriggersItemTarget2WakeRequired(TypedDict):
     by: Literal["run"]
     reason: str
+
+
+class ListTriggersResponseTriggersItemTarget2Wake(_ListTriggersResponseTriggersItemTarget2WakeRequired, total=False):
     until: str
 
 
@@ -15689,9 +15716,12 @@ class UpdateTriggerResponseTarget2Input(TypedDict):
     content: str
 
 
-class UpdateTriggerResponseTarget2Wake(TypedDict):
+class _UpdateTriggerResponseTarget2WakeRequired(TypedDict):
     by: Literal["run"]
     reason: str
+
+
+class UpdateTriggerResponseTarget2Wake(_UpdateTriggerResponseTarget2WakeRequired, total=False):
     until: str
 
 

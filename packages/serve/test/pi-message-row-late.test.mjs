@@ -23,8 +23,11 @@ after(closeOpenSessions);
 
 /** A run whose first answer makes the calls of `round`, its write never ending on the first runner. The messages of `had`
  *  are sent while it runs, those of `later` once that runner is lost and the next one goes on: that one's first read of
- *  the run's rows is done only once the run's end is written, or once `sent` requests are. Request n + 2 gets `then[n]`. */
-async function lateRow(t, { round, had = [], later = [], then = [], sent }) {
+ *  the run's rows is done only once the run's end is written, or once `sent` requests are. Request n + 2 gets `then[n]`.
+ *  `clients`: the run's session is one that clients attach to, none there now. `stopped`: the first runner's turn is stopped
+ *  with the messages of `had` unread, so the first of them opens the next turn, which `then[0]` gives its call that never
+ *  ends, and the others join that one. */
+async function lateRow(t, { round, had = [], later = [], then = [], sent, clients = false, stopped = false }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "row-late-"));
   const opened = await stores({ runners: 2, t });
   const { server } = opened;
@@ -63,9 +66,13 @@ async function lateRow(t, { round, had = [], later = [], then = [], sent }) {
       },
     };
     const createLoop = createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === "pi" ? createAdapterLoop(async (claim, run) => {
-      const spec = await PROGRAMS.pi.spec(given, run, deps, claim);
+      const plain = await PROGRAMS.pi.spec(given, run, deps, claim);
+      const spec = clients ? { ...plain, attached: { held: () => false, used: () => {} } } : plain;
       if (n > 0) return sent ? spec : { ...spec, stopSettleMs: 3_000 };
-      return { ...spec, session: { ...spec.session, tools: spec.session.tools.map((tool) => (tool.name === "write" ? { ...tool, call: () => new Promise((resolve) => hung.push(() => resolve({ text: "let go" }))) } : tool)) } };
+      return { ...spec, session: { ...spec.session, tools: spec.session.tools.map((tool) => (tool.name === "write" ? { ...tool, call: (_, { signal }) => new Promise((resolve) => {
+        hung.push(() => resolve({ text: "let go" }));
+        if (stopped && hung.length === 1) signal.addEventListener("abort", hung[0]);
+      }) } : tool)) } };
     }) : undefined) });
     runners.push(startRunner({ store, name: `runner-${n}`, leaseMs: 10_000, renewEveryMs: 1_000, stopMarginMs: 2_000, createLoop }));
   };
@@ -79,12 +86,19 @@ async function lateRow(t, { round, had = [], later = [], then = [], sent }) {
   await until(async () => hung.length > 0 && (!round.includes("ask-1") || (await runTimeline(server, RUN, ctx)).some((one) => one.kind === "tool_result" && one.tool_name === "ask_person")), "the call running");
   await send(had);
   await new Promise((resolve) => setTimeout(resolve, 1_500));
+  if (stopped) {
+    await sendCommand(server, RUN, { kind: "stop" });
+    await until(() => hung.length === 2, "the first message's own turn, its call running");
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+  }
+  const count = async (kind) => (await recordOf()).filter((one) => one.kind === kind).length;
+  const [resumed, ended] = [await count("agentrun.run_resumed"), await count("agentrun.end")];
   runners[0].kill();
-  const goesOn = () => until(async () => (await recordOf()).some((one) => one.kind === "agentrun.run_resumed"), "the next runner goes on");
+  const goesOn = () => until(async () => (await count("agentrun.run_resumed")) > resumed, "the next runner goes on");
   startOne(1, had.length > 0 && (async () => {
     await goesOn();
     await send(later);
-    await until(async () => (sent ? llm.seen.length === sent : (await recordOf()).some((one) => one.kind === "agentrun.end")), "the turn over");
+    await until(async () => (sent ? llm.seen.length === sent : (await count("agentrun.end")) > ended), "the turn over");
     await new Promise((resolve) => setTimeout(resolve, 1_500));
   }));
   if (!had.length) {
@@ -106,7 +120,7 @@ async function lateRow(t, { round, had = [], later = [], then = [], sent }) {
   const cost = last.costUsd ?? record.filter((one) => one.kind === "runner.turn").reduce((sum, one) => sum + (one.data.usd ?? 0), 0);
   const times = (words) => llm.seen.map((body) => body.split(words).length - 1);
   t.diagnostic(JSON.stringify({ state: last.state, summary: last.summary, cost, sent: llm.seen.length, rows, words: times(WORDS), second: times(SECOND), pending: view.pending?.question, computers }));
-  assert.ok(hung.length === 1, "the call ran once");
+  assert.equal(hung.length, stopped ? 2 : 1, "each call ran once");
   assert.equal(computers.released, computers.claimed, "the computer is let go");
   assert.equal(record.filter((one) => one.kind === "runner.request").length, llm.seen.length, "each request is on the record once");
   assert.ok(Math.abs(cost - 0.1 * llm.seen.filter((_, n) => then[n - 1] !== "fail").length) < 1e-9, `each answered request is booked once: ${cost}`);
@@ -131,6 +145,14 @@ describe("pi: a message whose turn is over as its row comes", { concurrency: 2 }
       assert.deepEqual([run.state, run.sent, run.times(WORDS).at(-1), run.times(SECOND), run.rows], ["ended", 3, 1, [0, 0, 1], ["taken", "taken"]]);
     });
   }
+  test("a client's message, its session one that clients attach to: its row is taken, nothing is sent again", { timeout: 120_000 }, async (t) => {
+    const run = await lateRow(t, { round: ["write-1"], had: [["11111111-2222-4333-8444-555555555555", WORDS]], clients: true });
+    assert.deepEqual([run.state, run.sent, run.times(WORDS), run.rows], ["ended", 2, [0, 1], ["taken"]]);
+  });
+  test("a client's message a stop took back, placed again in the next turn: its row is taken, nothing is sent again", { timeout: 120_000 }, async (t) => {
+    const run = await lateRow(t, { round: ["write-1"], had: [["11111111-2222-4333-8444-555555555555", WORDS], ["22222222-2222-4333-8444-555555555555", SECOND]], then: [["write-2"]], clients: true, stopped: true });
+    assert.deepEqual([run.state, run.sent, run.times(WORDS), run.times(SECOND), run.rows], ["ended", 3, [0, 1, 1], [0, 0, 1], ["taken", "taken", "taken"]]);
+  });
   test("the same words sent again, no turn holding that message: the model gets it", { timeout: 120_000 }, async (t) => {
     const run = await lateRow(t, { round: ["ask-1", "write-1"], had: [["m-1", WORDS]], later: [["m-2", WORDS]] });
     assert.deepEqual([run.state, run.sent, run.times(WORDS), run.rows], ["ended", 3, [0, 1, 2], ["taken", "taken"]]);

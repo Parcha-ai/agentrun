@@ -266,7 +266,12 @@ A person's installed app updates on its own schedule, so it can lag the server. 
 | `4401` | Its token is unknown or revoked. | Stops: the person pairs it again. |
 | `4408` | Nothing heard for 60 s. | Dials again. |
 | `4409` | The same computer dialed again. | Dials again (the newer socket is already up). |
+| `4410` | Sent by the driver: the person at the computer pressed Stop. The server stops the run that holds it, as a Stop on the run's page does. | Stops: only the person at the computer lets it dial again. |
 | `4426` | It speaks a protocol the server does not take ([Versions](#versions)), or its `hello` lacks a group its kind needs. | Stops: the person updates the driver. |
+
+A Stop pressed while the line is down is told at the next contact: the driver dials once more and closes that socket
+with `4410` before it answers `hello`, or anything else. A driver that quits, or that has no Stop, closes with `1001` as
+before, and its run goes on.
 
 An upgrade the server refuses before the socket opens is taken as its code: `401` as `4401`, `426` as `4426`.
 

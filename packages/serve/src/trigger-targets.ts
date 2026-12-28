@@ -7,7 +7,7 @@
 import { runWakes } from "./env-switch.js";
 import { ApiError, type InputIssue, unsupported } from "./errors.js";
 import { RUN_EGRESS_OPEN } from "./run-egress.js";
-import { heldEgressOf, message, type MessageMode, modeNotExpected, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, WAITS_ON_A_PERSON } from "./runs-over-store.js";
+import { heldEgressOf, message, type MessageMode, modeNotExpected, type NewKey, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { runOfOrigin } from "./store-reads/runs.js";
 import { WITHHELD_MESSAGE } from "./handed-values.js";
 import { RunKeyNeeded, type FiringHooked, type LaunchSealed, type MessageFiring, RunFinal, type Store } from "./store/index.js";
@@ -18,11 +18,11 @@ import { toldCap } from "./trigger-launch-hook.js";
 import { firingsOwe, keysOwedRefusal } from "./run-keys.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { isObject, type Json } from "./validate.js";
-import { RUN_STOPPED, WAKE_BEHIND_TURN } from "./run-wakes.js";
+import { RUN_STOPPED, WAKE_BEHIND_TURN, wakeOf } from "./run-wakes.js";
 import type { RunTrigger, Target } from "./triggers.js";
 import { DEFAULT_HARNESS } from "./harness.js";
 
-/** Why a trigger may not message a run with no cap (server.ts NO_CAP). */
+/** Why a trigger may not message a run with no cap (server.ts NO_CAP). A run's own wake may. */
 const NO_CAP = "The run has no spend cap: a trigger only messages a run with one, as every turn it drives is capped.";
 
 /** Why a trigger may not message a run on a harness recipe billed to its vendor's plan while not every key it runs on is
@@ -200,7 +200,7 @@ function handedCap(bound: number | undefined, host: unknown): unknown {
 /** The launch secrets a launch hook's host hands with a message it delivers for a firing (POST /runs/{id}/messages
  *  `trigger_firing`): `sealed` for the run (the turn a reopen starts takes them), and the values they hand, cut from its
  *  text. */
-export type MessageHanded = { readonly admittedAt: number; readonly sealed?: LaunchSealed; readonly values: readonly string[] };
+export type MessageHanded = { readonly admittedAt: number; readonly sealed?: LaunchSealed; readonly values: readonly string[]; readonly newKey?: NewKey };
 
 /** A wake's message (TriggerDeps.message `wake`): the other firings it tells of, settled in its write. */
 export type WakeSend = { readonly told: NonNullable<MessageFiring["told"]> };
@@ -290,6 +290,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         origin: from,
         requestId: key,
         ...(handed?.sealed ? { launchSealed: handed.sealed } : {}),
+        ...(handed?.newKey ? { newKey: handed.newKey } : {}),
         ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
         // A completed run opens again with it (`firing`); a run running takes it through `queue`, whichever door it reaches.
         // A steer alone (steerOnly) never opens one again.
@@ -328,7 +329,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // A run whose computer has open egress takes its messages from a server token alone: with no launch hook a firing
         // is delivered as the trigger's own, which is none.
         if (!deps.hooked && (await openRunOf(target.run_id))) return [{ field: "target.run_id", reason: "not_allowed", message: OPEN_RUN_TRIGGER }];
-        return run.maxCostUsd === undefined ? [{ field: "target.run_id", reason: "not_allowed", message: NO_CAP }] : [];
+        return run.maxCostUsd === undefined && !wakeOf(target) ? [{ field: "target.run_id", reason: "not_allowed", message: NO_CAP }] : [];
       }
       const entry = await deps.getAgent(target.agent_id);
       if (!entry) return [{ field: "target.agent_id", reason: "not_found", message: `no agent ${target.agent_id}` }];
@@ -406,7 +407,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // Never an uncapped turn, nor an answer to a person's question, an approval or a budget pause: a run that waits on its
       // person is told nothing by a trigger (skipped, never queued behind the person). A conversation's event is the
       // exception for a question alone: the conversation is the run's person, so its event answers the question.
-      if (run.maxCostUsd === undefined) throw new ApiError("not_continuable", NO_CAP);
+      // A run's own wake goes by the run's own rule: under its cap when a person set one, with none when none did.
+      if (run.maxCostUsd === undefined && options?.wake === undefined) throw new ApiError("not_continuable", NO_CAP);
       const conversation = options?.conversation;
       if (run.waitsOnPerson && !(conversation !== undefined && run.awaitingAnswer && run.waitingApprovalId === undefined && !run.paused)) return { skipped: WAITS_ON_A_PERSON };
       // A host's delivery (`handed`) brings its own keys: they are checked in its seal (routes/run-launch-secrets.ts messageSeal), against
@@ -414,7 +416,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // is refused for the keys the run owes.
       const owes = options?.handed ? undefined : await targetRefusal(target);
       if (owes) throw owes;
-      if (conversation !== undefined || runWakes(deps.env)) return openingMessage(run, input, key, from, bound, conversation, options?.handed, expected, options?.wake);
+      // Behind a launch hook only a run's own wake (`wake`) opens a completed run: another trigger's message goes as it does
+      // with wakes off, since the host in front of this server decides on each turn.
+      if (conversation !== undefined || (runWakes(deps.env) && (options?.wake !== undefined || !deps.hooked))) return openingMessage(run, input, key, from, bound, conversation, options?.handed, expected, options?.wake);
       try {
         // The firing's key is the message's id; the message answers no person (answers false), its origin the trigger's.
         // Its command row is written with its firing marked sent, in one transaction, within the trigger's bound per run
@@ -429,6 +433,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
           answers: false,
           origin: from,
           requestId: key,
+          ...(options?.handed?.newKey ? { newKey: options.handed.newKey } : {}),
           ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
           // A delivery sent as a steer never opens a run that ended before its write.
           ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}),

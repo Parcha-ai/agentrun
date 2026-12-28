@@ -35,6 +35,8 @@ export interface ThreadRecord {
   path: string;
   /** The `withdrawable` digests the thread was started with (SessionSpec.withdrawable), when its session had any. */
   withdrawable?: string[];
+  /** The conversation had turns before the thread was started: it is given them once, as a note (harness.ts). */
+  note?: true;
 }
 
 /** One rollout line, parsed. */
@@ -76,13 +78,13 @@ export interface RolloutSummary {
   /** Turns started (`task_started`) and ended (`task_complete` or `turn_aborted`). */
   turnsStarted: number;
   turnsEnded: number;
-  /** The last turn has ended (or none started). */
+  /** The last turn has ended (or none started): its end is in the log, or its whole answer is and only the end is not. */
   idle: boolean;
-  /** How the last turn that ended ended: `task_complete` or `turn_aborted`. */
+  /** How the last turn that ended ended: `task_complete` (or its whole answer) or `turn_aborted`. */
   lastTurn?: 'completed' | 'aborted';
   /** The `client_id`s of the user messages in the last turn that started. */
   lastTurnClientIds: Set<string>;
-  /** The last `task_complete`'s `last_agent_message`, if the last turn completed. */
+  /** The last turn's answer, if it completed. */
   lastAgentMessage?: string;
 }
 
@@ -100,6 +102,8 @@ export function isSessionMeta(line: string | undefined): boolean {
   return !!line && parseLine(line)?.type === 'session_meta';
 }
 
+const textOf = (content: unknown): string => (Array.isArray(content) ? content.map((part: { text?: unknown }) => (typeof part?.text === 'string' ? part.text : '')).join('') : '');
+
 export function summarizeRollout(lines: readonly string[]): RolloutSummary {
   const calls: RolloutCall[] = [];
   const outputs = new Set<string>();
@@ -113,6 +117,9 @@ export function summarizeRollout(lines: readonly string[]): RolloutSummary {
   let lastTurn: RolloutSummary['lastTurn'];
   let lastTurnClientIds = new Set<string>();
   let lastAgentMessage: string | undefined;
+  // The answer Codex marked as the turn's last (`phase`, which not every model gives), while no item came after it; `whole`
+  // once its response was booked. Codex writes the turn's end just after, so a crash can come between the two.
+  let final: { text: string; whole: boolean } | undefined;
   lines.forEach((raw, i) => {
     const line = parseLine(raw);
     if (!line) return;
@@ -120,18 +127,22 @@ export function summarizeRollout(lines: readonly string[]): RolloutSummary {
     if (line.type === 'session_meta' && i === 0) {
       const id = (p as { id?: unknown }).id ?? (p as { meta?: { id?: unknown } }).meta?.id;
       if (typeof id === 'string') threadId = id;
+    } else if (line.type === 'token_usage_record') {
+      if (final) final.whole = true;
     } else if (line.type === 'response_item') {
+      final = p.type === 'message' && p.role === 'assistant' && p.phase === 'final_answer' ? { text: textOf(p.content), whole: false } : undefined;
       if ((p.type === 'function_call' || p.type === 'custom_tool_call') && typeof p.call_id === 'string') {
         calls.push({ callId: p.call_id, name: String(p.name ?? ''), type: p.type, arguments: String(p.arguments ?? p.input ?? ''), ...(typeof p.namespace === 'string' ? { namespace: p.namespace } : {}), answered: false, line: i });
       } else if ((p.type === 'function_call_output' || p.type === 'custom_tool_call_output') && typeof p.call_id === 'string') {
         outputs.add(p.call_id);
       } else if (p.type === 'message' && p.role === 'user' && Array.isArray(p.content)) {
-        unnamed.push({ line: i, text: p.content.map((part: { text?: unknown }) => (typeof part?.text === 'string' ? part.text : '')).join('') });
+        unnamed.push({ line: i, text: textOf(p.content) });
       }
     } else if (line.type === 'event_msg') {
       if (p.type === 'task_started') {
         started++;
         idle = false;
+        final = undefined;
         lastTurnClientIds = new Set();
         lastAgentMessage = undefined;
       } else if (p.type === 'task_complete') {
@@ -154,6 +165,11 @@ export function summarizeRollout(lines: readonly string[]): RolloutSummary {
       }
     }
   });
+  if (!idle && final?.whole) {
+    idle = true;
+    lastTurn = 'completed';
+    lastAgentMessage = final.text;
+  }
   for (const c of calls) c.answered = outputs.has(c.callId);
   return {
     ...(threadId ? { threadId } : {}),

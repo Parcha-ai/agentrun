@@ -642,6 +642,7 @@ const COMPUTER_INTERVAL = {
     ended_at: { type: ["string", "null"], format: "date-time", description: "When the provider's delete of the computer answered ok, on this server's clock. Null while none did: the computer may still be running (a run that ended with one open left it behind), or its delete failed or its answer is unknown. Never a guessed end." },
     kept: { type: "boolean", description: "The run's park kept the computer past its claim, for the person's answer (it is deleted once its keep's time passes, or at the run's end)." },
     booked_seconds: { type: "number", minimum: 0, description: "How much of the computer's time a claim of the run held and booked on the run's ledger. On a provider that bills, the rest of its life is time no claim held (`unheld_quantity` on its `compute_time` lines); on one that bills nothing (Docker) both are 0. 0 for one whose provider has no price set.", "x-agentrun-serve": "runusage/4" },
+    connected_at: { type: ["string", "null"], format: "date-time", description: "When this server's connection to the computer first stood, on this server's clock; a later reconnection never moves it. Null while none has: the computer was made and no call could reach it. Absent on a computer made by a build of the server that did not keep it.", "x-agentrun-serve": "runusage/14" },
     ...ATTEMPT_FIELDS,
   },
 };
@@ -1983,6 +1984,15 @@ const RUN_WAKE: Json = {
   description: "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
   "x-agentrun-serve": "runwake/1",
 };
+/** runwake/1: on Run and on RunSummary alike (run-wake-view.ts). */
+const RUN_WAKE_MISSED: Json = {
+  ...closed({
+    at: { type: "string", format: "date-time", description: "When the wake was due." },
+    reason: { type: "string", description: "Why it did not wake the run: a sentence, or the `code` the launch hook's host refused it with. Cut of every secret." },
+  }),
+  description: "On a completed run whose newest wake came due and opened no turn. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
+  "x-agentrun-serve": "runwake/1",
+};
 /** A run's `trigger`, on Run and on RunSummary alike. */
 const RUN_TRIGGER: Json = {
   oneOf: [closed({ id: { type: "string", description: "The trigger (GET /triggers/{trigger_id}); it may have been deleted since." }, firing_key: { type: "string", pattern: "^fir_[0-9a-f]{32}$", description: "The firing that started it." } }), { type: "null" }],
@@ -2092,7 +2102,7 @@ const TRIGGER_TARGET_READ = {
     const { properties } = one as { properties: Json };
     if ((properties.kind as { const?: unknown }).const !== "message_run") return one;
     return { ...(one as object), properties: { ...properties, wake: {
-      ...closed({ by: { const: "run" }, reason: { type: "string", description: "The run's own note, read back to it in a block marked untrusted." }, until: { ...DATE_TIME, description: "The last time it may wake the run." } }),
+      ...closedWith({ by: { const: "run" }, reason: { type: "string", description: "The run's own note, read back to it in a block marked untrusted." } }, { until: { ...DATE_TIME, description: "The last time it may wake the run; absent when the run named none." } }),
       description: "Present on a wake: a trigger the run set on itself with its wake tool. The server writes it, and no body takes it. It can be turned off or on, renamed and deleted, never aimed elsewhere. Deleted, it is served no more, and is kept until its run is deleted, so the run does not set it again behind that person's back.",
       "x-agentrun-serve": "runwake/1",
     } } };
@@ -6046,6 +6056,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     raises: { enum: ["never"], description: "On the run read alone, never a list's: `never` when its start said its host never raises it while it is paused at its cap (RunCreate `raises`), so a paid tool call refused for room was answered to the agent; absent when it did not.", "x-agentrun-serve": "raises/1" },
     idle_paused: IDLE_PAUSED,
     wake: RUN_WAKE,
+    wake_missed: RUN_WAKE_MISSED,
     waiting: {
       type: "object",
       required: ["for", "ahead", "message"],
@@ -6165,6 +6176,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   RunSummary: {
     idle_paused: IDLE_PAUSED,
     wake: RUN_WAKE,
+    wake_missed: RUN_WAKE_MISSED,
     computer: RUN_COMPUTER,
     sdk: SDK_RUN,
     cli_learning: CLI_LEARNING_RUN,
@@ -6273,7 +6285,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     interrupted: {
       const: true,
-      description: "On the `tool_result` row of a call that was cut off before it ended: the run was stopped or cancelled, or the process running it ended. The call may have done none or part of its work, and it did not fail by itself. Its `summary` ends \"interrupted\", with what it had put out in `tool_result_preview`. Its `tool_status` stays `failed`, or is null on one the run's end closed: a client shows it apart from a call that ran and failed. Never on a call that ended with an error of its own, nor beside `refused`. Absent on every other row.",
+      description: "On the `tool_result` row of a call that was cut off before it ended: the run was stopped or cancelled, or the process running it ended. The call may have done none or part of its work, and it did not fail by itself. Its `summary` ends \"interrupted\", with what it had put out in `tool_result_preview`. Its `tool_status` stays `failed`, or is null on one the run's end closed: a client shows it apart from a call that ran and failed. Never on a call that ended with an error of its own, nor beside `refused`. Also on a `final_answer` row whose turn was stopped while the model was writing, determined from the turn's end record (never from text appearance): `kind` stays `final_answer` and `text` keeps the partial answer whole. Never on an answer finished before Stop arrived, cut at the model's output limit (`result.cut`), or on a host-refused turn. Preserved if a later follow-up turn continues the run. Absent on every other row.",
       "x-agentrun-serve": "interrupted/1",
     },
     reason: {
@@ -6288,7 +6300,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     phase: {
       enum: [...PHASES],
-      description: "On a `phase` row, what it tells, so a client can place it or leave it out without reading its summary: `runner_claimed`, a runner took the run up, at its start or when it went on later (it never says which runner); `model_note`, the server told the run's model where its computer reaches or where the run's files are, which asks nothing of a person; `computer_starting`, the run's computer is being made or connected to; `computer_ready`, it is there, on a row that says nothing was lost with an earlier one. Absent on every other row. Values may be added: show a row whose value you don't know.",
+      description: "On a `phase` row, what it tells, so a client can place it or leave it out without reading its summary: `runner_claimed`, a runner took the run up, at its start or when it went on later (it never says which runner); `model_note`, the server told the run's model where its computer reaches or where the run's files are, which asks nothing of a person; `computer_starting`, the run's computer is being made or connected to; `computer_ready`, it is there, on a row that says nothing was lost with an earlier one; `computer_kept`, it is there, the one kept while the run waited; `computer_replaced`, it is there in place of an earlier one, and nothing that was on that one is on it, or `computer_replaced_folder_kept`, the same with the run's folder kept; `computer_held`, the run pauses and its computer is kept for it. On the server's notes (`origin` `server`): `computer_replaced_note`, the model was told that its computer was replaced, which the computer's own row says too; `cap_near`, the model was told to finish near the run's spend cap, and `free_limit_near`, near its limit of free requests; `browsers_released`, browsers left running were let go, and `browsers_unreleased`, not all of them were; `folder_sync_failed`, the last copy of the run's files did not land (the run's `folder_sync_failed` says why). On a message the server wrote to the agent, why: `cap_raised`, the spend cap was raised; `approval` or `approval_declined`, a person decided a call; `handed_back`, a learned workflow gave the job back; `output_retry`, `continue` or `output_continue`, an answer did not fit its schema, was empty or was cut; `background_ended`, a background process ended. Absent on every other row, and on rows written before their value was added. Values may be added: show a row whose value you don't know.",
       "x-agentrun-serve": "rowphase/1",
     },
     origin: {
@@ -7406,7 +7418,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   changed.push("POST /runs/{run_id}/cancel");
   // A stopped turn says so in the run's read: pending kind stopped, as its run.needs_input does.
   const stop = (doc.paths["/runs/{run_id}/stop"] as Json).post as Json;
-  stop.description = `${String(stop.description).trimEnd()}\nHere its status becomes \`input_required\` with state \`idle\` and \`pending\` kind \`stopped\`, in the run's read, in the run list and in its \`run.needs_input\` webhook, until a message starts its next turn.\n`;
+  stop.description = `${String(stop.description).trimEnd()}\nHere its status becomes \`input_required\` with state \`idle\` and \`pending\` kind \`stopped\`, in the run's read, in the run list and in its \`run.needs_input\` webhook, until a message starts its next turn.\nA run that waits for a new model key (\`pending\` kind \`model_key_spent\`) has no turn running, yet its stop is kept: it answers \`stopped: true\` and the run reads \`stopped\` until a message starts its next turn.\n`;
   stop.description += once("stop");
   stop.parameters = [ref("parameters/IdempotencyKey"), lastMessage];
   stop.responses = { ...(stop.responses as Json), ...errors(409, 412, 422) };

@@ -47,6 +47,7 @@ import { FOLDER_SYNC_FAILED } from "../timeline/index.js";
 import { closedForGood, COMPUTER_REFUSED_BACKOFF_MS, RUN_COMPUTER_REFUSED_RESUMES, RUN_SELF_CLOSE_RESUMES, RUN_STORE_FAULT_RESUMES, RunDeaths, storeFailedForGood, storeRefused, turnCount } from "./run-death.js";
 import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
+import { wasPassedOn } from "../store/new-runner-wait.js";
 import { RunnerClosing } from "../workspace/archil-claim.js";
 import { keptBy, keptOf, parkedAtCap, readKept } from "../workspace/computer-kept.js";
 import { causeOfEnd, type FailureCause, isFailureCause } from "./failure-cause.js";
@@ -209,6 +210,8 @@ export const END_RETRY_BACKOFF_MS = 5_000;
 /** The command rows a row that cannot be delivered yet does not hold back (runner.ts deliver), beside a stop and a cancel:
  *  those that act on the run's computer for its owner, so a stop that kept the computer can still let it go. */
 const PASSES_A_BLOCKED_ROW: ReadonlySet<string> = new Set([...HELD_COMMANDS, COMPUTER_CALL, HAND_BACK, COMPUTER_TAKE_OVER, COMPUTER_HAND_BACK]);
+/** How long the loop may have one row before a stop or a cancel behind it no longer waits its turn (runner.ts stopBeside). */
+const STANDING_ROW_MS = 2_000;
 
 /** The longest wait between those tries: 5 min. */
 export const END_RETRY_CAP_MS = 300_000;
@@ -541,6 +544,9 @@ interface Held {
   /** The rows handed on past a blocked row (PASSES_A_BLOCKED_ROW), by id: the cursor stays before the blocked row, so a
    *  later delivery reads them again and must not hand them on twice. */
   passed: Set<number>;
+  /** The row the loop has now, and when it was handed on (a clock that only goes forward): one it stands on holds back
+   *  every row behind it, but a stop or a cancel (stopBeside). */
+  handing?: { readonly id: number; readonly at: number };
   readonly claim: Claim;
   loop: Loop;
   fence: Fence;
@@ -565,6 +571,11 @@ interface Held {
   cursor: number;
   /** A hand-back under way (LoopDeps.handBack): its read of the run's untaken stop rows, then its stop. */
   handingBack?: Promise<void>;
+  /** Its hand-back is for a runner of another daemon (LoopDeps.passOn): its release says so. */
+  passedOn?: true;
+  /** Its computer was refused for its daemon after a runner of this build passed the run on already: its end is that
+   *  refusal, not tried again (computerRefusedBack). */
+  passedOnBefore?: true;
   /** When its release is cut, for a run a close handed on ahead of its own stop's window (heldForClients): a whole window
    *  from that hand-off, until the close's own begins (ProcessClose.releaseByNow). */
   handedOnBy?: () => number;
@@ -1210,6 +1221,24 @@ export function startRunner(options: RunnerOptions): Runner {
     held.loop.stop(reason).catch((error: unknown) => emit({ type: "error", runId: held.claim.runId, step: "stop", message: message(error) }));
   };
 
+  /** Stops the loop of `now` for a shutdown and aborts its signal, once: by a person's stop or cancel no delivery had
+   *  handed on yet, when there is one, else handed back cut drain, its turn resumed on the next claim. */
+  const handBackNow = (now: Held): Promise<void> => {
+    if (now.fence.state.ending || now.fence.state.stopping || now.fence.state.lost) return now.handingBack ?? Promise.resolve();
+    now.handingBack ??= (async () => {
+      const end = (await closingEnds([now])).get(now.claim.runId);
+      if (now.fence.state.ending || now.fence.state.stopping || now.fence.state.lost) return;
+      if (end) {
+        now.cursor = Math.max(now.cursor, end.id);
+        stopLoop(now, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
+        if (now.fence.state.stopping) return;
+      }
+      stopLoop(now, { kind: "shutdown" });
+      now.abort.abort(new RunnerClosing());
+    })();
+    return now.handingBack;
+  };
+
   /** Held claims renew in batches (store.renewMany). Fenced loses a claim. Busy leaves its lease alone so the
    *  next tick can try it. A store failure is tried at the next renew too. Each run's deadline stops its loop
    *  if none lands. An ending claim is renewed too, until the write that ends its run lands (ClaimState.landed): its end waits
@@ -1315,7 +1344,54 @@ export function startRunner(options: RunnerOptions): Runner {
    *  stays with the runner, never the loop. */
   const handed = async (held: Held, row: Command): Promise<Awaited<ReturnType<Held["loop"]["command"]>>> => {
     const opened = openedCall(held.claim.runId, row, options.sealKey);
-    return "refused" in opened && !("id" in opened) ? { refused: opened.refused } : await held.loop.command(opened as Command);
+    if ("refused" in opened && !("id" in opened)) return { refused: opened.refused };
+    return held.loop.command(opened as Command);
+  };
+
+  /** Hands on a row that goes past one its loop can't take or has not answered (PASSES_A_BLOCKED_ROW), once (held.passed),
+   *  the cursor still before that one. */
+  const handPast = async (held: Held, row: Command): Promise<void> => {
+    held.passed.add(row.id);
+    try {
+      const passed = await handed(held, row);
+      if ("refused" in passed && !held.fence.state.sealed && !shutdown.killed) {
+        await store.take(held.claim, row.id, "refused", passed.refused);
+        emit({ type: "refused", runId: held.claim.runId, commandId: row.id, reason: passed.refused });
+      }
+    } catch (error) {
+      // Handed on only once its answer is kept: a refusal whose write fails is asked of the loop again at the next delivery,
+      // so its caller hears it once the store answers, never a silence.
+      held.passed.delete(row.id);
+      throw error;
+    }
+  };
+
+  /** A delivery that threw: the claim is gone, or it is said and the next poll delivers again. */
+  const notHanded = (held: Held, error: unknown): void => {
+    if (held.fence.state.sealed || shutdown.killed) return;
+    if (isFenced(error)) loseClaim(held, "fenced");
+    else emit({ type: "error", runId: held.claim.runId, step: "commands", message: message(error) });
+  };
+
+  /** The run's stop or cancel among `rows`, handed to its loop while the delivery under way stands on an earlier row: a
+   *  row the loop does not answer (a message whose turn never comes) never keeps a run from being ended. In its order as
+   *  long as that row has only just been handed on. After a stop that kept the run's computer, what its owner sends for it
+   *  goes on too, as past a row the loop can't take. */
+  const stopBeside = (held: Held, rows: readonly Command[]): void => {
+    const { handing } = held;
+    if (handing === undefined || performance.now() - handing.at < STANDING_ROW_MS) return;
+    if (held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost || shutdown.killed) return;
+    const waiting = rows.filter((row) => row.takenAt === null && row.id > held.cursor && row.id !== handing.id && !held.passed.has(row.id));
+    const end = endingRow(waiting);
+    // The delivery under way reads each of these too, once its own row is answered: that one the loop has already.
+    if (end) {
+      held.passed.add(end.id);
+      stopLoop(held, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
+    }
+    if (held.fence.state.stopping || held.fence.state.stoppedFor !== "command") return;
+    for (const row of waiting) {
+      if (PASSES_A_BLOCKED_ROW.has(row.kind)) handPast(held, row).catch((error: unknown) => notHanded(held, error));
+    }
   };
 
   /** Hands the run's new command rows to its loop: stop as stop(), the other kinds as command(); refusals are taken. The
@@ -1361,27 +1437,26 @@ export function startRunner(options: RunnerOptions): Runner {
           // handed on once (held.passed), the cursor still before the blocked row; the message itself is never handed on.
           if (blocked) {
             if (!PASSES_A_BLOCKED_ROW.has(row.kind) || held.passed.has(row.id)) continue;
+            held.handing = { id: row.id, at: performance.now() };
             try {
-              const passed = await handed(held, row);
-              // Marked handed on only once its answer is kept: a refusal whose write fails is asked of the loop again at the
-              // next delivery, so its caller hears it once the store answers, never a silence.
-              if ("refused" in passed) {
-                await store.take(held.claim, row.id, "refused", passed.refused);
-                emit({ type: "refused", runId: held.claim.runId, commandId: row.id, reason: passed.refused });
-              }
-              held.passed.add(row.id);
+              await handPast(held, row);
             } catch (error) {
               if (isFenced(error) || held.fence.state.sealed || shutdown.killed) throw error;
+            } finally {
+              held.handing = undefined;
             }
             continue;
           }
           let outcome: Awaited<ReturnType<typeof held.loop.command>>;
           try {
+            held.handing = { id: row.id, at: performance.now() };
             outcome = COMMAND_KINDS.has(row.kind) ? await handed(held, row) : { refused: `no command is of kind ${JSON.stringify(row.kind)}` };
           } catch (error) {
             if (isFenced(error) || held.fence.state.sealed || shutdown.killed) throw error;
             blocked = { error };
             continue;
+          } finally {
+            held.handing = undefined;
           }
           if (held.fence.state.sealed || shutdown.killed) return;
           // `taken`: the loop's commit took it. `later`: left untaken for the run's next claim. Only a refusal is written here.
@@ -1393,9 +1468,7 @@ export function startRunner(options: RunnerOptions): Runner {
         }
         if (blocked) throw blocked.error;
       } catch (error) {
-        if (held.fence.state.sealed || shutdown.killed) return;
-        if (isFenced(error)) loseClaim(held, "fenced");
-        else emit({ type: "error", runId: held.claim.runId, step: "commands", message: message(error) });
+        notHanded(held, error);
       } finally {
         held.delivering = false;
         if (held.inFlight === delivery) held.inFlight = undefined;
@@ -1414,11 +1487,15 @@ export function startRunner(options: RunnerOptions): Runner {
   const deliverAll = () => {
     if (!shutdown.delivering) return;
     void (async () => {
-      const due = [...runs.values()].filter((held) => held.opened && !(held.delivering || held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost));
+      const due = [...runs.values()].filter((held) => held.opened && !((held.delivering && held.handing === undefined) || held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost));
       if (due.length === 0) return;
       try {
         const rows = await store.commandsOf(due.map((held) => ({ runId: held.claim.runId, after: held.cursor })));
-        for (const held of due) void deliver(held, rows.get(held.claim.runId) ?? []);
+        for (const held of due) {
+          const own = rows.get(held.claim.runId) ?? [];
+          if (held.delivering) stopBeside(held, own);
+          else void deliver(held, own);
+        }
       } catch (error) {
         for (const held of due) emit({ type: "error", runId: held.claim.runId, step: "commands", message: message(error) });
       }
@@ -1809,7 +1886,8 @@ export function startRunner(options: RunnerOptions): Runner {
    *  (30 s, 60 s, 120 s), so a provider's short outage or rate limit passes before the run ends. The turn's count is its
    *  hand-backs cut retry with neither a death nor a store fault (Claim.selfCloses), which a self-closed Session counts in
    *  too. The next ends the run failed in the computer's own words, computer_unavailable as a first claim's refused start
-   *  ends it (run-failure.ts errorOfRow). A stop asked of the loop, a lost claim or a killed runner keeps its own end. */
+   *  ends it (run-failure.ts errorOfRow), and so does the first after a wait for a runner of another daemon that none took
+   *  (Held.passedOnBefore). A stop asked of the loop, a lost claim or a killed runner keeps its own end. */
   const computerRefusedBack = (held: Held, end: LoopEnd, threw: boolean): { end: LoopEnd; threw: boolean } => {
     const { claim } = held;
     if (threw || end.state !== "interrupted" || end.computerRefused === undefined) {
@@ -1819,13 +1897,14 @@ export function startRunner(options: RunnerOptions): Runner {
     const words = end.computerRefused;
     if (shutdown.killed || held.fence.state.lost || held.fence.state.stopping) return { end: { state: "interrupted" }, threw };
     const count = turnCount(claim.selfCloses, computerRefusals.died(claim.runId));
-    if (count <= RUN_COMPUTER_REFUSED_RESUMES) {
+    if (count <= RUN_COMPUTER_REFUSED_RESUMES && !held.passedOnBefore) {
       const waitMs = computerBackoffMs * 2 ** (count - 1);
       emit({ type: "error", runId: claim.runId, step: "computer refused", message: `handed back to start its computer again in ${Math.round(waitMs / 1000)} s (try ${count} of ${RUN_COMPUTER_REFUSED_RESUMES} this turn): ${words}` });
       held.computerBackoffMs = waitMs;
       return { end, threw };
     }
-    emit({ type: "error", runId: claim.runId, step: "computer refused", message: `the turn's refused computer start ${count}, past its ${RUN_COMPUTER_REFUSED_RESUMES} tries again, so the run ends: ${words}` });
+    const why = held.passedOnBefore ? "no runner with the server's daemon took the run" : `the turn's refused computer start ${count}, past its ${RUN_COMPUTER_REFUSED_RESUMES} tries again`;
+    emit({ type: "error", runId: claim.runId, step: "computer refused", message: `${why}, so the run ends: ${words}` });
     return { end: { state: "failed", error: { code: COMPUTER_REFUSED, message: words, cause: "setup" } }, threw: true };
   };
 
@@ -1964,6 +2043,7 @@ export function startRunner(options: RunnerOptions): Runner {
         ...(end.state === "parked" && end.again ? { state: "parked" as const } : {}),
         ...(end.state === "parked" && end.messagesWait ? { messagesWait: true as const } : {}),
         ...(wakeAt !== undefined ? { wakeAt }
+        : held.passedOn && end.state === "interrupted" ? { passOn: true as const }
         : held.computerBackoffMs !== undefined && end.state === "interrupted" ? { backoffUntil: now() + held.computerBackoffMs }
         : inARow > 0 ? { backoffUntil: now() + interruptBackoffMs * 2 ** Math.min(inARow - 1, 6) }
         : {}),
@@ -2133,19 +2213,19 @@ export function startRunner(options: RunnerOptions): Runner {
       // back (cut "drain") and its turn resumes on the next claim.
       handBack: () => {
         const now = heldNow;
-        if (!shutdown.closed || !now || now.fence.state.ending || now.fence.state.stopping || now.fence.state.lost) return now?.handingBack ?? Promise.resolve();
-        now.handingBack ??= (async () => {
-          const end = (await closingEnds([now])).get(now.claim.runId);
-          if (now.fence.state.ending || now.fence.state.stopping || now.fence.state.lost) return;
-          if (end) {
-            now.cursor = Math.max(now.cursor, end.id);
-            stopLoop(now, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
-            if (now.fence.state.stopping) return;
-          }
-          stopLoop(now, { kind: "shutdown" });
-          now.abort.abort(new RunnerClosing());
-        })();
-        return now.handingBack;
+        return shutdown.closed && now ? handBackNow(now) : (now?.handingBack ?? Promise.resolve());
+      },
+      passOn: async () => {
+        const now = heldNow;
+        if (!now || !store.settings) return false;
+        if (await wasPassedOn(store.settings, now.claim.runId)) {
+          now.passedOnBefore = true;
+          return false;
+        }
+        if (!now.passedOn) emit({ type: "error", runId: now.claim.runId, step: "computer daemon", message: "the server serves another daemon than this runner's, so the run is handed back for a runner that has it" });
+        now.passedOn = true;
+        await handBackNow(now);
+        return true;
       },
       // A loop whose CLI ended with nobody stopping it (a pane's) asks whether this runner's close is why, as a run whose
       // process is gone does (closesUnder): handed back cut drain if so, else it ends failed as before.
@@ -2879,6 +2959,7 @@ export function startRunner(options: RunnerOptions): Runner {
     async close(loopsStopping?: (by: number) => void) {
       if (!shutdown.begin()) return;
       closeBegan();
+      (options.presence ?? presence)?.drain?.();
       const closedAt = Date.now();
       // What its caller stops when told (a ChatGPT renewal) is served RUNNER_RENEWALS_SERVED_MS at most, or to the drain's
       // end: a renewal sent then is over inside every shipped grace, whatever the drain (the CLI's is 30 s).

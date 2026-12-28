@@ -23,7 +23,7 @@ import type { FutureResolution, MontySession, Snapshot } from "@pydantic/monty";
 
 import { CODEMODE } from "../meta-tool-names.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
-import { CODEMODE_CPU_SECONDS, CODEMODE_MEMORY_BYTES, CODEMODE_MS, coldWords, endedWith, ownDiskLine, readyWithin, RUN_BINDING, type ScriptAnswer, type ScriptBinding, type ScriptErrorSink, scriptStart, scriptValue, shownOf, timeLeft, withOwnDisk } from "./meta-tools.js";
+import { CODEMODE_CPU_SECONDS, CODEMODE_MEMORY_BYTES, CODEMODE_MS, coldWords, cutWords, endedWith, ownDiskLine, readyWithin, RUN_BINDING, type ScriptAnswer, type ScriptBinding, type ScriptErrorSink, scriptStart, scriptValue, shownOf, timeLeft, withOwnDisk } from "./meta-tools.js";
 import { EngineMissing, type Line, missetWords, type ScriptChild, scriptChild, scriptChildDone, scriptJailOf, unjailedWords } from "./script-jail.js";
 import { argumentsOf, imagesIn, plain, pythonName } from "./script-values.js";
 
@@ -96,10 +96,12 @@ function pythonOutput(ms: number, kill: () => void, jsonResult = false) {
     if (printed) output.push({ type: "text", text: printed.replace(/\n$/, "") });
     printed = "";
   };
-  const failed = (why: string): ScriptAnswer => {
+  const failed = (why: string): ScriptAnswer => endedIn(`The script failed: ${why}`);
+  /** The script's print() output and images so far, then `words`: an error. */
+  const endedIn = (words: string): ScriptAnswer => {
     flush();
     const shown = shownOf(output, undefined);
-    return { text: [withOwnDisk(shown.text, ownDisk), `The script failed: ${why}`].filter(Boolean).join("\n"), isError: true, ...(shown.images.length ? { images: shown.images } : {}) };
+    return { text: [withOwnDisk(shown.text, ownDisk), words].filter(Boolean).join("\n"), isError: true, ...(shown.images.length ? { images: shown.images } : {}) };
   };
   const overPrint = () => failed(`it printed more than ${HOST_RESULT_MAX_CHARS} characters, the most one script may: its output up to there is above, and nothing after it ran.`);
   const pastDeadline = () => failed(`the script ran past ${ms} ms.`);
@@ -111,7 +113,7 @@ function pythonOutput(ms: number, kill: () => void, jsonResult = false) {
     const text = withOwnDisk(shown.text, ownDisk);
     return { text: text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(value !== undefined ? { structured: (jsonResult ? value : withoutImageData(value)) as JsonValue } : {}) };
   };
-  return { output, told, ownDisk, state, print, flush, failed, overPrint, pastDeadline, finish };
+  return { output, told, ownDisk, state, print, flush, failed, endedIn, overPrint, pastDeadline, finish };
 }
 
 /** Run `script` in Monty over `tools`, each call a nested call answered in the order the script made them, for at most
@@ -289,7 +291,7 @@ async function runPythonJailed(script: string, tools: readonly HostTool[], neste
   const deadline = AbortSignal.timeout(budget);
   const stop = AbortSignal.any([signal, deadline]);
   const kill = () => child.kill("its script was stopped");
-  const { output, told, ownDisk, state, print, flush, failed, overPrint, pastDeadline, finish } = pythonOutput(ms, kill, jsonResult);
+  const { output, told, ownDisk, state, print, flush, failed, endedIn, overPrint, pastDeadline, finish } = pythonOutput(ms, kill, jsonResult);
   // The child's lines, one at a time in the order it sent them; its end once it is gone.
   const lines: Line[] = [];
   let gone: string | undefined;
@@ -388,7 +390,8 @@ async function runPythonJailed(script: string, tools: readonly HostTool[], neste
     if (signal.aborted) throw signal.reason ?? new Error(`${CODEMODE} was stopped`);
     if (deadline.aborted) return pastDeadline();
     if (state.overPrinted) return overPrint();
-    return failed(child.gone ?? gone ?? "the script's sandbox ended");
+    const why = child.gone ?? gone ?? "the script's sandbox ended";
+    return child.died ? endedIn(cutWords(told, why)) : failed(why);
   } catch (error) {
     // A call cut by the stop or the deadline throws its abort: the script ends in the words an in-process one does.
     if (signal.aborted) throw signal.reason ?? new Error(`${CODEMODE} was stopped`);

@@ -6,7 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 import { ApiError, type InputIssue } from "../errors.js";
 import { forModel } from "../result.js";
-import { OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, WAKE_DAYS_MAX, WAKE_MIN_S, WAKE_REASON_MAX, WAKES_MAX, WAKES_SPENT_KEPT, wakeOf, wakeTarget } from "../run-wakes.js";
+import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, WAKE_MIN_S, WAKE_REASON_MAX, WAKES_MAX, WAKE_RESTS, WAKES_SPENT_KEPT, wakeOf, wakeTarget } from "../run-wakes.js";
 import { originOf } from "../timeline/index.js";
 import { AgentArchived, AgentDeleting, type Store, StoreConstraint, type TriggerRow } from "../store/index.js";
 import type { Source } from "../trigger-adapter.js";
@@ -16,12 +16,13 @@ import { WAKE_TOOL } from "../wake-names.js";
 import { pullSource, type WatchedPull, watchedPull } from "../wake-pull-request.js";
 import { GITHUB_FIELDS, GITHUB_SCOPE } from "../github.js";
 
-const DAY_MS = 86_400_000;
+/** The last instant a date-time of this server names. */
+const DATE_LAST_MS = Date.parse("9999-12-31T23:59:59Z");
 const TIMES = ["in_s", "at", "every_s", "cron"] as const;
 const FIELDS: Readonly<Record<string, readonly string[]>> = { set: ["action", "reason", ...TIMES, "pull_request", "timezone", "until"], list: ["action"], remove: ["action", "id"] };
 
-export type WakeRun = { readonly runId: string; readonly agentId: string; /** The run has a spend cap. */ readonly capped: boolean };
-type Rows = { readonly triggers: Pick<Store["triggers"], "list" | "create" | "remove" | "pending" | "get">; readonly runs: Pick<Store["runs"], "workspace">; readonly triggerSettings: Pick<Store["triggerSettings"], "get">; readonly commands: Store["commands"] };
+export type WakeRun = { readonly runId: string; readonly agentId: string };
+type Rows = { readonly triggers: Pick<Store["triggers"], "list" | "create" | "remove" | "pending" | "wakesAtHost" | "get">; readonly runs: Pick<Store["runs"], "workspace">; readonly triggerSettings: Pick<Store["triggerSettings"], "get">; readonly commands: Store["commands"] };
 
 const refuse = (words: string): ToolExecutionResult => forModel(`${WAKE_TOOL}: ${words}`, { isError: true });
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -41,13 +42,13 @@ const viewOf = (row: TriggerRow) => {
 
 /** The clock source `args` name, with its first time after `now`: or why there is none. */
 function timed(args: Record<string, unknown>, now: number, until: number): { source: Source; next: number } | { refused: string } {
-  const [soonest, latest] = [now + WAKE_MIN_S * 1000, now + WAKE_DAYS_MAX * DAY_MS];
+  const soonest = now + WAKE_MIN_S * 1000;
   const given = TIMES.find((field) => args[field] !== undefined && args[field] !== null);
   const repeats = given === "every_s" || given === "cron";
   let body: Json;
   if (given === "in_s") {
     if (!Number.isSafeInteger(args.in_s) || (args.in_s as number) < WAKE_MIN_S) return { refused: `in_s is a whole number of seconds, ${WAKE_MIN_S} or more.` };
-    if (now + (args.in_s as number) * 1000 > latest) return { refused: `a wake comes at most ${WAKE_DAYS_MAX} days from now.` };
+    if (now + (args.in_s as number) * 1000 > DATE_LAST_MS) return { refused: "in_s names a time past the year 9999." };
     // Up to the next whole second: never sooner than asked.
     body = { kind: "schedule", at: iso(Math.ceil((now + (args.in_s as number) * 1000) / 1000) * 1000) };
   } else if (given === "at") body = { kind: "schedule", at: args.at };
@@ -61,7 +62,6 @@ function timed(args: Record<string, unknown>, now: number, until: number): { sou
   const next = schedule.clock!(source).next(repeats ? soonest - 1 : now);
   if (next === null) return { refused: "that time never comes." };
   if (!repeats && next < soonest) return { refused: `a wake comes ${WAKE_MIN_S} s from now or later.` };
-  if (!repeats && next > latest) return { refused: `a wake comes at most ${WAKE_DAYS_MAX} days from now.` };
   if (next > until) return { refused: "it would never come before until." };
   return { source, next };
 }
@@ -73,9 +73,10 @@ export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, u
   const odd = Object.keys(args).find((field) => args[field] !== undefined && args[field] !== null && !FIELDS[action]!.includes(field));
   if (odd !== undefined) return refuse(`${JSON.stringify(odd.slice(0, 40))} does not go with ${action}.`);
   const all = (await store.triggers.list(run.agentId)).filter((row) => wakeOf(row.target) && (row.target as { run_id?: unknown }).run_id === run.runId);
-  const waiting = new Set((await store.triggers.pending()).filter((firing) => firing.status === "due").map((firing) => firing.triggerId));
+  // Its time has come and it is not told yet: it waits here, or its host has it.
+  const waiting = new Set([...(await store.triggers.pending()).filter((firing) => firing.status === "due"), ...(await store.triggers.wakesAtHost(run.runId))].map((firing) => firing.triggerId));
   // Set, or its last time come and not told yet.
-  const live = all.filter((row) => (row.enabled && Date.parse(wakeOf(row.target)!.until) > now) || (waiting.has(row.id) && row.disabled === null));
+  const live = all.filter((row) => (row.enabled && lastOf(wakeOf(row.target)!) > now) || (waiting.has(row.id) && row.disabled === null));
   if (action === "list") return forModel(JSON.stringify({ wakes: live.map(viewOf) }));
   if (action === "remove") {
     const row = live.find(({ id }) => id === args.id);
@@ -88,7 +89,6 @@ export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, u
   // The same call again: its wake, as it stands now.
   const made = all.find((row) => row.id === id);
   if (made) return offReason(made.disabled) === REMOVED_BY_PERSON ? refuse("a person removed this wake.") : answer(live);
-  if (!run.capped) return refuse("this run has no spend cap, so it can't wake itself: every turn it starts alone must have a limit a person set. Tell the person, and end your turn as usual.");
   const reason = typeof args.reason === "string" ? args.reason.trim() : "";
   if (!reason || reason.length > WAKE_REASON_MAX) return refuse(`reason is your note to yourself, 1 to ${WAKE_REASON_MAX} characters.`);
   const given = TIMES.filter((field) => args[field] !== undefined && args[field] !== null);
@@ -98,11 +98,9 @@ export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, u
   if (args.timezone != null && given[0] !== "cron") return refuse("timezone goes with cron.");
   const repeats = pull !== undefined || given[0] === "every_s" || given[0] === "cron";
   if (args.until != null && !repeats) return refuse("until goes with every_s, cron or pull_request.");
-  const latest = now + WAKE_DAYS_MAX * DAY_MS;
-  const until = args.until == null ? latest : instant(args.until);
+  const until = args.until == null ? Infinity : instant(args.until);
   if (until === undefined) return refuse("until is an ISO date-time with an offset.");
   if (until <= now + WAKE_MIN_S * 1000) return refuse(`until is more than ${WAKE_MIN_S} s from now.`);
-  if (until > latest) return refuse(`until is at most ${WAKE_DAYS_MAX} days from now: ${iso(latest)}.`);
   let source: Source;
   let next: number | null = null;
   if (pull) {
@@ -125,11 +123,12 @@ export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, u
     const spoke = (await store.commands(run.runId, 0)).some((row) => row.kind === "steer" && row.createdAt > taken && originOf((row.body as { origin?: unknown } | null)?.origin) === undefined);
     if (!spoke) return refuse("a person took a wake of yours away, so you set none like it until they write to you again. End your turn as usual.");
   }
-  // Its spent wakes past the newest few go: a run that wakes itself each hour leaves no thousand rows.
-  const spent = all.filter((row) => !row.enabled && row.disabled === null && !waiting.has(row.id)).sort((a, b) => b.createdAt - a.createdAt);
-  for (const row of spent.slice(WAKES_SPENT_KEPT)) await store.triggers.remove(row.id, { ifAgent: run.agentId });
+  // Its ended wakes past the newest few go, but those a person ended: a run that wakes itself each hour leaves no
+  // thousand rows.
+  const ended = all.filter((row) => !row.enabled && (row.disabled === null || offReason(row.disabled) === WAKE_RESTS) && !waiting.has(row.id)).sort((a, b) => b.createdAt - a.createdAt);
+  for (const row of ended.slice(WAKES_SPENT_KEPT)) await store.triggers.remove(row.id, { ifAgent: run.agentId });
   try {
-    const row = await store.triggers.create({ id, agentId: run.agentId, name: `wake ${id.slice(4, 16)}`, enabled: true, source, target: wakeTarget(run.runId, { by: "run", reason, until: iso(until) }), nextAt: next, catchupWindowS: 3600 });
+    const row = await store.triggers.create({ id, agentId: run.agentId, name: `wake ${id.slice(4, 16)}`, enabled: true, source, target: wakeTarget(run.runId, { by: "run", reason, ...(until === Infinity ? {} : { until: iso(until) }) }), nextAt: next, catchupWindowS: 3600 });
     return answer([...live, row]);
   } catch (error) {
     if (error instanceof AgentArchived || error instanceof AgentDeleting) return refuse("this agent is archived or being deleted: its runs set no wake.");

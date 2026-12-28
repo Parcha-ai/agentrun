@@ -775,6 +775,7 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.match(out.caps.history, /● Bash\(npm test\)\s*\n\s*⎿\s+PASS 12 tests/);
   assert.match(out.caps.history, /● Update\(\/workspace\/a\.ts\)/, "a file edit is drawn");
   assert.match(out.caps.turn, /❯ hello from the tui/);
+  assert.match(out.caps.turn, /Conversation summarised\./);
   assert.equal(out.caps.turn.match(/❯ hello from the tui/g).length, 1, "the prompt once: never echoed under another uuid");
   assert.equal(out.caps.woken.match(/❯ hello after the pause/g).length, 1, "typed in the pause: once");
   assert.doesNotMatch(out.caps.woken, /Couldn't send|unresponsive/);

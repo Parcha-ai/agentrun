@@ -13,6 +13,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
+import { ClaudeAttachHub } from "../../run-adapters-claude-agent/dist/attach.js";
 import { claudeLaunch, startClaudeShim } from "../lib/claude-shim.mjs";
 
 const [, , bin, dir, stepsJson, optionsJson] = process.argv;
@@ -65,6 +66,11 @@ front.on("upgrade", (req, sock) => {
   sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   const send = (frame) => sock.write(wsFrame(1, Buffer.from(JSON.stringify(frame))));
   send({ history, open: false });
+  // Use the hub for the prompt echo and the harness notice. The recorded history and replies stay with the stand-in.
+  const hub = new ClaudeAttachHub({ history: async () => ({ lines: [], submissionOf: () => undefined }), open: () => false });
+  hub.join({ send: ({ message }) => {
+    if (message && message.subtype !== "background_tasks_changed") send({ message });
+  } }, {});
   pause = () => sock.end(wsFrame(8, Buffer.concat([Buffer.from([1000 >> 8, 1000 & 0xff]), Buffer.from("the run is paused")])));
   const onText = async (text) => {
     const frame = JSON.parse(text);
@@ -78,7 +84,8 @@ front.on("upgrade", (req, sock) => {
     if (event?.type !== "user") return;
     if (JSON.stringify(event.message?.content).includes("refuse")) return send({ ack: frame.ack, error: { message: "agentrun: the run refused this turn (stand-in)" } });
     send({ ack: frame.ack });
-    send({ message: { type: "user", message: event.message, uuid: event.uuid, session_id: "s", parent_tool_use_id: null } });
+    hub.message({ type: "user", message: event.message, uuid: event.uuid, session_id: "s", parent_tool_use_id: null });
+    if (event.message.content === "hello from the tui") hub.said("Conversation summarised.");
     const messages = fresh();
     const stays = JSON.stringify(event.message?.content).includes("cut short");
     if (stays) cut = () => ((cut = undefined), send({ message: { ...messages.at(-1), subtype: "error_during_execution", is_error: true, result: undefined } }));

@@ -7,7 +7,7 @@ import { inspect } from "node:util";
 import { visitRows } from "../rows.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { EntryLike, SideSpend, TimelineEvent, TimelineOptions } from "../timeline/index.js";
-import { CALL_ENDED_WITH_RUN, CALL_INTERRUPTED, CALL_REFUSED, CALL_RESULT_CHARS, CAPS, endedOnTurnEndingTool, endsTurn, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, MODEL_REQUEST_UNSENT, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
+import { CALL_ENDED_WITH_RUN, CALL_INTERRUPTED, CALL_REFUSED, CALL_RESULT_CHARS, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, MODEL_REQUEST_UNSENT, questionAsked, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
@@ -243,19 +243,19 @@ export const isCliRecord = (entries: readonly EntryLike[]): boolean =>
  *  run keeps them: a CLI harness's record read as pi's (piShaped), as its Timeline and its view read it, so the runner's
  *  loop parks a CLI run on exactly the question the view calls waiting, as it does a pi run.
  *  A sub-agent that starts or rests after the question is no step of that turn's. */
-export const turnEndedOnAsk = (entries: readonly EntryLike[]): string | undefined => endedOnTurnEndingTool(isCliRecord(entries) ? piShaped(entries.filter((entry) => entry.kind !== KINDS.child)) : entries);
+export const turnEndedOnAsk = (entries: readonly EntryLike[]): string | undefined => endedOnTurnEndingTool(asShown(entries));
+const asShown = (entries: readonly EntryLike[]): readonly EntryLike[] => (isCliRecord(entries) ? piShaped(entries.filter((entry) => entry.kind !== KINDS.child)) : entries);
 
-/** The question a CLI's open turn already asked, by its call, or undefined: a successful turn-ending call of the program's
- *  last main request, with nothing said by the model or the person after it. The turn's next main request is where the
- *  loop cuts it (TurnCut), also in the claim that takes the turn over. */
+/** The question a run's turn stands at, its other calls through or not (timeline questionAsked), read as turnEndedOnAsk. */
+export const turnStandsAtAsk = (entries: readonly EntryLike[]): ReturnType<typeof questionAsked> => questionAsked(asShown(entries));
+
+/** The question a CLI's open turn already asked, by its call, or undefined: the one it stands at (turnStandsAtAsk), whether
+ *  the calls beside it are through or not, where the record names the request it was asked in. The loop cuts the turn there
+ *  (TurnCut), also in the claim that takes the turn over. */
 export function askedInOpenTurn(entries: readonly EntryLike[]): string | undefined {
-  const starts = entries.filter((entry) => entry.kind === KINDS.callStart).map((entry) => entry.data as { callId: string; tool: string; request?: number });
-  const last = starts.findLast((start) => start.request !== undefined)?.request;
-  if (last === undefined) return undefined;
-  const asks = new Set(starts.filter((start) => start.request === last && endsTurn(start.tool)).map((start) => start.callId));
-  const at = entries.findLastIndex((entry) => entry.kind === KINDS.callEnd && asks.has((entry.data as { callId: string }).callId) && (entry.data as { status?: string }).status === "done");
-  if (at < 0 || entries.slice(at + 1).some((entry) => entry.kind === KINDS.message)) return undefined;
-  return (entries[at]!.data as { callId: string }).callId;
+  const callId = turnStandsAtAsk(entries)?.callId;
+  const asked = entries.some((entry) => entry.kind === KINDS.callStart && (entry.data as { callId: string; request?: number }).callId === callId && (entry.data as { request?: number }).request !== undefined);
+  return asked ? callId : undefined;
 }
 
 /** The round a CLI's open turn stands in, for the claim that takes the turn over: the program's last main request, by its

@@ -158,6 +158,7 @@ test("a computer held with no agent, released by its owner, reads its priced com
   assert.deepEqual([interval.provider, interval.cpus, interval.memoryMb], ["faux-desktop", 2, 4096]);
   assert.equal(interval.endedAt, ended.endedAt, "its delete answered ok");
   assert.ok(interval.bookedMs > 0, `its held time was booked: ${interval.bookedMs} ms`);
+  assert.ok(interval.connectedAt >= interval.startedAt && interval.connectedAt <= interval.endedAt, `it was connected to while it lived: ${JSON.stringify(interval)}`);
 
   // Its cost is known (the workspace usage counts a run unpriced only when its cost is null), and its usage is its booking.
   assert.ok(typeof row.costUsd === "number" && row.costUsd > 0, `its cost holds its computer time: ${row.costUsd}`);
@@ -168,7 +169,7 @@ test("a computer held with no agent, released by its owner, reads its priced com
   assert.deepEqual(lines.map((line) => [line.provider, line.resource, line.unit, line.basis]), [["faux-desktop", "vcpu", "vcpu_second", "estimate"], ["faux-desktop", "memory", "gib_second", "estimate"]], JSON.stringify(lines));
   assert.ok(Math.abs(lines[0].usd - 2 * 0.01 * (interval.bookedMs / 1000)) < 1e-9, `2 vCPUs at $0.01 for the booked seconds: ${JSON.stringify(lines[0])}`);
   assert.ok(Math.abs(lines[1].usd - 4 * 0.001 * (interval.bookedMs / 1000)) < 1e-9, `4 GiB at $0.001 for the booked seconds: ${JSON.stringify(lines[1])}`);
-  assert.deepEqual(usage.computer_intervals.map((one) => [one.provider, one.provider_id, one.cpus, one.memory_mb, one.ended_at !== null, one.booked_seconds > 0]), [["faux-desktop", interval.providerId, 2, 4096, true, true]]);
+  assert.deepEqual(usage.computer_intervals.map((one) => [one.provider, one.provider_id, one.cpus, one.memory_mb, one.ended_at !== null, one.booked_seconds > 0, one.connected_at]), [["faux-desktop", interval.providerId, 2, 4096, true, true, new Date(interval.connectedAt).toISOString()]]);
 
   // GET /usage by meter, the server over the same data: the computer's time on a `compute_time` line of its own, at the
   // run's compute_time lines' sum, and no other meter carrying it. Dollars alone: UsageLine's units have none for it.

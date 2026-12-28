@@ -1873,7 +1873,9 @@ other: the disk's, a refusal, or the sandbox's set-up after the push.
 **A lost sandbox.** A run's sandbox can be lost mid-run: its vendor deleted it (from its own console or API), or no
 longer has it. The tool call in flight when the loss is confirmed fails with code `gone`: `The computer was lost while
 this call ran. The call may have run in part, and it was not run again. The next call gets a new computer. Check what was
-done before you run it again.` Why it was lost is in the runner's log or on the Timeline. The call is
+done before you run it again. Check your files. What lay outside your folder or ran in the background is gone.` A call
+that had nothing sent to the lost sandbox says instead that it did not run. Why it was lost is in the runner's log or on
+the Timeline. The cut call is
 never sent again, to the new sandbox or anywhere, so a command that is not safe to repeat runs at most once. Whatever it
 wrote to the run's folder before the loss stays there. The run's next tool call starts a new
 sandbox under the same claim and runs there, also when the lost one was kept through a park. A start that fails is
@@ -2782,6 +2784,10 @@ on pi, claude-agent, codex, opencode and the ACP harnesses that run on a model k
 program, a backend SDK run and cursor fail as before. Such a run spends only its caller's keys, a completed one too: a
 message that opens a turn without `model_key` is 422 `model_key_required`, nothing written. A run that took the option reads `on_model_key_spent: "wait"`, in
 its start's answer too; absent, it does not wait. `capabilities.features.model_key_spent_wait` says the server takes it.
+While a runner of an earlier build is there, a message that brings a new `model_key` to such a run as it waits, stands
+stopped or has completed is 503 `unavailable`, retryable, as a start that asks to wait is: nothing is written, the key
+is not kept, and the run stays as it is. Stop and cancel check `last_message_id` against the message the run read names as
+`after_message_id`.
 
 **Lowering a cap with a message.** A message to a run that is stopped, or waits on a spent key, may carry
 `max_cost_usd`: a new, lower cap for the whole run, written with the message and in force before the next turn's first
@@ -5457,7 +5463,7 @@ A trigger's target may also be `{kind: "message_run", run_id, input: {content}}`
 each firing sends its input to that run as a message, under the run's own cap. A firing to a run that has already
 ended when it is read is `failed` (`not_continuable`, for a completed run "This run is finished. Start a new run of the agent."): this server's
 own firing doesn't open it again. The run must have a cap (`422` on `target.run_id` otherwise, and a firing to a run
-that has none fails), and a firing never answers a run that waits on its person (a question, an approval, its cap): it
+that has none fails; a run's own wake needs none), and a firing never answers a run that waits on its person (a question, an approval, its cap): it
 is `skipped`, "The run is waiting on a person.", and the run still waits. The firing's key is the message's id in the
 run's store, which takes one message per id; a firing driven again after a restart first looks for it there, so it
 sends the message once. A firing to a run that is working waits for it (tried every
@@ -5474,11 +5480,17 @@ agent the tool `wake`; the run then calls it itself, on every harness:
 ```
 
 While it sleeps, the run reads `completed`, with `wake: {trigger_id, why, at}` beside it, and makes no model call. The
-console shows it as Sleeping, with why and until when, and a person can remove the wake there. Each wake is a turn under
-the run's own spend cap; a run with no cap can set none.
+console shows it as Sleeping, with why and until when, and a person can remove the wake there. Each wake is a turn of
+the run: a spend cap a person set on it holds over all of them, and pauses the run when it is reached. A run with no cap
+can wake itself too.
+
+A wake that came due and opened no turn stands on the run as `wake_missed: {at, reason}`, until the run goes on. `reason`
+is a sentence, or the code the launch hook's host refused it with. One a person removed or turned off is not missed.
 
 **Other wakes.** `at` for a date-time, `every_s` or `cron` for again and again, `pull_request` for a review, a failed
-check, the merge or the close of a pull request. A run has at most 5 wakes, each 60 s to 30 days away.
+check, the merge or the close of a pull request. A wake is 60 s away or more. One that repeats goes on until `until`, when
+the run names it, or until the run or a person removes it. A run has at most 10 wakes at once, since those due together
+are one message of 20,000 characters at most.
 
 **What ends a wake.** Stopping, cancelling, archiving or deleting the run. After a person removes one, the run sets none
 like it until a person writes to it again.
@@ -5488,13 +5500,33 @@ For whoever runs the server:
 - **Turning it on and off.** Turn it on once every server and runner of the store runs this version, and off before you
   go back to an older one. Off, the wakes stay in the store, and what came due meanwhile comes once when it is on again.
 - **Triggers.** A wake is a row of `GET /v2/triggers`. While the switch is on, any `message_run` trigger also opens a
-  completed run again, once per firing. It never opens a run a person stopped: that firing is `skipped`.
+  completed run again, once per firing. It never opens a run a person stopped: that firing is `skipped`. With a launch
+  hook, only a run's own wake opens a completed run: any other trigger's message to it fails, as with the switch off.
 - **Pull requests** need a GitHub App connected here and a run in no workspace. A run can name any repository the App is
   installed on; it hears names and links only. An App connected before the switch was on needs Checks: read and the
   events "Pull request review" and "Check run" added on GitHub. The run hears nothing of a new conflict, of all checks
   having passed, or of a check of a fork's, so it sets a time too when it waits for one of them.
 - **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
   untrusted, so they never pass for a person's words.
+
+#### A computer that dials in outlives its runner's stop: `AGENTRUN_DIAL_HANDOVER=1`
+
+Off by default, and for runners in processes of their own (`agentrun-serve runner`). Some providers' computers can't be
+reached from outside: they dial this server, which passes their connection to the one runner that made them. When that
+runner stops (a deploy, a restart), such a computer is ended and its run goes on on a new one, with its own folder but
+without the programs and files that were only on the old one.
+
+With the switch on, the runner that stops lets the computer go instead, and the run's next runner takes it over: the same
+computer, with what runs on it. The computer dials the same address with the same token; the server only changes which
+runner that token is for, in one step with the run's own record, so two runners never hold one computer.
+
+- **When it is not taken over.** If no runner takes the run within 2 minutes, any runner ends the computer. If the
+  computer doesn't dial back in time, or was started again meanwhile, the next runner ends it and the run goes on on a new
+  one, and the agent is told so.
+- **What it doesn't cover.** A runner that is killed or crashes hands nothing over, and a command that was running when
+  the runner stopped is cut as before; a program the agent started in the background goes on.
+- **Turning it on and off.** Set it on every runner once all of them and every server run this version. A runner without
+  it, or of an earlier version, never uses a computer that was let go for it: the run gets a new one.
 
 #### Conversations: one run per sender thread
 
@@ -6815,6 +6847,30 @@ opened that names no person (no `AgentRun-Caller`). A key made in the console, a
 token sent with `AgentRun-Caller` is refused with 403 `forbidden` at `trigger_firing`, and nothing is written. (A host's
 RunCreate with `trigger_firing` may still name the person it starts the run for.) A firing handed as `kind: "message"`
 starts no run: RunCreate given it is 422 `not_due`.
+
+A run's own wake (`AGENTRUN_RUN_WAKES=1`) is handed the same way, with `made_by_run: true`, which the server writes from
+its own row and no request can set. All of a run's wakes that are due are one message, under the first one's firing. A
+`firing_id` stands for one message for good: until it is delivered, the host is asked about it again with the same body,
+less a wake a person removed or whose own time is over, and a wake that comes due since goes with the next one. A host
+that delivers what it was first handed tells of such a wake too. The host may answer about the wake itself, read before the status:
+
+- 2xx: taken. Not delivered 10 minutes later, the same `firing_id` is handed again. With `"open": true`, the host's turn
+  for it is still open, and it is asked again after `retry_after_s`.
+- 2xx with `"maybe_missed": true`: the run heard it, or nobody can say. The firing is `skipped` in those words.
+- `{"code": "...", "wake": "keep", "retry_after_s": 900}`: not taken now. The same firing is handed again after that time,
+  no try and no failure counted.
+- `"wake": "unrun"`: the turn the host made for it is over and never ran. That `firing_id` is refused from then on (422
+  `not_due`), and the wake is fired again under a new one, `retry_after_s` later, 10 seconds when none is named.
+- `"wake": "rest"` or `"wake": "end"`: no more tries. The triggers this message tells of are off and show the `code`; no
+  failure is counted. A wake that came due since is handed next.
+
+`retry_after_s` counts as 10 seconds at least and an hour at most, 5 minutes when `keep` or `open` names none. A wake can
+be delivered all this time, also while the host is asked again. Whatever the host says, it is dropped seven days after it
+came due, or a day after its own last time when that is sooner. An answer without any of these is read as for any
+trigger's message, and they mean nothing in the answer to any other trigger's firing. A new `firing_id` names the newest
+three before it in `earlier_firing_ids`, oldest first. A wake never lands in a turn under way: its delivery is refused
+with 409 `not_continuable`, `details.reason` `run_working`, no failure is counted, and it is fired again under a new
+`firing_id` once that turn is over.
 
 A conversation's events reach the host in order: its next event is handed only once the one before it was answered,
 2xx or final. While an earlier event waits on its retry (the host answered 429 or 5xx), the next one waits behind it,
@@ -8838,7 +8894,9 @@ were reached. Nothing is priced here, and nothing is rounded to a billing increm
   `kind`, what it was made with (`gpu` with its `type` and `count`, `cpus`, `memory_mb`, `disk_gb`: the provider's own
   figures where its answer gave them, as Daytona's, E2B's and Fly's do, else what its create asked for; null where neither
   says, and none is guessed), how much of its time a claim held and booked (`booked_seconds`), when the create answered
-  (`started_at`), and when the provider's delete of it answered ok (`ended_at`). `ended_at` is written only on that ok:
+  (`started_at`), when this server's connection to it first stood (`connected_at`, `runusage/14`: null while none has,
+  so no call could reach it; never moved by a reconnection; absent on a computer made by an earlier build, which did
+  not keep it), and when the provider's delete of it answered ok (`ended_at`). `ended_at` is written only on that ok:
   null means no delete was proven (the computer may still be running, or its delete failed or never answered), never a
   guessed end. `kept` is true once the run's park kept the computer past its claim, for the person's answer. A computer
   is ended wherever this server deletes it: the claim's release, a later claim letting an earlier one's go, the run's

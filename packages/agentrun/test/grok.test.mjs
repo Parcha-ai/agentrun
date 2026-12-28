@@ -9,6 +9,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, 
 import { connect } from "node:net";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { WebSocket } from "ws";
 import { GROK_PROGRAMS, GROK_VERSION, pinnedGrok, requirementsAllow } from "../lib/grok.mjs";
 import { NEW_RUN, NO_SHELL, startGrokLeader, TEXT_ONLY } from "../lib/grok-leader.mjs";
 import { RUN_PAUSED } from "../lib/pane.mjs";
@@ -397,4 +398,21 @@ test("a run whose session closes before its end is written is read until it is: 
   const { seen, base } = await standIn(t, "grok");
   const { dir, env, saw } = setUp("stay");
   await saysRefusedAtClose({ seen, up: saw, start: () => cli(env, ["grok", "--agent", "grok", "--base-url", base], { cwd: dir }) });
+});
+
+test("a close that refuses the terminal (4403) is said by its reason alone, never with the command to attach again, exit 1", { timeout: 60_000 }, async (t) => {
+  const { seen, base } = await standIn(t, "grok");
+  const { dir, env, saw } = setUp("stay");
+  const running = cli(env, ["grok", "--agent", "grok", "--base-url", base], { cwd: dir });
+  await until(() => seen.reads > 0 && saw(), "the first read, and Grok on its run");
+  // The stand-in's one close (seen.end) is a run's end: here it sends a refusal instead.
+  const { close } = WebSocket.prototype;
+  t.mock.method(WebSocket.prototype, "close", function () {
+    close.call(this, 4403, "this terminal may not attach");
+  });
+  seen.end(0);
+  const out = await running;
+  assert.equal(out.code, 1, out.err);
+  assert.ok(out.err.endsWith("agentrun grok: this terminal may not attach\n"), out.err);
+  assert.doesNotMatch(out.err, /To attach again/);
 });

@@ -14,7 +14,7 @@ import { FiringMoved, StoreConstraint, StoreLaunchMissing } from "../dist/store/
 import { BEHIND_OPENER, conversationState, firingKey, Triggers } from "../dist/triggers.js";
 import { stranger } from "./fixtures/stranger.mjs";
 import { storeOn } from "./store-helpers.mjs";
-import { fakeClock, onlyLooks } from "./trigger-support.mjs";
+import { armed as armedBy, fakeClock, onlyLooks } from "./trigger-support.mjs";
 
 /** A promise and its settle functions, for a dependency the test holds open. */
 function held() {
@@ -103,8 +103,8 @@ const run9 = (store) => store.runs.create({ id: "run-9", agentId: "a", revisionI
 async function until(check, what) {
   for (const end = Date.now() + 10_000; !(await check()); await sleep(10)) assert.ok(Date.now() < end, `waited for ${what}`);
 }
-/** Until the engine's one timer is armed for `at` or sooner (its last turn done), so a move of the clock to `at` fires it. */
-const armed = (clock, at) => until(() => clock.timer !== null && clock.timer.at <= Date.parse(at), `the timer armed by ${at}`);
+/** trigger-support's armed, for a time as the API writes it. */
+const armed = (clock, at) => armedBy(clock, Date.parse(at));
 
 test("a firing whose store write fails after a full server's 429 is not stranded: once the store answers again, it is driven again and starts its run", async (t) => {
   const starts = [];

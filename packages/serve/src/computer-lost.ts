@@ -18,6 +18,8 @@ const LOST_END = `${COMPUTER_UNAVAILABLE_CODE}: the run's sandbox was lost `;
 /** What is told of a call that had begun and has no answer: what it did is not known, so never that it may be tried again. */
 const MAY_HAVE_RUN = "The call may have run in part, and it was not run again.";
 const CHECK_FIRST = "Check what was done before you run it again.";
+/** What a new computer lacks, for every kind of folder: said without a promise that the folder itself is whole. */
+const NEW_ONE = "Check your files. What lay outside your folder or ran in the background is gone.";
 /** What follows a loss on a desktop: this claim starts no new one, which would have none of its windows or logins. */
 const NO_NEW_ONE = "Its windows and logins are gone with it, and no new one starts in this run.";
 
@@ -25,10 +27,12 @@ const NO_NEW_ONE = "Its windows and logins are gone with it, and no new one star
  *  was lost is the log's or the Timeline's. Its code is gone, never not_found, so no caller reads it as a file or a program
  *  that is not there (a shell's fallback from bash to sh would send the command again, to the new sandbox). */
 export const lostInCallWords = (replaced: boolean): string =>
-  `The computer was lost while this call ran. ${MAY_HAVE_RUN} ${replaced ? "The next call gets a new computer." : NO_NEW_ONE} ${CHECK_FIRST}`;
+  `The computer was lost while this call ran. ${MAY_HAVE_RUN} ${replaced ? "The next call gets a new computer." : NO_NEW_ONE} ${CHECK_FIRST}${replaced ? ` ${NEW_ONE}` : ""}`;
 
-/** The answer of a call that was never sent, because the connection to the computer was dead and it was then lost. */
-export const lostBeforeCallWords = (why: string): string => `The computer was lost before this call ran. It did not run. Why: ${why}`;
+/** The answer of a tool call that had nothing sent to the computer before its connection died and it was then lost. One
+ *  that had something sent answers lostInCallWords. */
+export const lostBeforeCallWords = (why: string, replaced: boolean): string =>
+  `The computer was lost before this call ran. It did not run. ${replaced ? `${NEW_ONE} ` : ""}Why: ${why}`;
 
 /** The answer of a call for which a new computer in place of the lost one could not be started. */
 export const noneInPlaceWords = (why: string): string => `The computer was lost, and a new one could not be started. This call did not run. Why: ${why}`;

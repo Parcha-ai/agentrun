@@ -16,7 +16,7 @@ import { utcOf } from "../stats.js";
 import { ID } from "../validate.js";
 import type { RunCut } from "../run-cut.js";
 import { workingSpend } from "../working-spend.js";
-import { nextWakes } from "../run-wake-view.js";
+import { runWakesOf } from "../run-wake-view.js";
 
 /** GET /runs' `source`, once: a source's name (claude-code, codex, ...) keeps the runs imported from it, `live` the runs not imported. */
 function sourceParam(url: URL): string | undefined {
@@ -227,11 +227,11 @@ export function runListRoutes({
     return { runs: [], working, next_cursor: nextCursor(offset + limit, offset + limit + (more ? 1 : 0)) };
   }
 
-  /** `page` with each run's next wake (run-wake-view.ts), read once for them all. */
+  /** `page` with each run's next wake and missed one (run-wake-view.ts), read once for them all. */
   async function withWakes<P extends { runs: Record<string, unknown>[] }>(page: P): Promise<P> {
     if (!wakes) return page;
-    const next = await nextWakes(store, page.runs, runCut);
-    return next.size === 0 ? page : { ...page, runs: page.runs.map((run) => (next.has(String(run.run_id)) ? { ...run, wake: next.get(String(run.run_id)) } : run)) };
+    const next = await runWakesOf(store, page.runs, runCut);
+    return next.size === 0 ? page : { ...page, runs: page.runs.map((run) => ({ ...run, ...next.get(String(run.run_id)) })) };
   }
 
   async function listRuns(req: IncomingMessage, res: ServerResponse, url: URL, id: string) {

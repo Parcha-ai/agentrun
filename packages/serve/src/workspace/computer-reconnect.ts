@@ -71,6 +71,23 @@ export type Line = {
   reconnect(signal: AbortSignal): Promise<Tried>;
 };
 
+/** One try to reach a computer its last runner handed over (dial-handover.ts): back only when the provider still has it as
+ *  this server's and it has not started again since that runner let it go, `awayMs` ago. The connection made for the
+ *  asking is closed again. */
+export async function dialedBack(provider: ComputerProvider, ref: ComputerRef, awayMs: () => number, signal: AbortSignal): Promise<Tried> {
+  const connected = await provider.connect(ref);
+  if (!connected.ok) return triedOf(connected.error);
+  try {
+    const { hello, client } = connected.value;
+    const restarted = await startedSince(client, hello.os === "android" ? "/system/bin/sh" : "/bin/sh", awayMs(), signal);
+    if (!restarted.ok) return { is: "again", error: restarted.error };
+    if (restarted.value === undefined) return { is: "again", error: { code: "timeout", message: "the computer does not say whether it started again" } };
+    return restarted.value ? { is: "lost", error: { code: "stale", message: "the computer started again since its last runner let it go" } } : { is: "back" };
+  } finally {
+    await connected.value.close().catch(() => undefined);
+  }
+}
+
 /** The codes a client gives a call itself, when no answer came. */
 const UNHEARD: ReadonlySet<string> = new Set(["gone", "timeout", "aborted", "limit"]);
 

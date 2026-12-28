@@ -10,6 +10,8 @@ export const RAN_UNKNOWN = "It had started before the deny, and whether it took 
 export const CHILD_ASKS_NOBODY = "Not asked: a sub-agent cannot ask the person. Put the question in your answer: the agent that started you can ask it.";
 /** What the model reads of a call that only reads, cut by its runner's stop (a deploy): the next runner never runs it again. */
 export const CUT_BY_STOP = "This call was interrupted because the server stopped. It has no result. Call it again if you still need it.";
+/** The same of a tool that calls others (a script, tools_call, a learned workflow): one of those may have taken effect. */
+export const CALLS_CUT_BY_STOP = "This was interrupted because the server stopped. It has no result. A call it had started may have taken effect: check before you run it again.";
 /** A call that waited for approval when its run was stopped: withdrawn, never sent (its row's words, and its end's). */
 export const STOPPED_WHILE_WAITING = "Not run: the run was stopped while it waited";
 /** A call that waited when its run ended (completed or failed) without anyone stopping it: never sent. */

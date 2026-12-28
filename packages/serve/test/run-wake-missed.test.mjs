@@ -1,0 +1,96 @@
+// Which wake a completed run says as missed (run-wake-view.ts), over a stand-in store: what came first, a message or the
+// wake's end, is a matter of moments. run-wake-hosted.test.mjs reads the field from a server.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { runWakesOf } from "../dist/run-wake-view.js";
+import { OFF_BY_PERSON, REMOVED_BY_PERSON, WAKE_ARCHIVED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_RESTS, wakeTarget, wakeToldWith } from "../dist/run-wakes.js";
+import { WAKE_UNDELIVERED } from "../dist/run-wakes-host.js";
+
+const HOUR = 3_600_000, DAY = 24 * HOUR;
+const now = Date.now();
+const DUE = now - 10 * DAY;
+const iso = (ms) => new Date(ms).toISOString();
+const run = (more = {}) => ({ run_id: "run-1", agent_id: "a", status: "completed", ...more });
+const wake = (id, firings, { disabled = null, enabled = false, updatedAt = firings[0]?.[1], until = now + DAY } = {}) => ({
+  row: { id, agentId: "a", enabled, nextAt: enabled ? now + HOUR : null, disabled, updatedAt, target: wakeTarget("run-1", { by: "run", reason: "See.", until: iso(until) }) },
+  firings: firings.map(([status, nominalAt, reason = null, error = null], n) => ({ triggerId: id, key: `${id}-${n}`, status, nominalAt, at: nominalAt, reason, error })),
+});
+/** `wake_missed` of the run whose wakes are `wakes` and whose messages came at `messages`. */
+async function missed(wakes, messages = [], given = run(), values = [], read = []) {
+  const store = {
+    triggers: {
+      list: async () => wakes.map((one) => one.row),
+      pending: async () => wakes.flatMap((one) => one.firings).filter((one) => one.status === "due"),
+      wakesAtHost: async () => [],
+      firings: async (id) => (read.push(id), wakes.find((one) => one.row.id === id).firings),
+    },
+    commands: async () => messages.map((one, id) => ({ id, body: { message_id: `m-${id}` }, refused: null, createdAt: one, ...(typeof one === "object" ? one : {}) })),
+  };
+  return (await runWakesOf(store, [given], async () => ({ values }))).get("run-1")?.wake_missed;
+}
+const rests = (at, detail) => ({ disabled: { at: iso(at), reason: WAKE_RESTS, detail } });
+const NO = "not_ready";
+
+test("a message before a wake's end leaves it missed, one after it does not", async () => {
+  const late = DUE + 7 * DAY; // A host keeps a wake for seven days.
+  for (const [what, one, end] of [
+    ["put to rest two days after it was due", wake("w", [["skipped", DUE, NO]], rests(DUE + 2 * DAY, NO)), DUE + 2 * DAY],
+    ["given up at its bound", wake("w", [["skipped", DUE, WAKE_KEPT_TOO_LONG]]), late],
+    ["failed", wake("w", [["failed", DUE, null, { code: "unavailable", message: "The host did not answer." }]]), DUE],
+  ]) {
+    const reason = one.firings[0].reason ?? "The host did not answer.";
+    assert.deepEqual(await missed([one]), { at: iso(DUE), reason }, what);
+    assert.deepEqual(await missed([one], [end - 1]), { at: iso(DUE), reason }, `${what}, a message just before`);
+    assert.equal(await missed([one], [end + 1]), undefined, `${what}, a message just after`);
+    assert.deepEqual(await missed([one], [{ createdAt: end + 1, refused: "stopped" }]), { at: iso(DUE), reason }, `${what}, a refused message after`);
+  }
+});
+
+test("the newest wake whose time came speaks for the run", async () => {
+  const refused = wake("w", [["skipped", DUE, NO]], rests(DUE, NO));
+  assert.deepEqual(await missed([refused, wake("x", [["skipped", DUE + HOUR, "later_code"]], rests(DUE + HOUR, "later_code"))]), { at: iso(DUE + HOUR), reason: "later_code" });
+  assert.equal(await missed([refused, wake("x", [["due", DUE + HOUR]])]), undefined, "one that is due may still wake it");
+  assert.equal(await missed([refused, wake("x", [["sent", DUE + HOUR]])]), undefined, "one its host has, too");
+  assert.equal(await missed([refused, wake("x", [["sent", DUE + HOUR]])], [DUE + HOUR + 1]), undefined, "one that was told");
+});
+
+test("what ended for another reason than its own is passed over", async () => {
+  const refused = wake("w", [["skipped", DUE, NO]], rests(DUE, NO));
+  for (const [what, one] of [
+    ["removed", wake("x", [["skipped", DUE + HOUR, NO]], { disabled: { reason: REMOVED_BY_PERSON } })],
+    ["turned off", wake("x", [["skipped", DUE + HOUR, NO]], { disabled: { reason: OFF_BY_PERSON } })],
+    ["archived", wake("x", [["skipped", DUE + HOUR, NO]], rests(DUE + HOUR, WAKE_ARCHIVED))],
+    ["told with another", wake("x", [["skipped", DUE + HOUR, wakeToldWith("fir_1")]])],
+    ["fired again under a new key", wake("x", [["skipped", DUE + HOUR, WAKE_UNDELIVERED]])],
+    ["no news any more", wake("x", [["skipped", DUE + HOUR, WAKE_MOVED]])],
+  ]) {
+    assert.equal(await missed([one]), undefined, what);
+    assert.deepEqual(await missed([refused, one]), { at: iso(DUE), reason: NO }, `${what}: the one before it still speaks`);
+  }
+});
+
+test("only a completed run that is not archived says it, and its reason is cut of secrets", async () => {
+  const refused = wake("w", [["skipped", DUE, "It said made-up-held-value-0123456789."]]);
+  for (const given of [run({ status: "working" }), run({ status: "failed" }), run({ archived_at: iso(now) })]) assert.equal(await missed([refused], [], given), undefined, JSON.stringify(given));
+  const { reason } = await missed([refused], [], run(), ["made-up-held-value-0123456789"]);
+  assert.ok(!reason.includes("made-up-held-value"), reason);
+});
+
+/** Forty wakes put to rest an hour after another, as the store may list them: in no order of their ends. */
+const rested = () => Array.from({ length: 40 }, (_, n) => (n * 7) % 40).map((n) => wake(`r${n}`, [["skipped", DUE + n * HOUR, `code_${n}`]], rests(DUE + n * HOUR, `code_${n}`)));
+
+test("a run with many wakes put to rest has the firings of the newest five read, no more", async () => {
+  const read = [];
+  await missed(rested(), [], run(), [], read);
+  assert.deepEqual(read.sort(), ["r35", "r36", "r37", "r38", "r39"]);
+});
+
+test("among many ended wakes the newest missed one is still the one said, whether put to rest, spent, or still to come again", async () => {
+  assert.deepEqual(await missed(rested()), { at: iso(DUE + 39 * HOUR), reason: "code_39" });
+  const spent = wake("s", [["skipped", DUE + 50 * HOUR, "not_heard"]]);
+  assert.deepEqual(await missed([spent, ...rested()]), { at: iso(DUE + 50 * HOUR), reason: "not_heard" });
+  const again = wake("e", [["skipped", DUE + 60 * HOUR, "not_today"]], { enabled: true, updatedAt: DUE - DAY });
+  assert.deepEqual(await missed([...rested(), spent, again]), { at: iso(DUE + 60 * HOUR), reason: "not_today" });
+  const late = wake("d", [["skipped", DUE + 50 * HOUR, "not_heard"], ["due", DUE + 70 * HOUR]], { updatedAt: DUE - DAY });
+  assert.equal(await missed([...rested(), late]), undefined, "one that is due may still wake it");
+});
