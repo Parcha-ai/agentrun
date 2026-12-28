@@ -180,7 +180,7 @@ function record(ask: ResultGuardAsk, deps: ResultGuardDeps, result: ResultGuardO
       action: deps.mode !== "gate" && result.action === "withhold" ? "would_withhold" : result.action,
       latency_ms: Date.now() - started,
       ...(noAnswer && { no_answer: noAnswer }),
-      ...(ask.callId && /^[\w.:-]{1,128}$/.test(ask.callId) && { call: ask.callId }),
+      ...(ask.callId && /^[\w.:|/-]{1,200}$/.test(ask.callId) && { call: ask.callId }),
     }));
   } catch { /* A failed log cannot change delivery. */ }
 }

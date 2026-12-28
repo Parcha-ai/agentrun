@@ -395,5 +395,6 @@ test("the line ends with the call it answers, and an id of another shape is left
   const lines = await Promise.all(["call_a", "call_b"].map(async callId => (await lineOf({ ...ask, callId }, { check: allow })).line.trimEnd()));
   assert.match(lines[0], / latency_ms=\d+ call=call_a$/);
   assert.match(lines[1], / latency_ms=\d+ call=call_b$/);
-  for (const callId of ["a b", "x".repeat(129), 'a" b=c']) assert.doesNotMatch((await lineOf({ ...ask, callId }, { check: allow })).line, / call=/);
+  for (const callId of ["call_a/step-1", "call_a|fc_a", "call_a|fc_a/s1"]) assert.ok((await lineOf({ ...ask, callId }, { check: allow })).line.trimEnd().endsWith(` call=${callId}`), callId);
+  for (const callId of ["a b", "x".repeat(201), 'a" b=c']) assert.doesNotMatch((await lineOf({ ...ask, callId }, { check: allow })).line, / call=/);
 });
