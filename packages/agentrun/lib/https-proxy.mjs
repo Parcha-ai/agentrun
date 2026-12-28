@@ -11,20 +11,25 @@ const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
 /** What throughProxy has in force: Node's agent that opens a tunnel through the proxy, and the hosts reached directly. */
 let inForce;
 
-/** The proxy `env` names for https servers: an address without a scheme is one over http. Undefined for none, and for one
- *  Node can't use: no client for it (SOCKS), or a login it can't decode, which it would throw on. */
+/** Whether `url` is an address whose login Node can decode. */
+function readable(url) {
+  if (!URL.canParse(url)) return false;
+  const { username, password } = new URL(url);
+  try {
+    return decodeURIComponent(username), decodeURIComponent(password), true;
+  } catch {
+    return false;
+  }
+}
+
+/** The proxy `env` names for https servers: an address without a scheme is one over http, and a "%" in its login that
+ *  starts no escape is a "%", as curl reads it. Undefined for none, and for one Node has no client for (SOCKS). */
 function proxyOf(env) {
   const named = env.https_proxy || env.HTTPS_PROXY;
   if (!named) return undefined;
   const url = /^[a-z][a-z\d+.-]*:\/\//i.test(named) ? named : `http://${named}`;
-  if (!/^https?:/i.test(url) || !URL.canParse(url)) return undefined;
-  const { username, password } = new URL(url);
-  try {
-    decodeURIComponent(`${username}:${password}`);
-  } catch {
-    return undefined;
-  }
-  return url;
+  if (!/^https?:/i.test(url)) return undefined;
+  return [url, url.replace(/%(?![\da-f]{2})/gi, "%25"), url.replaceAll("%", "%25")].find(readable);
 }
 
 /** Sends this process's requests and connections to https servers (fetch, WebSocket and tlsTo) through the proxy `env`

@@ -76,6 +76,16 @@ test("requests, a terminal's connection and a WebSocket to an https server go th
   assert.equal((await probe(far(), "/v2", "k")).status, 0, "and none of it once the command is done");
 });
 
+test("a % in the proxy's login that starts no escape is a %, and never ends the command", async () => {
+  for (const [login, read] of [["me:p%ZZ%40", "me:p%ZZ@"], ["me:50%", "me:50%"], ["%ff:pw", "%ff:pw"]]) {
+    const asked = await behind({ HTTPS_PROXY: `http://${login}@127.0.0.1:${portOf(proxy)}` }, async () => {
+      assert.equal((await fetch(`${far()}/runs`)).status, 200);
+      assert.equal((await probe(far(), "/v2/runs/r1/attach/claude", "k")).status, 101);
+    });
+    assert.deepEqual(asked, Array(2).fill(`CONNECT ${far().host} Basic ${Buffer.from(read).toString("base64")}`));
+  }
+});
+
 test("NO_PROXY, this machine and a plain http server are reached directly, HTTP_PROXY set or not", async () => {
   const address = `http://127.0.0.1:${portOf(proxy)}`;
   process.env.HTTP_PROXY = address;
@@ -95,11 +105,10 @@ test("NO_PROXY, this machine and a plain http server are reached directly, HTTP_
   }
 });
 
-test("a proxy's address may leave out http://; none is used for NO_PROXY=*, a SOCKS address or a login that does not decode", async () => {
+test("a proxy's address may leave out http://; none is used for NO_PROXY=* or a SOCKS address", async () => {
   const bare = `127.0.0.1:${portOf(proxy)}`;
   assert.deepEqual(await behind({ https_proxy: bare }, async () => assert.equal((await fetch(far())).status, 200)), [`CONNECT ${far().host}`]);
-  const broken = ["me:%zz", "%ff:pw"].map((login) => ({ https_proxy: `http://${login}@${bare}` })); // no escape, and one that is not UTF-8
-  for (const env of [{ https_proxy: bare, no_proxy: "*" }, { https_proxy: `socks5://${bare}` }, ...broken, {}]) assert.deepEqual(await behind(env, async () => assert.equal(proxied(far()), false)), []);
+  for (const env of [{ https_proxy: bare, no_proxy: "*" }, { https_proxy: `socks5://${bare}` }, {}]) assert.deepEqual(await behind(env, async () => assert.equal(proxied(far()), false)), []);
 });
 
 test("a proxy that refuses, is gone or never answers is no connection, and a terminal that leaves waits for none", async () => {
