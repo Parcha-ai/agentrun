@@ -61,14 +61,24 @@ const isDigit = (code: number) => code >= 48 && code <= 57;
 
 // ---- Reading.
 
+/** A terminal's colour code (`ESC[1;32m`, and the `ESC[K` grep writes after its own) at a text's end, its ESC as it is or
+ *  as JSON writes it. COLOUR_MAX: the longest read. */
+const COLOUR_CODE = /(?:\u001b|\\u001[bB])\[[\d;]{0,40}[mK]$/;
+const COLOUR_MAX = 48;
+
 /** Whether a word can start at `at`: at the text's start, after a character not of `cls`, or after a JSON escape, which
- *  ends in a letter or digit that is not the text's (`\n`, `\t`, `\u001f`). An escaped character of `cls` (`\u0061`) is that
- *  character. Any number of backslashes counts: JSON inside a JSON string writes a line break with two of them. */
+ *  ends in a letter or digit that is not the text's (`\n`, `\t`, `\u001f`), or after a terminal's colour code, whose last
+ *  letter is not either. An escaped character of `cls` (`\u0061`) is that character. Any number of backslashes counts:
+ *  JSON inside a JSON string writes a line break with two of them. */
 function wordStart(text: string, at: number, cls: Class): boolean {
   scanned.chars += 1;
   if (at === 0 || !cls(text.charCodeAt(at - 1))) return true;
   scanned.chars += 6;
   if (text[at - 2] === "\\") return "nrtbf".includes(text[at - 1]!);
+  if (/[[;\d][mK]$/.test(text.slice(Math.max(0, at - 2), at))) {
+    scanned.chars += COLOUR_MAX;
+    if (COLOUR_CODE.test(text.slice(Math.max(0, at - COLOUR_MAX), at))) return true;
+  }
   const escaped = /^\\u([0-9a-f]{4})$/i.exec(text.slice(Math.max(0, at - 6), at));
   return escaped !== null && !cls(Number.parseInt(escaped[1]!, 16));
 }
@@ -440,10 +450,11 @@ const PRIVATE_KEY: Pick<Shape, "scan"> = {
   },
 };
 
-/** Where the private key block whose "-----BEGIN" stands at `at` ends, past its END line, or -1: no key's header there,
- *  or no END line in reach, as PRIVATE_KEY reads it whole. key-refusal.ts reads it so that no piece of an answer ends
- *  inside a block. Whether any "-----" stands within KEY_BODY_MAX of the header is read back from there first (the
- *  header's own closing dashes stop that read), so a header with none after it reads no further. */
+/** Where the private key block whose "-----BEGIN" stands at `at` ends, as PRIVATE_KEY cuts it: past its END line, or, with
+ *  none in reach, past its body's lines, or its header alone; -1 with no key's header there. key-refusal.ts reads it so
+ *  that no piece of an answer ends inside a block. Whether any "-----" stands within KEY_BODY_MAX of the header is read
+ *  back from there first (the header's own closing dashes stop that read), so a header with none after it reads its
+ *  body's lines alone. */
 export function privateKeyEnd(text: string, at: number): number {
   if (!text.startsWith("-----BEGIN", at)) return -1;
   const header = armorEnd(text, at, 10);
@@ -451,7 +462,8 @@ export function privateKeyEnd(text: string, at: number): number {
   const reach = Math.min(text.length, header + KEY_BODY_MAX);
   const last = text.lastIndexOf("-----", reach);
   scanned.chars += reach - Math.max(last, header - 5);
-  return last < header ? -1 : keyEndLine(text, header);
+  const whole = last < header ? -1 : keyEndLine(text, header);
+  return whole >= 0 ? whole : Math.max(header, keyBodyLines(text, header));
 }
 
 /** A JWT: three base64url parts, the first two JSON objects ("eyJ"), each 8 characters or more after it. It starts at

@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
@@ -31,7 +32,7 @@ const sse = (items) =>
   ].map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join('');
 
 /** One turn whose model gives `answers` in turn: the words and the rows' opens in the one order they came. */
-async function turn(answers, env = {}, stopped = false) {
+async function turn(answers, env = {}, stopped = false, rows = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-script-words-'));
   const seen = [];
   const logs = [];
@@ -56,14 +57,29 @@ async function turn(answers, env = {}, stopped = false) {
       models: { beforeRequest: async () => {}, afterRequest: async () => {} },
       signal: stop.signal,
       onEvent: (e) => void (e.type === 'text' && text(e.delta)),
-      ownCalls: { opened: async (id) => void seen.push(`row ${id}`), nestedIn: () => {}, ended: async (id) => void seen.push(`ended ${id}`) },
+      ownCalls: {
+        opened: async (id) => {
+          seen.push(`row ${id}`);
+          if (rows.slow) await delay(1500);
+        },
+        nestedIn: () => {},
+        ended: async (id) => {
+          if (rows.reject) throw new Error('end write failed');
+          if (rows.stop) {
+            setTimeout(() => stop.abort(new Error('stopped')), 200);
+            return new Promise(() => {});
+          }
+          seen.push(`ended ${id}`);
+        },
+      },
     }
   );
   await session.send('Run it.');
   const end = await session.turnEnd().catch((error) => ({ status: `stopped: ${error.message}` }));
+  const endedAtTurnEnd = seen.filter((x) => typeof x === 'string' && x.startsWith('ended '));
   await session.close();
   assert.equal(asked, answers.length, 'setup: the model was asked once for each answer');
-  return { end, logs, seen: seen.map((x) => (typeof x === 'object' ? x.text : x)).filter((x) => !x.startsWith('ended ')), ended: seen.filter((x) => typeof x === 'string' && x.startsWith('ended ')) };
+  return { end, logs, endedAtTurnEnd, seen: seen.map((x) => (typeof x === 'object' ? x.text : x)).filter((x) => !x.startsWith('ended ')), ended: seen.filter((x) => typeof x === 'string' && x.startsWith('ended ')) };
 }
 
 // Late: past the model's next answers too, so a later script is there while the words before the first are still to come.
@@ -116,3 +132,22 @@ for (const late of [0, 1500])
     assert.deepEqual(seen.slice(-2), ['row a', 'It ran.']);
     assert.ok(seen[0].endsWith('Let me run it.'), JSON.stringify(seen));
   });
+
+const scriptThenWords = [[exec('a')], [say('m', 'It ran.')]];
+
+test('a script whose row opens slowly has ended once by turn end', async () => {
+  const { end, endedAtTurnEnd } = await turn(scriptThenWords, {}, false, { slow: true });
+  assert.equal(end.status, 'completed');
+  assert.deepEqual(endedAtTurnEnd, ['ended a']);
+});
+
+test('a rejected script end is logged and the turn completes', async () => {
+  const { end, logs } = await turn(scriptThenWords, {}, false, { slow: true, reject: true });
+  assert.equal(end.status, 'completed');
+  assert.ok(logs.includes("codex: an exec's end was not written"));
+});
+
+test('a stop releases a turn waiting for a script end', { timeout: 5000 }, async () => {
+  const { end } = await turn(scriptThenWords, {}, false, { stop: true });
+  assert.notEqual(end.status, 'completed');
+});
