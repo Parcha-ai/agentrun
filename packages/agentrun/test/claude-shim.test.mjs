@@ -1356,3 +1356,37 @@ test("a message with a picture where the run takes words alone: refused in words
   assert.match(refused.body, /your message was not sent: a picture can't go in now\. Send the words alone/);
   assert.deepEqual(run.posts, []);
 });
+
+test("/compact, /mcp and /agents at a question are refused without sending, and the answer typed next goes in once", async (t) => {
+  const { run, type, dialed } = await sessionLost(t, ASKS);
+  run.leave();
+  await dialed();
+  for (const [i, words] of ["/compact", "/compact keep the plan", "/mcp", "/agents"].entries()) {
+    const refused = await type(`typed-${i + 1}`, words);
+    assert.notEqual(refused.status, 200);
+    assert.match(refused.body, /does nothing here\. Nothing was sent/);
+  }
+  assert.deepEqual(run.posts, []);
+  assert.equal((await type("typed-5", "green")).status, 200);
+  assert.deepEqual(run.posts, [{ content: "green", key: "typed-5" }]);
+});
+
+test("/compact after a run ended is refused without sending, and the message typed next goes in once", async (t) => {
+  const { run, shim, type } = await sessionLost(t, { ended: "completed" });
+  run.leave();
+  await until(() => shim.paused);
+  const refused = await type("typed-1", "/compact");
+  assert.notEqual(refused.status, 200);
+  assert.match(refused.body, /does nothing here\. Nothing was sent/);
+  assert.deepEqual(run.posts, []);
+  assert.equal((await type("typed-2", "go on")).status, 200);
+  assert.deepEqual(run.posts, [{ content: "go on", key: "typed-2" }]);
+});
+
+test("'/agents is the folder' at a question goes in as the answer", async (t) => {
+  const { run, type, dialed } = await sessionLost(t, ASKS);
+  run.leave();
+  await dialed();
+  assert.equal((await type("typed-1", "/agents is the folder")).status, 200);
+  assert.deepEqual(run.posts, [{ content: "/agents is the folder", key: "typed-1" }]);
+});
