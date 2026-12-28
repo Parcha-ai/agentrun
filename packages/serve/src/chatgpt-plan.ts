@@ -12,6 +12,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { inspect } from "node:util";
+import type { PlanRefusal } from "@parcha/agentrun-kernel";
 import { CredentialUnavailable } from "@parcha/agentrun-kernel/host";
 import { holdSecret } from "./secrets.js";
 import { registerSecretPage, registerSecretWrite } from "./secret-writes.js";
@@ -122,8 +123,10 @@ export interface PlanReader {
   refused(sent: string, refusal?: { readonly again: boolean }): Promise<string | void>;
   watch(listener: (tokens: string[]) => void): void;
   /** On a login the run's host supplies (model-access.ts, runner/host-model-login.ts hostPlanOf), never this server's own
-   *  sign-in: the run's requests all go on it, or nowhere (provider.ts providerFor). `testBaseUrl`: a test's OpenAI. */
-  readonly hostLogin?: { readonly testBaseUrl?: string };
+   *  sign-in: the run's requests all go on it, or nowhere (provider.ts providerFor). `planRefused`: OpenAI refused a
+   *  request for the plan or the model, not for the token: the typed words the run's turn ends in. `testBaseUrl`: a
+   *  test's OpenAI. */
+  readonly hostLogin?: { planRefused(refusal: PlanRefusal): string; readonly testBaseUrl?: string };
 }
 
 /** Where an environment object carries the plan's reader: a symbol, so no spawn, spread into an env list or JSON of it

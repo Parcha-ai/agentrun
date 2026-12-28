@@ -30,7 +30,8 @@ const ACCESS = { kind: "host_login", provider: "chatgpt", generation: 5 };
 /** OpenAI's Responses API, in this process. Each request is kept: which of the host's tokens it came with (`token`: "a",
  *  "b", or the bearer's own text when it is neither), its path and its body. One with a token of `refuses` is a 401; any
  *  other takes the next of `replies` (the last one again after that): `{ text }`, or `{ call }`, a call to that tool,
- *  answered `afterMs` late. */
+ *  answered `afterMs` late; `{ status, error }`, that HTTP error; or `{ breaks }`, an answer that begins and then fails with
+ *  that error, as a limit met mid-answer does. */
 async function fakeOpenAI(t, { refuses = [], replies = [{ text: "Forty-two." }] } = {}) {
   const requests = [];
   let answered = 0;
@@ -44,7 +45,12 @@ async function fakeOpenAI(t, { refuses = [], replies = [{ text: "Forty-two." }] 
     if (refuses.includes(token)) return void res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: `Incorrect API key provided: ${bearer.slice(7)}`, type: "invalid_request_error", code: "invalid_api_key" } }));
     const reply = replies[Math.min(answered++, replies.length - 1)];
     if (reply.afterMs) await new Promise((resolve) => setTimeout(resolve, reply.afterMs));
+    if (reply.status) return void res.writeHead(reply.status, { "content-type": "application/json" }).end(JSON.stringify(reply.detail ? { detail: reply.detail } : { error: reply.error }));
     const id = `${answered}`;
+    if (reply.breaks) {
+      const events = [{ type: "response.created", response: { id: `resp_${id}`, status: "in_progress", output: [] } }, { type: "response.failed", response: { id: `resp_${id}`, status: "failed", output: [], error: reply.breaks } }];
+      return void res.writeHead(200, { "content-type": "text/event-stream" }).end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+    }
     const item = reply.call
       ? { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name: reply.call, arguments: "{}", status: "completed" }
       : { type: "message", id: `msg_${id}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: reply.text, annotations: [] }] };
@@ -266,6 +272,32 @@ for (const [why, connection, openaiAs, code, asked, sent] of [
     assert.deepEqual(openai.tokens(), sent);
     absent(JSON.stringify(view), "the run's read", [markers.a, markers.b]);
     absent(storeText(data), "the store", [markers.a, markers.b]);
+  });
+}
+
+// What OpenAI says of a plan's limit is a code and, at times, when it resets (`resets_at`, Unix seconds): its time is told
+// where it gave one, and never guessed.
+const RESETS = Math.floor(Date.now() / 1000) + 7_200;
+for (const [why, reply, limit, code = "model_login_plan_limit"] of [
+  ["a limit of the plan with its reset time", { status: 429, error: { type: "usage_limit_reached", code: "usage_limit_exceeded", message: "The usage limit has been reached", plan_type: "plus", resets_at: RESETS } }, { limit: "usage_limit_exceeded", status: "rejected", resets_at: new Date(RESETS * 1000).toISOString() }],
+  ["a limit of the plan with no reset time", { status: 429, error: { type: "insufficient_quota", code: "subscription_sharing_usage_limit_exceeded", message: "Limit reached" } }, { limit: "subscription_sharing_usage_limit_exceeded", status: "rejected" }],
+  ["a limit of the plan after its answer began", { breaks: { code: "subscription_sharing_usage_limit_exceeded", message: "Limit reached" } }, { limit: "subscription_sharing_usage_limit_exceeded", status: "rejected" }],
+  ["a request the plan may not make (403)", { status: 403, detail: "Not allowed" }, undefined, "model_login_forbidden"],
+  ["a model the plan has not (404)", { status: 404, error: { type: "invalid_request_error", code: "model_not_found", message: "The model `gpt-6.1-sol` does not exist or you do not have access to it." } }, undefined, "model_login_model_unavailable"],
+]) {
+  test(`${why} ends the turn in its typed words after one request: the host is asked for no other token, and no key pays`, { timeout: 120_000 }, async (t) => {
+    const { start, end, openai, host, markers } = await chatgptServer(t, { env: { OPENAI_API_KEY: "not-a-secret" }, openai: { replies: [reply] } });
+    const { view } = await end(await start("conn-ok"));
+    if (limit) {
+      stoppedBy(view, code);
+      assert.deepEqual(view.pending.plan_limit, limit);
+      assert.equal(view.pending.message.includes("which resets at"), limit.resets_at !== undefined, view.pending.message);
+    } else {
+      assert.equal(view.status, "failed", JSON.stringify(view));
+      assert.match(view.error.message, new RegExp(`^${code}: `));
+    }
+    assert.deepEqual(openai.tokens(), ["a"]);
+    assert.deepEqual(askedOf(host, markers), [["sealed A", undefined]]);
   });
 }
 

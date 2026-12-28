@@ -35,7 +35,7 @@
 import type { IncomingHttpHeaders } from "node:http";
 import { catalogParameters } from "../schema.js";
 import { HELD_MOST, heldScript, isHeld, LOST_SCRIPT, lostScript, unclearEnd } from "../scripts.js";
-import { isCatalogWire, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
+import { isCatalogWire, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS, type PlanLimit } from "@parcha/agentrun-kernel";
 import { addResponsesNote, fitResponsesBody, fitResponsesResults, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesBrokenRow, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesContentTokens, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, responsesSealedIn, type ModelProxyOptions, type SealedAnswer, type SealedTally, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 export const CODEX_RESPONSES_ROUTES: readonly ProxyRoute[] = Object.freeze([
@@ -607,8 +607,10 @@ export { ANSWER_TOKENS_LEAST, REASONING_TOKENS_ALLOWED, addResponsesNote, limitR
 const PLAN_LIMIT_ERRORS: ReadonlySet<string> = new Set(["usage_limit_exceeded", "subscription_sharing_usage_limit_exceeded"]);
 
 /** A ChatGPT plan's 429 past its limit (PLAN_LIMIT_ERRORS, as the error's `code` or `type`): final, in PLAN_LIMIT_WORDS.
- *  Any other error goes through as it came (a 429 for the rate, which its client waits out and asks again). */
-export function planLimitOf(status: number, body: string): { message: string; code: string } | undefined {
+ *  Any other error goes through as it came (a 429 for the rate, which its client waits out and asks again). `planLimit`:
+ *  the limit, by OpenAI's code for it, and when it resets only where the error says so (`resets_at`, Unix seconds): the
+ *  code alone names no time, and may be a limit on this app's use, not the whole plan's. */
+export function planLimitOf(status: number, body: string): { message: string; code: string; planLimit: PlanLimit } | undefined {
   if (status !== 429) return undefined;
   let parsed: unknown;
   try {
@@ -617,8 +619,13 @@ export function planLimitOf(status: number, body: string): { message: string; co
     return undefined;
   }
   const error = isPlain(parsed) && isPlain(parsed.error) ? parsed.error : isPlain(parsed) ? parsed : undefined;
-  const named = [error?.code, error?.type].some((value) => typeof value === "string" && PLAN_LIMIT_ERRORS.has(value));
-  return named ? { message: PLAN_LIMIT_WORDS, code: PLAN_LIMIT_CODE } : undefined;
+  const limit = [error?.code, error?.type].find((value): value is string => typeof value === "string" && PLAN_LIMIT_ERRORS.has(value));
+  if (limit === undefined) return undefined;
+  const resetsAt = error?.resets_at;
+  return {
+    message: PLAN_LIMIT_WORDS, code: PLAN_LIMIT_CODE,
+    planLimit: { limit, status: "rejected", ...(typeof resetsAt === "number" && Number.isSafeInteger(resetsAt) && resetsAt > 0 && resetsAt < 1e11 ? { resetsAt: resetsAt * 1_000 } : {}) },
+  };
 }
 
 /**

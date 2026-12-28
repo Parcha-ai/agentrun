@@ -17,7 +17,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
-import { CONTENT_FILTERED, type CapCut, type CapCutAgain, type NoteRequest, type OutputShare } from "../types.js";
+import { CONTENT_FILTERED, type CapCut, type CapCutAgain, type NoteRequest, type OutputShare, type PlanLimit, type PlanRefusal } from "../types.js";
 import { type Ended, type InputRead, type InputSize, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
 import { CAP_FINAL, SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import { BROKEN_CALLS, BROKEN_CALLS_CODE, BROKEN_CALLS_MOST, brokenCallCount } from "./broken-calls.js";
@@ -299,8 +299,9 @@ export interface ProviderPolicy {
   /** An error answer of the provider's that no retry can mend (a subscription plan's limit reached), read from its status
    *  and its body: the words and code its client is answered with instead, at `refusedStatus`, so the client never asks
    *  again and its run ends in those words. Undefined: the provider's answer goes through as it came. `request.answering`:
-   *  whether the request is the turn's answer request (`answers`) or a side call beside it. */
-  finalError?(status: number, body: string, request: { answering: boolean }): { message: string; code: string } | undefined;
+   *  whether the request is the turn's answer request (`answers`) or a side call beside it. `planLimit`: it is a limit of
+   *  the person's plan the request was made on, and what the provider said of it (ModelProxyOptions.planRefused). */
+  finalError?(status: number, body: string, request: { answering: boolean }): { message: string; code: string; planLimit?: PlanLimit } | undefined;
   /** The words a request's client is told, at `refusedStatus`, in place of a failed answer (the provider's error status,
    *  with its error's type on a 400 that gave one; 502 where it gave none, or one that broke off), for a client that would
    *  ask that request again and again where it can go on without it. Only the client's answer: the log and the booking read
@@ -1037,6 +1038,11 @@ export interface ModelProxyOptions {
    *  request a third time. A CredentialUnavailable that `endsTurn` is the request's answer, in the host's words; with
    *  nothing answered, or any other error, the 401 reaches the client as the provider said it. */
   credentialRefused?: (credential: string, refusal: { readonly again: boolean }) => string | void | Promise<string | void>;
+  /** The credential is a person's plan, and the provider refused a request on it for the plan or the model (PlanRefusal),
+   *  not for the credential: the words the turn ends in (`onFinal`) and the request's client is answered, in place of the
+   *  policy's or the provider's. A limit reached after the answer began, as its stream's error, is told too. Undefined:
+   *  the refusal goes as it would without this. */
+  planRefused?: (refusal: PlanRefusal) => string | undefined;
   /** Told, once per paid request the provider answered with an error status (never a gateway's 504 or 524, which says
    *  only that the gateway gave up), after its client has the answer: the status, the provider's own words (its error's
    *  message, else the body's first words) as the harness was sent them (the credential and the host's header values
@@ -3086,6 +3092,33 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     /** The hashes of the sealed reasoning this answer ends an item with, and what reads its events for them. */
     const made: string[] = [];
     const sealing = policy.sealedIn ? eventReader(SEALED_EVENT_MAX) : undefined;
+    /** The host's words for a refusal on a person's plan (`planRefused`); one that throws has none. */
+    const planWords = (refusal: PlanRefusal): string | undefined => {
+      try {
+        return options.planRefused?.(refusal);
+      } catch (error) {
+        say(`model proxy (${policy.id}): planRefused threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+        return undefined;
+      }
+    };
+    /** Ends the turn on a plan's limit the provider met after its answer began (`event`, the stream's error): before the
+     *  client has the event, which it would ask again on, and until the harness opens its next turn no other is sent. */
+    const tellPlanLimit = (event: string): void => {
+      if (!options.planRefused || !policy.finalError || route.free || stopTold !== undefined) return;
+      let final: ReturnType<NonNullable<ProviderPolicy["finalError"]>>;
+      try {
+        const data = JSON.parse(event.split("\n").filter((each) => each.startsWith("data:")).map((each) => each.slice(5)).join("\n")) as { error?: unknown; response?: { error?: unknown } | null };
+        // The status such an error has where no answer began.
+        final = policy.finalError(429, JSON.stringify({ error: data.response?.error ?? data.error ?? data }), { answering });
+      } catch {
+        return;
+      }
+      const words = final?.planLimit && planWords({ why: "plan_limit", limit: final.planLimit });
+      if (!final || words === undefined) return;
+      say(`model proxy (${policy.id}): the provider's error answer ends the run`, { status: 200, code: final.code });
+      stopTold = "stopped at a limit of the plan it runs on";
+      tellFinal(words, final.code);
+    };
     /** One whole event of a successful answer: whether it is the provider's error, read by streamErrorOf as the booking
      *  reads the answer's end, so the two never disagree on an event, and whether this proxy had aborted then. And when its
      *  data came on several lines, its stops, from its data on one `data:` line (a space where the format joins with a
@@ -3096,6 +3129,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const phase = finish.phase;
       if (phase.kind === "reading" && phase.read.firstError === undefined && event.text.includes("error") && streamErrorOf(event.text) !== undefined) {
         move({ kind: "stream-error", aborted: controller.signal.aborted });
+        tellPlanLimit(event.text);
       }
       if (event.data.length > 1) tellStops([...event.text.split("\n").filter((each) => !each.startsWith("data:")), `data: ${event.data.join(" ")}`].join("\n"));
     };
@@ -3168,7 +3202,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       let errorType: string | undefined;
       if (!upstream.ok && (policy.finalError || gone !== undefined || hooks.keySpent || upstream.status === 400 || upstream.status === 404)) {
         const text = await upstream.text();
-        let final: { message: string; code: string } | undefined = gone === undefined ? undefined : { message: gone, code: CREDENTIAL_UNAVAILABLE };
+        let final: { message: string; code: string; planLimit?: PlanLimit } | undefined = gone === undefined ? undefined : { message: gone, code: CREDENTIAL_UNAVAILABLE };
         try {
           // Only the turn's own request: a side call's refusal is its client's, and ends no turn.
           const refusedKey = final === undefined && hooks.keySpent && turnsOwn ? gatewayKeyRefusalOf(upstream.status, text) : undefined;
@@ -3183,6 +3217,14 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         // The provider's refusal of the turn's own request on its safety policies (PROVIDER_REFUSAL_CODES), whatever the
         // policy: the turn ends as a content-filter stop does, never in the provider's words. A side call's is its client's.
         if (!final && answering && providerRefusalOf(upstream.status, text)) final = { message: CONTENT_FILTERED, code: "content_filter" };
+        // A refusal on a person's plan, in its host's words: its limit, its model, or the request itself (a 403).
+        if (options.planRefused && gone === undefined && !route.free) {
+          const why: PlanRefusal | undefined = final?.planLimit ? { why: "plan_limit", limit: final.planLimit }
+            : final?.code === MODEL_REFUSED ? { why: "model_unavailable", ...(upstream.status === 404 ? {} : { status: upstream.status }) }
+              : final === undefined && upstream.status === 403 ? { why: "forbidden" } : undefined;
+          const words = why && planWords(why);
+          if (words !== undefined) final = { message: words, code: final?.code ?? CREDENTIAL_UNAVAILABLE };
+        }
         if (final) say(`model proxy (${policy.id}): the provider's error answer ends the run`, { status: upstream.status, code: final.code });
         if (policy.failedAnswer) {
           ends = final !== undefined || gatewayKeyRefusalOf(upstream.status, text) !== undefined;

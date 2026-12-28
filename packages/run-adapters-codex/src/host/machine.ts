@@ -97,6 +97,7 @@ export interface LocalMachineOptions {
     /** On a person's ChatGPT plan: its rules (CodexPolicyOptions.plan). */
     plan?: boolean;
     credentialRefused?: ModelProxyOptions["credentialRefused"];
+    planRefused?: ModelProxyOptions["planRefused"];
     /** Headers the host adds to every forwarded request (a gateway's spend-logs metadata). */
     headers?: ModelProxyOptions["headers"];
     gateway?: ModelProxyOptions["gateway"];
@@ -537,6 +538,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         origin: route.target,
         credential: async () => (await route.credential()) ?? "",
         ...(options.proxy.credentialRefused ? { credentialRefused: options.proxy.credentialRefused } : {}),
+        ...(options.proxy.planRefused ? { planRefused: options.proxy.planRefused } : {}),
         ...(options.proxy.headers ? { headers: options.proxy.headers } : {}),
         ...(options.proxy.gateway ? { gateway: options.proxy.gateway } : {}),
         ...(price ? { price } : {}),

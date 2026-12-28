@@ -608,6 +608,13 @@ export interface PlanLimit {
   resetsAt?: number;
 }
 
+/** Why a provider refused a request made on a person's plan, where its credential was not the reason:
+ *  - `plan_limit`: a limit of the plan is reached;
+ *  - `forbidden`: HTTP 403. The answer does not say whether the login may not make the request or the plan does not
+ *    include the model, so neither is guessed;
+ *  - `model_unavailable`: no such model, or none this login has (`status`, where it was not 404). */
+export type PlanRefusal = { readonly why: "plan_limit"; readonly limit: PlanLimit } | { readonly why: "forbidden" } | { readonly why: "model_unavailable"; readonly status?: number };
+
 /** An event of a session, as the adapter reports it. The runner adds the node it belongs to. A call's `tool_end` is sent
  *  only once its outcome is durable in the session's records, so a host never shows a result its store does not have;
  *  `result` is the text recorded, when the adapter reports it. A call stopped before its outcome was recorded gets no

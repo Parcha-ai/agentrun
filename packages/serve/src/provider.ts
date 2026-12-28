@@ -157,7 +157,7 @@ export function anthropicModelId(model: ModelRef): string {
  *  proxy.ts gatewayKeepsNoStop), as LiteLLM keeps no record of a stream its client stopped. */
 /** `fetch`: the route's own, for a model it translates onto the wire (routedProvider): the harness's proxy forwards
  *  with it, to `origin` (ROUTE_ORIGIN), and nothing goes to the network but what the route sends. */
-export type Provider = { origin: string; credential: () => string | Promise<string>; auth: "bearer" | "x-api-key"; modelId: string; priceModel: ModelRef; billing?: "plan"; refused?: ModelProxyOptions["credentialRefused"]; login?: RunLogin; headers?: Readonly<Record<string, string>>; gateway?: "litellm"; fetch?: typeof fetch };
+export type Provider = { origin: string; credential: () => string | Promise<string>; auth: "bearer" | "x-api-key"; modelId: string; priceModel: ModelRef; billing?: "plan"; refused?: ModelProxyOptions["credentialRefused"]; planRefused?: ModelProxyOptions["planRefused"]; login?: RunLogin; headers?: Readonly<Record<string, string>>; gateway?: "litellm"; fetch?: typeof fetch };
 
 /** The provider of a held run its model kept from running at its create (run-launch.ts hold.refused), on pi and on every
  *  CLI harness's proxy: its model's route chooses no model and reads no key, so a host with no key for its model still
@@ -215,7 +215,7 @@ function openRouterKey(env: NodeJS.ProcessEnv, who: string, named: string): () =
 const gatewayProvider = (env: NodeJS.ProcessEnv, model: ModelRef): Provider => ({ origin: modelGatewayBase(env.AGENT_MODEL_BASE_URL!), credential: () => env.AGENT_MODEL_API_KEY || "none", auth: "bearer", modelId: model.modelId, priceModel: model, ...onGateway(env) });
 
 /** OpenAI's Responses API on a ChatGPT plan's token, asked of `plan` for each request. */
-const planProvider = (plan: PlanReader, model: ModelRef, origin: string = PLAN_ORIGIN): Provider => ({ origin, credential: () => plan.token(), auth: "bearer", modelId: model.modelId, priceModel: model, billing: "plan", refused: (sent, refusal) => plan.refused(sent, refusal) });
+const planProvider = (plan: PlanReader, model: ModelRef, origin: string = PLAN_ORIGIN): Provider => ({ origin, credential: () => plan.token(), auth: "bearer", modelId: model.modelId, priceModel: model, billing: "plan", refused: (sent, refusal) => plan.refused(sent, refusal), ...(plan.hostLogin ? { planRefused: plan.hostLogin.planRefused } : {}) });
 
 /** A Gemini model OpenRouter serves, as OpenRouter names it: what the route translates onto Gemini's API. */
 const OPENROUTER_GEMINI = /^google\/gemini-[A-Za-z0-9.-]+$/;

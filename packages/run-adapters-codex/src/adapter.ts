@@ -13,7 +13,7 @@ import { existsSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, TURN_UNANSWERED, withdrawnSince, type HostSkill } from "@parcha/agentrun-kernel";
-import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
+import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, PlanLimit, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { holdsSubmission, pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, transcriptOf, TurnBudget } from "@parcha/agentrun-kernel/process";
@@ -79,6 +79,9 @@ export interface CodexProvider {
   /** Told the credential a request was sent with when the provider answered 401 to it, and may answer another to send it
    *  again on (ModelProxyOptions.credentialRefused). */
   refused?: ModelProxyOptions["credentialRefused"];
+  /** The words a turn ends in when the provider refused its request for the plan or the model, not for the credential
+   *  (ModelProxyOptions.planRefused). With it, a turn's end also says where the plan stands (the kernel's PlanLimit). */
+  planRefused?: ModelProxyOptions["planRefused"];
   /** Headers sent with every model request, a side call's included (a gateway's spend-logs metadata:
    *  `{ "x-litellm-spend-logs-metadata": "{\"agentrun_run_id\":...}" }`). Codex can neither set nor override them, and
    *  they never reach its process. Send a gateway's only to it. */
@@ -350,6 +353,13 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       /** A client's stop, until a turn is on its way again: an open turn is then left to the host, and no drive starts for a
        *  client. A turn the host itself cut, or one a lost runner left, is not this: its host recovers it in a moment. */
       let stopped = false;
+      /** Where the plan's limit stands: the refusal the running turn met, which its end says. */
+      let planLimit: PlanLimit | undefined;
+      const told = options.provider.planRefused;
+      const planRefused: ModelProxyOptions["planRefused"] = told && ((refusal) => {
+        if (refusal.why === "plan_limit") planLimit = refusal.limit;
+        return told(refusal);
+      });
       /** Each told once a session turn's end is in the log: a drive that holds for clients runs on past it. */
       const turnEnded = new Set<() => void>();
       /** The host's own steers (`origin.kind` server): each waits for the model's answer in flight to end (harness.ts `waits`).
@@ -432,6 +442,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
               ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}),
               ...(options.provider.plan ? { plan: true } : {}),
               ...(options.provider.refused ? { credentialRefused: options.provider.refused } : {}),
+              ...(planRefused ? { planRefused } : {}),
               ...(options.provider.headers ? { headers: options.provider.headers } : {}),
               ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
               ...(options.fetch ? { fetch: options.fetch } : {}),
@@ -468,6 +479,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // Halted before it runs (a stop as it was being recovered): still stopped.
         stopped &&= drive.signal.aborted;
         return session.start(async (finish) => {
+          planLimit = undefined;
           let next: "idle" | "open_turn" = "idle";
           let outcome: { status: TurnStatus; error?: string } | undefined;
           // A turn whose answer the model cut at its output limit says so on its turn_end: stopReason "length", with the cut
@@ -515,7 +527,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             }
           }
           finish(next);
-          io.onEvent({ type: "turn_end", status: outcome.status, ...stop });
+          io.onEvent({ type: "turn_end", status: outcome.status, ...stop, ...(planLimit ? { planLimit } : {}) });
           // Messages this turn did not take: the drive goes on with the next of them by itself (it may have placed it by
           // now), so a turn stands for each, one after another, and the host that waits for the last has its end.
           if (between() && turnsIn(drive).length > before && holdsTurn(drive.state())) void run();
@@ -638,6 +650,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         origin: options.provider.origin,
         credential: async () => (await options.provider.credential()) ?? "",
         ...(options.provider.refused ? { credentialRefused: options.provider.refused } : {}),
+        ...(planRefused ? { planRefused } : {}),
         ...(options.provider.headers ? { headers: options.provider.headers } : {}),
         ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
         ...(options.price ? { price: search ? withWebSearches(options.price) : options.price } : {}),
