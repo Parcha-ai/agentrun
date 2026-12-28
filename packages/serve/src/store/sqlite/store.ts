@@ -1271,12 +1271,12 @@ function markScrub(path: string): void {
   }
 }
 
-/** The store's domain code, written once for both databases: its SQL takes `?` parameters, and what a database says
- *  differently, or must lock where SQLite's one writer serializes, is the connection's Dialect (store/dialect.ts). */
 /** The name of a run's agent, for a list's row: null where the run is another workspace's than its agent, since who may
  *  read a run by its own workspace may not read the agent. */
 const AGENT_NAME = "CASE WHEN runs.workspace IS NULL OR runs.workspace = agents.workspace THEN agents.name END";
 
+/** The store's domain code, written once for both databases: its SQL takes `?` parameters, and what a database says
+ *  differently, or must lock where SQLite's one writer serializes, is the connection's Dialect (store/dialect.ts). */
 class SqliteStore implements Store, LeaseStore {
   readonly agents: Agents;
   readonly templates: Templates;
