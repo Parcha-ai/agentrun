@@ -18,10 +18,12 @@ interface UploadRouteDeps {
   uploadsHere(make?: boolean): Promise<UploadStore>;
   bodyOf(req: IncomingMessage): Promise<Json>;
   idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: unknown, making?: Making) => Promise<Answer>): Promise<Answer>;
+  /** Who the request is from, where the record of a file keeps it (device-answers.ts); undefined where it does not. */
+  sender(): string | undefined;
   readonly log: ((line: string) => void) | undefined;
 }
 
-export function uploadRoutes({ uploadsHere, bodyOf, idempotent, log }: UploadRouteDeps) {
+export function uploadRoutes({ uploadsHere, bodyOf, idempotent, sender, log }: UploadRouteDeps) {
   /** The uploads index's first pass while it runs (UploadStore.index): one at a time. */
   let uploadsIndexing: Promise<void> | undefined;
 
@@ -30,7 +32,7 @@ export function uploadRoutes({ uploadsHere, bodyOf, idempotent, log }: UploadRou
     // contract's JSON reservation, its bytes sent after with PUT /files/{file_id}.
     const kept = await uploadsHere(true);
     if (url.searchParams.has("path") || !isJson(req)) {
-      const received = await kept.take(url.searchParams, req.headers["content-type"], req);
+      const received = await kept.take(url.searchParams, req.headers["content-type"], req, sender());
       try {
         const answer = await idempotent(req, "/files", received.fingerprint, async (_, making) => ({ status: 201, body: await received.commit(making) }));
         return send(res, answer.status, answer.body, answer.headers);
@@ -44,7 +46,7 @@ export function uploadRoutes({ uploadsHere, bodyOf, idempotent, log }: UploadRou
   }
 
   async function uploadFile(req: IncomingMessage, res: ServerResponse, id: string) {
-    return send(res, 200, await (await uploadsHere()).receive(id, req));
+    return send(res, 200, await (await uploadsHere()).receive(id, req, sender()));
   }
 
   async function listFiles(res: ServerResponse, url: URL) {

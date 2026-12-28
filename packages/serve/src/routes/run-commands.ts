@@ -5,7 +5,9 @@ import { BODY_FIELDS, MESSAGE_FIELDS } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "../errors.js";
 import { cutHanded, handedSecretValues } from "../handed-values.js";
 import { furtherCut, messageRefusal, UNCHECKED_TEXT } from "../message-check.js";
-import { answerText, answerWords, readAnswers, validateAnswers } from "../question-answers.js";
+import { answerText, answerWords, givenFiles, readAnswers, validateAnswers } from "../question-answers.js";
+import type { GivenFile } from "../device-answers.js";
+import type { Answer as QuestionAnswer } from "../questions.js";
 import { DEFAULT_HARNESS } from "../harness.js";
 import { RUN_EGRESS_OPEN } from "../run-egress.js";
 import type { createIdempotency } from "../idempotency.js";
@@ -66,12 +68,33 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   filesUnchecked(req: IncomingMessage): boolean;
   /** A message's `file_ids` checked as a start's are, 422 at the field, for run `runId`. */
   messageFiles(runId: string, ids: readonly unknown[]): Promise<MessageUploads>;
+  /** Whether an answer may give something from the person's device here (device-answers.ts). */
+  deviceAnswersOn: boolean;
+  /** Checks the files `req`'s answer gives to run `runId`'s question; answers what ties them to it (answerFiles). */
+  answerFiles(req: IncomingMessage, runId: string, askedAt: string, given: readonly GivenFile[]): Promise<() => Promise<void>>;
   needRun(id: string): Promise<RunMoment>;
   runStatusState(id: string): Promise<{ status: Status; state: State }>;
   purgeInTurn(agentId: string, id: string): Promise<void>;
   readView(req: IncomingMessage, id: string): Promise<Record<string, unknown> | undefined>;
   idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin) => Promise<Answer>): Promise<Answer>;
   send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
+}
+
+/** A body's answers, and where they give something from the person's device while that is off, the refusal of any unknown
+ *  field (`off`), to be thrown once a repeat of an answer taken while it was on has been answered. */
+function readGiven(body: Record<string, unknown>, on: boolean): { answers: QuestionAnswer[] | undefined; off?: unknown } {
+  try {
+    return { answers: readAnswers(body, MAX_MESSAGE, on) };
+  } catch (off) {
+    if (on) throw off;
+    let answers: QuestionAnswer[] | undefined;
+    try {
+      answers = readAnswers(body, MAX_MESSAGE, true);
+    } catch {
+      throw off;
+    }
+    return { answers, off };
+  }
 }
 
 function messageBody(runId: string, messageId: string, mode: MessageMode, status: Status, state: State) {
@@ -81,7 +104,7 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
   bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal, keyMove, signInMove,
-  triggers, targets, runWrite, cutHeld, heldValues, serverSecrets, beforeSubmit, env, purgeInTurn, checkMessage, messageFilesOn, filesUnchecked, messageFiles,
+  triggers, targets, runWrite, cutHeld, heldValues, serverSecrets, beforeSubmit, env, purgeInTurn, checkMessage, messageFilesOn, filesUnchecked, messageFiles, deviceAnswersOn, answerFiles,
 }: RunCommandDeps<Handed>) {
   /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
    *  retry after a restart, or on another server on the store, finds it there and never ends a turn started since. */
@@ -227,8 +250,10 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     const signIn = modelAccessOf(body[MODEL_ACCESS_FIELD]);
     const moveIssues = moveBodyIssues(body, sent.model_key !== undefined);
     if (moveIssues.length) throw invalid(moveIssues);
-    const answers = readAnswers(body, MAX_MESSAGE);
+    // Off, a `given` is refused as any unknown field. Only a repeat of an answer taken while it was on is answered first.
+    const { answers, off } = readGiven(body, deviceAnswersOn);
     const structured = answers !== undefined;
+    const gifts = structured ? givenFiles(answers) : [];
     const given = structured ? answerWords(answers) : body.content;
     if (typeof given !== "string" || (!structured && !/\S/.test(given))) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
     if (!structured && given.length > MAX_MESSAGE) throw invalid([{ field: "content", reason: "too_long", message: `content is at most ${MAX_MESSAGE} characters` }]);
@@ -283,14 +308,19 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (after !== undefined && hostFiring) throw invalid([{ field: "after_message_id", reason: "not_allowed", message: "after_message_id does not go with a firing." }]);
     const answer = await keyedMessage(store, req, id, body, Boolean(apiOnly()), async (key) => {
       // Before anything is read, sent or written for it. A repeat of a message taken while the setting was on is answered above.
+      if (off) throw off;
       if (fileIds?.length && !messageFilesOn) throw unsupported("messages.files", `Files on a message are off on this server: its operator turns them on by starting it with ${MESSAGE_FILES_ENV}=1.`);
-      if (fileIds?.length && filesUnchecked(req)) throw unsupported("messages.files", "This server checks each message's text before it is sent, and takes files only from its own backend: send the message without file_ids.");
-      if (structured) validateAnswers(run, asked, answers);
+      if ((fileIds?.length || gifts.length) && filesUnchecked(req)) throw unsupported("messages.files", "This server checks each message's text before it is sent, and takes files only from its own backend: send the message without file_ids.");
+      const wanted = structured ? validateAnswers(run, asked, answers) : [];
+      const tie = gifts.length ? await answerFiles(req, run.id, asked as string, gifts.map((one) => ({ ...one, kind: wanted[one.question]!.wants! }))) : undefined;
       // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
       const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
       const move = signIn ? await signInMove(run, signIn) : moves ? await keyMove(run, secrets.model!, Object.keys(secrets.keys ?? {})) : undefined;
       const seal = await messageSeal(run, secrets, move?.target);
-      const files = fileIds?.length ? await messageFiles(run.id, fileIds) : undefined;
+      // An answer's files go in with the message's, after them: the agent is told each one's place in their list (answerText).
+      const named = [...(fileIds ?? []), ...gifts.map((one) => one.file)];
+      const uploads = named.length ? await messageFiles(run.id, named) : undefined;
+      const files = uploads && tie ? { ids: uploads.ids, keep: async () => (await tie(), await uploads.keep()) } : uploads;
       if (hostFiring) {
         // Written by the trigger's own door (trigger-targets.ts message) as the trigger's (its origin, its bound, its
         // conversation), never the caller's, the firing marked sent in the same write; a repeat writes nothing and
@@ -360,7 +390,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           if (cutHanded(own, values) !== own || (hostText !== undefined && !furtherCut(own, hostText))) throw messageRefusal(UNCHECKED_TEXT)!;
           if (!own || [...own].length > SAID_MAX) forget = true;
           if (!forget) said = own;
-          content = cutHanded(answerText(questions, kept), values);
+          content = cutHanded(answerText(questions, kept, fileIds?.length ?? 0), values);
         } else {
           content = await cutHeld(run.id, given, cutFor);
           if (hostText !== undefined && !furtherCut(content, hostText)) throw messageRefusal(UNCHECKED_TEXT)!;

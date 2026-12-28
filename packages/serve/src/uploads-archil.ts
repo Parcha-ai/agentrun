@@ -191,6 +191,10 @@ export class WorkspaceUploads implements UploadStore {
     return fileSeen(await this.kept(id));
   }
 
+  async sentBy(id: string): Promise<string | undefined> {
+    return (await this.kept(id))?.by;
+  }
+
   private async kept(id: string): Promise<FileRecord | null> {
     if (!ID.test(id)) return null;
     let text: string;
@@ -317,7 +321,7 @@ export class WorkspaceUploads implements UploadStore {
     return ids.filter((id) => !named.has(id));
   }
 
-  async take(query: URLSearchParams, requestType: string | undefined, body: AsyncIterable<Buffer>): Promise<Received> {
+  async take(query: URLSearchParams, requestType: string | undefined, body: AsyncIterable<Buffer>, by?: string): Promise<Received> {
     const { path, sha, contentType } = sentInOneCall(query, requestType, archilPathProblem);
     const { bytes, size, sha256 } = await readBody(body, MAX_UPLOAD_BYTES);
     if (size > MAX_UPLOAD_BYTES) throw tooLarge();
@@ -333,7 +337,7 @@ export class WorkspaceUploads implements UploadStore {
         try {
           await this.folderFor(file.file_id, workspace);
           await allSettled([this.write(`${file.file_id}/${BYTES}`, bytes), this.marksFolder(file.file_id)]);
-          await this.write(`${file.file_id}/${RECORD}`, recordText(file, workspace));
+          await this.write(`${file.file_id}/${RECORD}`, recordText(file, workspace, by));
         } catch (error) {
           await this.dropUnmade(file.file_id, workspace);
           throw error;
@@ -366,7 +370,7 @@ export class WorkspaceUploads implements UploadStore {
     if (!(await this.kept(id).catch(() => null))) await this.drop(id, workspace);
   }
 
-  async receive(id: string, body: AsyncIterable<Buffer>): Promise<UploadedFile> {
+  async receive(id: string, body: AsyncIterable<Buffer>, by?: string): Promise<UploadedFile> {
     const file = await this.get(id);
     if (!file) throw new ApiError("not_found", `no file ${id}`);
     const { bytes, size, sha256 } = await readBody(body, file.status === "pending" ? file.size_bytes : 0);
@@ -385,7 +389,7 @@ export class WorkspaceUploads implements UploadStore {
       }
       await this.write(`${id}/${BYTES}`, bytes);
       const ready: UploadedFile = { ...now, sha256, status: "ready" };
-      await this.write(`${id}/${RECORD}`, recordText(ready, record?.workspace));
+      await this.write(`${id}/${RECORD}`, recordText(ready, record?.workspace, by));
       return ready;
     });
   }

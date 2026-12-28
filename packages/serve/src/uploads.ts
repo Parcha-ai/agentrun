@@ -93,18 +93,19 @@ export type UploadedFile = {
 };
 
 /** A file's record as kept (file.json): the contract's File, and the workspace of the scoped request that made it
- *  (workspace-scope.ts), which no answer shows. */
-export type FileRecord = UploadedFile & { workspace?: string };
+ *  (workspace-scope.ts) and who sent its bytes (kept only where an answer may give a file, device-answers.ts), which no
+ *  answer shows. */
+export type FileRecord = UploadedFile & { workspace?: string; by?: string };
 
-/** `file`'s record to keep, in `workspace` when it has one. */
-export const recordText = (file: UploadedFile, workspace: string | undefined): string => `${JSON.stringify(workspace === undefined ? file : { ...file, workspace })}\n`;
+/** `file`'s record to keep, in `workspace` when it has one, its bytes sent `by` a caller where that is kept. */
+export const recordText = (file: UploadedFile, workspace: string | undefined, by?: string): string => `${JSON.stringify({ ...file, ...(workspace === undefined ? {} : { workspace }), ...(by === undefined ? {} : { by }) })}\n`;
 
 /** A kept record's File, its workspace cut; null for none, and for one out of the request's workspace (workspace-scope.ts):
  *  a scoped request reads, sends bytes to, deletes, lists and starts runs with its own workspace's files alone, another's
  *  reading as missing. */
 export function fileSeen(record: FileRecord | null): UploadedFile | null {
   if (!record) return null;
-  const { workspace, ...file } = record;
+  const { workspace, by: _by, ...file } = record;
   return outOfScope(workspace ?? null) ? null : file;
 }
 
@@ -213,6 +214,10 @@ export class Uploads {
     }
   }
 
+  async sentBy(id: string): Promise<string | undefined> {
+    return (await this.kept(id))?.by;
+  }
+
   private async kept(id: string): Promise<FileRecord | null> {
     if (!ID.test(id)) return null;
     const record = await readJson(join(this.root, id, RECORD));
@@ -266,7 +271,7 @@ export class Uploads {
    *  its own. The type is `content_type`, else the request's when it names one (not octet-stream, not curl's form type),
    *  else the path's extension's, else octet-stream. The bytes stream to a dot-named file of their own under the root,
    *  never held whole; over MAX_UPLOAD_BYTES is 413, a `sha256` they do not have 422. Nothing is made until `commit`. */
-  async take(query: URLSearchParams, requestType: string | undefined, body: AsyncIterable<Buffer>): Promise<Received> {
+  async take(query: URLSearchParams, requestType: string | undefined, body: AsyncIterable<Buffer>, by?: string): Promise<Received> {
     const { path, sha, contentType } = sentInOneCall(query, requestType, (path) => this.problemOf(path));
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     const temp = tempOf(join(this.root, ".incoming"));
@@ -300,7 +305,7 @@ export class Uploads {
             await rename(temp, join(dir, BYTES));
             made = true;
             await uploadTestHooks.beforeRecord?.(dir);
-            await writeDurable(join(dir, RECORD), recordText(file, workspaceNow()));
+            await writeDurable(join(dir, RECORD), recordText(file, workspaceNow(), by));
           } catch (error) {
             // No record, no file: its folder and bytes go too, so nothing is left that the API cannot list or delete.
             await rm(dir, { recursive: true, force: true }).catch(() => undefined);
@@ -333,7 +338,7 @@ export class Uploads {
    *  Their length must be the reserved `size_bytes` and their hash the reserved `sha256` when one was given (422 at that
    *  field), and they are at most MAX_UPLOAD_BYTES (413). Then they are renamed into place and the file is ready. A
    *  ready file's bytes are checked the same way against its own and kept: the same bytes again change nothing. */
-  async receive(id: string, body: AsyncIterable<Buffer>): Promise<UploadedFile> {
+  async receive(id: string, body: AsyncIterable<Buffer>, by?: string): Promise<UploadedFile> {
     const file = await this.get(id);
     if (!file) throw new ApiError("not_found", `no file ${id}`);
     const dir = join(this.root, id);
@@ -393,7 +398,7 @@ export class Uploads {
         await rename(temp, join(dir, BYTES));
         kept = true;
         const ready: UploadedFile = { ...now, sha256, status: "ready" };
-        await writeDurable(join(dir, RECORD), recordText(ready, record?.workspace));
+        await writeDurable(join(dir, RECORD), recordText(ready, record?.workspace, by));
         return ready;
       });
     } finally {
@@ -482,11 +487,13 @@ export interface UploadStore {
   /** Makes the index idsIn reads whole: run once, as no request's, when idsIn finds none. */
   index?(): Promise<void>;
   remove(id: string): Promise<void>;
-  take(query: URLSearchParams, requestType: string | undefined, body: AsyncIterable<Buffer>): Promise<Received>;
+  take(query: URLSearchParams, requestType: string | undefined, body: AsyncIterable<Buffer>, by?: string): Promise<Received>;
   /** `making` (Received.commit's too): the id to give the file. One an earlier request already made under it is answered as
    *  it is, so a retry whose first request's server went down makes no second file. */
   reserve(body: Json, making?: Making): Promise<FileUploadAnswer>;
-  receive(id: string, body: AsyncIterable<Buffer>): Promise<UploadedFile>;
+  receive(id: string, body: AsyncIterable<Buffer>, by?: string): Promise<UploadedFile>;
+  /** Who sent the bytes of the file `id` (`by`, as its take or receive was given it); undefined when that was not kept. */
+  sentBy(id: string): Promise<string | undefined>;
   readyFiles(ids: readonly unknown[]): Promise<UploadedFile[]>;
   /** Marks `ids` as run `runId`'s, so retention keeps them (Mode 2's; Mode 1 sweeps no ready file). */
   mark?(ids: readonly string[], runId: string): Promise<void>;

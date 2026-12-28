@@ -22,7 +22,9 @@ import { type Cut, type ScrubCount, SCRUB_BUDGET_MS, SCRUB_RULES, scrubFailure, 
 import { type CommandFacts, commandFacts, isPlaceholder } from "./secret-rules.js";
 import { type CallContext, callContexts, effectContext, rowOutput } from "./share-context.js";
 import { WITHHELD_SIGN_IN } from "./run-view.js";
+import { GIVEN } from "./question-answers.js";
 import { cutFileText } from "./run-file-cut.js";
+import { UNREAD_FILES } from "./run-manifest.js";
 import { keyShaped } from "./secret-name.js";
 import { stable } from "./validate.js";
 
@@ -251,6 +253,28 @@ function rowsShared(rows: readonly unknown[]): unknown[] {
     }
     return "sandbox" in row ? [] : [row];
   });
+}
+
+/** `rows` and `files` without what a person gave from their device as an answer (device-answers.ts): the
+ *  file, its message's whole folder and the line that names the folder's files. The row says that something was given and
+ *  is not shared. What the agent said of it since is the agent's words, and stays. */
+export function withoutGiven(rows: readonly unknown[], files: readonly ExportFile[]): { rows: readonly unknown[]; files: readonly ExportFile[] } {
+  const folders = new Set<string>();
+  const kept = rows.map((row) => {
+    const { answers, text } = (row ?? {}) as { answers?: unknown; text?: unknown };
+    if (!Array.isArray(answers) || !answers.some((one) => one?.given)) return row;
+    const lines = typeof text === "string" ? text.split("\n") : [];
+    // Ours, and never a person's words: each of theirs is quoted after a start of our own (answerText).
+    const named = lines.findIndex((line) => line.startsWith("Files for this message") || line.startsWith(UNREAD_FILES));
+    const folder = named < 0 ? undefined : /"(inputs\/[^"/]+\/)/.exec(lines[named]!)?.[1];
+    if (folder) folders.add(folder);
+    return {
+      ...(row as object),
+      answers: answers.map(({ given: _given, ...one }) => one),
+      ...(typeof text === "string" ? { text: lines.filter((_, i) => i !== named).map((line) => (line.startsWith(GIVEN) ? `${GIVEN}something from their device, not shared` : line)).join("\n").trimEnd() } : {}),
+    };
+  });
+  return { rows: kept, files: folders.size ? files.filter((one) => ![...folders].some((folder) => one.path.startsWith(folder))) : files };
 }
 
 /** The bundle of one ended run: its body (canonical JSON, byte-identical for the same run) and its sha256. Throws
@@ -565,10 +589,11 @@ export async function runExport(runId: string, reads: ExportReads, options: Pick
   const contexts = callContexts(await reads.calls());
   const graph = view.kind === "workflow" ? await reads.graph() : null;
   const { files, truncated } = await reads.files();
+  const shared = withoutGiven(rows, files);
   const name = (typeof view.agent_id === "string" ? await reads.agentName(view.agent_id) : undefined) ?? "";
   const cut = await reads.cut();
   if (cut === "unreadable") throw new ApiError("forbidden", WITHHELD_SIGN_IN);
   // `make`: the server's export worker (export-pool.ts exportOffLoop); exportBundle on this thread where none is given.
   const { make = exportBundle, ...rest } = options;
-  return make({ runId, agent: { name }, view, rows, contexts, graph, files, filesTruncated: truncated, filesUncounted: cut.censusDigest !== undefined, held: cut.values, ...rest });
+  return make({ runId, agent: { name }, view, ...shared, contexts, graph, filesTruncated: truncated, filesUncounted: cut.censusDigest !== undefined, held: cut.values, ...rest });
 }
