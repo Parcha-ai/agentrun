@@ -208,7 +208,7 @@ test("the row of a question with choices says the question, without its choices 
   assert.equal(singleUse.summary, "Asked you: Where?");
   assert.equal(singleResult.summary, "Asked you: Where?: ok");
   for (const forbidden of ["Destination", "Move", "Stay", "Relocate", "Leave", "mv a b", "noop"]) {
-    assert.ok(!singleUse.summary.includes(forbidden), `single summary leaked ${forbidden}`);
+    assert.ok(!singleUse.summary.includes(forbidden), `single summary shows ${forbidden}`);
   }
   assert.equal(singleWaiting.summary, "Waiting for you: Where? [Move, Stay]");
 
@@ -226,12 +226,16 @@ test("the row of a question with choices says the question, without its choices 
   assert.equal(multiUse.summary, "Asked you: 1. Where? 2. When? 3. Why?");
   assert.equal(multiResult.summary, "Asked you: 1. Where? 2. When? 3. Why?: ok");
   for (const forbidden of ["Destination", "Timing", "Reason", "Move", "Stay", "Now", "Later", "Cleanup", "Release", "Relocate", "Right away", "mv a b"]) {
-    assert.ok(!multiUse.summary.includes(forbidden), `multi summary leaked ${forbidden}`);
+    assert.ok(!multiUse.summary.includes(forbidden), `multi summary shows ${forbidden}`);
   }
   assert.equal(multiWaiting.summary, "Waiting for you: 1. Where? [Move, Stay]\n\n2. When? [Now, Later]\n\n3. Why? [Cleanup, Release]");
 
   // Plain question and empty questions list stay unchanged.
   assert.equal(replay(plain).find(r => r.kind === "tool_use").summary, "Asked you: Why?");
+  const spacedRows = replay({ question: " Why?\n" });
+  assert.equal(spacedRows.find(r => r.kind === "tool_use").summary, "Asked you:  Why?\n");
+  assert.equal(spacedRows.find(r => r.kind === "waiting").summary, "Waiting for you:  Why?\n");
+  assert.equal(spacedRows.find(r => r.kind === "waiting").text, " Why?\n");
   const emptyRows = replay({ questions: [] });
   assert.equal(emptyRows.find(r => r.kind === "tool_use").summary, "Asked you: ");
   assert.equal(emptyRows.find(r => r.kind === "waiting").summary, "Waiting for you: the agent asked you a question");
@@ -253,7 +257,7 @@ test("the question row redacts held words before clipping its summary length", a
     assert.ok(use, `${phase}: tool_use row`);
     assert.ok(use.summary.length <= 500, `${phase}: summary capped at 500`);
     assert.ok(use.summary.endsWith("..."), `${phase}: summary clipped`);
-    assert.ok(!use.summary.includes("held"), `${phase}: no held prefix leaked`);
+    assert.ok(!use.summary.includes("held"), `${phase}: summary shows held prefix`);
     assert.equal(use.summary, `Asked you: ${prefix}[r...`, `${phase}: redacted before clipping`);
     assert.ok(!use.summary.includes("Move"), `${phase}: no choice label in summary`);
   };

@@ -157,14 +157,12 @@ const clip = (text: string, max: number): string => (text.length > max ? `${text
 const ASKED = "Asked you: ";
 /** The question words an `ask_person` call asked, without any choice labels, descriptions, previews, or headers. */
 function askedWords(args: Record<string, unknown>): string {
+  if (!Array.isArray(args.questions)) return typeof args.question === "string" ? args.question : "";
   const words: string[] = [];
-  if (typeof args.question === "string" && args.question.trim()) words.push(args.question.trim());
-  if (Array.isArray(args.questions)) {
-    for (const item of args.questions) {
-      if (item && typeof item === "object" && !Array.isArray(item)) {
-        const text = (item as Record<string, unknown>).question;
-        if (typeof text === "string" && text.trim()) words.push(text.trim());
-      }
+  for (const item of args.questions) {
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      const text = (item as Record<string, unknown>).question;
+      if (typeof text === "string" && text.trim()) words.push(text.trim());
     }
   }
   return words.length <= 1 ? (words[0] ?? "") : words.map((text, index) => `${index + 1}. ${text}`).join(" ");
