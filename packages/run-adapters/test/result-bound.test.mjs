@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { HOST_RESULT_MAX_CHARS } from '@parcha/agentrun-kernel';
-import { openDrive } from '@parcha/agentrun-kernel/kernel';
+import { hostToolDefs, openDrive } from '@parcha/agentrun-kernel/kernel';
 import { boundResult, RESULT_ALWAYS_WHOLE_CHARS, RESULT_CHARS_PER_TOKEN, RESULT_WINDOW_SHARE, resultMaxChars, toolBridge } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 
@@ -134,7 +134,15 @@ test("the bridge holds a call's result to its budget: the model's window, when t
 const lines = Array.from({ length: 750 }, (_, i) => String(i + 1).padEnd(63, '.'));
 const file = lines.join('\n');
 const budget = { contextWindow: 36_667 }; // 27,500 characters
-const fileTool = (name, text) => ({ ...bigTool(0), name, execute: async () => text });
+const definitions = hostToolDefs({ shell: 'local', maxExecS: 60 });
+const fileTool = (name, text) => ({ ...bigTool(0), name, inputSchema: definitions.find((tool) => tool.name === name).parameters, execute: async () => text });
+
+test('a custom read with a byte offset keeps its character cut', async () => {
+  const tool = { ...fileTool('read', file), inputSchema: { type: 'object', properties: { offset: { type: 'number', description: 'Byte offset' } } } };
+  const { text } = await toolBridge(await driveOf('bytes'), [tool], { budget }).call('read', { offset: 431 }, 'bytes');
+  cutOf(text, file, WINDOW_NOTE);
+  assert.equal(text, boundResult(file, budget).text);
+});
 const lineNote = /\n\[kept lines (\d+)-(\d+): the rest was cut to fit this model's context window\. Use offset=(\d+) to continue\.\]$/;
 
 for (const offset of [undefined, 431]) {

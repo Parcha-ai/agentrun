@@ -124,10 +124,11 @@ export interface ResultBound {
   firstLine?: number;
 }
 
-const lineTools = new Set(hostToolDefs({ shell: 'none', maxExecS: 0 }).filter((tool) => tool.lineOffset).map((tool) => tool.name));
+// The host binds each definition's parameters directly as inputSchema. A custom tool can share its name.
+const lineSchemas = new Set(hostToolDefs({ shell: 'none', maxExecS: 0 }).filter((tool) => tool.lineOffset).map((tool) => tool.parameters));
 
-export function firstLineOf(name: string, args: unknown): number | undefined {
-  if (!lineTools.has(name)) return undefined;
+export function firstLineOf(schema: object | undefined, args: unknown): number | undefined {
+  if (!schema || !lineSchemas.has(schema)) return undefined;
   const offset = (args as { offset?: number } | null)?.offset ?? 1;
   return Number.isSafeInteger(offset) && offset > 0 ? offset : undefined;
 }
@@ -253,7 +254,7 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
         );
         // A tool answers in text, or in text with images (a screenshot) and its value: they come back as recorded.
         const { text: whole, images, structured } = typeof output === 'object' && output !== null ? (output as ToolOutput) : { text: String(output), images: undefined, structured: undefined };
-        const { text, truncated } = await deliver(callId, String(whole), nested, undefined, firstLineOf(tool.name, args));
+        const { text, truncated } = await deliver(callId, String(whole), nested, undefined, firstLineOf(tool.inputSchema, args));
         if (fresh && live) ctx.live({ type: 'tool_end', name: tool.name, callId, result: text, ...(truncated ? { truncated } : {}) });
         return { text, isError: false, ...(images?.length ? { images } : {}), ...(structured !== undefined ? { structured } : {}), ...(truncated ? { truncated } : {}) };
       } catch (err) {
@@ -291,7 +292,7 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
       // effect's failure does, so the harness is never handed it.
       const handed = async (whole: string, error?: true): Promise<{ text: string; truncated?: true }> => {
         try {
-          return await deliver(callId, whole, nested, error, firstLineOf(tool.name, args));
+          return await deliver(callId, whole, nested, error, firstLineOf(tool.inputSchema, args));
         } catch (err) {
           ctx.halt?.(err);
           throw err;

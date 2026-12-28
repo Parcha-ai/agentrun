@@ -559,7 +559,8 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   // Whether the session is stopping its turn (interrupt, settleOpenTurn) until the next send: a call let go then is closed
   // by the stopped turn's end, as interrupted (piTool).
   let stopping = false;
-  const tools = [...spec.tools.filter((tool) => !owned.has(tool.name)).map((tool) => piTool(tool, io, (callId) => (io.gate ? (passed.has(callId) ? 0 : 1) : undefined), touched, nestedRefusals, windowOf, turnOf, restoreOf, () => stopping)), ...(options.tools ?? []).map((tool) => announcing(tool, io))];
+  const hostTools = spec.tools.filter((tool) => !owned.has(tool.name));
+  const tools = [...hostTools.map((tool) => piTool(tool, io, (callId) => (io.gate ? (passed.has(callId) ? 0 : 1) : undefined), touched, nestedRefusals, windowOf, turnOf, restoreOf, () => stopping)), ...(options.tools ?? []).map((tool) => announcing(tool, io))];
   // A refused call's words (the gate's deny, main's), by call: its result is those words alone, as main gives them.
   const refusals = refusalWords();
   // The conversations whose next summary goes up to the last answer: from a request refused as too long to that summary's
@@ -628,7 +629,8 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           // cannot be read keeps what the tool did, held to the window's bound alone: a run that may have spent is never
           // replaced by an error the model would answer by running it again.
           const turn = call.parent === undefined && (await restoreOf(api.conversationId, hookContext).then(() => true, () => false)) ? turnOf(api.conversationId) : undefined;
-          return (await boundPiResult(result, windowOf(agent?.model), turn ? { turn, callId: call.id } : undefined, firstLineOf(call.name, call.arguments))) as never;
+          const schema = hostTools.find((tool) => tool.name === call.name)?.inputSchema;
+          return (await boundPiResult(result, windowOf(agent?.model), turn ? { turn, callId: call.id } : undefined, firstLineOf(schema, call.arguments))) as never;
         },
       }),
       // An answer's cost is the runner's booking of its request, never pi's $0 for a model it has no price for: set on
@@ -1117,7 +1119,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
       }), letGo);
       // The answer's text within the bound for the calling agent's model (its window, when the host knows it), as the
       // tool bridge holds a bridged harness's; the host's record of the call (its tool_end) carries the same text.
-      const { text, truncated } = await boundText(answer.text, max, Boolean(answer.isError), claim, firstLineOf(tool.name, args));
+      const { text, truncated } = await boundText(answer.text, max, Boolean(answer.isError), claim, firstLineOf(tool.inputSchema, args));
       // A call let go while the session stops its turn has no outcome: it gets no tool_end, so the stopped turn's end closes
       // it as interrupted, never as failed. One let go while the turn goes on (a script's deadline cut a nested call) ends
       // here, an error in the let-go words, so its record closes.

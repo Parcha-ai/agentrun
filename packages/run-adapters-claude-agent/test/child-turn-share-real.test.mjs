@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { hostToolDefs } from '@parcha/agentrun-kernel/kernel';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { claudeAgentAdapter, verifyClaudeAgent } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic } from '@parcha/agentrun-harness-claude/testing';
@@ -55,13 +56,13 @@ async function reading(t, { agents, files, atOnce, mainFiles = 0 }) {
     for (const read of one.queue.splice(0, atOnce)) {
       const id = `toolu_${++ids}`;
       one.asked.set(id, { ...read, held });
-      calls.push({ id, name: 'mcp__hands__read', input: { offset: read.offset } });
+      calls.push({ id, name: 'mcp__hands__read', input: { path: String(read.file), offset: read.offset } });
     }
     return calls.length ? { tools: calls } : { text: `${one.name} read all` };
   } });
   t.after(() => provider.close());
   const file = ('word '.repeat(12) + 'end\n').repeat(SIZE / 64);
-  const tool = { name: 'read', description: 'Reads the next file, from a line on.', inputSchema: { type: 'object', properties: { offset: { type: 'number' } } }, replay: 'safe', call: async ({ offset = 1 }) => ({ text: file.slice((offset - 1) * 64) }) };
+  const tool = { name: 'read', description: 'Reads the next file, from a line on.', inputSchema: hostToolDefs({ shell: 'none', maxExecS: 60 }).find((def) => def.name === 'read').parameters, replay: 'safe', call: async ({ offset = 1 }) => ({ text: file.slice((offset - 1) * 64) }) };
   const store = memorySessionStore();
   const events = [];
   const booked = [];
