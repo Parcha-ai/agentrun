@@ -571,6 +571,16 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     else tooLong.delete(String(conversationId));
     run.summariseAll?.(tooLong.size > 0);
   };
+  // Failed background summary task ids seen in the current turn of each conversation, capped at two tries; kept in
+  // memory for the turn, so a new runner that takes over the run may try twice more.
+  const FAILED_BACKGROUND_SUMMARY_TRIES = 2;
+  const startedBackgroundSummaries = new Map<string, Set<string>>();
+  const failedBackgroundSummaries = new Map<string, Set<string>>();
+  const clearBackgroundSummaries = (conversationId: unknown): void => {
+    const key = String(conversationId);
+    startedBackgroundSummaries.delete(key);
+    failedBackgroundSummaries.delete(key);
+  };
   const extension = defineExtension({
     name: `agentrun-session-${spec.key}`,
     tools,
@@ -687,19 +697,48 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           for (const compaction of pending) await durableWait((at) => run.harness.waitForTask(compaction.taskId, at), hookContext);
           return undefined;
         },
-        onRunEnd: (_end, api) => summariseAll(api.conversationId, false),
+        onRunEnd: (_end, api) => {
+          summariseAll(api.conversationId, false);
+          clearBackgroundSummaries(api.conversationId);
+        },
       }),
       hook(CompactionTask, {
         // A background summary that finished between a tool round and the next request waits in pi's inbox for the next
         // round, and that request still looks long: pi would start a second one of the same messages beside it. It is
-        // declined. One a request waits for (blocking), one after a request refused as too long and one asked for by hand
-        // are never declined.
+        // declined. After two failed background summaries in one turn of a conversation, further background summaries are
+        // also declined until the turn ends or a summary is written. One a request waits for (blocking), one after a
+        // request refused as too long and one asked for by hand are never declined.
         beforeCompact: async ({ reason }, api, hookContext: Context) => {
           if (reason === "threshold") {
+            const key = String(api.conversationId);
             const live = await api.snapshot(LiveDoc, api.conversationId, hookContext);
             const inbox = await api.snapshot(InboxDoc, api.conversationId, hookContext);
             const waits = inbox?.items.some((item) => item.mode === "write" && item.entry.kind === CompactionEntry.kind);
+            const own = live?.compactions?.find((compaction) => compaction.taskId === api.taskId);
+            const background = own?.blocking === false;
+            const failedId = live?.compactionFailure ? String(live.compactionFailure.taskId) : undefined;
+            if (!failedId) {
+              failedBackgroundSummaries.delete(key);
+            } else if (startedBackgroundSummaries.get(key)?.has(failedId)) {
+              let seen = failedBackgroundSummaries.get(key);
+              if (!seen) {
+                seen = new Set();
+                failedBackgroundSummaries.set(key, seen);
+              }
+              seen.add(failedId);
+            }
             if (waits && !live?.compactions?.some((compaction) => compaction.blocking)) return { kind: "decline" };
+            if (background && (failedBackgroundSummaries.get(key)?.size ?? 0) >= FAILED_BACKGROUND_SUMMARY_TRIES) {
+              return { kind: "decline" };
+            }
+            if (background) {
+              let started = startedBackgroundSummaries.get(key);
+              if (!started) {
+                started = new Set();
+                startedBackgroundSummaries.set(key, started);
+              }
+              started.add(String(api.taskId));
+            }
           }
           summariseAll(api.conversationId, false);
           return undefined;
