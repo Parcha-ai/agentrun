@@ -716,6 +716,11 @@ async function runTurn(turnId, clientId, text) {
   notify('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed', error: null, items: [] } });
 }
 
+function turnErrorMessage(err) {
+  const cause = err.cause?.code ?? err.cause?.message;
+  return cause == null ? err.message : `${err.message}: ${cause}`;
+}
+
 async function handle(m) {
   if (methodLog) appendFileSync(methodLog, `${m.method ?? 'response'}\n`);
   if (frameLog) appendFileSync(frameLog, `${JSON.stringify({ at: Date.now(), pid: process.pid, frame: m })}\n`);
@@ -803,12 +808,13 @@ async function handle(m) {
       reply({ turn: { id: turnId, status: 'inProgress', items: [] } });
       return void runTurn(turnId, p.clientUserMessageId, text).catch((err) => {
         // As Codex ends a turn on an error it won't retry (a 4xx from its provider): the error, then the turn, failed.
-        process.stderr.write(`turn failed: ${err.message}\n`);
-        notify('error', { threadId: thread.id, turnId, error: { message: err.message }, willRetry: false });
-        write('event_msg', { type: 'error', message: err.message });
+        const message = turnErrorMessage(err);
+        process.stderr.write(`turn failed: ${message}\n`);
+        notify('error', { threadId: thread.id, turnId, error: { message }, willRetry: false });
+        write('event_msg', { type: 'error', message });
         write('event_msg', { type: 'task_complete', turn_id: turnId, last_agent_message: null });
         active = undefined;
-        notify('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'failed', error: { message: err.message }, items: [] } });
+        notify('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'failed', error: { message }, items: [] } });
       });
     }
     case 'turn/steer': {
