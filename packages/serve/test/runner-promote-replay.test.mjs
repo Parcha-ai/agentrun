@@ -344,6 +344,37 @@ test("a check with no input it takes, where one run it could be checked on keeps
   assert.ok((await promotionsOf(server.learning, "agent-1")).some((one) => one.decided === "replaying"), "its check was reserved");
 });
 
+// A run with an uploaded file is never an input, so its unread egress is never waited on: with no other input it takes,
+// the check is decided on this claim.
+test("a check whose only unread-egress run came with an uploaded file, and no other input fits, is decided instead of waiting", { timeout: 180_000 }, async (t) => {
+  const { server, start, replays, dir } = await world(t, { prior: 2, priorExtra: (i) => (i === 0 ? { egress: "open-v2" } : { input: { content: "Hello?" } }) });
+  const db = await raw(join(dir, "store.sqlite"), { timeout: 30_000 });
+  await db.run("UPDATE run_launch SET body = json_set(body, '$.files', json('[\"file-1\"]')) WHERE run_id = ?", "prior-0");
+  await db.close();
+  assert.equal((await start("run-1", "What is six times seven")).metrics?.path, "agent");
+  assert.deepEqual((await promotionsOf(server.learning, "agent-1")).map((one) => one.decided), ["hold"], "decided on this claim, not left undecided");
+  assert.deepEqual(await replays(), [], "nothing replayed");
+});
+
+// The run whose own end wrote the revision is listed first among its check's runs. One that keeps an unread egress and
+// came with an uploaded file is never an input either, so with no other input the check is decided at that end.
+test("a check of what a run wrote at its own end, where that run keeps an unread egress and came with an uploaded file, is decided instead of waiting", { timeout: 180_000 }, async (t) => {
+  const { server, launchOf, ended, replays, dir, proxy } = await world(t, { prior: 2, learning: { serve_after: 3 }, flows: [], priorExtra: () => ({ input: { content: "Hello?" } }), hold: (body) => body.includes("Seven times seven") });
+  await server.runs.create({ id: "run-learned-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { ...launchOf("Seven times seven", (await seedOf(dir, server, "agent-1")).sha), egress: "open-v2" } });
+  await until(async () => proxy.holding.size > 0, "the run's model request held");
+  const db = await raw(join(dir, "store.sqlite"), { timeout: 30_000 });
+  await db.run("UPDATE run_launch SET body = json_set(body, '$.files', json('[\"file-1\"]')) WHERE run_id = ?", "run-learned-1");
+  await db.close();
+  // What the run wrote: a commit it names (landWorkflows' first is run-learned-1's).
+  await landWorkflows(dir, "agent-1", FLOWS);
+  proxy.release();
+  await ended("run-learned-1");
+  // Its compile's own draft may be held too; the check's record is the one with nothing to check it on.
+  const checked = async () => (await promotionsOf(server.learning, "agent-1")).find((one) => one.reason?.startsWith("nothing to check it on"));
+  assert.equal((await until(checked, "its check decided at the run's end", 20_000)).decided, "hold", "decided at that end, not left waiting");
+  assert.deepEqual(await replays(), [], "nothing replayed");
+});
+
 test("a new digest is checked before it serves: the agent takes the run meanwhile, its tool never given the revision; at the bar, the next run is served first", { timeout: 180_000 }, async (t) => {
   const { server, gw, logs, start, replaysEnded } = await world(t);
   const first = await start("run-1", "What is six times seven");
