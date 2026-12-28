@@ -5,6 +5,10 @@
 // TUI is told in one line, the CLI dials the run's session until it is up, and only then is the TUI's socket closed, for
 // Codex to reconnect to a session that answers, its draft kept. Nothing the TUI sends meanwhile is kept or replayed: each
 // request is refused, so a message goes back into its box.
+//
+// A run that waits for its person has no session either: one that asks a question, or that is finished. The TUI is told
+// which, and the next message typed is handed to the run (`post`), which has a session again for it.
+import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 
 export const SAY_AWAY = "Reconnecting to the run. Your draft stays; this terminal comes back by itself.";
@@ -24,6 +28,27 @@ const BACK_MS = 1_500;
 const SENDS = new Set(["turn/start", "turn/steer"]);
 /** The requests whose answer puts the TUI on a conversation. */
 const OPENS = new Set(["thread/start", "thread/resume", "thread/fork"]);
+/** A message with more than words in it, typed while the run has no session to take a file or a picture. */
+export const WORDS_ONLY = "Not sent: only words go in now. Send them alone.";
+/** The words of a turn/start or turn/steer, undefined when it holds anything else (a picture, a skill). */
+const wordsOf = (input) => (Array.isArray(input) && input.length > 0 && input.every((one) => one?.type === "text" && typeof one.text === "string") ? input.map((one) => one.text).join("\n") : undefined);
+/** What the TUI is sent for a message the run took: the answer to its request, a turn under way (drawn anew once it has
+ *  the session again), then the message said back under the TUI's own id for it. A message not said back is one Codex
+ *  keeps as unconfirmed, queued to be sent again. */
+function taken({ id, method, params }) {
+  const steer = method === "turn/steer";
+  const turnId = steer && typeof params.expectedTurnId === "string" ? params.expectedTurnId : randomUUID();
+  const now = Date.now();
+  const turn = { id: turnId, clientTurnId: null, rootTurnId: turnId, items: [], itemsView: "notLoaded", status: "inProgress", error: null, startedAt: Math.floor(now / 1000), completedAt: null, durationMs: null };
+  const on = { threadId: params.threadId, turnId };
+  const item = { type: "userMessage", id: randomUUID(), clientId: params.clientUserMessageId ?? null, content: params.input };
+  return [
+    { id, result: steer ? { turnId } : { turn } },
+    ...(steer ? [] : [{ method: "turn/started", params: { threadId: params.threadId, turn } }]),
+    { method: "item/started", params: { ...on, item, startedAtMs: now } },
+    { method: "item/completed", params: { ...on, item, completedAtMs: now } },
+  ];
+}
 
 /** The wait before dial `n` (from 0) of a session that is away: doubling up to 8 s, spread over its upper half so many
  *  terminals do not reach a new runner together. */
@@ -138,16 +163,24 @@ function pass(to, from, bytes) {
   }
 }
 
-/** The gaps of one TUI. `dialSession(signal)`: one dial of the run's session, `"up"`, `"away"` (dial again), or `"over"`
- *  (the run ended or the attach is refused; the caller closes the TUI). `over(code, reason)`: whether a close the server
- *  sent is one the TUI is to be given (the run's end, a refusal). `say(message)`: a plain line in the conversation on
+/** The gaps of one TUI. `dialSession(signal)`: one dial of the run's session, `"up"`, `"away"` (dial again), `"over"`
+ *  (the run ended or the attach is refused; the caller closes the TUI), or what the run waits for (dial again):
+ *  `{ words, takes }`, its words for the TUI and, when the next message typed is what it waits for, `takes`, handed to
+ *  `post(text, takes)`, which resolves to why the run did not take it, or undefined. `over(code, reason)`: whether a close
+ *  the server sent is one the TUI is to be given (a refusal, a pause). `atEnd(code, reason)`: at a close for the run's end,
+ *  a promise of whether the run goes on from a next message (false: the caller closes the TUI); undefined at any other.
+ *  `holds()`: whether a TUI with its conversation is here to be told of it. `waits()`: the
+ *  `takes` of the run now, if any. `say(message)`: a plain line in the conversation on
  *  screen, false when there is none to write it to now. `link(local, remote)` joins the TUI's socket to the
  *  server's, past the handshake the caller sent: `dropped()` once the server's side has closed, `gone()` once the TUI's
  *  has. */
-export function codexGaps({ dialSession, over, random }) {
+export function codexGaps({ dialSession, post, over, atEnd = () => undefined, random }) {
   // A gap is said once, and its end once, however many connections it takes.
   let away = false;
+  // What the run was last found waiting for, said once.
+  let waits;
   const sayers = new Set();
+  const holders = new Set();
   const link = (local, remote) => {
     const asked = new Map();
     const stop = new AbortController();
@@ -171,17 +204,47 @@ export function codexGaps({ dialSession, over, random }) {
       return true;
     };
     sayers.add(say);
+    const holding = () => opened && !final && !local.destroyed;
+    holders.add(holding);
     const refuse = (id, code, message) => tell({ id, error: { code, message } });
-    const redial = async () => {
-      for (let n = 0; ; n++) {
+    const sayAway = () => {
+      if (!away) note("Started", SAY_AWAY);
+      away = true;
+    };
+    // Counted from 0 again by a message the run took: its session is on its way.
+    let n = 0;
+    const redial = async (end) => {
+      if (end && !(await end)) return;
+      for (; ; n++) {
         await sleep(redialMs(n, random), undefined, { signal: stop.signal });
         const found = await dialSession(stop.signal);
         if (stop.signal.aborted || found === "over") return;
         // Codex's own reconnect takes it from here, at once.
-        if (found === "up") return void local.destroy();
+        if (found === "up") return void ((waits = undefined), local.destroy());
+        if (found === "away") sayAway();
+        else if (found.words !== waits?.words && !posting) {
+          note("Started", found.words);
+          away = true;
+        }
+        if (!posting) waits = found === "away" ? undefined : found;
       }
     };
-    const hold = () => {
+    // One at a time: a second message typed meanwhile goes back into its box.
+    let posting = false;
+    const give = async ({ id, method, params }) => {
+      const text = wordsOf(params?.input);
+      if (!waits?.takes || posting) return refuse(id, -32600, waits && !posting ? `Not sent: ${waits.words}` : NOT_SENT);
+      if (text === undefined || !text.trim()) return refuse(id, -32600, WORDS_ONLY);
+      const { takes } = waits;
+      posting = true;
+      const why = await post(text, takes).catch(() => NOT_SENT);
+      posting = false;
+      if (why !== undefined) return refuse(id, -32600, why);
+      waits = undefined;
+      n = 0;
+      for (const message of taken({ id, method, params })) tell(message);
+    };
+    const hold = (end) => {
       if (held || final || local.destroyed) return;
       // A connection with no conversation yet is Codex still connecting, which its own tries are for; bytes that cannot be
       // read, or stop part way through a message (one in fragments, or too long to hold), leave nowhere to write a line.
@@ -190,9 +253,8 @@ export function codexGaps({ dialSession, over, random }) {
       if (local.isPaused()) local.resume();
       for (const id of asked.values()) refuse(id.id, -32603, UNCONFIRMED);
       asked.clear();
-      if (!away) note("Started", SAY_AWAY);
-      away = true;
-      redial().catch(() => {});
+      if (!end) sayAway();
+      redial(end).catch(() => {});
     };
     const serverText = messages((text) => {
       const message = parsed(text);
@@ -222,7 +284,7 @@ export function codexGaps({ dialSession, over, random }) {
         if (!opened || over(code, payload.subarray(2).toString("utf8"))) return void ((final = true), pass(local, remote, raw));
         // The session stopped while the run goes on: answered as a close is, and never handed to the TUI.
         remote.end(Buffer.from([0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8]));
-        hold();
+        hold(atEnd(code, payload.subarray(2).toString("utf8")));
       },
     });
     const clientText = messages((text) => {
@@ -230,7 +292,7 @@ export function codexGaps({ dialSession, over, random }) {
       if (!message || message.method === undefined) return;
       // An answer (no method) to a question of the server's, or a notification: nothing to say while away.
       if (message.id === undefined) return;
-      if (held) return refuse(message.id, -32600, SENDS.has(message.method) ? NOT_SENT : NOT_DONE);
+      if (held) return SENDS.has(message.method) ? void give(message) : refuse(message.id, -32600, NOT_DONE);
       asked.set(JSON.stringify(message.id), { id: message.id, method: message.method });
     });
     const clientFrames = wholeFrames({
@@ -266,6 +328,7 @@ export function codexGaps({ dialSession, over, random }) {
       },
       gone() {
         sayers.delete(say);
+        holders.delete(holding);
         stop.abort();
         clearTimeout(back);
         remote.destroy();
@@ -273,7 +336,7 @@ export function codexGaps({ dialSession, over, random }) {
     };
   };
   /** For a TUI started anew: nothing is said of a gap another one was in. */
-  const fresh = () => void (away = false);
+  const fresh = () => void ((away = false), (waits = undefined));
   const say = (message) => [...sayers].some((one) => one(message));
-  return { link, fresh, say };
+  return { link, fresh, say, holds: () => [...holders].some((one) => one()), waits: () => waits?.takes };
 }

@@ -9,7 +9,8 @@
 // so this listens on a private unix socket, and for each connection of the TUI's re-sends its handshake to the server
 // with the token (the TUI never sees it), then pipes the bytes both ways. The run holds between turns while a client is
 // attached and a short while after the last one leaves, then ends as any run does; `agentrun codex --run RUN_ID`
-// attaches to a run still going, and a message (the console's, `agentrun runs message`) continues one that ended.
+// attaches to a run still going, and a message (the console's, `agentrun runs message`, or the next one typed in a TUI
+// still open) continues one that ended.
 //
 // The agent is the project: run in a checkout whose origin is on GitHub, it runs the agent bound to that repo (its
 // `repo`, owner/name), and makes one when there is none. The run keeps one Codex thread: the TUI opens it (Codex's
@@ -19,6 +20,7 @@
 // no --agent, the command runs AGENTRUN_CODEX_AGENT, else the codex agent made for the caller, one each member of the
 // workspace (a teammate's plain start never lands on it, though they can name it as any agent), made once (pane.mjs ownAgent).
 import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { constants as osConstants, homedir } from "node:os";
@@ -27,7 +29,7 @@ import { codexGaps } from "./codex-gap.mjs";
 import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
 import { PinError, cacheOf, socketIn } from "./pin.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, cancelUnattached, dial, endOf, END_READ_MS, endRead, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, probe, recordPace, REFUSED, refusedMessages, RUN_PAUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, cancelUnattached, dial, endOf, END_READ_MS, endRead, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, probe, recordPace, REFUSED, refusedMessages, RUN_PAUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
 
 /** `text` with no terminal control in it: escape sequences (CSI, OSC, DCS and the rest) and every C0 and C1 control but a
  *  line break and a tab, so a run's answer printed to a terminal can't move its cursor, retitle it, or write its clipboard;
@@ -211,6 +213,8 @@ export function keptTerminal(out, stdin = process.stdin, run = spawnSync) {
 
 /** How long a TUI has to end after a SIGTERM or SIGHUP passed on to it, or one of this command's own, before a SIGKILL. */
 const KILL_MS = 5_000;
+/** How long a message typed while the run has no session waits for the server's answer. */
+const POST_MS = 15_000;
 
 /** `child` asked to end (`signal`), then made to after `killMs`: a TUI that hangs, or takes no SIGTERM, never holds this
  *  command and its folder. */
@@ -399,16 +403,40 @@ export function textMessages(onText, { handshake = false, wanted = () => true, l
 
 /** Whether a close the server sent is one the TUI is to have (the run ended or paused, the attach refused). Any other is
  *  its session going away: a gap (codex-gap.mjs). */
-export const serversClose = (code, reason) => [RUN_ENDED, RUN_PAUSED].some((close) => code === close.code && reason === close.reason) || REFUSED_CLOSES.has(code);
+export const serversClose = (code, reason) => (code === RUN_PAUSED.code && reason === RUN_PAUSED.reason) || REFUSED_CLOSES.has(code);
+const runsEnd = (code, reason) => code === RUN_ENDED.code && reason === RUN_ENDED.reason;
 
 /** A refusal of a redial that no later dial changes: a 4xx but 404 (a session not up yet, or a run that is gone: the
  *  run's read says which), 408 and 429. */
 const finalRefusal = (status) => status >= 400 && status < 500 && status !== 404 && status !== 408 && status !== 429;
 
-/** One dial of run `runId`'s session while it is away (codex-gap.mjs): "up", "away", or "over", the TUI then closed
- *  through `onRefused(words)`, or `onCap(run)` with the read of a run that waits at its cap. A run that ended is the run
- *  watch's to close. */
-function sessionDial({ cli, target, io, runId, path, onRefused, onCap }) {
+/** What run `answer` (GET /runs/{id}) waits for, for the TUI of a session it has none of (codex-gap.mjs): a person's
+ *  answer to its question, the message that goes on with a finished run, or an answer given elsewhere. */
+export function waitsFor(answer) {
+  if (answer?.status === "completed") return { words: "The run is finished. Your next message here goes on with it.", takes: { ended: true } };
+  if (answer?.status !== "input_required") return undefined;
+  const { kind, question, asked_at: at } = answer.pending ?? {};
+  if (kind === "question" && at) return { words: `The run asks: ${printable(question ?? "").slice(0, 1_000)} Your next message here is the answer.`, takes: { at } };
+  const words = waitingOn(answer.pending, (tool) => printable(tool ?? "").slice(0, 100));
+  return words && { words: `The run ${words}.` };
+}
+
+/** Hands a message typed in the TUI to a run with no session (`takes`, waitsFor's): why it was not taken, or undefined.
+ *  One whose answer was lost goes under the same key when it is typed again, so the run has it once. */
+export function messagePost({ cli, target, io, runId }) {
+  let last;
+  return async (content, { at }) => {
+    if (last?.content !== content || last.at !== at) last = { content, at, key: randomUUID() };
+    const send = () => call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(at ? { question_asked_at: at } : {}) }, { headers: { "idempotency-key": last.key }, signal: AbortSignal.timeout(POST_MS) }).catch(() => ({}));
+    const { answer, refused } = await send();
+    if (answer) return void (last = undefined);
+    return refused ? `Not sent: ${printable(refused.message).slice(0, 300)}` : "Not confirmed: no answer came. Press Enter again: the run takes it once.";
+  };
+}
+
+/** One dial of run `runId`'s session while it is away (codex-gap.mjs): "up", "away", what the run waits for (waitsFor), or
+ *  "over", the TUI then closed through `onRefused(words)`, or `onEnd(run)` with the read of a run that waits at its cap or ended for good. */
+function sessionDial({ cli, target, io, runId, path, onRefused, onEnd }) {
   const base = new URL(target.base);
   return async (signal) => {
     const { status, message } = await probe(base, path, target.token, signal, { refusal: finalRefusal });
@@ -417,8 +445,10 @@ function sessionDial({ cli, target, io, runId, path, onRefused, onCap }) {
     const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, { signal: AbortSignal.any([signal, AbortSignal.timeout(WATCH_MS)]) }).catch(() => undefined);
     if (read?.refused && [401, 403, 404, 410].includes(read.refused.status)) return onRefused(read.refused.status === 404 ? `Run ${runId} was not found.` : read.refused.message, false), "over";
     // Paused at its cap, it has no session until the cap is raised: said, never waited out.
-    if (atCap(read?.answer, runId, "")) return onCap(read.answer), "over";
-    return "away";
+    if (atCap(read?.answer, runId, "")) return onEnd(read.answer), "over";
+    const waits = waitsFor(read?.answer);
+    if (waits) return waits;
+    return endOf(read?.answer) ? (onEnd(read.answer), "over") : "away";
   };
 }
 
@@ -561,11 +591,19 @@ export const CODEX = {
       refusedWith ??= reason;
       refuse();
     };
+    const finished = async () => {
+      const read = await endRead(async (signal) => (await readRun(signal))?.answer, true).catch(() => undefined);
+      return endOf(read) === "completed" || (end(undefined, read), false);
+    };
     const gaps = codexGaps({
-      dialSession: sessionDial({ cli, target, io, runId, path, onRefused, onCap: (run) => end(undefined, run) }),
+      dialSession: sessionDial({ cli, target, io, runId, path, onRefused, onEnd: (run) => end(undefined, run) }),
+      post: messagePost({ cli, target, io, runId }),
       over: serversClose,
+      // At the run's end a TUI with its conversation stays where the run is finished, for its next message; any other end, or
+      // one that is never written, closes it.
+      atEnd: (code, reason) => (runsEnd(code, reason) ? finished() : undefined),
     });
-    const server = await relay(sock, base, path, target.token, () => end(), onRefused, () => void (heardOnce = true), () => pause(), gaps, silentMsOf(env));
+    const server = await relay(sock, base, path, target.token, () => gaps.holds() || end(), onRefused, () => void (heardOnce = true), () => pause(), gaps, silentMsOf(env));
     // The TUI is a client alone: a CODEX_HOME of its own (none of this machine's config or sign-in), and no token of ours.
     const home = join(dir, "home");
     mkdirSync(home, { mode: 0o700 });
@@ -622,7 +660,7 @@ export const CODEX = {
         const over = endOf(read?.answer);
         // At its end the TUI goes with the run: said after.
         if (!over) unsaid = unsaid.filter((line) => !gaps.say(line));
-        if (over) end(over);
+        if (over && !(over === "completed" && gaps.holds())) end(over);
         // Paused while this terminal was not connected to hear it (a laptop asleep): as at the server's close for it.
         else if (first !== true && read?.answer?.idle_paused === true) pause();
       };
@@ -637,6 +675,8 @@ export const CODEX = {
       reads.abort();
       // Codex gave up on a lost connection before a watching read came: a run paused meanwhile is told as one.
       if (!paused && code !== 0 && !signals.by && !ended && refusedWith === undefined) paused = (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer?.idle_paused === true;
+      // Left while the run was finished: told as ended.
+      if (gaps.waits()?.ended) ended ??= { status: "completed" };
       if (!paused || signals.by || ended || refusedWith !== undefined) {
         signals.off();
         break;
