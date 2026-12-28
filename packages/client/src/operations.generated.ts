@@ -1073,6 +1073,12 @@ export type Run = {
       message_id: string;
       at: string;
     };
+    moves?: Array<{
+      to: "model_key" | "host_login";
+      after_turn: string;
+      message_id: string;
+      at: string;
+    }>;
   };
   plan_limit?: {
     limit?: string;

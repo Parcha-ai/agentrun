@@ -1397,6 +1397,7 @@ __all__ = [
     "RunListWorkingItemSpendToolsLinesItem",
     "RunModelPayer",
     "RunModelPayerMoved",
+    "RunModelPayerMovesItem",
     "RunNative",
     "RunNativeSelector",
     "RunNativeUsage",
@@ -8581,9 +8582,17 @@ class _RunModelPayerRequired(TypedDict):
 
 class RunModelPayer(_RunModelPayerRequired, total=False):
     moved: RunModelPayerMoved
+    moves: list[RunModelPayerMovesItem]
 
 
 class RunModelPayerMoved(TypedDict):
+    after_turn: str
+    message_id: str
+    at: str
+
+
+class RunModelPayerMovesItem(TypedDict):
+    to: Literal["model_key", "host_login"]
     after_turn: str
     message_id: str
     at: str

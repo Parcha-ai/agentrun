@@ -3101,10 +3101,13 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         return undefined;
       }
     };
+    /** The host's words for the plan's limit this request met after its answer began: its booking keeps them in place of
+     *  the provider's own, which may name the person or their account. */
+    let planSaid: string | undefined;
     /** Ends the turn on a plan's limit the provider met after its answer began (`event`, the stream's error): before the
      *  client has the event, which it would ask again on, and until the harness opens its next turn no other is sent. */
     const tellPlanLimit = (event: string): void => {
-      if (!options.planRefused || !policy.finalError || route.free || stopTold !== undefined) return;
+      if (!options.planRefused || !policy.finalError || route.free) return;
       let final: ReturnType<NonNullable<ProviderPolicy["finalError"]>>;
       try {
         const data = JSON.parse(event.split("\n").filter((each) => each.startsWith("data:")).map((each) => each.slice(5)).join("\n")) as { error?: unknown; response?: { error?: unknown } | null };
@@ -3115,6 +3118,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
       const words = final?.planLimit && planWords({ why: "plan_limit", limit: final.planLimit });
       if (!final || words === undefined) return;
+      planSaid = words;
+      if (stopTold !== undefined) return;
       say(`model proxy (${policy.id}): the provider's error answer ends the run`, { status: 200, code: final.code });
       stopTold = "stopped at a limit of the plan it runs on";
       tellFinal(words, final.code);
@@ -3510,12 +3515,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         // and is booked at an unknown cost as any answer cut short. Missing content is no proof of a refusal, and the error
         // a stop's abort ends a stream in (stoppedByClient) is ours, never the provider's refusal: the stop counts it.
         if (!stoppedByClient && failed !== undefined && reported === undefined && !(policy.contentBytesOf && sentOf.bytes("content") > 0) && !outputBeganIn(kept)) {
-          refusedIn = wordsOf(failed.words);
+          refusedIn = planSaid ?? wordsOf(failed.words);
           say(`model proxy (${policy.id}): the provider refused the request inside its answer (${failed.rateLimit ? "a rate limit" : "an error"}); booked at nothing`);
         }
       }
       if (failed !== undefined && refusedIn === undefined) {
-        erredIn = wordsOf(failed.words);
+        erredIn = planSaid ?? wordsOf(failed.words);
         say(`model proxy (${policy.id}): the provider ended its answer in an error; booked at what it reported${unread && reported === undefined ? " (none: an unknown cost)" : ""}`);
       }
       // A translation's failure in words (wordsErrorOf): an answer that ended in an error all the same, its client asking

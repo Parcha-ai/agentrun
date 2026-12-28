@@ -603,12 +603,13 @@ function hostLoginOf(deps: Pick<CliSpecDeps, "sealKey" | "env" | "testModelLogin
 }
 
 /** Who pays for the model requests of a run started on a ChatGPT login, as its Codex session is told it (CodexProvider
- *  payer): its host's login at the generation it is on, or its key. Each is another organization to OpenAI, so a turn after
- *  a move sends none of the sealed reasoning of the turns before it. Undefined for any other run, whose payer stays. */
+ *  payer): its host's login at the generation it is on, or the key of its last move, named by the message that moved it. Each
+ *  may be another organization to OpenAI, two keys of two moves too, so a turn after a move sends none of the reasoning
+ *  sealed for another. Undefined for any other run: a key a later message replaces is taken for the same payer's, as there. */
 const codexPayerOf = (launch: RunLaunch): string | undefined => {
   const access = launch.modelAccess;
   if (access) return access.provider === "chatgpt" ? `login ${access.connectionId} ${access.generation}` : undefined;
-  return launch.modelAccessMoves ? "key" : undefined;
+  return launch.modelAccessMoves ? `key ${launch.modelAccessMoves.moves.at(-1)?.messageId}` : undefined;
 };
 
 /**

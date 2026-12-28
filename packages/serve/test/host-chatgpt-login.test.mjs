@@ -32,7 +32,7 @@ const ACCESS = { kind: "host_login", provider: "chatgpt", generation: 5 };
  *  other takes the next of `replies` (the last one again after that): `{ text }`, or `{ call }`, a call to that tool,
  *  answered `afterMs` late; `{ status, error }`, that HTTP error; or `{ breaks }`, an answer that begins and then fails with
  *  that error, as a limit met mid-answer does. Every answer begins with reasoning sealed for who paid for it (the login, or
- *  a key), and a request that carries another's is refused as OpenAI refuses it, taking no reply. It is a model gateway
+ *  each key), and a request that carries another's is refused as OpenAI refuses it, taking no reply. It is a model gateway
  *  too, for a run on a key: `GET /v1/models` lists its models, and is not kept. */
 async function fakeOpenAI(t, { refuses = [], replies = [{ text: "Forty-two." }] } = {}) {
   const requests = [];
@@ -46,7 +46,7 @@ async function fakeOpenAI(t, { refuses = [], replies = [{ text: "Forty-two." }] 
     requests.push({ token, path: `${req.method} ${req.url}`, body: JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") });
     // As a provider echoes a wrong key back: whatever it says of the token must not reach the run.
     if (refuses.includes(token)) return void res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: `Incorrect API key provided: ${bearer.slice(7)}`, type: "invalid_request_error", code: "invalid_api_key" } }));
-    const payer = token === bearer ? "key" : "login";
+    const payer = token === bearer ? /key-(?:one|two)/.exec(bearer)?.[0] ?? "key" : "login";
     if (requests.at(-1).body.input?.some((item) => item.encrypted_content !== undefined && !item.encrypted_content.startsWith(`sealed-for-${payer}-`))) {
       return void res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "The encrypted content could not be verified.", type: "invalid_request_error", code: "invalid_encrypted_content" } }));
     }
@@ -294,17 +294,20 @@ for (const [why, connection, openaiAs, code, asked, sent] of [
 
 // What OpenAI says of a plan's limit is a code and, at times, when it resets (`resets_at`, Unix seconds): its time is told
 // where it gave one, and never guessed.
+const RAW = "Contact person@example.com of workspace ws-example";
 const RESETS = Math.floor(Date.now() / 1000) + 7_200;
 for (const [why, reply, limit, code = "model_login_plan_limit"] of [
-  ["a limit of the plan with its reset time", { status: 429, error: { type: "usage_limit_reached", code: "usage_limit_exceeded", message: "The usage limit has been reached", plan_type: "plus", resets_at: RESETS } }, { limit: "usage_limit_exceeded", status: "rejected", resets_at: new Date(RESETS * 1000).toISOString() }],
-  ["a limit of the plan with no reset time", { status: 429, error: { type: "insufficient_quota", code: "subscription_sharing_usage_limit_exceeded", message: "Limit reached" } }, { limit: "subscription_sharing_usage_limit_exceeded", status: "rejected" }],
-  ["a limit of the plan after its answer began", { breaks: { code: "subscription_sharing_usage_limit_exceeded", message: "Limit reached" } }, { limit: "subscription_sharing_usage_limit_exceeded", status: "rejected" }],
-  ["a request the plan may not make (403)", { status: 403, detail: "Not allowed" }, undefined, "model_login_forbidden"],
-  ["a model the plan has not (404)", { status: 404, error: { type: "invalid_request_error", code: "model_not_found", message: "The model `gpt-6.1-sol` does not exist or you do not have access to it." } }, undefined, "model_login_model_unavailable"],
+  ["a limit of the plan with its reset time", { status: 429, error: { type: "usage_limit_reached", code: "usage_limit_exceeded", message: RAW, plan_type: "plus", resets_at: RESETS } }, { limit: "usage_limit_exceeded", status: "rejected", resets_at: new Date(RESETS * 1000).toISOString() }],
+  ["a limit of the plan with no reset time", { status: 429, error: { type: "insufficient_quota", code: "subscription_sharing_usage_limit_exceeded", message: RAW } }, { limit: "subscription_sharing_usage_limit_exceeded", status: "rejected" }],
+  ["a limit of the plan after its answer began", { breaks: { code: "subscription_sharing_usage_limit_exceeded", message: RAW } }, { limit: "subscription_sharing_usage_limit_exceeded", status: "rejected" }],
+  ["a request the plan may not make (403)", { status: 403, detail: RAW }, undefined, "model_login_forbidden"],
+  ["an account whose plan may not be used here", { status: 403, error: { type: "invalid_request_error", code: "subscription_sharing_user_not_eligible", message: RAW } }, undefined, "model_login_forbidden"],
+  ["a model outside the plan (400)", { status: 400, error: { type: "invalid_request_error", code: "subscription_sharing_unsupported_capability", param: "model", message: RAW } }, undefined, "model_login_model_unavailable"],
+  ["a model the plan has not (404)", { status: 404, error: { type: "invalid_request_error", code: "model_not_found", message: `The model \`gpt-6.1-sol\` does not exist or you do not have access to it. ${RAW}` } }, undefined, "model_login_model_unavailable"],
 ]) {
   test(`${why} ends the turn in its typed words after one request: the host is asked for no other token, and no key pays`, { timeout: 120_000 }, async (t) => {
-    const { start, end, openai, host, markers } = await chatgptServer(t, { env: { OPENAI_API_KEY: "not-a-secret" }, openai: { replies: [reply] } });
-    const { view } = await end(await start("conn-ok"));
+    const { start, end, openai, host, markers, data, runnerData, rows, lines, close } = await chatgptServer(t, { env: { OPENAI_API_KEY: "not-a-secret" }, openai: { replies: [reply] } });
+    const { view, timeline } = await end(await start("conn-ok"));
     if (limit) {
       stoppedBy(view, code);
       assert.deepEqual(view.pending.plan_limit, limit);
@@ -315,6 +318,9 @@ for (const [why, reply, limit, code = "model_login_plan_limit"] of [
     }
     assert.deepEqual(openai.tokens(), ["a"]);
     assert.deepEqual(askedOf(host, markers), [["sealed A", undefined]]);
+    // OpenAI's own words, which may name the person or their workspace, are kept nowhere.
+    await close();
+    for (const [text, where] of [[JSON.stringify([view, timeline]), "the API's answers"], [storeText(data), "the store"], [rows.join("\n"), "a relay row"], [lines.join("\n"), "the log"], [filesText(runnerData), "the runner's folder"]]) absent(text, where, [RAW]);
   });
 }
 
@@ -364,7 +370,7 @@ test("a run its plan's limit stopped goes on on a model key, and back on the pla
 
   // Each payer's own reasoning goes back to it, and none of the other's (the fake refuses the request).
   const sealed = openai.requests.map((request) => request.body.input.flatMap((item) => item.encrypted_content ?? []));
-  assert.deepEqual(sealed, [[], ["sealed-for-login-1"], [], ["sealed-for-login-1"], ["sealed-for-key-3"]]);
+  assert.deepEqual(sealed, [[], ["sealed-for-login-1"], [], ["sealed-for-login-1"], []], "the second key may be another organization's, so it is sent none of the first's");
 
   // What the login's turns used stays at zero, by its provider; what the keys paid is the whole of the run's cost.
   const tokens = (await api("GET", `/runs/${runId}/usage`)).body.lines.filter((line) => line.meter === "tokens");

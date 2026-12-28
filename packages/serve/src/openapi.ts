@@ -6074,7 +6074,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
           after_turn: { type: "string", description: "The last turn before the move: it ran on the payer the run left." },
           message_id: { type: "string", description: "The message that moved the run: the first one the new payer paid for." },
           at: { type: "string", format: "date-time" },
-        }), description: "On a run on a `chatgpt` login that has moved: each move, oldest first. Absent for a `claude` login's run, which moves once (`moved`).", "x-agentrun-serve": "modelloginback/1" },
+        }), description: "On a run on a `chatgpt` login that has moved: each move, oldest first. Absent for a `claude` login's run, which moves once (`moved`)." },
       }),
       description: "On the run read alone, never a list's: which payer each turn of a run started on its host's model login (RunCreate `model_access`) ran on. The usage lines of the login's turns have `billing` `plan` and `usd` 0. Absent for a run started on a key.",
       "x-agentrun-serve": "modelloginmove/1",
