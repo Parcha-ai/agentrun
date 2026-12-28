@@ -89,28 +89,32 @@ _PATTERNS = _patterns()
 _KEY_CHAR = r"(?:[A-Za-z0-9+]|\\{0,8}/)"
 _KEY_RUN = _KEY_CHAR + r"{%s,16384}={0,2}"
 _KEY_BREAK = r"(?:\r?\n|\r|\\{1,8}r\\{1,8}n|\\{1,8}[nr])"
-_KEY_LEAD = r"(?:[^\s:]{1,100}[:-]\d{1,7}[:-])?(?:(?!-----)[\s\d:>|\u2192+\"'`-]|\\{1,8}t){0,24}"
+_KEY_LEAD = r"(?:[^\s:\\]{1,100}[:-]\d{1,7}[:-])?(?:(?!-----)[\s\d:>|\u2192+\"'`-]|\\{1,8}(?:t|u2192)){0,24}"
+_KEY_LINE_END = r"(?=[ \t]*(?:[\r\n\"'`<]|\\{1,8}[nr\"']|\Z))"
 _KEY_NEXT = r"(?:\\{1,8}n)?[\"'`,+ \t]{0,8}" + _KEY_BREAK + _KEY_LEAD
 # The key's own first bytes: an OpenSSH key's name, or the version and the algorithm of an RSA, EC, Ed25519 or X25519 key.
 _KEY_START = re.compile(
     r"(?:b3BlbnNzaC1rZXktdjE|MC4CAQAwBQYDK2V|MHcCAQEEI|MIGkAgEBBD|MIHcAgEBBE|MI[GH][A-Za-z0-9+/]AgEAMB[AM]GByqGSM49AgEG|"
     r"MI[A-Za-z0-9+/]{4}(?:IBADANBgkqhkiG9w0BAQEFAASC|IBAAKC(?:A[QYg]|BA)EA|IBAAKBgQ))"
     + _KEY_CHAR + "{8,16384}={0,2}"
-    + "(?:" + _KEY_NEXT + _KEY_RUN % 16 + ")*"
+    # A run shorter than 40 may be a word: it is a line of the key where the line ends after it.
+    + "(?:" + _KEY_NEXT + "(?:" + _KEY_RUN % 40 + "|" + _KEY_RUN % 16 + _KEY_LINE_END + "))*"
     # A shorter last line: whole groups of four, alone on its line.
-    + "(?:" + _KEY_NEXT + "(?:" + _KEY_CHAR + "{4}){0,3}" + _KEY_CHAR + r"{2}(?:==|" + _KEY_CHAR + "(?:=|" + _KEY_CHAR + r"))(?=[ \t]*(?:[\r\n\"'`]|\\{1,8}[nr\"']|\Z)))?"
+    + "(?:" + _KEY_NEXT + "(?:" + _KEY_CHAR + "{4}){0,3}" + _KEY_CHAR + r"{2}(?:==|" + _KEY_CHAR + "(?:=|" + _KEY_CHAR + "))" + _KEY_LINE_END + ")?"
 )
 # Its lines above its END line. They are found from that line up, on the text read backwards: a search forward would
 # start again at every line of a long base64 text.
-_KEY_BACK_CHAR = r"(?:/\\{0,8}|(?![nrt]\\)[A-Za-z0-9+])"
+_KEY_BACK_CHAR = r"(?:/\\{0,8}|(?!(?:[nrt]|2912u)\\)[A-Za-z0-9+])"
 _KEY_BACK_BREAK = r"(?:\n\r?|\r|n\\{1,8}r\\{1,8}|[nr]\\{1,8})"
-_KEY_BACK_NEXT = (
-    r"(?:[\s\d:>|\u2192+\"'`-]|t\\{1,8}){0,24}(?:[:-]\d{1,7}[:-][^\s:]{1,100})?"
-    + _KEY_BACK_BREAK + r"[\"'`,+ \t]{0,8}(?:n\\{1,8})?"
+_KEY_BACK_LEAD = r"(?:[\s\d:>|\u2192+\"'`-]|(?:t|2912u)\\{1,8}){0,24}(?:[:-]\d{1,7}[:-][^\s:\\]{1,100})?"
+_KEY_BACK_NEXT = _KEY_BACK_LEAD + _KEY_BACK_BREAK + r"[\"'`,+ \t]{0,8}(?:n\\{1,8})?"
+# As above: a run shorter than 40 is a line where only a lead stands before it on its line, or in its string.
+_KEY_BACK_RUN = (
+    "={0,2}(?:" + _KEY_BACK_CHAR + "{40,16384}|" + _KEY_BACK_CHAR + "{%s,39}(?=" + _KEY_BACK_LEAD + "(?:" + _KEY_BACK_BREAK + r"|[\"'`]|\Z)))"
 )
 _KEY_TAIL = re.compile(
     r"-----YEK ETAVIRP (?:[A-Z0-9]+ )*DNE-----" + _KEY_BACK_NEXT
-    + "(={0,2}" + _KEY_BACK_CHAR + "{1,16384}(?:" + _KEY_BACK_NEXT + "={0,2}" + _KEY_BACK_CHAR + "{16,16384})*"
+    + "(" + _KEY_BACK_RUN % 1 + "(?:" + _KEY_BACK_NEXT + _KEY_BACK_RUN % 16 + ")*"
     # The uppermost line, cut short by the text's own beginning.
     + "(?:" + _KEY_BACK_NEXT + _KEY_BACK_CHAR + r"{1,15}(?=[\"'`]|\Z))?)"
 )

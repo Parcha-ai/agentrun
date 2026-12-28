@@ -50,6 +50,9 @@ LAYOUTS = {
     "a search": lambda lines: "\n".join(f"conf/site.pem:{at + 8}:{line}" for at, line in enumerate(lines)),
     "a diff": lambda lines: "\n".join(f"-{line}" for line in lines),
     "string literals": lambda lines: "\n".join(f'  "{line}\\n" +' for line in lines),
+    "numbered, in json": lambda lines: json.dumps({"content": "\n".join(f"{at + 7:6}\u2192{line}" for at, line in enumerate(lines))}, ensure_ascii=False),
+    "numbered, in json of ascii alone": lambda lines: json.dumps({"content": "\n".join(f"{at + 7:6}\u2192{line}" for at, line in enumerate(lines))}),
+    "a search, in json": lambda lines: json.dumps({"content": "\n".join(f"conf/site.pem-{at + 8}-{line}" for at, line in enumerate(lines))}),
 }
 
 
@@ -211,6 +214,15 @@ class CleanRedactsShippedShapesTest(TestCase):
             f"see the last line of /etc/ssl/private/server.pem:\n{end}\n",
         ):
             self.assertEqual(clean(text, ()), text)
+
+    def test_a_line_of_words_beside_a_private_keys_lines_is_left_as_it_is(self):
+        for name, lines in KEYS.items():
+            end = "-----END " + ("OPENSSH " if name == "openssh" else "") + "PRIVATE " + "KEY-----"
+            words = "internationalization enabled"
+            self.assertTrue(clean("\n".join([*lines, words, ""]), ()).endswith(f"\n{words}\n"), name)
+            for first in range(len(lines)):
+                cleaned = clean("\n".join(["Loading internationalization", *lines[first:], end]), ())
+                self.assertTrue(cleaned.startswith("Loading internationalization\n"), (name, first, cleaned))
 
     def test_long_texts_of_key_lines_and_escaped_names_are_cleaned_in_linear_time(self):
         end = "-----END " + "PRIVATE " + "KEY-----\n"

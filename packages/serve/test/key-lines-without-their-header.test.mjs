@@ -47,6 +47,12 @@ const LAYOUTS = {
   "a quote's sign": (lines) => lines.map((line) => `> ${line}`).join("\n"),
   "indented": (lines) => lines.map((line) => `    ${line}`).join("\n"),
   "string literals": (lines) => lines.map((line) => `  "${line}\\n" +`).join("\n"),
+  "numbered, in a JSON string": (lines) => JSON.stringify({ content: lines.map((line, i) => `${String(i + 7).padStart(6)}→${line}`).join("\n") }),
+  "numbered with no blanks before, in a JSON string": (lines) => JSON.stringify({ content: lines.map((line, i) => `${i + 7}\t${line}`).join("\n") }),
+  "numbered, in a JSON string of ASCII alone": (lines) => JSON.stringify({ content: lines.map((line, i) => `${String(i + 7).padStart(6)}→${line}`).join("\n") }).replaceAll("→", "\\u2192"),
+  "a search's path and number, in a JSON string": (lines) => JSON.stringify({ content: lines.map((line, i) => `conf/site.pem-${i + 8}-${line}`).join("\n") }),
+  "a log's own words before each, in a JSON string": (lines) => JSON.stringify({ log: lines.map((line) => `web-1  | ${line}`).join("\n") }),
+  "string literals, numbered": (lines) => lines.map((line, i) => `${String(i + 97).padStart(6)}→${i ? "  " : "const pem = "}"${line}\\n" +`).join("\n"),
 };
 
 for (const [layout, write] of Object.entries(LAYOUTS)) {
@@ -135,6 +141,15 @@ test("what is no private key stays: a public key, a certificate's lines, an imag
     `const value =\n  text.indexOf("${end}");\n`,
     `see the last line of /etc/ssl/private/server.pem:\n${end}\n`,
   ]) assert.equal(cut(text), text, text.slice(0, 120));
+});
+
+test("a line of words right after or right before a private key's lines stays (control)", () => {
+  for (const [name, pem] of Object.entries(KEYS)) {
+    const lines = pem.split("\n");
+    const words = "internationalization enabled";
+    assert.ok(cut(`${lines.slice(1, -1).join("\n")}\n${words}\n`).endsWith(`\n${words}\n`), name);
+    assert.ok(cut(`Loading internationalization\n${lines.slice(1).join("\n")}\n`).startsWith("Loading internationalization\n"), name);
+  }
 });
 
 test("texts made of END lines, body lines and a key's first bytes are read in linear time", (t) => {

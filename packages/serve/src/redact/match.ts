@@ -468,6 +468,13 @@ const KEY_PART_MIN = 16;
 const KEY_LEAD_MAX = 128;
 /** A line's lead with its numbers and blanks alike, so two lines' leads compare equal ("     9→" and "    10→"). */
 const leadOf = (lead: string): string => lead.replace(/\d+/g, "0").replace(/[ \t]+/g, " ").replace(/^ /, "").replace(/[:-]/g, ":");
+/** What of a lead is inside its last quote: a quoted string's first line has the string's own beginning before that. */
+const quotedLead = (lead: string): string => /["'`]([^"'`]*)$/.exec(lead)?.[1] ?? lead;
+/** What a tool or a source file puts before a line, whatever stood before the one above it: a path and a number, a line's
+ *  number, a diff's or a quote's sign, a quote. It ends before a digit or a "+", which may be the line's own first. */
+const KEY_LEAD = /(?:[^\s:"'`\\]{1,100}[:-]\d{1,7}[:-])?(?:(?!-----)[ \t\d:>|→+"'`-]|\\{1,8}(?:["'t]|u2192)){0,24}(?<![\d+])/y;
+/** Base64 this long is no word: such a run is a body line also where more text follows it on its line. */
+const KEY_LINE_SURE = 40;
 
 /** Where the line break that ends at `at` starts (LF, CRLF or CR, or one escaped in a quoted string), or `at` with none. */
 function breakStart(text: string, at: number): number {
@@ -509,10 +516,11 @@ function keyLineBack(text: string, end: number): { at: number; from: number; to:
   }
   scanned.chars += end - from + 2;
   if (count === 0) return { at: -1, from, to, count, lead: "" };
-  // The letter of an escape before the run (`\nMIIE`) is not the run's.
-  if (text[from - 1] === "\\" && "nrt".includes(text[from]!)) {
-    from++;
-    count--;
+  // The letters of an escape before the run (`\nMIIE`, `\u2192MIIE`) are not the run's.
+  if (text[from - 1] === "\\") {
+    const letters = "nrt".includes(text[from]!) ? 1 : text.startsWith("u2192", from) ? 5 : 0;
+    from += letters;
+    count -= letters;
   }
   const at = keyLineStart(text, from);
   return { at, from, to, count, lead: text.slice(Math.max(at, from - KEY_LEAD_MAX), from) };
@@ -522,7 +530,7 @@ function keyLineBack(text: string, end: number): { at: number; from: number; to:
  *  command's last lines, a file read from its middle) holds a key's rest with no BEGIN line to read it from. Read a line
  *  at a time from the END line up, at most KEY_BODY_MAX characters and KEY_LINES lines. A key's lines are all as long as
  *  each other but its last, so what stands above them is not read as one; the uppermost may be cut short. Each has the
- *  END line's own lead, or one with no letter in it; the uppermost may start inside a JSON string. */
+ *  END line's own lead, or one with no letter in it; the uppermost may be a quoted string's first. */
 function keyTail(text: string, at: number): [number, number] | undefined {
   let line = keyLineStart(text, at);
   const own = leadOf(text.slice(Math.max(line, 0), at));
@@ -535,7 +543,8 @@ function keyTail(text: string, at: number): [number, number] | undefined {
     const edge = breakStart(text, line);
     if (edge === line) break;
     const { at: next, from, to, count, lead } = keyLineBack(text, edge);
-    const first = from === 0 || /["'`]$/.test(lead);
+    const quoted = quotedLead(lead);
+    const first = from === 0 || (quoted !== lead && (quoted === "" || leadOf(quoted) === own));
     if (count === 0 || (width && count > width)) break;
     if (/[A-Za-z]/.test(lead) && leadOf(lead) !== own && !first) break;
     const full = width ? count === width : lines === 0 || count >= Math.max(last, KEY_PART_MIN);
@@ -570,7 +579,7 @@ const LITERAL_BREAK = /(?:\\{1,8}n)?["'`][ \t]{0,8}[+,]?[ \t]{0,8}\r?\n/y;
 
 /** Where a private key's body whose first bytes' base64 holds `prefix` (KEY_STARTS) at `at` starts and ends, with no
  *  BEGIN line before it (a key kept as one line, or read from its second line), or undefined: its run, then the lines
- *  after it that are as long, and a shorter last one, each after the first one's lead or none. */
+ *  after it that are as long, and a shorter last one, each after the first one's lead, none, or a tool's (KEY_LEAD). */
 function keyFromStart(text: string, at: number, prefix: string): [number, number] | undefined {
   const start = at - KEY_STARTS[prefix]!;
   scanned.chars += 8;
@@ -583,16 +592,23 @@ function keyFromStart(text: string, at: number, prefix: string): [number, number
   if (width < 2 * KEY_PART_MIN) return undefined;
   const line = keyLineStart(text, start);
   const lead = line < 0 ? "" : text.slice(line, start);
+  const leads = [...new Set([lead, quotedLead(lead)])].filter(Boolean);
   for (let lines = 1; lines < KEY_LINES && end - start <= KEY_BODY_MAX; lines++) {
     let next: [number, number] | undefined;
     const edge = keyBlanks(text, end);
     LITERAL_BREAK.lastIndex = edge;
     const literal = LITERAL_BREAK.exec(text);
     for (const after of literal ? [LITERAL_BREAK.lastIndex] : keyBreaks(text, edge)) {
-      for (const size of new Set([0, lead.length, lead.length + 1])) {
-        if (leadOf(text.slice(after, after + size)) !== (size ? leadOf(lead) : "")) continue;
-        const [to, count] = runs(after + size);
-        if (count > 0 && count <= width && keyLineEnds(text, keyBlanks(text, to))) next ??= [to, count];
+      // Where the line's base64 may start, and the fewest characters it has there.
+      const starts = new Map([[after, 1]]);
+      for (const own of leads) for (const size of [own.length, own.length + 1]) if (leadOf(text.slice(after, after + size)) === leadOf(own)) starts.set(after + size, 1);
+      KEY_LEAD.lastIndex = after;
+      KEY_LEAD.exec(text);
+      if (!starts.has(KEY_LEAD.lastIndex)) starts.set(KEY_LEAD.lastIndex, KEY_PART_MIN);
+      scanned.chars += KEY_LEAD.lastIndex - after;
+      for (const [from, least] of starts) {
+        const [to, count] = runs(from);
+        if (count >= least && count <= width && (count >= KEY_LINE_SURE || keyLineEnds(text, keyBlanks(text, to)))) next ??= [to, count];
       }
     }
     if (!next || (next[1] < KEY_PART_MIN && next[1] % 4 !== 0)) break;
