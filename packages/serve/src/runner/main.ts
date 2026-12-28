@@ -200,6 +200,7 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
 // module: re-exported here for the runner and its callers.
 import { jevOperatorLimit } from "./jev-allowance.js";
 import { runEnv } from "./run-env.js";
+import { ownedComputersOn } from "../env-switch.js";
 import { MESSAGE_CHECK_ENV, messageCheckSwitch } from "../message-check.js";
 export { runEnv };
 
@@ -211,7 +212,7 @@ export { runEnv };
  *  reads them (server.ts computerReady): a run on the faux desktop is claimed, and its live view opened, the real way. */
 export const runnerComputers = (store: Store, env: KeyEnv, sealKey: Buffer, own: Pick<ComputerDepsOptions, "kinds" | "load" | "dockerPaths" | "hostAddresses" | "hostWhy" | "hub" | "dial" | "pairedRelay" | "serverFacts"> = {}, operatorEnv: NodeJS.ProcessEnv = process.env) =>
   // A runner on another host than its server (AGENTRUN_RUNNER_LIVE_HOST): its viewers answer there (live-reach.ts).
-  computerDepsFrom({ env, store, sealKey, embeddedGrant: embeddedGrantsFrom(operatorEnv), openComputerView: claimViewOpener(runnerLiveOf(env, sealKey)), ...(envValue(env, FAUX_ENV) ? { faux: fauxComputers() } : {}), ...own });
+  computerDepsFrom({ env, store, sealKey, embeddedGrant: embeddedGrantsFrom(operatorEnv), ownedComputers: ownedComputersOn(operatorEnv), openComputerView: claimViewOpener(runnerLiveOf(env, sealKey)), ...(envValue(env, FAUX_ENV) ? { faux: fauxComputers() } : {}), ...own });
 
 /** The beside-runner's environment (the CLI start's server-and-runner): runEnv of `env` with every test switch this
  *  process inherited taken out (AGENTRUN_SERVE_FAUX*, the harness table: a leftover in a shell would otherwise reach a

@@ -95,6 +95,7 @@ export const SCRIPT_ROUTES = ["startScript", "answerScript", "stopScript"] as co
  *    a script is that workspace's own (WORKSPACE_ROUTES). */
 export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   "receiveEmbeddedEvent", // A reserved device may report an event to this installation only with a launch hook.
+  "readOwnedPairing", "pairOwnedComputer", // A person's code is the credential, only where their computers are served.
   "pairEmbeddedDevice", // The code is the credential, accepted only with an embedded grant.
   ...HELD_COMPUTER_ROUTES,
   ...SCRIPT_ROUTES,
@@ -361,6 +362,7 @@ export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   "listAgents", "getAgent", "listRevisions", "listAgentPanes", "createAgent", "updateDefinition", "setCurrent",
   "archiveAgent", "unarchiveAgent", "deleteAgent",
   "createEmbeddedPairing", "deleteEmbeddedDevice", "getEmbeddedDevice", "listEmbeddedReservations",
+  "createOwnedPairing", "listOwnedComputers", "getOwnedComputer", "deleteOwnedComputer", "withdrawOwnedComputers",
   "getAgentArchil", "deleteAgentArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile", "importWorkspaceDiskFolder", "readSealedModelLogin", "writeSealedModelLogin", "deleteSealedModelLogin", "listComputers", "listRunningComputers",
   "getAgentPackage", "getRevisionSkills", "validateWorkflow", "listHomeFiles", "readHomeFile", "deleteHomeFile",
   "getAgentLearning", "listLearningLog", "readLearningFile", "getRunLearning",

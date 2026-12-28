@@ -506,6 +506,39 @@ export const TRIGGER_HOLDS = `CREATE TABLE IF NOT EXISTS trigger_holds (
     PRIMARY KEY (trigger_id, key, holder, kind)
   ) STRICT`;
 
+/** A computer that belongs to one person in one workspace (store.ownedComputers, OwnedComputerRow): the columns of
+ *  paired_computers, then whose it is. A table of its own, never columns there: an earlier build reads paired_computers as
+ *  the operator's, and does not read this one, so it can never take such a computer for the operator's. In STORE_DDL, and
+ *  made at a server open on a store an earlier build made. */
+export const OWNED_COMPUTERS = `CREATE TABLE IF NOT EXISTS owned_computers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    ${json("hello")},
+    driver TEXT NOT NULL,
+    ${json("labels")},
+    token_sha256 TEXT NOT NULL UNIQUE,
+    pairing_id TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    seen_at INTEGER,
+    revoked_at INTEGER,
+    workspace TEXT NOT NULL,
+    person TEXT NOT NULL,
+    UNIQUE (workspace, person, id)
+  ) STRICT`;
+
+/** The code that pairs one, by its SHA-256 alone: one at a time per person and workspace, good once until expires_at.
+ *  `account` and `place`: what the backend calls the person and the workspace, shown at the computer before it pairs. */
+export const OWNED_PAIRING_CODES = `CREATE TABLE IF NOT EXISTS owned_pairing_codes (
+    workspace TEXT NOT NULL,
+    person TEXT NOT NULL,
+    id TEXT NOT NULL UNIQUE,
+    code_sha256 TEXT NOT NULL UNIQUE,
+    expires_at INTEGER NOT NULL,
+    account TEXT NOT NULL,
+    place TEXT NOT NULL,
+    PRIMARY KEY (workspace, person)
+  ) STRICT`;
+
 /** Each claim of a run (store.runAttempts, RunAttemptRow): the turn it works and its attempt at it, why the attempt before
  *  was cut (`cause`: drain, crash, lease_lapse, retry; null on a turn's first), why this one let the run go unfinished
  *  (`cut`), its runner, the run's state it took the run from, the first journal entry id it could write
@@ -1172,6 +1205,8 @@ export const STORE_DDL: readonly string[] = [
   AGENT_PANES,
   AGENT_NAMED_PANES,
   TRIGGER_HOLDS,
+  OWNED_COMPUTERS,
+  OWNED_PAIRING_CODES,
   COMPUTER_INTERVALS,
   COMPUTER_INTERVALS_RUN,
   COMPUTER_OWED,

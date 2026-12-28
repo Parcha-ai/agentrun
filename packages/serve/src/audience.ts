@@ -63,7 +63,7 @@ const OWNER = [
 const MACHINE = [
   "attachComputer", "attachEmbeddedDevice", "cliLearningEvents", "completeCliLearningRun", "completeRemoteCommand", "completeSdkRun",
   "getCliLearningRun", "getComputerDaemon", "getHealth", "getLive", "gitHubCallback", "gitHubInstalled", "grantSourceSync",
-  "importRemoteHistory", "importRemoteTarget", "mcpOAuthCallback", "pairComputer", "pairEmbeddedDevice", "pollRemoteConnector", "receiveEmbeddedEvent", "receiveBoardEvent",
+  "importRemoteHistory", "importRemoteTarget", "mcpOAuthCallback", "pairComputer", "pairEmbeddedDevice", "pairOwnedComputer", "readOwnedPairing", "pollRemoteConnector", "receiveEmbeddedEvent", "receiveBoardEvent",
   "publishSourceSync", "receiveHook", "receiveHook_composio", "receiveHook_github", "registerRemoteConnector",
   "remoteCommandEvents", "sdkRunEvents", "sourceSyncFailure", "startCliLearningRun",
 ];
@@ -71,6 +71,7 @@ const MACHINE = [
 const OPERATOR = [
   "getLiveRunUsage",
   // The scoped backend can manage the embedded devices reserved for its workspace.
+  "createOwnedPairing", "deleteOwnedComputer", "getOwnedComputer", "listOwnedComputers", "withdrawOwnedComputers",
   "createEmbeddedPairing", "deleteEmbeddedDevice", "getEmbeddedDevice", "listEmbeddedReservations",
   // The price of a fal job at a fal unit price (fal-quote.ts): for a backend that charges for fal jobs on its own key.
   "quoteFalJob", "createMediaRun",

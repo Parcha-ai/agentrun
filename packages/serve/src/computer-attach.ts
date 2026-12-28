@@ -44,8 +44,9 @@ import { dialHost, type LiveReach, RELAY_CONNECT_MS, RELAY_TOKEN_HEADER, relayPr
 import { peerKey } from "./owner.js";
 import { registerNotSecretWrite } from "./secret-writes.js";
 import { liveRelays } from "./runner/presence.js";
-import { type MintedTokenRow, type MintedTokens, type PairedComputerRow, type PairedComputers, RUNNER_STALE_MS, type Runners } from "./store/index.js";
+import { type DeviceOwner, type MintedTokenRow, type MintedTokens, type OwnedComputers, type PairedComputerRow, type PairedComputers, RUNNER_STALE_MS, type Runners } from "./store/index.js";
 import { type EmbeddedGrant, type EmbeddedGrants, embeddedPairingId, grantedDevice, matchesProfile, reservedPairing } from "./workspace/embedded-grant.js";
+import { OWNED_COMPUTERS_MAX, OWNED_TEXT_MAX, ownerMark } from "./workspace/owned-computers.js";
 import { pairedOf, PAIRED_ID_PREFIX, RUNNER_APART_WORDS, servesNoKind } from "./workspace/attached-computers.js";
 import { allRoutes, clearedRoute, DROPPED_RUN_MS, droppedRunOf, EMPTY_ROUTE, notAttachedWords, PAIRED_BRING_MS, replaceRoute, ROUTE_COMES_BACK, type Route, type RouteSettings, routeKeyOf, routeRestartedWords, seeRoute } from "./workspace/paired-route.js";
 import type { PairedPresence } from "./workspace/paired-presence.js";
@@ -56,6 +57,11 @@ export { RELAY_CONNECT_MS } from "./live-reach.js";
 
 // Pairing and revocation never write an owner's secret. Each route checks its own credential.
 registerNotSecretWrite("createEmbeddedPairing", "The backend issues a single-use code for its reservation. Only its scoped hash is stored.");
+registerNotSecretWrite("createOwnedPairing", "The backend issues a single-use code for one person. Only its hash is stored.");
+registerNotSecretWrite("readOwnedPairing", "The computer asks whose a code is; nothing is written.");
+registerNotSecretWrite("pairOwnedComputer", "The computer redeems its person's code for its own token.");
+registerNotSecretWrite("deleteOwnedComputer", "Removing a person's computer revokes its token and writes nothing.");
+registerNotSecretWrite("withdrawOwnedComputers", "Removing a person's computers revokes their tokens and writes nothing.");
 registerNotSecretWrite("createPairing", "A pairing code is shown once and kept as its hash: it is a one-time code, not a secret of the owner's.");
 registerNotSecretWrite("receiveBoardEvent", "The computer reports only a double-clap event using its own pairing credential.");
 registerNotSecretWrite("pairEmbeddedDevice", "The board redeems a scoped code for its own device token.");
@@ -161,6 +167,18 @@ const isObject = (value: unknown): value is Record<string, unknown> => typeof va
 
 /** Ordinary operator codes hash the normalized code alone. A board code is bound to its reservation. */
 const boardCodeHash = (id: string, code: string) => sha256Hex(id + ":" + code);
+/** A person's code has a hash of its own, so the operator's pairing never takes one, nor this the operator's. */
+const ownedCodeHash = (code: string) => sha256Hex("owned:" + code);
+/** One answer for a wrong, used and expired code of a person's. */
+const noOwnedCode = () => new ApiError("not_found", "no such pairing code: make a new one where this computer is to be added");
+/** One answer for a computer that is another person's, removed or unknown. */
+export const noOwnedComputer = (id: string) => new ApiError("not_found", `no computer ${id} of this person in this workspace`);
+
+/** A text the backend gives to be shown at the computer, in one line; or undefined. */
+const shownText = (value: unknown): string | undefined => {
+  const text = typeof value === "string" ? value.trim() : "";
+  return text === "" || Array.from(text).length > OWNED_TEXT_MAX || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text) ? undefined : text;
+};
 
 /** POST /v2/computers/pair's body checked: its code in its one form, the name, and the driver's hello; or input_invalid
  *  naming each field that is wrong. The protocol version is the caller's next check (pairRefusal), not this one's. */
@@ -236,6 +254,13 @@ export type PairedView = {
   /** Its last hello: the live socket's while it is attached (never null while online), else the last one kept. */
   seen_at: string | null;
 };
+
+/** A person's computer as they are shown it: what it is and whether a run holds it, never the runner that has it. */
+export type OwnedView = Omit<PairedView, "serves" | "unserved" | "runs_refused" | "features" | "held_until" | "held_on" | "hold_note" | "pairing">;
+export function ownedView(view: PairedView): OwnedView {
+  const { id, name, kind, os, os_version, device, arch, screen, groups, driver, online, held_by_run, created_at, seen_at } = view;
+  return { id, name, kind, os, os_version, device, arch, screen, groups, driver, online, held_by_run, created_at, seen_at };
+}
 
 /** A hello's features as the list shows them: each that is on (true) or off with why ({off: words}); anything else a
  *  driver sent is left out, so a malformed hello never reaches the console as a shape it does not know. */
@@ -349,7 +374,10 @@ export function attachSocketOf(ws: WebSocket, timing: AttachTiming = { heartbeat
 export interface AttachRoutesOptions {
   /** `settings`: where the paired computers' routes are (workspace/paired-route.ts); absent, no paired computer is
    *  routed (every one is this hub's on the server, and none is taken on a runner's listener). */
-  readonly store: { readonly pairedComputers: PairedComputers; readonly mintedTokens: MintedTokens; readonly settings?: RouteSettings };
+  readonly store: { readonly pairedComputers: PairedComputers; readonly ownedComputers?: OwnedComputers; readonly mintedTokens: MintedTokens; readonly settings?: RouteSettings };
+  /** A person's own computers are paired and let in here (env-switch.ts OWNED_COMPUTERS_ENV); else none is, and one that
+   *  dials is told so and dials again. On an API-only server and a runner's listener too. */
+  readonly owned?: boolean;
   readonly hub: AttachHub;
   /** Told each event worth a line: a computer paired, attached, refused at its hello, removed; a machine's token minted
    *  or revoked. Never a code or a token, nor a token's hash. */
@@ -504,6 +532,8 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
    *  runner relays. */
   const runsRefused = async (): Promise<string | null> => (options.runnerApart !== true || (await options.relayed?.()) === true ? null : RUNNER_APART_WORDS);
   const paired = store.pairedComputers;
+  /** The computers that belong to a person, where they are served. */
+  const owned = options.owned === true ? store.ownedComputers : undefined;
   const minted = store.mintedTokens;
   const settings = store.settings;
   const tries = pairTries(now);
@@ -641,16 +671,98 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     return { computer: id, token, runs_refused: grant ? null : await runsRefused() };
   }
 
+  const ownedHere = (): OwnedComputers => {
+    if (owned === undefined) throw new ApiError("not_found", "A person's own computers are not served here.");
+    return owned;
+  };
+
+  /** POST /v2/owned-computers/pairings: a code for `owner`'s next computer, in place of an unused one before.
+   *  `account` and `place`: what the backend calls the person and the workspace, shown at the computer. */
+  async function createOwnedPairing(owner: DeviceOwner, body: unknown): Promise<{ code: string; expires_at: string }> {
+    const rows = ownedHere();
+    const said = isObject(body) ? body : {};
+    const [account, place] = [shownText(said.account), shownText(said.place)];
+    if (account === undefined || place === undefined || !hasExactFields(said, BODY_FIELDS.createOwnedPairing)) {
+      throw new ApiError("input_invalid", `Send only account and place: what the person and the workspace are called at the computer, each 1 to ${OWNED_TEXT_MAX} characters on one line.`);
+    }
+    if ((await rows.list(owner)).length >= OWNED_COMPUTERS_MAX) throw new ApiError("name_taken", `This person has ${OWNED_COMPUTERS_MAX} computers in this workspace: remove one first.`);
+    const code = newPairingCode();
+    const expiresAt = now() + PAIRING_CODE_TTL_MS;
+    await rows.addCode({ id: `pairing-${randomBytes(9).toString("base64url")}`, codeSha256: ownedCodeHash(code), expiresAt, owner, account, place });
+    return { code, expires_at: new Date(expiresAt).toISOString() };
+  }
+
+  /** Counts a try of a person's code by `address`, whether it asks or pairs. */
+  const ownedTry = (address: string): OwnedComputers => {
+    const rows = ownedHere();
+    const allowed = tries.allow(address);
+    if (!allowed.ok) throw limited("too many pairing tries from this address", allowed.retryAfterMs);
+    return rows;
+  };
+
+  /** POST /v2/owned-computers/pairings/owner: whose computer a code would make this one, for its person to read there and
+   *  agree to. The code stays good. */
+  async function readOwnedPairing(body: unknown, address: string): Promise<{ owner: string; account: string; place: string }> {
+    const rows = ownedTry(address);
+    const code = isObject(body) && hasExactFields(body, BODY_FIELDS.readOwnedPairing) ? pairingCodeOf(body.code) : undefined;
+    const found = code === undefined ? undefined : await rows.codeFor(ownedCodeHash(code));
+    if (found === undefined) throw noOwnedCode();
+    return { owner: ownerMark(found.owner), account: found.account, place: found.place };
+  }
+
+  /** POST /v2/owned-computers/pair: the code traded for the computer's id and token, once, by the computer whose person
+   *  agreed to `owner` there. Whose it is comes from the code alone; an `owner` that is not the code's leaves it good. */
+  async function pairOwned(body: unknown, address: string): Promise<{ computer: string; token: string; account: string; place: string }> {
+    const rows = ownedTry(address);
+    if (!isObject(body) || !hasExactFields(body, BODY_FIELDS.pairOwnedComputer)) throw new ApiError("input_invalid", "Send only code, name, hello and owner, as the pairing's owner answer gave it.");
+    const { code, name, hello } = pairBodyOf(body);
+    const refused = pairRefusal(name, hello);
+    if (refused) throw invalid([{ field: "hello.protocol", reason: "invalid", message: refused }]);
+    const unserved = hello.kind === "embedded" ? `${name} is a board, which no person's pairing takes` : servesNoKind(name, hello);
+    if (unserved) throw invalid([{ field: "hello.groups", reason: "invalid", message: unserved }]);
+    const hash = ownedCodeHash(code);
+    const found = await rows.codeFor(hash);
+    if (found === undefined) throw noOwnedCode();
+    if (body.owner !== ownerMark(found.owner)) throw invalid([{ field: "owner", reason: "invalid", message: "owner is not whom this code is for: ask again, and show the person what it answers" }]);
+    const id = newPairedId();
+    const token = newMachineToken();
+    if (!await rows.pair(hash, found.owner, { id, name, hello: hello as unknown as Record<string, unknown>, labels: {}, tokenSha256: sha256Hex(token) })) throw noOwnedCode();
+    log("computer_paired", { computer: id, kind: hello.kind, os: hello.os, driver: hello.version });
+    return { computer: id, token, account: found.account, place: found.place };
+  }
+
+  /** DELETE /v2/owned-computers/{id}: `owner`'s computer removed, as remove does the operator's. */
+  async function removeOwned(id: string, owner: DeviceOwner): Promise<void> {
+    const rows = ownedHere();
+    const row = await rows.get(id);
+    if (row === undefined || !(await rows.revoke(id, owner))) throw noOwnedComputer(id);
+    await removed(id, `${row.name} was removed from its account: pair it again to use it`);
+  }
+
+  /** DELETE /v2/owned-computers: every computer of `owner`'s here removed, and a code of theirs not used yet: the backend's
+   *  one call when the person may no longer have them (they left the workspace, their account ended). */
+  async function withdrawOwned(owner: DeviceOwner): Promise<{ removed: string[] }> {
+    const rows = await ownedHere().withdraw(owner);
+    // Each cut though another's route could not be removed; all of them are dead in the store already.
+    await Promise.all(rows.map(({ id, name }) => removed(id, `${name} was removed from its account: pair it again to use it`)));
+    return { removed: rows.map(({ id }) => id) };
+  }
+
   /** DELETE /v2/computers/{id}: its token revoked, a run's hold on it ended, its socket closed with 4401 (a relayed one
    *  too, which the relay carries to the runner's hub), and its route gone. */
   async function remove(id: string): Promise<void> {
     const row = await paired.get(id);
     if (row === undefined || row.revokedAt !== null || !(await paired.revoke(id))) throw new ApiError("not_found", `no paired computer ${id}: GET /v2/computers lists them under paired`);
-    const gone = `${row.name} was removed from this server's console: pair it again to use it`;
+    note(id, null);
+    await removed(id, `${row.name} was removed from this server's console: pair it again to use it`);
+  }
+
+  /** Paired computer `id`, revoked in the store: a run's hold on it ended and its socket closed in the words `gone`, and
+   *  its route removed. */
+  async function removed(id: string, gone: string): Promise<void> {
     hub.revoke(id, gone);
     const relayed = relayedPaired.get(id);
     if (relayed !== undefined) closeAttach(relayed.ws, ATTACH_CLOSE.unauthorized, gone);
-    note(id, null);
     // Not in the revoke's transaction: a route left by a crash between the two names a revoked computer, whose token
     // the upgrade refuses anyway, and the tick removes it.
     await settings?.remove(routeKeyOf(id)).catch((error: unknown) => log("computer_route_unremoved", { computer: id, error: error instanceof Error ? error.message : String(error), level: "error" }));
@@ -705,7 +817,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
    *  routed, its pairing kept). `seen` keeps a paired computer's hello. Its log lines are `<event>_attached` and
    *  `<event>_refused`. */
   type Dialer = { computer: PairedComputer; field: string; event: string; gone: string; moved: string; standing: () => Promise<"good" | "revoked" | "moved">; seen: (hello: HelloResult) => Promise<void> };
-  const pairedDialer = (row: PairedComputerRow): Dialer => ({
+  const pairedDialer = (row: PairedComputerRow, rows: Pick<PairedComputers, "get" | "seen">): Dialer => ({
     computer: pairedOf(row),
     field: "computer",
     event: "computer",
@@ -713,8 +825,8 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     moved: `${row.name} moved while it said hello: its route left this runner, and its redial goes where the route says`,
     // Revoked first: a removal drops the route too. On a runner's listener the route must still name this runner and
     // incarnation; one that left it (a cancelled bring, a run moved) is a move, never a revoke.
-    standing: async () => ((await paired.get(row.id))?.revokedAt !== null ? "revoked" : options.owner !== undefined && !(await routedHere(row.id)) ? "moved" : "good"),
-    seen: (hello) => paired.seen(row.id, hello as unknown as Record<string, unknown>),
+    standing: async () => ((await rows.get(row.id))?.revokedAt !== null ? "revoked" : options.owner !== undefined && !(await routedHere(row.id)) ? "moved" : "good"),
+    seen: (hello) => rows.seen(row.id, hello as unknown as Record<string, unknown>),
   });
 
   /** Whether paired computer `id`'s route names this runner's listener (`owner`) and its incarnation. */
@@ -928,16 +1040,20 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
       const boardOnly = hop === "embedded" || (candidate !== undefined && reservedPairing(candidate));
       const needsGrant = options.machinesOnly || boardOnly;
       const grant = grantedDevice(options.embeddedGrant, candidate);
-      const found = !needsGrant || grant ? candidate : undefined;
-      if (boardOnly && (!found || !matchesProfile(pairedOf(found).hello, grant?.profile))) return deny("401 Unauthorized", TOKEN_REFUSED, { "www-authenticate": "Bearer" });
+      const operators = !needsGrant || grant ? candidate : undefined;
+      if (boardOnly && (!operators || !matchesProfile(pairedOf(operators).hello, grant?.profile))) return deny("401 Unauthorized", TOKEN_REFUSED, { "www-authenticate": "Bearer" });
+      const machine = operators === undefined && hop === undefined ? await machineBy(req.headers.authorization) : undefined;
+      // A person's own computer (owned): on an API-only server too, and never at the boards' endpoint.
+      const persons = candidate === undefined && machine === undefined && pairedSha256 !== undefined && hop !== "embedded" ? await store.ownedComputers?.byToken(pairedSha256) : undefined;
+      if (persons !== undefined && owned === undefined) return deny("503 Service Unavailable", "a person's own computers are switched off here: dial again later");
+      const found = operators ?? persons;
       // On a runner's listener, a paired computer's token is taken only while its route names this runner and incarnation:
       // any other is one it does not know.
       const row = found !== undefined && options.owner !== undefined && !(await routedHere(found.id)) ? undefined : found;
-      const machine = found === undefined && hop === undefined ? await machineBy(req.headers.authorization) : undefined;
       // Another runner's machine, on the server: relayed to that runner's listener below. On a runner's listener, a token
       // of any other's (another runner's, another incarnation's, the server's) is one it does not know.
       const relayed = machine !== undefined && !options.owner && machine.runner !== null;
-      const dialer = row !== undefined ? pairedDialer(row) : machine !== undefined && (relayed || takes(machine)) ? machineDialer(machine) : undefined;
+      const dialer = row !== undefined ? pairedDialer(row, persons !== undefined ? store.ownedComputers! : paired) : machine !== undefined && (relayed || takes(machine)) ? machineDialer(machine) : undefined;
       if (dialer === undefined) return deny("401 Unauthorized", options.machinesOnly ? MACHINE_TOKEN_REFUSED : TOKEN_REFUSED, { "www-authenticate": "Bearer" });
       // Let go here, and its next runner has not taken it yet: 503, so its daemon dials again (a 401 would end it).
       if (machine !== undefined && letGone.has(machine.machine)) return deny("503 Service Unavailable", `${dialOf(machine)} is moving to its run's next runner: dial again`);
@@ -1087,13 +1203,15 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   /** One tick's work (tick). */
   async function judgeRoutes(): Promise<void> {
     if (options.owner !== undefined || settings === undefined || closing) return;
-    const known = await knownNow();
-    if (presence !== undefined) await judgePresence(known);
-    if (known.size === 0 && relayedPaired.size === 0) return;
+    const mine = await withOwned(await knownNow(), [...home.keys(), ...relayedPaired.keys()]);
+    if (presence !== undefined) await judgePresence(mine);
+    // Whether a person has a computer is not read each second: their routes are, below.
+    if (owned === undefined && mine.size === 0 && relayedPaired.size === 0) return;
     const rows = await allRoutes(settings);
     // With its runner beside it, only a runner apart on another host takes a route: the read says whether one did. A
     // box still relayed counts too, since the drop that ended its route (with no note) removed the row.
     if (options.runnerApart !== true && rows.length === 0 && relayedPaired.size === 0) return;
+    const known = await withOwned(mine, rows.map((row) => row.id));
     // Read after the routes: a server that takes a routed box's dial says so before it relays it.
     const others = await presence?.allElsewhere();
     const at = now();
@@ -1123,9 +1241,16 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     }
   }
 
+  /** `known` with those of `ids` not in it that are a person's computers now, and their names. */
+  async function withOwned(known: Map<string, string>, ids: readonly string[]): Promise<Map<string, string>> {
+    const asked = ids.filter((id) => !known.has(id));
+    if (owned === undefined || asked.length === 0) return known;
+    return new Map([...known, ...(await owned.names(asked))]);
+  }
+
   /** Paired computer `id`'s name as the store has it now, or undefined once it is removed. */
   async function stillPaired(id: string): Promise<string | undefined> {
-    const row = await paired.get(id);
+    const row = (await paired.get(id)) ?? (await owned?.get(id));
     return row === undefined || row.revokedAt !== null ? undefined : row.name;
   }
 
@@ -1158,7 +1283,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     await presence?.settled();
   }
 
-  return { createPairing, createEmbeddedPairing, pair, remove, upgrade, close, machineTokens, daemon, tick, relayedTo, elsewhere, runsRefused, ...(handover ? { handover } : {}) };
+  return { createPairing, createEmbeddedPairing, pair, remove, createOwnedPairing, readOwnedPairing, pairOwned, removeOwned, withdrawOwned, upgrade, close, machineTokens, daemon, tick, relayedTo, elsewhere, runsRefused, ...(handover ? { handover } : {}) };
 }
 
 export type AttachRoutes = ReturnType<typeof createAttachRoutes>;

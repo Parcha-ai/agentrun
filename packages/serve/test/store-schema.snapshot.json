@@ -1988,6 +1988,167 @@
     "indexes": {},
     "triggers": []
   },
+  "owned_computers": {
+    "columns": {
+      "created_at": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "driver": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "hello": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "labels": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "name": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "pairing_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "person": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "revoked_at": {
+        "type": "int64",
+        "nullable": true,
+        "default": null,
+        "collation": null
+      },
+      "seen_at": {
+        "type": "int64",
+        "nullable": true,
+        "default": null,
+        "collation": null
+      },
+      "token_sha256": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "workspace": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      }
+    },
+    "primaryKey": [
+      "id"
+    ],
+    "unique": [
+      [
+        "pairing_id"
+      ],
+      [
+        "token_sha256"
+      ],
+      [
+        "workspace",
+        "person",
+        "id"
+      ]
+    ],
+    "foreignKeys": [],
+    "checks": [
+      "json_valid ( hello )",
+      "json_valid ( labels )"
+    ],
+    "indexes": {},
+    "triggers": []
+  },
+  "owned_pairing_codes": {
+    "columns": {
+      "account": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "code_sha256": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "expires_at": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "person": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "place": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "workspace": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      }
+    },
+    "primaryKey": [
+      "workspace",
+      "person"
+    ],
+    "unique": [
+      [
+        "code_sha256"
+      ],
+      [
+        "id"
+      ]
+    ],
+    "foreignKeys": [],
+    "checks": [],
+    "indexes": {},
+    "triggers": []
+  },
   "paired_computers": {
     "columns": {
       "created_at": {

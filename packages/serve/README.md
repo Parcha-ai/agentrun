@@ -6631,6 +6631,32 @@ Known limits:
   (they choose a run's model differently from what this server admits): drain and stop them before this build's server
   starts, then start this build's runners. One still running stops at its next lease renewal, naming the floor.
 
+#### A person's own computers
+
+`AGENTRUN_OWNED_COMPUTERS=1` lets a backend that serves many people pair a computer that belongs to one of them in one
+workspace. It is off by default. Turn it on only once every server and runner of the store runs a version that has it,
+and set it on each of them. Only a token listed in `AGENTRUN_WORKSPACE_TOKENS` may ask, with `AgentRun-Workspace` and
+`AgentRun-Caller: user:<name>`; both name the owner. A caller of any other form is no person here, and gets `403`.
+
+1. The backend calls `POST /v2/owned-computers/pairings` with `{"account":"ada@example.com","place":"Team One"}`, what the
+   person and the workspace are called at the computer (1 to 128 characters each, on one line). It answers with a code,
+   good once, for ten minutes. A person has one code at a time in a workspace.
+2. The computer sends the code to `POST /v2/owned-computers/pairings/owner`, which answers `account`, `place` and `owner`
+   (a mark of the two names) and leaves the code good. The driver shows the account and the place, and asks its person.
+3. After their yes it calls `POST /v2/owned-computers/pair` with `code`, `name`, `hello` and that `owner`, and gets its
+   `computer` id and `token`. It dials the attach address with the token as any paired computer does.
+
+`GET` and `DELETE /v2/owned-computers/{id}` read and remove one of the person's computers. `GET /v2/owned-computers` lists
+them, 16 at most, and `DELETE /v2/owned-computers` removes them all with any unused code: call it when the person leaves
+the workspace or their account ends. A removal ends the token for good and closes the live connection, on every server and
+runner of the store. Another person, or the same person in another workspace, gets the answer for an unknown id.
+
+A run has the computer only when it, its agent and the computer are in one workspace, and the computer's owner started it.
+This is read again at every claim. A trigger, a key, another run or a request that names nobody has no such computer, and
+no trigger messages a run on one. **The server does not hold the run's messages, its page or its live screen to the owner:**
+whoever the backend lets reach the run reaches the computer through it, so a backend keeps such an agent and its runs
+the owner's alone.
+
 ### Share host
 
 `agentrun-serve --share-host` (or `AGENTRUN_SHARE_HOST=1`) is the server behind a public share link such as

@@ -94,6 +94,22 @@ console. Its next dial with the old token is refused at the upgrade with `401`.
 A machine paired again (a reinstalled app, a wiped keychain) gets a new id and token. Its old entry shows offline
 until the owner removes it.
 
+### A computer that belongs to one person
+
+A server that serves many people can pair a computer for one of them (`AGENTRUN_OWNED_COMPUTERS`). The code then comes
+from the product the person signed in to, and the driver takes two steps with it, so the person sees whose the computer
+becomes before it does:
+
+1. `POST /v2/owned-computers/pairings/owner` with `{"code":"K7PD-W3QX"}` answers `{"owner":"…","account":"ada@example.com",
+   "place":"Team One"}`. The code stays good. The driver shows the account and the place and waits for the person's yes.
+2. `POST /v2/owned-computers/pair` takes the pairing request of [step 2](#2-the-app-submits-it) with that `owner` added,
+   and answers `computer`, `token`, `account` and `place`. An `owner` that is not the code's is refused with `422`, and the
+   code stays good.
+
+The driver keeps showing the account and the place while it is paired. A wrong, used or expired code gets one same `404`.
+The socket, the token and the close codes are those of any paired computer. `503` at the upgrade says the server has the
+feature switched off now: the driver dials again later.
+
 ### A Linux box
 
 `computerd` is the driver on Linux: `computerd init` serves the protocol on its socket, `computerd pair` trades the

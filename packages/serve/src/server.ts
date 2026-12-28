@@ -48,7 +48,7 @@ import { BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, br
 import { httpListener } from "./http-listener.js";
 import { outOfScope, outsideWorkspace, slotPath, WORKSPACE_HEADER, WORKSPACE_NAME, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpView, requestNames } from "./mcp-workspace.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, resultGuardFrom, RUN_KEYS_ENV, runWakes } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, resultGuardFrom, ownedComputersOn, RUN_KEYS_ENV, runWakes } from "./env-switch.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
 import { budgetProviders, TOOL_PROVIDERS } from "./prices.js";
 import { composioOutsideNamespaceServers, holdApiOnlyMcpOrigins, offApiOnlyMcpOrigins, offApiOnlyMcpServers } from "./mcp-api-only-origins.js";
@@ -130,7 +130,7 @@ import { Owner } from "./owner.js";
 import { ownerRoutes } from "./routes/owner.js";
 import { API_KEY_SETTING, API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
 import { acceptedTokens, type ApiToken, bearerCheck, tokenProblem } from "./api-token.js";
-import { CALLER, CALLER_HEADER, callerProof, keyCaller, SESSION_CALLER, tokenCaller } from "./run-caller.js";
+import { CALLER, CALLER_HEADER, CALLER_NAME, callerNow, callerProof, keyCaller, SESSION_CALLER, tokenCaller } from "./run-caller.js";
 import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, ownerCookieName, ownOrigin, signedIn } from "./page.js";
 import { loopbackNames } from "./host-check.js";
 import { movedAddress, publicAddressChanged, readPublicAddress } from "./public-address.js";
@@ -213,7 +213,7 @@ import { listRuns as listRunsOverStore, readRun as readRunOverStore, runOfOrigin
 import { runEntries } from "./store-reads/journal.js";
 import { metersOverStore, spendOverStore } from "./store-reads/cap.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type AgenticBody, type AgentRow, type McpCredentialMark, migrateMode, type MonidPinBody, type NewRevision, openStore, type RevisionPlace, type RevisionRow, type RunRow, type Store, StoreLaunchMissing, StoreOwned, storeTarget, type TemplatePackage, type WorkflowBody } from "./store/index.js";
+import { type AgenticBody, type AgentRow, type McpCredentialMark, migrateMode, type MonidPinBody, type NewRevision, openStore, type OwnedComputerRow, type RevisionPlace, type RevisionRow, type RunRow, type Store, StoreLaunchMissing, StoreOwned, storeTarget, type TemplatePackage, type WorkflowBody } from "./store/index.js";
 import { agentDeleting, answerOf, clientGone, logged, purgedAgent } from "./agents.js";
 import { captureFault, routeTag } from "./sentry.js";
 import { keepGrade } from "./runner/feedback-round.js";
@@ -336,7 +336,8 @@ import { mintViewerCredential, viewerCredentialFor, viewerCredentialKey } from "
 import { AttachHub, type CallerImage, containerSigns, type HostedDial, PROVIDERS as COMPUTER_PROVIDERS, ROUTE_TABLE, type RouteRow, SETTING_KINDS, servingRefusals } from "@parcha/agentrun-computer";
 import { dockerDaemonOf } from "@parcha/agentrun-computer/docker";
 import { embeddedGrantsFrom, grantedDevice, grantsEmbedded, reservedPairing, retiredReservation } from "./workspace/embedded-grant.js";
-import { type AttachTiming, ATTACH_TOKEN_PREFIX, bearerOf as deviceBearer, createAttachRoutes, liveRelays, pairedView, sha256Hex } from "./computer-attach.js";
+import { type AttachTiming, ATTACH_TOKEN_PREFIX, bearerOf as deviceBearer, createAttachRoutes, liveRelays, noOwnedComputer, ownedView, pairedView, sha256Hex } from "./computer-attach.js";
+import { ownedFor, personOf } from "./workspace/owned-computers.js";
 import { namesPaired, pairedRefusal, scopedPairedWords, withPaired } from "./workspace/attached-computers.js";
 import { PairedPresence } from "./workspace/paired-presence.js";
 import { readRoute } from "./workspace/paired-route.js";
@@ -1654,8 +1655,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // within RUNNER_STALE_MS on the store's clock (liveRelays), at a host this server dials.
   const relayedNow = async (): Promise<boolean> => (await liveRelays(store.runners)).some((row) => dialHost(row.host, reach) !== undefined);
   const attachLog = (event: string, fields: Record<string, string>) => (log ? log(logLine(event, fields)) : void process.stderr.write(`agentrun-serve: ${logLine(event, fields)}\n`));
+  /** A person's own computers are served here (workspace/owned-computers.ts). */
+  const servesOwned = ownedComputersOn(process.env);
   const attach = createAttachRoutes({
-    store, hub: attachHub, embeddedGrant, machinesOnly: options.apiOnly === true, runnerApart: options.runnerApart === true, relayed: relayedNow,
+    store, hub: attachHub, embeddedGrant, owned: servesOwned, machinesOnly: options.apiOnly === true, runnerApart: options.runnerApart === true, relayed: relayedNow,
     relay: { runners: store.runners, reach },
     beside,
     ...(options.sharedStore ? { presence: new PairedPresence(store.settings, randomUUID()) } : {}),
@@ -1665,7 +1668,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     onPersonStop: (run, held) => runCommands.stopAtComputer(run, held),
   });
   // An API-only host with a reserved device hands off its socket when a runner claims the job.
-  const attachTicks = startAttachTicks(attach, options.apiOnly === true && embeddedGrant === undefined, attachLog);
+  const attachTicks = startAttachTicks(attach, options.apiOnly === true && embeddedGrant === undefined && !servesOwned, attachLog);
   // A start that fails after this point clears it as the close does. Each timer's stop goes first (unshift), ahead of
   // the store's close: a failed start stops its timers and waits out their ticks and sweeps, then closes the store, so
   // no tick or sweep ever reads a store that is closing.
@@ -2274,17 +2277,27 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** Whether a reserved board is in this server's hub, or another's. One a relay carries is not: a relay can be open
    *  before the runner accepts the board's hello. */
   const boardOnline = async (id: string): Promise<boolean> => attachHub.online(id) || (await attach.elsewhere(id)) === "hub";
+  /** The computer `provider` names, where it is the person's this request is for (workspace/owned-computers.ts), on an
+   *  agent of `workspace`: the claim asks the same again of the run's own start. Undefined for any other. */
+  const ownedNow = async (provider: string | undefined, workspace: string | null | undefined = workspaceNow()) =>
+    servesOwned && provider !== undefined && namesPaired({ provider }) ? ownedFor(store.ownedComputers, provider, { workspace: workspaceNow(), agentWorkspace: workspace, person: personOf(callerNow()) }) : undefined;
   const pairedAllowed = async (workspace: string | null | undefined, setting: { kind: string; provider: string }) =>
-    grantsEmbedded(embeddedGrant, workspace, setting) && !!grantedDevice(embeddedGrant, await store.pairedComputers.get(setting.provider));
+    (grantsEmbedded(embeddedGrant, workspace, setting) && !!grantedDevice(embeddedGrant, await store.pairedComputers.get(setting.provider))) || (await ownedNow(setting.provider, workspace)) !== undefined;
+  /** The paired computers a setting that names `provider` is read among: the operator's, and this person's own. */
+  const pairedRows = async (provider: string | undefined) => {
+    const [rows, mine] = await Promise.all([store.pairedComputers.list(), ownedNow(provider)]);
+    return mine === undefined ? rows : [...rows, mine];
+  };
+  const pairedOnline = async (id: string): Promise<boolean> => attachHub.online(id) || attach.relayedTo(id) !== undefined || (await attach.elsewhere(id)) !== undefined;
 
   const explicitNetwork = boxAllowSetIn(process.env);
   const computerReady = async (setting: { kind: string; provider?: string; image?: CallerImage; gpu?: { type: string; count: number } },
     { noFolder = false, disk, reading = false, workspace = null, agent }: {
       noFolder?: boolean; disk?: { region: string }; reading?: boolean; workspace?: string | null; agent?: string;
     } = {}) => {
-    const paired = await store.pairedComputers.list();
+    const paired = await pairedRows(setting.provider);
     const row = paired.find((one) => one.id === setting.provider);
-    const attached = row !== undefined && (attachHub.online(row.id) || attach.relayedTo(row.id) !== undefined || (await attach.elsewhere(row.id)) !== undefined);
+    const attached = row !== undefined && (await pairedOnline(row.id));
     const offline = row ? pairedRefusal(row, { online: () => attached }) : undefined;
     if (offline) return { refused: offline };
     const defaults = await loadArchilSettings(store, process.env);
@@ -2319,7 +2332,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  and capabilities show bash by. In Mode 2 a run with no computer has bash on Archil's serverless exec, where the
    *  server's Archil region has it (noExecNow). */
   const shellOf = async (setting: { kind: string; provider?: string; image?: CallerImage }, disk?: { region: string }) =>
-    runShellOf(setting, await modeNow(), await registryHere(setting.provider === undefined ? claimRegistry() : withPaired(claimRegistry(), await store.pairedComputers.list()), runnerKeys()), disk ? noExecRegionOf(disk) : await noExecNow());
+    runShellOf(setting, await modeNow(), await registryHere(setting.provider === undefined ? claimRegistry() : withPaired(claimRegistry(), await pairedRows(setting.provider)), runnerKeys()), disk ? noExecRegionOf(disk) : await noExecNow());
   /** Where a revision that names no place has a shell now, besides a box (place.ts RunnerShell): on the runner where a
    *  run with no computer has one here (shellOf); else, in Mode 2 on a region with no exec, nowhere (Docker's box can't
    *  mount Archil), naming the region; else (Mode 1) in Docker's box. */
@@ -4513,6 +4526,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const paired = await attach.pair(await bodyOf(req, 4096), clientOf(req), embeddedGrant);
       return send(res, 201, { computer: paired.computer, token: paired.token });
     }
+    if (found.name === "readOwnedPairing" || found.name === "pairOwnedComputer") {
+      if (req.headers.authorization !== undefined || req.headers[CALLER_HEADER] !== undefined || req.headers.cookie !== undefined) {
+        throw new ApiError("bad_request", "The computer sends only its pairing request: the code is its credential.");
+      }
+      const asks = found.name === "readOwnedPairing";
+      const answer = await (asks ? attach.readOwnedPairing : attach.pairOwned)(await bodyOf(req, asks ? 512 : 16_384), clientOf(req));
+      return send(res, asks ? 200 : 201, answer, { "cache-control": "no-store" });
+    }
     if (found.name === "pairComputer") return await computerHttp.pairComputer(req, res);
     // Only an API-only installation can take a reserved board's event directly. A standalone
     // installation checks its usual caller before reporting this route unavailable, as for pairing.
@@ -4954,6 +4975,31 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await computerHttp.deleteComputer(res, id);
       case "listRunningComputers": {
         return await computerHttp.listRunningComputers(req, res);
+      }
+      case "createOwnedPairing":
+      case "listOwnedComputers":
+      case "getOwnedComputer":
+      case "deleteOwnedComputer":
+      case "withdrawOwnedComputers": {
+        if (!servesOwned) throw new ApiError("not_found", "A person's own computers are not served here.");
+        const [workspace, person] = [workspaceNow(), personOf(callerNow())];
+        if (workspace === undefined || person === undefined || !workspaceTokens.has(tokenUsed.get(req) ?? "")) {
+          throw new ApiError("forbidden", `A person's own computers are asked for by the backend that names them: a token listed in AGENTRUN_WORKSPACE_TOKENS, ${WORKSPACE_NAME}, and ${CALLER_NAME} user:<name>.`);
+        }
+        const owner = { workspace, person };
+        const fresh = { "cache-control": "no-store" };
+        if (found.name === "createOwnedPairing") return send(res, 201, await attach.createOwnedPairing(owner, await bodyOf(req, 2048)), fresh);
+        if (found.name === "withdrawOwnedComputers") return send(res, 200, await attach.withdrawOwned(owner), fresh);
+        if (found.name === "deleteOwnedComputer") {
+          await attach.removeOwned(id, owner);
+          return void res.writeHead(204, fresh).end();
+        }
+        const viewOf = async (row: OwnedComputerRow) =>
+          ownedView(pairedView(row, attachHub, [], null, await readRoute(store.settings, row.id), await pairedOnline(row.id)));
+        if (found.name === "listOwnedComputers") return send(res, 200, { computers: await Promise.all((await store.ownedComputers.list(owner)).map(viewOf)) }, fresh);
+        const row = await ownedFor(store.ownedComputers, id, { workspace, agentWorkspace: workspace, person });
+        if (!row) throw noOwnedComputer(id);
+        return send(res, 200, await viewOf(row), fresh);
       }
       case "deleteEmbeddedDevice":
       case "createEmbeddedPairing":

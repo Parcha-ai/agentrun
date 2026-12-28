@@ -443,3 +443,22 @@ test("runOf finds a run started under a key: a run is inserted whole, so a found
   assert.deepEqual(await t.runOf("f1"), { run_id: "run-1" });
   assert.equal(await t.runOf("nope"), null);
 });
+
+test("a run on a person's computer takes no trigger's message, delivered here, by a host or as the run's own wake", async () => {
+  const store = await freshStore();
+  const owner = { workspace: "team:one", person: "user:ada" };
+  await store.ownedComputers.addCode({ id: "pairing-1", codeSha256: "code", expiresAt: Date.now() + 60_000, owner, account: "Ada", place: "One" });
+  const id = "cmp-abcdefghijkmnpqr";
+  assert.ok(await store.ownedComputers.pair("code", owner, { id, name: "Ada's PC", hello: { protocol: "0.2", version: "1", os: "windows", kind: "desktop", arch: "x64", groups: ["screen"] }, labels: {}, tokenSha256: "token" }));
+  const on = (computer) => ({ ...store, runs: { ...store.runs, get: async () => ({ id: "run-1", agentId: "a1", revisionId: "r1" }) }, agents: { ...store.agents, revision: async () => revisionOf({ computer }) } });
+  const target = { kind: "message_run", run_id: "run-1", input: { content: "hi" } };
+  await dueFirings(store, ["f1"]);
+  const theirs = triggerTargets(on({ kind: "desktop", provider: id }), deps());
+  for (const options of [undefined, { handed: { admittedAt: 0, values: [] } }, { wake: { told: [] } }]) {
+    await assert.rejects(theirs.message(target, { content: "hi" }, "f1", from, BOUND, options), (error) => error instanceof ApiError && error.code === "agent_not_runnable" && /belongs to a person/.test(error.message));
+  }
+  // Removed since, it is still no computer a trigger speaks to.
+  await store.ownedComputers.revoke(id, owner);
+  assert.equal((await theirs.targetRefusal(target)).code, "agent_not_runnable");
+  assert.equal(await triggerTargets(on({ kind: "desktop", provider: "cmp-bbbbbbbbbbbbbbbb" }), deps()).targetRefusal(target), undefined, "the operator's own is refused elsewhere, not here");
+});

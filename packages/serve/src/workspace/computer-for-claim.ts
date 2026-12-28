@@ -80,13 +80,14 @@ import { type AgentComputerHold, agentComputerOf, type AgentComputerSize, agentC
 import { claimCutClient, tripwireHeld, TripwireRefused, type TripwireWatch, tripwireWatch } from "../computer-calls.js";
 import { type AttachableComputer, type AttachCaller, MOUNT_AT, type MountCheck, type ReadBackOptions } from "./attach.js";
 import { type EmbeddedGrants, grantedDevice, grantsEmbedded } from "./embedded-grant.js";
+import { notOwnedWords, ownedFor, personOf } from "./owned-computers.js";
 import { type AttachedComputers, namesPaired, pairedProvider, scopedPairedWords, withPaired } from "./attached-computers.js";
 import { computerHold, type HeldComputer, heldHands } from "./computer-hold.js";
 import { launchFields, launchResult } from "./claim-launch-result.js";
 import { endingDeletes, figuresOf, type IntervalWrites, intervalWrites, stderrLog } from "./computer-intervals.js";
 import { byProvider, noteStart, type StartNote } from "./provider-last-start.js";
 import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter, unsized } from "../compute-cost.js";
-import { StoreLaunchMissing } from "../store/index.js";
+import { type OwnedComputerRow, StoreLaunchMissing } from "../store/index.js";
 import { readLaunchBody } from "../run-launch.js";
 import { bounded, capKeepKeyOf, capKeepOf, deleteKept, dropKept, endKept, finishedKept, HANDOVER_KEEP_MS, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, KEPT_METHODS, type ParkCause, type ParkedEnd, pinnedOf, readKept, restoreKept, returningWords, takeHandedOver, takeKept, untakeKept } from "./computer-kept.js";
 import { expiryResult, keeperResult, type KeptResult, noKeptReason, provesReplacement, replacementOf, restoredResult } from "./kept-result.js";
@@ -2180,6 +2181,17 @@ async function ownedStart(
   };
 }
 
+/** The person's computer this claim's setting names, where the run may have it: its own workspace and its agent's are the
+ *  owner's, and the owner started it (its launch's caller). Undefined for any other run, and for a held computer. */
+async function ownedForClaim(launch: ClaimLaunch, store: Pick<Store, "agents"> & { readonly runs?: Pick<Store["runs"], "workspace" | "launch"> }, deps: ComputerForClaimDeps): Promise<OwnedComputerRow | undefined> {
+  const owned = deps.attached?.owned;
+  if (owned === undefined || deps.noFolder || store.runs === undefined || launch.agentId === undefined) return undefined;
+  const setting = await settingOf(launch, store);
+  if (!setting || !namesPaired(setting)) return undefined;
+  const [workspace, agentWorkspace, { body }] = await Promise.all([store.runs.workspace(launch.runId), store.agents.workspace(launch.agentId), store.runs.launch(launch.runId)]);
+  return ownedFor(owned, setting.provider, { workspace, agentWorkspace, person: personOf((body as { caller?: string }).caller) });
+}
+
 /** The run's computer for this claim, started and registered; `{ computer: undefined }` for none. Throws with code
  *  computer_unavailable and the server's words when the agent's computer cannot be had here. */
 export async function computerForClaim(
@@ -2204,7 +2216,9 @@ export async function computerForClaim(
   const folderHeld: HeldFolder = {};
   const table = deps.keyTable ?? KEY_TABLE;
   // The paired computers, each one more provider of the registry (attached-computers.ts): a setting names one by its id.
-  const paired = deps.attached ? await deps.attached.rows() : [];
+  // One that belongs to a person is there for that person's own run alone (owned-computers.ts), its row read at each claim.
+  const own = await ownedForClaim(launch, store, deps);
+  const paired = [...(deps.attached ? await deps.attached.rows() : []), ...(own ? [own] : [])];
   const readKey = deps.keyOf ?? (async (name: string) => (deps.sealKey ? await getSealedKey(store, deps.sealKey, name) : undefined));
   const keyOf = withArchilKey(readKey, deps.archilKey);
   const regionOf = (provider: string, folder?: string) => {
@@ -3038,14 +3052,14 @@ export async function computerForClaim(
   const owner = deps.noFolder && store.runs ? await store.runs.workspace(launch.runId) : null;
   if (owner === undefined) throw unavailable("The held computer's owner could not be read. No computer was started.");
   const labelsOfLaunch = () => ({ ...claimLabels(launch), ...(owner === null ? {} : { "agentrun.workspace": ownerTag(owner) }) });
-  if (setting && namesPaired(setting)) {
+  if (setting && namesPaired(setting) && setting.provider !== own?.id) {
     const workspace = await claimWorkspaceOf(launch, store);
     // A held computer can have a workspace of its own. A grant requires the run and agent to share the owner.
     const agentOwner = launch.agentId === undefined ? undefined : await store.agents.workspace(launch.agentId);
     if ((typeof workspace === "string" || typeof agentOwner === "string" || (store.runs && workspace === undefined)) &&
         (deps.noFolder || agentOwner !== workspace || !grantsEmbedded(deps.embeddedGrant, workspace, setting) ||
          !grantedDevice(deps.embeddedGrant, paired.find(row => row.id === setting.provider)))) {
-      throw unavailable(scopedPairedWords(setting.provider));
+      throw unavailable((deps.attached?.owned ? notOwnedWords : scopedPairedWords)(setting.provider));
     }
   }
   // Programs it needs (computer.needs) are checked in a sandbox's box alone: a setting that needs them and is any other

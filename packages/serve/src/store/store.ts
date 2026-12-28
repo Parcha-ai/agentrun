@@ -2308,6 +2308,55 @@ export interface PairedComputers {
   revoke(id: string): Promise<boolean>;
 }
 
+/** Whose a computer is: one person in one workspace, both as the backend in front of the server names them
+ *  (AgentRun-Workspace, AgentRun-Caller). */
+export interface DeviceOwner {
+  readonly workspace: string;
+  readonly person: string;
+}
+
+/** A paired computer that belongs to one person in one workspace (store schema `owned_computers`). */
+export interface OwnedComputerRow extends PairedComputerRow {
+  readonly owner: DeviceOwner;
+}
+
+/** A code that pairs a computer for `owner`. `account` and `place`: what the backend calls that person and that workspace,
+ *  which the computer shows before it pairs. */
+export interface OwnedPairingCode {
+  readonly id: string;
+  readonly codeSha256: string;
+  readonly expiresAt: number;
+  readonly owner: DeviceOwner;
+  readonly account: string;
+  readonly place: string;
+}
+
+/** The computers that belong to a person, and the codes that pair them (store schema `owned_computers`,
+ *  `owned_pairing_codes`), apart from `pairedComputers`, the operator's: a reader of those never meets one of these. */
+export interface OwnedComputers {
+  /** Keeps a new code's SHA-256 until it expires, in place of its person's one before in that workspace. */
+  addCode(code: OwnedPairingCode): Promise<void>;
+  /** Whom a live code pairs a computer for; the code stays. Undefined for a wrong, used or expired one. */
+  codeFor(codeSha256: string): Promise<Pick<OwnedPairingCode, "owner" | "account" | "place"> | undefined>;
+  /** Burns the code and records `computer` as `owner`'s in one transaction. False, with nothing written and the code
+   *  left, for a wrong, used or expired code, and for one made for another person or workspace. */
+  pair(codeSha256: string, owner: DeviceOwner, computer: NewPairedComputer): Promise<boolean>;
+  /** The computer's row, removed or not, whoever's it is; undefined when no person's computer has that id. */
+  get(id: string): Promise<OwnedComputerRow | undefined>;
+  /** The computer (not removed) whose token has this SHA-256. */
+  byToken(tokenSha256: string): Promise<OwnedComputerRow | undefined>;
+  /** `owner`'s computers not removed, oldest first. */
+  list(owner: DeviceOwner): Promise<OwnedComputerRow[]>;
+  /** The names of those of `ids` that are a person's computers and not removed. */
+  names(ids: readonly string[]): Promise<Map<string, string>>;
+  /** A socket of the computer said `hello` now, as PairedComputers.seen. */
+  seen(id: string, hello: Readonly<Record<string, unknown>>): Promise<void>;
+  /** Removes `owner`'s computer: its token dials no more. False when it is not theirs, unknown or removed already. */
+  revoke(id: string, owner: DeviceOwner): Promise<boolean>;
+  /** Removes every computer of `owner`'s, and a code of theirs not used yet: the ones it removed. */
+  withdraw(owner: DeviceOwner): Promise<{ readonly id: string; readonly name: string }[]>;
+}
+
 /** A hosted machine's minted token (store schema `minted_tokens`): what the machine must say it is at hello, and the
  *  token's life. The token is not here: the store keeps its SHA-256 alone. */
 export interface MintedTokenRow {
@@ -2732,6 +2781,8 @@ export interface Store {
   readonly runAttempts: RunAttempts;
   /** The people's own machines paired with this server, and the codes that pair them (spec/computer/attach.md). */
   readonly pairedComputers: PairedComputers;
+  /** The computers that belong to one person in one workspace. */
+  readonly ownedComputers: OwnedComputers;
   /** The tokens minted for hosted machines that dial this server, each kept as its SHA-256. */
   readonly mintedTokens: MintedTokens;
   /** Every runner's word that it is there, whether it refused to claim, and where its relay takes the dials relayed to it. */

@@ -224,6 +224,8 @@ const TABLE = {
   deleteEmbeddedDevice: { apart: "embedded-pairing.test.mjs" },
   getEmbeddedDevice: { apart: "embedded-grant.test.mjs" },
   listEmbeddedReservations: { apart: "embedded-pairing.test.mjs" },
+  // A person's own computers: that person's in that workspace alone.
+  ...Object.fromEntries(["listOwnedComputers", "withdrawOwnedComputers", "createOwnedPairing", "getOwnedComputer", "deleteOwnedComputer"].map((name) => [name, { apart: "owned-computers.test.mjs" }])),
   listComputers: { method: "GET", path: "/v2/computers", served: true },
   listRunningComputers: { method: "GET", path: "/v2/computers/running", served: true },
   // The workspace's own disk: here, in Mode 1, its read answers off to any workspace; one disk per workspace, and its

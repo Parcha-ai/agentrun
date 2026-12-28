@@ -135,6 +135,14 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/ports$/, name: "openHeldComputerPort" },
   { method: "GET", pattern: /^\/computers\/volumes$/, name: "listComputerVolumes" },
   { method: "DELETE", pattern: /^\/computers\/volumes\/([^/]+)$/, name: "deleteComputerVolume" },
+  // The computers of the person the backend names. Only the computer asks whose a code is and trades it.
+  { method: "GET", pattern: /^\/owned-computers$/, name: "listOwnedComputers" },
+  { method: "DELETE", pattern: /^\/owned-computers$/, name: "withdrawOwnedComputers" },
+  { method: "POST", pattern: /^\/owned-computers\/pairings$/, name: "createOwnedPairing" },
+  { method: "POST", pattern: /^\/owned-computers\/pairings\/owner$/, name: "readOwnedPairing" },
+  { method: "POST", pattern: /^\/owned-computers\/pair$/, name: "pairOwnedComputer" },
+  { method: "GET", pattern: /^\/owned-computers\/([^/]+)$/, name: "getOwnedComputer" },
+  { method: "DELETE", pattern: /^\/owned-computers\/([^/]+)$/, name: "deleteOwnedComputer" },
   // The scoped backend manages one reservation. Only the board exchanges its code and opens the socket.
   { method: "POST", pattern: /^\/embedded-device\/events$/, name: "receiveEmbeddedEvent" },
   { method: "POST", pattern: /^\/embedded-device\/pairings$/, name: "createEmbeddedPairing" },

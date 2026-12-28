@@ -1,3 +1,4 @@
+import { OWNED_TEXT_MAX } from "./workspace/owned-computers.js";
 import { POLICY_VERSION, sandboxSchema } from "./timeline/sandbox.js";
 import { SUBAGENTS_DEFAULT, SUBAGENTS_MAX_DEPTH, SUBAGENTS_MAX_THREADS } from "./subagents-setting.js";
 import { ARTIFACT_KINDS, ARTIFACT_PROBLEMS } from "./run-artifact.js";
@@ -1587,6 +1588,11 @@ const PAIRED_COMPUTER = closed({
   seen_at: { type: ["string", "null"], format: "date-time", description: "When it last attached; null before its first." },
 });
 const EMBEDDED_PROVIDER = { type: "string", pattern: "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$" };
+/** A person's computer (computer-attach.ts ownedView): PAIRED_COMPUTER less what names the operator's runners. */
+const OWNED_COMPUTER = closed(Object.fromEntries((["id", "name", "kind", "os", "os_version", "device", "arch", "screen", "groups", "driver", "online", "held_by_run", "created_at", "seen_at"] as const).map((key) => [key, PAIRED_COMPUTER.properties[key]])));
+const OWNED_BACKEND = "Only with AGENTRUN_OWNED_COMPUTERS=1, and a server token listed in AGENTRUN_WORKSPACE_TOKENS, with AgentRun-Workspace and AgentRun-Caller `user:<name>`: the computers are that person's in that workspace.";
+const OWNED_TEXT = (description: string) => ({ type: "string", minLength: 1, maxLength: OWNED_TEXT_MAX, description });
+const OWNER_MARK = { type: "string", pattern: "^[0-9a-f]{64}$", description: "Marks whom the code is for, as POST /owned-computers/pairings/owner answered it." };
 const EMBEDDED_BACKEND = "API-only server, with AgentRun-Workspace and a server token listed in AGENTRUN_WORKSPACE_TOKENS, without AgentRun-Caller.";
 const sensorHello = (os: Json, arch: Json) => closed({
   protocol: { const: "0.3" }, version: { const: "0.3.0" }, os, arch, kind: { const: "embedded" },
@@ -3705,6 +3711,67 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
           status: { type: "string", enum: ["unpaired", "online", "offline", "retired", "unavailable"] },
         }) },
       }), "Only this workspace's reservations. Cache-Control is no-store."), ...errors(400, 401, 403, 404, 429, 500, 503) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/owned-computers": {
+    get: {
+      operationId: "listOwnedComputers", tags: ["local"], summary: "List a person's own computers in the workspace",
+      description: OWNED_BACKEND + " Oldest first; removed ones are left out.",
+      responses: { "200": json(closed({ computers: { type: "array", items: OWNED_COMPUTER } }), "This person's computers in this workspace. Cache-Control is no-store."), ...errors(400, 401, 403, 404, 429, 500) },
+      ...ATTACH_MARK,
+    },
+    delete: {
+      operationId: "withdrawOwnedComputers", tags: ["local"], summary: "Remove every computer of a person in the workspace",
+      description: OWNED_BACKEND + " For a person who may no longer have them here. Ends each one's token, its connection and a run's hold on it, and a code not used yet.",
+      responses: { "200": json(closed({ removed: { type: "array", items: EMBEDDED_PROVIDER } }), "The computers removed."), ...errors(400, 401, 403, 404, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/owned-computers/pairings": {
+    post: {
+      operationId: "createOwnedPairing", tags: ["local"], summary: "Issue a code that pairs a computer for one person",
+      description: OWNED_BACKEND + " Replaces this person's code before it. 409 with 16 computers paired.",
+      requestBody: { required: true, content: { "application/json": { schema: closed({ account: OWNED_TEXT("What the person is called at the computer, such as the address they sign in with."), place: OWNED_TEXT("What the workspace is called there.") }) } } },
+      responses: { "201": json(closed({ code: { type: "string", pattern: PAIRING_CODE_PATTERN.source }, expires_at: { type: "string", format: "date-time" } }), "A single-use code and its expiry."),
+        ...errors(400, 401, 403, 404, 409, 413, 415, 422, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/owned-computers/pairings/owner": {
+    post: {
+      operationId: "readOwnedPairing", tags: ["local"], summary: "Ask whose computer a code would make this one",
+      description: "Asked by the computer, which shows account and place and pairs only once its person agrees there. The code is the sole credential and stays good. Unknown, used and expired codes return the same 404; tries are counted with the pairing's.",
+      security: [],
+      requestBody: { required: true, content: { "application/json": { schema: closed({ code: { type: "string" } }) } } },
+      responses: { "200": json(closed({ owner: OWNER_MARK, account: { type: "string" }, place: { type: "string" } }), "Whom the code is for."), ...errors(400, 403, 404, 413, 415, 422, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/owned-computers/pair": {
+    post: {
+      operationId: "pairOwnedComputer", tags: ["local"], summary: "Trade a person's code for a computer token",
+      description: "Asked by the computer after its person agreed to the owner shown there. Whose it becomes is the code's alone; another `owner` is refused and leaves the code good.",
+      security: [],
+      requestBody: { required: true, content: { "application/json": { schema: closed({ ...PAIR_REQUEST.properties, owner: OWNER_MARK }) } } },
+      responses: { "201": json(closed({ computer: EMBEDDED_PROVIDER, token: { type: "string" }, account: { type: "string" }, place: { type: "string" } }), "The computer's id, its token, shown only here, and whose it is."),
+        ...errors(400, 403, 404, 413, 415, 422, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/owned-computers/{provider}": {
+    get: {
+      operationId: "getOwnedComputer", tags: ["local"], summary: "Read one of a person's own computers",
+      description: OWNED_BACKEND + " Another person's, a removed and an unknown one return the same 404.",
+      parameters: [{ name: "provider", in: "path", required: true, schema: { type: "string" } }],
+      responses: { "200": json(OWNED_COMPUTER, "The computer."), ...errors(400, 401, 403, 404, 429, 500) },
+      ...ATTACH_MARK,
+    },
+    delete: {
+      operationId: "deleteOwnedComputer", tags: ["local"], summary: "Remove one of a person's own computers",
+      description: OWNED_BACKEND + " Ends its token for good, its connection and a run's hold on it.",
+      parameters: [{ name: "provider", in: "path", required: true, schema: { type: "string" } }],
+      responses: { "204": { description: "Removed." }, ...errors(400, 401, 403, 404, 429, 500) },
       ...ATTACH_MARK,
     },
   },
