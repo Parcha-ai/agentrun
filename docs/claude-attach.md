@@ -23,9 +23,8 @@ stand-in session with the CLI's own recorded output:
 - `!command` is refused by the TUI itself in this mode. `@file` asks the session for suggestions and sends the text
   plain: no file of the person's machine is attached. `/model` asks the session (`list_models`, `set_model`): the list
   holds the run's model alone, and another is refused, as the run's model is set at its start. `/context` asks it too
-  (`get_context_usage`); after a turn stopped with Esc, or on a new runner, `/context` says to ask again after the next answer. `/compact`, `/mcp` and `/agents` arrive as plain text and are refused in words: none
-  reaches the run. `/clear` arrives as plain text too, and the harness sends its turns as typed text (`client_composed`),
-  so the CLI in the run reads it as words, never as a command. Esc is an `interrupt`.
+  (`get_context_usage`); after a turn stopped with Esc, or on a new runner, `/context` says to ask again after the next answer. `/compact`, `/mcp`, `/agents` and `/clear` arrive as plain text and are refused in words by the shim: none
+  reaches the run. Esc is an `interrupt`.
 
 ## Step 1: the attach point (this package)
 
@@ -34,7 +33,7 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
 - **History from the journal.** On joining, a client is sent the conversation as the Agent SDK's messages, read from the
   transcript the journal keeps (already cut of the run's held values): the main thread's user and assistant lines only
   (a message taken mid-turn as the user message it was, and a prompt a recovery message carried under its submission's
-  id, as it went live), the latest 4 MiB of them whole. The latest messages sent live
+  id, as it went live), the latest 128 KB of them (with tool results capped at 4,000 characters). The latest messages sent live
   follow it unless it holds them, since the journal takes a message a moment after it is sent. No drive needs to run: a
   client that attaches between turns starts nothing. Nothing else reaches a client before its history.
 - **Live messages.** Each message a drive's CLI emits goes to every client: each turn's user message, whoever sent it
@@ -89,7 +88,7 @@ as a first one is, and it does not open a run that has ended.
   request's id. Only the messages a TUI draws: never a system message (it names the runner's folders) or a stream event.
 - **In.** `{"event", "ack"}`, with `again` when it is `true`, and nothing else. Its event is a `user` turn (with an
   ack) or a `control_request`; any other event is refused under its ack, anything else dropped. At most 256 acks of one
-  client wait at once, and an ack still waiting is refused again.
+  client wait at once, and an ack still waiting, sent again, is dropped.
 - **One door.** A client's turn is the console's message (`attachMessage`), with its checks, as the person named at the
   attach. A failure on the server's side (its store, its network) is refused in plain words; the server's own refusals
   keep theirs. The hub answers `interrupt`, `get_context_usage` and `list_models`, and refuses `set_model` and every
