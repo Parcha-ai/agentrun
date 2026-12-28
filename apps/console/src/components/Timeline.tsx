@@ -138,9 +138,11 @@ function Row({ step, last, ended, waitingChip, files, onOpen, fileUrl, shared }:
   const paused = rowPaused(row);
   const Icon = paused ? CirclePause : ICON[row.kind] ?? Flag;
   // What the row says on its line: its title, or where the page shows what it asks.
-  const shown = step.above ? (row.kind === "tool_approval_requested" ? "Waits for your approval above." : "Asked you the question above.") : title(row);
+  // Structured questions replace the flattened summary, which can repeat the option labels.
+  const questions = shared || step.above ? undefined : step.questions;
+  const shown = step.above ? (row.kind === "tool_approval_requested" ? "Waits for your approval above." : "Asked you the question above.") : questions?.[0].question ?? title(row);
   // What opens under it; none when it is the line's own words (the same sentence twice is no more to read).
-  const more = step.above ? null : step.detail ?? rowDetail(row);
+  const more = step.above || questions ? null : step.detail ?? rowDetail(row);
   const detail = more && more.trim() !== shown.trim() ? more : null;
   const failed = rowFailed(row);
   // The file the step saved, drawn under it when it is one of the run's files and the page hands its route.
@@ -183,6 +185,21 @@ function Row({ step, last, ended, waitingChip, files, onOpen, fileUrl, shared }:
           <span className="caps shrink-0 pt-0.5 text-label text-muted-foreground">{clock(row.timestamp)}</span>
           {detail && <ChevronRight className={cn("mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")} aria-hidden />}
         </button>
+        {questions?.map((q, i) => (
+          <Fragment key={i}>
+            {i > 0 && <p className="mt-3 break-words text-prose leading-snug">{inline(q.question)}</p>}
+            {q.options?.length ? (
+              <ul aria-label={q.question} className="mt-2 space-y-1 text-body">
+                {q.options.map((option, index) => (
+                  <li key={index} className="flex items-start gap-2 border-l pl-3">
+                    <span className="min-w-0 break-words">{option.label}</span>
+                    {q.picked.includes(option.label) && <Chip tone="success">Picked</Chip>}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </Fragment>
+        ))}
         {preview && <SavedFile preview={preview} />}
         {/* A tool step opens to the tool's own id too: its label is a word, and the id is what a log or the API says. */}
         {open && detail && row.tool_name && <p className="mt-3 font-mono text-small text-muted-foreground">{row.tool_name}</p>}
