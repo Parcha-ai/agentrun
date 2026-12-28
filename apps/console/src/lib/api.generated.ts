@@ -793,6 +793,7 @@ export interface components {
       kill: boolean;
       pause_workflow_runs?: boolean;
       graph?: boolean;
+      recordings?: boolean;
       list?: boolean;
       kinds?: ("agentic" | "workflow")[];
     };
@@ -7480,6 +7481,22 @@ export interface operations {
     body: never;
     answer: {
       runs: components["Run"][];
+    };
+  };
+  listRunRecordings: {
+    body: never;
+    answer: {
+      run_id: string;
+      computer: {
+        kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
+      } | null;
+      recordings: {
+        path: string;
+        computer: string;
+        seconds: number;
+        bytes: number;
+        finished: boolean;
+      }[];
     };
   };
   listRunRollouts: {
