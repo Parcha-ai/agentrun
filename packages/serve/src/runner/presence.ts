@@ -358,7 +358,7 @@ export async function refuseExpectModeWhileEarlierRunner(runners: Pick<Runners, 
 export const MESSAGE_FILES_ENV = "AGENTRUN_MESSAGE_FILES";
 /** The first release whose runner puts a message's `file_ids` into the run's inputs/ (messagefiles/1): one before it
  *  delivers the message without them, and says nothing. By LOWER_CAP_FLOOR's rule. */
-export const MESSAGE_FILES_FLOOR = "0.1.0-beta.1600";
+export const MESSAGE_FILES_FLOOR = "0.1.0-beta.1479";
 const knowsMessageFiles = (beside: BesideRunner | undefined) => (version: string | null, server: string, row: RunnerRow): boolean =>
   knowsSince(MESSAGE_FILES_FLOOR, version, server) || (beside !== undefined && version === server && row.runner === beside.runner && row.incarnation === beside.incarnation);
 
