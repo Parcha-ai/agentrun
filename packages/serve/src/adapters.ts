@@ -314,14 +314,15 @@ export type ConfineChild = (child: Readonly<{ command: string; args: string[] }>
  *  server that serves its owner alone (serves-others.ts); elsewhere the model's arguments are dropped, and the skill loads
  *  by its name alone. `installRoot`: the folder of the harness's install its claim's look already found holding
  *  (cli-run-spec.ts: the image's install, held to its seal), loaded from without another look. `noImageInstall`: that
- *  look found the image holds none, so opencodeOf takes no look of its own. `cliVouch`: the claim's
+ *  look found the image holds none, so opencodeOf takes no look of its own. `apiOnly`: the run's server is API-only by the
+ *  store's word (cli-run-spec.ts), whatever this environment says; opencodeOf alone reads it. `cliVouch`: the claim's
  *  runner's pass of the harness's binary there (harness-table.ts vouch: claude-agent's CLI, Codex's binary with its
  *  code-mode hosts), which a run's own process keeps in place of its own sha256 reads and `--version` while those are the
  *  same files; handed only with the image's install the claim's look found (cli-run-spec.ts), never from the environment. `codexStateSeed`: the seed of Codex's state databases
  *  its runner holds in memory (startCodexStateSeed, for runs of its own user), asked for by codexOf alone.
  *  `redact`: the run's redactors as one (cli-run-spec.ts), which cut the harness's own log lines (harnessLog) as the
  *  run's other output. `subagents`: how many of its own sub-agents the harness may run at once, and how deep they may nest; none when it is left out. */
-export type AdapterNeeds = { /** Who pays for the run's model requests now, where that may change between its turns (CodexProvider.payer). */ payer?: string; codeModeHostJail?: import("./runner/script-jail.js").ScriptJail; subagents?: { readonly maxThreads: number; readonly maxDepth: number }; model: ModelRef; models: { getModel(provider: string, id: string): { cost?: Partial<ModelCost>; api?: string; contextWindow?: number; maxTokens?: number } | undefined }; confine?: ConfineChild; skills?: readonly SkillFiles[]; unpriced?: ReadonlySet<string>; now?: () => Date; zone?: string; heldRefusal?: string; skillArgs?: boolean; installRoot?: string; noImageInstall?: true; cliVouch?: string; codexStateSeed?: () => Promise<HeldStateSeed | undefined>; redact?: (text: string) => string };
+export type AdapterNeeds = { /** Who pays for the run's model requests now, where that may change between its turns (CodexProvider.payer). */ payer?: string; codeModeHostJail?: import("./runner/script-jail.js").ScriptJail; subagents?: { readonly maxThreads: number; readonly maxDepth: number }; model: ModelRef; models: { getModel(provider: string, id: string): { cost?: Partial<ModelCost>; api?: string; contextWindow?: number; maxTokens?: number } | undefined }; confine?: ConfineChild; skills?: readonly SkillFiles[]; unpriced?: ReadonlySet<string>; now?: () => Date; zone?: string; heldRefusal?: string; skillArgs?: boolean; installRoot?: string; noImageInstall?: true; apiOnly?: boolean; cliVouch?: string; codexStateSeed?: () => Promise<HeldStateSeed | undefined>; redact?: (text: string) => string };
 
 /** The limits of a model the route translates onto a harness's wire (`provider.fetch`: provider.ts routedProvider), for
  *  an adapter that takes them: its window and its most output tokens, from the model's pi-ai entry in the run's models
@@ -817,7 +818,7 @@ async function imageOpenCode(env: NodeJS.ProcessEnv, apiOnly: boolean, { install
  *  its wire's do (providerFor): serve's gateway (AGENT_MODEL_BASE_URL), OpenAI or OpenRouter, on the Responses API,
  *  through the adapter's proxy. */
 export async function opencodeOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load: () => Promise<typeof import("./harness-opencode/index.js")> = () => import("./harness-opencode/index.js"), npx = startedByNpx()): Promise<AgentAdapter> {
-  const apiOnly = runtimeFetchRefused(env) || runtimeFetchRefused(process.env);
+  const apiOnly = needs.apiOnly === true || runtimeFetchRefused(env) || runtimeFetchRefused(process.env);
   if (apiOnly && !namesHarness(env, openCodeFacts.id)) throw new Error(OPENCODE_OFF);
   const image = env[OPENCODE_STANDIN_ENV] && !apiOnly ? undefined : await imageOpenCode(env, apiOnly, needs);
   const opencode = await load();

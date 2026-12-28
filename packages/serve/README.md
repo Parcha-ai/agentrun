@@ -7882,7 +7882,11 @@ An API-only server (`AGENTRUN_API_ONLY`) runs `opencode` only when both hold, an
 
    It adds about 205 MiB to the image (80 MB compressed). The cache mount keeps npm's download cache out of it.
 2. `AGENTRUN_SERVE_HARNESSES` names it. The list is the whole offer, so name every harness the server offers:
-   `AGENTRUN_SERVE_HARNESSES=pi,codex,opencode`. A runner of its own needs the same list.
+   `AGENTRUN_SERVE_HARNESSES=pi,codex,opencode`.
+
+A runner started apart from its server (`--no-runner`) learns from the store that its server is API-only, and holds
+OpenCode to the same two rules by its own image and its own list. Give it the same image and the same list. Set
+`AGENTRUN_API_ONLY=1` on it too: by that alone a runner knows not to fetch Claude Code or Codex.
 
 Nothing is fetched at run time: the build lays OpenCode from the lock the server ships, every package by sha512, and each
 claim checks it against its seal. The server never uses the `opencode-ai` beside it, or `OPENCODE_BIN`, there. OpenCode also

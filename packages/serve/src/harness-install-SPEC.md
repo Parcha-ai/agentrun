@@ -17,7 +17,9 @@ The image's root file takes precedence over `AGENTRUN_BAKED_HARNESSES`.
 
 OpenCode is an image's alone (`IMAGE_INSTALLS`): the same bake, seal and look, and no first use. With no install at the
 pin, an API-only server refuses it and any other runs the one beside the server. A refused install is refused on both. An
-API-only server also refuses it unless `AGENTRUN_SERVE_HARNESSES` names it.
+API-only server also refuses it unless `AGENTRUN_SERVE_HARNESSES` names it. A runner of its own takes API-only from the
+store (`hostsWorkspaces`) as well as its environment, and goes by its own image and list. For Claude Code and Codex it goes
+by its environment alone, so it needs `AGENTRUN_API_ONLY` too.
 
 Anyone who can write the data could plant a folder or link there. While the image holds the pin, a claim
 ignores that path. [The runner](runner/cli-run-spec.ts) checks the image again at each claim and passes

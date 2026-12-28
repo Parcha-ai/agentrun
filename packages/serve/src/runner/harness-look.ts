@@ -24,6 +24,10 @@ export type HarnessLook = {
   readonly claim: { readonly runId: string; readonly epoch: number };
   readonly baked?: BakedSeen | { readonly why: string };
   readonly vouch?: string;
+  /** The run's server is API-only, as the store holds it for its runners (onepassword/lease.ts hostsWorkspaces), whatever
+   *  this runner's environment says: such a run takes OpenCode from the image alone. Said of a harness an image alone
+   *  installs (HarnessEntry.bakes); its process may not read the row. */
+  readonly apiOnly?: true;
   /** The uid the runner started the claim's process as, through its run-as helper (a slot's: run-child-host.ts): the
    *  walled flag a process holds itself to its runner's look without owners by, with its own uid map. Never read from the
    *  environment; none where the runner started it as its own user. */

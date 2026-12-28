@@ -260,7 +260,28 @@ test("an opencode claim runs the image's binary by its runner's look alone, walk
   const beside = claimIn({ ...none, env: { ...none.env, [BAKED]: fx.env[BAKED] } }, nothing, none.claim);
   assert.match(beside.message, /OpenCode [\d.]+ is not installed \(no file at .*beside-the-server\)/);
   assert.equal(beside.walks, 0);
-  // On an API-only server there is no other to run.
+  // On an API-only server there is no other to run: as this runner's environment says it, or as the store does (below).
   const only = claimIn({ ...none, env: { ...none.env, AGENTRUN_API_ONLY: "1", AGENTRUN_SERVE_HARNESSES: "opencode" } }, nothing, none.claim);
   assert.match(only.message, /this server is API-only .* its image holds no install of it for/);
+  const listed = { ...none, env: { ...none.env, AGENTRUN_SERVE_HARNESSES: "opencode" } };
+  assert.equal(claimIn(listed, { ...nothing, apiOnly: true }, none.claim).message, only.message);
+  assert.match(claimIn(listed, nothing, none.claim).message, /beside-the-server/, "its server not API-only, that runner runs the one beside it");
+});
+
+test("a runner apart from its server tells an opencode claim that the server is API-only, by the store alone; a store it can't read counts as that", { skip }, async () => {
+  const { heldFor } = await import("../dist/runner/run-child-host.js");
+  const { heldRedactor } = await import("../dist/runner/redact.js");
+  const { API_ONLY_MCP_ORIGINS_KEY, holdApiOnlyMcpOrigins } = await import("../dist/mcp-api-only-origins.js");
+  assert.equal(process.env.AGENTRUN_API_ONLY, undefined);
+  const lookOf = (settings, harness = "opencode") => heldFor({ store: { settings }, sealKey: Buffer.alloc(32), env: {}, data: tmpdir() }, { claim: CLAIM, run: { agentId: "agent-1", revisionId: "rev-1", signInHanded: null }, launch: { harness }, revision: { kind: "agentic", body: {} }, claimed: {} }, heldRedactor((text) => text), () => {}).held.harnessLook();
+  // What a server writes at its start (server.ts), API-only and not.
+  const rows = new Map();
+  const settings = { get: async (key) => rows.get(key), put: async (key, value) => void rows.set(key, value), remove: async (key) => void rows.delete(key) };
+  await holdApiOnlyMcpOrigins({ settings }, true, []);
+  assert.ok(rows.has(API_ONLY_MCP_ORIGINS_KEY));
+  assert.equal((await lookOf(settings)).apiOnly, true);
+  assert.equal((await lookOf(settings, "codex")).apiOnly, undefined, "said of OpenCode alone");
+  await holdApiOnlyMcpOrigins({ settings }, false, []);
+  assert.equal((await lookOf(settings)).apiOnly, undefined);
+  assert.equal((await lookOf({ get: async () => { throw new Error("no store"); } })).apiOnly, true);
 });

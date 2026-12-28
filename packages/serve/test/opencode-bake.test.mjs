@@ -27,8 +27,8 @@ const ENTRY = install.IMAGE_INSTALLS.opencode;
 const PINS = await adapters.openCodeInstallPins();
 const ROOT_FILE = "/etc/agentrun/baked-harnesses";
 const ELF = (tag) => Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.from(`not a program: ${tag}\n`)]);
-const [FIRST] = openCodePackages();
-const SECOND = FIRST?.endsWith("-baseline") ? FIRST.replace("-baseline", "") : `${FIRST}-baseline`;
+/** This machine's platform packages: two on x64 (with AVX2 and without), one on arm64. */
+const [FIRST, SECOND] = openCodePackages();
 const real = findOpenCode();
 const required = process.env.AGENTRUN_OPENCODE_REQUIRE_BINARY === "1";
 const noReal = !required && !real?.pkg && "no pinned OpenCode platform package here";
@@ -85,13 +85,15 @@ async function asked(env, needs = {}, check = async () => undefined) {
 }
 
 test("the build lays OpenCode from its own lock, its program exec-only and sealed, and keeps a binary its two x64 packages share once", { skip: noStub }, async (t) => {
-  const { at } = await bake(scratch(t), packages({ [FIRST]: ELF("same"), [SECOND]: ELF("same") }));
-  const kept = [FIRST, SECOND].sort()[0];
+  const names = [FIRST, SECOND].filter(Boolean);
+  const { at } = await bake(scratch(t), packages(Object.fromEntries(names.map((name) => [name, ELF("same")]))));
+  const kept = [...names].sort()[0];
   assert.deepEqual(readdirSync(join(at, "node_modules")).sort(), ["opencode-ai", kept].sort());
   const rel = `node_modules/${kept}/bin/opencode`;
   assert.equal(lstatSync(join(at, rel)).mode & 0o7777, 0o711);
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(install.bakedSealOf(at), "utf8")).execOnly), [rel]);
   assert.deepEqual(readFileSync(join(at, "package-lock.json")), readFileSync(ENTRY.lock));
+  if (!SECOND) return t.diagnostic("OpenCode ships one package for this platform, so there are no two builds to compare");
   // Two builds that differ are both kept, both exec-only.
   const two = await bake(scratch(t), packages({ [FIRST]: ELF("one"), [SECOND]: ELF("two") }));
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(install.bakedSealOf(two.at), "utf8")).execOnly).sort(), [FIRST, SECOND].map((name) => `node_modules/${name}/bin/opencode`).sort());
@@ -122,7 +124,8 @@ test("an API-only server whose operator does not name OpenCode refuses it, baked
 
 test("an API-only server that names OpenCode and holds none refuses it, though one is beside the server, in words that name no path and no install line", { skip: noStub }, async (t) => {
   const data = scratch(t);
-  for (const more of [{}, { needs: { noImageInstall: true } }, { env: { AGENTRUN_SERVE_OPENCODE_STANDIN: JSON.stringify({ command: "true" }) } }]) {
+  // The last is a runner whose environment does not say its server is API-only: the store does (cli-run-spec.ts).
+  for (const more of [{}, { needs: { noImageInstall: true } }, { env: { AGENTRUN_SERVE_OPENCODE_STANDIN: JSON.stringify({ command: "true" }) } }, { env: { AGENTRUN_API_ONLY: undefined }, needs: { apiOnly: true } }]) {
     const seen = await asked({ AGENTRUN_API_ONLY: "1", AGENTRUN_SERVE_HARNESSES: "opencode", AGENTRUN_SERVE_DATA: data, ...more.env }, more.needs);
     assert.equal(seen.loaded, false, JSON.stringify(more));
     assert.equal(seen.refused, `OpenCode (opencode-ai@${PINS.version}) can't run here: this server is API-only (AGENTRUN_API_ONLY) and fetches no harness at run time, and its image holds no install of it for ${PINS.platform} (an image built with AGENTRUN_BAKE_HARNESSES=opencode holds one).`);
@@ -224,10 +227,11 @@ const RUNNER = Number(process.env.SUDO_UID ?? 1000);
 /** A run's own user, in the runner's group so that it can read this checkout. */
 const SLOT = RUNNER + 5000;
 
+const DIST = fileURLToPath(new URL("../dist/", import.meta.url));
 const LOOK = `
-const { runnerHarnessLook } = await import(process.argv[1] + "runner/harness-look.js");
-const { harnessOf } = await import(process.argv[1] + "harness-table.js");
-console.log(JSON.stringify(await runnerHarnessLook(harnessOf({}, "opencode"), JSON.parse(process.argv[2]), {}, ${SLOT})));
+const { runnerHarnessLook } = await import(${JSON.stringify(DIST)} + "runner/harness-look.js");
+const { harnessOf } = await import(${JSON.stringify(DIST)} + "harness-table.js");
+console.log(JSON.stringify(await runnerHarnessLook(harnessOf({}, "opencode"), JSON.parse(process.argv.at(-1)), {}, ${SLOT})));
 `;
 const RUN = `
 import { accessSync, constants } from "node:fs";
@@ -258,14 +262,13 @@ test("a run of a user of its own, with no network but loopback, runs the root's 
   const cwd = join(dir, "work");
   mkdirSync(cwd, { mode: 0o700 });
   chownSync(cwd, SLOT, RUNNER);
-  const DIST = fileURLToPath(new URL("../dist/", import.meta.url));
   const claim = JSON.stringify({ runId: "run-baked-opencode", epoch: 1 });
   const env = { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd, AGENTRUN_MODEL_PROXY_PEER_CHECK: "enforce", PROBE_BINARY: binary };
   const last = (run, who) => {
     assert.equal(run.status, 0, `${who} failed: ${run.stderr}`);
     return run.stdout.trim().split("\n").at(-1);
   };
-  const look = last(spawnSync(process.execPath, ["--input-type=module", "-e", LOOK, DIST, claim], { uid: RUNNER, gid: RUNNER, env, encoding: "utf8" }), "the runner's look");
+  const look = last(spawnSync(process.execPath, ["--input-type=module", "-e", LOOK, claim], { uid: RUNNER, gid: RUNNER, env, encoding: "utf8" }), "the runner's look");
   assert.equal(JSON.parse(look).baked?.at, at, look);
   const run = spawnSync("unshare", ["--net", "sh", "-c", 'ip link set lo up && u=$0 g=$1 && shift && exec setpriv --reuid "$u" --regid "$g" --clear-groups "$@"', String(SLOT), String(RUNNER), process.execPath, "--input-type=module", "-e", RUN, DIST, fileURLToPath(new URL("./fixtures/opencode-baked-turn.mjs", import.meta.url)), look, claim, cwd], { env, cwd, encoding: "utf8", timeout: 100_000 });
   assert.deepEqual(JSON.parse(last(run, "the run")), { uid: SLOT, networks: ["lo"], readable: false, at, turn: ANSWERED });
