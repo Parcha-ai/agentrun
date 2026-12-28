@@ -82,6 +82,16 @@ class CleanRedactsShippedShapesTest(TestCase):
         cleaned = json.loads(clean(serialized, ()))["command"]
         self.assertEqual(cleaned, 'curl -H "X-Upstream: [redacted]" https://api.example/v1')
 
+    def test_a_bearer_token_whose_signs_are_written_as_json_escapes_is_redacted_whole(self):
+        token = "abcdEF0123456789/ghijKL0123456789+mnop=="
+        plain = json.dumps({"command": "X-Upstream: Bear" + f"er {token}\necho done"})
+        nested = json.dumps({"arguments": plain})
+        for sign, escape in (("/", "\\/"), ("=", "\\u003d"), ("+", "\\u002B")):
+            for serialized in (plain.replace(sign, escape), nested.replace(sign, escape.replace("\\", "\\\\"))):
+                cleaned = json.loads(clean(serialized, ()))
+                command = json.loads(cleaned["arguments"])["command"] if "arguments" in cleaned else cleaned["command"]
+                self.assertEqual(command, "X-Upstream: [redacted]\necho done")
+
     def test_a_link_with_a_port_and_an_at_sign_in_its_path_is_left_as_it_is(self):
         for link in ("http://localhost:3000/@scope/package", "https://example.com:8443/users/@alice/posts"):
             self.assertEqual(clean(f"see {link} for it", ()), f"see {link} for it")

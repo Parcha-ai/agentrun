@@ -45,7 +45,7 @@ _NAMED = {
     "agentrun-api-key": r"ar_key_[A-Za-z0-9_-]{43,}",
     "jwt": r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
     "webhook-secret": r"whsec_[A-Za-z0-9+/]{24,}={0,2}",
-    "bearer-token": _NOT_WORD_BEFORE + r"bearer\s+[^\s\\\"',;}]+",
+    "bearer-token": _NOT_WORD_BEFORE + r"bearer\s+(?:[^\s\\\"',;}]|\\+(?:/|u00(?:2[bf]|3d)))+",
 }
 
 
