@@ -40,6 +40,7 @@
         "GET /capacity",
         "GET /wrapped",
         "GET /runs/{run_id}/graph",
+        "GET /runs/{run_id}/recordings",
         "GET /runs/{run_id}/trace",
         "GET /agents/{agent_id}/panes",
         "GET /rollouts",
@@ -626,6 +627,7 @@
         "Features.agents.revisions",
         "Features.runs.pause_workflow_runs",
         "Features.runs.graph",
+        "Features.runs.recordings",
         "Features.runs.list",
         "Features.runs.kinds",
         "Features.messages.files",
@@ -6792,6 +6794,129 @@
                           ]
                         }
                       }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      }
+    },
+    "/runs/{run_id}/recordings": {
+      "get": {
+        "x-agentrun-serve": "runrecordings/1",
+        "operationId": "listRunRecordings",
+        "tags": [
+          "runs"
+        ],
+        "summary": "A run's computer, by kind, and the videos recorded of it",
+        "description": "What the run read's `computer.kind` and `recordings` say, without the rest of the run, so it answers as fast for a long run as for a short one. The same callers may read it. Read afresh each time, also while the run goes. Served where `features.runs.recordings` is true. 410 `purged` for a deleted run.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RunId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The run's computer and its recordings as they stand.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "run_id",
+                    "computer",
+                    "recordings"
+                  ],
+                  "properties": {
+                    "run_id": {
+                      "type": "string"
+                    },
+                    "computer": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "additionalProperties": false,
+                      "required": [
+                        "kind"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "enum": [
+                            "sandbox",
+                            "desktop",
+                            "phone",
+                            "browser",
+                            "embedded"
+                          ]
+                        }
+                      },
+                      "description": "The kind of computer the run was started with, from the revision it runs on and its start; null for a run with none. A person's own computer says its kind only."
+                    },
+                    "recordings": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "path",
+                          "computer",
+                          "seconds",
+                          "bytes",
+                          "finished"
+                        ],
+                        "properties": {
+                          "path": {
+                            "type": "string",
+                            "description": "Where it is read: `GET /runs/{run_id}/files/{path}` with this path (`recordings/<computer>.mp4`), `video/mp4`, its byte ranges answered; `?download=1` for an attachment."
+                          },
+                          "computer": {
+                            "type": "string",
+                            "description": "The computer it recorded: its id, as the file is named. A computer's later files (a resumed run's, a phone's frames that changed format) are `<computer>-2.mp4` and on."
+                          },
+                          "seconds": {
+                            "type": "number",
+                            "minimum": 0,
+                            "description": "How long it plays, to a tenth of a second, as far as it is written."
+                          },
+                          "bytes": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Its size now."
+                          },
+                          "finished": {
+                            "type": "boolean",
+                            "description": "false while it is still being written: it plays up to its last whole fragment. true once its recording stopped, and for every file once the run has ended and the file has stopped changing (a few seconds after the end)."
+                          }
+                        },
+                        "description": "One video of a computer's screen during the run (H.264 in fragmented MP4)."
+                      },
+                      "description": "The run read's `recordings`: each computer's files in the order they were recorded; empty when nothing was recorded, and for a run whose words are withheld."
                     }
                   }
                 }
@@ -66131,6 +66256,11 @@
                 "type": "boolean",
                 "description": "GET /runs/{run_id}/graph draws a workflow run, live.",
                 "x-agentrun-serve": "pause/1"
+              },
+              "recordings": {
+                "type": "boolean",
+                "description": "GET /runs/{run_id}/recordings reads a run's computer, by kind, and its recordings alone.",
+                "x-agentrun-serve": "runrecordings/1"
               },
               "list": {
                 "type": "boolean",

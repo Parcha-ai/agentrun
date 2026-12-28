@@ -10,7 +10,9 @@ import type { LearningMode, Shown } from "../learning.js";
 import { learningSpendOf } from "../learning-cost.js";
 import { type Receipt, receiptOverStore, type ReceiptView, withLearningCost } from "../learning-receipt.js";
 import { logLine } from "../print.js";
+import { purgedRun } from "../purged-workflow.js";
 import { ExportFailed, restoreIdsOf } from "../run-export.js";
+import { runRecordings } from "../run-recordings-read.js";
 import { rateOfLimits, runLimitsOf } from "../run-limits.js";
 import type { RunTrace } from "../run-trace.js";
 import type { CostWords } from "../runner/metrics.js";
@@ -192,6 +194,14 @@ export function runReadRoutes({
     return send(res, 200, host_scope ? { ...run, host_scope } : run);
   }
 
+  /** Read afresh each time, from no kept answer: it is small, and a recording grows while its run goes. */
+  async function listRunRecordings(res: ServerResponse, id: string) {
+    const read = ID.test(id) ? await runRecordings(readSources.store, id, { recordings: readSources.recordings, cut: runCut, purged: purgedRun }) : undefined;
+    if (!read) throw new ApiError("not_found", `no run ${id}`);
+    res.setHeader("cache-control", "no-store");
+    return send(res, 200, read);
+  }
+
   async function getRunGraph(res: ServerResponse, id: string) {
     await needRun(id);
     // The workflow run's graph from its journal over the store (run-reads-over-store): an agentic run has none (404),
@@ -267,5 +277,5 @@ export function runReadRoutes({
     }));
   }
 
-  return { runRead, getRun, getRunGraph, getRunUsage, getRunExport, listRollouts, listRunRollouts, getRunTrace };
+  return { runRead, getRun, getRunGraph, getRunUsage, getRunExport, listRollouts, listRunRollouts, listRunRecordings, getRunTrace };
 }
