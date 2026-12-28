@@ -23,6 +23,7 @@ const until = async (check, ms = 30_000) => {
   for (const end = Date.now() + ms; !check(); await sleep(50)) if (Date.now() > end) throw new Error("timed out");
 };
 const quiet = { stderr: { write: () => true } };
+const times = (text, words) => text.split(words).length - 1;
 
 /** A claude that says its version (2.1.355, or what a `<itself>.version` file says) and writes, beside itself, the names
  *  of the env it was given for that (`<itself>.ran`); or writes what
@@ -166,7 +167,7 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => (sockets.forEach((socket) => socket.destroy()), seen.stalled.forEach((res) => res.destroy()), server.closeAllConnections(), server.close()));
-  return { seen, base: `http://127.0.0.1:${server.address().port}/v2`, send: (message) => sockets.forEach((socket) => socket.writable && socket.write(frame(1, JSON.stringify({ message })))) };
+  return { seen, base: `http://127.0.0.1:${server.address().port}/v2`, turn: (next) => void (status = next), send: (message) => sockets.forEach((socket) => socket.writable && socket.write(frame(1, JSON.stringify({ message })))) };
 }
 
 /** A scratch HOME with a temp folder of its own (TMPDIR), the stand-in claude, and what it saw once it ran. */
@@ -347,6 +348,80 @@ test("a run this command started whose TUI never comes to it is cancelled, once,
   const told = await cli(env, ["claude", "--agent", "coder", "--base-url", capped.base, "--claude", claude], { cwd: dir });
   assert.match(told.err, /Run run-7 is paused at its cap\. To go on: agentrun runs raise-cap run-7 --max-cost-usd 5/);
   assert.deepEqual([told.code, capped.seen.cancels], [1, 0], told.err);
+});
+
+/** `env` with a clock of the command's own, which `on(ms)` moves forward: its ten minutes pass in a row. */
+function clock(dir, env) {
+  const ahead = join(dir, "ahead");
+  const preload = join(dir, "clock.mjs");
+  writeFileSync(ahead, "0");
+  writeFileSync(preload, `import { readFileSync } from "node:fs";\nconst real = Date.now;\nDate.now = () => real() + Number(readFileSync(${JSON.stringify(ahead)}, "utf8"));\n`);
+  let moved = 0;
+  return { env: { ...env, NODE_OPTIONS: `--import=${preload}` }, on: (ms) => writeFileSync(ahead, String((moved += ms))) };
+}
+
+/** `count` more reads of the run, the command's clock moved `ms` on before each. */
+async function readOn(seen, time, ms, count = 1) {
+  for (let n = 0; n < count; n++) {
+    const from = seen.reads.length;
+    time.on(ms);
+    await until(() => seen.reads.length > from);
+  }
+}
+
+test("a --run that asks a question before it has a session: the question and how to answer it are said once, and the terminal opens once it goes on", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env, saw } = setUp("claude-asks");
+  // As long as the question is, the command that answers it is said whole.
+  const question = `Which branch${" of the two".repeat(30)}?`;
+  const answers = Array(10_000).fill(404);
+  const { seen, base, turn } = await standIn(t, { answers, first: { status: "input_required", pending: { kind: "question", question: `\u001b[2J${question}\u200b` } } });
+  const time = clock(dir, env);
+  const running = cli(time.env, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
+  await until(() => seen.reads.length > 0);
+  await readOn(seen, time, 10_000, 3);
+  turn("working");
+  await readOn(seen, time, 10_000);
+  answers.length = 0;
+  const out = await running;
+  assert.equal(out.code, 0, out.err);
+  const said = `agentrun claude: the run asks: [2J${question.slice(0, 297)} To answer: agentrun runs message run-7 --content TEXT --base-url ${base}\n`;
+  assert.equal(times(out.err, said), 1, out.err);
+  assert.equal(times(out.err, "the run asks"), 1, out.err);
+  assert.ok(saw().args.length, "the TUI started");
+});
+
+test("a --run that waits for an approval before it has a session: said once, with the tool's name", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-approval");
+  const { seen, base, turn } = await standIn(t, { answers: Array(10_000).fill(404), first: { status: "input_required", pending: { kind: "approval", tool: "bash" } } });
+  const time = clock(dir, env);
+  const running = cli(time.env, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
+  await until(() => seen.reads.length > 0);
+  await readOn(seen, time, 10_000, 3);
+  turn("cancelled");
+  time.on(10_000);
+  const out = await running;
+  assert.equal(out.code, 1, out.err);
+  assert.equal(times(out.err, "agentrun claude: the run waits for your approval of bash in the console\n"), 1, out.err);
+  assert.match(out.err, /Run run-7 has ended \(cancelled\)/);
+});
+
+test("the ten minutes don't run while the run waits for a person, and start anew once it goes on", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-long-wait");
+  const { seen, base, turn } = await standIn(t, { answers: Array(10_000).fill(404), first: { status: "input_required", pending: { kind: "question", question: "Which branch?" } } });
+  const time = clock(dir, env);
+  let ended = false;
+  const running = cli(time.env, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir }).finally(() => (ended = true));
+  await until(() => seen.reads.length > 0);
+  await readOn(seen, time, 11 * 60_000, 3);
+  assert.equal(ended, false, "given up while it waits for a person");
+  turn("working");
+  await readOn(seen, time, 10_000);
+  await readOn(seen, time, 9 * 60_000);
+  assert.equal(ended, false, "nine minutes after it went on");
+  time.on(2 * 60_000);
+  const out = await running;
+  assert.equal(out.code, 1, out.err);
+  assert.match(out.err, /Run run-7's Claude Code session did not come up in 10 minutes \(is the pane experiment on for this server\?\)\./);
 });
 
 test("a server gone quiet never holds the shell once the TUI is gone: not a watching read, nor the wait's own closed socket", { timeout: 60_000 }, async (t) => {

@@ -1051,16 +1051,18 @@ async function otherTool({ cli, target, io, runId, name, flags, signal }) {
 
 /** Waits until the run's session answers a handshake at `path` (the server's route wakes a parked pane and waits for
  *  it), saying the run's phase as it changes (`say`, else on stderr as `agentrun <name>`). Fails when the run ended
- *  first, the token is refused, or READY_MS passes; a server still starting (503) is waited for, said as "starting".
+ *  first, the token is refused, or READY_MS passes (not counted while the run waits for a person); a server still starting (503) is waited for, said as "starting".
  *  `label` names the session in what it says ("Codex session"). `patient`: a server it cannot reach (one restarting), or
  *  whose gateway answers 502 or 504 for it (one being redeployed), is waited for too, until READY_MS. `signal`: the wait called off (it returns). `ended`: the run's end handed to it (it
  *  returns), as an attached TUI ends with the run, instead of a failure. The record is read beside the probe, never in its
  *  way: at once, then every SAME_READ_MS while its answer stays the same, READ_MS after one that changed or a server not
  *  reached. A read cut at WATCH_MS is no answer, and a 429 only puts the next one off, as long as it asks. `pace`: the
  *  command's recordPace, told of a 429 here so its later reads keep to it too. */
-export async function paneUp({ cli, target, io, runId, path, name, label, flags = "", say = (phase) => io.stderr.write(`agentrun ${name}: ${spoken(phase)}\n`), patient = false, signal, ended, refused, refusal = (status) => status === 401 || status === 403, pace }) {
+export async function paneUp({ cli, target, io, runId, path, name, label, flags = "", say = (phase, max) => io.stderr.write(`agentrun ${name}: ${spoken(phase, max)}\n`), patient = false, signal, ended, refused, refusal = (status) => status === 401 || status === 403, pace }) {
   const base = new URL(target.base);
-  const until = Date.now() + READY_MS;
+  let until = Date.now() + READY_MS;
+  // What the run waits for a person to do, in words, by its last read: READY_MS does not run meanwhile.
+  let asked = "";
   let said = "";
   let waiting = "";
   // The read that is out, its outcome once it has one, when the last one started, and when the next may.
@@ -1085,7 +1087,8 @@ export async function paneUp({ cli, target, io, runId, path, name, label, flags 
         await refused?.();
         throw cli.fail(1, attachRefusal(status, message ?? (status === 403 ? await otherTool({ cli, target, io, runId, name, flags, signal }) : undefined)));
       }
-      if (Date.now() > until) throw cli.fail(1, `Run ${runId}'s ${label} did not come up in ${READY_MS / 60_000} minutes (is the pane experiment on for this server?).`);
+      if (asked) until = Date.now() + READY_MS;
+      else if (Date.now() > until) throw cli.fail(1, `Run ${runId}'s ${label} did not come up in ${READY_MS / 60_000} minutes (is the pane experiment on for this server?).`);
       if (!reading && Date.now() >= nextAt) {
         readAt = Date.now();
         reading = call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, { signal: AbortSignal.any([stop.signal, AbortSignal.timeout(WATCH_MS), ...(signal ? [signal] : [])]) }).then(
@@ -1104,6 +1107,7 @@ export async function paneUp({ cli, target, io, runId, path, name, label, flags 
       // 502 and 504: the gateway in front of the server could not reach it (a redeploy), as a server it cannot reach.
       if (error || (patient && (read.refused?.status === 502 || read.refused?.status === 504))) {
         nextAt = readAt + READ_MS;
+        asked = "";
         if (said !== "unreachable") say((said = "unreachable"));
         continue;
       }
@@ -1135,8 +1139,11 @@ export async function paneUp({ cli, target, io, runId, path, name, label, flags 
       }
       const waits = atCap(run, runId, flags);
       if (waits) throw cli.fail(1, `Run ${runId} ${waits}.`);
-      const phase = read.refused ? "starting" : typeof run.phase === "string" ? run.phase : run.status ?? "";
-      if (phase && phase !== said) say((said = phase));
+      // A question's line is not cut as a whole, or a long question would take the command that answers it.
+      const waitsOn = waitingOn(run.pending, spoken);
+      asked = run.pending?.kind === "question" ? `the run asks: ${spoken(run.pending.question)} To answer: agentrun runs message ${runId} --content TEXT${flags}` : waitsOn ? `the run ${waitsOn}` : "";
+      const phase = asked || (read.refused ? "starting" : typeof run.phase === "string" ? run.phase : run.status ?? "");
+      if (phase && phase !== said) say((said = phase), asked ? Infinity : undefined);
       const now = JSON.stringify([run.status, run.phase, run.waiting?.message]);
       nextAt = readAt + (read.refused || (last !== undefined && now !== last) ? READ_MS : SAME_READ_MS);
       if (!read.refused) last = now;
