@@ -6871,6 +6871,10 @@ that delivers what it was first handed tells of such a wake too. The host may an
   `not_due`), and the wake is fired again under a new one, `retry_after_s` later, 10 seconds when none is named.
 - `"wake": "rest"` or `"wake": "end"`: no more tries. The triggers this message tells of are off and show the `code`; no
   failure is counted. A wake that came due since is handed next.
+- `"wake": "rest"` with `"tries_spent": true`: no more tries of this message, and its wakes stay on: a repeating one's
+  next time, or a pull request's next event, is handed as a first try, with no earlier firing named. The run says it missed
+  one (`wake_missed`). A wake whose time before was out of tries too is turned off once nothing has reached its run for
+  seven days.
 
 `retry_after_s` counts as 10 seconds at least and an hour at most, 5 minutes when `keep` or `open` names none. A wake can
 be delivered all this time, also while the host is asked again. Whatever the host says, it is dropped seven days after it
