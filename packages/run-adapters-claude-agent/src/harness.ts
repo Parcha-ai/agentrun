@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
-import { type CapCut, defersCatalog, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, LET_GO_TEXT, letGoAfter } from '@parcha/agentrun-kernel';
+import { type CapCut, defersCatalog, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, LET_GO_TEXT, letGoAfter } from '@parcha/agentrun-kernel';
 import type { ChildTurns, ResultBudget } from '@parcha/agentrun-kernel/process';
 import { type DriveContext, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable } from './host/kernel.js';
 import {
@@ -23,6 +23,8 @@ import {
   openTurn,
   placeSubmissions,
   type ProviderTool,
+  hostNoteEntry,
+  hostNoteText,
   recoveryNote,
   restartEvent,
   replayBy,
@@ -101,9 +103,11 @@ type UserMessage = import('@anthropic-ai/claude-agent-sdk').SDKUserMessage;
  */
 type CliUserMessage = UserMessage & { client_composed: true };
 
-/** `text` as the user message the CLI is handed (CliUserMessage): delivered as written, under `uuid`. */
-function cliUserMessage(text: string, uuid: string, priority?: 'next' | 'later'): CliUserMessage {
-  return { type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid: uuid as UserMessage['uuid'], client_composed: true, ...(priority ? { priority } : {}) };
+/** `text` as the user message the CLI is handed (CliUserMessage): delivered as written, under `uuid`, after the host's
+ *  `notes`, each a block of its own. */
+function cliUserMessage(text: string, uuid: string, priority?: 'next' | 'later', notes: readonly string[] = []): CliUserMessage {
+  const content = notes.length ? [...notes.map(hostNoteText), text].map((said) => ({ type: 'text' as const, text: said })) : text;
+  return { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, uuid: uuid as UserMessage['uuid'], client_composed: true, ...(priority ? { priority } : {}) };
 }
 
 /** The VM's network, as `sandbox({ network })` says it (durable-harness's `SandboxNetwork`). */
@@ -153,6 +157,8 @@ export interface ClaudeDriveFiles {
 export type ClaudeBuiltins = boolean | readonly string[] | { readonly type: 'preset'; readonly preset: 'claude_code' };
 
 export interface ClaudeCodeHarnessOptions {
+  /** What the host has to say to the model with the session's next message (SessionIO.hostNotes). */
+  hostNotes?: HostNotes;
   /**
    * The session's attachment. It must return a machine branded by the session
    * factory. A missing attachment or unbranded machine fails the drive with
@@ -1051,6 +1057,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         const q = query({ prompt: input, options: queryOptions });
         const messages = q[Symbol.asyncIterator]();
 
+        /** The host's notes this drive has sent: due until the transcript holds the message they went with. */
+        const noted = new Set<string>();
         const send = async (text: string, placed: Submission[], how: { synthetic?: string; priority?: 'next' | 'later'; covers?: string[] } = {}) => {
           // The drive's first message says, once, what the sandbox told it (a lost Drive).
           if (notes) {
@@ -1063,6 +1071,12 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             // In the log before the submissions it carries are placed.
             store.message({ type: 'message', role: 'user', text, synthetic: how.synthetic });
             await store.flush();
+          }
+          // With a message that begins a turn, never one steered into it.
+          const words = how.priority ? [] : (options.hostNotes?.due() ?? []).filter((said) => !noted.has(said));
+          for (const said of words) {
+            noted.add(said);
+            store.message(hostNoteEntry(said));
           }
           // Place before send: a withdraw that wins never reaches the CLI.
           await placeSubmissions(ctx, placed);
@@ -1089,11 +1103,12 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           const carried = [...placed.map((p) => p.id), ...(how.covers ?? [])];
           // The log holds it by then: a stop drops a line that is only held, and the next turn resumes without it.
           if (carried.length) void store.whenUser(uuid).then(() => store.flush()).then(() => ctx.live({ type: 'message_taken', ids: carried }), () => undefined);
+          if (words.length) void store.whenUser(uuid).then(() => store.flush()).then(() => options.hostNotes!.told(words)).catch(() => undefined);
           // On a login, the request this message makes is admitted before the CLI has it (loginBooking).
           await booking?.sending();
           outstanding.add(uuid);
           machine.message?.();
-          input.push(cliUserMessage(text, uuid, how.priority));
+          input.push(cliUserMessage(text, uuid, how.priority, words));
           // Its clients see the turn's user message as the CLI got it, whoever sent it (the CLI does not echo it).
           options.attach?.message({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, session_id: sessionId }, first ?? (how.synthetic ? NOTE : undefined), carried);
           // The CLI has the message now: a steer() waiting on it returns (the session keeps this to itself).

@@ -498,6 +498,18 @@ export interface SessionIO {
    *  and each host tool call it makes nested under it, as a host tool that `nests` (codemode) has its calls on every other
    *  harness. Absent: the host keeps no record of calls. */
   ownCalls?: OwnCalls;
+  /** What the host has to say to the model beside the session's next message. A harness that keeps its own conversation
+   *  reads it whenever it sends one (a person's, or its own that takes a cut turn up again). Absent: nothing. */
+  hostNotes?: HostNotes;
+}
+
+/** The host's own words to the model, said once and kept in the conversation (SessionIO.hostNotes). */
+export interface HostNotes {
+  /** The words still to be said, oldest first. Each goes with the message as a block of its own, never joined to a
+   *  person's words, and the session's records hold it as the host's (process/host-notes.ts). */
+  due(): readonly string[];
+  /** The conversation holds these words, and so does any that later stands in its place: they are due no more. */
+  told(words: readonly string[]): Promise<void>;
 }
 
 /** The record of a call of the harness's own that host tool calls nest in (SessionIO.ownCalls). Each is said from what the

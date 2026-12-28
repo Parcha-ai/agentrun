@@ -18,9 +18,9 @@ import { chmodSync, closeSync, constants as fsConstants, fchmodSync, fstatSync, 
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION, type ContentBlock, type InitializeResponse, type McpServer as AcpMcpServer, type PermissionOption, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification, type SystemPrompt } from "@agentclientprotocol/sdk";
-import { type GateAnswer, type GateCall, HOST_CALL_STOP_MS, withdrawnSince } from "@parcha/agentrun-kernel";
+import { type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, withdrawnSince } from "@parcha/agentrun-kernel";
 import type { Drive, DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
-import { askGate, clip, contextNote, indentNoted as indent, journalRecords, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, resumeUnstartedCalls, stoppedCalls, toolBridge, toolKey, transcriptOf, type CallOutcome, type DanglingCall, type ResultBudget, type ToolBridge, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
+import { askGate, clip, contextNote, hostNoteEntry, hostNoteText, indentNoted as indent, journalRecords, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, resumeUnstartedCalls, stoppedCalls, toolBridge, toolKey, transcriptOf, type CallOutcome, type DanglingCall, type ResultBudget, type ToolBridge, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 export { contextNote, NOTE_BYTES, NOTE_CUT, NOTE_INPUT_CHARS, NOTE_RESULT_CHARS, NOTE_UNFINISHED } from "@parcha/agentrun-kernel/process";
 import { watchedProcessOf, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { announceCall, announcedField, announcesAt, CallIds, declaresProperty, joinsByOne, mcpServerName, MCP_SERVER, namedPerStart, nameCall, namesTooLong, NATIVE_EFFECT_KINDS, otherServer, ourTool, ownToolRefused, permissionCallId, toolNotGranted, toolsLeftOut, ungrantedTool, type AcpAnnounces } from "./calls.js";
@@ -196,6 +196,8 @@ const endHeld = () => {
 const OWN_FIND_TRIES = 10;
 
 export interface AcpHarnessOptions {
+  /** What the host has to say to the model with the session's next message (SessionIO.hostNotes). */
+  hostNotes?: HostNotes;
   recipe: AcpRecipe;
   /** The kernel's tools: exactly the host's. */
   tools: HostTool[];
@@ -1566,8 +1568,14 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       agent.told = undefined;
       const carries = agent.note === "owed";
       if (carries) agent.note = "sent";
+      // The host's notes, blocks of their own before the message. The records hold them from here: a session loaded later
+      // has this prompt in its history (one whose copy is older starts anew), and a new one is given them (contextNote).
+      const words = options.hostNotes?.due() ?? [];
+      for (const said of words) journal.message(hostNoteEntry(said));
       await journal.flush();
-      const prompt: ContentBlock[] = [...agent.firstBlocks.splice(0), ...body].map((text) => ({ type: "text", text }));
+      if (words.length) await options.hostNotes!.told(words);
+      const notes = words.map(hostNoteText);
+      const prompt: ContentBlock[] = [...agent.firstBlocks.splice(0), ...notes, ...body].map((text) => ({ type: "text", text }));
       let ended!: () => void;
       const turn: Turn = { final: "", kept: "", stop: new AbortController(), answered: [], ended: new Promise<void>((resolve) => (ended = resolve)) };
       cur.turn = turn;
@@ -1615,6 +1623,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       if (ctx.signal.aborted) throw ctx.signal.reason;
       // A prompt stopped or refused may be left out of the agent's history.
       if (carries && answer !== undefined && answer.stopReason !== "cancelled" && answer.stopReason !== "refusal") agent.note = "heard";
+      if (answer?.stopReason === "cancelled" || answer?.stopReason === "refusal") agent.firstBlocks.push(...notes);
       const heard = agent.note === "heard";
       const taken = mirrorInto(agent, journal, heard);
       if (taken && telling && answer !== undefined) journal.append(INSTRUCTIONS_STREAM, { sessionId: agent.sessionId, ...telling });

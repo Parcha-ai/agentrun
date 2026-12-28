@@ -1,7 +1,7 @@
 // A claim whose computer replaced an earlier claim's (computer-for-claim.ts ClaimComputer.replaced: a runner lost, a
 // crash, a server's stop), through the spec builders the runner really uses (adapter-run-spec.ts for pi, cli-run-spec.ts
-// for a CLI harness): the model's next request carries one plain server message saying so, exactly once (the model
-// proxy's note, as the cap's wrap-up is told), and the run's timeline shows it once as the server's; an act at a point of
+// for a CLI harness): the model's next request carries one plain server message saying so, every later request carries it
+// once at the same place, and the run's timeline shows it once as the server's; an act at a point of
 // the old computer's screen (no state named, nothing looked at yet) is answered in words, and never reaches the computer.
 //
 // The desktop is --faux's (faux-computers.ts): nothing is rented. The claim's computer is the shared computerForClaim's,
@@ -102,13 +102,20 @@ async function ended(opened) {
 }
 
 const reminders = (body) => (JSON.stringify(body).match(NOTES) ?? []);
+/** Which of a request's messages hold the note (Anthropic's and Chat Completions' `messages`, Responses' `input`). */
+const placesOf = (body) => (body.messages ?? body.input).flatMap((message, at) => (JSON.stringify(message).match(NOTES) ?? []).map(() => at));
+/** Every request holds the note once, all at one place. */
+const keepsItsPlace = (bodies) => {
+  const places = bodies.map(placesOf);
+  assert.ok(places.every((place) => place.length === 1 && place[0] === places[0][0]), `once in every request, at one place: ${JSON.stringify(places)}`);
+};
 /** The server's rows of the replaced computer, each checked labelled once. */
 const serverRows = (said) => {
   assert.ok(!said.some((summary) => summary?.includes("AgentRun server note")), `no row is labelled twice: ${JSON.stringify(said)}`);
   return said.filter((summary) => summary?.startsWith("AgentRun: Your computer"));
 };
 
-test("pi: the model's first request on a replaced computer carries the server message once, the timeline shows it once, and an act at a point of the old screen is refused in words before the computer", { timeout: 120_000 }, async (t) => {
+test("pi: every request on a replaced computer carries the server message once, at one place, the timeline shows it once, and an act at a point of the old screen is refused in words before the computer", { timeout: 120_000 }, async (t) => {
   const launch = { input: { content: "Look." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
   const opened = await storeWith(t, { tools: ["read"] }, launch);
   const requests = [];
@@ -124,7 +131,7 @@ test("pi: the model's first request on a replaced computer carries the server me
   t.after(() => runner.close().catch(() => {}));
   const said = await ended(opened);
   assert.equal(requests.length, 2, "an act, then the answer");
-  assert.deepEqual(requests.map((body) => reminders(body).length), [1, 0], "the first request carries it, the next does not");
+  keepsItsPlace(requests);
   assert.equal(reminders(requests[0])[0], NOTE, "in its exact words");
   assert.deepEqual(serverRows(said), [ROW], "one row of the server's, labelled once");
   assert.ok(JSON.stringify(requests[1]).includes(STATE_WORDS), "the act at a point of the old screen is answered in words");
@@ -146,7 +153,7 @@ const openRouterFree = (bodies) => async (input, init) => {
   return new Response(`${said}${usage}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
 };
 
-test("pi on a free route (OpenRouter's ling-3.2-flash:free, the runner's own route, under a cap): the model's first request carries the server message once, in its words, and the timeline shows it once", { timeout: 120_000 }, async (t) => {
+test("pi on a free route (OpenRouter's ling-3.2-flash:free, the runner's own route, under a cap): every request carries the server message once, at one place, in its words, and the timeline shows it once", { timeout: 120_000 }, async (t) => {
   const launch = { input: { content: "Look." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "openrouter", modelId: "inclusionai/ling-3.2-flash:free" }, maxCostUsd: 1 };
   const opened = await storeWith(t, { tools: ["read"] }, launch);
   const bodies = [];
@@ -161,13 +168,14 @@ test("pi on a free route (OpenRouter's ling-3.2-flash:free, the runner's own rou
   t.after(() => runner.close().catch(() => {}));
   const said = await ended(opened);
   assert.equal(bodies.length, 2, "an act, then the answer, both to OpenRouter");
-  assert.deepEqual(bodies.map((body) => reminders(body)), [[NOTE], []], "the first request carries it in its words, the next does not");
+  keepsItsPlace(bodies);
+  assert.deepEqual(bodies.map((body) => reminders(body)), [[NOTE], [NOTE]], "in its exact words");
   assert.deepEqual(serverRows(said), [ROW], "one row of the server's, labelled once");
   assert.ok(JSON.stringify(bodies[1]).includes(STATE_WORDS), "the act at a point of the old screen is answered in words");
   assert.deepEqual(acts, [], "no act reached the computer");
 });
 
-test("a CLI harness (opencode): its first main-model request carries the server message once, and the timeline shows it once", { timeout: 120_000 }, async (t) => {
+test("a CLI harness (opencode): every main-model request carries the server message once, at one place, and the timeline shows it once", { timeout: 120_000 }, async (t) => {
   const launch = { input: { content: "Look." }, title: "t", place: { mode: "runner" }, harness: "opencode", model: { provider: "openai", modelId: "gpt-6.1-sol" } };
   const opened = await storeWith(t, { harness: "opencode", tools: ["read"] }, launch);
   const bodies = [];
@@ -193,11 +201,11 @@ test("a CLI harness (opencode): its first main-model request carries the server 
   t.after(() => runner.close().catch(() => {}));
   const said = await ended(opened);
   assert.ok(bodies.length >= 1, "a request was sent");
-  assert.deepEqual(bodies.map((body) => (body.match(NOTES) ?? []).length), [1, ...bodies.slice(1).map(() => 0)], "the first request carries it, no later one");
+  keepsItsPlace(bodies.map((body) => JSON.parse(body)));
   assert.deepEqual(serverRows(said), [ROW], "one row of the server's, labelled once");
 });
 
-test("a CLI harness (codex): its first main-model request carries the server message once, the timeline shows it once, and its computer_act at a point of the old screen is refused in words before the computer", { timeout: 120_000 }, async (t) => {
+test("a CLI harness (codex): every main-model request carries the server message once, at one place, the timeline shows it once, and its computer_act at a point of the old screen is refused in words before the computer", { timeout: 120_000 }, async (t) => {
   const was = process.env.AGENTRUN_CODEX_STANDIN;
   process.env.AGENTRUN_CODEX_STANDIN = "1";
   t.after(() => (was === undefined ? delete process.env.AGENTRUN_CODEX_STANDIN : (process.env.AGENTRUN_CODEX_STANDIN = was)));
@@ -206,18 +214,22 @@ test("a CLI harness (codex): its first main-model request carries the server mes
     let text = "";
     for await (const chunk of req) text += chunk;
     if (req.method === "POST") bodies.push(text);
-    const events = [{ type: "response.output_text.delta", delta: "Codex answered." }, { type: "response.completed", response: { usage: { input_tokens: 1000, output_tokens: 100 } } }];
+    const acted = text.includes('"function_call_output"');
+    const events = [
+      acted ? { type: "response.output_text.delta", delta: "Codex answered." } : { type: "response.output_item.done", item: { type: "function_call", name: "computer_act", call_id: "call_1", arguments: JSON.stringify({ steps: [{ click: [10, 20] }] }) } },
+      { type: "response.completed", response: { usage: { input_tokens: 1000, output_tokens: 100 } } },
+    ];
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.end(`${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`);
   });
   await new Promise((resolve) => gw.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => gw.close(resolve)));
-  const launch = { input: { content: `call computer_act ${JSON.stringify({ steps: [{ click: [10, 20] }] })}` }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: "gpt-test" } };
+  const launch = { input: { content: "Look." }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: "gpt-test" } };
   const opened = await storeWith(t, { harness: "codex", tools: ["read"] }, launch);
   const standIn = join(opened.dir, "codex-stand-in.mjs");
   await copyStandIn(standIn);
   const env = {
-    [CODEX_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote" } }),
+    [CODEX_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "responses" } }),
     AGENT_MODEL_BASE_URL: `http://127.0.0.1:${gw.address().port}`,
     AGENT_MODEL: "gpt-test",
     AGENT_MODEL_API_KEY: "not-a-secret",
@@ -232,8 +244,8 @@ test("a CLI harness (codex): its first main-model request carries the server mes
   });
   t.after(() => runner.close().catch(() => {}));
   const said = await ended(opened);
-  assert.ok(bodies.length >= 1, "a request was sent");
-  assert.deepEqual(bodies.map((body) => (body.match(NOTES) ?? []).length), [1, ...bodies.slice(1).map(() => 0)], "the first request carries it, no later one");
+  assert.equal(bodies.length, 2, "an act, then the answer");
+  keepsItsPlace(bodies.map((body) => JSON.parse(body)));
   assert.deepEqual(serverRows(said), [ROW], "one row of the server's, labelled once");
   assert.ok(JSON.stringify(await runTimeline(opened.server, RUN, ctx)).includes(STATE_WORDS), "the act is answered in words");
   assert.deepEqual(acts, [], "no act reached the computer");

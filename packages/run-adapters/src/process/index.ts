@@ -3,6 +3,7 @@
 export * from "./records.js";
 export * from "./recovery.js";
 export * from "./context-note.js";
+export * from "./host-notes.js";
 export * from "./journal.js";
 export * from "./tools.js";
 export * from "./builtins.js";

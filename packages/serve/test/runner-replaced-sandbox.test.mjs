@@ -1,8 +1,8 @@
 // A sandbox run resumed on a fresh sandbox after its earlier claim deleted its own (a server's clean stop): the provider
 // lists no older computer of the run, so the one fact the later claim has is the run's journal, where the earlier claim's
 // pass recorded the computer it made (agentrun.computer.made). The resumed claim's ready line says it's a new sandbox,
-// and the model's first request after the resume carries the server's note once, in the sandbox's words; the first claim
-// gets neither. Each claim's sandbox starts at its first tool call that uses it, so each script opens with one. A park keeps
+// and the conversation holds the server's note from the resume on, once, in the sandbox's words; the first claim gets
+// neither. Each claim's sandbox starts at its first tool call that uses it, so each script opens with one. A park keeps
 // the sandbox 10 minutes (computer-kept.ts): a resume within them goes on on the same one, what
 // it holds outside the run's folder still there, never called new; one after them is told as after a stop. Through the runner, its store and the spec builder pi really uses (adapter-run-spec.ts); the
 // sandbox is a loopback stand-in for Docker's (the kind registry is workspace-kinds-fixture.mjs), and the model a script.
@@ -157,13 +157,23 @@ async function opened(t, body = {}) {
 }
 
 const reminders = (body) => JSON.stringify(body).match(NOTES) ?? [];
+/** Each of `bodies` holds the note once, and what stands before it, with the note, is the same in every one: it keeps its
+ *  place in the conversation, so a provider's cache holds. */
+const keepsItsPlace = (bodies, what) => {
+  assert.deepEqual(bodies.map(reminders), bodies.map(() => [NOTE]), `${what}: in every request, once, in the sandbox's words`);
+  const upTo = bodies.map(({ messages }) => {
+    const at = messages.findIndex((message) => JSON.stringify(message).includes(NOTE));
+    return messages.slice(0, at + 1).map(({ role, content }) => [role, (typeof content === "string" ? [{ type: "text", text: content }] : content).map(({ cache_control: _, ...block }) => block)]);
+  });
+  for (const one of upTo) assert.deepEqual(one, upTo[0], `${what}: at the same place`);
+};
 /** The server's rows of the replaced computer, each checked labelled once. */
 const serverRows = (said) => {
   assert.ok(!said.some((summary) => summary?.includes("AgentRun server note")), `no row is labelled twice: ${JSON.stringify(said)}`);
   return said.filter((summary) => summary?.startsWith("AgentRun: Your computer"));
 };
 
-test("a server's clean stop mid-request, then a restart: the resumed sandbox run's ready line says it's a new sandbox, and its first request carries the sandbox's note once; the first claim gets neither", { timeout: 120_000 }, async (t) => {
+test("a server's clean stop mid-request, then a restart: the resumed sandbox run's ready line says it's a new sandbox, and every request from there on holds the sandbox's note once, at its place; the first claim gets neither", { timeout: 120_000 }, async (t) => {
   const run = await opened(t, { tools: ["bash"] });
   // The first runner's first request asks for a bash, which makes its sandbox; its next is in flight until the stop cuts it.
   const before = [];
@@ -197,7 +207,8 @@ test("a server's clean stop mid-request, then a restart: the resumed sandbox run
   assert.deepEqual(run.docker.made, ["c1", "c2"], "a fresh sandbox for the resume");
   assert.deepEqual(before.map((body) => reminders(body).length), [0, 0], "the first claim's requests carry none");
   assert.ok(after.length >= 1, "the resume sent a request");
-  assert.deepEqual(after.map(reminders), [[NOTE], ...after.slice(1).map(() => [])], "the resume's first request carries it once, in the sandbox's words; no later one");
+  assert.ok(after.length >= 2, "more than one request, so a later one is seen too");
+  keepsItsPlace(after, "the resumed run");
   const said = await run.summaries();
   assert.deepEqual(said.filter((summary) => summary?.startsWith("The sandbox is ready")), [READY, NEW_ONE], "the first claim's ready line, then the resume's, which says it's a new sandbox");
   assert.deepEqual(serverRows(said), [ROW], "one row of the server's, labelled once");
@@ -258,7 +269,7 @@ test("a sandbox run parked on bash's ask and approved within 10 minutes goes on 
   assert.equal(run.docker.held.size, 0, "the run's end let it go");
 });
 
-test("a sandbox run approved after 10 minutes goes on on a new sandbox: the kept one let go, said once with why, the replaced row and the note once", { timeout: 120_000 }, async (t) => {
+test("a sandbox run approved after 10 minutes goes on on a new sandbox: the kept one let go, said once with why, the replaced row once, and the note once in every request from there on", { timeout: 120_000 }, async (t) => {
   const { run, requests, ask } = await parkedOnBash(t);
   run.docker.held.get("c1").tmp.set("outside-1", "left before the park");
   run.clock.offset = 10 * 60_000 + 1_000;
@@ -283,7 +294,7 @@ test("a sandbox run approved after 10 minutes goes on on a new sandbox: the kept
   await run.settled(["ended"]);
   assert.deepEqual(run.docker.made, ["c1", "c2"], "a new sandbox");
   assert.doesNotMatch(JSON.stringify(requests.slice(first)), /left before the park/, "the file went with the kept one");
-  assert.deepEqual(requests.slice(first).map(reminders), [[NOTE], ...requests.slice(first + 1).map(() => [])], "the model told once");
+  keepsItsPlace(requests.slice(first), "after the approval, no message sent");
   const said = await run.summaries();
   assert.deepEqual(said.filter((summary) => summary?.startsWith("The sandbox is ready")), [READY, LAPSED_NEW], "said once, with why");
   assert.deepEqual(serverRows(said), [ROW], "the replaced row once");

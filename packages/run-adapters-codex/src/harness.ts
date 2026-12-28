@@ -3,7 +3,7 @@
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { dirname } from 'node:path';
-import { type CapCut, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type OwnCalls, withdrawnSince } from '@parcha/agentrun-kernel';
+import { type CapCut, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, type OwnCalls, withdrawnSince } from '@parcha/agentrun-kernel';
 import { type DriveContext, EffectFailure, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP } from './host/kernel.js';
 import {
   type AcquireMachine,
@@ -11,6 +11,8 @@ import {
   type BuiltinStart,
   CODEX_ROUTES,
   contextNote,
+  hostNoteEntry,
+  hostNoteText,
   failureText,
   gatewayCredential,
   gatewayHandler,
@@ -106,6 +108,8 @@ import {
 export const CONVERSATION_RESTARTED = 'This turn starts a new Codex conversation, given the conversation so far as a note: part of the instructions the earlier conversation started with was withdrawn since, and Codex would have gone on sending it.';
 
 export interface CodexHarnessOptions {
+  /** What the host has to say to the model with the session's next message (SessionIO.hostNotes). */
+  hostNotes?: HostNotes;
   /**
    * The app's tools, as app-server dynamic tools: each call a kernel effect
    * keyed by Codex's `call_id`, with the tool's replay policy, run where the
@@ -1925,6 +1929,16 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const t: ActiveTurn = { said: [], saidAt: [], held: [], partial: new Map(), ends: 0, done, completed, stderrAt: proc?.stderrTail() ?? '' };
         for (const until = Date.now() + STRAY_MS; strays.size > 0; await guard(sleep(50))) {
           if (Date.now() >= until) throw new Error('agentrun-harness-codex: a turn Codex started of its own did not end');
+        }
+        // The host's notes, in the thread before the turn as items of their own: a client draws none, and Codex's summary
+        // keeps a user's items. In the log before they count as told: a crash between the two says one again, never none.
+        const words = options.hostNotes?.due() ?? [];
+        if (words.length) {
+          for (const said of words) journal.message(hostNoteEntry(said));
+          await guard(rpc.request('thread/inject_items', { threadId, items: words.map((said) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text: hostNoteText(said) }] })) }));
+          await guard(synced());
+          await guard(journal.flush());
+          await guard(options.hostNotes!.told(words));
         }
         active = t;
         itemsOut.clear();

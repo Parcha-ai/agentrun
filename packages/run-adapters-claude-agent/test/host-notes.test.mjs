@@ -1,0 +1,22 @@
+// The host's notes beside a person's message, in what a client that joins later is shown of the transcript: the message
+// as the person sent it.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { lineMessage } from '../dist/attach.js';
+import { withoutHostNotes } from '@parcha/agentrun-kernel/process';
+
+const NOTE = '<system-reminder>AgentRun server note: your computer was replaced.</system-reminder>';
+const line = (content) => ({ type: 'user', uuid: '0190a000-0000-7000-8000-000000000001', sessionId: 's-1', message: { role: 'user', content } });
+const shown = (content) => lineMessage(line(content), () => undefined).message.content;
+
+test('a message sent with a note is shown as the person sent it, and one sent without is as it was', () => {
+  assert.equal(shown([{ type: 'text', text: NOTE }, { type: 'text', text: 'Hello.' }]), 'Hello.');
+  assert.equal(shown('Hello.'), 'Hello.');
+  const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } };
+  assert.deepEqual(shown([{ type: 'text', text: NOTE }, image, { type: 'text', text: 'What is it?' }]), [image, { type: 'text', text: 'What is it?' }], 'its image stays');
+});
+
+test("a person's own words are never taken for a note: only a whole block that begins as one is", () => {
+  for (const said of [`About this: ${NOTE}`, '<system-reminder>mine</system-reminder>']) assert.deepEqual(withoutHostNotes([{ type: 'text', text: said }]), [{ type: 'text', text: said }]);
+  assert.equal(withoutHostNotes(NOTE), NOTE, 'nor a message that is only text');
+});

@@ -52,9 +52,16 @@ const textOf = (message: Obj | undefined): string => {
   return blocks.filter((block) => block.type === "text").map((block) => str(block.text) ?? "").join("\n").trim();
 };
 
-/** Whether `entry` is a user-role message the Timeline shows (a pi user entry, or a host's user entry). */
+/** The run's model was told of its computer by the server: that this claim's stands in place of an earlier one, gone with
+ *  what was on it; how far it reaches (`reach`); where the run's files are (`files`). `words`: what it was told after the
+ *  label, as the wrap-up's. `placed`: the conversation holds it from there on (on pi this entry is that message). A row
+ *  of its own, the server's, as the wrap-up's, never a person's message; no request, no cost. */
+export const COMPUTER_NOTE = "agentrun.computer_note";
+
+/** Whether `entry` is a user-role message the Timeline shows (a pi user entry, or a host's user entry), never the
+ *  server's own note. */
 export const isUserEntry = (entry: EntryLike): boolean =>
-  obj(entry.model?.[0])?.role === "user" && (entry.kind === "pi.user" || !entry.kind.startsWith("pi."));
+  entry.kind !== COMPUTER_NOTE && obj(entry.model?.[0])?.role === "user" && (entry.kind === "pi.user" || !entry.kind.startsWith("pi."));
 
 /** Reads entries in order and says, for each user entry, its origin: its own `data.origin` (a host that writes the entry),
  *  else the first marker (MESSAGE_ORIGIN) still open in its conversation whose text is exactly the entry's. Each marker

@@ -2,7 +2,7 @@ import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
 import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
-import { BESIDE_SUFFIX, isMessageRow, isPersonShellRow, NOTE_SUFFIX, originMatcher, SERVER_REASONS, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
+import { BESIDE_SUFFIX, COMPUTER_NOTE, isMessageRow, isPersonShellRow, NOTE_SUFFIX, originMatcher, SERVER_REASONS, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
 import { type FailureCause, isFailureCause } from "../runner/failure-cause.js";
 import { webHeld, webShownOf, webWithin } from "./web-calls.js";
@@ -276,10 +276,6 @@ export const CAP_REFUSED = "agentrun.cap_refused";
  *  budget). Data only, for the run's view (`paid_calls_refused`): no row, no request, no cost, and no wind-down for the
  *  cap (`stopped_for` and `budget_refused_calls` never count it). A call refused twice (a replay) is one call. */
 export const PAID_CALL_REFUSED = "agentrun.paid_call_refused";
-/** The run's model was told once, on its first request after its claim gave it a computer in place of an earlier
- *  claim's, that the old one is gone with what was on it (`words`, what it was told after the label, as the wrap-up's).
- *  A row of its own, the server's, as the wrap-up's; no request, no cost. */
-export const COMPUTER_NOTE = "agentrun.computer_note";
 /** The run's claim, letting the run go, released the browsers of the run's labels that no claim held (serve's
  *  browser-cost.ts unheld): `words` say how many and which, and any it could not release. A row of its own, the server's,
  *  as the wrap-up's; no request, no cost (each one's time is its BROWSER_CHARGED). */

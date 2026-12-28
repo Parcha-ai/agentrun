@@ -57,7 +57,7 @@ function answer(id, item, usage, cut) {
  *  comes so near the window that pi asks for a second summary while the first is on its way; `twoSummaries` makes sure of
  *  that, the first answered once the second is asked for. Returns the run, what each request was billed, and what the run
  *  booked. */
-async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside, twoSummaries, capUsd }) {
+async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside, twoSummaries, capUsd, note }) {
   const bills = [];
   let made = 0;
   let turns = 0;
@@ -90,6 +90,7 @@ async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside,
       adapter: piAdapter({ redact: heldRedactor((text) => text), run: held, model: route.model, provider: route.provider, ...(route.like ? { like: route.like } : {}), price: priceOf, fetch }),
       session: { key: "root", label: "root", system: ["Answer."], tools: tools(summarised), context: "fresh", thinking: "high" },
       input,
+      ...(note ? { computerReachNote: note } : {}),
       hooks: quiet,
       gate: () => "allow",
     }),
@@ -154,6 +155,17 @@ for (const capUsd of [0.45, 0.5]) {
     assert.ok(sum(booked) <= capUsd, `$${sum(booked)} of $${capUsd}`);
   });
 }
+
+test("a server's note about the computer is in what the summary is made from, as every message before it, and is not said again after", { timeout: 90_000 }, async (t) => {
+  const note = "AgentRun server note: this desktop is configured for no internet access.";
+  const { row, bills } = await run(t, { ...LONG, note });
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  const at = bills.findIndex((bill) => bill.summary);
+  const said = bills.map((bill) => JSON.stringify(bill.input).split(note).length - 1);
+  assert.ok(at > 0 && at < bills.length - 1, `a summary among the requests: ${at} of ${bills.length}`);
+  assert.deepEqual(said.slice(0, at + 1), bills.slice(0, at + 1).map(() => 1), `once in each request up to the summary's own: ${said}`);
+  assert.equal(said.at(-1), 0, `the summary stands for it from there on: ${said}`);
+});
 
 /** A shell on a folder of its own, as a run's work folder is mounted. */
 function shell(t) {

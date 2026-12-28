@@ -15,6 +15,7 @@
 import { randomUUID } from 'node:crypto';
 import { joinedUuids, type TranscriptLine } from './store.js';
 import { uuidFrom } from './ids.js';
+import { withoutHostNotes } from '@parcha/agentrun-kernel/process';
 
 export type Frame = Record<string, unknown>;
 
@@ -128,10 +129,11 @@ export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) =
     return { type: 'user', message: { role: 'user', content: queued.prompt }, uuid: wireId(queued.source_uuid, submissionOf(queued.source_uuid)), session_id: l.sessionId, parent_tool_use_id: null };
   }
   if ((l.type !== 'user' && l.type !== 'assistant') || !l.message || typeof l.uuid !== 'string') return undefined;
-  if (l.type === 'user' && l.toolUseResult === undefined && fromRunner(submissionOf(l.uuid))) return notice(l.uuid, (l.message as { content?: unknown }).content, l.sessionId);
+  const content = withoutHostNotes((l.message as { content?: unknown }).content);
+  if (l.type === 'user' && l.toolUseResult === undefined && fromRunner(submissionOf(l.uuid))) return notice(l.uuid, content, l.sessionId);
   return {
     type: l.type,
-    message: l.message,
+    message: l.type === 'user' ? { ...l.message, content } : l.message,
     uuid: l.type === 'user' ? wireId(l.uuid, submissionOf(l.uuid)) : l.uuid,
     session_id: l.sessionId,
     parent_tool_use_id: null,

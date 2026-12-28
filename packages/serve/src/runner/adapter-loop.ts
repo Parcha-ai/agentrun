@@ -20,7 +20,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import type { Models } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
-import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
+import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostNotes, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { heldForClients } from "../store-view.js";
 import type { FailureCause } from "./failure-cause.js";
@@ -51,6 +51,7 @@ import { createClaimTurn, firstWorkflowIn, type Placement, type Served, waitForP
 import { CONTINUE_ORIGIN, CONTINUE_REQUEST, OUTPUT_RETRY_ORIGIN, OUTPUT_RETRY_REQUEST, continueRan, continueWritten, continued, outputRetried, outputRetryWritten } from "./loop/turn-replay.js";
 import { type CliRecord, openCliRecord } from "./loop/cli-record.js";
 import { claimMcpLifetime } from "./loop/claim-mcp.js";
+import { type ComputerNote, computerNoteRow, dueComputerNotes, piComputerNote, rowWords } from "./loop/computer-notes.js";
 import { observeTrace } from "./loop/observe.js";
 import { messageEntries, unansweredMessages } from "./loop/unanswered.js";
 import { createTurnMessages, deferUntilRunEnd, deliveryRace, openAsk, steerFailure, writesCliMessage, type TurnEnd } from "./loop/turn-messages.js";
@@ -62,7 +63,7 @@ const STOPPED_TURN_CUT_MS = 10_000;
  *  takeover's note, its computer's hold, the learning seed it laid, the computer it made), a person's own command's
  *  row (USER_SHELL), which is no turn, and a message's send mark (messageSending): read past when a claim asks whether the
  *  run's root ends on its end (a fresh reopen). */
-const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED, USER_SHELL, HOLD_TURN, KINDS.messageSending]);
+const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, COMPUTER_NOTE, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED, USER_SHELL, HOLD_TURN, KINDS.messageSending]);
 
 
 /** The root's last entry a reopen reads (`entries`, the root's, oldest first): past the bookkeeping any claim writes before
@@ -137,7 +138,7 @@ import type { LoopComputer } from "./computer-channel.js";
 import type { ParkCause } from "../workspace/computer-kept.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { journalSessions } from "./sessions.js";
-import { CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, runCap, SERVER_NOTE_LABEL, SPEND_CAP_REACHED, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, runCap, SPEND_CAP_REACHED, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { PORT_PROVIDER, portModels, type PortModels, refusedForItsWindow, tierProvider } from "../port-models.js";
 
 /** The run's cap's config, as its spec gives it: the kernel runCap's options but its sessions (the loop's own), and
@@ -351,21 +352,17 @@ export interface AdapterRunSpec {
   /** The run's codemode scripts run jailed or not at all, whatever the runner's setting (MetaToolsOptions.jailedOnly). */
   readonly jailedOnly?: true;
   /** What the model is told once its claim gave it a computer in place of an earlier claim's (computer-deps.ts
-   *  computerReplacedNote): placed in this pass's first main-model request that can carry a note, as the cap's wrap-up
-   *  is (ModelPort.note), so it reaches every harness mid-turn, and written as the server's row (COMPUTER_NOTE) once a
-   *  request carrying it is answered (one that fails gives it back to the next). Absent: the computer is the run's first,
+   *  computerReplacedNote): part of the conversation from then on, on every harness, also in a turn taken up again with no
+   *  new message (loop/computer-notes.ts), with the server's row (COMPUTER_NOTE). Absent: the computer is the run's first,
    *  or the same one. */
   readonly computerNote?: string;
   /** What the model is told once in its run when its desktop or phone holds none of the run's files (computer-deps.ts
-   *  computerFilesNote): placed as the replaced computer's note is, after it when both are due, and written as the
-   *  server's row (COMPUTER_NOTE, marked `files`) once a request carrying it is answered; read at each claim, so a resume
-   *  never tells it again. Absent: the run's folder is mounted in its computer, or it has no desktop or phone. */
+   *  computerFilesNote), as the replaced computer's note is, its row marked `files`. Absent: the run's folder is mounted in
+   *  its computer, or it has no desktop or phone. */
   readonly computerFilesNote?: string;
   /** What the model is told once in its run when its computer reaches less than the internet (computer-deps.ts
-   *  computerReachNote: nowhere, or the hosts of its list): placed as the replaced computer's note is, after it and before
-   *  the files note, so the first request carries it, and written as the server's row (COMPUTER_NOTE, marked `reach`) once
-   *  a request carrying it is answered; read at each claim, so a resume never tells it again. Absent: the computer's
-   *  network is open, or there is no computer. */
+   *  computerReachNote: nowhere, or the hosts of its list), as the replaced computer's note is, its row marked `reach`.
+   *  Absent: the computer's network is open, or there is no computer. */
   readonly computerReachNote?: string;
   /** The run's computer held for its owner (a run started with `hold: true`, computer-held.ts): the agent's first input
    *  waits for the owner's start, and the run's end waits for the owner's release (runner/held-run.ts). */
@@ -736,16 +733,9 @@ function answeredByAbort<T>(work: Promise<T>, signal: AbortSignal, marginMs: num
     if (onAbort) signal.removeEventListener("abort", onAbort);
   });
 }
-/** A server note a request may carry: the replaced computer's (no field), where the computer reaches (`reach`), where
- *  the run's files are (`files`), the cap's wrap-up (`cap`) or the free limit's (`freeLimit`). */
-type ServerNote = { words: string; reach?: true; files?: true; cap?: { leftUsd: number; capUsd: number; nonePriced?: true }; freeLimit?: number };
+/** A server note a request may carry: the cap's wrap-up (`cap`) or the free limit's (`freeLimit`). */
+type ServerNote = { words: string } & ({ cap: { leftUsd: number; capUsd: number; nonePriced?: true }; freeLimit?: undefined } | { freeLimit: number; cap?: undefined });
 
-/** A note the model was told (it begins with SERVER_NOTE_LABEL) as the server's row for it says it: the words after the
- *  label, their first letter a capital, since the row is the server's already ("AgentRun: …", timeline.ts CAP_WRAPUP). */
-const rowWords = (told: string): string => {
-  const words = told.startsWith(SERVER_NOTE_LABEL) ? told.slice(SERVER_NOTE_LABEL.length) : told;
-  return `${words.charAt(0).toUpperCase()}${words.slice(1)}`;
-};
 
 /** `text` cut to at most `max` UTF-16 units, never inside a character: a high surrogate the cut leaves alone goes too. */
 const cutWhole = (text: string, max: number): string => {
@@ -2562,24 +2552,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           return reserveOf(requestFigures(counted.inputTokensMax === undefined ? asked : { ...asked, inputTokens: counted.inputTokensMax, ...(counted.inputTokensCached === undefined ? {} : { cachedInputTokens: counted.inputTokensCached }) }));
         };
         let bookingNow: ModelBooking | undefined;
-        // The computer's notes, in order, each until a request carrying it is answered: the replaced computer's
-        // (spec.computerNote), then where it reaches (spec.computerReachNote), then where the run's files are
-        // (spec.computerFilesNote); the last two unless a COMPUTER_NOTE row marked `reach` or `files` says an earlier claim
-        // told it. One note per request: the replaced computer's and the reach note go before the wrap-up, so the wrap-up
-        // waits a request; the files note goes after a wrap-up that is due, so it never holds one back.
-        const toldRows = spec.computerReachNote !== undefined || spec.computerFilesNote !== undefined
-          ? (await entriesOf(gate.journal, wrapUpRoot.id, context)).filter((entry) => entry.kind === COMPUTER_NOTE).map((entry) => entry.data as { files?: unknown; reach?: unknown } | undefined)
-          : [];
-        const filesTold = toldRows.some((data) => data?.files === true);
-        const reachTold = toldRows.some((data) => data?.reach === true);
-        const computerNotes: ServerNote[] = [
-          ...(spec.computerNote !== undefined ? [{ words: spec.computerNote }] : []),
-          ...(spec.computerReachNote !== undefined && !reachTold ? [{ words: spec.computerReachNote, reach: true as const }] : []),
-          ...(spec.computerFilesNote !== undefined && !filesTold ? [{ words: spec.computerFilesNote, files: true as const }] : []),
-        ];
-        // The server's note a request carries (the replaced computer's, else the cap's wrap-up; `cap` says the wrap-up's
-        // figures), one request at a time: from its take until that request's admission ends, then, admitted carrying it
-        // (`turn`), until that request ends. Told once that request is answered (afterRequest); given back for the next
+        // The wrap-up a request carries (the cap's, `cap` its figures, or the free limit's), one request at a time: from
+        // its take until that request's admission ends, then, admitted carrying it (`turn`), until that request ends. Told once that request is answered (afterRequest); given back for the next
         // request by a refusal, a dropped note, or an end with no answer (an error status, a 429, a lost or cut stream).
         // A request that took it and left before its admission (a note its policy could not place, an error) gives it back
         // as it goes (noteReturned). WRAP_UP_OFFER_MS is only the backstop for a take that
@@ -2588,15 +2562,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         let carried: (ServerNote & { at: number; turn?: number }) | undefined;
         const takeNote = (model: string, asked?: NoteRequest): string | undefined => {
           if (carried && (carried.turn !== undefined || Date.now() - carried.at < WRAP_UP_OFFER_MS)) return undefined;
-          const first = claimPhase.reflecting ? undefined : computerNotes[0];
-          const note = first !== undefined && !first.files ? first : (wrapUpNote(model, asked) ?? first);
+          const note = wrapUpNote(model, asked);
           carried = note ? { ...note, at: Date.now() } : undefined;
           return note?.words;
         };
         /** Told: the note is the run's told at once (no request takes it again), and its row, once, the server's, is
          *  what is returned to write: after the request is booked, so a finished request's hold never waits on the row. */
         const tell = (told: NonNullable<typeof carried>): (() => Promise<void>) | undefined => {
-          let kind = CAP_WRAPUP;
           let data: Record<string, unknown>;
           let what: string;
           if (told.freeLimit !== undefined) {
@@ -2604,11 +2576,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             toldFreeLimits.add(told.freeLimit);
             data = { words: rowWords(told.words), freeLimit: told.freeLimit };
             what = "the free-limit wrap-up's row";
-          } else if (told.cap === undefined) {
-            if (computerNotes[0]?.words === told.words) computerNotes.shift();
-            kind = COMPUTER_NOTE;
-            data = { words: rowWords(told.words), ...(told.files ? { files: true } : {}), ...(told.reach ? { reach: true } : {}) };
-            what = told.files ? "the computer files note's row" : told.reach ? "the computer reach note's row" : "the replaced computer's note row";
           } else {
             const { leftUsd, capUsd, nonePriced } = told.cap;
             if (toldAt(capUsd)) return undefined;
@@ -2618,7 +2585,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           }
           return async () => {
             try {
-              await wrapUpHarness.commit((tx) => tx.appendEntry(wrapUpRoot.id, { kind, data: data as unknown as JsonValue }), context);
+              await wrapUpHarness.commit((tx) => tx.appendEntry(wrapUpRoot.id, { kind: CAP_WRAPUP, data: data as unknown as JsonValue }), context);
               await deps.flush();
             } catch (error) {
               console.warn(`[runner] ${what} was not written (the note was answered): ${said(error)}`);
@@ -3384,6 +3351,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // The model took a steer: its record entry, and its row, follow (steerCli).
           if (event.type === "message_taken") return tookNow(event.ids);
           const ofMain = !("conversation" in event) || event.conversation === undefined;
+          if (notesHanded && ofMain && (event.type === "text" || event.type === "tool_start")) notesAnswered = true;
           if (askCut.armed && ofMain && event.type === "text") return;
           if (askCut.armed && ofMain && event.type === "tool_start" && !mainAsked) askCut.disarm();
           record.onEvent(event);
@@ -3391,7 +3359,27 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const ownCalls: OwnCalls | undefined = ownCallsOf(record, unlessSealed);
         // Clients attached to the session (spec.attached): pi's turn its session's stop cut ends interrupted, and the run
         // holds for them, as a CLI's does. Unset, that turn ends failed, as it always has.
-        const io: PiSessionIO = { writer, models: counted, signal: deps.signal, onEvent, answerLost: (callId) => record?.answerLost(callId), gate: sessionGate, ...(permission ? { permission } : {}), hostTool: hosted, ...(ownCalls ? { ownCalls } : {}), bookedCost, keepCalls, ...(record ? {} : { nestedEnded }), ...(observation.content ? { content: true as const } : {}), ...(spec.attached ? { attached: true as const } : {}) };
+        // The computer's notes this pass still has to say (loop/computer-notes.ts), read from the root below. A CLI is handed
+        // them with its next message; pi's are its root's entries, written before its session opens.
+        // The row is written once the CLI holds the note, which can be after the model's first words to it (`notesAnswered`).
+        let computerNotes: ComputerNote[] = [];
+        let [notesHanded, notesAnswered] = [false, false];
+        const notesTo = harness;
+        const hostNotes: HostNotes = {
+          due: () => {
+            if (claimPhase.reflecting || computerNotes.length === 0) return [];
+            notesHanded = true;
+            return computerNotes.map(({ words }) => words);
+          },
+          told: async (words) => {
+            const told = computerNotes.filter((note) => words.includes(note.words));
+            computerNotes = computerNotes.filter((note) => !told.includes(note));
+            await notesTo.commit(async (tx) => {
+              for (const note of told) await tx.appendEntry(wrapUpRoot.id, computerNoteRow(note, notesAnswered));
+            }, context).catch(unlessSealed);
+          },
+        };
+        const io: PiSessionIO = { writer, models: counted, signal: deps.signal, onEvent, answerLost: (callId) => record?.answerLost(callId), gate: sessionGate, ...(permission ? { permission } : {}), hostTool: hosted, ...(ownCalls ? { ownCalls } : {}), bookedCost, keepCalls, ...(record ? { hostNotes } : { nestedEnded }), ...(observation.content ? { content: true as const } : {}), ...(spec.attached ? { attached: true as const } : {}) };
         // The end-of-run turn an earlier claim asked and never saw end (its runner lost mid look-back or mid compile): the
         // root's newest input still in flight is that turn's (end-of-run.ts REFLECT_PREFIX), which pi picks up again as its
         // session opens. The job's turn ended before it, answered: this pass runs no job turn (no recovery as the job's, no
@@ -3456,6 +3444,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const paused = rootEntries.slice(step ? rootEntries.indexOf(step) + 1 : 0).some(isUsagePause);
           if (claim.from === "running" && step?.kind !== KINDS.end && !paused && (last === "failed" || (last === "aborted" && !spec.attached))) turnsOver = true;
         }
+        computerNotes = dueComputerNotes(spec, rootEntries ?? []);
+        // pi goes on with an open turn as its session opens, so its notes stand in the conversation before that. A pass that
+        // runs no turn of the job's says none.
+        const notesPlaced = new Set<number>();
+        if (spec.record !== "loop" && computerNotes.length > 0 && !pendingLookBack && !turnsOver) {
+          await harness.commit(async (tx) => {
+            for (const note of computerNotes) notesPlaced.add((await tx.appendEntry(wrapUpRoot.id, piComputerNote(note, now()) as never)).id);
+          }, context);
+        }
         // The MCP tools are host tools like any other (mcp.tools, wrapped above): every harness gets them on its own channel
         // for host tools, each call through the gate before its intent.
         // A harness's own search defers only where the host offers none (its facts' ownToolSearch).
@@ -3463,9 +3460,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const sessionOpened = await spec.adapter.open({ ...spec.session, tools, deferCatalog: deferred && !offered }, io);
         session = observation.inputs(sessionOpened);
         root = await harness.root(context);
-        // The root as the claim found it, before this pass writes anything of its own there (the computer's show-up, a
-        // takeover's note): what the reopen check below reads, so a fresh reopen is told by the run's own last entry.
-        const foundEntries = restarts === 0 ? await entriesOf(gate.journal, root.id, context) : [];
+        // The root as the claim found it, before this pass writes anything of its own there (the computer's notes and show-up,
+        // a takeover's note): what the reopen check below reads, so a fresh reopen is told by the run's own last entry.
+        const foundEntries = restarts === 0 ? (await entriesOf(gate.journal, root.id, context)).filter(({ id }) => !notesPlaced.has(id)) : [];
         falDelivery.restore(restarts === 0 ? foundEntries : await entriesOf(gate.journal, root.id, context), KINDS.end);
         // A continue whose turn an earlier claim saw end is had: this claim never asks again (continueRan).
         if (continueRan(foundEntries)) continueSent = true;
