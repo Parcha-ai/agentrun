@@ -211,7 +211,7 @@ async function sendNext({ cli, target, io, name, what, runId, flags, content }) 
   };
   // A run this command can't open: said before the message starts a turn on it, not after.
   const other = await otherTool({ cli, target, io, runId, name, flags });
-  if (other !== undefined) throw cli.fail(1, `${say}: ${what} was not sent. ${other ?? `No terminal opens this run. Send it with agentrun runs message ${runId} --content TEXT.`}`);
+  if (other !== undefined) throw cli.fail(1, `${say}: ${what} was not sent. ${other ?? `No terminal opens this run. Send it with \`agentrun runs message ${runId} --content TEXT${flags}\`.`}`);
   let posted = await post();
   const later = notYet(posted?.refused);
   if (later?.ms) {

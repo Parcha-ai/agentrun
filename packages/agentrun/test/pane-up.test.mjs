@@ -10,7 +10,7 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { runLocal } from "../lib/cli.mjs";
-import { ASKED_WAIT_MAX_MS, endRead, joinRun, paneUp, recordPace, refusedMessages } from "../lib/pane.mjs";
+import { ASKED_WAIT_MAX_MS, endRead, joinRun, paneUp, recordPace, refusedMessages, targetFlags } from "../lib/pane.mjs";
 import { scratch } from "./support.mjs";
 
 const TOKEN = "pane-up-test-token-0123456789";
@@ -496,7 +496,7 @@ async function opened(env, base, args, keys) {
     run: async ({ values, env, io, cli }) => {
       const target = cli.targetOf(values, env);
       const { sent } = await joinRun({ cli, target, io, env, name: "claude", values });
-      await paneUp({ cli, target, io, env, joined: values.run !== undefined, sent, runId: values.run ?? "run-9", path: "/v2/runs/run-9/attach/claude", name: "claude", label: "Claude Code session", ...(values.task !== undefined ? { ended: (status) => void (over = status) } : {}) });
+      await paneUp({ cli, target, io, env, joined: values.run !== undefined, sent, runId: values.run ?? "run-9", path: "/v2/runs/run-9/attach/claude", name: "claude", label: "Claude Code session", flags: targetFlags(values), ...(values.task !== undefined ? { ended: (status) => void (over = status) } : {}) });
       return 0;
     },
   };
@@ -522,7 +522,7 @@ test("a run that ended goes on with the message typed where its terminal is open
     assert.deepEqual([sent.map(({ content }) => content), code], [texts, texts.length ? 0 : 1], row);
     assert.equal(said.includes("The first answer.\n\nagentrun claude: run run-9 has ended (completed). Your next message goes on with it:\n"), keys !== undefined && !status, row);
     assert.doesNotMatch(said, /\u001b\[2J/, "no control of the run's reaches the terminal");
-    if (!texts.length) assert.equal(said.includes(`Run run-9 has ended (${status ?? "completed"}): it has no Claude Code session to attach to.${status ? "" : `\n  To go on with it: agentrun claude --run run-9 --task TEXT`}\n`), true, row);
+    if (!texts.length) assert.equal(said.includes(`Run run-9 has ended (${status ?? "completed"}): it has no Claude Code session to attach to.${status ? "" : `\n  To go on with it: agentrun claude --run run-9 --base-url ${base} --task TEXT`}\n`), true, row);
   }));
 });
 
@@ -583,9 +583,9 @@ test("nothing answers a question the run came to ask after it was shown as ended
 test("a run on another tool gets no message, typed or --task: the command that opens it is named instead", { timeout: 30_000 }, async (t) => {
   const { env } = scratch("pane-up-other-tool");
   const { base, sent } = await endedRun(t, { harness: "codex" });
-  const why = (what, flags = "") => `agentrun claude: ${what} was not sent. This run is on Codex, which \`agentrun claude\` can't open. Use \`agentrun codex --run run-9${flags}\`.\n`;
+  const why = (what) => `agentrun claude: ${what} was not sent. This run is on Codex, which \`agentrun claude\` can't open. Use \`agentrun codex --run run-9 --base-url ${base}\`.\n`;
   const task = await opened(env, base, ["--run", "run-9", "--task", "go on"]);
-  assert.deepEqual([task.code, task.said], [1, why("--task", ` --base-url ${base}`)]);
+  assert.deepEqual([task.code, task.said], [1, why("--task")]);
   const typed = await opened(env, base, ["--run", "run-9"], ["go on\r"]);
   assert.deepEqual([typed.code, typed.said.endsWith(why("your message"))], [1, true], typed.said);
   assert.deepEqual(sent, []);
@@ -596,12 +596,12 @@ test("a run on another tool gets no message, typed or --task: the command that o
 
 test("a run no terminal opens gets no message, typed or --task: the command that sends one is named instead, but for an old pane, which takes none", { timeout: 30_000 }, async (t) => {
   const { env } = scratch("pane-up-no-terminal");
-  const send = "No terminal opens this run. Send it with agentrun runs message run-9 --content TEXT.";
+  const send = (base) => `No terminal opens this run. Send it with \`agentrun runs message run-9 --content TEXT --base-url ${base}\`.`;
   // A pane takes no message by that command either.
-  const old = "This pane kind is no longer supported. Start a regular run instead.";
+  const old = () => "This pane kind is no longer supported. Start a regular run instead.";
   for (const [run, words] of [[{ harness: "opencode" }, send], [{ harness: "pi", computer: { kind: "desktop" } }, send], [{ pane: "claude" }, old]]) {
     const { base, sent } = await endedRun(t, run);
-    const why = (what) => `agentrun claude: ${what} was not sent. ${words}\n`;
+    const why = (what) => `agentrun claude: ${what} was not sent. ${words(base)}\n`;
     const task = await opened(env, base, ["--run", "run-9", "--task", "go on"]);
     assert.deepEqual([task.code, task.said], [1, why("--task")]);
     const typed = await opened(env, base, ["--run", "run-9"], ["go on\r"]);
