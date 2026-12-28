@@ -193,6 +193,8 @@ export async function scroll({ page, ax }: Driven, { to, id }: { to: (typeof SCR
       scroller = handle(await on(element, SCROLLER_JS, true, false));
     }
     if (!scroller) return `[ok] ${said} -> nothing moved: ${id ? "nothing that holds this element scrolls" : "nothing on this page scrolls"}`;
+    // Requests are followed and dialogs answered from here on: what the page starts as it scrolls is seen.
+    await ax.settle({ capMs: 0 });
     const since = Date.now();
     const { from, at, panel } = (await on(scroller, SCROLL_JS, to, true)).value as { from: Place; at: Place; panel: string | null };
     await ax.settle({ capMs: SCROLL_SETTLE_MS, quietMs: SCROLL_QUIET_MS, since });
