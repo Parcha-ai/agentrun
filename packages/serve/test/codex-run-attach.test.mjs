@@ -1910,6 +1910,45 @@ test("a replacement claim keeps the held run's original idle deadline", { timeou
   assert.ok(elapsed >= bound - 500 && elapsed < bound * 1.5, `paused after ${elapsed} ms`);
 });
 
+test("a second replacement claim keeps the first deadline too", { timeout: 90_000 }, async (t) => {
+  const bound = 12_000;
+  const server = await codexServe(t, {}, { attachIdleMs: bound, attachGraceMs: bound * 2 });
+  const { id } = await talked(t, server);
+  await until(async () => (await read(server.api, id)).state === "idle", "held after the turn", 60_000);
+  const start = Date.now();
+  const db = await raw(join(server.data, "store.sqlite"));
+  for (const share of [0.3, 0.7]) {
+    await new Promise((resolve) => setTimeout(resolve, start + bound * share - Date.now()));
+    const { epoch } = await server.store.runs.get(id);
+    await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}'`);
+    await until(async () => (await server.store.runs.get(id)).epoch > epoch + 1, "claimed again", 20_000);
+  }
+  await db.close();
+  await pausedSoon(server, id);
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed >= bound - 500 && elapsed < bound * 1.35, `paused after ${elapsed} ms`);
+});
+
+test("a turn after the hold, its runner lost at its end, gets the whole idle bound", { timeout: 90_000 }, async (t) => {
+  const bound = 8_000;
+  const server = await codexServe(t, {}, { attachIdleMs: bound, attachGraceMs: bound * 2 });
+  const { id, tui } = await talked(t, server);
+  await until(async () => (await read(server.api, id)).state === "idle", "held after the turn", 60_000);
+  await new Promise((resolve) => setTimeout(resolve, bound * 0.6));
+  const { epoch } = await server.store.runs.get(id);
+  const db = await raw(join(server.data, "store.sqlite"));
+  await db.exec(`CREATE TRIGGER lose_claim AFTER INSERT ON pi_entries WHEN json_extract(NEW.record, '$.kind') = 'agentrun.turn.end'
+    BEGIN UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}; END`);
+  await db.close();
+  void tui.turn("second words").catch(() => undefined);
+  await until(async () => (await server.store.runs.get(id)).epoch > epoch, "the claim lost at the second turn's end", 60_000);
+  const from = Date.now();
+  await pausedSoon(server, id);
+  assert.equal(askedWith(server.gw, "second words"), 1);
+  const elapsed = Date.now() - from;
+  assert.ok(elapsed >= bound - 500, `paused ${elapsed} ms after the second turn`);
+});
+
 test("a never attached message run taken over after its turn completes without grace", { timeout: 90_000 }, async (t) => {
   const { api, store, data, gw } = await codexServe(t, {}, { attachGraceMs: 60_000 });
   // Lose the first claim at the turn end, before it can also commit the run end.
@@ -2037,7 +2076,7 @@ test("a client attaching is a use of the run: the idle bound counts from it", { 
   const { id, tui } = await talked(t, server);
   await new Promise((resolve) => setTimeout(resolve, IDLE * 0.7));
   const from = Date.now();
-  assert.ok(await dial(t, server, id), "a second client");
+  assert.ok(await dial(t, server, id, { "agentrun-wake": "1" }), "a second client");
   await tui.closed;
   assert.ok(Date.now() - from >= IDLE, `paused ${Date.now() - from} ms after the client attached`);
 });
