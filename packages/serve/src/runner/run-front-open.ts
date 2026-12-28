@@ -17,6 +17,7 @@ import { heldOrThrow } from "./held.js";
 import { HOLD_TURN, KINDS } from "./journal-kinds.js";
 import { entriesOf } from "./loop.js";
 import type { HeldRedact } from "./redact.js";
+import { startsTurn } from "../store-view.js";
 import { cutAhead } from "./run-cut-pool.js";
 
 export interface RunFrontOpen {
@@ -101,6 +102,17 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
   };
 }
 
+/** Whether an entry is a run's idle pause. */
+const pausesIdle = (entry: { readonly kind: string; readonly data?: unknown }) => entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === IDLE_PAUSED_WORDS;
+/** When the run's hold for its clients began, while it still stands: its newest HOLD_TURN, with no turn, end or idle pause
+ *  after it. A claim that takes the run over keeps that hold's clock and its row. */
+export const heldSince = (entries: readonly { readonly kind: string; readonly data?: unknown }[]): number | undefined => {
+  const hold = entries.findLastIndex((entry) => entry.kind === HOLD_TURN);
+  if (hold < 0 || entries.slice(hold + 1).some((entry) => startsTurn(entry.kind) || entry.kind === KINDS.end || pausesIdle(entry))) return undefined;
+  const at = (entries[hold]!.data as { at?: unknown } | undefined)?.at;
+  return typeof at === "number" && Number.isFinite(at) ? at : undefined;
+};
+
 /** The idle pause of a run whose session takes clients (idle-pause.ts, `attaches`), a CLI's and pi's alike. `woken`: this
  *  claim woke a paused run. `pausedOnce`: it was paused since its last end. `options`: its front's bounds for both. */
 export async function idlePauseOf(deps: Pick<AdapterSpecDeps, "journal">, claim: Claim, run: { readonly checkout?: unknown; readonly summary?: string | null }, attaches: boolean) {
@@ -111,7 +123,6 @@ export async function idlePauseOf(deps: Pick<AdapterSpecDeps, "journal">, claim:
   // A woken claim writes the pause's words off the row, so one handed back after that leaves the next only the journal's
   // entry of the pause: its front still waits as a woken run's does, and the run pauses, never ends for want of a client.
   // Only a pause since the run's last end: one a message reopened ends with its answer, as any reopened run does.
-  const pauseEntry = (entry: { readonly kind: string; readonly data?: unknown }) => entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === IDLE_PAUSED_WORDS;
   // A message can reopen an ended run. Neither a hold nor a pause before that end carries over.
   let pausedOnce = woken;
   let heldSinceEnd = false;
@@ -121,14 +132,9 @@ export async function idlePauseOf(deps: Pick<AdapterSpecDeps, "journal">, claim:
     if (await journal.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT)) {
       const entries = await entriesOf(journal, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
       const end = entries.findLastIndex((entry) => entry.kind === KINDS.end);
-      const pause = entries.findLastIndex(pauseEntry);
-      pausedOnce ||= pauses && pause > end;
-      const hold = entries.findLastIndex((entry) => entry.kind === HOLD_TURN);
-      heldSinceEnd = hold > end;
-      if (!woken && heldSinceEnd && hold > pause) {
-        const at = (entries[hold]?.data as { at?: unknown } | undefined)?.at;
-        if (typeof at === "number" && Number.isFinite(at)) heldAt = at;
-      }
+      pausedOnce ||= pauses && entries.findLastIndex(pausesIdle) > end;
+      heldSinceEnd = entries.findLastIndex((entry) => entry.kind === HOLD_TURN) > end;
+      heldAt = heldSince(entries);
     }
   }
   return {
