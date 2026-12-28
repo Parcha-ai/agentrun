@@ -74,26 +74,26 @@ export const connection: TriggerAdapter = {
 };
 
 /** One event the launch hook's host hands over (POST /runs/{run_id}/wake-events), for the wake it was claimed for. */
-export type ConnectionEvent = { readonly key: string; readonly wake: string; readonly event: string; readonly at: number; readonly ref?: string };
+export type ConnectionEvent = { readonly key: string; readonly wake: string; readonly event: string; readonly at: number; readonly about?: string };
 
 /** `body` read as a handed event, or what is wrong with it. Any other field (a subject, a sender) is refused, so none is
  *  ever kept. */
 export function connectionEvent(body: Json): ConnectionEvent | { readonly issues: InputIssue[] } {
-  const issues: InputIssue[] = [...unknownFields(body, ["key", "wake", "event", "at", "ref"])];
+  const issues: InputIssue[] = [...unknownFields(body, ["key", "wake", "event", "at", "about"])];
   const bad = (field: string, message: string) => void issues.push({ field, reason: body[field] === undefined ? "missing" : "invalid", message });
-  const { key, wake, event, ref } = body;
+  const { key, wake, event, about } = body;
   if (typeof key !== "string" || key.length > HANDED_KEY_MAX || !/^[\x21-\x7e]+$/.test(key)) bad("key", `key names the event, the same each time it is sent: 1 to ${HANDED_KEY_MAX} printable characters.`);
   if (typeof wake !== "string" || !/^trg_[0-9a-f]{24}$/.test(wake)) bad("wake", "wake is the id the ask for this wake carried.");
   if (!matches(NAME, event)) bad("event", "event is the event's name: lower-case letters, digits, _ and -, 64 at most.");
   const at = instant(body.at);
   if (at === undefined) bad("at", "at is when it happened, a date-time with an offset.");
-  if (ref !== undefined && !matches(REF, ref)) bad("ref", "ref is the id of what the event is about, 1 to 256 letters, digits and _.=@:+-. Leave out one of another shape.");
-  return issues.length ? { issues } : { key: key as string, wake: wake as string, event: event as string, at: at!, ...(ref === undefined ? {} : { ref: ref as string }) };
+  if (about !== undefined && !matches(REF, about)) bad("about", "about is the id of what the event is about, 1 to 256 letters, digits and _.=@:+-. Leave out one of another shape.");
+  return issues.length ? { issues } : { key: key as string, wake: wake as string, event: event as string, at: at!, ...(about === undefined ? {} : { about: about as string }) };
 }
 
 /** What a wake's firing keeps of `event`: the line its run is told, and what the engine reads of it. */
-export const connectionTold = ({ name }: WatchedConnection, { event, at, ref }: ConnectionEvent): [text: string, attrs: Record<string, string>] =>
-  [`${name}: ${event} at ${new Date(at).toISOString()}${ref === undefined ? "" : `, id ${ref}`}`, event === CONNECTION_ENDED ? { closed: "true" } : {}];
+export const connectionTold = ({ name }: WatchedConnection, { event, at, about }: ConnectionEvent): [text: string, attrs: Record<string, string>] =>
+  [`${name}: ${event} at ${new Date(at).toISOString()}${about === undefined ? "" : `, id ${about}`}`, event === CONNECTION_ENDED ? { closed: "true" } : {}];
 
 /** Whether `firing` is an event at a connection, not the last day of the wake it is of. */
 export const heard = (firing: Pick<FiringRow, "by" | "payload">): boolean => firing.by === CONNECTION && firing.payload !== null;

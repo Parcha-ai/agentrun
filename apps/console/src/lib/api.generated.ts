@@ -6106,7 +6106,7 @@ export interface operations {
       wake: string;
       event: string;
       at: string;
-      ref?: string;
+      about?: string;
     };
     answer: {
       taken: boolean;

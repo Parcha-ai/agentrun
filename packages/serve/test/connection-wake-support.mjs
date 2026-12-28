@@ -37,7 +37,7 @@ export async function connected(t, { wakes = true } = {}) {
   /** The trigger each message a trigger sent into the run says it is from, once there are `n` messages in all. */
   const from = async (run, n) => (await follow(api, run, ["completed"], { deadlineMs: 60_000, done: (all) => all.filter(isMessageRow).length >= n })).rows.filter((row) => isMessageRow(row) && row.origin === "trigger").map((row) => row.trigger);
   let key = 0;
-  const event = (wake, more = {}) => ({ key: `event:${++key}`, wake, event: CALENDAR.event, at: "2026-12-01T09:30:00Z", ref: `ev${key}`, ...more });
+  const event = (wake, more = {}) => ({ key: `event:${++key}`, wake, event: CALENDAR.event, at: "2026-12-01T09:30:00Z", about: `ev${key}`, ...more });
   const hand = (run, body, headers) => api("POST", `/runs/${run}/wake-events`, body, headers);
   return {
     api, as, clock, host, messages, told, from, event, hand,

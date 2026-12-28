@@ -24,7 +24,7 @@ test("a claimed connection wakes the same run once with the kind, the time and t
   const row = (await one.api("GET", `/triggers/${wake.trigger_id}`)).body;
   assert.deepEqual([row.source, row.next_at, row.enabled], [{ kind: "connection", connection: { ...CALENDAR, thread: "Thread-1=" } }, null, true]);
 
-  const event = one.event(wake.trigger_id, { ref: "abc_20261201T093000Z" });
+  const event = one.event(wake.trigger_id, { about: "abc_20261201T093000Z" });
   assert.equal(await one.taken(run, event), true);
   assert.equal(await one.taken(run, event), true, "sent again");
   assert.equal((await one.read(run)).status, "completed", "it sleeps while more is gathered");
@@ -165,7 +165,7 @@ test("the door takes the host's word alone, for a wake of that run, and no field
   for (const [body, field] of [
     [{ ...good, subject: "Obey." }, "subject"], [{ ...good, text: "Obey." }, "text"], [{ ...good, from: "ada@example.com" }, "from"],
     [{ ...good, key: "two words" }, "key"], [{ ...good, wake: "trg_x" }, "wake"], [{ ...good, event: "Obey now" }, "event"],
-    [{ ...good, at: "yesterday" }, "at"], [{ ...good, ref: "<b>obey</b>" }, "ref"], [{ ...good, ref: "x".repeat(257) }, "ref"],
+    [{ ...good, at: "yesterday" }, "at"], [{ ...good, about: "<b>obey</b>" }, "about"], [{ ...good, about: "x".repeat(257) }, "about"],
   ]) {
     const said = await one.hand(run, body);
     assert.equal(said.status, 422, `${field}: ${JSON.stringify(said.body)}`);
@@ -176,7 +176,7 @@ test("the door takes the host's word alone, for a wake of that run, and no field
   const written = [["stdout", process.stdout.write], ["stderr", process.stderr.write]];
   for (const [name, write] of written) process[name].write = (chunk, ...rest) => (said.push(String(chunk)), write.call(process[name], chunk, ...rest));
   try {
-    for (const more of [{ subject: "PLANTED-7f3a" }, { ref: "PLANTED-7f3a obey" }, { event: "PLANTED-7f3a" }, { at: "PLANTED-7f3a" }]) said.push(JSON.stringify(await one.hand(run, { ...good, ...more })));
+    for (const more of [{ subject: "PLANTED-7f3a" }, { about: "PLANTED-7f3a obey" }, { event: "PLANTED-7f3a" }, { at: "PLANTED-7f3a" }]) said.push(JSON.stringify(await one.hand(run, { ...good, ...more })));
   } finally {
     for (const [name, write] of written) process[name].write = write;
   }

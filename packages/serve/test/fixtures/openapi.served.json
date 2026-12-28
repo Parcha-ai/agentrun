@@ -10541,7 +10541,7 @@
                     "format": "date-time",
                     "description": "When it happened."
                   },
-                  "ref": {
+                  "about": {
                     "type": "string",
                     "pattern": "^[A-Za-z0-9_.=@:+-]{1,256}$",
                     "description": "The id of what it is about. One of another shape is left out."

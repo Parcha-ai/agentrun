@@ -48,7 +48,7 @@ import { MAX_EVERY_S } from "./trigger-schedule.js";
 import { shownReason } from "./run-wake-view.js";
 import type { RunCut } from "./run-cut.js";
 import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEPT_MS, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_SPENT, WAKE_SPENT_GOES_ON, WAKE_SPENT_RESTS, WAKE_UNDELIVERED } from "./run-wakes-host.js";
-import { CONNECTION_GATHER_MS, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
+import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
 import { type HandedEvent, handedNews, newsTold, samePull, type WatchedPull } from "./wake-pull-request.js";
 import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith } from "./run-wakes.js";
 import { isFinalRunState } from "./store/run-states.js";
@@ -72,9 +72,9 @@ export const HISTORY_KEPT = 200;
 export const DUE_KEPT = 20;
 /** How long a refused event is told to wait (Retry-After). */
 const FULL_RETRY_S = 30;
-/** The adapters whose source a body may give: not one the server alone makes. */
+/** The adapters whose source a body may give: every one but a wake's on a connection, which the server alone makes. */
 function givable(adapters: readonly TriggerAdapter[]): TriggerAdapter[] {
-  return adapters.filter((a) => a.schemas.length > 0);
+  return adapters.filter((a) => a.id !== connection.id);
 }
 /** The kinds of source a trigger may be made with: those adapters' ids. */
 export const SOURCE_KINDS: readonly string[] = givable(TRIGGER_ADAPTERS).map((a) => a.id);

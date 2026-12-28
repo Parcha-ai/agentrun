@@ -25,7 +25,7 @@ async function asleep(t, more = {}, calls = []) {
 
 test("events within a minute are one turn; the twenty-first is dropped, taken all the same, and the run is told to look", { timeout: 180_000 }, async (t) => {
   const one = await asleep(t);
-  for (let i = 0; i < 21; i++) assert.equal(await one.tell({ ref: `item${i}.` }), true, `event ${i}`);
+  for (let i = 0; i < 21; i++) assert.equal(await one.tell({ about: `item${i}.` }), true, `event ${i}`);
   await one.pass(61_000);
   await one.told(one.run, 2);
   // Read as it was sent: a timeline shows the start of a long message.
@@ -34,7 +34,7 @@ test("events within a minute are one turn; the twenty-first is dropped, taken al
   assert.ok(!text.includes("id item20."));
   assert.ok(text.includes("There may be more than is listed here: look yourself"), text);
   await one.quiet(1);
-  assert.equal(await one.tell({ ref: undefined }), true, "one whose id has another shape comes without it");
+  assert.equal(await one.tell({ about: undefined }), true, "one whose id has another shape comes without it");
   await one.pass(61_000);
   const last = (await one.told(one.run, 3))[2];
   assert.ok(!last.includes("There may be more"), "said only when it may be so");
@@ -54,13 +54,13 @@ test("the end of a connection is told however many events wait", { timeout: 180_
 test("the fourth turn in a row that events alone begin waits a quarter of an hour, over a restart too, and tells all that came", { timeout: 240_000 }, async (t) => {
   const one = await asleep(t);
   await one.turns(3, 1);
-  assert.equal(await one.tell({ ref: "early" }), true);
+  assert.equal(await one.tell({ about: "early" }), true);
   await one.pass(61_000);
   await one.quiet(3);
   const at = Date.parse((await one.read(one.run)).wake.at);
   assert.ok(at > one.clock.now() + 12 * MINUTE && at <= one.clock.now() + 14 * MINUTE, "it reads as waking when they are told");
   await one.restart();
-  assert.equal(await one.tell({ ref: "late" }), true);
+  assert.equal(await one.tell({ about: "late" }), true);
   await one.pass(61_000);
   await one.quiet(3);
   await one.pass(13 * MINUTE);
@@ -90,7 +90,7 @@ test("a wake that comes at its time takes the waiting events with it, counts for
   const one = await asleep(t, {}, [["wake", { action: "set", reason: "Look anyway.", in_s: 600 }]]);
   await one.pass(6 * MINUTE);
   await one.turns(3, 1);
-  assert.equal(await one.tell({ ref: "with-it" }), true);
+  assert.equal(await one.tell({ about: "with-it" }), true);
   await one.pass(3 * MINUTE);
   const text = (await one.told(one.run, 5))[4];
   assert.ok(text.includes("Look anyway.") && text.includes("id with-it"), text);
@@ -107,7 +107,7 @@ test("on its last day the run is told once that the listening ended, with what s
   const day = Date.parse(until);
   await one.pass(day - 20_000 - one.clock.now());
   assert.equal((await one.read(one.run)).wake.at, null, "its last day is no time it wakes at");
-  assert.equal(await one.tell({ ref: "last-one" }), true);
+  assert.equal(await one.tell({ about: "last-one" }), true);
   await one.pass(21_000);
   const [, text] = await one.told(one.run, 2);
   assert.ok(text.includes(`(Wake ${one.wake}: the listening has ended. Set it again if you still need it.)`), text);

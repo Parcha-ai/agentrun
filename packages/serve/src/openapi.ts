@@ -3763,7 +3763,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         event: { type: "string", pattern: NAME_PATTERN, description: `What happened. \`${CONNECTION_ENDED}\`: the connection is gone.` },
         at: { ...DATE_TIME, description: "When it happened." },
       }, {
-        ref: { type: "string", pattern: REF_PATTERN, description: `The id of what it is about. One of another shape is left out.` },
+        about: { type: "string", pattern: REF_PATTERN, description: `The id of what it is about. One of another shape is left out.` },
       }) } } },
       responses: { "200": json(closed({ taken: { type: "boolean", description: "True: this run has this wake, and has the event, now or before under this key; past what a wake holds the run is told that there may be more. False: the run has no such wake now." } }), "Read; the same event need not be sent again."), ...errors(401, 403, 404, 422, 429, 500) },
       "x-agentrun-serve": "runwake/3",
