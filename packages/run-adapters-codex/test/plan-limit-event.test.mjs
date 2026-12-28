@@ -103,10 +103,22 @@ for (const [shape, limit] of [['response.failed', failed], ['a bare error event'
 
 test('a limit whose event is long (OpenAI repeats the request in it) is replaced as a short one is, and one too long to read is never passed on', async (t) => {
   const long = (size) => event({ ...failed, response: { ...failed.response, instructions: 'instructions-example '.repeat(size) } });
-  endsInOurWords(await received(t, bytes(created + said + long(20_000), 60_000)), created + said);
-  const { text } = await received(t, bytes(created + said + long(230_000), 200_000));
-  assert.equal(text, created + said);
+  for (const [size, piece] of [[20_000, 60_000], [230_000, 200_000]]) endsInOurWords(await received(t, bytes(created + said + long(size), piece)), created + said);
+  const { text } = await received(t, bytes(created + said + long(1_800_000), 1_000_000));
+  assert.ok(text === created + said);
 });
+
+// JSON may write any letter as an escape, a field's name too.
+const escaped = (text) => text.replace('"error"', '"\\u0065rror"').replace('response.failed"', 'response.f\\u0061iled"').replace('usage_limit_reached', '\\u0075sage_limit_reached');
+test("a limit whose JSON escapes the error's name is replaced too", async (t) => {
+  for (const limit of [failed, bare]) endsInOurWords(await received(t, [created + said, `data: ${escaped(JSON.stringify(limit))}\n\n`]), created + said);
+});
+
+for (const [what, body] of [['response.failed', JSON.stringify(failed)], ['an error', JSON.stringify({ error: LIMIT })], ['an error on many lines, a blank one among them', `\n${JSON.stringify({ error: LIMIT }, null, 2).replace('{\n', '{\n\n')}\n`]]) {
+  test(`a limit in a successful answer that is JSON and no stream (${what}) reaches the client in our words`, async (t) => {
+    for (const contentType of ['application/json', 'text/event-stream']) for (const pieces of [[body], bytes(body, 7)]) endsInOurWords(await received(t, pieces, { contentType }), '');
+  });
+}
 
 test('a limit cut off part way never reaches the client', async (t) => {
   const { text } = await received(t, [created + said, event(failed).slice(0, 200)], { cut: true });
@@ -122,6 +134,9 @@ for (const [what, stream, options = {}] of [
   ['one whose lines end in CRLF, with a comment', (`: hello\n\n${created}${said}${done}`).replaceAll('\n', '\r\n')],
   ['one whose lines end in CR', (created + said + done).replaceAll('\n', '\r')],
   ['one with a long event', created + event({ type: 'response.output_item.done', item: { type: 'reasoning', encrypted_content: 'é'.repeat(3_000_000) } }) + done],
+  ['one with a long event whose type is not first', created + event({ sequence_number: 3, type: 'response.output_item.done', item: { type: 'reasoning', encrypted_content: 'e'.repeat(5_000_000) } }, 'response.output_item.done') + done],
+  ['a JSON answer', '{"id": "resp_1",\n\n "status": "completed"}\n', { contentType: 'application/json' }],
+  ['a JSON answer with another error', JSON.stringify({ error: { code: 'server_error', message: 'Try again' } }), { contentType: 'application/json' }],
   ['one that ends in no blank line', created + said + done.trimEnd()],
   ['one that ends in another error', created + said + rate],
   ["a plan's limit with no planRefused", created + said + event(failed), { planRefused: null }],
@@ -133,7 +148,7 @@ for (const [what, stream, options = {}] of [
 
 const files = (dir) => readdirSync(dir, { recursive: true, withFileTypes: true }).filter((one) => one.isFile()).map((one) => readFileSync(join(one.parentPath, one.name), 'latin1')).join('\n');
 for (const [codex, options] of [['the stand-in', { standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_MODEL: 'responses' } } }], ['the pinned Codex', { skip }]]) {
-  for (const limit of [failed, bare]) test(`${codex}: ${limit.type} after text ends the turn in our words after one request, and its files hold none of OpenAI's`, { skip: options.skip ?? false, timeout: 90_000 }, async (t) => {
+  for (const [shape, answer, type = 'text/event-stream'] of [['response.failed after text', created + said + event(failed)], ['error after text', created + said + event(bare)], ['a JSON answer', JSON.stringify(failed), 'application/json']]) test(`${codex}: ${shape} ends the turn in our words after one request, and its files hold none of OpenAI's`, { skip: options.skip ?? false, timeout: 90_000 }, async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-plan-limit-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     let requests = 0;
@@ -143,7 +158,7 @@ for (const [codex, options] of [['the stand-in', { standIn: { command: process.e
       provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret', plan: true, planRefused: () => WORDS },
       fetch: async () => {
         requests++;
-        return new Response(created + said + event(limit), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+        return new Response(answer, { status: 200, headers: { 'content-type': type } });
       },
     });
     const store = memorySessionStore();

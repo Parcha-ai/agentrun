@@ -302,8 +302,8 @@ export interface ProviderPolicy {
    *  whether the request is the turn's answer request (`answers`) or a side call beside it. `planLimit`: it is a limit of
    *  the person's plan the request was made on, and what the provider said of it (ModelProxyOptions.planRefused). */
   finalError?(status: number, body: string, request: { answering: boolean }): { message: string; code: string; planLimit?: PlanLimit } | undefined;
-  /** The event a stream's client is sent in place of the provider's own error event, once the answer began and the host has
-   *  words for that error (ModelProxyOptions.planRefused): one that ends its turn in `message`, and that it never asks again
+  /** The event a successful answer's client is sent in place of the provider's own error in it, where the host has words
+   *  for that error (ModelProxyOptions.planRefused): one that ends its turn in `message`, and that it never asks again
    *  on. Absent: such an event reaches the client as it came. */
   finalEvent?(final: { message: string; code: string }): string;
   /** The words a request's client is told, at `refusedStatus`, in place of a failed answer (the provider's error status,
@@ -1496,62 +1496,69 @@ export type StreamError = { words: string; rateLimit: boolean };
 
 /** An event's end: its last line's and the blank line's. A CR may be the first half of a CRLF, never a line end beside it. */
 const EVENT_END = String.raw`(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r)`;
-/** Passes a stream's text on as it came, byte for byte, an event at a time: `instead` reads each event's data before
- *  anything of it is passed, and what it answers is passed in the event's place and nothing after it. An event past
- *  EVENT_MAX_CHARS is not read: it passes where its data's type, which comes first, is no error's; else nothing more is
- *  passed, so its client has an answer cut short and never the event. `end`: what the answer ended on with no blank line.
- *  A stream that breaks off is never ended, and what was held of its last event never passed. */
+/** The longest event an eventGate holds, in characters: far past any event of an answer, and short of the runner's memory. */
+const GATE_MAX_CHARS = 1 << 25;
+/** The word every error event has in its JSON, or an escape that may write a letter of it. */
+const MAY_BE_ERROR = /error|\\u00/;
+/** Passes a successful answer's text on as it came, byte for byte, an event at a time: `instead` reads each event's data
+ *  before anything of it is passed, and what it answers is passed in the event's place and nothing after it. An answer that
+ *  is JSON and no stream is one event, whatever its content type says. Past an event of GATE_MAX_CHARS nothing more is
+ *  passed, as where the provider's connection breaks. `end`: what the answer ended on with no blank line. An answer that
+ *  breaks off is never ended, and what was held of its last event never passed. */
 function eventGate(instead: (data: string) => string | undefined): { push(text: string): string; end(): string } {
   const ends = new RegExp(EVENT_END, "g");
-  /** What came of the event still coming, and how much of it was looked through for its end. */
-  let held = "";
-  let looked = 0;
-  /** The event coming passes unread (it is long, and no error), or nothing more passes at all. */
-  let mode: "read" | "passing" | "over" = "read";
-  const dataOf = (event: string): string => event.split(/\r\n|\r|\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n");
+  /** What came of the event still coming, in pieces, how long it is, and its last characters, which may begin its end. */
+  let held: string[] = [];
+  let size = 0;
+  let last = "";
+  /** The answer is JSON and no stream: told by its first character. */
+  let json: boolean | undefined;
+  let over = false;
+  const hold = (text: string): void => {
+    held.push(text);
+    size += text.length;
+    last = (last + text.slice(-3)).slice(-3);
+  };
+  const taken = (): string => {
+    const event = held.join("");
+    held = [];
+    size = 0;
+    last = "";
+    return event;
+  };
   const judged = (event: string): string => {
-    if (mode === "passing") {
-      mode = "read";
-      return event;
-    }
-    const other = event.includes("error") ? instead(dataOf(event)) : undefined;
-    if (other !== undefined) mode = "over";
+    if (!MAY_BE_ERROR.test(event)) return event;
+    const other = instead(json ? event : event.split(/\r\n|\r|\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n"));
+    if (other !== undefined) over = true;
     return other ?? event;
   };
   return {
     push(text) {
-      if (mode === "over") return "";
-      held += text;
+      if (over) return "";
+      const first = json === undefined ? /\S/.exec(text)?.[0] : undefined;
+      if (first !== undefined) json = first === "{";
       let out = "";
       let from = 0;
-      ends.lastIndex = Math.max(0, looked - 3);
-      for (let end = ends.exec(held); end; end = ends.exec(held)) {
-        out += judged(held.slice(from, ends.lastIndex));
-        from = ends.lastIndex;
-        if ((mode as string) === "over") {
-          held = "";
-          return out;
+      if (!json) {
+        const before = last.length;
+        const seen = last + text;
+        ends.lastIndex = 0;
+        while (!over && ends.test(seen)) {
+          const to = ends.lastIndex - before;
+          hold(text.slice(from, to));
+          out += judged(taken());
+          from = to;
         }
       }
-      held = held.slice(from);
-      if (mode === "read" && held.length > EVENT_MAX_CHARS) {
-        const type = TYPE_FIRST.exec(dataOf(held.slice(0, 4096)))?.[1];
-        mode = type === undefined || ERROR_TYPES.has(type) ? "over" : "passing";
+      if (over) return out;
+      hold(text.slice(from));
+      if (size > GATE_MAX_CHARS) {
+        over = true;
+        taken();
       }
-      if (mode === "over") held = "";
-      if (mode === "passing") {
-        // Its last characters are kept: they may begin the event's end.
-        out += held.slice(0, -3);
-        held = held.slice(-3);
-      }
-      looked = held.length;
       return out;
     },
-    end() {
-      const rest = held;
-      held = "";
-      return mode === "over" || rest === "" ? "" : judged(rest);
-    },
+    end: () => (over || size === 0 ? "" : judged(taken())),
   };
 }
 
@@ -3366,7 +3373,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       );
       const change = host === undefined && upstream.ok ? policy.rewrite?.(context) : undefined;
       const rewritten = change && eventRewriter(change, (error) => say(`model proxy (${policy.id}): an answer's event could not be read to be changed; the rest of the answer is not passed on`, { error: String((error as Error)?.message ?? error).slice(0, 200) }));
-      // A stream on a person's plan is passed an event at a time, so an error event is read before any of it is passed.
+      // An answer on a person's plan is passed an event at a time, so an error event is read before any of it is passed.
       const gate = upstream.ok && !route.free && options.planRefused && policy.finalError && policy.finalEvent ? eventGate(planEnd) : undefined;
       let watcher: { chunk(text: string): void; failed?(): void; end?(): void } | undefined;
       try {
