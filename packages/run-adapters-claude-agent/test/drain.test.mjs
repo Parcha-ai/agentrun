@@ -90,9 +90,9 @@ test('a pause DURING a paid call: it runs on to its recorded outcome, and the re
   assert.equal(search.runs, 1, 'the search ran once');
   assert.deepEqual((await kernelRecords(store)).filter((r) => r.kind === 'kernel.retry'), [], 'no kernel.retry');
   assert.equal((await searchEnd(store)).length, 1, 'one outcome for the search');
-  // The resumed CLI is told the recorded result, in the system prompt its resuming drive sends; no user message carries it.
-  assert.match(next.systems[0]?.sent ?? '', /\[Recovery\][\s\S]*- search, call \S+: completed\./, `the CLI was told: ${(next.systems[0]?.sent ?? '').slice(-400)}`);
-  assert.ok(!(next.systems[0]?.sent ?? '').includes('results for x'), 'the note names the call and its status, never its output');
+  // The resumed CLI is told that the result is in its conversation, in the system prompt its resuming drive sends; no user message says so.
+  assert.match(next.systems[0]?.sent ?? '', /\[Recovery\][\s\S]*\n1 tool call of that turn ended with a result or an error that is in the conversation above: /, `the CLI was told: ${(next.systems[0]?.sent ?? '').slice(-400)}`);
+  assert.ok(!(next.systems[0]?.sent ?? '').includes('results for x'), 'the note says where the result is, never the result');
   const told = (await store.read('step:pause')).flatMap((r) => r.data?.input?.streams?.claude?.entries ?? [])
     .map((e) => e.data?.message).filter((m) => m?.role === 'user' && typeof m.content === 'string');
   assert.ok(!told.some((m) => /\[Recovery\]/.test(m.content)), `no user message carries the note: ${JSON.stringify(told).slice(0, 400)}`);

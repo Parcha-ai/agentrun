@@ -1487,13 +1487,15 @@ export function recoveryUserTurn(state: SessionState, store: Pick<JournalSession
 
 /**
  * The harness's recovery note, as the resuming drive's system prompt carries it, or undefined with no turn to recover:
- * only the harness's own words. Each tool call of the cut-off turn by its name, its id and its status, and never its
- * input, output or error text: those can hold what a file or a web page said, and the system prompt would give that the
- * harness's authority. Nor do they go in the user's turn, which would give it the user's.
- * `shown`: the tool uses whose result the transcript holds. A completed or failed call among them is told as in the
- * conversation, never as not shown: told so, the model runs it again (a call parked for approval, then run once on the
- * resume, was). A call made inside one (`<tool_use id>/<key>`: codemode, tools_call) is told as done inside a call whose
- * output is there, never that its own result is: a script returns what it chooses, not each call's result.
+ * only the harness's own words. A tool call of the cut-off turn is named by its name, its id and its status, and never by
+ * its input, output or error text: those can hold what a file or a web page said, and the system prompt would give that
+ * the harness's authority. Nor do they go in the user's turn, which would give it the user's.
+ * `shown`: the tool uses whose result the transcript holds. The conversation says how those ended, so they are only
+ * counted: every request until the turn ends carries this note, and a line for each would grow with the turn. They are
+ * told as in the conversation, never as not shown: told so, the model runs one again (a call parked for approval, then
+ * run once on the resume, was). The completed calls made inside one (`<tool_use id>/<key>`: codemode, tools_call) are
+ * counted too, as done inside calls whose output is there, never that their own results are: a script returns what it
+ * chooses, not each call's result. One that failed there keeps its line, as the script may not have said so.
  * `theirs`: the calls of sub-agents (children.ts), left out.
  */
 export function recoverySystemNote(state: SessionState, shown: ReadonlySet<string> = new Set(), theirs: ReadonlySet<string> = new Set()): string | undefined {
@@ -1503,7 +1505,6 @@ export function recoverySystemNote(state: SessionState, shown: ReadonlySet<strin
   const done = (c: (typeof note.calls)[number]) => c.status === 'completed' || c.status === 'failed';
   const own = (c: (typeof note.calls)[number]) => done(c) && shown.has(c.callId);
   const inside = (c: (typeof note.calls)[number]) => done(c) && !own(c) && c.callId.includes('/') && shown.has(c.callId.split('/')[0]!);
-  const carried = (c: (typeof note.calls)[number]) => own(c) || inside(c);
   const lines = [
     'The harness, not the user, adds this about the turn before this one:',
     '[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log.',
@@ -1511,28 +1512,24 @@ export function recoverySystemNote(state: SessionState, shown: ReadonlySet<strin
   ];
   if (note.calls.length === 0) lines.push('No tool call had started in that turn.');
   else {
-    lines.push('What the log records about the tool calls since that turn began (none was run again):');
-    for (const c of note.calls) lines.push(`- ${c.name}, call ${c.callId}: ${own(c) ? RECOVERY_SHOWN[c.status as 'completed' | 'failed'] : inside(c) ? RECOVERY_INSIDE[c.status as 'completed' | 'failed'](c.callId.split('/')[0]!) : RECOVERY_STATUS[c.status]}`);
-    const unshown = note.calls.filter((c) => !carried(c)).length;
-    if (unshown === note.calls.length) lines.push('', 'The output of those calls is not shown here. Check the actual state before relying on it.');
-    else if (unshown > 0) lines.push('', 'The output of the other calls is not shown here. Check the actual state before relying on it.');
+    const kept = note.calls.filter(own).length;
+    const nested = note.calls.filter((c) => inside(c) && c.status === 'completed').length;
+    const listed = note.calls.filter((c) => !own(c) && !(inside(c) && c.status === 'completed'));
+    if (kept) lines.push(`${counted(kept)} of that turn ended with a result or an error that is in the conversation above: use it, do not run a completed call again.`);
+    if (nested) lines.push(`${counted(nested)} completed inside a call whose output is in the conversation above (it may not include each one's result). What was done there is done: do not run it again.`);
+    if (listed.length) {
+      if (kept || nested) lines.push('');
+      lines.push(`What the log records about ${kept || nested ? 'the other tool calls' : 'the tool calls'} since that turn began (none was run again):`);
+      for (const c of listed) lines.push(`- ${c.name}, call ${c.callId}: ${inside(c) ? `failed inside call ${c.callId.split('/')[0]!}, whose output is in the conversation above.` : RECOVERY_STATUS[c.status]}`);
+      if (listed.some((c) => !inside(c))) lines.push('', `The output of ${listed.some(inside) ? 'the other calls listed' : 'those calls'} is not shown here. Check the actual state before relying on it.`);
+    }
   }
   lines.push('', 'Check the actual state before repeating anything that may have taken effect, then carry on with the task.');
   return lines.join('\n');
 }
 
-/** What the note says of a call whose outcome the conversation holds: where it is, so the model reads it there. */
-const RECOVERY_SHOWN = {
-  completed: 'completed. Its result is in the conversation above: use it, do not run the call again.',
-  failed: 'failed. Its error is in the conversation above.',
-} as const;
-
-/** What the note says of a call made inside a call whose output the conversation holds: the outer call's output is there,
- *  which shows what its script chose to return, not necessarily this call's result. */
-const RECOVERY_INSIDE = {
-  completed: (outer: string) => `completed inside call ${outer}, whose output is in the conversation above (it may not include this call's result). Its effect is done: do not run it again.`,
-  failed: (outer: string) => `failed inside call ${outer}, whose output is in the conversation above.`,
-} as const;
+/** A count of calls, as a sentence of the note begins. */
+const counted = (n: number): string => (n === 1 ? '1 tool call' : `${n} tool calls`);
 
 /** What the note says of a call in each status the log can give it (the shared note's words, harness-process 010). */
 const RECOVERY_STATUS: Record<NonNullable<ReturnType<typeof recoveryNote>>['calls'][number]['status'], string> = {
