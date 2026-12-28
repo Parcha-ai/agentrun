@@ -34,7 +34,7 @@ import type { HeldStateSeed } from "./state-seed.js";
 import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
 import { codexPolicy, withWebSearches } from "./host/policy.js";
 import { toolImageProblems } from "./tool-images.js";
-import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAttachHub, DRIVE_DOWN, RUNNER_ID } from "./attach.js";
+import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAttachHub, DRIVE_DOWN, RUNNER_ID, TURN_STOPPED } from "./attach.js";
 import { answerStoppedCalls, CHILD_STREAM, type ChildRecord } from "./children.js";
 
 /** A name app-server accepts for a dynamic tool. */
@@ -345,7 +345,10 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       // web_search setting allows it, read before each request (a deny or ask set mid-run drops it from the next one).
       const searchAllowed = options.webSearch && io.permission ? async () => (await io.permission!("web_search")) === "allow" : undefined;
       // The session's attach point: its clients outlive each drive (attach.ts). `wake` starts a drive with no turn for them.
-      const hub = options.attach ? new CodexAttachHub({ ...options.attach, host: io.signal, wake: () => wake(), used: (id) => drive.state().submissions.some((s) => s.id === id), children: () => journalRecords<ChildRecord>(drive.state(), CHILD_STREAM).map((r) => r.data.threadId), ...(options.log ? { log: options.log } : {}) }) : undefined;
+      const hub = options.attach ? new CodexAttachHub({ ...options.attach, host: io.signal, wake: () => wake(), stopping: () => void (stopped = true), used: (id) => drive.state().submissions.some((s) => s.id === id), children: () => journalRecords<ChildRecord>(drive.state(), CHILD_STREAM).map((r) => r.data.threadId), ...(options.log ? { log: options.log } : {}) }) : undefined;
+      /** A client's stop, until a turn is on its way again: an open turn is then left to the host, and no drive starts for a
+       *  client. A turn the host itself cut, or one a lost runner left, is not this: its host recovers it in a moment. */
+      let stopped = false;
       /** Each told once a session turn's end is in the log: a drive that holds for clients runs on past it. */
       const turnEnded = new Set<() => void>();
       /** The host's own steers (`origin.kind` server): each waits for the model's answer in flight to end (harness.ts `waits`).
@@ -461,6 +464,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
 
       const run = (drives = driveTurn) => {
         const before = turnsIn(drive).length;
+        // Halted before it runs (a stop as it was being recovered): still stopped.
+        stopped &&= drive.signal.aborted;
         return session.start(async (finish) => {
           let next: "idle" | "open_turn" = "idle";
           let outcome: { status: TurnStatus; error?: string } | undefined;
@@ -608,6 +613,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             // Waking has stopped: the request that asked is refused rather than left waiting. After it starts waiting
             // (it asks before it waits).
             if (wakeFailures >= 3 && driving === undefined) setTimeout(() => hub?.refuseWaiting(DRIVE_DOWN), 0);
+            // A stopped turn left open wakes no drive (it could run what was just stopped). Checked again as it refuses:
+            // the next message may have come meanwhile.
+            else setTimeout(() => void (stopped && session.phase === "open_turn" && driving === undefined && hub?.refuseRequests(TURN_STOPPED)), 0);
             return;
           }
           await ready();
@@ -665,6 +673,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       return {
         get state() { return session.state; },
         send(text, sent) {
+          // The next message is on its way: a client's request waits for its turn's drive.
+          stopped = false;
           // One at a time (two clients' turns at once): each send's turn has begun before the next waits for it to end, so
           // each turn is tracked on its own.
           const admitted = admitting.then(async () => {
@@ -719,6 +729,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
           // Another stop, while the drive opens again, stops this turn too.
           const stops = session.haltEpoch;
+          stopped = false;
           await ready();
           if (session.haltEpoch !== stops) drive.halt?.(new SessionHalt(session.phase === "closed" ? "closed" : "interrupted"));
           void run();
