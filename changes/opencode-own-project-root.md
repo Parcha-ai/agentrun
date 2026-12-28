@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: fix
----
-An OpenCode run no longer loads config or plugins from any folder above its working directory. The pinned OpenCode read `.opencode/` and `opencode.json` from every folder up to its project root, `/` when there is no git repository, and imported the plugins they named into its own process, whatever its project-config switch said. Each drive now runs OpenCode in a fresh folder of its own, with an unpredictable name and mode 0700, in the session's folder, holding only an empty git repository, so OpenCode's project is that folder and its walks stop there. The folder is removed when the drive ends. The model is still told the run's working directory. A drive refuses to start when any folder above its own, up to `/`, holds `.opencode`, `opencode.json` or `opencode.jsonc` (in any case, a link included), and names that folder. It also refuses when git does not take the folder as its repository's top, and stops before the first prompt unless OpenCode says the folder is its project. An OpenCode run now needs git on `PATH`.
