@@ -139,7 +139,11 @@ test("a session with a 10,000-character tool result that summarises: the summary
     read: {
       name: "read",
       replaySafe: true,
-      run: async () => ((reads += 1) === 1 ? "A".repeat(10_000) : tokens(25_000)),
+      run: async () => {
+        reads += 1;
+        if (reads === 1) return "A".repeat(10_000);
+        return reads <= 3 ? tokens(25_000) : "ok";
+      },
     },
   });
   const { row, requests } = await runSession(t, {
@@ -215,7 +219,11 @@ test("a session with a second tier: its summary holds the summary-copy note too,
     read: {
       name: "read",
       replaySafe: true,
-      run: async () => ((reads += 1) === 1 ? "B".repeat(10_000) : tokens(25_000)),
+      run: async () => {
+        reads += 1;
+        if (reads === 1) return "B".repeat(10_000);
+        return reads <= 3 ? tokens(25_000) : "ok";
+      },
     },
   });
   const nativeTools = [
