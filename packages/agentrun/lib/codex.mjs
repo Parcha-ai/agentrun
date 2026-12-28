@@ -411,15 +411,24 @@ const unsaid = (refused) => refused.status >= 500 || refused.status === 408 || r
 export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS }) {
   return async (content, { at }, key, left) => {
     const late = new AbortController();
-    left?.addEventListener("abort", () => setTimeout(() => late.abort(), POST_LEFT_MS).unref(), { once: true });
+    let timer;
+    const onLeave = () => {
+      timer = setTimeout(() => late.abort(), POST_LEFT_MS).unref();
+    };
     const send = () => call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(at ? { question_asked_at: at } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.any([late.signal, AbortSignal.timeout(POST_MS)]) }).catch(() => ({}));
-    for (let n = 1; ; n++) {
-      const { answer, refused } = await send();
-      if (answer) return undefined;
-      // Turned away for its rate after a try with no answer: that says nothing of the first.
-      if (refused && !unsaid(refused) && !(refused.status === 429 && n > 1)) return { words: `Not sent: ${printable(refused.message).slice(0, 300)}` };
-      if (n < POSTS) await sleep(againMs, undefined, { signal: left }).catch(() => {});
-      if (n === POSTS || left?.aborted) return { words: UNSURE, unsure: true };
+    left?.addEventListener("abort", onLeave, { once: true });
+    try {
+      for (let n = 1; ; n++) {
+        const { answer, refused } = await send();
+        if (answer) return undefined;
+        // Turned away for its rate after a try with no answer: that says nothing of the first.
+        if (refused && !unsaid(refused) && !(refused.status === 429 && n > 1)) return { words: `Not sent: ${printable(refused.message).slice(0, 300)}` };
+        if (n < POSTS) await sleep(againMs, undefined, { signal: left }).catch(() => {});
+        if (n === POSTS || left?.aborted) return { words: UNSURE, unsure: true };
+      }
+    } finally {
+      left?.removeEventListener("abort", onLeave);
+      clearTimeout(timer);
     }
   };
 }

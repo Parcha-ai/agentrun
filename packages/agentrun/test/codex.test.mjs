@@ -7,15 +7,61 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { once } from "node:events";
+import { getEventListeners, once } from "node:events";
 import { constants as osConstants } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { stranger } from "../../serve/test/fixtures/stranger.mjs";
 import { cli, longCache, scratch as scratchOf } from "./support.mjs";
-import { startingSignals } from "../lib/codex.mjs";
+import { messagePost, startingSignals } from "../lib/codex.mjs";
 import { CLI_USER_AGENT } from "../lib/own.mjs";
+
+function postWith(request) {
+  return messagePost({ cli: { clientOf: () => ({}), request }, target: {}, io: {}, runId: "run-7", againMs: 1 });
+}
+
+for (const outcome of ["answered", "refused", "unsure"]) {
+  test(`successive ${outcome} messages leave no abort listeners on the terminal signal`, async () => {
+    const { signal } = new AbortController();
+    let tries = 0;
+    const post = postWith(async (client) => {
+      tries++;
+      if (outcome === "answered") return { bytes: Buffer.from("{}") };
+      if (outcome === "refused") return { code: client.refused({ status: 409, headers: new Headers() }, Buffer.from("{}")) };
+      throw new Error("lost");
+    });
+    for (let i = 0; i < 10; i++) {
+      const result = await post("red", {}, `key-${i}`, signal);
+      if (outcome === "answered") assert.equal(result, undefined);
+      if (outcome === "refused") assert.equal(result.words, "Not sent: HTTP 409");
+      if (outcome === "unsure") assert.equal(result.unsure, true);
+    }
+    assert.equal(tries, outcome === "unsure" ? 30 : 10);
+    assert.equal(getEventListeners(signal, "abort").length, 0);
+  });
+}
+
+test("leaving Codex gives the current message three more seconds and no retry", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const left = new AbortController();
+  let tries = 0;
+  let pending;
+  const post = postWith(async (client, { signal }) => {
+    tries++;
+    pending = signal;
+    await once(signal, "abort");
+    throw new Error("aborted");
+  });
+  const sending = post("red", {}, "key", left.signal);
+  left.abort();
+  t.mock.timers.tick(2_999);
+  assert.equal(pending.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(pending.aborted, true);
+  assert.equal((await sending).unsure, true);
+  assert.equal(tries, 1);
+});
 
 /** A scratch HOME whose Codex config and cache are its own: none of this machine's (CODEX_HOME, XDG_CACHE_HOME). */
 function scratch(name, codexConfig) {
