@@ -42,7 +42,7 @@ interface RunReadDeps {
   exportBundle(id: string, origin: string, restore: string[]): Promise<{ body: string }>;
   scopedRollouts(url: URL): Promise<Record<string, unknown>>;
   rolloutsOf(id: string, url: URL): Promise<Record<string, unknown>>;
-  traceOf(id: string): Promise<RunTrace>;
+  traceOf(id: string, from?: ReadSources, unread?: () => void): Promise<RunTrace>;
   readonly log: ((line: string) => void) | undefined;
   /** A run's cut (run-cut.ts runCutValues), which its wake's reason is cut by. */
   runCut(runId: string): Promise<RunCut>;
@@ -251,11 +251,20 @@ export function runReadRoutes({
     return send(res, 200, await rolloutsOf(id, url));
   }
 
-  async function getRunTrace(res: ServerResponse, id: string) {
-    await needRun(id);
+  async function getRunTrace(res: ServerResponse, id: string, ended: boolean) {
     // The run's spans over its served Timeline rows and its journal (run-trace.ts): cut by the run's one cut, as its
     // Timeline is; a run withheld is refused (403), as its graph is.
-    return send(res, 200, await traceOf(id));
+    // Routing already checked workspace and purge, at every request, a kept trace's too.
+    if (!ended) {
+      await needRun(id);
+      return send(res, 200, await traceOf(id));
+    }
+    return sendJson(res, 200, await keptAnswers.read(id, "trace", async (from) => {
+      await needRun(id);
+      let whole = true;
+      const trace = await traceOf(id, from, () => void (whole = false));
+      return { body: trace, final: whole };
+    }));
   }
 
   return { runRead, getRun, getRunGraph, getRunUsage, getRunExport, listRollouts, listRunRollouts, getRunTrace };
