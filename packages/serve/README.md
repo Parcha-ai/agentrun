@@ -5509,10 +5509,11 @@ check, the merge or the close of a pull request. A wake is 60 s away or more. On
 the run names it, or until the run or a person removes it. A run has at most 10 wakes at once, since those due together
 are one message of 20,000 characters at most.
 
-**Questions.** With a wake set, `ask_person` doesn't hold the run. It answers at once, the agent writes its question as the
-last words of the turn, and the run sleeps. A person's message is the answer. The run doesn't read `input_required`
-meanwhile, and no `run.needs_input` is sent. With no wake set the run waits on its question, and so it does when the model
-asks and sets its first wake in one answer. Approvals, budgets and hand-overs hold a run with or without a wake.
+**Questions.** With a wake set, `ask_person` doesn't hold the run. It answers at once, the agent puts its question once
+where the person reads (the thread or mail it writes to them in, else the last words of its turn), and the run sleeps. A
+person's message is the answer. The run doesn't read `input_required` meanwhile, and no `run.needs_input` is sent. With
+no wake set the run waits on its question, and so it does when the model asks and sets its first wake in one answer.
+Approvals, budgets and hand-overs hold a run with or without a wake.
 
 **What ends a wake.** Stopping, cancelling, archiving or deleting the run. After a person removes one, the run sets none
 like it until a person writes to it again.
