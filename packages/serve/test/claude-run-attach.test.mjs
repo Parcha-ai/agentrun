@@ -79,12 +79,12 @@ test("out: a message the redactor leaves no longer JSON, or too large, goes in i
   assert.equal(claudeFrameOut({ ack: "a b" }, redact, WITHHELD_ANSWER), undefined);
 });
 
-/** A Claude client whose frames are cut by `ahead`: what it was sent, and the hub's side of it. */
-function screened(redact, ahead) {
+/** A Claude client whose frames are cut by `ahead`: what it was sent, and the hub's side of it. `held`: the values `redact` cuts. */
+function screened(redact, ahead, held) {
   const sent = [];
   const dropped = { count: 0 };
   let hub;
-  const client = claudeClient({ session: { attach: (one) => ((hub = one), { receive() {}, close() {} }) }, door: {}, redact, ahead, sendMax: 200_000, over: () => (dropped.count += 1), askedMax: 4, withheld: WITHHELD_ANSWER, send: (text) => (sent.push(text), true), used() {} });
+  const client = claudeClient({ session: { attach: (one) => ((hub = one), { receive() {}, close() {} }) }, door: {}, redact, ahead, ...(held ? { held: () => held } : {}), sendMax: 200_000, over: () => (dropped.count += 1), askedMax: 4, withheld: WITHHELD_ANSWER, send: (text) => (sent.push(text), true), used() {} });
   return { sent, hub, client, dropped };
 }
 const line = (text) => ({ type: "assistant", uuid: randomUUID(), message: { role: "assistant", content: [{ type: "text", text }] } });
@@ -128,6 +128,51 @@ test("out: a frame whose cut fails is withheld, never sent uncut, and its ack is
   assert.deepEqual([asked, sent.length, dropped.count], [3, 3, 0]);
 });
 
+test("out: an answer's text goes ahead of it as it is written, without a held value or any part of one; its end is held back, and never sent once the turn is over", () => {
+  const value = secret();
+  const redact = secretRedactor([value]);
+  const { sent, hub } = screened(redact, undefined, [value]);
+  const words = "some words of an answer ".repeat(60);
+  const text = `${words}${value} ${words}the last words`;
+  for (let at = 0; at < text.length; at += 7) hub.send({ live: { id: "m-1", at: 0, text: text.slice(at, at + 7), more: value } });
+  const pieces = sent.map((one) => JSON.parse(one));
+  for (const one of pieces) assert.deepEqual([Object.keys(one), Object.keys(one.live), one.live.id, one.live.at], [["live"], ["id", "at", "text"], "m-1", 0]);
+  const shown = pieces.map((one) => one.live.text).join("");
+  assert.ok(redact(text).startsWith(shown) && shown.length > words.length * 1.8, `${shown.length} of ${text.length}`);
+  assert.ok(shown.includes("[redacted]") && !shown.includes(value.slice(0, 8)));
+  assert.ok(!shown.includes("last"), "its end waits for the whole message");
+  // The turn is stopped or refused: nothing of the rest comes, then or with the next answer.
+  hub.send({ message: { type: "result", subtype: "error_during_execution", uuid: "u-1" } });
+  hub.send({ live: { id: "m-2", at: 0, text: "a new answer " } });
+  assert.deepEqual(sent.slice(pieces.length).map((one) => JSON.parse(one).message?.type), ["result"]);
+});
+
+test("out: each block of an answer is a text of its own; a piece in another form is dropped, and with no word of the held values there are no pieces", () => {
+  const words = "some words of an answer ".repeat(20);
+  const { sent, hub } = screened(redact, undefined, ["hold-me"]);
+  hub.send({ live: { id: "m-1", at: 0, text: `${words}hold-` } });
+  hub.send({ live: { id: "m-1", at: 2, text: `me ${words}` } });
+  assert.deepEqual(sent.map((one) => JSON.parse(one).live).map(({ at, text }) => [at, words.startsWith(text) || `me ${words}`.startsWith(text)]), [[0, true], [2, true]]);
+  sent.length = 0;
+  for (const live of [null, words, { id: "m 1", at: 0, text: words }, { id: 1, at: 0, text: words }, { id: "m-3", at: "0", text: words }, { id: "m-3", at: 0.5, text: words }, { id: "m-3", at: 0, text: [words] }]) hub.send({ live });
+  assert.deepEqual(sent, []);
+  const plain = screened(redact);
+  plain.hub.send({ live: { id: "m-1", at: 0, text: words } });
+  assert.deepEqual(plain.sent, []);
+});
+
+test("out: a piece that comes while a long frame before it is cut waits its turn", async () => {
+  let cut;
+  const { sent, hub } = screened(redact, (make) => new Promise((resolve) => (cut = () => resolve(make(redact)))), ["hold-me"]);
+  hub.send({ message: line("x ".repeat(20_000)) });
+  hub.send({ live: { id: "m-1", at: 0, text: "some words of an answer ".repeat(20) } });
+  await until(() => cut, "the long one's cut");
+  assert.equal(sent.length, 0);
+  cut();
+  await until(() => sent.length === 2, "both");
+  assert.deepEqual(sent.map((one) => Object.keys(JSON.parse(one))), [["message"], ["live"]]);
+});
+
 test("out: a client with more waiting than one may leave unread is dropped", async () => {
   const { hub, dropped } = screened((text) => text, () => new Promise(() => {}));
   for (let at = 0; at < 4; at += 1) hub.send({ message: line("x".repeat(60_000)) });
@@ -158,7 +203,7 @@ test("in: a client's {event, ack} alone, its event a turn with an ack or a contr
 
 // The front, with Claude's screen, on the hub as the harness makes it.
 
-async function claudeFront(t, { submit = async () => {}, interrupt = async () => {}, history = [], liveness, graceMs } = {}) {
+async function claudeFront(t, { submit = async () => {}, interrupt = async () => {}, history = [], liveness, graceMs, held } = {}) {
   const hub = new ClaudeAttachHub({ history: async () => ({ lines: history, submissionOf: () => undefined }), open: () => false, used: () => false });
   const turns = [];
   let stops = 0;
@@ -167,6 +212,7 @@ async function claudeFront(t, { submit = async () => {}, interrupt = async () =>
     door: { submit: async (text, id, caller) => (turns.push({ text, id, caller }), submit(text, id, caller)), interrupt: async () => (stops += 1, await interrupt()) },
     listen: { bind: "127.0.0.1" },
     redact,
+    ...(held ? { held: () => held } : {}),
     screen: "claude",
     ...(liveness ? { liveness } : {}),
     ...(graceMs !== undefined ? { graceMs } : {}),
@@ -225,6 +271,22 @@ test("a Claude client's turn goes through the run's door as the person its attac
   client.send({ event: { type: "control_response", response: {} }, ack: "a2" });
   await until(() => client.got.some((f) => f.ack === "a2"), "refused under its ack");
   assert.match(client.got.find((f) => f.ack === "a2").error.message, /^agentrun: a terminal can send this run its messages and a stop/);
+});
+
+test("an answer reaches a Claude client of the run's front as it is written, redacted, and then whole", async (t) => {
+  const { hub, front } = await claudeFront(t, { held: ["hold-me"] });
+  const { got } = await dialClaude(t, front);
+  const text = `the key is hold-me ${"some words of an answer ".repeat(20)}`;
+  const event = (event) => hub.message({ type: "stream_event", uuid: randomUUID(), session_id: "s", parent_tool_use_id: null, event });
+  event({ type: "message_start", message: { id: "m-1" } });
+  for (const word of text.split(/(?<= )/)) event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: word } });
+  hub.message({ type: "assistant", uuid: "u-1", session_id: "s", parent_tool_use_id: null, message: { id: "m-1", role: "assistant", content: [{ type: "text", text }] } });
+  await until(() => got.some((frame) => frame.message?.uuid === "u-1"), "the whole answer");
+  const at = got.findIndex((frame) => frame.live);
+  assert.ok(at > 0 && at < got.findIndex((frame) => frame.message?.uuid === "u-1"), "pieces first");
+  const shown = got.flatMap((frame) => frame.live?.text ?? []).join("");
+  assert.ok(shown.startsWith("the key is [redacted] some words") && redact(text).startsWith(shown), shown);
+  assert.equal(got.find((frame) => frame.message?.uuid === "u-1").message.message.content[0].text, redact(text));
 });
 
 test("a Claude client has at most ATTACH_ASKED_MAX turns unanswered: the next is refused; an id still waiting, sent again, is dropped, never a second turn nor a second answer; one answered frees its place", async (t) => {

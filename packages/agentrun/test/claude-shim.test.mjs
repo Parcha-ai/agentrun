@@ -296,6 +296,74 @@ test("the stream: from_sequence_num or Last-Event-ID, then live messages as they
   back.destroy();
 });
 
+test("an answer still being written reaches the TUI in the model's own events, closed once the whole message is there, the turn ends or the line is back", async (t) => {
+  const { call, events, hub } = await shimOf(t);
+  const { res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=6`, undefined, { stream: true });
+  t.after(() => res.destroy());
+  let text = "";
+  res.on("data", (chunk) => (text += chunk));
+  const live = (id, at, words) => hub.send({ live: { id, at, text: words } });
+  const says = (id, uuid, extra) => hub.send({ message: { type: "assistant", uuid, message: { id, role: "assistant", content: [{ type: "text", text: "whole" }] }, ...extra } });
+  // Each event in short: a piece's words, another event's type and block, a message's uuid.
+  const seen = () => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload).filter((one) => ["stream_event", "assistant", "result"].includes(one?.type))
+    .map(({ type, event, uuid }) => (type !== "stream_event" ? uuid ?? type : event.delta?.text ?? [event.type, event.message?.id ?? event.index].filter((each) => each !== undefined).join(" ")));
+  const next = async (count) => { await until(() => seen().length >= from + count); const got = seen().slice(from); from += got.length; return got; };
+  let from = seen().length;
+  await until(() => text.includes('"subtype":"init"'));
+  from = seen().length;
+  live("m-1", 1, "one ");
+  live("m-1", 1, "two");
+  says("m-sub", "u-sub", { parent_tool_use_id: "toolu_1" });
+  live("m-1", 3, " three");
+  says("m-1", "u-1");
+  assert.deepEqual(await next(13), ["message_start m-1", "content_block_start 1", "one ", "two", "u-sub", "content_block_stop 1", "message_stop", "message_start m-1", "content_block_start 3", " three", "u-1", "content_block_stop 3", "message_stop"]);
+  live("m-2", 0, "cut by a stop");
+  hub.send({ message: { type: "result", subtype: "error_during_execution", uuid: "u-2" } });
+  assert.deepEqual(await next(6), ["message_start m-2", "content_block_start 0", "cut by a stop", "content_block_stop 0", "message_stop", "u-2"], "the result last: the TUI's spinner turns on any event after it");
+  live("m-3", 0, "cut with the line");
+  hub.drop(1006);
+  await until(() => hub.sockets.length === 2);
+  assert.deepEqual((await next(5)).slice(0, 5), ["message_start m-3", "content_block_start 0", "cut with the line", "content_block_stop 0", "message_stop"]);
+  for (const bad of [null, "words", { id: 1, at: 0, text: "x" }, { id: "m-4", at: "0", text: "x" }, { id: "m-4", at: 0, text: 5 }]) hub.send({ live: bad });
+  says("m-4", "u-4");
+  assert.ok((await next(1)).every((one) => !one.startsWith("message_start") && one !== "x"));
+  const page = (await events("limit=500&sort_order=asc")).data.map((event) => event.event_type);
+  assert.ok(page.includes("assistant") && !page.includes("stream_event"), "a page of the session has whole messages alone");
+});
+
+test("Esc in the middle of an answer: what was drawn of it stays, said to be interrupted; an answer that ends all the same is drawn once, whole", async (t) => {
+  const { call, post, hub } = await shimOf(t);
+  const { res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=6`, undefined, { stream: true });
+  t.after(() => res.destroy());
+  let text = "";
+  res.on("data", (chunk) => (text += chunk));
+  // What stands on the screen of the answers `id`, in order: a message's words, or a result.
+  const drawn = (id) => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload)
+    .filter((one) => one?.type === "result" || one?.type === "user" || (one?.type === "assistant" && one.message.id === id)).map((one) => (one.type === "result" ? one.uuid : `${one.type}: ${one.message.content[0].text}`));
+  const esc = { type: "control_request", request: { subtype: "interrupt" } };
+  const ended = (uuid) => hub.send({ message: { type: "result", subtype: "error_during_execution", uuid } });
+  const pieces = async (id, ...all) => { for (const piece of all) hub.send({ live: { id, at: 0, text: piece } }); await until(() => text.includes(JSON.stringify(all.at(-1)))); };
+  await pieces("m-1", "Read the first file. ", "Then the ");
+  await post({ ...esc, request_id: "esc-1" });
+  ended("u-1");
+  await until(() => text.includes('"u-1"'));
+  assert.deepEqual(drawn("m-1").slice(-3), ["assistant: Read the first file. Then the ", "user: [Request interrupted by user]", "u-1"]);
+  // Stopped elsewhere: nobody here asked for it, and the program clears the piece itself.
+  await pieces("m-2", "Stopped from outside. ");
+  ended("u-2");
+  await until(() => text.includes('"u-2"'));
+  assert.deepEqual(drawn("m-2").slice(-1), ["u-2"]);
+  assert.equal(drawn("m-2").some((one) => one.startsWith("assistant")), false);
+  // Whole before the stop reached it.
+  await pieces("m-3", "Nearly ");
+  await post({ ...esc, request_id: "esc-3" });
+  hub.send({ message: { type: "assistant", uuid: "u-whole", message: { id: "m-3", role: "assistant", content: [{ type: "text", text: "Nearly done." }] } } });
+  ended("u-3");
+  await until(() => text.includes('"u-3"'));
+  assert.deepEqual(drawn("m-3").slice(-2), ["assistant: Nearly done.", "u-3"]);
+  assert.equal(drawn("m-3").filter((one) => one.startsWith("assistant")).length, 1);
+});
+
 test("the TUI's header: the box's folder in a system/init of the shim's own on its first stream, once the TUI has had time to take the folder a plain name, then the run's model; a run with no reply yet names its model at the first", async (t) => {
   const inits = (text) => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload).filter((payload) => payload?.type === "system" && payload.subtype === "init");
   const streamOf = async (call) => {

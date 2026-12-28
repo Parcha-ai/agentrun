@@ -71,6 +71,29 @@ export function valueLeft(text: string, values: readonly string[], cuts?: readon
   return holds(text, needles, { cuts: cuts ?? cutSpans(text, needles, SECRET_SHAPES) });
 }
 
+/** Each set's needles, each cut to its first MIN_SECRET characters (beginsHeld). */
+const BEGINNINGS = new WeakMap<Needles, Needles>();
+
+/** Whether the beginning of one of `values`, its first MIN_SECRET characters, stands in `text` in a form the matcher
+ *  finds: a value a text is still being written with may have begun in it. */
+export function beginsHeld(text: string, values: readonly string[]): boolean {
+  const needles = derivedOf(values);
+  let begun = BEGINNINGS.get(needles);
+  if (!begun) {
+    const heads = (list: readonly string[] = []) => [...new Set(list.map((needle) => needle.slice(0, MIN_SECRET)))];
+    BEGINNINGS.set(needles, (begun = { forms: heads(needles.forms), hexes: heads(needles.hexes), folds: heads(needles.folds), plain: heads(needles.plain), joined: heads(needles.joined) }));
+  }
+  return holds(text, begun);
+}
+
+/** The first characters of `value` that hold MIN_SECRET of those the matcher reads (redact/match.ts squeeze: no blank,
+ *  no mark), so beginsHeld finds any text that has them; the whole value where it holds no more. */
+export function beginningOf(value: string): string {
+  let end = MIN_SECRET;
+  while (end < value.length && squeeze(value.slice(0, end)).length < MIN_SECRET) end *= 2;
+  return value.slice(0, end);
+}
+
 /** Whether any of `values` holds a hex identifier the matcher finds folded (its separators "-", "_", ":" and "."
  *  dropped, however many stand in a row): a reader that counts what the views keep of a text counts each separator as
  *  nothing then (key-refusal.ts peek). */

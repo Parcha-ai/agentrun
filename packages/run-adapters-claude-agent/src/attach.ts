@@ -6,8 +6,9 @@
 // - On joining, a client is sent the conversation so far, read from the journal's transcript (the session's record of
 //   what the CLI wrote), as the Agent SDK's messages. No drive needs to run for that.
 // - Then each message a drive's CLI emits goes to every client: each turn's user message (whoever sent it), the model's
-//   blocks, tool results, and each turn's result. Never a stream event (a TUI draws a block only once it ends, as it
-//   does with a local loop) and never a system message (it names the runner's folders and config).
+//   blocks, tool results, and each turn's result. Never a system message (it names the runner's folders and config).
+// - The text of an answer still being written goes ahead of it in pieces (`live`), to the clients that were there when
+//   it began, so a TUI draws it as it comes, as it does with a local loop. The whole message follows in their place.
 // - A client's `user` event is the run's next message, through the host's door (the console's own way in), under the
 //   client's id. Its `interrupt` is the host's stop of the run's turn. Its `stop_task` is the host's stop of one
 //   background command, where the door has one. `get_context_usage` and `list_models` are answered
@@ -292,6 +293,9 @@ export class ClaudeAttachHub implements AttachTap {
   /** Where the drive's turn stands for clients: none yet, one running whose result they have not been sent, or its result
    *  sent (after which, for its clients, no turn runs, though the drive may still be winding one down). */
   private last: 'none' | 'turn' | 'result' = 'none';
+  /** The answer the model is writing now, and the clients that were here when it began: one that joins in its middle is
+   *  sent it whole once it ends. */
+  private writing: { readonly id: string; readonly clients: readonly AttachClient[] } | undefined;
   /** The session id of the last message sent live. */
   private sessionId: unknown;
   /** The ids its clients know each message sent to the CLI by, under the uuid it was sent with, until the CLI takes it. */
@@ -320,6 +324,7 @@ export class ClaudeAttachHub implements AttachTap {
       if (message.state === 'started' || message.state === 'cancelled') this.sent.delete(message.command_uuid);
       return;
     }
+    if (message.type === 'stream_event') return this.streamed(message);
     let shown = liveMessage(message, submission);
     if (!shown) return;
     if (shown.type === 'user' && submission !== undefined && !fromRunner(submission)) this.sent.set(message.uuid, [...new Set([shown.uuid, ...carried.filter((id) => UUID.test(id))])]);
@@ -330,6 +335,8 @@ export class ClaudeAttachHub implements AttachTap {
     }
     this.take(shown.uuid);
     this.last = shown.type === 'result' ? 'result' : 'turn';
+    // Of an answer a stop or a refusal cut, nothing more is sent.
+    if (shown.type === 'result') this.writing = undefined;
     this.sessionId = shown.session_id;
     // Prompts a stop left unread are sent again, in one message: it takes their place for a client that joins later, as in
     // the history. The clients here drew them the first time.
@@ -348,6 +355,16 @@ export class ClaudeAttachHub implements AttachTap {
     if (drawn) return;
     for (const kept of this.joining.values()) kept.push({ message: shown });
     for (const client of this.live) this.deliver(client, { message: shown });
+  }
+
+  /** One event of the main thread's answer as the model writes it: its text goes on as a piece. No thinking and no call's
+   *  input: a client is sent those whole. */
+  private streamed(message: Frame): void {
+    if (message.parent_tool_use_id !== undefined && message.parent_tool_use_id !== null) return;
+    const event = message.event as { type?: unknown; index?: unknown; message?: { id?: unknown }; delta?: { type?: unknown; text?: unknown } } | undefined;
+    if (event?.type === 'message_start') this.writing = typeof event.message?.id === 'string' ? { id: event.message.id, clients: [...this.live] } : undefined;
+    if (!this.writing || event?.type !== 'content_block_delta' || event.delta?.type !== 'text_delta') return;
+    for (const client of this.writing.clients) if (this.live.has(client)) this.deliver(client, { live: { id: this.writing.id, at: event.index, text: event.delta.text } });
   }
 
   /** The run's background commands now: each list replaces the last, for every client and for each that joins later. */
