@@ -53,6 +53,7 @@ type ListParams struct {
 	Path   string `json:"path"`
 	Depth  *int   `json:"depth,omitempty"`
 	Offset int    `json:"offset,omitempty"`
+	After  string `json:"after,omitempty"`
 }
 
 type ListResult struct {
@@ -108,7 +109,9 @@ var errListFull = errors.New("the listing is full")
 
 // List walks the directory at path (following it if it is a symlink) down to depth levels (default 1), in walk order: each
 // directory's entries by name, a directory before what it holds. Symlinks below it are listed, never entered. It skips
-// offset entries, and stops at MaxListEntries or maxListBytes with Truncated set.
+// offset entries, or every entry up to and with after (the path of the last entry read), and stops at MaxListEntries or
+// maxListBytes with Truncated set. A page by after enters no directory that comes before it, so a folder read page by page
+// costs its entries once; one by offset walks all it skips again.
 func List(params ListParams) (ListResult, error) {
 	path, err := cleanPath("path", params.Path)
 	if err != nil {
@@ -123,6 +126,16 @@ func List(params ListParams) (ListResult, error) {
 	}
 	if offset < 0 {
 		return ListResult{}, rpc.Errorf(rpc.KindInvalid, "offset must be 0 or more")
+	}
+	after := ""
+	if params.After != "" {
+		full, err := cleanPath("after", params.After)
+		if err != nil {
+			return ListResult{}, err
+		}
+		if after, err = filepath.Rel(path, full); err != nil || after == "." || after == ".." || strings.HasPrefix(after, "../") {
+			return ListResult{}, rpc.Errorf(rpc.KindInvalid, "after must be a path below %s", path)
+		}
 	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
@@ -148,11 +161,20 @@ func List(params ListParams) (ListResult, error) {
 		if err != nil {
 			return err
 		}
+		read, holds := false, false
+		if after != "" {
+			read, holds = readBefore(rel, after)
+		}
+		if read && d.IsDir() && !holds {
+			return filepath.SkipDir
+		}
 		info, err := d.Info()
 		if err != nil {
 			return nil // Gone since its directory was read.
 		}
-		if skipped < offset {
+		if read {
+			// Listed on a page before this one; what it holds may still be to come.
+		} else if skipped < offset {
 			skipped++
 		} else {
 			entry := entryOf(p, info)
@@ -177,4 +199,19 @@ func List(params ListParams) (ListResult, error) {
 		return ListResult{}, fsError(err)
 	}
 	return result, nil
+}
+
+// readBefore says whether the walk meets rel no later than after, both below the listed directory, and, where it does,
+// whether rel is after or holds it, so entries past after may be under it.
+func readBefore(rel, after string) (read, holds bool) {
+	if rel == after || strings.HasPrefix(after, rel+"/") {
+		return true, true
+	}
+	a, b := strings.Split(rel, "/"), strings.Split(after, "/")
+	for i := 0; i < len(a) && i < len(b); i++ {
+		if a[i] != b[i] {
+			return a[i] < b[i], false
+		}
+	}
+	return false, false // Below after.
 }

@@ -56,11 +56,13 @@ describe("the synced folder's delta against computerd in a user namespace", { sk
 	});
 });
 
-/** A client answering files.list from `pages` (offset to a page) and nothing else. */
-const listing = (pages) => ({
+/** A client answering files.list from `pages` (offset to a page) and nothing else; `by` "offset", as a daemon from before
+ *  `after`, which answers it invalid. */
+const listing = (pages, by) => ({
 	calls: [],
 	async call(method, params) {
 		this.calls.push([method, params.offset]);
+		if (params.after !== undefined && by === "offset") return { ok: false, error: { code: "invalid", message: 'unknown field "after"' } };
 		if (method !== "files.list") return { ok: false, error: { code: "unsupported", message: `${method} is not scripted` } };
 		const page = pages(params.offset ?? 0);
 		return page === undefined ? { ok: false, error: { code: "invalid", message: `no page at ${params.offset}` } } : { ok: true, value: page };
@@ -94,21 +96,32 @@ test("a listing over the caps fails the sync, kind limit, in words; a path no si
 	assert.equal(refused.error.message, `the run's folder holds "a\\\\b", which holds a backslash, so no sink can keep it: rename or remove it`);
 });
 
-test("a truncated listing is paged: the next page asked for at the count read so far, and asked again where a page came short", async () => {
+/** `all` as a daemon pages it, `size` entries a page: after an entry, or by a count, as asked; `old`, one from before
+ *  `after`, which answers it invalid. */
+const paging = (all, size, { old = false } = {}) => ({
+	calls: [],
+	async call(method, { offset, after }) {
+		this.calls.push(after === undefined ? offset : after);
+		if (after !== undefined && old) return { ok: false, error: { code: "invalid", message: 'unknown field "after"' } };
+		const from = after === undefined ? offset : all.findIndex((entry) => entry.path === after) + 1;
+		return { ok: true, value: { entries: all.slice(from, from + size), truncated: from + size < all.length } };
+	},
+	close() {},
+});
+
+test("a truncated listing is paged: each page is asked for after the last entry of the one before; an older daemon's by the count read so far", async () => {
 	const all = Array.from({ length: 10 }, (_, i) => file(`f${i}`));
-	// Pages of 4, then one cut short at 1, then the rest.
-	const cuts = { 0: 4, 4: 1, 5: 5 };
-	const client = listing((offset) => (cuts[offset] === undefined ? { entries: all.slice(offset, offset + 4), truncated: offset + 4 < all.length } : { entries: all.slice(offset, offset + cuts[offset]), truncated: offset + cuts[offset] < all.length }));
-	const sync = new FolderSync(client, fakeSink());
+	const client = paging(all, 4);
+	assert.deepEqual(await new FolderSync(client, fakeSink()).baseline(), { ok: true, value: undefined });
+	assert.deepEqual(client.calls, [0, "/workspace/f3", "/workspace/f7"]);
+	const older = paging(all, 4, { old: true });
+	const sync = new FolderSync(older, fakeSink());
 	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
-	// 0; then 4 and, at the last page's count, 8 at once; 4 came short, so 8 is dropped and 5 asked, with 6 beside it.
-	assert.deepEqual(client.calls, [
-		["files.list", 0],
-		["files.list", 4],
-		["files.list", 8],
-		["files.list", 5],
-		["files.list", 6],
-	]);
+	assert.deepEqual(older.calls, [0, "/workspace/f3", 4, 8]);
+	// Refused once, it is not asked again.
+	older.calls.length = 0;
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual(older.calls, [0, 4, 8]);
 });
 
 /**
@@ -332,6 +345,14 @@ test("a sync of many new directories files each changed file under its tree by i
 	assert.equal(synced.ok, false, "no tree was read");
 	assert.match(synced.error.message, /^3000 of the folder's changes did not land/);
 	assert.ok(tests <= 10 * entries.length, `${tests} path tests for ${entries.length} entries`);
+});
+
+test("a folder at the entry cap syncs", async () => {
+	const all = Array.from({ length: SYNC_MAX_ENTRIES }, (_, i) => file(`f${i}`));
+	const sync = new FolderSync(listing((offset) => ({ entries: all.slice(offset, offset + 50_000), truncated: offset + 50_000 < all.length }), "offset"), fakeSink());
+	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
+	const synced = await sync.sync();
+	assert.equal(synced.ok, true, JSON.stringify(synced.error));
 });
 
 test("a listing past the entry cap fails as its pages come, never held whole", async () => {
