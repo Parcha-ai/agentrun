@@ -10,7 +10,8 @@ category: engineering
 tags: [code-review, github, pull-requests]
 harness: [claude-agent, pi, codex]
 # Sonnet 5.6 on Claude Code, the pair this reviewer was measured on. An Anthropic or an OpenRouter key runs it, and so
-# does a gateway that lists it. Any other model is the owner's pick at install.
+# does a gateway that lists it and serves Claude Code (ANTHROPIC_BASE_URL set to it); behind any other gateway the agent
+# runs on the server's own model, and the install says so. Any other model is the owner's pick at install.
 model:
   tier: balanced
   prefer: anthropic/claude-sonnet-5-6
