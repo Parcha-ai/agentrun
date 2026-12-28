@@ -17,6 +17,8 @@ import type { ApprovalPrice, ToolEffect } from "../tool-gate.js";
 import type { ServerKind } from "../email/names.js";
 import type { EmailMode, HostVerdict, ModelLoginAnswer } from "../learning-judge.js";
 import type { ToolExecutionResult } from "@earendil-works/pi-durable";
+import type { UploadedFile } from "../uploads.js";
+import type { Answered } from "./message-files.js";
 import type { Workspace } from "../workspace/workspace.js";
 import type { Pieces } from "../workspace/pieced.js";
 import type { GithubAppAccessAt } from "./github-app.js";
@@ -100,6 +102,8 @@ export interface HeldComputerAsk {
   readonly onComputerNote?: (words: string) => void;
   /** The claim made the run's own computer, of this kind (ComputerForClaimDeps.onMade): the run's journal records it. */
   readonly onMade?: (kind: string) => Promise<void>;
+  /** The claim's sandbox was found lost (ComputerForClaimDeps.onSandboxLost): its background commands end with it. */
+  readonly onSandboxLost?: () => void;
   /** The run's sandbox starts at the claim, not at its first call (ComputerForClaimDeps.startNow). */
   readonly startNow?: true;
 }
@@ -200,7 +204,7 @@ export interface Held {
   /** A client's turn on the claim's Codex session: the run's next message, as a console's (codex-run-front.ts attachMessage),
    *  from the person the server named at its attach (`caller`, with the server's proof: the runner checks it), whom its
    *  message check names. */
-  codexAttachMessage(text: string, id: string, caller?: AttachCaller): Promise<void>;
+  codexAttachMessage(text: string, id: string, caller?: AttachCaller, again?: boolean): Promise<void>;
   /** A person's `!command` on the claim's Codex session held to a turn's checks before it runs (codex-run-front.ts
    *  attachCheck), as the person the server named at its attach (`caller`, with its proof: the runner checks it): the
    *  text to run and record, cut once. Nothing is written. */
@@ -260,6 +264,10 @@ export interface Held {
    *  claim's seed: `laid` says only whether the process's seed lay laid any (false: none is laid). Its audits, promotion
    *  and replay reads are the runner's. */
   learnedFirst(ask: { readonly laid: boolean }): Promise<LearnedFirst>;
+  /** The files the run's message of row `commandId` names (message-files.ts), and a piece of its file `index`: read by
+   *  the runner off that row, so the process reaches no other upload. */
+  messageFiles(commandId: number): Promise<Answered<readonly UploadedFile[]>>;
+  messageFile(commandId: number, index: number, offset: number): Promise<Answered<Uint8Array>>;
   /** The runner's live address (live-reach.ts runnerLiveOf) with what checks a request for this run's viewers alone
    *  (liveForRun): the claim's own HMAC proof key, or the server's public keys (each SPKI PEM) where the runner has
    *  them, and then no HMAC key. None on a runner on its server's machine. */

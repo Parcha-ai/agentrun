@@ -4,7 +4,9 @@
 //   keep  not now: asked again after retry_after_s, no try and no failure counted; dropped past
 //         WAKE_HOST_KEPT_MS, or a day past its own last time, whatever the host says;
 //   rest  no more tries: the trigger is off, `code` its words;
-//   end   the same, for a run that is over;
+//   rest  with tries_spent true: no more tries of this message. Its firings end and its wakes stay on, but for one whose
+//         time before was spent too, on a run nothing has reached for WAKE_HOST_KEPT_MS: that one is off;
+//   end   as a plain rest, for a run that is over;
 //   unrun it took this firing and its turn is over, never run: the wake is fired again under a new key.
 // A firing is one message for good: the same key always tells of the same wakes, however often its host is asked about it,
 // less one that a person removed or whose own time is over since.
@@ -17,7 +19,7 @@ import { isObject } from "./validate.js";
 export type HostWake =
   | { readonly kind: "keep"; readonly retryMs: number }
   | { readonly kind: "unrun"; readonly retryMs: number }
-  | { readonly kind: "rest" | "end" };
+  | { readonly kind: "rest" | "end" | "spent" };
 
 /** The soonest and the latest a host's "keep" has its wake asked again, whatever it says, and when it names no time. */
 export const WAKE_KEEP_MIN_MS = 10_000;
@@ -30,6 +32,12 @@ export const WAKE_EARLIER_NAMED = 3;
 
 /** A wake its host took and will not deliver, fired again under a new key. */
 export const WAKE_UNDELIVERED = "Its host took it and did not bring it to the run, so it is tried again.";
+/** One whose host has no try left for it, by what becomes of its wake. */
+export const WAKE_SPENT = "It was tried as often as a wake is, and did not reach the run.";
+export const WAKE_SPENT_GOES_ON = `${WAKE_SPENT} The wake stays on.`;
+export const WAKE_SPENT_RESTS = `${WAKE_SPENT} Nothing has reached the run for seven days, so the wake is off.`;
+const SPENT: ReadonlySet<string | null> = new Set([WAKE_SPENT, WAKE_SPENT_GOES_ON, WAKE_SPENT_RESTS]);
+const spent = (f: FiringRow): boolean => f.status === "skipped" && SPENT.has(f.reason);
 export const WAKE_MAYBE_MISSED = "Nobody can say whether the run heard this: the wake may have been missed.";
 export const WAKE_HOST_WAITS = "The host can't wake the run now: it is asked again.";
 export const WAKE_AT_HOST = "Its host is bringing an earlier wake to the run: this one is told after it.";
@@ -50,7 +58,8 @@ export function takenWakeOf(body: unknown): { missed?: true; openMs?: number } {
 /** `body`'s word on a wake, or undefined for a host that says none (one that does not know the field). */
 export function hostWakeOf(body: unknown): HostWake | undefined {
   if (!isObject(body)) return undefined;
-  if (body.wake === "rest" || body.wake === "end") return { kind: body.wake };
+  if (body.wake === "rest") return { kind: body.tries_spent === true ? "spent" : "rest" };
+  if (body.wake === "end") return { kind: "end" };
   if (body.wake === "unrun") return { kind: "unrun", retryMs: retryOf(body, WAKE_KEEP_MIN_MS) };
   return body.wake === "keep" ? { kind: "keep", retryMs: retryOf(body, WAKE_KEEP_MS) } : undefined;
 }
@@ -59,11 +68,19 @@ export function hostWakeOf(body: unknown): HostWake | undefined {
 export const hostKeptUntil = (wake: Wake, nominalAt: number): number => Math.min(lastOf(wake) + WAKE_KEPT_PAST_MS, nominalAt + WAKE_HOST_KEPT_MS);
 
 /** The newest firings of the wakes a message tells of (`histories`, each newest first) that their host took and did not
- *  deliver, since the last it did, oldest first. */
+ *  deliver, since the last it did or had no try left for, oldest first. */
 export function earlierFirings(histories: readonly (readonly FiringRow[])[]): string[] {
   const open = histories.flatMap((firings) => {
-    const since = firings.findIndex((f) => f.state.kind === "delivered");
+    const since = firings.findIndex((f) => f.state.kind === "delivered" || spent(f));
     return (since === -1 ? firings : firings.slice(0, since)).filter((f) => f.status === "skipped" && f.reason === WAKE_UNDELIVERED);
   });
   return open.sort((a, b) => b.at - a.at).slice(0, WAKE_EARLIER_NAMED).map((f) => f.key).reverse();
+}
+
+/** Whether the wake of `firings` (its history, newest first) had no try left at its time before `nominalAt` either: a
+ *  firing its host was handed again under a new key, and a time the server was down for, are no time of their own. */
+export function spentBefore(firings: readonly FiringRow[], nominalAt: number): boolean {
+  const before = firings.filter((f) => f.nominalAt < nominalAt && f.status !== "missed" && f.reason !== WAKE_UNDELIVERED);
+  const last = Math.max(...before.map((f) => f.nominalAt));
+  return before.some((f) => f.nominalAt === last && spent(f));
 }

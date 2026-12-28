@@ -5,14 +5,14 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { BACKOFF_MS, Triggers } from "../dist/triggers.js";
+import { BACKOFF_MS, DUE_KEPT, Triggers } from "../dist/triggers.js";
 import { isMessageRow } from "../dist/timeline/index.js";
-import { RUN_STOPPED, WAKE_REMOVED, WAKE_TURNED_OFF } from "../dist/run-wakes.js";
+import { RUN_STOPPED, WAKE_REASON_MAX, WAKE_REMOVED, WAKE_TURNED_OFF, wakeInput, WAKES_MAX } from "../dist/run-wakes.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
-import { fakeClock, hookServer, made, until } from "./trigger-support.mjs";
+import { armed, fakeClock, hookServer, keyOf, LOOK_MS, made, until } from "./trigger-support.mjs";
 import { killed, processOn } from "./webhook-support.mjs";
 
 const fixture = (name) => new URL(`./fixtures/${name}`, import.meta.url).pathname;
@@ -78,7 +78,8 @@ async function hosted(t, { wakes = true, cap = 1, ...more } = {}) {
      *  without that wait. */
     on: async (ms, n) => {
       await free();
-      await until(() => clock.timer !== null, 10_000, "the timer is armed");
+      // A restart at ms already looked then. Its next timer can be the next periodic look.
+      await armed(clock, ms === clock.now() ? ms + LOOK_MS : ms);
       const end = Date.now() + 300;
       const look = () => {
         clock.to(iso(ms));
@@ -154,6 +155,72 @@ test("the seconds a host names are bounded: none, zero, a negative one, a word a
     now += ms;
   }
   assert.equal(at.hook.got.length, 9);
+});
+
+/** The longest message there can be: a run's ten wakes, each with a note of 1,000 characters and as many due times as a
+ *  trigger keeps, half of them with as much news of a pull request, the last news its merge. */
+const LINK = `https://github.com/acme/widgets/pull/12#${"r".repeat(460)}`;
+const LONG = Array.from({ length: WAKES_MAX }, (_, n) => ({
+  id: `trg_${String(n).padStart(24, "0")}`,
+  source: n % 2 ? "github" : "schedule",
+  // Its closing tags are made harmless in the message, which makes it longer.
+  reason: `Note ${n}: ${"</trigger-payload>".repeat(60)}`.slice(0, WAKE_REASON_MAX),
+  times: Array.from({ length: DUE_KEPT }, (_, i) => T - (DUE_KEPT - i) * MINUTE),
+  news: n % 2 ? [...Array.from({ length: DUE_KEPT - 1 }, (_, i) => `A review: reviewer-${n}-${i} commented: ${LINK}`), `The pull request was merged: https://github.com/acme/widgets/pull/${n}`] : [],
+}));
+/** `text` tells every wake of LONG: its note whole, its id, its newest time and its pull request's end. */
+function tellsAll(text) {
+  assert.ok(text.length <= 18_000, `${text.length} characters`);
+  for (const { id, source, reason, times, news } of LONG) {
+    assert.ok(text.includes(`\n${reason.replaceAll("</trigger-payload", "<\\/trigger-payload")}\n</trigger-payload>`), `the note of ${id}`);
+    const at = (ms) => iso(ms).replace(".000Z", "Z");
+    assert.ok(text.includes(source === "schedule" ? `(Wake ${id}, set for ${times.slice(-3).map(at).join(", ")} and 17 earlier times.)` : `(Wake ${id}, for what happened by ${at(times.at(-1))}.)`), `when ${id} came`);
+    for (const end of news.slice(-1)) assert.ok(text.includes(end), end);
+  }
+  const said = text.split("\n").filter((line) => line.startsWith("A review: ")).length;
+  assert.ok(text.includes(`And ${LONG.flatMap((one) => one.news).length - said - 5} more, too long to list here`), "the news left out is counted");
+}
+/** LONG set on `at`'s run, all of it due. */
+async function setLong(at) {
+  for (const { id, source, reason, times, news } of LONG) {
+    await at.wake(id, { reason, every_s: 60 });
+    const firings = times.map((ms, i) => ({ key: keyOf("wake", id, String(i)), by: source, nominalAt: ms, status: "due", ...(news[i] ? { payload: news[i] } : {}) }));
+    await at.store().triggers.record(id, firings, { patch: { nextAt: T + DAY, ...(source === "github" ? { source: { kind: "github", accept: [], pull_request: { repository: "acme/widgets", number: Number(id.slice(-2)) } } } : {}) } });
+  }
+}
+
+test("the longest wake message there can be is brought by its host as the run takes it: every note and every wake is in it", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await setLong(at);
+  await at.on(T + MINUTE, 1);
+  const [sent] = at.hands();
+  tellsAll(sent.input.content);
+  await atHost(at, sent.trigger_id);
+  const brought = await at.deliver(sent);
+  assert.equal(brought.status, 202, JSON.stringify(brought.body));
+  assert.equal((await at.messages(2)).length, 2);
+  for (const { id } of LONG) assert.deepEqual([(await at.row(id)).disabled, (await at.fired(id)).filter((f) => f.status === "due").length], [null, 0], id);
+});
+
+test("the longest wake message there can be is told by the server itself no longer than by a host", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t, { launchHook: undefined });
+  await setLong(at);
+  await at.on(T + MINUTE);
+  await at.messages(2);
+  // As the store keeps it: the timeline shows a long message in part.
+  tellsAll((await at.store().commands(at.run, 0)).findLast((command) => typeof command.body?.message_id === "string").body.text);
+  for (const { id } of LONG) assert.equal((await at.row(id)).disabled, null, id);
+});
+
+test("a wake message of ordinary length says every time and every piece of news, and one a little too long keeps its news and shortens its times", () => {
+  const times = Array.from({ length: DUE_KEPT }, (_, i) => iso(T + i * MINUTE).replace(".000Z", "Z"));
+  const news = ["A review: ada commented: https://github.com/acme/widgets/pull/12", "The pull request was merged: https://github.com/acme/widgets/pull/12"];
+  const wake = (n, reason) => ({ id: `w${n}`, source: "schedule", reason, times });
+  const one = wakeInput([wake(1, NOTE), { id: "w2", source: "github", reason: NOTE, times: times.slice(0, 2), news }]).content;
+  assert.ok(one.endsWith(`<trigger-payload source="github" untrusted>\n${news.join("\n")}\n</trigger-payload>\n\n(Wake w1, set for ${times.join(", ")}.)\n(Wake w2, for what happened by ${times[1]}.)`), one);
+  const many = wakeInput([...Array.from({ length: 9 }, (_, n) => wake(n, "x".repeat(WAKE_REASON_MAX))), { id: "w9", source: "github", reason: NOTE, times, news: [...news, "y".repeat(5_000)] }]).content;
+  assert.ok(many.length <= 18_000 && many.includes("y".repeat(5_000)) && news.every((line) => many.includes(line)), `${many.length}`);
+  assert.ok(many.includes(`(Wake w0, set for ${times.slice(-3).join(", ")} and 17 earlier times.)`) && !many.includes("too long to list"), many.slice(-900));
 });
 
 test("a run with no cap and a wake with no last time: its host brings it to the run each time, months on too", { timeout: 120_000 }, async (t) => {
@@ -383,6 +450,134 @@ test("a wake whose turn its host ended unrun is fired again under a new key, eac
   assert.equal((await at.messages(2)).length, 2, "one turn");
   assert.deepEqual((await at.fired("w")).map((f) => f.state.kind).sort(), ["delivered", "skipped", "skipped", "skipped", "skipped"]);
   assert.equal((await at.row("w")).failuresInARow, 0);
+});
+
+const SPENT = answers(409, { code: "wake_tries_spent", wake: "rest", tries_spent: true });
+const HOUR = 60 * MINUTE;
+const NOT_REACHED = "It was tried as often as a wake is, and did not reach the run.";
+const GOES_ON = `${NOT_REACHED} The wake stays on.`;
+
+test("a repeating wake its host has no try left for ends that time alone: it stays on, the run says it missed one, and its next time is handed with no earlier firing named and told once", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("w", { every_s: 3_600 });
+  at.host.say = (res, sent, n) => (n < 3 ? UNRUN : n === 3 ? SPENT : TAKEN)(res);
+  for (const n of [1, 2, 3]) {
+    await at.on(T + n * MINUTE, n);
+    if (n < 3) await until(async () => (await at.fired("w")).length === n + 1, 10_000, "fired again");
+  }
+  await settled(at, "w", 3);
+  const row = await at.row("w");
+  assert.deepEqual([row.enabled, row.nextAt, row.failuresInARow, row.disabled], [true, T + MINUTE + HOUR, 0, null]);
+  assert.deepEqual(await said(at), { wake: "w", missed: { at: iso(T + MINUTE), reason: GOES_ON } });
+  await at.on(T + 30 * MINUTE);
+  assert.equal(at.hook.got.length, 3, "that time is over");
+  assert.equal(refusal(await at.deliver(at.hands()[2])), "not_due");
+  await at.on(T + MINUTE + HOUR, 4);
+  await atHost(at);
+  const [first, , , next] = at.hands();
+  assert.deepEqual([next.earlier_firing_ids, next.fired_at === first.fired_at], [undefined, false]);
+  assert.equal((await at.deliver(next)).status, 202);
+  assert.equal((await at.messages(2)).filter((text) => text.includes(NOTE)).length, 1);
+  assert.deepEqual(await said(at), { wake: "w" });
+});
+
+test("a repeating wake and one for a pull request, told in one message its host has no try left for, both stay on, and the next event names no earlier firing", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("hourly", { every_s: 3_600 });
+  const event = (n, ms) => at.store().triggers.record("pull", [{ key: `event-${n}`, by: "github", nominalAt: ms, status: "due", payload: `Check ${n} failed.` }]);
+  await at.store().triggers.create({ id: "pull", agentId: "chat", name: "wake pull", enabled: true, source: { kind: "github", accept: [{ event: "check_run" }], pull_request: { repository: "acme/app", number: 7 } }, nextAt: null, catchupWindowS: 0,
+    target: { kind: "message_run", run_id: at.run, input: { content: "Wake." }, wake: { by: "run", reason: "Mend it.", until: iso(T + 30 * DAY) } } });
+  await event(1, T + MINUTE);
+  at.host.say = SPENT;
+  await at.on(T + MINUTE, 1);
+  for (const id of ["hourly", "pull"]) {
+    const [over] = await settled(at, id, 1);
+    assert.deepEqual([over.status, over.reason], ["skipped", GOES_ON], id);
+    const row = await at.row(id);
+    assert.deepEqual([row.enabled, row.disabled], [true, null], id);
+  }
+  const { content } = at.hands()[0].input;
+  assert.ok(content.includes(NOTE) && content.includes("Check 1 failed."), content);
+  at.host.say = TAKEN;
+  await event(2, T + 5 * MINUTE);
+  await at.on(T + 5 * MINUTE, 2);
+  const next = at.hands()[1];
+  assert.deepEqual([next.trigger_id, next.earlier_firing_ids], ["pull", undefined]);
+  assert.ok(next.input.content.includes("Check 2 failed.") && !next.input.content.includes("Check 1 failed."), next.input.content);
+});
+
+test("a wake for one time alone, its host out of tries, is over and said as missed", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("w");
+  at.host.say = SPENT;
+  await at.on(T + MINUTE, 1);
+  await settled(at, "w", 1);
+  const row = await at.row("w");
+  assert.deepEqual([row.enabled, row.nextAt, row.disabled], [false, null, null]);
+  assert.deepEqual(await said(at), { missed: { at: iso(T + MINUTE), reason: NOT_REACHED } });
+  await at.on(T + 2 * HOUR);
+  assert.equal(at.hook.got.length, 1);
+});
+
+test("a repeating wake is put to rest once nothing has reached its run for seven days and its time before was out of tries too; a time that was delivered between starts that anew", { timeout: 180_000 }, async (t) => {
+  const at = await hosted(t);
+  const ended = Date.parse((await at.api("GET", `/runs/${at.run}`)).body.ended_at);
+  const first = Math.ceil(ended / HOUR) * HOUR + HOUR;
+  await at.wake("w", { every_s: 3_600, due: first, until: null });
+  /** The host's answer to the wake's time at `ms`; what the wake is then. */
+  const hour = async (ms, answer) => {
+    const n = at.hook.got.length + 1;
+    at.host.say = answer;
+    await at.on(ms, n);
+    if (answer === TAKEN) {
+      await atHost(at);
+      assert.equal((await at.deliver(at.hands()[n - 1])).status, 202);
+      await at.messages(2);
+    }
+    await until(async () => (await at.fired("w")).every((f) => f.status !== "due"), 10_000, "settled");
+    const row = await at.row("w");
+    return row.enabled ? "on" : row.disabled.detail;
+  };
+  const late = first + 8 * DAY;
+  assert.deepEqual([await hour(first, SPENT), await hour(first + HOUR, SPENT)], ["on", "on"], "within the seven days");
+  assert.equal(await hour(late, TAKEN), "on");
+  // The store's own clock dates the run's end, so the days since still read as eight.
+  assert.equal(await hour(late + HOUR, SPENT), "on", "its time before was delivered");
+  assert.equal(await hour(late + 2 * HOUR, SPENT), `${NOT_REACHED} Nothing has reached the run for seven days, so the wake is off.`);
+  const row = await at.row("w");
+  assert.deepEqual([row.nextAt, row.disabled.reason], [null, "wake_rests"]);
+});
+
+for (const [what, body] of [["a plain rest", {}], ["a rest whose tries_spent is not true", { tries_spent: "true" }]]) {
+  test(`${what} after a time its host was out of tries for turns the wake off`, { timeout: 120_000 }, async (t) => {
+    const at = await hosted(t);
+    await at.wake("w", { every_s: 3_600 });
+    at.host.say = SPENT;
+    await at.on(T + MINUTE, 1);
+    await settled(at, "w", 1);
+    at.host.say = answers(409, { code: "wake_access_gone", wake: "rest", ...body });
+    await at.on(T + MINUTE + HOUR, 2);
+    await until(async () => (await at.row("w")).disabled !== null, 10_000, "at rest");
+    assert.deepEqual([(await at.row("w")).enabled, (await at.row("w")).disabled.detail], [false, "wake_access_gone"]);
+  });
+}
+
+test("a repeating wake's next time is not handed while its host may still bring the one before; once that is out of tries, it is, naming none", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("w", { every_s: 3_600 });
+  at.host.say = answers(202, { open: true, retry_after_s: 3_600 });
+  await at.on(T + MINUTE, 1);
+  await atHost(at);
+  await at.on(T + MINUTE + HOUR);
+  await until(async () => (await at.fired("w")).length === 2, 10_000, "the next time came due");
+  assert.equal(at.hook.got.length, 1, "no second message beside an open one");
+  at.host.say = (res, sent, n) => (n === 2 ? SPENT : TAKEN)(res);
+  await at.on(T + 2 * MINUTE + HOUR, 2);
+  await at.on(T + 4 * MINUTE + HOUR, 3);
+  const [one, again, next] = at.hands();
+  assert.equal(again.firing_id, one.firing_id, "asked again about the same");
+  assert.deepEqual([next.firing_id === one.firing_id, next.earlier_firing_ids], [false, undefined]);
+  await atHost(at);
 });
 
 test("an unrun or a maybe_missed that crosses the delivery changes nothing: no new key, and the wake reads delivered", { timeout: 120_000 }, async (t) => {
@@ -849,8 +1044,9 @@ async function daily(t, { wakes, tools }) {
   assert.equal(trigger.status, 201, JSON.stringify(trigger.body));
   const ended = [];
   for (const n of [1, 2]) {
-    await until(() => clock.timer !== null, 10_000, "the timer is armed");
-    await until(() => (clock.to(iso(T + MINUTE + (n - 1) * DAY)), runs.length === n), 10_000, `start ${n}`);
+    const at = T + MINUTE + (n - 1) * DAY;
+    await armed(clock, at);
+    await until(() => (clock.to(iso(at)), runs.length === n), 10_000, `start ${n}`);
     const { rows } = await follow(api, runs[n - 1], ["completed"], { deadlineMs: 60_000 });
     // The rows in their order: how far a row's number is from the one before it hangs on how the run's writes fell together.
     ended.push({ run: (await api("GET", `/runs/${runs[n - 1]}`)).body, rows: rows.map(({ seq, ...row }) => row) });

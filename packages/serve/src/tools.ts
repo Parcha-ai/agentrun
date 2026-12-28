@@ -69,6 +69,7 @@ import type { Claim, Store } from "./store/store.js";
 import { type RunSignIn, runSignIn, verifyRunSignIn } from "./sign-ins-store.js";
 import { held } from "./runner/held.js";
 import { browserNoPerson, NO_PERSON_WORDS } from "./browser-no-person.js";
+import { askParameters, fitQuestions, prepareAsk, questionsOf, questionText } from "./questions.js";
 
 export const ASK_TOOL = "ask_person";
 /** Under `--faux` only: a module whose default export gives the browser's `{ computer, driver }` for the run's
@@ -85,16 +86,20 @@ export const asked = (question: string) => `Asked the person: ${question.slice(0
 
 export const askPerson = defineTool({
   name: ASK_TOOL,
-  description: "Ask the person who started this run a question you cannot answer yourself. Call it alone. It ends your turn; the person's reply comes as their next message.",
-  parameters: {
-    type: "object",
-    additionalProperties: false,
-    properties: { question: { type: "string", minLength: 1, description: "The question, in one or two plain sentences." } },
-    required: ["question"],
-  } as unknown as TSchema,
+  description: "Ask the person who started this run when you need a decision or information you cannot get yourself. Supply question or questions. Use short, distinct labels and explain each choice. Do not list Other, the person can always write their own words. Use previews only for things to compare in a single choice. Call it alone. It ends your turn and the reply comes as the next message.",
+  parameters: askParameters as unknown as TSchema,
+  prepareArguments: prepareAsk,
   replay: "safe",
   execute: async (args) => {
-    const { question } = args as { question: string };
+    const input = args as Record<string, unknown>;
+    const questions = questionsOf(input);
+    if (!questions.length) throw new Error("question is required");
+    if (input.questions !== undefined) {
+      fitQuestions(questions);
+      const question = questionText(questions);
+      return forModel(asked(questions.map(q => q.question).join(" ")), { details: { question, questions }, control: { terminate: true } });
+    }
+    const question = input.question as string;
     return forModel(asked(question), { details: { question }, control: { terminate: true } });
   },
 });

@@ -17,8 +17,10 @@ import { test } from "node:test";
 import { call, cookieOf, client, FAUX, startServe, withEnv } from "./support.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { storeOn } from "./store-helpers.mjs";
+import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
 
-const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
+const { STORE_FILE } = await import("../dist/store/sqlite/store.js");
 const { saveArchilSettings } = await import("../dist/archil-settings.js");
 const { startRun } = await import("../dist/runs-over-store.js");
 const { uuidv7 } = await import("../dist/ids.js");
@@ -29,6 +31,8 @@ const { ApiError } = await import("../dist/errors.js");
 const REGION = "aws-us-east-1";
 const KEY = "fake-test-key-archil-limit-0001";
 const S3 = "https://s3.green.us-east-1.aws.prod.archil.com";
+/** The wall clock for storeOn: these rows time real waits, so their store must not stand at a test's fixed instant. */
+const clock = { get now() { return Date.now(); } };
 const later = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const until = async (check, what) => { for (let i = 0; i < 600 && !(await check()); i++) await later(10); assert.ok(await check(), what); };
 
@@ -60,12 +64,12 @@ function gatedDisks() {
   return { state, diskOf, inputs };
 }
 
-/** archilUploads over a SQLite store with agent a1, and StartDeps that place a start's files with it. */
+/** archilUploads over a store with agent a1, and StartDeps that place a start's files with it. */
 async function starts(t, limits = {}) {
-  const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "start-copy-limit-"));
-  const store = await openSqliteStore({ dataDir: dir });
   const fake = gatedDisks();
-  t.after(async () => { fake.state.open(); await later(50); await store.close(); await rm(dir, { recursive: true, force: true }); });
+  // Registered before storeOn's own hook, so the copy is let go while the store is still open.
+  t.after(async () => { fake.state.open(); await later(50); });
+  const { store } = await storeOn(t, { clock });
   await saveArchilSettings(store, { region: REGION, s3Url: S3 });
   await store.agents.create({ id: "a1", name: "Agent one" }, { id: "r1", kind: "agentic", body: { instructions: "Answer." } });
   const control = archilControlFetch({ region: REGION });
@@ -152,9 +156,13 @@ async function served(t, { console = false } = {}) {
   const data = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "start-copy-served-"));
   const fake = gatedDisks();
   const control = archilControlFetch({ region: REGION });
+  await serverStoreOnTarget();
   const server = await startServe({ data, port: 0, faux: FAUX, runnerApart: true, ...(console ? { accounts: true, openSetup: true, token: TOKENS.server } : { apiOnly: true, tokens: [{ id: "ops", token: TOKENS.server }, { id: "v2", token: TOKENS.scoped }], workspaceTokens: ["v2"] }), archilControl: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: ({ disk }) => fake.diskOf(disk) } });
-  const store = await openSqliteStore({ dataDir: data, role: "runner" });
-  t.after(async () => { fake.state.open(); await store.close(); await server.close(); await rm(data, { recursive: true, force: true }); });
+  // A second handle on the server's own store: its schema on Postgres, the file in its data directory on SQLite.
+  // The hooks run in this order: the copy is let go, storeOn closes its handle, then the server goes.
+  t.after(() => fake.state.open());
+  const { store } = await storeOn(t, { clock, role: "runner", file: onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(data, STORE_FILE) });
+  t.after(async () => { await server.close(); await rm(data, { recursive: true, force: true }); });
   await saveArchilSettings(store, { region: REGION, s3Url: S3 });
   const headers = (workspace) => ({ authorization: `Bearer ${workspace ? TOKENS.scoped : TOKENS.server}`, ...(workspace ? { "agentrun-workspace": workspace } : {}) });
   const api = client(server.baseUrl, TOKENS.server);

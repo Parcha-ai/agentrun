@@ -356,12 +356,15 @@ export interface FilesListParams {
 	depth?: number;
 	/** Skip this many entries: pass the count already read to get the next page. */
 	offset?: number;
+	/** Skip every entry up to and with this one: pass the last entry's path to get the next page. The daemon walks nothing
+	 *  before it again, as it does for an offset. A daemon from before it answers invalid. */
+	after?: string;
 }
 
 export interface FilesListResult {
 	/** In walk order: each directory's entries by name, a directory before what it holds. */
 	entries: FileEntry[];
-	/** More entries follow: list again with offset + entries.length. */
+	/** More entries follow: list again after the last one, or with offset + entries.length. */
 	truncated: boolean;
 }
 

@@ -813,7 +813,8 @@ describe('live', { concurrency: true }, () => {
         completed(r);
         assert.deepEqual(r.ran, host.ran ?? []);
         assert.deepEqual(lookupSteps(await r.records()), { started: r.ran.length, ended: r.ran.length }, 'each call is one step of the log, which is what its cost is booked from');
-        assert.ok(r.told.includes(scripts.LOST_SCRIPT), `the model is told: ${JSON.stringify(r.told)}`);
+        // A wait that reaches Codex after the host died is answered in Codex's own words, which the model reads as they are.
+        assert.ok(r.told.some((said) => said === scripts.LOST_SCRIPT || (host.waitOn && said.startsWith('The exec runtime was replaced.'))), `the model is told: ${JSON.stringify(r.told)}`);
         assert.ok(!r.told.some((said) => said.startsWith('gRPC')), `never in the transport's words: ${JSON.stringify(r.told)}`);
       });
     }

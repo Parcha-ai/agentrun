@@ -809,3 +809,95 @@ test("a phone under none reports the runner's denial before create", async () =>
   assert.deepEqual(record.created, []);
   assert.deepEqual(reports.filter(row => row.reason).map(row => [row.reason, row.dispatch]), [["network_required", "not_sent"]]);
 });
+
+test("a later sandbox in one claim (again) gets a distinct requestId while the first keeps claimRequestId, retries keep their requestId, and labels stay unchanged", async () => {
+  const root = scratch();
+  const store = memoryStore();
+  const sealKey = randomBytes(32);
+  const workspace = localWorkspace(root);
+  const requests = [];
+  const createdIds = [];
+  const labels = [];
+  const live = new Map();
+  const byId = new Map();
+  const released = new Set();
+  let seq = 0;
+  const computer = fakeComputer(root);
+  const provider = {
+    id: "docker",
+    version: "0",
+    capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }),
+    check: () => [],
+    prepareImage: async () => ({ ok: true, value: "agentrun/computer:prepared" }),
+    async list() { return { ok: true, value: [] }; },
+    async create(spec, context) {
+      const requestId = context?.requestId;
+      requests.push(requestId);
+      labels.push(spec.labels);
+      if (requestId && released.has(requestId)) {
+        return { ok: false, error: { code: "exists", message: `computer for ${requestId} was made for this request and has ended: create with a new request id` } };
+      }
+      if (requestId && live.has(requestId)) {
+        const existing = live.get(requestId);
+        createdIds.push(existing.id);
+        return { ok: true, value: existing };
+      }
+      const id = `c${++seq}`;
+      const ref = { id, name: id };
+      createdIds.push(id);
+      if (requestId) {
+        live.set(requestId, ref);
+        byId.set(id, requestId);
+      }
+      return { ok: true, value: ref };
+    },
+    async connect() {
+      return { ok: true, value: { client: computer.client, hello: { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] }, close: async () => {} } };
+    },
+    async attach(ref) {
+      const read = await computer.readBack();
+      return { ok: true, value: { id: ref.id ?? "c1", name: ref.name ?? "c1", spec: { image: "i", user: "1000:1000", network: "none", ...(read.ok ? { mount: read.value } : {}) } } };
+    },
+    async release(ref) {
+      const requestId = byId.get(ref.id);
+      if (requestId) {
+        live.delete(requestId);
+        released.add(requestId);
+      }
+      return { ok: true, value: undefined };
+    },
+  };
+  const start = (again) => computerForClaim(
+    { runId: "run-1", epoch: 3, ...WHOSE, computer: { kind: "sandbox", provider: "docker" }, ...(again === undefined ? {} : { again }) },
+    store,
+    { mode: 1, kinds: KINDS, sealKey, providers: { docker: () => provider }, spec: SPEC, workspace, check: { readBackOf, epoch: 3 }, startNow: true },
+  );
+
+  // First sandbox keeps the claim's base requestId; retrying the same start keeps the same requestId.
+  const first = await start(undefined);
+  const firstRetry = await start(0);
+  assert.equal(requests[0], `${SERVER}:${STARTED}:run-1#3`, "first sandbox keeps claimRequestId");
+  assert.equal(requests[1], requests[0], "retry of the first start keeps the same requestId");
+  assert.equal(createdIds[1], createdIds[0], "idempotent retry returns the same computer");
+  await first.release();
+
+  // Second sandbox in the same claim gets a requestId of its own; provider does not refuse exists or return the first.
+  const second = await start(1);
+  assert.notEqual(requests[2], requests[0], "second sandbox has its own requestId");
+  assert.notEqual(createdIds[2], createdIds[0], "second sandbox is a new computer");
+  assert.deepEqual(labels[2], labels[0], "labels stay unchanged");
+
+  // Retry of the second start keeps the second start's requestId.
+  const secondRetry = await start(1);
+  assert.equal(requests[3], requests[2], "retry of the second start keeps the same requestId");
+  assert.equal(createdIds[3], createdIds[2], "idempotent retry of second start returns the second computer");
+  await second.release();
+
+  // Third sandbox gets yet another distinct requestId.
+  const third = await start(2);
+  assert.notEqual(requests[4], requests[0]);
+  assert.notEqual(requests[4], requests[2]);
+  assert.notEqual(createdIds[4], createdIds[2]);
+  assert.deepEqual(labels[4], labels[0], "labels stay unchanged");
+  await third.release();
+});

@@ -89,8 +89,8 @@ test("a client that attaches, or a person's !command that starts, shortly before
   });
   t.after(() => front.close());
   const got = [];
-  const join = async () => {
-    const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${front.token}` } });
+  const join = async (headers) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${front.token}`, ...headers } });
     t.after(() => ws.terminate());
     ws.on("message", (data) => got.push(JSON.parse(String(data))));
     await once(ws, "open");
@@ -132,7 +132,8 @@ test("a client that attaches, or a person's !command that starts, shortly before
 
   await until(() => sent, "the run's turn", 10_000);
   await wait(IDLE_MS * 0.5);
-  await join();
+  // A person's own attach sends it; a client that dials again by itself does not.
+  await join({ "agentrun-wake": "1" });
   await wait(IDLE_MS * 0.6);
   assert.equal(await state(), "running", "the bound counts from the client that attached");
 

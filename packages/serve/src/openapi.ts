@@ -38,7 +38,7 @@ import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { CAP_LIMITS } from "./cap.js";
 import { FAILURE_CAUSES } from "./runner/failure-cause.js";
 import { MAX_NEEDS, NEED_NAME } from "./computer-needs.js";
-import { EXPECT_MODE_FLOOR, LEARN_FLOOR, OPERATOR_SYSTEM_FLOOR, RUN_ONEPASSWORD_FLOOR, RUN_TOOL_DENIES_FLOOR, RUNNER_REFUSED_CODE, SAID_FLOOR } from "./runner/presence.js";
+import { EXPECT_MODE_FLOOR, LEARN_FLOOR, MESSAGE_FILES_FLOOR, OPERATOR_SYSTEM_FLOOR, RUN_ONEPASSWORD_FLOOR, RUN_TOOL_DENIES_FLOOR, RUNNER_REFUSED_CODE, SAID_FLOOR } from "./runner/presence.js";
 import { FINAL_RUN_STATES } from "./store/run-states.js";
 import { RUNNER_STALE_MS } from "./store/store.js";
 import { HARNESS_NOT_ALLOWED } from "./harness-allow.js";
@@ -95,6 +95,7 @@ import { HOOK_BODY_MS } from "./push-handler.js";
 import { CATCHUP_WINDOW_S, CONVERSATION_KEPT_MS, CONVERSATIONS_KEPT, DUE_KEPT, MAX_ACTIVE_RUNS, SEEN_KEPT, FAILURES_TO_PAUSE, FIRING_STATUSES, HISTORY_KEPT, MAX_EVERY_S, RELEASE_REASONS, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS } from "./triggers.js";
 import { BODY_FIELDS, MEDIA_REQUIRED } from "./body-fields.js";
 import { DEFINITION_FIELDS, EXTERNAL_NAME, MODEL_REF, RUN_ID_AHEAD_MS } from "./validate.js";
+import { CHECKS_HANDED, HANDED_KEY_MAX } from "./wake-pull-request.js";
 import { UUIDV7 } from "./ids.js";
 import { CATEGORIES, COMPUTER_ENTRIES, GRADER_TYPES, MODEL_TIERS, NOT_GRANTED } from "./templates.js";
 import { MARKETPLACE_ENV, MARKETPLACE_LIMITS, MARKETPLACE_RETRY_MS, MARKETPLACE_TTL_MS, MARKETPLACE_URL } from "./marketplace.js";
@@ -1975,11 +1976,14 @@ const TRIGGER_RUN_KEYS = "on a server started with AGENTRUN_RUN_KEYS=1, a target
 /** idlepause/1: on Run and on RunSummary alike (idle-pause.ts). */
 const IDLE_PAUSED: Json = { type: "boolean", enum: [true], description: "`true` while the run is paused with nothing to do: no runner holds it (`claim` null), it reads `working`/`idle`, and a message wakes it (`expect_mode` `steer` is taken). Absent otherwise. A host that ends a run no runner holds must read `idle_paused` first.", "x-agentrun-serve": "idlepause/1" };
 /** runwake/1: on Run and on RunSummary alike (run-wake-view.ts). */
+const WATCHED_PULL: Json = closed({ repository: { type: "string", pattern: "^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$", description: "owner/name" }, number: { type: "integer", minimum: 1 } });
 const RUN_WAKE: Json = {
-  ...closed({
+  ...closedWith({
     trigger_id: { type: "string", description: "The wake: a trigger the run set on itself. DELETE /triggers/{trigger_id} takes it away, and the run can't set it again until a person writes to it." },
     why: { type: "string", description: "The run's own reason, cut of every secret as its other words are." },
     at: { type: ["string", "null"], format: "date-time", description: "When it comes; null for one that waits on an event." },
+  }, {
+    pull_requests: { type: "array", minItems: 1, items: WATCHED_PULL, description: "Every pull request the run's live wakes wait for, as the run named it, also while the next wake is one set for a time. Absent when it waits for none.", "x-agentrun-serve": "runwake/2" },
   }),
   description: "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
   "x-agentrun-serve": "runwake/1",
@@ -3662,6 +3666,28 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         ...errors(401, 404, 409, 412, 422, 429, 500),
       },
       "x-agentrun-serve": "cappause/1",
+    },
+  },
+  "/runs/{run_id}/pull-request-events": {
+    post: {
+      operationId: "handPullRequestEvent", tags: ["runs"], summary: "The launch hook's host hands over what happened to a pull request a run waits for",
+      description: "On a server with a launch hook, a run of a workspace that sets a wake on a pull request (its `wake` tool) has it claimed by the hook's host: the server POSTs `{\"kind\": \"pull_request\", \"event_id\", \"run_id\", \"agent_id\", \"labels\", \"workspace\", \"repository\", \"number\", \"branch_code\"}`, signed as its firings are, and waits 10 s at most. The host answers 200 `{\"claimed\": true}`, the same for the same run asking again, or `{\"unavailable\": \"<code>\"}` (`branch_name`, `not_open`, `not_ours`, `fork`, `no_access`, `taken`, `try_later`); any other answer sets no wake. `branch_code` is what the name of the pull request's branch has to hold.\n\nWhat happens to it then comes here, each event cut down to the fields below, GitHub's own; a body with any other is refused. The host judges who may wake the run: nothing here asks again. A review and failed checks are gathered for 30 seconds and told in the run's next turn, as names and links; a new commit (`synchronize`) wakes nobody and takes back the checks of an older one not told yet; `closed` is the last thing the wake brings. Taken only from a server token that names no person.",
+      parameters: [ref("parameters/RunId")],
+      requestBody: { required: true, content: { "application/json": { schema: closed({
+        key: { type: "string", minLength: 1, maxLength: HANDED_KEY_MAX, pattern: "^[!-~]+$", description: "Names the event, the same each time it is sent: a wake takes a key once." },
+        pull_request: { ...WATCHED_PULL, description: "As the run named it when it was claimed, also once the repository is renamed." },
+        event: { type: "string", enum: ["pull_request_review", "check_runs", "pull_request"], description: "`check_runs` is every failed check of one commit, together." },
+        body: closedWith({
+          action: { type: "string", enum: ["submitted", "completed", "closed", "synchronize"], description: "`submitted` for a review, `completed` for checks, `closed` or `synchronize` for the pull request." },
+          repository: closed({ full_name: { type: "string", description: "Its name now: links are taken only under it." } }),
+          pull_request: closedWith({ number: { type: "integer", minimum: 1 } }, { html_url: { type: "string" }, merged: { type: "boolean" }, head: closed({ sha: { type: "string", pattern: "^[0-9a-f]{40}$" } }) }),
+        }, {
+          review: closedWith({ state: { type: "string", description: "`approved`, `changes_requested` or `commented`." }, user: closedWith({ login: { type: "string" } }, { type: { type: "string" } }) }, { html_url: { type: "string" } }),
+          check_runs: { type: "array", minItems: 1, maxItems: CHECKS_HANDED, items: closedWith({ name: { type: "string" }, conclusion: { type: "string", enum: ["failure", "timed_out", "startup_failure", "action_required"] } }, { html_url: { type: "string" } }) },
+        }),
+      }) } } },
+      responses: { "200": json(closed({ taken: { type: "boolean", description: "True: kept for the run's wake, or kept before under this key. False: the run has no live wake for this pull request now, or the event is no news." } }), "Read; the same event need not be sent again."), ...errors(401, 403, 404, 422, 429, 500) },
+      "x-agentrun-serve": "runwake/2",
     },
   },
   "/runs/{run_id}/pause": {
@@ -5416,22 +5442,23 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
 };
 
 let vendored: Json | undefined;
-/** Why an escalated workflow run waits for a person. Such a run is `completed` with no error and no output; every other
- *  run's review is null. */
+/** Why a run waits for a person: an escalated workflow run (completed, no error, no output), or an agentic run whose
+ *  call never landed (`x-landed`; completed with its output kept, or failed with its error). Every other run's review is
+ *  null. */
 const REVIEW: Json = {
   oneOf: [
     {
       type: "object", additionalProperties: false, required: ["kind", "node", "reason", "at"],
       properties: {
-        kind: { type: ["string", "null"], description: "The escalation's kind, as its escalate node names it (`coi_review`, say)." },
-        node: { type: ["string", "null"], description: "The label of the node the run escalated at." },
-        reason: { type: "string", description: "The escalation's summary: what the person is to look at." },
+        kind: { type: ["string", "null"], description: "The escalation's kind, as its escalate node names it (`coi_review`, say); `not_landed` on an agentic run whose `x-landed` call never landed." },
+        node: { type: ["string", "null"], description: "The label of the node the run escalated at; null on an agentic run." },
+        reason: { type: "string", description: "The escalation's summary: what the person is to look at. For `not_landed`, the schema's `x-landed.unless`." },
         at: { type: "string", format: "date-time", description: "When the run ended: its `ended_at`, one saved time." },
       },
     },
     { type: "null" },
   ],
-  description: "Set when a workflow run escalated: it completed, and waits for a person to review it. Like every workflow run, it takes no messages (501 unsupported_here).",
+  description: "Set when a run completed and waits for a person to review it (a workflow run that escalated, or an agentic run whose `output_schema` names a call in `x-landed` that never landed), and on a failed agentic run whose call never landed, which stays failed. A workflow run takes no messages (501 unsupported_here); an agentic one takes them as it would without a review, and a call that then lands clears it.",
   "x-agentrun-serve": "review/1",
 };
 const LEARNING_NULL = "Null for a run that does not learn: its agent's `learning` is not true, the server's learning was off when it started (`capabilities.features.learning`), or it is a workflow's or an imported run.";
@@ -5527,15 +5554,42 @@ const RUN_FIELDS: Record<string, Json> = {
     "x-agentrun-serve": "stoppedfor/1",
   },
 };
+const ANSWERS = {
+  type: "array", minItems: 1, "x-agentrun-serve": "choices/1",
+  description: "Answers by zero-based place in pending.questions. Send with question_asked_at in place of content, without said. An omitted or blank answer leaves that place unanswered.",
+  items: closedWith({ question: { type: "integer", minimum: 0 } }, {
+    picked: { type: "array", uniqueItems: true, items: { type: "string" }, description: "Exact labels from the question, at most one unless multiSelect." },
+    text: { type: "string", description: "Your own answer, alongside picks only when multiSelect is true." },
+    note: { type: "string", description: "A note about your picks." },
+  }),
+};
+
+const QUESTIONS = {
+  type: "array", minItems: 1, "x-agentrun-serve": "choices/1",
+  description: "When pending.questions is present, the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
+  items: closedWith({ question: { type: "string", maxLength: 2000 }, multiSelect: { type: "boolean" } }, {
+    header: { type: "string", maxLength: 60 },
+    options: { type: "array", minItems: 2, maxItems: 4, items: closedWith({ label: { type: "string", maxLength: 120 } }, {
+      description: { type: "string", maxLength: 1000 }, preview: { type: "string", maxLength: 8000 },
+      left_out: { type: "array", items: { enum: ["description", "preview"] } },
+    }) },
+  }),
+};
+
 /** What a run waits on, one field for every kind, told apart by `kind`: a question it asked a person, or a tool call
  *  that waits for approval. */
-const PENDING: Json = {
+const pendingSchema = (listed: boolean): Json => ({
   oneOf: [
     {
       type: "object", additionalProperties: false, required: ["kind", "question", "asked_at"],
       properties: {
         kind: { const: "question" },
-        question: { type: "string", description: "What it asked, at most 2000 characters." },
+        question: { type: "string", description: "What it asked, including the offered labels." },
+        questions: QUESTIONS,
+        ...(listed ? {
+          first_question: { type: "string", maxLength: 2000, description: "The first open question without numbering or choice labels." },
+          question_count: { type: "integer", minimum: 1, description: "On lists when questions are omitted. Read the run for all questions." },
+        } : {}),
         asked_at: { type: "string", format: "date-time" },
         expires_at: { type: "string", format: "date-time", description: "When the question expires unanswered, where the backend sets it a deadline (the hosted API does). Absent where none is set, as on this server.", "x-agentrun-serve": "questionexpires/1" },
       },
@@ -5632,7 +5686,7 @@ const PENDING: Json = {
   ],
   description: "What the run waits on, told apart by kind; null when it waits on nothing. A run read from its stored row alone has ended, so null.",
   "x-agentrun-serve": "pending/1",
-};
+});
 /** This server's own properties on the contract's objects, outside the contract, by where they go (a schema of
  *  components.schemas, then property names down to the object that takes them). Each is marked x-agentrun-serve with
  *  the addition that made it: `harness/1` and `place/1` are ones a later contract version would take on; `model/1` and
@@ -5753,6 +5807,9 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     max_cost_usd: { type: "number", description: "The run's whole-run cap in USD after the message, when the message sent `max_cost_usd`; absent otherwise.", "x-agentrun-serve": "lowercap/1" },
   },
   MessageCreate: {
+    answers: ANSWERS,
+    // messagefiles/1: files a person adds to a run that is already there.
+    file_ids: { type: "array", maxItems: 100, uniqueItems: true, items: ref("schemas/Id"), description: `Uploaded files (POST /files) sent with this message, checked as a run's own \`file_ids\` are at its start: ready ones of this workspace, each once, and as many in all as a start takes; 422 at \`file_ids\` or \`file_ids[i]\` otherwise, nothing written. Before the message reaches the agent, each file is copied into the run's workspace at \`inputs/<message_id>/<path>\`, and the message the agent reads, and the timeline shows, ends with their paths and sizes. A file that can't be copied by then (it was deleted meanwhile) refuses the message: the run's \`refused_messages\` says why, and the agent gets none of it. \`content\` or \`answers\` is required as always; an empty list is none. 503 \`unavailable\`, retryable, nothing written, while a runner of a release before ${MESSAGE_FILES_FLOOR} is there (\`features.messages.files\` false). 501 \`unsupported_here\`, nothing written, unless the server was started with AGENTRUN_MESSAGE_FILES=1, and while \`features.message_check\` is true, unless a server token sends it. Not with \`trigger_firing\`.`, "x-agentrun-serve": "messagefiles/1" },
     max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "The cap of the turn the message opens, for the whole run, written with the message and in force before that turn's first request. Today only a lower one is accepted. Only on a message to a run that is input_required, idle, with `pending.kind` stopped or model_key_spent (409 `not_continuable` otherwise, or when the run moved on meanwhile). 422, nothing written, the message included: not below the run's cap (raise it with PATCH), below what it spent, a spend that is not final yet (a bound, an unknown or unpriced cost, a call still held), a run started with `limits` or with no cap. From then on every PATCH of the run's cap sends `after_message_id`.", "x-agentrun-serve": "lowercap/1" },
     after_message_id: { type: ["string", "null"], description: "What the sender last read as the run's `after_message_id`: a run that has taken a message since is 409 `raise_superseded`, nothing written, so a message written for one stop never applies to a later one. Null: no message yet. Absent: not checked. A repeat of an accepted message (the same Idempotency-Key and body) is answered as the first time.", "x-agentrun-serve": "lowercap/1" },
     // messagequestion/1: a message that is the answer to one question, or nothing.
@@ -6118,7 +6175,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     computer: RUN_COMPUTER,
     learning: LEARNING,
     review: REVIEW,
-    pending: PENDING,
+    pending: pendingSchema(false),
     imported_from: {
       type: ["object", "null"],
       additionalProperties: false,
@@ -6158,7 +6215,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     error: { oneOf: [{ $ref: "#/components/schemas/RunError" }, { type: "null" }], description: "Set when `failed`, as the run's own.", "x-agentrun-serve": "serve/1" },
     learning: LEARNING_SHORT,
     review: REVIEW,
-    pending: PENDING,
+    pending: pendingSchema(true),
     imported_from: {
       type: ["object", "null"],
       additionalProperties: false,
@@ -6236,6 +6293,10 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   TimelineRow: {
+    answers: ANSWERS,
+    questions: QUESTIONS,
+    first: { type: "integer", minimum: 0, description: "Index of this waiting row's first question in the wait.", "x-agentrun-serve": "choices/1" },
+    of: { type: "integer", minimum: 1, description: "On a waiting row, the total questions in this wait. On a message's row (a person's, or a trigger's): the message stands after questions the agent asked as a list (`questions`, whether or not a choice is shown with them) and before the agent went on, and that round asked this many. A message sent with answers always has it.", "x-agentrun-serve": "choices/1" },
     sandbox: {
       ...sandboxSchema,
       description: "A runner phase. Computer requested and selected network modes come from launch and spec. Only a provider read-back supplies enforced. A tool gate decision can refuse a retry whose earlier dispatch is unknown. An observation cannot prove a denial or non-dispatch. Reports are sampled per claim.",
@@ -6920,7 +6981,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     list: { type: "boolean", description: "`GET /runs`.", "x-agentrun-serve": "serve/1" },
     kinds: { type: "array", items: { enum: ["agentic", "workflow"] }, description: "The kinds of run this server starts.", "x-agentrun-serve": "serve/1" },
   },
-  "Features/messages": { durable_after_message: { type: "boolean", description: "Keyed messages with after_message_id (null included) support resolve_only for seven days, with no expect_mode needed.", "x-agentrun-serve": "durablemessage/1" }, durable_answer: { type: "boolean", description: "Keyed messages with expect_mode answer and question_asked_at support atomic admission and resolve_only for seven days.", "x-agentrun-serve": "durableanswer/1" }, durable_follow_up: { type: "boolean", description: "Keyed follow-ups can name the completed turn and recover their acknowledgement for seven days.", "x-agentrun-serve": "durablefollowup/1" }, durable_steer: { type: "boolean", description: "Whether this API-only server commits a keyed steer with its replay answer and supports resolve_only for seven days.", "x-agentrun-serve": "durablesteer/1" }, said: { type: "boolean", description: `Whether \`POST /runs/{run_id}/messages\` takes \`said\`: the person's own words beside a host's \`content\`, which the run's learning keeps in place of \`content\`. The runner that ends a run reads it, not the server: true only while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs a release of ${SAID_FLOOR} or later or a canary of this server's own build, or while none is (nothing runs until one comes). False while an earlier one is there (a deploy that rolls the server before its runners): it would keep the whole \`content\`.`, "x-agentrun-serve": "messagesaid/1" }, learn: { type: "boolean", description: `Whether \`POST /runs/{run_id}/messages\` takes \`learn: false\`: a message the run's learning keeps nothing of, for a host that cannot send \`said\`. True only while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs a release of ${LEARN_FLOOR} or later or a canary of this server's own build, or while none is: the rule its 503 \`unavailable\` reads.`, "x-agentrun-serve": "messagelearn/1" }, expect_mode: { type: "boolean", description: `Whether \`POST /runs/{run_id}/messages\` takes \`expect_mode\`: a message written only as the mode it names, and a steer or an answer that never reopens a run, at its write or at the run's end. The runner that ends a run refuses such a row left untaken, not the server: true only while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs a release of ${EXPECT_MODE_FLOOR} or later or a canary of this server's own build, or while none is. While an earlier one is there, a message naming \`expect_mode\` is 503 \`unavailable\`, nothing written.`, "x-agentrun-serve": "messagemode/1" } },
+  "Features/messages": { files: { type: "boolean", description: `Whether \`POST /runs/{run_id}/messages\` takes \`file_ids\`: files copied into the run's \`inputs/\` before the message is delivered. False unless the server was started with AGENTRUN_MESSAGE_FILES=1. While \`features.message_check\` is true they are taken from a server token alone, and refused (501) to anyone else. The runner copies them, not the server: true only while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs a release of ${MESSAGE_FILES_FLOOR} or later or is this server's own, or while none is there.`, "x-agentrun-serve": "messagefiles/1" }, durable_after_message: { type: "boolean", description: "Keyed messages with after_message_id (null included) support resolve_only for seven days, with no expect_mode needed.", "x-agentrun-serve": "durablemessage/1" }, durable_answer: { type: "boolean", description: "Keyed messages with expect_mode answer and question_asked_at support atomic admission and resolve_only for seven days.", "x-agentrun-serve": "durableanswer/1" }, durable_follow_up: { type: "boolean", description: "Keyed follow-ups can name the completed turn and recover their acknowledgement for seven days.", "x-agentrun-serve": "durablefollowup/1" }, durable_steer: { type: "boolean", description: "Whether this API-only server commits a keyed steer with its replay answer and supports resolve_only for seven days.", "x-agentrun-serve": "durablesteer/1" }, said: { type: "boolean", description: `Whether \`POST /runs/{run_id}/messages\` takes \`said\`: the person's own words beside a host's \`content\`, which the run's learning keeps in place of \`content\`. The runner that ends a run reads it, not the server: true only while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs a release of ${SAID_FLOOR} or later or a canary of this server's own build, or while none is (nothing runs until one comes). False while an earlier one is there (a deploy that rolls the server before its runners): it would keep the whole \`content\`.`, "x-agentrun-serve": "messagesaid/1" }, learn: { type: "boolean", description: `Whether \`POST /runs/{run_id}/messages\` takes \`learn: false\`: a message the run's learning keeps nothing of, for a host that cannot send \`said\`. True only while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs a release of ${LEARN_FLOOR} or later or a canary of this server's own build, or while none is: the rule its 503 \`unavailable\` reads.`, "x-agentrun-serve": "messagelearn/1" }, expect_mode: { type: "boolean", description: `Whether \`POST /runs/{run_id}/messages\` takes \`expect_mode\`: a message written only as the mode it names, and a steer or an answer that never reopens a run, at its write or at the run's end. The runner that ends a run refuses such a row left untaken, not the server: true only while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs a release of ${EXPECT_MODE_FLOOR} or later or a canary of this server's own build, or while none is. While an earlier one is there, a message naming \`expect_mode\` is 503 \`unavailable\`, nothing written.`, "x-agentrun-serve": "messagemode/1" } },
   "Features/timeline": { live_workflow_rows:{ type: "boolean", description: "Whether a workflow run's rows arrive while it runs.", "x-agentrun-serve": "serve/1" } },
 };
 
@@ -7142,6 +7203,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   fields.push("Capabilities.budgets.pane_ceiling");
   // rates/1: a run's rates, inside its budgets (RUN_LIMITS, on RunCreate and Cost), and the capability that says so.
   fields.push("Capabilities.budgets.rates", "Cost.limits.rates", "RunCreate.limits.rates");
+  // runwake/2: the pull requests a sleeping run waits for, inside its next wake (RUN_WAKE).
+  fields.push("Run.wake.pull_requests", "RunSummary.wake.pull_requests");
   // email/1: the email read tools' scope, inside an agent's own tool settings (AGENT_TOOL_SETTINGS).
   fields.push(...SCOPED_TOOLS.map((name) => `DefinitionInput.tool_settings.${name}.scope`));
   // agentjev/1: an agent's own Jev off on its web tools, inside its tool settings (AGENT_TOOL_SETTINGS).
@@ -7246,7 +7309,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   }
   // A contract field this server takes with a meaning of its own, said on it.
   definition.properties.max_cost_usd = { ...definition.properties.max_cost_usd, "x-agentrun-serve-note": "The agent's default cap of each run started without a max_cost_usd of its own (a run's own wins), kept with its revision: above 0 sets it, 0 clears it (no default), and an edit that leaves the field out keeps the agent's, so leaving a field out never removes a spend limit. An agentic definition's or a workflow's alike." };
-  definition.properties.output_schema = { ...definition.properties.output_schema, "x-agentrun-serve-note": "An agentic definition's alone (a workflow's output is its workflow's): the JSON Schema its final answer's json block meets (its last fenced one, or the whole answer when it is one JSON object), at most 64 KiB, refused at save when it does not compile. A completed run's result.output is that block's value when it meets the schema, else null. An edit that leaves the field out keeps the agent's. A template's answer schema (its manifest's `output`) is set here at apply. Over 32 KiB, a scheduled run is handed only the fields the producing run's schema names in `x-carried`; carried arrays lose entries from the front until they fit, and the run is told how many. A save refuses an `x-carried` that is not unique root property names. `x-artifact` names the string field holding the run's main artifact (`result.artifact`), a root property or one under object properties named with dots (`film.path`): a Markdown string is the report, any other string a run file's path; a save refuses one that names no string property." };
+  definition.properties.output_schema = { ...definition.properties.output_schema, "x-agentrun-serve-note": "An agentic definition's alone (a workflow's output is its workflow's): the JSON Schema its final answer's json block meets (its last fenced one, or the whole answer when it is one JSON object), at most 64 KiB, refused at save when it does not compile. A completed run's result.output is that block's value when it meets the schema, else null. An edit that leaves the field out keeps the agent's. A template's answer schema (its manifest's `output`) is set here at apply. Over 32 KiB, a scheduled run is handed only the fields the producing run's schema names in `x-carried`; carried arrays lose entries from the front until they fit, and the run is told how many. A save refuses an `x-carried` that is not unique root property names. `x-artifact` names the string field holding the run's main artifact (`result.artifact`), a root property or one under object properties named with dots (`film.path`): a Markdown string is the report, any other string a run file's path; a save refuses one that names no string property. `x-landed` names the outside call a run is for (`{any_of: [{tool, args?}], unless}`): a run whose agent is granted one of those tools (its server not connected included) that ends completed or failed with no successful call to it, holding those exact arguments, has `review.kind` `not_landed` and `unless` as its reason. A save refuses any other shape." };
   definition.properties.input_schema = { ...definition.properties.input_schema, "x-agentrun-serve-note": "An agentic definition's alone (a workflow's input is its workflow's own schema): a JSON Schema object schema (`type: object`), at most 64 KiB, refused at save when it does not compile. Every run's `input` is checked against it with the full compiler, by POST /agents/{agent_id}/runs, a trigger's start_run target (at save and when it fires) and a template's triggers, and refused 422 `input_invalid` with an issue at each path (`input.company`, `input.topics.1`). `content` is reserved: named, it is `{type: string}`; it is always taken as text (the run's message). It is required when the schema has no field of its own; when the schema's own fields are all optional, a run gives `content` or one of them, and an input with none is refused at `input.content`. The run's first message is `content`, then the other fields as one fenced json block under the line `Input:`. Absent: `{content: string}`. An edit that leaves the field out keeps the agent's. A template's `inputs` are set here at apply." };
   // A run held open between turns for an attached terminal (store-view.ts turnHeld): working and idle, with its turn's answer.
   const runRead = schemas.Run as Json & { properties: Record<string, Json> };
@@ -7395,6 +7458,11 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   changed.push("POST /runs/{run_id}/stop");
   // messagequestion/1: a message sent as the answer to one question (MessageCreate.question_asked_at) is 412 once that
   // question is not the one the run waits on.
+  const message = schemas.MessageCreate!;
+  delete message.required;
+  message.if = { required: ["answers"] };
+  message.then = { required: ["question_asked_at"], not: { anyOf: [{ required: ["content"] }, { required: ["said"] }] }, properties: { expect_mode: { const: "answer" } } };
+  message.else = { required: ["content"] };
   const sendMessage = (doc.paths["/runs/{run_id}/messages"] as Json).post as Json & { responses: Record<string, Json> };
   sendMessage.responses = { ...sendMessage.responses, ...errors(412) };
   sendMessage.description = `${String(sendMessage.description ?? "").trimEnd()}\nHere a hosted server (\`features.messages.durable_after_message\`) keeps a message's \`Idempotency-Key\` for seven days, not \`limits.idempotency_ttl_s\`: the same key and body answers the first message, and another body is \`409 idempotency_mismatch\`.\n`.trimStart();

@@ -288,3 +288,56 @@ test("a failed call's error whose first line is long, refused: within the length
   assert.ok(once.text.length <= RESULT_ALWAYS_WHOLE_CHARS, `${once.text.length} characters, within ${RESULT_ALWAYS_WHOLE_CHARS}`);
   assert.equal(boundTo(once.text, max, { error: true }).text, once.text, 'bound again: unchanged');
 });
+
+test('a fixed-share claim without reported input counts dense text in tokens, keeps plain text whole, and cuts nothing twice after restore', async () => {
+  const half = { windowShare: 0.5 };
+  const turn = new TurnBudget();
+  const records = [];
+  turn.journal((record) => void records.push(record));
+  turn.open({ calls: 2 });
+
+  const dense = '語'.repeat(60_000);
+  const plain = 'x'.repeat(60_000);
+
+  const denseMax = turn.claim('c1', 100_000, half);
+  assert.equal(denseMax, 75_000);
+  const cut = await turn.bound('c1', dense, denseMax, false);
+  assert.equal(cut.truncated, true);
+  assert.ok(cut.text.length < dense.length);
+  assert.match(cut.text, /^語+\n\[kept \d+ of 60000 characters: [^\n]*context window[^\n]*\]$/);
+  assert.ok(await TurnBudget.resultCharge(cut.text) <= denseMax, 'charge stays within the call limit');
+  // Bounding the already-cut text again before settle changes nothing.
+  const again = await turn.bound('c1', cut.text, denseMax, false);
+  assert.equal(again.text, cut.text);
+  assert.equal(again.truncated, undefined);
+  turn.settle('c1', cut.charge);
+
+  // Plain text of the same length stays whole.
+  const plainMax = turn.claim('c2', 100_000, half);
+  assert.equal(plainMax, 75_000);
+  const kept = await turn.bound('c2', plain, plainMax, false);
+  assert.equal(kept.truncated, undefined);
+  assert.equal(kept.text, plain);
+  assert.equal(kept.charge, plain.length);
+
+  // A reopened turn cuts nothing twice and produces the same cut for a remaining dense call.
+  const reopened = new TurnBudget();
+  reopened.restore(records);
+  const replayMax = reopened.claim('c1', 100_000, half);
+  const replayed = await reopened.bound('c1', cut.text, replayMax, false);
+  assert.equal(replayed.text, cut.text);
+  assert.equal(replayed.truncated, undefined);
+  const nextMax = reopened.claim('c3', 100_000, half);
+  assert.equal(nextMax, denseMax);
+  const nextCut = await reopened.bound('c3', dense, nextMax, false);
+  assert.equal(nextCut.text, cut.text);
+
+  // Without windowShare (smaller windows and other harnesses), bound stays character-only as before.
+  const other = new TurnBudget();
+  other.open({ calls: 2 });
+  const otherMax = other.claim('c1', 100_000);
+  assert.equal(otherMax, 75_000);
+  const otherResult = await other.bound('c1', dense, otherMax, false);
+  assert.equal(otherResult.truncated, undefined);
+  assert.equal(otherResult.text, dense);
+});

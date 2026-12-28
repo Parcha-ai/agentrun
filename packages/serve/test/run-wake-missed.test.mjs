@@ -12,7 +12,7 @@ const DUE = now - 10 * DAY;
 const iso = (ms) => new Date(ms).toISOString();
 const run = (more = {}) => ({ run_id: "run-1", agent_id: "a", status: "completed", ...more });
 const wake = (id, firings, { disabled = null, enabled = false, updatedAt = firings[0]?.[1], until = now + DAY } = {}) => ({
-  row: { id, agentId: "a", enabled, nextAt: enabled ? now + HOUR : null, disabled, updatedAt, target: wakeTarget("run-1", { by: "run", reason: "See.", until: iso(until) }) },
+  row: { id, agentId: "a", source: { kind: "schedule" }, enabled, nextAt: enabled ? now + HOUR : null, disabled, updatedAt, target: wakeTarget("run-1", { by: "run", reason: "See.", until: iso(until) }) },
   firings: firings.map(([status, nominalAt, reason = null, error = null], n) => ({ triggerId: id, key: `${id}-${n}`, status, nominalAt, at: nominalAt, reason, error })),
 });
 /** `wake_missed` of the run whose wakes are `wakes` and whose messages came at `messages`. */

@@ -5,6 +5,7 @@ import { BODY_FIELDS, MESSAGE_FIELDS } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "../errors.js";
 import { cutHanded, handedSecretValues } from "../handed-values.js";
 import { furtherCut, messageRefusal, UNCHECKED_TEXT } from "../message-check.js";
+import { answerText, answerWords, readAnswers, validateAnswers } from "../question-answers.js";
 import { DEFAULT_HARNESS } from "../harness.js";
 import { RUN_EGRESS_OPEN } from "../run-egress.js";
 import type { createIdempotency } from "../idempotency.js";
@@ -13,9 +14,9 @@ import { type ModelAccess, MODEL_ACCESS_CODES, MODEL_ACCESS_FIELD, modelAccessOf
 import { type AccessMove, moveBodyIssues } from "../model-access-move.js";
 import type { ModelKeyTarget } from "../run-model-key.js";
 import { SAID_MAX } from "../learning.js";
-import type { BesideRunner } from "../runner/presence.js";
+import { type BesideRunner, MESSAGE_FILES_ENV } from "../runner/presence.js";
 import type { RunMoment, State, Status } from "../run-view.js";
-import { approve, archiveRun, cancel, cancelStart, type EndRequest, heldEgressOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
+import { approve, archiveRun, cancel, cancelStart, type EndRequest, heldEgressOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, type MessageUploads, modeNotExpected, modeOf, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
 import { CommandRaced, type LaunchSealed, type Store } from "../store/index.js";
 import { staleTurn } from "../turn-budget.js";
 import type { TriggerTargets } from "../trigger-targets.js";
@@ -36,6 +37,7 @@ type Answer = { status: number; body: unknown; headers?: Record<string, string> 
 interface RunCommandDeps<Handed> extends MessageGuards {
   readonly store: RunsStore & Pick<Store, "agents" | "runners" | "mutationReceipt" | "fenceMessage" | "toolAdmissions" | "settings" | "triggers">;
   readonly beside: BesideRunner;
+  serverSecrets(): readonly string[];
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
   apiOnly(): boolean | undefined;
   readonly triggers: Pick<Triggers, "handedMessage" | "restWakes">;
@@ -58,6 +60,12 @@ interface RunCommandDeps<Handed> extends MessageGuards {
    *  is asked for a server token's message, or on a server that checks none. `text`: the message as it would be written,
    *  read only when it is asked. Answers whether it was asked. */
   checkMessage(req: IncomingMessage, run: RunMoment, text: () => Promise<string>): Promise<boolean>;
+  /** Whether this server takes `file_ids` on a message at all (MESSAGE_FILES_ENV). */
+  messageFilesOn: boolean;
+  /** Whether `req`'s message is one the message check asks its host about, which reads its text and none of its files. */
+  filesUnchecked(req: IncomingMessage): boolean;
+  /** A message's `file_ids` checked as a start's are, 422 at the field, for run `runId`. */
+  messageFiles(runId: string, ids: readonly unknown[]): Promise<MessageUploads>;
   needRun(id: string): Promise<RunMoment>;
   runStatusState(id: string): Promise<{ status: Status; state: State }>;
   purgeInTurn(agentId: string, id: string): Promise<void>;
@@ -73,7 +81,7 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
   bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal, keyMove, signInMove,
-  triggers, targets, runWrite, cutHeld, heldValues, beforeSubmit, env, purgeInTurn, checkMessage,
+  triggers, targets, runWrite, cutHeld, heldValues, serverSecrets, beforeSubmit, env, purgeInTurn, checkMessage, messageFilesOn, filesUnchecked, messageFiles,
 }: RunCommandDeps<Handed>) {
   /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
    *  retry after a restart, or on another server on the store, finds it there and never ends a turn started since. */
@@ -219,9 +227,14 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     const signIn = modelAccessOf(body[MODEL_ACCESS_FIELD]);
     const moveIssues = moveBodyIssues(body, sent.model_key !== undefined);
     if (moveIssues.length) throw invalid(moveIssues);
-    const given = body.content;
-    if (typeof given !== "string" || !/\S/.test(given)) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
-    if (given.length > MAX_MESSAGE) throw invalid([{ field: "content", reason: "too_long", message: `content is at most ${MAX_MESSAGE} characters` }]);
+    const answers = readAnswers(body, MAX_MESSAGE);
+    const structured = answers !== undefined;
+    const given = structured ? answerWords(answers) : body.content;
+    if (typeof given !== "string" || (!structured && !/\S/.test(given))) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
+    if (!structured && given.length > MAX_MESSAGE) throw invalid([{ field: "content", reason: "too_long", message: `content is at most ${MAX_MESSAGE} characters` }]);
+    const fileIds = body.file_ids;
+    if (fileIds !== undefined && !Array.isArray(fileIds)) throw invalid([{ field: "file_ids", reason: "wrong_type", message: "file_ids is a list of file ids" }]);
+    if (fileIds !== undefined && hostFiring) throw invalid([{ field: "file_ids", reason: "not_allowed", message: "A message for a trigger firing carries no files: send it without file_ids." }]);
     // The person's own words, when `content` is a host's text around them: what the run's learning keeps of the
     // message (runner/learning-end.ts ownerWords); the model gets `content`. It need not be inside `content`; text
     // shaped like a secret is the learning checker's to refuse, as any correction's is.
@@ -269,10 +282,15 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (after !== undefined && after !== null && typeof after !== "string") throw invalid([{ field: "after_message_id", reason: "wrong_type", message: "after_message_id is a message id, or null, when sent" }]);
     if (after !== undefined && hostFiring) throw invalid([{ field: "after_message_id", reason: "not_allowed", message: "after_message_id does not go with a firing." }]);
     const answer = await keyedMessage(store, req, id, body, Boolean(apiOnly()), async (key) => {
+      // Before anything is read, sent or written for it. A repeat of a message taken while the setting was on is answered above.
+      if (fileIds?.length && !messageFilesOn) throw unsupported("messages.files", `Files on a message are off on this server: its operator turns them on by starting it with ${MESSAGE_FILES_ENV}=1.`);
+      if (fileIds?.length && filesUnchecked(req)) throw unsupported("messages.files", "This server checks each message's text before it is sent, and takes files only from its own backend: send the message without file_ids.");
+      if (structured) validateAnswers(run, asked, answers);
       // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
       const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
       const move = signIn ? await signInMove(run, signIn) : moves ? await keyMove(run, secrets.model!, Object.keys(secrets.keys ?? {})) : undefined;
       const seal = await messageSeal(run, secrets, move?.target);
+      const files = fileIds?.length ? await messageFiles(run.id, fileIds) : undefined;
       if (hostFiring) {
         // Written by the trigger's own door (trigger-targets.ts message) as the trigger's (its origin, its bound, its
         // conversation), never the caller's, the firing marked sent in the same write; a repeat writes nothing and
@@ -293,11 +311,13 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       // The host's text is cut as it is made, of these and of what the run holds then (`cutFor`, read again: another
       // message may hand the run one while the check reads the run); what is written is cut of `cutFor` too, and shows
       // nothing the host's text did not (furtherCut).
-      let cutFor = [...handedSecretValues(secrets), ...(await heldValues(run.id))];
+      const heldNow = async () => [...(structured ? serverSecrets() : []), ...(await heldValues(run.id))];
+      let cutFor = [...handedSecretValues(secrets), ...(await heldNow())];
       let hostText: string | undefined;
       const checked = await checkMessage(req, run, async () => {
-        cutFor = [...cutFor, ...(await heldValues(run.id))];
-        return (hostText = cutHanded(given, cutFor));
+        cutFor = [...cutFor, ...(await heldNow())];
+        const text = structured ? answerWords(cutHanded(answers, cutFor)) : given;
+        return (hostText = cutHanded(text, cutFor));
       });
       // Its mcp_auth and model_key replace the run's in the steer's own write, so the turn it starts uses them.
       // In its agent's delete turn (runWrite): a message that may open the run again never lands under its purge.
@@ -313,7 +333,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       const before = key && !snapshot ? await runStatusState(run.id) : undefined;
       const acknowledge = (mode: MessageMode, messageId: string, view: { status: Status; state: State }) =>
         ({ status: 202, body: { ...messageBody(run.id, messageId, mode, view.status, view.state), ...(lowerTo !== undefined ? { max_cost_usd: lowerTo } : {}) } });
-      const { mode, messageId, acknowledgement } = await runWrite(run.agentId, run.id, async () => {
+      const write = (attempt: number): ReturnType<typeof message> => runWrite(run.agentId, run.id, async () => {
         // Capture the view version before reading the question. A second replica can
         // enter its own runWrite while this one is preparing the command.
         const question = asked ?? (expected === "answer" ? run.questionAskedAt : undefined);
@@ -321,15 +341,31 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         // The run as it is now when the host was asked: it may have moved on (ended, its agent archived, waiting on an
         // approval) while it answered, and the message goes to the run it finds, answered as what it became.
         const now = question === undefined && expected === undefined && !checked ? run : await needRun(run.id);
+        const questions = structured ? validateAnswers(now, asked, answers) : undefined;
         if (target && now.terminalKind !== "completed" && !now.loginStopped) throw turn ? staleTurn() : modeNotExpected(modeOf(now));
         if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
         if (question !== undefined && (mark === undefined || now.questionAskedAt !== question || now.ambiguousQuestion)) {
           const why = now.ambiguousQuestion ? "the question timestamp is ambiguous" : now.questionAskedAt === undefined ? "the run waits on no question now (answered meanwhile, or it went on)" : `the run waits on another question, asked at ${now.questionAskedAt}`;
           throw new ApiError("precondition_failed", `Not sent: ${why}. Read the run again.`, { details: { reason: "question_not_pending", question_asked_at: now.questionAskedAt ?? null } });
         }
-        const content = await cutHeld(run.id, given, cutFor);
-        if (hostText !== undefined && !furtherCut(content, hostText)) throw messageRefusal(UNCHECKED_TEXT)!;
-        const said = typeof words === "string" ? await cutHeld(run.id, words, cutFor) : undefined;
+        let content: string;
+        let said: string | undefined;
+        let forget = learn === false;
+        let kept: typeof answers;
+        if (structured && questions) {
+          const values = [...cutFor, ...(await heldNow())];
+          kept = cutHanded(answers, values);
+          validateAnswers(now, asked, kept);
+          const own = answerWords(kept);
+          if (cutHanded(own, values) !== own || (hostText !== undefined && !furtherCut(own, hostText))) throw messageRefusal(UNCHECKED_TEXT)!;
+          if (!own || [...own].length > SAID_MAX) forget = true;
+          if (!forget) said = own;
+          content = cutHanded(answerText(questions, kept), values);
+        } else {
+          content = await cutHeld(run.id, given, cutFor);
+          if (hostText !== undefined && !furtherCut(content, hostText)) throw messageRefusal(UNCHECKED_TEXT)!;
+          said = typeof words === "string" ? await cutHeld(run.id, words, cutFor) : undefined;
+        }
         if (after !== undefined) await refuseSuperseded(store, run.id, after as string | null);
         let lower: LowerCap | undefined;
         if (lowerTo !== undefined) {
@@ -340,6 +376,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         return message(store, now, content, {
           env,
           ...(lower ? { lower, beside } : {}),
+          ...(files ? { files, beside } : {}),
           ...(secrets.model !== undefined ? { newKey: { beside } } : {}),
           ...(after !== undefined ? { afterMessageId: after as string | null } : {}),
           ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
@@ -347,15 +384,20 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           ...(move ? { relaunch: move.relaunch } : {}),
           ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
           ...(key && before ? { anyMode: true, receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, mode === "follow_up" ? { status: "queued", state: "working" } : before) }) } : {}),
-          ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}) });
+          ...(kept !== undefined ? { questionAnswers: kept, answers: "question" as const } : {}),
+          ...(said !== undefined ? { said } : {}), ...(forget ? { learn: false as const } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(!structured && (expected === "steer" || expected === "answer") ? { steerOnly: true } : {}) });
       }).catch(async (error: unknown) => {
         if (!(error instanceof CommandRaced)) throw error;
         const current = await needRun(run.id);
-        if (current.questionAskedAt && current.questionAskedAt === (asked ?? run.questionAskedAt)) {
+        if (current.questionAskedAt && !current.ambiguousQuestion && current.questionAskedAt === (asked ?? run.questionAskedAt)) {
+          // Releasing the runner's claim can move the mark without changing the question.
+          // CommandRaced rolled back the write. Recheck the run and text under a fresh mark.
+          if (attempt < 3) return write(attempt + 1);
           throw new ApiError("unavailable", "The run changed while answering. Retry the same answer with its original key.");
         }
         throw new ApiError("precondition_failed", "The question is no longer pending.", { details: { reason: "question_not_pending", question_asked_at: current.questionAskedAt ?? null } });
       });
+      const { mode, messageId, acknowledgement } = await write(1);
       return acknowledgement ?? acknowledge(mode, messageId, snapshot ?? await runStatusState(run.id));
     }, turn === undefined ? undefined : "message");
     return send(res, answer.status, answer.body, answer.headers);

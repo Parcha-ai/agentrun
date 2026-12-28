@@ -9,12 +9,14 @@ import { agent, CLASSIC, CODE, lookupBy, outputs, ROOT, skip, spawn, until, word
 
 /** Holds back what Codex says of the sub-agents' own threads while `on`, from its next app-server on. `first`: the next call
  *  of that kind is heard of only after the turn it starts, with all that follows it, and with `kept` not before `go()`. */
-const late = { on: false, held: [], order: [], kinds: [], first: undefined };
+const late = { on: false, held: [], heldBy: new Set(), open: new Set(), order: [], kinds: [], first: undefined, parked: undefined };
 const read = AppServer.prototype.read;
 AppServer.prototype.read = function () {
   const tell = this.options.onNotification;
   const kids = new Set();
   const begun = new Map();
+  const open = new Set();
+  late.open = open;
   let main;
   let parked;
   const hear = (n) => {
@@ -22,8 +24,10 @@ AppServer.prototype.read = function () {
     if (item?.agentThreadId) kids.add(item.agentThreadId), late.kinds.push(item.kind);
     // Its turn may be told before the call that gave it: any thread but the first to start a turn is a sub-agent's.
     if (n.method === 'turn/started' && (main ??= threadId) !== threadId) kids.add(threadId);
+    if (n.method === 'turn/started' && kids.has(threadId)) open.add(threadId);
+    if (n.method === 'turn/completed' && kids.has(threadId)) open.delete(threadId);
     if (n.method === 'turn/started' || n.method === 'turn/completed') late.order.push(`${kids.has(threadId) ? 'sub-agent' : 'main'} ${n.method.slice(5)}`);
-    if (late.on && kids.has(threadId) && parked?.id !== threadId) return void late.held.push(() => tell(n));
+    if (late.on && kids.has(threadId) && parked?.id !== threadId) return late.heldBy.add(threadId), void late.held.push(() => tell(n));
     tell(n);
   };
   /** The turn is told: the call may be too, at once or at `go()`. */
@@ -31,6 +35,7 @@ AppServer.prototype.read = function () {
     const { after } = parked;
     late.go = () => {
       parked = undefined;
+      late.parked = undefined;
       after.forEach(hear);
     };
     if (!late.kept) late.go();
@@ -41,8 +46,9 @@ AppServer.prototype.read = function () {
       late.first = undefined;
       // The turn it starts may be told before it: the sub-agent's first for a spawn, its second for work given again.
       const told = (begun.get(item.agentThreadId) ?? 0) > (item.kind === 'started' ? 0 : 1);
-      if (!told || late.kept) parked = { id: item.agentThreadId, after: [n] };
+      if (!told || late.kept) parked = { id: item.agentThreadId, after: [n] }, late.parked = item.agentThreadId;
       if (told && late.kept) {
+        late.heldBy.clear();
         for (const one of late.held.splice(0)) one();
         letGo();
       }
@@ -56,11 +62,12 @@ AppServer.prototype.read = function () {
   return read.call(this);
 };
 const hold = (t) => {
-  Object.assign(late, { on: true, held: [], order: [], kinds: [] });
-  t.after(() => Object.assign(late, { on: false, first: undefined, kept: false }));
+  Object.assign(late, { on: true, held: [], heldBy: new Set(), order: [], kinds: [], parked: undefined });
+  t.after(() => Object.assign(late, { on: false, heldBy: new Set(), first: undefined, kept: false, parked: undefined }));
 };
 const release = () => {
   late.on = false;
+  late.heldBy.clear();
   for (const one of late.held.splice(0)) one();
 };
 const children = (w) => w.bodies.filter((one) => one.who !== ROOT);
@@ -90,7 +97,16 @@ const bothInLog = (w, name, id, turns) => until(async () => {
   return lines.filter(([own, line]) => own && line.includes('"task_started"')).length >= turns && lines.some(([own, line]) => !own && line.includes('"function_call"') && line.includes(`"name":"${name}"`));
 });
 /** The main thread's turn is over, whatever a sub-agent's turn says before or after it. */
-const mainRests = () => until(() => late.order.findLast((one) => one.startsWith('main ')) === 'main completed').catch((error) => assert.fail(`${error.message}; heard: ${late.order.join(', ')}`));
+const mainRests = (w, a) => until(() => late.order.findLast((one) => one.startsWith('main ')) === 'main completed').catch(async (error) => {
+  const turn = await Promise.race([
+    a.turnEnd().then((end) => `turn ended (${end.status})`, (cause) => `turn ended (rejected: ${cause?.name ?? 'Error'})`),
+    new Promise((resolve) => setImmediate(() => resolve('turn open'))),
+  ]);
+  const names = new Map([...w.children().values()].map((one) => [one.id, one.title]));
+  const held = [...new Set(late.on ? [...late.open, ...late.heldBy, ...(late.parked ? [late.parked] : []), ...[...w.children().values()].filter((one) => one.state !== 'idle').map((one) => one.id)] : late.parked ? [late.parked] : [])].map((id) => names.get(id) ?? id);
+  const requests = w.asked.map((id) => (id === undefined ? 'main' : (names.get(id) ?? `sub-agent(${id})`)));
+  assert.fail(`${error.message}; ${turn}; held open: ${held.length ? held.join(', ') : 'none'}; requests: ${requests.length ? requests.join(', ') : 'none'}; heard: ${late.order.join(', ')}`);
+});
 
 for (const model of [CODE, CLASSIC]) for (const what of ['new', 'resting', 'new and written to']) test(`${model}: a turn waits for the work it gave a ${what} sub-agent, heard of only after the main thread rests`, { skip, timeout: 60_000 }, async (t) => {
   const w = world(t, model, async (who, k) => {
@@ -105,7 +121,7 @@ for (const model of [CODE, CLASSIC]) for (const what of ['new', 'resting', 'new 
   const a = await w.open_();
   await a.send('go');
   await until(() => late.on);
-  await mainRests();
+  await mainRests(w, a);
   let ended = false;
   const end = a.turnEnd().finally(() => (ended = true));
   await new Promise((r) => setTimeout(r, 1_200));
@@ -198,7 +214,7 @@ for (const model of [CODE, CLASSIC]) test(`${model}: a turn does not wait for a 
   hold(t);
   const a = await w.open_();
   await a.send('go');
-  await mainRests();
+  await mainRests(w, a);
   const from = Date.now();
   assert.equal((await a.turnEnd()).status, 'completed');
   assert.ok(Date.now() - from < 5_000, `${Date.now() - from} ms`);
@@ -236,7 +252,7 @@ for (const model of [CODE, CLASSIC]) test(`${model}: a cap with no room for a su
   hold(t);
   const a = await w.open_();
   await a.send('go');
-  await mainRests();
+  await mainRests(w, a);
   release();
   const end = await a.turnEnd();
   t.diagnostic(JSON.stringify({ end, asked: w.asked.map((id) => (id ? 'sub-agent' : 'main')), sent: w.bodies.map((one) => one.who), booked: w.booked.length }));
@@ -274,7 +290,7 @@ for (const model of [CODE, CLASSIC]) test(`${model}: a stop before a sub-agent b
   hold(t);
   const a = await w.open_();
   await a.send('go');
-  await mainRests();
+  await mainRests(w, a);
   const from = Date.now();
   await a.interrupt();
   await a.turnEnd().catch(() => undefined);
@@ -325,7 +341,7 @@ for (const swapped of [false, true]) for (const model of [CODE, CLASSIC]) for (c
   const stop = new AbortController();
   const a = await w.open_(stop.signal);
   await a.send('go');
-  await mainRests();
+  await mainRests(w, a);
   const { id } = await childA(w);
   await bothInLog(w, 'spawn_agent', id, fork === 'all' ? 2 : 1);
   stop.abort();
@@ -429,7 +445,7 @@ for (const model of [CODE, CLASSIC]) test(`${model}: a sub-agent whose turn is i
   const stop = new AbortController();
   const a = await w.open_(stop.signal);
   await a.send('go');
-  await mainRests();
+  await mainRests(w, a);
   await until(() => children(w).length === 1);
   const { id } = await childA(w);
   await until(async () => (await w.store.read('s1')).some(({ data }) => data?.input?.streams?.[`rollout:${id}`]?.entries.some((one) => one.data.includes('"task_started"'))));
@@ -496,7 +512,7 @@ for (const model of [CODE, CLASSIC]) for (const swapped of [false, true]) test(`
   const a = await w.open_(first.signal);
   await a.send('go');
   await until(() => late.on);
-  await mainRests();
+  await mainRests(w, a);
   await until(() => children(w).length === 2);
   assert.equal(late.first, undefined);
   const { id } = await childA(w);
@@ -562,7 +578,7 @@ for (const model of [CODE, CLASSIC]) test(`${model}: work given again whose turn
   const starts = async (its) => (await w.store.read('s1')).flatMap(({ data }) => Object.entries(data?.input?.streams ?? {})).filter(([name]) => name.startsWith('rollout:') && name.endsWith(id) === its).flatMap(([, { entries }]) => entries).filter((one) => one.data.includes('"task_started"')).length;
   await until(async () => (await starts(true)) === 2);
   late.go();
-  await mainRests();
+  await mainRests(w, a);
   await lose(a, first);
   assert.equal((await marksOf(w)).filter((one) => one.given).length, 1, 'the mark of its first work alone');
   const [asked, booked, turns] = [w.asked.length, w.booked.length, await starts(false)];

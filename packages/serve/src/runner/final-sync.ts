@@ -1,8 +1,9 @@
-// A synced folder's final sync, made before the run's end or park is written (the spec's beforeRelease), so it runs under
+// The final sync of a run's folder in its computer: a synced folder's, made before the run's end or park is written (the
+// spec's beforeRelease), and an Archil mount's own save, before the end alone (resolve-computer.ts). So it runs under
 // the run's live claim: a failure, or a sync that did not finish within its deadline, is said on the run's root
 // (FOLDER_SYNC_FAILED), where a release after the end could say it nowhere (the fence refuses every write once the claim
 // is gone). The run goes on to its end or park whatever the sync answered: its outcome is the run's own. The release that
-// lets the computer go after makes no second sync (resolve-computer.ts StartedComputer.final).
+// lets the computer go after makes no second sync of a synced folder (resolve-computer.ts StartedComputer.final).
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Result } from "@parcha/agentrun-computer";
 import { type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";

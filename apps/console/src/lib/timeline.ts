@@ -37,11 +37,13 @@ export const rowFailed = (row: TimelineRow) => (row.tool_status === "failed" && 
  *  nothing failed. A request that failed at the cap is an `error` row with no `paused`. */
 export const rowPaused = (row: TimelineRow) => row.paused === true;
 
+type AskedQuestion = NonNullable<TimelineRow["questions"]>[number] & { picked: string[] };
+
 /** One step of a run as a person reads it: a row, and what folds into it. `ms`: how long a tool took (its call to its
  *  result; absent for a media job, whose end is not recorded); `saved`: the file it saved; `times` and `until`: a failure repeated in a row,
  *  how many times and its last; `detail`: what opens under it (a tool's input, then its result); `above`: a question
  *  the page shows above the timeline while the run waits on it, so the step points there instead of saying it again. */
-export type Step = { row: TimelineRow; ms?: number; saved?: string; times?: number; until?: string; detail?: string | null; above?: boolean };
+export type Step = { row: TimelineRow; questions?: AskedQuestion[]; ms?: number; saved?: string; times?: number; until?: string; detail?: string | null; above?: boolean };
 
 /** A run's rows told as steps. The server sends a call row, then its result row.
  *  - Each tool's result folds into its call: one step, its outcome without the trailing ": ok", how long it took. A
@@ -59,6 +61,9 @@ export function steps(rows: readonly TimelineRow[]): Step[] {
   const asked = (r: TimelineRow) => waited.has(r.id) || (r.tool_use_id ? waited.has(results.get(r.tool_use_id)?.id ?? "") : false);
   const lastUsage = rows.findLast((r) => r.kind === "usage");
   const out: Step[] = [];
+  // One ask can span several waiting rows. The next user message in that conversation
+  // answers the whole group, even when it contains only free text.
+  const pending = new Map<number | undefined, Map<number, AskedQuestion>>();
   const byCall = new Map<string, Step>();
   // The step the row before this one belongs to: a phase's saved file goes to the step of the result it follows.
   let before: Step | undefined;
@@ -90,6 +95,26 @@ export function steps(rows: readonly TimelineRow[]): Step[] {
         detail: parts.length === 2 ? `${parts[0]}\n\n→ ${parts[1]}` : parts[0] ?? null,
       };
     } else step = { row: r };
+    const conversation = r.conversation_id;
+    if (r.kind === "waiting" && r.questions?.length) {
+      const first = r.first ?? 0;
+      const group = (first > 0 && pending.get(conversation)) || new Map<number, AskedQuestion>();
+      pending.set(conversation, group);
+      if (r.questions.some(q => q.options?.length)) {
+        step.questions = r.questions.map((q, i) => {
+          const question: AskedQuestion = { ...q, picked: [] };
+          group.set(first + i, question);
+          return question;
+        });
+      }
+    } else if (r.kind === "user_message") {
+      const group = pending.get(conversation);
+      for (const answer of r.answers ?? []) {
+        const question = group?.get(answer.question);
+        if (question && answer.picked) question.picked = answer.picked;
+      }
+      pending.delete(conversation);
+    }
     out.push(step);
     if (r.kind === "tool_use" && r.tool_use_id) byCall.set(r.tool_use_id, step);
     before = step;

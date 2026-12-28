@@ -71,11 +71,12 @@ function syncedComputer() {
   const root = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lost-synced-")));
   dirs.push(root);
   const computer = fakeComputer(root, { readBack: { kind: "sync", epoch: 3 }, exec: () => (writeFileSync(join(root, "out.txt"), "made by the exec\n"), undefined) });
-  const tar = [];
-  computer.overrides["tar.push.begin"] = () => ({ id: "push-1" });
-  computer.overrides["tar.push.write"] = ({ data }) => (tar.push(Buffer.from(data, "base64")), {});
-  computer.overrides["tar.push.end"] = () => {
-    const extracted = spawnSync("tar", ["-x", "-C", root], { input: Buffer.concat(tar.splice(0)) });
+  const pushes = [];
+  computer.overrides["tar.push.begin"] = () => ({ id: `push-${pushes.push([])}` });
+  const of = (id) => pushes[Number(id.slice("push-".length)) - 1];
+  computer.overrides["tar.push.write"] = ({ id, data }) => (of(id).push(Buffer.from(data, "base64")), {});
+  computer.overrides["tar.push.end"] = ({ id }) => {
+    const extracted = spawnSync("tar", ["-x", "-C", root], { input: Buffer.concat(of(id).splice(0)) });
     if (extracted.status !== 0) throw new Error(`tar: ${extracted.stderr}`);
     return { entries: readdirSync(root).length };
   };
@@ -97,7 +98,7 @@ function syncedComputer() {
  * machine left as it was; `record.releaseFails`: a delete answers a failure. `signal`: the claim's. `runs`: the store's
  * runs, which the claim reads its own row from.
  */
-async function claim({ signal, runs, recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec, onLost, image, pins = {} } = {}) {
+async function claim({ signal, runs, recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec, onLost, onSandboxLost, image, pins = {} } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lost-computer-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -226,6 +227,7 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
     ...(noExec === undefined ? {} : { noExec }),
     ...(signal === undefined ? {} : { signal }),
     ...(onLost === undefined ? {} : { onLost }),
+    ...(onSandboxLost === undefined ? {} : { onSandboxLost }),
   });
   const answer = await at(3);
   const client = answer.computer.computer.client;
@@ -481,6 +483,19 @@ test("a loss found outside the run's tool calls tells onLost once, in serve's wo
   record.lose = (id) => id === "c2";
   await inCall(...STAT);
   assert.equal(told.length, 2, "the new one's loss is told as well");
+  await answer.release();
+});
+
+test("a run told of its sandbox's loss for its background commands still has its next tool call say it", async () => {
+  const told = [];
+  const { record, client, inCall, answer } = await claim({ onSandboxLost: () => void told.push(1) });
+  record.lose = (id) => id === "c1";
+  await client.call(...STAT); // Found outside a tool call, for example by the owner's channel.
+  assert.equal(told.length, 1);
+  const next = await inCall(...STAT);
+  assert.equal(next.ok, false);
+  assert.match(next.error.message, /^The computer was lost before this call ran\. It did not run\./);
+  assert.equal((await inCall(...STAT)).ok, true, "the call after it runs on the new one");
   await answer.release();
 });
 
@@ -798,6 +813,54 @@ test("a first synced sandbox that stops answering while the folder is pushed int
     assert.deepEqual(paused, []);
     assert.deepEqual((await intervalsOf(store)).map(([id, ended]) => [id, ended]).sort(), [["c1", true], ["c2", false]]);
     await answer.release();
+  }
+});
+
+/** A first start whose folder has four large files, so four pushes are open at once, each stuck in its second write until
+ *  `ends(id)` says what they answer. */
+async function stuckPushes(ends, options = {}) {
+  const disk = new FakeArchilDisk();
+  for (let i = 0; i < 4; i++) disk.files.set(`${SYNCED}/large${i}.bin`, Buffer.alloc(17 * 1024 * 1024, i));
+  const made = await claim({ synced: disk, lazy: true, ...options });
+  let writes = 0;
+  let stuck = 0;
+  let all;
+  const allStuck = new Promise((resolve) => (all = resolve));
+  const over = allStuck.then(ends);
+  made.record.fail = (id, method) => {
+    if (id !== "c1" || method !== "tar.push.write" || ++writes <= 5) return undefined;
+    if (++stuck === 4) all();
+    return over;
+  };
+  return { ...made, stat: await made.inCall(...STAT), stuck: () => stuck };
+}
+
+test("a computer that goes silent under four pushes at once ends by what ends one: its stream lost, the opening fails once, it is let go once and its time ends once, and another serves the call", async () => {
+  const { record, answer, stat, paused, store, stuck } = await stuckPushes(() => NO_ANSWER, { runs: { get: async () => ({ epoch: 3 }), workspace: async () => null } });
+  assert.equal(stat.ok, true, JSON.stringify(stat));
+  assert.equal(stuck(), 4);
+  assert.deepEqual(record.requests, [CLAIM, `${CLAIM}#push-2`]);
+  assert.deepEqual(record.released, [["c1", "delete"]]);
+  assert.deepEqual(paused, []);
+  assert.deepEqual((await intervalsOf(store)).sort(), [["c1", true], ["c2", false]]);
+  await answer.release();
+  assert.deepEqual((await intervalsOf(store)).sort(), [["c1", true], ["c2", true]]);
+});
+
+test("a stop, or a refused write, under four pushes at once: the opening ends, the computer is let go once and its time ends once, and no push is asked for more after it", async () => {
+  for (const [what, end] of [["stopped", (stop) => { stop.abort(); return { code: "aborted", message: "aborted" }; }], ["refused", () => ({ code: "refused", message: "no room" })]]) {
+    const stop = new AbortController();
+    const { record, answer, stat, store } = await stuckPushes(() => end(stop), { signal: stop.signal });
+    assert.equal(stat.ok, false, what);
+    assert.deepEqual(record.requests, [CLAIM], what);
+    assert.deepEqual(record.released, [["c1", "delete"]], what);
+    assert.deepEqual(await intervalsOf(store), [["c1", true]], what);
+    const calls = record.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(record.calls.length, calls, `${what}: nothing after its end`);
+    await answer.release().catch(() => {});
+    assert.deepEqual(record.released, [["c1", "delete"]], `${what}: the claim's release lets nothing go again`);
+    assert.deepEqual(await intervalsOf(store), [["c1", true]], what);
   }
 });
 

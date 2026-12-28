@@ -90,6 +90,7 @@ import { answerBudget, childRow, CUT_ENTRY, forgetServedAnswers, isCliRecord, LI
 import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { costOfRun, type RunReadState, readRun, readRunReads, runReadState } from "./store-reads/runs.js";
 import { feedbackOf, type KeptEnd, keptEndOf } from "./runner/feedback-round.js";
+import type { MadeAt } from "./token-made.js";
 import { CutNotReadYet, type RunCut, runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
 import { RowCutUnserved } from "./row-cut-pool.js";
 import { Turns } from "./turns.js";
@@ -125,6 +126,8 @@ export interface ViewDeps {
   readonly serverSecrets: () => string[];
   /** Those of serverSecrets that are made while the server runs and soon stop working (ServerSecrets.passingValues). */
   readonly passingSecrets?: () => string[];
+  /** When one of them was made (token-made.ts). */
+  readonly madeAt?: MadeAt;
   readonly signIns?: SignInReader;
   /** The server's seal key, which opens what a run's caller handed it while its launch holds it (run-cut.ts runCutValues);
    *  undefined when it has none, and a run that holds some is then withheld. */
@@ -156,7 +159,7 @@ const STATUS_OF: Record<Exclude<RunReadState, "running">, Status> = { completed:
 type HoldEntry = { readonly kind: string; readonly conversationId?: unknown; readonly data?: unknown };
 /** Whether an entry of `kind` starts a turn: a CLI's turn start, or the message pi opens each of its turns with (a
  *  trigger's under the host's kind, KINDS.input). */
-const startsTurn = (kind: string): boolean => kind === KINDS.turnStart || kind === "pi.user" || kind === KINDS.input;
+export const startsTurn = (kind: string): boolean => kind === KINDS.turnStart || kind === "pi.user" || kind === KINDS.input;
 /** Whether the newest hold `isHold` finds is still in force: no entry `ends` it later in its own conversation, the
  *  root's. A run's entries come a conversation at a time, so a subagent's come after every one of the root's. */
 const holdStands = (entries: readonly HoldEntry[], isHold: (entry: HoldEntry) => boolean, ends: (kind: string) => boolean): boolean => {
@@ -315,9 +318,9 @@ const endErrorOf = (run: Pick<StoreRun, "rows" | "harness" | "wentOnFrom">, summ
 };
 
 /** An escalated run's review: as its end kept it (`kept`, the escalate node's kind, label and summary), else its row's
- *  summary as the reason. */
+ *  summary as the reason. A failed run serves the one its end kept (landed.ts: its call never landed). */
 type SavedReview = { kind: string | null; node: string | null; reason: string };
-const reviewOfRow = (state: RunReadState, summary: string | null, kept?: SavedReview): SavedReview | null => (state !== "escalated" ? null : (kept ?? { kind: null, node: null, reason: summary ?? "The workflow escalated." }));
+const reviewOfRow = (state: RunReadState, summary: string | null, kept?: SavedReview): SavedReview | null => (state === "failed" ? (kept ?? null) : state !== "escalated" ? null : (kept ?? { kind: null, node: null, reason: summary ?? "The workflow escalated." }));
 const reviewAt = (review: SavedReview | null, endedAt: string): (SavedReview & { at: string }) | null => (review ? { kind: review.kind, node: review.node, reason: review.reason, at: endedAt } : null);
 
 /** A run's facts as statusOf and momentOf read them, built from the run's journal: whether it stands parked at its cap
@@ -393,7 +396,8 @@ interface StoreRun {
   readonly approvalsMode: Approvals;
   /** Output recorded on the end of a workflow or media program, or null when absent. */
   readonly output: unknown;
-  /** An escalated workflow run's review, as its end kept it (EndData.review); undefined when it kept none. */
+  /** The review its end kept (EndData.review: an escalated run's, or a failed one's whose call never landed); undefined
+   *  when it kept none. */
   readonly review?: EndData["review"];
   /** The answer stop from the served job end, including a kept end during look-back. */
   readonly stop?: StopEvidence;
@@ -854,10 +858,10 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // Workflows and media programs record their structured output on the end entry.
   const end = row.kind === "workflow" || launch?.mediaProgram ? records.entries.findLast((entry) => entry.kind === KINDS.end) : undefined;
   const output = (end?.data as EndData | undefined)?.output ?? null;
-  // An escalated workflow run's review, as its end kept it (the escalate node's kind, label and summary).
-  const review = (end?.data as EndData | undefined)?.review;
   // Why a failed run failed, as the end it is served by kept it: a look-back's kept end (its job's), else its newest end.
-  const servedEnd: Pick<EndData, "state" | "stop" | "outputTokens" | "cause" | "modelKeySpent"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
+  const servedEnd: Pick<EndData, "state" | "stop" | "outputTokens" | "cause" | "modelKeySpent" | "review"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
+  // An escalated run's review, as that end kept it (a workflow's escalate node, or an agentic run's x-landed).
+  const review = servedEnd?.review;
   const stop = stopEvidenceOf(records.entries, servedEnd, lookingBack !== undefined);
   // Its class, when its end kept one this server knows (a run's process writes its end: anything else is not served).
   const failureCause = isFailureCause(servedEnd?.cause) ? servedEnd.cause : undefined;
@@ -1598,6 +1602,15 @@ export async function summaryOverStore(store: Store, runId: string, deps: ViewDe
   return run && summaryOfView(await viewOfRun(store, runId, deps, run, undefined, "summary"));
 }
 
+function listedPending(pending: Pending) {
+  if (pending?.kind !== "question" || !pending.questions) return pending;
+  const { questions, ...rest } = pending;
+  const [q] = questions;
+  if (!q) return rest;
+  const single = questions.length === 1 && q.options && !q.multiSelect && q.options.every(o => !o.preview && !o.left_out);
+  return { ...rest, first_question: q.question, ...(single ? { questions } : { question_count: questions.length }) };
+}
+
 /** What a list shows of a run's view (summaryOverStore). */
 export function summaryOfView(view: Record<string, unknown>): Record<string, unknown> {
   const { run_id, agent_id, agent_version, console_url, revision, kind, sha, status, state, title, effort, created_at, ended_at, error, review, pending, cost, stopped_for, budget_refused_calls, archived_at, imported_from, trigger, labels, learning } = view as Record<string, unknown>;
@@ -1609,7 +1622,7 @@ export function summaryOfView(view: Record<string, unknown>): Record<string, unk
     ...(view.native ? {native:view.native} : {}),
     ...(effort ? { effort } : {}),
     ...(view.idle_paused ? { idle_paused: true } : {}),
-    created_at, ended_at, error, review, pending, cost, stopped_for, budget_refused_calls, archived_at, imported_from, trigger, labels,
+    created_at, ended_at, error, review, pending: listedPending(pending as Pending), cost, stopped_for, budget_refused_calls, archived_at, imported_from, trigger, labels,
     learning: learning ? shortOf(learning as Parameters<typeof shortOf>[0]) : null,
     // Read off the run's record, so a list carries it with no read of the run's journal.
     path: view.path, workflow: view.workflow,
@@ -1766,7 +1779,7 @@ export async function momentOverStore(store: Store, runId: string, deps: ViewDep
   // What is archived of it: its agent (whose archive holds its runs too, so it is said first: unarchiving the run alone would
   // not open it), else the run's own archive time.
   const archived = (await store.agents.get(run.row.agent))?.archivedAt ? "agent" : run.row.archivedAt ? "run" : undefined;
-  const moment = momentOf(run.view, factsOf(run), run.live);
+  const moment = momentOf(run.view, factsOf(run), run.live, !run.unshown);
   const loginStopped = stoppedTurn(run.view, statusOf(run.view, factsOf(run))) && loginStopOf(run, run.runRow.summary, undefined).reason !== undefined;
   return { ...moment, ...(loginStopped ? { loginStopped } : {}), ...(run.paneCeilingUsd !== undefined ? { paneCeilingUsd: run.paneCeilingUsd } : {}), ...(archived ? { archived } : {}) };
 }

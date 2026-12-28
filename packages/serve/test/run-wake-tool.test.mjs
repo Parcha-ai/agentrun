@@ -14,7 +14,7 @@ import { fakeDesktopProvider } from "./computer-live-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
-import { fakeClock, firings, until } from "./trigger-support.mjs";
+import { armed, fakeClock, firings, LOOK_MS, until } from "./trigger-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { killed, processOn } from "./webhook-support.mjs";
@@ -35,9 +35,11 @@ async function server(t, options = {}) {
   const { api, store } = await serve(t, { triggerClock: clock, faux: FAUX_WAKE, harnessTable: fauxTable(FAUX_WAKE), childRuns: {}, ...options });
   // A run's wake is set by its runner, on the machine's clock: time goes on from there, however long the run took to start,
   // and only once the timer is armed, since a look under way would miss it.
-  const on = async (seconds) => {
-    await until(() => clock.timer !== null, 30_000, "the timer is armed");
-    clock.to(new Date(Math.max(clock.now(), Date.now()) + seconds * 1000).toISOString());
+  // When checking for no second message, only the next periodic look may be armed.
+  const on = async (seconds, { idle = false } = {}) => {
+    const at = Math.max(clock.now(), Date.now()) + seconds * 1000;
+    await armed(clock, idle ? clock.now() + LOOK_MS : at, 30_000);
+    clock.to(new Date(at).toISOString());
   };
   return { api, store, clock, on };
 }
@@ -328,7 +330,7 @@ for (const [what, end, words] of [
     await on(615);
     const last = (await messages(api, run, given + 1)).at(-1);
     assert.ok(last.includes("(Wake trg-other, ") && !last.includes(id), last);
-    await on(5);
+    await on(5, { idle: true });
     await sleep(1_500);
     assert.equal((await messages(api, run, given + 1)).length, given + 1, "one turn");
     assert.equal(requests(), asked + 1, "of one request");
@@ -351,7 +353,7 @@ for (const [when, looked] of [["after the server looked at it", true], ["before 
     assert.equal((await messages(api, run, before)).length, before);
     await on(615);
     assert.equal((await messages(api, run, before + 1)).length, before + 1);
-    await on(5);
+    await on(5, { idle: true });
     await sleep(1_500);
     assert.equal((await messages(api, run, before + 1)).length, before + 1, "once");
     assert.equal((await store.triggers.get(id)).enabled, true);
@@ -630,7 +632,7 @@ test("a run's ended wakes: the newest five stay, spent and at rest together, and
     for (const [id, disabled] of kinds) {
       clock.now += 60_000;
       await store.triggers.create({ id: `${runId}-${id}`, agentId: "agent-1", name: `${runId} ${id}`, enabled: true, source: { kind: "schedule", at }, nextAt: NOW - 60_000, catchupWindowS: 3_600, target: wakeTarget(runId, { by: "run", reason: "Look." }) });
-      await store.triggers.update(`${runId}-${id}`, { enabled: false, nextAt: null, disabled });
+      await store.triggers.update(`${runId}-${id}`, { enabled: false, nextAt: null, disabled: disabled && { ...disabled, at: new Date(clock.now).toISOString() } });
     }
     await before();
     return next(runId);
@@ -642,6 +644,9 @@ test("a run's ended wakes: the newest five stay, spent and at rest together, and
   };
   assert.deepEqual(await left("rest", [1, 2, 3, 4, 5, 6, 7].map((n) => [`r${n}`, rests])), { ids: ["r3", "r4", "r5", "r6", "r7"], refused: undefined });
   assert.deepEqual(await left("both", [["s1", null], ["r2", rests], ["s3", null], ["r4", rests], ["r5", rests], ["s6", null], ["r7", rests]]), { ids: ["r4", "r5", "r7", "s3", "s6"], refused: undefined });
+  // A repeating wake set before all of them that ended after them.
+  const last = async () => store.triggers.update("last-r1", { enabled: false, nextAt: null, disabled: { ...rests, at: new Date(clock.now + 60_000).toISOString() } });
+  assert.deepEqual(await left("last", [1, 2, 3, 4, 5, 6].map((n) => [`r${n}`, rests]), last), { ids: ["r1", "r3", "r4", "r5", "r6"], refused: undefined }, "by when they ended, not by when they were set");
   const person = (reason) => ({ at, reason });
   const kept = await left("person", [["gone", person("removed_by_person")], ["off", person("turned_off_by_person")], ...[1, 2, 3, 4, 5, 6].map((n) => [`r${n}`, rests])]);
   assert.match(kept.refused, /a person took a wake of yours away/);

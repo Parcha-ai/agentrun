@@ -1725,6 +1725,200 @@ for (const lost of ["at once", "later"]) test(`a start sent whose answer never c
   await answer.release();
 });
 
+const outside = AsyncLocalStorage.snapshot();
+/** The claim's client as a run's own process has it: over the channel, each call with the ledger it is made in. */
+async function acrossChannel(t, answer) {
+  const [runnerEnd, childEnd] = duplexPair();
+  // What comes from another process comes in no context of its caller's.
+  for (const end of [runnerEnd, childEnd]) {
+    const emit = end.emit.bind(end);
+    end.emit = (...event) => outside(() => emit(...event));
+  }
+  const runner = new Channel(runnerEnd, { within: (carried, run) => withinCarried(carried, run, { over: (child) => child }) });
+  const child = new Channel(childEnd, { context: carriedLedger, reenters: true });
+  t.after(() => { child.close(); runner.close(); });
+  runner.expose("held", () => ({ computer: answer.computer }));
+  return loopComputerOf((await computerHere(await child.remote("held").computer())).computer, undefined).client;
+}
+/** A shell command in a folder the computer keeps a copy of, as call `id`. */
+const copiedShell = (one, id, client, options) => one.as(id, () => attachedWorkspace(localWorkspace(one.root), { id: "c", client, readBack: async () => ok({}) }, { copied: { runId: "run-1", log: () => {}, behind: () => undefined } }).exec(["sh", "-c", "send"], options));
+
+for (const [where, clientOf] of [["in the runner", async (_t, one) => one.client], ["from the run's own process", (t, one) => acrossChannel(t, one.answer)]])
+  for (const [what, method] of [["the wait for its end", "process.wait"], ["its last read", "process.read"]]) test(`a command answered at its limit, its computer then found lost by ${what}, ${where}: the next call is told, once, and the one after it runs in the new computer`, { timeout: 60_000 }, async (t) => {
+    const one = await claim(t);
+    const { seen, answer, call, machine } = one;
+    const client = await clientOf(t, one);
+    const late = gate();
+    let held = true;
+    machine.hold = (asked) => (!held || !["process.read", "process.wait", "process.signal"].includes(asked) ? undefined : asked === method ? late.shut : new Promise(() => {}));
+    machine.computer.overrides[method] = { get result() { machine.up = false; return err("gone", { goneReason: "provider_deleted" }); } };
+    const ran = await copiedShell(one, "command", client, { timeoutMs: 100 });
+    assert.equal(ran.timedOut, true);
+    assert.deepEqual(seen.released, [], "answered before the loss is known");
+    held = false;
+    late.open();
+    await until(() => !machine.up);
+    await pause(60);
+    await tells(call(...START), NOT_RUN);
+    assert.deepEqual([seen.created, startsOn(seen, "c2")], [["c1"], 0]);
+    assert.equal((await call(...START)).ok, true);
+    assert.equal((await call(...STAT)).ok, true);
+    assert.deepEqual([seen.created, startsOn(seen, "c1"), startsOn(seen, "c2")], [["c1", "c2"], 1, 1]);
+    await answer.release();
+  });
+
+/** What `method` answers from now on: its computer is gone, and reached no more. */
+const goneAt = (machine, method) => void (machine.computer.overrides[method] = { get result() { machine.up = false; return err("gone", { goneReason: "provider_deleted" }); } });
+
+test("an append to a command's kept output answered once its bytes are there, its computer then found lost by the folder's sync behind it: the next call is told, once", async (t) => {
+  const one = await claim(t);
+  const { seen, answer, call, machine } = one;
+  const late = gate();
+  const lines = [];
+  // The folder's sync after a write, as a synced folder's client makes it: the write lands, then answers.
+  const client = { close() {}, async call(method, params, options) {
+    const wrote = await one.client.call(method, params);
+    if (method !== "files.write" || !options?.landed) return wrote;
+    options.landed(wrote);
+    await late.shut;
+    const synced = await one.client.call("files.list", { path: "/workspace", depth: 1, offset: 0 });
+    return synced.ok ? wrote : synced;
+  } };
+  goneAt(machine, "files.list");
+  await one.as("command", () => attachedWorkspace(localWorkspace(one.root), { id: "c", client, readBack: async () => ok({}) }, { copied: { runId: "run-1", log: (line) => void lines.push(line), behind: () => undefined } }).append(".agentrun/output/one.log", "text"));
+  late.open();
+  await until(() => lines.length === 1);
+  assert.match(lines[0], /command_output_sync_failed/);
+  await tells(call(...START), NOT_RUN);
+  assert.equal((await call(...START)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  await answer.release();
+});
+
+/** A command its limit ends, whose computer is found gone only by the list of what it left running. */
+const endedByItsLimit = (one, copied) => {
+  const { seen, client, machine } = one;
+  Object.assign(machine.computer.overrides, {
+    "process.wait": { result: ok({ running: false, exitCode: 137, signal: null }) },
+    "process.read": { get result() { const ended = seen.sent.some(([, method]) => method === "process.signal"); return ok({ data: "", nextOffset: 0, size: 0, dropped: 0, exited: ended }); } },
+  });
+  machine.hold = (method) => (method === "process.read" ? pause(10) : undefined);
+  goneAt(machine, "process.list");
+  const run = attachedWorkspace(localWorkspace(one.root), { id: "c", client, readBack: async () => ok({}) }, copied ? { copied: { runId: "run-1", log: () => {}, behind: () => undefined } } : {});
+  return one.as("command", () => run.exec(["sh", "-c", "send"], { timeoutMs: 100 }));
+};
+
+for (const copied of [true, false]) test(`a command its limit ended, its computer found lost only by the list of what ran, in a folder ${copied ? "the computer keeps a copy of" : "it mounts"}: it answers as it ended, and the next call is told, once`, async (t) => {
+  const one = await claim(t);
+  const { seen, answer, call, machine } = one;
+  const ran = await endedByItsLimit(one, copied);
+  assert.deepEqual([ran.timedOut, ran.signal, machine.up], [true, "SIGKILL", false]);
+  await tells(call(...START), NOT_RUN);
+  assert.equal((await call(...START)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  await answer.release();
+});
+
+test("a command that finds its computer lost before it is answered says so itself, and the next call is not told again", async (t) => {
+  const one = await claim(t);
+  const { seen, answer, call, client, machine } = one;
+  machine.computer.overrides["process.read"] = { get result() { machine.up = false; return err("gone", { goneReason: "provider_deleted" }); } };
+  await assert.rejects(copiedShell(one, "command", client, { timeoutMs: 30_000 }), /The computer was lost while this call ran\. The call may have run in part/);
+  assert.equal((await call(...START)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  await answer.release();
+});
+
+for (const [what, method] of [["its KILL", "process.signal"], ["the read at its limit", "process.read"]]) test(`a command answered at its limit while its output is still read, its computer found lost by ${what} before that: it answers as timed out, and the next call is told, once`, { timeout: 60_000 }, async (t) => {
+  const one = await claim(t);
+  const { seen, answer, call, client, machine } = one;
+  let reads = 0;
+  // Its two reads of the output never answer, nor does the other step at its limit.
+  machine.hold = (asked) => ((asked === "process.read" && (reads += 1) <= 2) || (["process.read", "process.signal"].includes(asked) && asked !== method) ? new Promise(() => {}) : undefined);
+  goneAt(machine, method);
+  const ran = await copiedShell(one, "command", client, { timeoutMs: 100 });
+  assert.deepEqual([ran.timedOut, machine.up], [true, false]);
+  await tells(call(...START), NOT_RUN);
+  assert.equal((await call(...START)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  await answer.release();
+});
+
+test("a command whose KILL finds its computer lost, its output's read then failing by the same loss: the command says so itself, and the next call is not told again", async (t) => {
+  const one = await claim(t);
+  const { seen, answer, call, client, machine } = one;
+  const late = gate();
+  machine.hold = (method) => (method === "process.read" ? late.shut : undefined);
+  goneAt(machine, "process.signal");
+  goneAt(machine, "process.read");
+  const ran = copiedShell(one, "command", client, { timeoutMs: 100 });
+  ran.catch(() => {});
+  await until(() => !machine.up);
+  await pause(20);
+  late.open();
+  await assert.rejects(ran, /The computer was lost while this call ran\. The call may have run in part/);
+  assert.equal((await call(...START)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  await answer.release();
+});
+
+test("a command answered at its limit, its KILL the first to find its computer lost, and each of its reads failing by the same loss, before its answer or after: none of them counts as telling it, and the next call is told, once", { timeout: 60_000 }, async (t) => {
+  const one = await claim(t);
+  const { seen, answer, call, client, machine } = one;
+  const [atLimit, output] = [gate(), gate()];
+  let reads = 0;
+  let failed = 0;
+  machine.hold = (method) => (method === "process.read" ? ((reads += 1) <= 2 ? output.shut : atLimit.shut).then(() => void (failed += 1)) : undefined);
+  goneAt(machine, "process.signal");
+  goneAt(machine, "process.read");
+  const command = copiedShell(one, "command", client, { timeoutMs: 100 });
+  await until(() => !machine.up);
+  await pause(20);
+  atLimit.open();
+  await until(() => failed === 2);
+  assert.equal((await command).timedOut, true);
+  output.open();
+  await until(() => failed === 4);
+  await pause(20);
+  await tells(call(...START), NOT_RUN);
+  assert.equal((await call(...START)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  await answer.release();
+});
+
+test("a command answered at its limit, its KILL the first to find its computer lost, and a write of its input failing by the same loss before its answer: the write does not count as telling it, and the next call is told, once", { timeout: 60_000 }, async (t) => {
+  const one = await claim(t);
+  const { seen, answer, call, client, machine } = one;
+  const input = gate();
+  let failed = 0;
+  machine.hold = (method) => (method === "process.read" ? new Promise(() => {}) : method === "process.write" ? input.shut.then(() => void (failed += 1)) : undefined);
+  goneAt(machine, "process.signal");
+  goneAt(machine, "process.write");
+  const command = copiedShell(one, "command", client, { timeoutMs: 100, stdin: Buffer.from("text") });
+  await until(() => !machine.up);
+  await pause(20);
+  input.open();
+  await until(() => failed === 1);
+  assert.equal((await command).timedOut, true);
+  await tells(call(...START), NOT_RUN);
+  assert.equal((await call(...START)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  await answer.release();
+});
+
+for (const [what, refused, write] of [["a write that failed", ["files.write", "invalid"], (files) => assert.rejects(files.write("one.txt", "text"), (error) => !/lost/.test(error.message))], ["a new file found there already", ["files.move", "exists"], async (files) => assert.equal(await files.writeNew("one.txt", "text"), false)]]) test(`${what}, its computer found lost only by the removal of its temporary file: it answers as it would, and the next call is told, once`, async (t) => {
+  const one = await claim(t);
+  const { seen, answer, call, client, machine } = one;
+  machine.computer.overrides[refused[0]] = { result: err(refused[1]) };
+  goneAt(machine, "files.remove");
+  await one.as("command", () => write(attachedWorkspace(localWorkspace(one.root), { id: "c", client, readBack: async () => ok({}) })));
+  assert.equal(machine.up, false);
+  await tells(call(...START), NOT_RUN);
+  assert.equal((await call(...START)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  await answer.release();
+});
+
 test("two steps of one call at once, one never sent: the call still counts as one that sent something", async (t) => {
   const { answer, call, machine } = await claim(t);
   const [start] = await Promise.all([call(...START, undefined, "command")]);
@@ -1828,6 +2022,37 @@ for (const [where, inside] of [["in the run's own process", (work) => work()], [
     if (!lost) await tells(call(...STAT), NOT_RUN);
     assert.equal((await call(...STAT)).ok, true);
     assert.deepEqual([held, settled, seen.created], [["command"], [fee.usd], ["c1", "c2"]]);
+    await answer.release();
+  });
+
+for (const [where, inside] of [["in the run's own process", (work) => work()], ["behind the ledger it carried to its runner", (work) => withinCarried(carriedLedger(), work, { over: (child) => child })]])
+  for (const found of ["by a call it cut", "after the call before it was answered"]) test(`a tool call that is the one told of a loss, found ${found}, ${where}: it did not run, and the call after it does`, async (t) => {
+    const one = await claim(t);
+    const { seen, answer, call, client, machine } = one;
+    const [asked, held, settled] = [[], [], []];
+    const paid = { admit: async (request) => void held.push(request.call), settle: async (_id, usd) => void settled.push(usd) };
+    const fee = parallelSearchFee(10);
+    // A tool that needs a file of the computer's first, and sends its request only once it has it.
+    const paidTool = (id) => bookedIn({ call: id, paid, pause: async () => {} }, () => inside(async () => {
+      const file = await client.call(...STAT);
+      if (file.ok) await paidRequest(fee, async () => (asked.push(id), { billed: true }));
+      return file;
+    }));
+    if (found === "by a call it cut") {
+      machine.hold = () => new Promise(() => {});
+      const cut = call(...RUN);
+      await until(() => seen.sent.length === 1);
+      machine.cut();
+      await tells(cut, WAS_CUT);
+      await until(() => seen.released.length === 1);
+    } else {
+      const ran = await endedByItsLimit(one, true);
+      assert.deepEqual([ran.timedOut, machine.up], [true, false]);
+    }
+    await tells(paidTool("told"), NOT_RUN);
+    assert.deepEqual([asked, held, settled, seen.created], [[], [], [], ["c1"]]);
+    assert.equal((await paidTool("after")).ok, true);
+    assert.deepEqual([asked, held, settled, seen.created], [["after"], ["after"], [fee.usd], ["c1", "c2"]]);
     await answer.release();
   });
 

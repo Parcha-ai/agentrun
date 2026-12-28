@@ -721,6 +721,9 @@ export async function pushBranch(options: PushOptions): Promise<PushAnswer> {
   const timeoutMs = options.timeoutMs ?? CHECKOUT_MS;
   let made: string | undefined;
   let result: ExecResult;
+  // Once its command was sent, a push that gave no whole answer may have reached the repository.
+  let sent = false;
+  const unknown = (why: string): PushAnswer => ({ ok: false, text: `It is not known whether the push reached ${repo}: ${why}. Look at the branch there before pushing again.` });
   try {
     let runIn: Workspace = workspace;
     let src = ".git";
@@ -736,16 +739,19 @@ export async function pushBranch(options: PushOptions): Promise<PushAnswer> {
     // folder, or where the region runs no exec) has no mirror: the objects it lacks (a borrowed HEAD, a base's history),
     // its git fetches from origin with the push's token, as a partial clone's would.
     const mirror = options.where === "disk" ? await borrowedMirror(workspace, repo) : undefined;
+    sent = true;
     result = await runIn.exec(["sh", "-c", PUSH_SCRIPT, "sh", src, `${web}/${repo}.git`, `${web}/`, claim, options.branch ?? "", ...(mirror === undefined ? [] : [`/mnt/archil/${MIRROR_MOUNT}`])], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), secretStdin: true, timeoutMs, ...(mirror === undefined ? {} : { mounts: { [MIRROR_MOUNT]: mirror } }), ...(options.signal ? { signal: options.signal } : {}) });
   } catch (error) {
     if (options.signal?.aborted) throw error;
-    return { ok: false, text: `Nothing was pushed: the push could not run: ${tail(String((error as Error)?.message ?? error), got.secrets)}` };
+    const why = tail(String((error as Error)?.message ?? error), got.secrets);
+    if (sent && isWorkspaceError(error) && (error.code === "UNAVAILABLE" || error.code === "TIMEOUT")) return unknown(why.replace(/\.$/, ""));
+    return { ok: false, text: `Nothing was pushed: the push could not run: ${why}` };
   } finally {
     if (options.revoke) await options.revoke(got.token).catch(() => {});
     if (made) await rm(made, { recursive: true, force: true });
   }
   const out = Buffer.from(result.stdout).toString("utf8").trim().split(/\s+/);
-  if (result.timedOut) return { ok: false, text: `Nothing was pushed: the push took more than ${Math.round(timeoutMs / 1000)} s.` };
+  if (result.timedOut) return unknown(`it took more than ${Math.round(timeoutMs / 1000)} s and was cut`);
   if (result.code === 15) return { ok: false, text: `Nothing was pushed: ${options.branch ?? "the current branch"} is ${repo}'s default branch (${out[1] ?? "its HEAD"}), which push_branch never pushes to. Commit on a branch of its own (git switch -c <name>), then push that.` };
   if (result.code !== 0) {
     const step = result.code === 10 ? "the repository could not be copied out of the workspace" : result.code === 11 ? `${web}/${repo} did not take the push (a branch that moved on GitHub is never pushed over: fetch, rebase or merge it first)` : result.code === 12 ? "HEAD names no commit" : result.code === 13 ? "there is no branch to push to (HEAD is detached: give branch, or switch to a branch)" : `git ended with ${result.code ?? result.signal}`;

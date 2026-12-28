@@ -498,6 +498,18 @@ export interface SessionIO {
    *  and each host tool call it makes nested under it, as a host tool that `nests` (codemode) has its calls on every other
    *  harness. Absent: the host keeps no record of calls. */
   ownCalls?: OwnCalls;
+  /** What the host has to say to the model beside the session's next message. A harness that keeps its own conversation
+   *  reads it whenever it sends one (a person's, or its own that takes a cut turn up again). Absent: nothing. */
+  hostNotes?: HostNotes;
+}
+
+/** The host's own words to the model, said once and kept in the conversation (SessionIO.hostNotes). */
+export interface HostNotes {
+  /** The words still to be said, oldest first. Each goes with the message as a block of its own, never joined to a
+   *  person's words, and the session's records hold it as the host's (process/host-notes.ts). */
+  due(): readonly string[];
+  /** The conversation holds these words, and so does any that later stands in its place: they are due no more. */
+  told(words: readonly string[]): Promise<void>;
 }
 
 /** The record of a call of the harness's own that host tool calls nest in (SessionIO.ownCalls). Each is said from what the
@@ -684,6 +696,9 @@ export interface AdapterSession {
    *  same message on again under the same `id`: an adapter that can tell (claude-agent's) places nothing again. An adapter
    *  whose host keeps the record (a CLI's) says when the model took it (`message_taken`). */
   steer?(text: string, id?: string, mode?: "steer" | "followUp", options?: { readonly origin?: { readonly [key: string]: unknown } }): Promise<void>;
+  /** Whether the session holds the message of this id, whether or not its model has it yet: `steer` under that id places
+   *  nothing again. One withdrawn before it was placed is not held. Absent: the adapter cannot tell. */
+  holds?(id: string): boolean;
   /** The session's own model route, for a request the host sends beside the harness's own (a learned workflow's model
    *  node): its model proxy's address with a side key minted for `label` (ModelProxy.sideKey), the model its policy
    *  takes and the API it speaks. Undefined while no proxy is up (no turn has attached one yet). Every model request of

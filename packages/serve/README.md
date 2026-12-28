@@ -1057,7 +1057,9 @@ and the server at most 50 lines in those 5 s whatever the lanes; `refused` count
 this one included, and a `read_shed_suppressed` line says how many lines a window held back.
 
 Every read of a run (a request, the run lister, a webhook's follower) serves its words with held values cut out, and
-the server keeps what it cut so each text is cut once, not on every read. A timeline's long texts are cut in a worker
+the server keeps what it cut so each text is cut once, not on every read. A held value saved, changed or removed has
+every text cut again. A GitHub App's installation token made or gone since does not, for a text that nothing was cut of and that was read
+before the token was made: it can't hold the token. A timeline's long texts are cut in a worker
 thread, the longest in a process of its own sized to the memory left; a cut not made in two minutes answers 503. `AGENTRUN_CUT_CACHE_MB` (default 128, read at
 start) bounds what it keeps, in MiB: past it the runs read longest ago are cut again when next read. It is bounded by
 bytes, not by a count of runs, so runs read in turn stay kept however many there are while they fit. A run of 60 web
@@ -3320,6 +3322,55 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 `bash` and the background tools run only in a box: a runner agent, and a workflow, get no shell on this machine (see [Safety](#safety)). In a
 sandbox place `read`, `write` and `edit` run in the box too.
 
+**Questions with choices.** An agent can call `ask_person` with a single `question` as before, or with
+one to four `questions`. If it sends both, the single question comes first. For example,
+
+```json
+{
+  "questions": [
+    {"question": "Where should the files go?", "header": "Files", "options": [
+      {"label": "Move", "description": "Put them in the archive."},
+      {"label": "Stay", "description": "Leave them in the current folder."}
+    ]},
+    {"question": "What should the folder be called?"}
+  ]
+}
+```
+
+Each question can offer two to four distinct, single-line labels. Use `multiSelect: true` to allow several picks.
+An option can include a `description` and, for a single choice, a `preview` for comparison. A person can always
+write an answer, so leave “Other” out. A question with unusable choices stays open for a written answer.
+An option lists omitted descriptions or previews in `left_out`.
+
+Calls in one model reply share a wait. Only the first four places can offer choices. The wait holds 48,000
+characters, dropping previews from the end first, then choices. The run shows the whole list in `pending.questions`
+and a text version in `pending.question`. A waiting row shows its call’s questions, their zero-based starting
+place `first` and the total `of`. Run lists show the choices for one complete single-choice question without
+previews. Otherwise they give `question_count` for a structured wait. In both cases `first_question` gives the first
+question’s words without numbering or labels.
+
+When `pending.questions` is present, send `answers` to `POST /runs/{id}/messages` with the run’s
+`pending.asked_at` as `question_asked_at`. For example,
+
+```json
+{
+  "question_asked_at": "2026-01-01T12:00:00.000Z",
+  "answers": [
+    {"question": 0, "picked": ["Move"], "note": "Keep the originals."},
+    {"question": 1, "text": "Archive"}
+  ]
+}
+```
+
+Use the zero-based place and exact labels shown. A note goes with a pick. Only a multiple-choice question
+accepts both picks and free text. Omitted questions remain unanswered in the agent’s reply. The message row
+keeps the answer fields. A stale answer gets `412 question_not_pending`. An answer grants no tool approval.
+To answer in one message as before, send `content` alone or with `question_asked_at`.
+
+The row of a message that stands after such a list of questions, before the agent goes on, carries the round’s total
+`of` too, whether or not a choice is shown with them, and also when the answer is `content` alone or a trigger’s
+message. A message sent with `answers` always has it.
+
 **Reading an attachment in a workflow.** Add `"tools": ["read"]` to the model node that needs the file.
 Attach it with `file_ids` when starting the run and pass its path in the node's state. For example, the model
 calls `read` with `{"path":"inputs/notes.txt"}`. A grant on another node or the definition alone gives it no access.
@@ -3455,7 +3506,8 @@ is used in its place.
   `AGENT_FAL_ESTIMATE=off` skips this bound. If no quote is available, the job still goes through the usual
   budget check. It holds up to $3 while running and needs at least $0.01 of room under a cap. The gateway can
   still state a charge. With no quoted or reported price, usage shows an unknown cost and the cap counts
-  the hold. On a server using its own key, fal bills the server separately. The runner logs `fal_unpriced`.
+  the hold. On a server using its own key, fal bills the server separately. The runner logs `fal_unpriced`
+  with the model id and why: `no_price_read`, `no_table`, `unit_unknown` or `input_not_countable`.
   Session endpoints and the two OpenRouter
   video routers remain excluded from unpriced submission. A model fal bills by its token usage (its pricing API
   states it in "units" at $1, a dollar of usage known only after the job; Nano Banana 3) is quoted before it is sent
@@ -5434,13 +5486,17 @@ agent the tool `wake`; the run then calls it itself, on every harness:
 { "action": "set", "reason": "Look whether the export is done.", "in_s": 3600 }
 ```
 
-While it sleeps, the run reads `completed`, with `wake: {trigger_id, why, at}` beside it, and makes no model call. The
+A sleeping run holds no computer of its own: its folder is there when it wakes, and what it installed outside the folder or
+left running may not be, unless the computer is one the agent keeps (`computer.persistent`).
+
+While it sleeps, the run reads `completed`, with `wake: {trigger_id, why, at}` beside it (and `pull_requests`, those it waits for), and makes no model call. The
 console shows it as Sleeping, with why and until when, and a person can remove the wake there. Each wake is a turn of
 the run: a spend cap a person set on it holds over all of them, and pauses the run when it is reached. A run with no cap
 can wake itself too.
 
-A wake that came due and opened no turn stands on the run as `wake_missed: {at, reason}`, until the run goes on. `reason`
-is a sentence, or the code the launch hook's host refused it with. One a person removed or turned off is not missed.
+A wake that came due and opened no turn stands on the run as `wake_missed: {at, reason}`, until the run goes on or a
+newer wake comes due. `reason` is a sentence, or the code the launch hook's host refused it with. One a person removed or
+turned off is not missed.
 
 **Other wakes.** `at` for a date-time, `every_s` or `cron` for again and again, `pull_request` for a review, a failed
 check, the merge or the close of a pull request. A wake is 60 s away or more. One that repeats goes on until `until`, when
@@ -5457,10 +5513,16 @@ For whoever runs the server:
 - **Triggers.** A wake is a row of `GET /v2/triggers`. While the switch is on, any `message_run` trigger also opens a
   completed run again, once per firing. It never opens a run a person stopped: that firing is `skipped`. With a launch
   hook, only a run's own wake opens a completed run: any other trigger's message to it fails, as with the switch off.
-- **Pull requests** need a GitHub App connected here and a run in no workspace. A run can name any repository the App is
+- **Pull requests** need a GitHub App connected here, for a run in no workspace. A run can name any repository the App is
   installed on; it hears names and links only. An App connected before the switch was on needs Checks: read and the
   events "Pull request review" and "Check run" added on GitHub. The run hears nothing of a new conflict, of all checks
   having passed, or of a check of a fork's, so it sets a time too when it waits for one of them.
+- **Pull requests in a workspace** need a launch hook, whose host has the GitHub App. When a run sets such a wake, the
+  server asks the host whether the pull request is the run's own (kind `pull_request`); no other answer than
+  `{"claimed": true}` sets it. The host tells it by the branch: its name holds the `branch_code` that the ask carries and
+  the tool's `list` shows. The host then sends what happens to `POST /v2/runs/{run_id}/pull-request-events`, and it alone
+  judges whose review counts. It may send no failed checks, so the tool tells such a run to set a time as well and to
+  look. `GET /v2/openapi.json` has both shapes.
 - **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
   untrusted, so they never pass for a person's words.
 
@@ -5924,7 +5986,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `GET /capacity` | This server's own (`capacity/1`): the runs waiting for a runner and held by one, each live runner's version, slots and free slots, and the hand-backs within `?window=` minutes, read from the store ([capacity and health](#capacity-and-health)). Served under `AGENTRUN_API_ONLY=1` too. |
 | `GET /openapi.json` | Without a credential: this API as an OpenAPI 3.1 document, the `agentrun.v2/0` contract (vendored in `src/openapi/`, its source in `info`) with this server's own routes marked `x-agentrun-serve`, the operations it answers `501` marked `x-agentrun-serve-unsupported`, and a contract operation that takes more than the contract gives marked `x-agentrun-serve-changed` with each change named; `links.openapi` in capabilities points at it. |
 | `GET /capabilities` | Without a credential. `backend: local`, every feature flag present and true only when it works; `tools`, the tools an agentic revision may name; `workflows`, what a workflow revision's model nodes get and, in `workflows.decisions.providers`, the decision providers its typed questions run on; `models`, where models come from and the model of each tier. |
-| `POST /agents`, `GET /agents`, `GET /agents/{id}` | `POST` takes `{definition, skills?, note?}` and makes the agent with its first revision, current. A definition has `instructions` (an agentic revision) or `workflow` (a workflow revision, checked by the DSL first), and `name`, `description`, `model` and `thinking` (agentic only), `harness` ([harnesses](#harnesses)), `place` ([place](#place)), `tools`, `tool_settings` ([search and fetch](#search-and-fetch)), `skills` (names; each `<name>/SKILL.md` is in `skills`) and `version`, which is the number the revision gets, and `max_cost_usd`, the agent's default cap (an agentic agent's or a workflow's), kept by an edit that leaves it out and cleared only by 0 ([spend cap](#spend-cap)), and `output_schema` (agentic only, at most 64 KiB): the JSON Schema the final answer's json block meets (its last fenced one, or the whole answer when it is one JSON object), which a completed run's `result.output` then holds (null when the answer doesn't meet it), kept by an edit that leaves it out. A template's answer schema is set here at apply, and a run a schedule trigger starts is handed that trigger's last completed `result.output` after its message; no other source's runs are, since each of their firings is a different event. Over 32 KiB, a scheduled run is handed only the fields the producing run's schema names in `x-carried`; carried arrays lose entries from the front until they fit, and the run is told how many. A save refuses an `x-carried` that is not unique root property names. `checkout` (agentic only): `pull_request` has the server check out, before each run's first turn, the pull request the run's GitHub event names, in `repo/` at its head with its base and merge base, using a read-only token of its GitHub App that the agent never holds ([GitHub triggers](#github-triggers-connect-github)); `none` clears it, and an edit that leaves it out keeps it. A field the store does not keep (`input_schema`) is `422 input_invalid` by name, and so is a definition that can never run here; one this host cannot run yet saves with `warnings` ([models](#models)). The ETag (`home_etag`) is the current revision's id. `GET /agents/{id}` adds `tools`, the tools its current revision grants with each one's provider ([search and fetch](#search-and-fetch)). It also adds `run_blockers` (`x-agentrun-serve: "runblockers/1"`): `{message, fields}` as a start with no overrides would be refused now (`409 agent_not_runnable`), or null. It is always null for an archived, native or SDK agent and for a revision whose MCP tools its first run pins, and the read asks no other service, so under the agent's `max_cost_usd` an OpenRouter decision model's missing price is named only once a save or a start has read OpenRouter's catalog: null is no promise that a start is accepted. |
+| `POST /agents`, `GET /agents`, `GET /agents/{id}` | `POST` takes `{definition, skills?, note?}` and makes the agent with its first revision, current. A definition has `instructions` (an agentic revision) or `workflow` (a workflow revision, checked by the DSL first), and `name`, `description`, `model` and `thinking` (agentic only), `harness` ([harnesses](#harnesses)), `place` ([place](#place)), `tools`, `tool_settings` ([search and fetch](#search-and-fetch)), `skills` (names; each `<name>/SKILL.md` is in `skills`) and `version`, which is the number the revision gets, and `max_cost_usd`, the agent's default cap (an agentic agent's or a workflow's), kept by an edit that leaves it out and cleared only by 0 ([spend cap](#spend-cap)), and `output_schema` (agentic only, at most 64 KiB): the JSON Schema the final answer's json block meets (its last fenced one, or the whole answer when it is one JSON object), which a completed run's `result.output` then holds (null when the answer doesn't meet it), kept by an edit that leaves it out. A template's answer schema is set here at apply, and a run a schedule trigger starts is handed that trigger's last completed `result.output` after its message; no other source's runs are, since each of their firings is a different event. Over 32 KiB, a scheduled run is handed only the fields the producing run's schema names in `x-carried`; carried arrays lose entries from the front until they fit, and the run is told how many. A save refuses an `x-carried` that is not unique root property names. The root keyword `x-landed` names the outside call a run is for, as `{"any_of": [{"tool": "post_review", "args": {"event": "COMMENT"}}], "unless": "The review was never posted."}`. When a run whose agent is granted one of those tools ends (its server not connected included) and its journal holds no call to it that succeeded with those arguments, its `review.kind` is `not_landed` and its reason is `unless`, word for word. A run that would read Completed, one cut at its cap or its output limit included, reads Needs review instead, its answer and output kept; a failed run stays failed, its error unchanged, with that review beside it; a run a person stopped or cancelled is left as it is. It is not asked again and does not fail for this, the run's cost and usage are the same as without the keyword, and a follow-up message whose turn makes the call clears the review. `tool` is an MCP tool's own name, with no server prefix, or any other tool's name; `args` (optional) are compared as exact JSON values; `any_of` holds 1 to 8 entries and `unless` 1 to 200 characters. A native or SDK agent's run, a media program's and an attached terminal's are not checked. `checkout` (agentic only): `pull_request` has the server check out, before each run's first turn, the pull request the run's GitHub event names, in `repo/` at its head with its base and merge base, using a read-only token of its GitHub App that the agent never holds ([GitHub triggers](#github-triggers-connect-github)); `none` clears it, and an edit that leaves it out keeps it. A field the store does not keep (`input_schema`) is `422 input_invalid` by name, and so is a definition that can never run here; one this host cannot run yet saves with `warnings` ([models](#models)). The ETag (`home_etag`) is the current revision's id. `GET /agents/{id}` adds `tools`, the tools its current revision grants with each one's provider ([search and fetch](#search-and-fetch)). It also adds `run_blockers` (`x-agentrun-serve: "runblockers/1"`): `{message, fields}` as a start with no overrides would be refused now (`409 agent_not_runnable`), or null. It is always null for an archived, native or SDK agent and for a revision whose MCP tools its first run pins, and the read asks no other service, so under the agent's `max_cost_usd` an OpenRouter decision model's missing price is named only once a save or a start has read OpenRouter's catalog: null is no promise that a start is accepted. |
 | `PUT /agents/{id}/definition` | The same body, checked [the same way](#models): a new revision, its parent the current one, made current. Without `skills` the current revision's skill files carry over. A definition that is the current revision already writes nothing, so a PUT sent twice makes one revision. An agent's id and name stay those it was made with (another name is `422` on `definition.name`). Its description is a label kept on the agent, not on a revision: a PUT that names a new one makes the next revision (even when nothing else changed) and writes the description with it in one commit, so a stale or refused edit changes neither; a PUT that leaves it out keeps it. `If-Match` that is not the current ETag is `412 precondition_failed`; the store compares it again inside the commit, so of two edits that read the same revision exactly one lands. The contract's body is taken too: the definition itself, with `If-Match` required (`412` without it) and `definition.version` greater than the current one (`422`). Any such version is taken, and always makes a new revision, the same definition included; the revision is numbered as this server numbers them, the next, and the answer says which; the route reads a body holding `definition` as this one, any other as the contract's. |
 | `GET /agents/{id}/revisions` | The agent's revisions, newest first: `revision`, `version`, `parent`, `kind`, `current`, `note`, `created_at` and the `definition`. |
 | `GET /agents/{id}/revisions/{revision}/skills` | `{revision, skills}`: every skill file saved with that exact revision, as paths relative to `.agents/skills/` mapped to their text, including supporting files. Read these before preparing a replacement `skills` map for a definition edit; retain the revision's ETag for `If-Match`. An unknown revision or one belonging to another agent is `404 not_found`, never the current revision instead. This read changes nothing and reads no connected agent's source filesystem; a revision without stored skills returns `{}`. |
@@ -6818,6 +6880,10 @@ that delivers what it was first handed tells of such a wake too. The host may an
   `not_due`), and the wake is fired again under a new one, `retry_after_s` later, 10 seconds when none is named.
 - `"wake": "rest"` or `"wake": "end"`: no more tries. The triggers this message tells of are off and show the `code`; no
   failure is counted. A wake that came due since is handed next.
+- `"wake": "rest"` with `"tries_spent": true`: no more tries of this message, and its wakes stay on: a repeating one's
+  next time, or a pull request's next event, is handed as a first try, with no earlier firing named. The run says it missed
+  one (`wake_missed`). A wake whose time before was out of tries too is turned off once nothing has reached its run for
+  seven days.
 
 `retry_after_s` counts as 10 seconds at least and an hour at most, 5 minutes when `keep` or `open` names none. A wake can
 be delivered all this time, also while the host is asked again. Whatever the host says, it is dropped seven days after it
@@ -7347,6 +7413,10 @@ is read as `GET /v2/files/{id}` reads it, a request's workspace's own alone, and
 file is `404`. A key made in the console, the console's session and a server token sent for a person (`AgentRun-Caller`)
 are `403` there: the host's own token alone reads the bytes. It is not an operation of the served document: no client
 calls it, and a proxy serving the document's operations never hands it on.
+
+A message to a run can bring files too (`file_ids` in `POST /v2/runs/{id}/messages`), copied to `inputs/<message_id>/`
+before the agent reads it. Off unless the server starts with `AGENTRUN_MESSAGE_FILES=1` (`features.messages.files` in
+`GET /v2/capabilities`): such a message is then `501 unsupported_here`, and nothing is written.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,

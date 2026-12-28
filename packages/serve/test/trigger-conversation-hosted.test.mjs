@@ -479,7 +479,7 @@ test("per conversation, an event is handed only once the one before it was answe
   assert.ok(hands.lastIndexOf(third) < hands.indexOf(fourth), `the fourth after the third's last hand: ${JSON.stringify(hands)}`);
 });
 
-test("a conversation's event that answers its run's question is delivered through trigger_firing and answers it; a message_run firing to the same waiting run is refused 409 not_continuable and skipped", { timeout: 240_000 }, async (t) => {
+for (const [asked, faux, of] of [["question", undefined, undefined], ["question with choices", new URL("./fixtures/faux-asks-choices.mjs", import.meta.url).pathname, 1]]) test(`a conversation's event that answers its run's ${asked} is delivered through trigger_firing and answers it; a message_run firing to the same waiting run is refused 409 not_continuable and skipped`, { timeout: 240_000 }, async (t) => {
   withEnv(t, SEAL);
   const secret = mintSecret();
   let api;
@@ -490,7 +490,8 @@ test("a conversation's event that answers its run's question is delivered throug
     }
     return answerJson(res, 202, {});
   });
-  const served = await serve(t, { launchHook: { url: hook.url, secret } });
+  await serverStoreOnTarget();
+  const served = await serve(t, { ...(faux ? { faux } : {}), launchHook: { url: hook.url, secret } });
   api = served.api;
   await made(api, "asks", { tools: ["ask_person"] });
   const { id, signing_secret: signing } = (await api("POST", "/triggers", { ...conversational("asks"), target: { kind: "start_run", agent_id: "asks", input: { content: "Pick a region." }, max_cost_usd: 0.5 } })).body;
@@ -523,6 +524,7 @@ test("a conversation's event that answers its run's question is delivered throug
   const answer = rows.findIndex((row, at) => at > waited && row.origin === "trigger");
   assert.ok(waited >= 0 && answer > waited, `the question was answered by the trigger's message: ${JSON.stringify(rows.map((r) => [r.kind, r.origin, String(r.text ?? "").slice(0, 40)]))}`);
   assert.match(JSON.stringify(rows[answer]), /eu/);
+  assert.deepEqual(rows.filter((row) => row.of !== undefined && row.kind !== "waiting").map((row) => [row.id, row.of]), of ? [[rows[answer].id, of]] : [], "its row says it stands after a question with choices");
   assert.equal((await api("GET", `/runs/${runId}`)).body.pending ?? null, null, "nothing waits on a person");
 });
 

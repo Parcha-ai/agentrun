@@ -1785,6 +1785,7 @@ export class OrgoDesktopClient implements ComputerClient {
 				const { depth = 1, offset = 0 } = params;
 				if (!Number.isSafeInteger(depth) || (depth as number) < 1 || (depth as number) > 16) return refuse("invalid", "depth is 1 to 16");
 				if (!Number.isSafeInteger(offset) || (offset as number) < 0) return refuse("invalid", "offset is a whole number, 0 or more");
+				if (params.after !== undefined) return refuse("invalid", "a listing here is paged by offset, not by after");
 				request = { op, path: params.path, depth, offset, max: MAX_LIST_ENTRIES };
 				break;
 			}

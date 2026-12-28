@@ -129,7 +129,7 @@ test("every host tool's largest result is within the host's result bound, which 
   // wake: the most wakes a run has, each with the longest reason and the longest repository's name.
   const wakes = await Promise.all(fills.map(async (fill) => {
     const rows = Array.from({ length: WAKES_MAX }, (_, i) => ({ id: `trg_${String(i).repeat(24)}`, enabled: true, disabled: null, nextAt: null, source: pullSource({ repository: `${"o".repeat(39)}/${"r".repeat(100)}`, number: Number.MAX_SAFE_INTEGER }), target: wakeTarget("run-1", { by: "run", reason: fill.repeat(WAKE_REASON_MAX).slice(0, WAKE_REASON_MAX), until: "2099-12-31T23:59:59.999Z" }) }));
-    return (await wakeCall({ triggers: { list: async () => rows, pending: async () => [], wakesAtHost: async () => [] } }, { runId: "run-1", agentId: "a" }, { action: "list" }, "call-1", 0)).output[0].text;
+    return (await wakeCall({ triggers: { list: async () => rows, pending: async () => [], wakesAtHost: async () => [] }, runs: { workspace: async () => "org:one" } }, { runId: "run-1", agentId: "a" }, { action: "list" }, "call-1", 0)).output[0].text;
   }));
   keep("wake", ...wakes);
 

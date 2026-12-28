@@ -16,9 +16,9 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
-import { childSignals, endedFirst, keptTerminal, QUIET, signalled, startingSignals, textMessages } from "./codex.mjs";
+import { childSignals, endedFirst, keptTerminal, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, cancelUnattached, CLOSE_MS, endOf, goOn, ID, paneUp, probe, recordPace, REFUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, endOf, goOn, ID, paneUp, probe, QUIET, recordPace, REFUSED, sayCapKept, signalled, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
 
 /** The ends a message goes on from, with the conversation as it was. */
@@ -152,6 +152,8 @@ const END_READ_MS = 2_000;
 const END_WRITTEN_MS = 5_000;
 /** How long a message sent without a session waits for its answer: less than the 30 s the TUI waits. */
 const POST_MS = 20_000;
+/** How long the TUI waits to open for a read of the run's effort, when none was made on the way. */
+const EFFORT_READ_MS = 2_000;
 
 export const CLAUDE = {
   command: ["claude"],
@@ -182,40 +184,44 @@ export const CLAUDE = {
       throw error;
     }
     let runId = values.run;
+    // The body of a read of this run made on the way to the TUI (sayCapKept's, paneUp's, or this command's own): its
+    // effort is the footer's.
+    let runRead;
+    const noting = {
+      ...cli,
+      request: async (client, asked) => {
+        const got = await cli.request(client, asked);
+        if (asked.method === "GET" && asked.path === `/runs/${encodeURIComponent(runId)}` && got.code === undefined && !got.late) runRead = got.bytes;
+        return got;
+      },
+    };
     if (values.run !== undefined && values.task !== undefined) io.stderr.write(`${say}: --task is not sent with --run: send it with agentrun runs message RUN_ID --content TEXT\n`);
     let agent;
     let model;
-    let made = false;
-    if (runId === undefined) ({ runId, made, agent, model } = await startPaneRun({ cli, target, io, values, env, name: "claude", harness: "claude-agent", label: "Claude Code", variable: "AGENTRUN_CLAUDE_AGENT", model: ownModel(env) }));
-    const capLine = values.run !== undefined ? await sayCapKept({ cli, target, io, say, runId, cap }) : undefined;
+    let ownRun;
+    let starting;
+    if (runId === undefined) ({ runId, agent, model, ownRun, starting } = await startPaneRun({ cli, target, io, values, env, name: "claude", harness: "claude-agent", label: "Claude Code", variable: "AGENTRUN_CLAUDE_AGENT", model: ownModel(env) }));
+    const capLine = values.run !== undefined ? await sayCapKept({ cli: noting, target, io, say, runId, cap }) : undefined;
     const path = attachPath(target, runId, "claude");
-    // A run this command started whose TUI never comes to it is cancelled while it holds no work but this command's (as
-    // codex.mjs), once, whichever way that happens: refused, no session in time, a read that failed, no conversation read,
-    // or a TUI that never started. `why` ends the line said.
-    // Once: a later call (a signal while a refusal's cancel is out) waits on the same cancel rather than ending first.
-    let cancelled;
-    const ownMessages = values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0;
-    const ownRun = made ? (why, said = io) => (cancelled ??= cancelUnattached({ cli, target, io: said, say, runId, ownMessages, ...(why ? { why } : {}) })) : undefined;
-    // Stopped while it starts (Ctrl-C, a SIGTERM, a closed terminal), before its TUI: that run goes too. A hung-up terminal
-    // (SIGHUP) is told nothing.
-    const starting = ownRun ? startingSignals((signal) => ownRun("its terminal never attached", signal === "SIGHUP" ? QUIET : io)) : undefined;
     let over;
     // The wait for the run's session stops at a refusal of the attach route as the shim's own does (a 4xx but 408 and
     // 429), but for its 404: a session not up yet.
     const waitRefusal = (status) => status !== 404 && refusal(status);
     const pace = recordPace();
     try {
-      await paneUp({ cli, target, io, runId, path, pace, name: "claude", label: "Claude Code session", flags: targetFlags(values), refusal: waitRefusal, ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
+      await paneUp({ cli: noting, target, io, runId, path, pace, name: "claude", label: "Claude Code session", flags: targetFlags(values), refusal: waitRefusal, ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
     } catch (error) {
       await ownRun?.("its terminal never attached");
       throw error;
     }
     if (over !== undefined) return await endedFirst({ cli, target, io, runId, status: over, flags: targetFlags(values), say });
-    const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
+    const readRun = (signal, through = cli) => call(through, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
     let shim;
     const attaching = new AbortController();
     // The TUI is open: from here a 429 on a read the shim asks for is waited out, as it says nothing of the run.
     let open = false;
+    // The run's effort, read now if nothing read the run yet; a read that fails or is slow leaves it unnamed.
+    const effortRead = runRead ?? readRun(AbortSignal.any([attaching.signal, AbortSignal.timeout(EFFORT_READ_MS)]), noting).then((read) => void (read?.refused?.status === 429 && pace.hold(read.refused.waitMs || WATCH_READ_MS)));
     try {
       // Claude Code's own id for it: a dotted version ("claude-opus-5.5") it would read as the model before (Opus 5).
       const readOnce = () => readRun(AbortSignal.any([attaching.signal, AbortSignal.timeout(WATCH_MS)]));
@@ -257,11 +263,19 @@ export const CLAUDE = {
       throw cli.fail(1, `${say}: ${printable(error.message).replace(/^agentrun: /, "").slice(0, 300) || "the run's conversation was not read."}`);
     }
 
+    await effortRead;
+    let effort;
+    try {
+      effort = JSON.parse(runRead).effort;
+    } catch {
+      // No read of the run, or none that parses: the TUI's own default.
+    }
     // Stopped while it started (a cancel still out): no TUI, and no launch folder. From here to the TUI's start nothing
     // waits, so no signal comes between; one that lands meanwhile goes to the TUI (startingSignals' handlers stay till off).
     if (starting && !starting.go()) return await starting.stopping;
-    // Every file the TUI writes is in the launch folder (claudeLaunch), removed once the TUI has exited.
-    const launch = claudeLaunch(shim, { env });
+    // Every file the TUI writes is in the launch folder (claudeLaunch), removed once the TUI has exited: what it wrote in
+    // its working folder (an /export) is copied to this one first, and the folder stays when a copy fails.
+    const launch = claudeLaunch(shim, { env, effort });
     // The terminal as the TUI found it, put back when a signal ends the TUI.
     const terminal = keptTerminal(io.stdout);
     open = true;
@@ -310,7 +324,12 @@ export const CLAUDE = {
     attaching.abort();
     signals.off();
     shim.close();
-    launch.cleanup();
+    const kept = launch.keep(".");
+    if (!kept.left.length) launch.cleanup();
+    const sayKept = () => {
+      if (kept.saved.length) io.stderr.write(`  Saved in this folder: ${kept.saved.map((name) => printable(name)).join(", ")}\n`);
+      if (kept.left.length) io.stderr.write(`  Not saved in this folder, still at: ${kept.left.map((path) => printable(path)).join(", ")}\n`);
+    };
     if (unstarted) {
       await ownRun?.("its terminal never started");
       return 1;
@@ -340,19 +359,23 @@ export const CLAUDE = {
     for (const until = Date.now() + END_WRITTEN_MS; runEnded && !endOf(read) && !atCap(read, runId, "") && Date.now() < until; read = (await endRead()) ?? read) await sleep(250);
     const waits = atCap(read, runId, targetFlags(values));
     for (const line of shim.refusedHere(ended?.refused ?? read?.refused_messages)) io.stderr.write(`${say}: ${line}\n`);
+    for (const words of shim.unsent) io.stderr.write(`${say}: your message "${words}" was not sent: the terminal closed before the run was back\n`);
     if (!waits) {
       const status = endOf(read);
       if (status || runEnded) ended = { status };
     }
     if (ended) {
       io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its Claude Code session with it${goOn(ended.status, runId, targetFlags(values))}\n`);
+      sayKept();
       return 0;
     }
     if (closed) {
       io.stderr.write(`${say}: ${waits ? `run ${runId} ${waits}` : closedWords(closed)}\n${!waits && refusedClose(closed) ? "" : `  To attach again: ${back}\n`}`);
+      sayKept();
       return 1;
     }
     io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId}${targetFlags(values)} --content TEXT, or the console\n  ${backgroundLine(runId, values)}\n`);
+    sayKept();
     return left || code === 0 ? 0 : 1;
   },
 };

@@ -1,8 +1,9 @@
+import { type Answer, type Question, questionsOf } from "../questions.js";
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
 import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
-import { BESIDE_SUFFIX, isMessageRow, isPersonShellRow, NOTE_SUFFIX, originMatcher, SERVER_REASONS, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
+import { BESIDE_SUFFIX, COMPUTER_NOTE, isMessageRow, isPersonShellRow, NOTE_SUFFIX, originMatcher, SERVER_REASONS, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
 import { type FailureCause, isFailureCause } from "../runner/failure-cause.js";
 import { webHeld, webShownOf, webWithin } from "./web-calls.js";
@@ -123,6 +124,10 @@ export type TimelineEvent = {
    *  together cut at `calls.result` characters (inputShown), the bound its output has (a grader reads a long write whole: an issue body, a note, a
    *  posted digest). Absent when `holds` withholds them whole. */
   tool_input?: Obj;
+  questions?: Question[];
+  answers?: Answer[];
+  first?: number;
+  of?: number;
   /** On a `tool_result` row of a timeline read with `calls`: the call's output whole to `calls.result` characters (its
    *  head past that), as `calls.redact` makes it, its URLs' query values elided as the preview's are; a web call's every
    *  url, its long texts cut to fit (CALL_RESULT_CHARS). */
@@ -276,10 +281,6 @@ export const CAP_REFUSED = "agentrun.cap_refused";
  *  budget). Data only, for the run's view (`paid_calls_refused`): no row, no request, no cost, and no wind-down for the
  *  cap (`stopped_for` and `budget_refused_calls` never count it). A call refused twice (a replay) is one call. */
 export const PAID_CALL_REFUSED = "agentrun.paid_call_refused";
-/** The run's model was told once, on its first request after its claim gave it a computer in place of an earlier
- *  claim's, that the old one is gone with what was on it (`words`, what it was told after the label, as the wrap-up's).
- *  A row of its own, the server's, as the wrap-up's; no request, no cost. */
-export const COMPUTER_NOTE = "agentrun.computer_note";
 /** The run's claim, letting the run go, released the browsers of the run's labels that no claim held (serve's
  *  browser-cost.ts unheld): `words` say how many and which, and any it could not release. A row of its own, the server's,
  *  as the wrap-up's; no request, no cost (each one's time is its BROWSER_CHARGED). */
@@ -404,6 +405,8 @@ export type TimelineOptions = {
    *  of a call's arguments where the call is first seen; a thinking block and a text block whole once settled. So a cut
    *  never falls inside what it takes out. Default: as given. */
   redact?: (text: string) => string;
+  /** A choice preview can be longer than a row's text. */
+  questionRedact?: (text: string) => string;
   /** What a thinking or text block shows while it streams, given all of it that has streamed so far: the host's redacted
    *  prefix of it. A key whose head has streamed but not its tail cannot be found yet, and one a stream wraps is found
    *  only in the whole, so the host redacts the whole stream and holds back a tail as long as a key can take; the
@@ -1150,8 +1153,15 @@ function createProjector(options: TimelineOptions) {
   /** The `tool_use` row of a call, its result not in yet: its summary (as a call at work reads) and preview from `args`, as its rows show them (argsOf), and a `calls`
    *  read's `tool_input` from `raw`, the arguments as the call came; `fields` is what differs between a stored call and
    *  a nested one. */
-  const useRow = (conv: number, rowId: string, callId: string, name: string, args: Obj, raw: Obj, fields: Partial<TimelineEvent>) =>
-    make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), shown(args), options.labels), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...inputOf(args, raw), ...fields });
+  const useRow = (conv: number, rowId: string, callId: string, name: string, args: Obj, raw: Obj, fields: Partial<TimelineEvent>) => {
+    if (name === "ask_person" && raw.questions !== undefined && !withheldArgs.has(args)) {
+      const questions = questionsOf(raw, text => scrubUrls((options.questionRedact ?? redactText)(text)));
+      const input = questions.length ? { questions } : {};
+      return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), { question: questions.map(q => q.question).join(" ") }, options.labels),
+        tool_name: name, tool_use_id: callId, ...input, ...(options.calls ? { tool_input: input } : {}), ...fields });
+    }
+    return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), shown(args), options.labels), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...inputOf(args, raw), ...fields });
+  };
   /** A call's input preview from `args`, as its rows show them (argsOf): "[redacted]" for arguments argsOf withholds whole;
    *  else the value of the first key a preview reads (inputPreview); else, for a catalog tool's call (an MCP server's,
    *  monid's), whose arguments are its own, the arguments as compact JSON, `{}` for none, read as a `calls` read's
@@ -1380,10 +1390,15 @@ function createProjector(options: TimelineOptions) {
         // A reply that stopped at the output its request's cap limited it to says so, with the numbers.
         const clamp = metered === "answer" && message.stopReason === "length" ? meter.clamp() : undefined;
         if (clamp) add(make("phase", conv, `${base}:clamp`, { summary: clampSaid(clamp, options.costWords !== false) }));
+        const structuredAsk = blocks.some(b => b.type === "toolCall" && b.name === "ask_person" && obj(b.arguments)?.questions !== undefined);
         blocks.forEach((block, index) => {
           const [id, name] = [str(block.id), str(block.name)];
           if (block.type !== "toolCall" || !id || !name) return;
-          const raw = obj(block.arguments) ?? {};
+          const input = obj(block.arguments) ?? {};
+          const raw = name !== "ask_person" ? input : {
+            ...(typeof input.question === "string" ? { question: input.question } : {}),
+            ...(structuredAsk ? { questions: input.questions ?? [] } : {}),
+          };
           const args = argsOf(raw);
           if (BROWSER_OPENERS.has(name) && !browsers.has(conv)) {
             browsers.add(conv);

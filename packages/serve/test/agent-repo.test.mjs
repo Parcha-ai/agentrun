@@ -397,6 +397,26 @@ test("push: a branch given by name takes HEAD there; a ref, a workspace with no 
   assert.match(tokenless.text, /no GitHub App/);
 });
 
+test("push: one that reached the repository but gave no whole answer (the disk did not confirm it, or its time ran out) is told as not known, never as nothing pushed; one refused before it ran still is", { timeout: 120_000 }, async (t) => {
+  const { WorkspaceError } = await import("../dist/workspace/workspace.js");
+  const dir = await scratch(t);
+  const { gh, workspace, sha } = await clonedWithCommit(t, dir, { branch: "work" });
+  // The push runs whole, then its answer is `ends`'.
+  const ending = (ends) => new Proxy(workspace, { get: (at, name) => name === "exec" ? async (...args) => ends(await at.exec(...args)) : typeof at[name] === "function" ? at[name].bind(at) : at[name] });
+  for (const [branch, ends, why] of [
+    ["agent/unconfirmed", () => { throw new WorkspaceError("UNAVAILABLE", "the disk did not confirm it."); }, /the disk did not confirm it\. Look at the branch/],
+    ["agent/cut", (result) => ({ ...result, timedOut: true }), /it took more than \d+ s and was cut\. Look at the branch/],
+  ]) {
+    const pushed = await pushBranch({ workspace: ending(ends), repo: "acme/private", ...gh.access, where: "disk", branch });
+    assert.equal(pushed.ok, false);
+    assert.match(pushed.text, /^It is not known whether the push reached acme\/private: /);
+    assert.match(pushed.text, why);
+    assert.equal(git(gh.pull.bare, "rev-parse", `refs/heads/${branch}`), sha, "it had arrived");
+  }
+  const refused = await pushBranch({ workspace: { ...Object.fromEntries(["read", "write", "stat", "list", "mkdir", "remove"].map((name) => [name, workspace[name].bind(workspace)])), exec: async () => { throw new WorkspaceError("REFUSED", "not sent"); } }, repo: "acme/private", ...gh.access, where: "disk", branch: "agent/refused" });
+  assert.match(refused.text, /^Nothing was pushed: /);
+});
+
 test("open_pull_request: POST /repos/{repo}/pulls with a token for the one repository (pull requests write), revoked after; GitHub's refusal is told in words", { timeout: 60_000 }, async (t) => {
   const seen = [];
   const api = createServer((req, res) => {

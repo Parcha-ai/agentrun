@@ -8,8 +8,9 @@
 // computer and sees a rewrite in the push's own clock tick, skipped in words where the host has no daemon build or
 // refuses the namespace.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,7 +21,7 @@ import { archilWorkspace, resolveComputer, runKey } from "../dist/workspace/inde
 import { heldRedactorOf } from "../dist/runner/redact.js";
 import { heldCutsPooled, heldFilesWorkspace } from "../dist/workspace/held-files.js";
 import { apartWith } from "../dist/workspace/checks-apart.js";
-import { recordMeta, recordWords } from "../dist/workspace/synced-folder.js";
+import { holdSynced, recordMeta, recordWords, storedFolder } from "../dist/workspace/synced-folder.js";
 import { computerdListening } from "../../computer/test/computerd-listening.mjs";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
 import { holdChecks } from "./fixtures/checks-held.mjs";
@@ -150,6 +151,45 @@ test("a put the disk refuses fails the call in words: it ran, but the run's fold
   assert.equal(text(disk.files.get(`${ROOT}/out.txt`)), "x");
   assert.equal(disk.dirs.has(`${ROOT}/d`), true);
   await run.release();
+});
+
+test("a sync the disk fails once is made again before the call answers: the call succeeds and its file is on the disk", async () => {
+  const disk = new FakeArchilDisk();
+  const computer = loopback(scratch(), { exec: () => (computer.plant.file("/workspace/out.txt", "x"), undefined) });
+  const { client, run } = await started(disk, computer);
+  const put = disk.putObject.bind(disk);
+  let refused = 0;
+  disk.putObject = async (key, body) => {
+    if (key === `${ROOT}/out.txt` && refused++ === 0) throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away");
+    return put(key, body);
+  };
+  assert.equal((await client.call("exec.run", { argv: ["true"], timeoutMs: 10_000 })).ok, true);
+  assert.equal(refused, 2, "refused once, then taken");
+  assert.equal(text(disk.files.get(`${ROOT}/out.txt`)), "x");
+  await run.release();
+});
+
+test("a mounted folder's last save: asked at the run's end and once more where it failed, its failure answered; given up, it is not asked again; a park asks none", async () => {
+  const mount = { kind: "archil", disk: "dsk-1", region: "aws-us-east-1", folder: ROOT, token: "fake-mount-token" };
+  for (const [exits, ok, givenUp] of [[[0], true], [[1, 0], true], [[1, 124], false], [[1], false, true]]) {
+    const computer = fakeComputer(scratch(), { readBack: readBackOf(mount, EPOCH) });
+    const left = [...exits];
+    let asked = 0;
+    const client = { call: (method, ...rest) => (method === "mount.sync" ? (asked++, Promise.resolve({ ok: true, value: { exitCode: left.shift() } })) : computer.client.call(method, ...rest)), close() {} };
+    const groups = DAYTONA_SANDBOX.groups;
+    const side = { keysOf: async () => ({ MODAL_TOKEN_ID: "fake-test-id", MODAL_TOKEN_SECRET: "fake-test-secret" }), launch: async () => ({ id: computer.id, client, readBack: computer.readBack, groups, hello: { protocol: "0.2", version: "0", os: "linux", kind: "linux", arch: "amd64", groups }, release: async () => {} }) };
+    const workspace = archilWorkspace(new FakeArchilDisk(), ROOT);
+    const run = await (await resolveComputer({ kind: "sandbox", provider: "modal" }, 2, KINDS, side)).start(startOf({ syncStore: () => workspace.syncStore(), mountSpec: async () => mount }));
+    assert.equal((await run.final()).ok, true);
+    assert.equal(asked, 0, "a park keeps the computer, which holds the folder");
+    const last = run.final({ last: true });
+    if (givenUp) run.copyLeft();
+    assert.equal((await last).ok, ok, `exits ${exits}`);
+    assert.equal(asked, exits.length);
+    assert.equal((await run.final()).ok, ok, "the same answer to every caller");
+    assert.equal(asked, exits.length);
+    await run.release();
+  }
 });
 
 test("a folder over a cap refuses the claim before any byte is read and anything is rented, naming its size and the cap", async () => {
@@ -371,6 +411,7 @@ function at(client, root) {
     async call(method, params, options) {
       const given = { ...params };
       if (typeof given.path === "string") given.path = inside(given.path);
+      if (typeof given.after === "string") given.after = inside(given.after);
       if (typeof given.cwd === "string") given.cwd = inside(given.cwd);
       if (Array.isArray(given.argv)) given.argv = given.argv.map((arg) => arg.replaceAll("/workspace", root));
       const result = await client.call(method, given, options);
@@ -482,6 +523,46 @@ describe("a synced folder against computerd in a user namespace", { skip }, () =
     assert.equal(disk.files.has(`${ROOT}/secret`), false);
     assert.deepEqual(JSON.parse(text(disk.files.get(META))), { modes: { "bin/run": 0o755 }, links: { go: "bin/run" } });
     await three.release();
+  });
+
+  it("large files side by side land as they are, in new folders they share, one of them read-only at the end; a path through a link is refused and nothing lands outside", async () => {
+    const disk = new FakeArchilDisk();
+    disk.pageSize = 1000;
+    const store = archilWorkspace(disk, ROOT).syncStore();
+    const sums = {};
+    for (let i = 0; i < 7; i++) {
+      const bytes = Buffer.alloc(17 * 1024 * 1024 + i, i + 1), path = `deep/er/${i % 2 ? "odd" : "even"}/${i}.bin`;
+      await store.put(path, bytes);
+      sums[path] = createHash("sha256").update(bytes).digest("hex");
+    }
+    await store.meta({ modes: { "deep/er/odd": 0o555, "deep/er/odd/1.bin": 0o700 }, links: { go: "deep/er/even/0.bin" } });
+    const computer = computerd();
+    await holdSynced(store, computer.client, await storedFolder(store));
+    const got = await sh(computer.client, "find deep -type f | sort | xargs sha256sum");
+    assert.deepEqual(Object.fromEntries(got.trim().split("\n").map((line) => line.split(/ +/).reverse())), sums);
+    assert.deepEqual([(await stat(computer, "deep/er/odd")).mode, (await stat(computer, "deep/er/odd/1.bin")).mode, (await stat(computer, "deep/er/even")).mode], [0o555, 0o700, 0o755]);
+    assert.deepEqual([(await stat(computer, "go")).type, (await stat(computer, "go")).target], ["symlink", "deep/er/even/0.bin"]);
+    await sh(computer.client, "chmod 755 deep/er/odd");
+
+    const outside = join(dir, "outside");
+    mkdirSync(outside);
+    const other = computerd();
+    symlinkSync(outside, join(other.root, "deep"));
+    await assert.rejects(holdSynced(store, other.client, await storedFolder(store)), /outside the target directory|already there|symlink/);
+    assert.deepEqual(readdirSync(outside), []);
+  });
+
+  it("a command that makes more than 20,000 files saves them all, and the next claim's new computer holds every one", async () => {
+    const FOLDERS = 210, FILES = 100;
+    const disk = new FakeArchilDisk();
+    disk.pageSize = 1000;
+    const { client, run } = await started(disk, computerd());
+    await sh(client, `d=0; while [ $d -lt ${FOLDERS} ]; do mkdir -p node_modules/p$d; f=0; while [ $f -lt ${FILES} ]; do echo $d.$f > node_modules/p$d/f$f.js; f=$((f+1)); done; d=$((d+1)); done`);
+    await run.release();
+    const next = computerd();
+    const second = await started(disk, next);
+    for (let d = 0; d < FOLDERS; d++) for (let f = 0; f < FILES; f++) assert.equal(readFileSync(join(next.root, `node_modules/p${d}/f${f}.js`), "utf8"), `${d}.${f}\n`);
+    await second.run.release();
   });
 
   it("a same-size rewrite in the claim's push's own clock tick lands on the disk; the pushed files that did not change are never read back", async () => {

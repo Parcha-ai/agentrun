@@ -16,6 +16,7 @@ import type { RunLimits } from "./run-limits.js";
 import { isTerminalStatus, type RunStatus, type TerminalStatus } from "./run-status.js";
 import type { PendingAsk } from "./browser-person.js";
 import { APPROVAL_ROW, type ApprovalPrice, type PendingApproval, previewOf } from "./tool-gate.js";
+import { type Question, fitQuestions, questionText } from "./questions.js";
 import { ASK_TOOL, toolOf } from "./tools.js";
 import { LEARNING_LABEL } from "./learning.js";
 import { builtinHarness } from "./harness-table.js";
@@ -165,20 +166,44 @@ registerTurnEnding(ASK_TOOL);
  *  through this; the store-backed view feeds the same rows through it, so a run waiting on a question reads the same
  *  pending. */
 export function withAsks(rows: readonly TimelineEvent[]): TimelineEvent[] {
-  const questions = new Map<string, string>();
+  const callKey = (row: TimelineEvent) => JSON.stringify([row.conversation_id, row.round, row.tool_use_id]);
+  const uses = new Map<string, TimelineEvent>();
+  const calls = new Map<TimelineEvent, TimelineEvent>();
+  const updated = new Map<TimelineEvent, TimelineEvent>();
   const after = new Map<number, TimelineEvent[]>();
-  for (const row of rows) if (row.kind === "tool_use" && row.tool_name === ASK_TOOL && row.tool_use_id && row.summary?.startsWith(ASKED)) questions.set(row.tool_use_id, row.summary.slice(ASKED.length));
+  for (const row of rows) if (row.kind === "tool_use" && row.tool_name === ASK_TOOL && row.tool_use_id && row.summary?.startsWith(ASKED)) uses.set(callKey(row), row);
   // One round's questions stand in the order it asked them, whichever call ended first.
-  const askedAt = (result: TimelineEvent) => rows.findIndex((row) => row.kind === "tool_use" && row.tool_use_id === result.tool_use_id);
+  const askedAt = (result: TimelineEvent) => rows.findIndex((row) => row.kind === "tool_use" && callKey(row) === callKey(result));
   for (const row of rows.filter((one) => one.kind === "tool_result" && one.tool_name === ASK_TOOL && one.tool_status === "success").sort((a, b) => askedAt(a) - askedAt(b))) {
     const end = roundEnd(rows, row);
     if (end === undefined) continue;
-    const question = questions.get(row.tool_use_id ?? "") || "the agent asked you a question";
+    const use = uses.get(callKey(row));
+    const question = use?.summary?.slice(ASKED.length) || "the agent asked you a question";
     const last = rows[end]!;
     const waiting: TimelineEvent = { ...row, ...(last.seq === undefined ? {} : { seq: last.seq }), id: `${row.id}:waiting`, kind: "waiting", summary: `Waiting for you: ${clip(question, 480)}`, text: clip(question, 2000), tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null };
     after.set(end, [...(after.get(end) ?? []), waiting]);
+    if (use) calls.set(waiting, use);
   }
-  return after.size === 0 ? [...rows] : rows.flatMap((row, at) => [row, ...(after.get(at) ?? [])]);
+  for (const group of after.values()) {
+    if (!group.some(row => calls.get(row)?.questions)) continue;
+    // The renderer caches its rows. Fit fresh copies so a later read can have a different cut.
+    const parts = group.map(row => {
+      const qs = calls.get(row)?.questions;
+      return qs?.length ? structuredClone(qs) : [{ question: row.text!, multiSelect: false }];
+    });
+    const all = parts.flat();
+    fitQuestions(all);
+    let first = 0;
+    for (const [i, row] of group.entries()) {
+      const questions = parts[i]!;
+      const text = questionText(questions);
+      Object.assign(row, { questions, first, of: all.length, text, summary: `Waiting for you: ${clip(text, 480)}` });
+      first += questions.length;
+      const use = calls.get(row);
+      if (use?.questions) updated.set(use, { ...use, questions, ...(use.tool_input ? { tool_input: { questions } } : {}) });
+    }
+  }
+  return after.size === 0 ? [...rows] : rows.flatMap((row, at) => [updated.get(row) ?? row, ...(after.get(at) ?? [])]);
 }
 
 // --- A run's status and what it waits on, as pure functions over the run's rows, its turns and its store entries (its
@@ -583,12 +608,16 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
  *  status reads, never from a scan of its timeline. */
-export type Pending = { kind: "question"; question: string; asked_at: string } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object } | { kind: "model_key_spent"; said: string; at: string } | null;
+export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object } | { kind: "model_key_spent"; said: string; at: string } | null;
 export const pendingOf = (rows: readonly TimelineEvent[], ofChild?: RunView["ofChild"]): Pending => {
   const last = meaningful(rows, ofChild);
   if (last?.kind !== "waiting") return null;
   // Every question the round asked: the person's next message answers them all.
   const asked = rows.filter((row) => row === last || (row.kind === "waiting" && sameRound(row, last)));
+  if (last.questions) {
+    const questions = asked.flatMap(row => row.questions ?? []);
+    return { kind: "question", questions, question: questionText(questions), asked_at: last.timestamp };
+  }
   return { kind: "question", question: asked.map((row) => row.text ?? row.summary ?? "").join("\n\n"), asked_at: last.timestamp };
 };
 /** The run's pending approval (`pending`, kind approval): the call that waits; else undefined. */
@@ -712,6 +741,7 @@ export interface RunMoment {
   /** When the question it waits on was asked (`pending.asked_at`, kind question), while that question is what it waits
    *  on (no approval, cap or hand-back before it): what a message's `question_asked_at` is checked against. */
   readonly questionAskedAt?: string;
+  readonly questions?: Question[];
   readonly ambiguousQuestion?: true;
   /** The run's harness takes a message mid-turn (pi and every workflow run): else a message to a working run follows the
    *  turn as a new one (follow_up), never a steer it cannot do. */
@@ -762,7 +792,7 @@ function cardDigestOf(one: Approval): string {
 }
 
 /** A run's live moment, using the same status as its view and whether a runner holds its claim now. */
-export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMoment {
+export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQuestion = true): RunMoment {
   const { status, state } = statusOf(run, facts);
   const terminal = isTerminalStatus(status);
   const waiting = waitingApproval(run);
@@ -770,8 +800,9 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
   const answered = run.meta.approvals;
   // The question pending shows, in the order the run read picks its card (store-view.ts pending): only when nothing
   // before it (an approval, the cap, a hand-back) is what the run waits on.
-  const asks = waiting === undefined && pausedWords === undefined && facts.browserAsk() === undefined && facts.computerAsk?.() === undefined;
+  const asks = canReadQuestion && waiting === undefined && pausedWords === undefined && facts.browserAsk() === undefined && facts.computerAsk?.() === undefined;
   const question = status === "input_required" && state === "waiting" && asks ? pendingOf(run.rows, run.ofChild) : null;
+  const lastAsk = question?.kind === "question" && question.questions ? meaningful(run.rows, run.ofChild) : undefined;
   return {
     id: run.id,
     agentId: run.agentId,
@@ -787,7 +818,9 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
     heldIdle: run.kind === "agentic" && !run.pane && (live || run.idlePaused === true) && status === "working" && state === "idle" && !facts.holdFinishing?.(),
     awaitingAnswer: status === "input_required" && state === "waiting",
     ...(question?.kind === "question" ? { questionAskedAt: question.asked_at } : {}),
-    ...(question?.kind === "question" && run.rows.filter((event) => event.kind === "waiting" && event.timestamp === question.asked_at).length > 1
+    ...(question?.kind === "question" && question.questions ? { questions: question.questions } : {}),
+    ...(question?.kind === "question" && run.rows.filter((event) => event.kind === "waiting" && event.timestamp === question.asked_at
+      && (!lastAsk || event === lastAsk || !sameRound(event, lastAsk))).length > 1
       ? { ambiguousQuestion: true as const } : {}),
     // Whether its harness takes a message mid-turn (runs.ts steers): every workflow run, and an agentic run whose harness
     // steers (pi).

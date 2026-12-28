@@ -4,6 +4,6 @@ export { EffectFailure, EffectInterrupted, Fatal, Restart, Unavailable } from ".
 export { abortedOutcome, SessionHalt } from "./halt.js";
 export { createSessionController, type SessionControllerOptions } from "./session-controller.js";
 export { BLOB_PIECE_CHARS, BLOB_RECORD, blobStreamName, readBlobs, sha256Hex, writeBlob } from "./blobs.js";
-export { foldSession, hostToolIO, INTERRUPTED_TEXT, KERNEL_RECORDS, openDrive, pendingSubmissions } from "./drive.js";
+export { foldSession, holdsSubmission, hostToolIO, INTERRUPTED_TEXT, KERNEL_RECORDS, openDrive, pendingSubmissions } from "./drive.js";
 export type { Drive, OpenDriveOptions } from "./drive.js";
 export * from "./registry/index.js";

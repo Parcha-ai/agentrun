@@ -203,7 +203,7 @@ test("no slot of the model's takes the full recovery note: the harness never fal
   assert.match(built, /system !== undefined && !noted/, 'no developer item is injected without a system note');
   assert.ok(!/recoverySystemNote\(ctx\.state\(\)\)\s*\?\?/.test(built), 'no fallback after recoverySystemNote');
   const harness = readFileSync(new URL('../dist/harness.js', import.meta.url), 'utf8');
-  const replaced = harness.indexOf('text = await code.resumeTurn(note, owed);');
+  const replaced = harness.indexOf('text = await code.resumeTurn(note, owed, lines);');
   assert.ok(replaced > 0, 'the user text is replaced by the user\'s own words');
   assert.ok(replaced < harness.indexOf("synthetic: 'recovery'"), 'before it is journaled or sent');
 });

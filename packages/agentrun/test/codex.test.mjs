@@ -7,14 +7,61 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { once } from "node:events";
+import { getEventListeners, once } from "node:events";
 import { constants as osConstants } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { stranger } from "../../serve/test/fixtures/stranger.mjs";
 import { cli, longCache, scratch as scratchOf } from "./support.mjs";
-import { startingSignals } from "../lib/codex.mjs";
+import { messagePost, startingSignals } from "../lib/codex.mjs";
+import { CLI_USER_AGENT } from "../lib/own.mjs";
+
+function postWith(request) {
+  return messagePost({ cli: { clientOf: () => ({}), request }, target: {}, io: {}, runId: "run-7", againMs: 1 });
+}
+
+for (const outcome of ["answered", "refused", "unsure"]) {
+  test(`successive ${outcome} messages leave no abort listeners on the terminal signal`, async () => {
+    const { signal } = new AbortController();
+    let tries = 0;
+    const post = postWith(async (client) => {
+      tries++;
+      if (outcome === "answered") return { bytes: Buffer.from("{}") };
+      if (outcome === "refused") return { code: client.refused({ status: 409, headers: new Headers() }, Buffer.from("{}")) };
+      throw new Error("lost");
+    });
+    for (let i = 0; i < 10; i++) {
+      const result = await post("red", {}, `key-${i}`, signal);
+      if (outcome === "answered") assert.equal(result, undefined);
+      if (outcome === "refused") assert.equal(result.words, "Not sent: HTTP 409");
+      if (outcome === "unsure") assert.equal(result.unsure, true);
+    }
+    assert.equal(tries, outcome === "unsure" ? 30 : 10);
+    assert.equal(getEventListeners(signal, "abort").length, 0);
+  });
+}
+
+test("leaving Codex gives the current message three more seconds and no retry", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const left = new AbortController();
+  let tries = 0;
+  let pending;
+  const post = postWith(async (client, { signal }) => {
+    tries++;
+    pending = signal;
+    await once(signal, "abort");
+    throw new Error("aborted");
+  });
+  const sending = post("red", {}, "key", left.signal);
+  left.abort();
+  t.mock.timers.tick(2_999);
+  assert.equal(pending.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(pending.aborted, true);
+  assert.equal((await sending).unsure, true);
+  assert.equal(tries, 1);
+});
 
 /** A scratch HOME whose Codex config and cache are its own: none of this machine's (CODEX_HOME, XDG_CACHE_HOME). */
 function scratch(name, codexConfig) {
@@ -40,7 +87,7 @@ if (args[0] === "--version") {
   process.exit(0);
 }
 const sock = args[args.indexOf("--remote") + 1].slice("unix://".length);
-const c = connect(sock, () => c.write("GET / HTTP/1.1\\r\\nHost: localhost\\r\\nAuthorization: Bearer nope\\r\\nOrigin: http://x\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n"));
+const c = connect(sock, () => c.write("GET / HTTP/1.1\\r\\nHost: localhost\\r\\nAuthorization: Bearer nope\\r\\nOrigin: http://x\\r\\nUser-Agent: a-tui/1\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n"));
 let got = "";
 c.on("data", (d) => {
   got += d.toString("latin1");
@@ -57,7 +104,7 @@ c.on("data", (d) => {
 /** A Codex agent's definition as the server answers it: Codex's harness on a sandbox. */
 const CODEX_SANDBOX = { harness: "codex", computer: { kind: "sandbox", provider: "e2b" } };
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0, pauseMissed, pausedAfterMs, refusedOncePaused = false, slowOncePaused = false, limitedOnce } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0, pauseMissed, pausedAfterMs, refusedOncePaused = false, slowOncePaused = false, limitedOnce, onCreate } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [], agentReads: 0, messages: [] };
   // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
   const held = [];
@@ -99,8 +146,11 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
       return res.writeHead(said.status, { "content-type": "application/json" }).end(said.body);
     }
     if (req.method === "POST" && req.url === `/v2/agents/${agent}/runs`) {
-      seen.creates.push(JSON.parse(body));
-      return res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status: "queued", ...(existing ? { existing: true } : {}) }));
+      const entry = JSON.parse(body);
+      seen.creates.push(entry);
+      const reply = (code, value) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(value));
+      if (onCreate) return onCreate(entry, { req, res, json: reply, seen });
+      return reply(201, { run_id: "run-7", status: "queued", ...(existing ? { existing: true } : {}) });
     }
     // `readDelayMs`: the run's read answered that late once the session was probed (the refused attach's cancel reads it).
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && readDelayMs && seen.probes > 0) await new Promise((resolve) => setTimeout(resolve, readDelayMs));
@@ -124,7 +174,7 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
   });
   server.on("upgrade", (req, socket) => {
     socket.on("error", () => {}); // a client killed at any moment resets its connection; that must not end this process
-    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, origin: req.headers.origin, ...(req.headers["agentrun-wake"] ? { wake: req.headers["agentrun-wake"] } : {}) });
+    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, origin: req.headers.origin, agent: req.headers["user-agent"], ...(req.headers["agentrun-wake"] ? { wake: req.headers["agentrun-wake"] } : {}) });
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
     if (req.url !== "/v2/runs/run-7/attach/codex") return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
     // `slowOncePaused`: every attach after the pause not up yet (404), as one no runner has room for.
@@ -246,7 +296,8 @@ test("agentrun codex --agent: a regular run started (no pane, no input), the TUI
   assert.match(tui.config ?? "", /^approval_policy = "never"\nsandbox_mode = "danger-full-access"$/m, "the session's permissions in the TUI's config, never as flags");
   assert.match(tui.config ?? "", /\[analytics\]\nenabled = false/);
   const relayed = seen.upgrades.at(-1);
-  assert.deepEqual(relayed, { url: "/v2/runs/run-7/attach/codex", authorization: `Bearer ${TOKEN}`, origin: undefined }, "the CLI's token in place of the TUI's, no Origin");
+  assert.deepEqual(relayed, { url: "/v2/runs/run-7/attach/codex", authorization: `Bearer ${TOKEN}`, origin: undefined, agent: CLI_USER_AGENT }, "the CLI's token and name in place of the TUI's, no Origin");
+  assert.ok(seen.upgrades.every((upgrade) => upgrade.agent === CLI_USER_AGENT), "each connection names the CLI, the wait's own too");
   assert.ok(seen.probes >= 3, "it waited for the session");
   assert.deepEqual(seen.other, [], "nothing asked of the run at the TUI's exit");
   assert.ok(out.err.includes(`agentrun codex: run run-7 holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: agentrun codex --run run-7 --base-url ${base}\n  To continue it later: agentrun runs message run-7 --base-url ${base} --content TEXT, or the console\n`), out.err);
@@ -816,6 +867,33 @@ test("--run on a run that stopped with no session (its first client's wait lapse
   assert.equal(out.code, 1, out.err);
   assert.match(out.err, /Run run-7 has ended \(stopped\): it has no Codex session to attach to\./);
   assert.ok(seen.probes <= 2, `${seen.probes} probes`);
+});
+
+test("--run on a run that waits for a person with no session: what it waits for is said once, and it is waited for past ten minutes", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-run-waits");
+  const finished = { run_id: "run-7", status: "input_required", pending: { kind: "approval", tool: "exec" } };
+  const { seen, base } = await standIn(t, { readyAfter: 1_000_000, finished });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  // A clock of the command's own, moved forward from here.
+  const ahead = join(dir, "ahead");
+  writeFileSync(ahead, "0");
+  writeFileSync(join(dir, "clock.mjs"), `import { readFileSync } from "node:fs";\nconst real = Date.now;\nDate.now = () => real() + Number(readFileSync(${JSON.stringify(ahead)}, "utf8"));\n`);
+  let ended = false;
+  const running = cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json"), NODE_OPTIONS: `--import=${join(dir, "clock.mjs")}` }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { cwd: dir, timeout: 30_000 }).finally(() => (ended = true));
+  for (let n = 1; n <= 3; n++) {
+    while (seen.reads < n && !ended) await new Promise((resolve) => setTimeout(resolve, 20));
+    writeFileSync(ahead, String(n * 11 * 60_000));
+  }
+  while (seen.reads < 4 && !ended) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(ended, false, "given up while it waits for a person");
+  Object.assign(finished, { status: "cancelled", pending: undefined });
+  writeFileSync(ahead, String(4 * 11 * 60_000));
+  const out = await running;
+  assert.equal(out.code, 1, out.err);
+  assert.equal(out.err.split("agentrun codex: the run waits for your approval of exec in the console\n").length, 2, out.err);
+  assert.match(out.err, /Run run-7 has ended \(cancelled\)/);
 });
 
 test("--task is never sent with --run, and says so", { timeout: 60_000 }, async (t) => {
@@ -2165,6 +2243,66 @@ test("the TUI's config puts Codex on its own screen: the person's [tui] table ke
   assert.match(quoted, /\[tui\]\ntheme = "dark"\nalternate_screen = "always"\n/);
 });
 
+for (const [format, eol, item, comment] of [
+  ["LF", "\n", '"agent-turn-complete"', ""],
+  ["CRLF", "\r\n", '"agent]#turn"', " # ignore ] ["],
+]) {
+  test(`Codex lists (${format}) keep the first item on the opening line`, async () => {
+    const { tuiConfig } = await import("../lib/codex.mjs");
+    const lines = ["[tui]", `notifications = [${item},${comment}`, '  "approval-requested"]', 'theme = "dark"'];
+    assert.ok(tuiConfig(lines.join(eol)).includes(lines.join("\n")));
+  });
+
+  test(`Codex lists (${format}) close on the last item before later settings`, async () => {
+    const { tuiConfig } = await import("../lib/codex.mjs");
+    const lines = ["[tui]", "notifications = [", `  ${item},${comment}`, '  "b"]', 'theme = "dark"', "[features]", "x = true"];
+    const result = tuiConfig(lines.join(eol));
+    assert.match(result, /theme = "dark"\nalternate_screen = "always"\n\n\[features\]\nx = true/);
+    assert.ok(result.includes(lines.slice(0, 4).join("\n")));
+  });
+
+  test(`Codex lists (${format}) allow model and effort after nested rows`, async () => {
+    const { ownModel, ownEffort } = await import("../lib/codex.mjs");
+    const own = ["x = [", `  [${item}, "b"],${comment}`, "]", 'model = "gpt-x"', 'model_reasoning_effort = "medium"'].join(eol);
+    assert.deepEqual([ownModel(own), ownEffort(own)], ["gpt-x", "medium"]);
+  });
+}
+
+test("Codex lists under excluded keys leave only the following settings", async () => {
+  const { tuiConfig } = await import("../lib/codex.mjs");
+  const next = "hide_agent_reasoning = true";
+  assert.equal(tuiConfig(`x = [\n  ["a", "b"]]\n${next}`), tuiConfig(next));
+});
+
+test("Codex lists without a closing bracket leave only the preceding settings", async () => {
+  const { tuiConfig, ownModel } = await import("../lib/codex.mjs");
+  const before = '[tui]\ntheme = "dark"';
+  assert.equal(tuiConfig(`${before}\nnotifications = ["a",\n  "b"`), tuiConfig(before));
+  assert.equal(ownModel('x = [\nmodel = "inside"'), undefined);
+});
+
+test("Unfinished Codex strings leave only the preceding settings", async () => {
+  const { tuiConfig } = await import("../lib/codex.mjs");
+  const before = '[tui]\ntheme = "dark"';
+  for (const quote of ['"""', "'''"]) {
+    for (const tail of ["", "\n[features]\nx = true"]) {
+      assert.equal(tuiConfig(`${before}\nstatus_line = ${quote}${tail}`), tuiConfig(before));
+    }
+  }
+});
+
+test("Codex table headers with a quoted equals sign end the TUI table", async () => {
+  const { tuiConfig } = await import("../lib/codex.mjs");
+  const result = tuiConfig('[tui]\ntheme = "dark"\n[projects."/a=b"]\ntheme = "x"');
+  assert.match(result, /theme = "dark"/);
+  assert.doesNotMatch(result, /"x"/);
+});
+
+test("Codex table headers keep the same TUI settings when indented", async () => {
+  const { tuiConfig } = await import("../lib/codex.mjs");
+  assert.equal(tuiConfig('  [tui]\n  theme = "dark"'), tuiConfig('[tui]\ntheme = "dark"'));
+});
+
 test("agentrun codex: --max-cost-usd on a run already started (--run) is said not applied, with the run's cap and how to raise it", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-cap-kept");
   const cwd = checkout(dir, "https://github.com/acme/widget", base0);
@@ -2342,6 +2480,32 @@ test("stopped while it starts (Ctrl-C, a SIGTERM), before Codex: the run it crea
   await named.closed;
   assert.equal(seen.cancels, undefined, "a run named with --run is the person's own");
   assert.equal(existsSync(join(dir, "saw.json")), false, "no Codex started");
+});
+
+test("stopped while its run is made (SIGINT, SIGTERM): the late run is cancelled once, it exits as signalled, and no Codex starts", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-creating");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const runEnv = { ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") };
+  for (const [signal, group] of [["SIGTERM", false], ["SIGINT", true]]) {
+    let release;
+    const { seen, base } = await standIn(t, {
+      onCreate: (_entry, { json }) => void (release = () => json(201, { run_id: "run-7", status: "queued" })),
+    });
+    const job = codexJob(t, runEnv, ["--agent", "coder", "--base-url", base, "--codex", codex], dir);
+    await until(() => seen.creates.length === 1 && release !== undefined);
+    if (group) process.kill(-job.child.pid, signal);
+    else job.child.kill(signal);
+    await sleep(80);
+    release();
+    const [code] = await job.closed;
+    assert.equal(code, 128 + osConstants.signals[signal], `${signal}: ${job.err}`);
+    assert.equal(seen.cancels?.length, 1, `${signal}: one cancel`);
+    assert.equal(seen.probes, 0, `${signal}: no probe started`);
+    assert.equal(existsSync(join(dir, "saw.json")), false, `${signal}: no Codex started`);
+    assert.match(job.err, /run run-7: cancellation requested, as its terminal never attached/);
+  }
 });
 
 test("a SIGTERM while Codex runs ends the command at once, a read of the run the server never answers included", { timeout: 60_000 }, async (t) => {

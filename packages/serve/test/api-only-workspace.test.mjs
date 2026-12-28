@@ -143,6 +143,8 @@ const TABLE = {
   getRunGraph: { method: "GET", path: "/v2/runs/{run}/graph", row: "run" },
   getRunTrace: { method: "GET", path: "/v2/runs/{run}/trace", row: "run" },
   listRunRollouts: { method: "GET", path: "/v2/runs/{run}/rollouts", row: "run" },
+  // Served behind a launch hook alone, which this file's server has none of: another workspace's run is a missing one there.
+  handPullRequestEvent: { apart: "run-wake-pull-request-hosted.test.mjs" },
   // Only pane runs, which this file seeds none of: its workspace scope is tested with pane runs in each.
   listRollouts: { apart: "rollouts.test.mjs" },
   getLiveRunUsage: { method: "GET", path: "/v2/runs/{run}/usage/live", row: "run" },

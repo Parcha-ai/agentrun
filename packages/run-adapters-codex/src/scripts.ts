@@ -285,6 +285,19 @@ export function completedNested(lines: readonly string[]): Map<string, RolloutNe
   return out;
 }
 
+/** The calls whose output the conversation of these rollout lines still holds: those answered since its last summary. */
+export function answeredCalls(lines: readonly string[]): Set<string> {
+  const out = new Set<string>();
+  for (const raw of lines) {
+    if (!raw.includes("_call_output") && !raw.includes('"compacted"')) continue;
+    const line = parseLine(raw);
+    if (line?.type === "compacted") out.clear();
+    const p = line?.payload as { type?: unknown; call_id?: unknown } | undefined;
+    if (line?.type === "response_item" && (p?.type === "function_call_output" || p?.type === "custom_tool_call_output") && typeof p.call_id === "string") out.add(p.call_id);
+  }
+  return out;
+}
+
 /** One nested call of a cut-off `exec`, as the two sources have it. */
 export interface NestedFact {
   callId: string;

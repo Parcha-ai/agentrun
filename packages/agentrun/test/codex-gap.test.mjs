@@ -10,7 +10,7 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { codexGaps, NOT_SENT, redialMs, SAY_AWAY, SAY_BACK, UNCONFIRMED, wholeFrames } from "../lib/codex-gap.mjs";
-import { serversClose } from "../lib/codex.mjs";
+import { messagePost, serversClose } from "../lib/codex.mjs";
 import { cli, scratch as scratchOf } from "./support.mjs";
 
 const TOKEN = "cli-test-token-0123456789";
@@ -18,7 +18,8 @@ const BUDGET_MS = 1_500;
 
 /** Codex as a client of `--remote`: initialize, resume, and after its socket closes, attempts for BUDGET_MS in all, then
  *  never again. What it saw goes to LOG. SEND: a turn/start sent once resumed. On the notice of a gap: ENTER sends a
- *  turn/start, ANSWER answers a question the server asked, QUIT leaves. */
+ *  turn/start, ANSWER answers a question the server asked, QUIT leaves. AT: at the first notice that begins so, a turn/start
+ *  for each of INPUTS. */
 const GIVING_UP_CODEX = `#!/usr/bin/env node
 import { connect } from "node:net";
 import { existsSync, writeFileSync } from "node:fs";
@@ -71,6 +72,11 @@ function dial() {
     if (message.method === "item/tool/requestUserInput") asked = message.id;
     if (message.method === "modelProvider/authRecoveryStarted" && message.params.threadId === "t1") {
       if (process.env.ANSWER && asked !== undefined) send({ id: asked, result: { answers: {} } });
+      if (process.env.AT && message.params.message.startsWith(process.env.AT) && !log.some((event) => event.typed)) {
+        note({ typed: true });
+        for (const [n, input] of JSON.parse(process.env.INPUTS).entries()) send({ id: "words" + n, method: "turn/start", params: { threadId: "t1", clientUserMessageId: "mine-" + n, input } });
+        if (process.env.LEAVE) setTimeout(() => process.exit(0), 300);
+      }
       if (process.env.ENTER) send({ id: "enter", method: "turn/start", params: {} });
       if (process.env.QUIT) setTimeout(() => process.exit(0), 100);
     }
@@ -122,18 +128,31 @@ const closeFrame = (code, reason) => serverFrame(8, Buffer.concat([Buffer.from([
  *  `awayMs`, then is up again. `then`: what an upgrade gets while it is away, in place of the 404 ({ status, message }).
  *  `readAway`: the run's read while it is away, or that of the nth such read. `silent`: methods it never answers. `ask`: a question it asks the TUI.
  *  `paused`: from the drop the run is paused idle, its read saying so and its attach not up, until an attach that asks to
- *  wake it. `refused(n, over)`: the `refused_messages` of its nth read, `over` once the session went. */
-async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", then, readAway, silent = [], ask = false, dropBeforeResume = false, paused = false, pings, flood, refused } = {}) {
-  const seen = { upgrades: [], requests: [], answers: [], whilePaused: [], reads: 0, readsAway: 0 };
+ *  wake it. `take(n)`: the answer to the nth message posted ({ status, body, afterMs }; undefined: the connection drops), a 202
+ *  bringing the session back (`tookAtFirst`: the first does, answered or not). `refused(n, over)`: the `refused_messages` of its nth read, `over` once the session went. */
+async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", then, readAway, silent = [], ask = false, dropBeforeResume = false, paused = false, pings, flood, refused, take, tookAtFirst = false } = {}) {
+  const seen = { upgrades: [], requests: [], answers: [], whilePaused: [], posts: [], reads: 0, readsAway: 0 };
   let woken = false;
   const parked = () => paused && droppedAt !== undefined && !woken;
   let droppedAt;
-  const away = () => droppedAt !== undefined && Date.now() - droppedAt < awayMs;
+  let took = false;
+  const away = () => droppedAt !== undefined && !took && Date.now() - droppedAt < awayMs;
   const server = createServer((req, res) => {
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
     if (req.method === "GET" && req.url === "/v2/runs/run-7") {
       const read = (away() && (typeof readAway === "function" ? readAway(++seen.readsAway) : readAway)) || { status: 200, body: { run_id: "run-7", status: "working", ...(parked() ? { state: "idle", idle_paused: true } : {}), ...(refused ? { refused_messages: refused(++seen.reads, droppedAt !== undefined) } : {}) } };
       return res.writeHead(read.status, { "content-type": "application/json" }).end(JSON.stringify(read.body));
+    }
+    if (req.method === "POST" && req.url === "/v2/runs/run-7/messages") {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      return void req.on("end", () => {
+        seen.posts.push({ key: req.headers["idempotency-key"], ...JSON.parse(body) });
+        const answer = take(seen.posts.length);
+        took = tookAtFirst || answer?.status === 202;
+        if (!answer) return req.socket.destroy();
+        setTimeout(() => res.writeHead(answer.status, { "content-type": "application/json" }).end(JSON.stringify(answer.body ?? { run_id: "run-7", message_id: "m-1" })), answer.afterMs ?? 0).unref();
+      });
     }
     res.writeHead(404).end();
   });
@@ -315,6 +334,132 @@ test("a run whose session closes before its end is written is read until it is: 
   assert.match(out.err, /agentrun codex: run run-7 ended \(cancelled\)/);
 });
 
+const words = (text) => [{ type: "text", text, text_elements: [] }];
+const ASKED_AT = "2026-12-24T05:00:00.000Z";
+const ASKS = { status: 200, body: { run_id: "run-7", status: "input_required", pending: { kind: "question", question: "Which colour?", asked_at: ASKED_AT } } };
+const DONE = { status: 200, body: { run_id: "run-7", status: "completed" } };
+const TOOK = { status: 202 };
+const SAY_ASKS = "The run asks: Which colour? Your next message here is the answer.";
+const SAY_DONE = "The run is finished. Your next message here goes on with it.";
+
+for (const [name, readAway, drop, notice, at] of [["asks a question", ASKS, "close", SAY_ASKS, ASKED_AT], ["is finished", DONE, ENDED, SAY_DONE, undefined]])
+  test(`a run that ${name}: the TUI stays and is told, and the next message typed is handed to the run once, said back as sent`, { timeout: 60_000 }, async (t) => {
+    const { out, seen, notices, got, events } = await attach(t, `waits-${name.split(" ")[0]}`, { drop, awayMs: 60_000, readAway, take: () => TOOK }, { AT: notice, INPUTS: JSON.stringify([words("red it is")]) });
+    assert.equal(out.code, 0, out.err);
+    const [{ key, ...post }, ...more] = seen.posts;
+    assert.deepEqual([post, more], [{ content: "red it is", ...(at ? { question_asked_at: at } : {}) }, []]);
+    assert.ok(key, "under a key of its own");
+    assert.deepEqual(notices, drop === ENDED ? [notice, SAY_BACK] : [SAY_AWAY, notice, SAY_BACK]);
+    const back = got.find((message) => message.method === "item/completed")?.params;
+    assert.deepEqual([back.item.type, back.item.clientId, back.threadId], ["userMessage", "mine-0", "t1"], "a message not said back is queued again by Codex");
+    assert.equal(got.find((message) => message.id === "words0").result.turn.id, back.turnId);
+    assert.equal(events.filter((event) => event.got?.id === "resume").length, 2, "the session again");
+    assert.equal(seen.requests.filter((method) => method === "turn/start").length, 0, "and not sent to the session too");
+  });
+
+test("a message the run did not take goes back into its box with the run's words; one with a picture is not sent", { timeout: 60_000 }, async (t) => {
+  const refusal = { status: 409, body: { error: { code: "question_moved_on", message: "The run asks something else now." } } };
+  const no = await attach(t, "waits-refused", { awayMs: 5_000, readAway: ASKS, take: () => refusal }, { AT: SAY_ASKS, INPUTS: JSON.stringify([words("red"), [{ type: "localImage", path: "/a.png" }]]) });
+  assert.equal(no.seen.posts.length, 1, "a picture is not sent");
+  assert.deepEqual(no.answer("words0").error, { code: -32600, message: "Not sent: The run asks something else now." });
+  assert.equal(no.answer("words1").error.code, -32600);
+});
+
+test("a message is refused only on an answer that says so: with none, a fault, or its first send still at work, it goes again under its key, then reads as not confirmed", async () => {
+  const target = { base: "http://127.0.0.1:1/v2", token: TOKEN };
+  const typed = async (...answers) => {
+    const keys = [];
+    const request = async (client, { headers }) => {
+      const answer = answers[keys.push(headers["idempotency-key"]) - 1];
+      if (!answer) throw new Error("lost");
+      return answer === TOOK ? { bytes: Buffer.from("{}") } : { code: client.refused({ status: answer[0], headers: { get: () => null } }, Buffer.from(JSON.stringify({ error: { code: answer[1], message: "words" } }))) };
+    };
+    const why = await messagePost({ cli: { clientOf: () => ({}), request }, target, io: {}, runId: "run-7", againMs: 1 })("red", { at: ASKED_AT }, "k1");
+    assert.ok(keys.every((key) => key === "k1"));
+    return [keys.length, why?.words.slice(0, 13), why?.unsure];
+  };
+  const working = [409, "idempotency_in_progress"];
+  assert.deepEqual(await typed(undefined, working, TOOK), [3, undefined, undefined]);
+  for (const answer of [undefined, working, [503, "unavailable"], [408, "timeout"]]) assert.deepEqual(await typed(answer, answer, answer), [3, "Not confirmed", true], String(answer));
+  const limited = [429, "rate_limited"];
+  assert.deepEqual(await typed(limited), [1, "Not sent: wor", undefined]);
+  assert.deepEqual(await typed(undefined, limited, limited), [3, "Not confirmed", true]);
+  assert.deepEqual(await typed(undefined, [409, "question_moved_on"]), [2, "Not sent: wor", undefined]);
+});
+
+test("a message not confirmed goes under its key when it is typed again, until the session is back or an answer settles it", { timeout: 60_000 }, async () => {
+  const keys = [];
+  const answers = [{ words: "Not confirmed", unsure: true }, { words: "Not sent" }, { words: "Not confirmed", unsure: true }, undefined];
+  let up = false;
+  const gaps = codexGaps({ dialSession: async () => (up ? "up" : { words: SAY_DONE, takes: { ended: true } }), post: async (_text, _takes, key) => (keys.push(key), answers[keys.length - 1]), over: () => false, random: () => 0 });
+  const masked = (message) => {
+    const body = Buffer.from(JSON.stringify(message));
+    return Buffer.concat([Buffer.from([0x81, ...(body.length < 126 ? [0x80 | body.length] : [0x80 | 126, body.length >> 8, body.length & 0xff]), 0, 0, 0, 0]), body]);
+  };
+  const attached = async () => {
+    const local = new PassThrough();
+    const remote = new PassThrough();
+    const link = gaps.link(local, remote);
+    const tui = (id, method, params = {}) => link.fromClient(masked({ id, method, params }));
+    tui("resume", "thread/resume");
+    link.fromServer(Buffer.from("HTTP/1.1 101 Switching Protocols\r\n\r\n"));
+    link.fromServer(serverFrame(1, Buffer.from(JSON.stringify({ id: "resume", result: { thread: { id: "t1" } } }))));
+    link.fromServer(closeFrame(1001, "the session stopped"));
+    while (!gaps.waits()) await sleep(10);
+    return { local, link, type: async () => { const n = keys.length; tui(`w${n}`, "turn/start", { threadId: "t1", input: words("go on") }); while (keys.length === n) await sleep(5); await sleep(20); } };
+  };
+  const first = await attached();
+  for (let n = 0; n < 3; n++) await first.type();
+  assert.equal(keys[0], keys[1], "not confirmed: the same key");
+  assert.notEqual(keys[1], keys[2], "refused: settled");
+  up = true;
+  while (!first.local.destroyed) await sleep(10);
+  first.link.gone();
+  up = false;
+  const next = await attached();
+  await next.type();
+  assert.notEqual(keys[2], keys[3], "the session was back: a new message");
+  next.link.gone();
+});
+
+test("a message whose reply is lost, the session back meanwhile: sent again under its key and said back before Codex reconnects, so it is not sent to the session too", { timeout: 60_000 }, async (t) => {
+  const { out, seen, got, events } = await attach(t, "waits-lost", { awayMs: 60_000, readAway: ASKS, take: (n) => (n === 1 ? undefined : TOOK), tookAtFirst: true }, { AT: SAY_ASKS, INPUTS: JSON.stringify([words("red it is")]) });
+  assert.equal(out.code, 0, out.err);
+  assert.equal(seen.posts.length, 2);
+  assert.equal(seen.posts[0].key, seen.posts[1].key);
+  assert.equal(got.find((message) => message.method === "item/completed")?.params.item.clientId, "mine-0");
+  assert.ok(events.findIndex((event) => event.got?.method === "item/completed") < events.findIndex((event) => event.closed), "said back on the connection it was typed on");
+  assert.equal(seen.requests.filter((method) => method === "turn/start").length, 0);
+});
+
+test("Codex left with a message on its way: the send under way gets a moment for its answer and there is no other; one the run may not have is said after Codex", { timeout: 90_000 }, async (t) => {
+  const moved = { status: 409, body: { error: { code: "question_moved_on", message: "The run asks something else now." } }, afterMs: 1_000 };
+  const cases = [
+    ["no answer", { status: 202, afterMs: 60_000 }, /agentrun codex: your last message: Not confirmed: no answer came/],
+    ["lost", undefined, /your last message: Not confirmed/],
+    ["refused late", moved, /your last message: Not sent: The run asks something else now\./],
+    ["taken late", { status: 202, afterMs: 1_000 }, undefined],
+  ];
+  await Promise.all(cases.map(async ([name, answer, said]) => {
+    const { out, seen, ms } = await attach(t, `left-${name.replaceAll(" ", "-")}`, { awayMs: 60_000, readAway: ASKS, take: () => answer }, { AT: SAY_ASKS, INPUTS: JSON.stringify([words("red it is")]), LEAVE: "1" });
+    assert.equal(out.code, 0, `${name}: ${out.err}`);
+    assert.equal(seen.posts.length, 1, `${name}: sent once`);
+    if (said) assert.match(out.err, said, name);
+    else assert.doesNotMatch(out.err, /your last message/, name);
+    assert.ok(ms < 15_000, `${name}: ${ms} ms`);
+  }));
+});
+
+test("a run that waits for a yes: the TUI is told where, and a message typed is not sent; left while the run is finished, it is told as ended", { timeout: 60_000 }, async (t) => {
+  const yes = { status: 200, body: { run_id: "run-7", status: "input_required", pending: { kind: "approval", id: "c1", tool: "write" } } };
+  const say = "The run waits for your approval of write in the console.";
+  const waits = await attach(t, "waits-yes", { awayMs: 4_000, readAway: yes, take: () => TOOK }, { AT: say, INPUTS: JSON.stringify([words("do it")]) });
+  assert.deepEqual([waits.seen.posts, waits.answer("words0").error.message], [[], `Not sent: ${say}`]);
+  const left = await attach(t, "waits-left", { drop: ENDED, awayMs: 60_000, readAway: DONE }, { QUIT: "1" });
+  assert.equal(left.out.code, 0);
+  assert.match(left.out.err, /run run-7 ended \(completed\).*\n {2}To continue it: agentrun runs message run-7/);
+});
+
 const AT_CAP = /agentrun codex: run run-7 is paused at its cap\. To go on: agentrun runs raise-cap run-7 --max-cost-usd 5 --base-url \S+, then attach again\n {2}To attach again: agentrun codex --run run-7/;
 
 test("a run over, gone, at its cap or refused while its session is away: the TUI is closed and it is said, at once", { timeout: 120_000 }, async (t) => {
@@ -443,8 +588,8 @@ test("a TUI that leaves while the session is away stops its own dials, whatever 
   assert.equal(dials, dialed);
 });
 
-test("the server's own closes (run ended, paused, refused) are handed to the TUI and never dialed; any other close is a gap", async () => {
-  for (const [code, reason, held] of [[1000, "the run ended"], [1000, "the run is paused"], [4403, "no"], [1001, "the session stopped", true], [1000, "", true]]) {
+test("the server's own closes (run paused, refused) are handed to the TUI and never dialed; any other close is a gap", async () => {
+  for (const [code, reason, held] of [[1000, "the run is paused"], [4403, "no"], [1001, "the session stopped", true], [1000, "", true]]) {
     let dials = 0;
     const local = new PassThrough();
     const remote = new PassThrough();

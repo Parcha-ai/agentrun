@@ -11,7 +11,7 @@ import { queued, storeOn, T0 } from "./store-helpers.mjs";
 const { boundTools } = await import("./background-tools-support.mjs");
 const { boundPiResult, piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { backgroundRequest, TOLD_AT_END } = await import("../dist/runner/loop/background-ended.js");
+const { backgroundIn, backgroundRequest, TOLD_AT_END } = await import("../dist/runner/loop/background-ended.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
 const { journalRecords, messagesOf } = await import("../dist/runner/journal-reader.js");
 const { HOLD_TURN, KINDS } = await import("../dist/runner/journal-kinds.js");
@@ -328,6 +328,9 @@ test("a runner lost while a pi run's command runs and no terminal is there: the 
   const first = await scenario(t, { box, origin, nobody: false });
   await first.held1();
   const [result] = (await first.entries()).filter((entry) => entry.kind === "pi.tool-result");
+  const [pending] = backgroundIn(await first.entries(), true).lost;
+  assert.equal(pending.command, "bash suite.sh");
+  assert.ok(pending.startedAt > 0);
   assert.ok(JSON.stringify(result.model).includes("You are told when it ends") && TOLD_AT_END.includes("You are told"), "the start's answer promises");
   first.lost.abort();
   await first.ended.catch(() => undefined);

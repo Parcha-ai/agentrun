@@ -3,7 +3,7 @@
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { dirname } from 'node:path';
-import { type CapCut, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type OwnCalls, withdrawnSince } from '@parcha/agentrun-kernel';
+import { type CapCut, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, type OwnCalls, withdrawnSince } from '@parcha/agentrun-kernel';
 import { type DriveContext, EffectFailure, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP } from './host/kernel.js';
 import {
   type AcquireMachine,
@@ -11,6 +11,8 @@ import {
   type BuiltinStart,
   CODEX_ROUTES,
   contextNote,
+  hostNoteEntry,
+  hostNoteText,
   failureText,
   gatewayCredential,
   gatewayHandler,
@@ -106,6 +108,8 @@ import {
 export const CONVERSATION_RESTARTED = 'This turn starts a new Codex conversation, given the conversation so far as a note: part of the instructions the earlier conversation started with was withdrawn since, and Codex would have gone on sending it.';
 
 export interface CodexHarnessOptions {
+  /** What the host has to say to the model with the session's next message (SessionIO.hostNotes). */
+  hostNotes?: HostNotes;
   /**
    * The app's tools, as app-server dynamic tools: each call a kernel effect
    * keyed by Codex's `call_id`, with the tool's replay policy, run where the
@@ -1113,7 +1117,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (t.resting) return over(t, t.resting);
         if (t.id) void rpc.request('turn/interrupt', { threadId, turnId: t.id }).catch((err) => log('codex: the turn whose script did not run could not be interrupted', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
       };
-      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), waitMs: () => barrierWaitMs(), declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
+      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), waitMs: () => barrierWaitMs(), declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls, inOrder: (work: () => void) => afterSearches(work) } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
         // The code-mode host did not run a script (Codex answered it with no script status, or the host went quiet on it):
         // Codex would end the turn completed, or wait on the host past any bound. The turn is stopped here, and fails naming
         // the host. A turn the harness already stopped (its answer's cut, a command past the deadline) is not: what Codex
@@ -1495,6 +1499,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       const untaken = new Set<string>();
       const onNotification = (n: RpcNotification) => {
         const p = n.params ?? {};
+        code.note(n);
         // The turn took the message: the model's next request holds it, and a stop from here on keeps it on the thread.
         if (n.method === 'item/completed' && p.item?.type === 'userMessage' && untaken.delete(p.item.clientId)) ctx.live({ type: 'message_taken', ids: [p.item.clientId] });
         if (n.method === 'item/started' && p.item) void beginItem(p.item, typeof p.turnId === 'string' ? p.turnId : undefined);
@@ -1926,6 +1931,16 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         for (const until = Date.now() + STRAY_MS; strays.size > 0; await guard(sleep(50))) {
           if (Date.now() >= until) throw new Error('agentrun-harness-codex: a turn Codex started of its own did not end');
         }
+        // The host's notes, in the thread before the turn as items of their own: a client draws none, and Codex's summary
+        // keeps a user's items. In the log before they count as told: a crash between the two says one again, never none.
+        const words = options.hostNotes?.due() ?? [];
+        if (words.length) {
+          for (const said of words) journal.message(hostNoteEntry(said));
+          await guard(rpc.request('thread/inject_items', { threadId, items: words.map((said) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text: hostNoteText(said) }] })) }));
+          await guard(synced());
+          await guard(journal.flush());
+          await guard(options.hostNotes!.told(words));
+        }
         active = t;
         itemsOut.clear();
         heard('turn/start');
@@ -1948,6 +1963,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           idleStop();
           clearTimeout(t.restTimer);
           t.over = true;
+          code.wordsOver();
+          children?.wordsOver();
           await steering.stop();
         }
         // A turn that did not come to its own end takes its sub-agents with it; what they said is out before its end is.
@@ -2175,7 +2192,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           if (owed.length) {
             text += `\n\nMessages that may not have reached you before the interruption:\n${owed.map((s) => quote(s.text ?? '')).join('\n')}`;
           }
-          text = await code.resumeTurn(note, owed);
+          text = await code.resumeTurn(note, owed, lines);
           if (resume) await code.tellCutOff(lines);
           if (resume) await children?.tell(lines, synced);
           const n = transcriptOf(ctx.state()).filter((r) => r.data.type === 'message' && r.data.role === 'user').length;

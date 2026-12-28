@@ -14,13 +14,14 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import type { Models } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, createModels, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
-import { AgentDoc, AssistantEntry, CompactionTask, type Conversation, type Cursor, defineExtension, type EntryId, type EntryRecord, defineTool, type Extension, GenerationTask, type Harness, hook, type JsonObject, ProviderDoc, type Registry, ROOT_CONVERSATION_ID, type Submission, type ToolExecutionApi, ToolResultEntry, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
+import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { AgentDoc, AssistantEntry, CompactionEntry, CompactionTask, type Conversation, type Cursor, DEFAULT_COMPACTION_POLICY, defineExtension, type EntryId, type EntryRecord, defineTool, type Extension, GenerationTask, type Harness, hook, InboxDoc, type JsonObject, LiveDoc, ProviderDoc, type Registry, ROOT_CONVERSATION_ID, type Submission, type ToolExecutionApi, ToolResultEntry, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
 // The policy alone, not the package's entry, which would load the Claude adapter (and yaml) into every pi run's process.
 import { anthropicPolicy, withWebSearches } from "@parcha/agentrun-harness-claude/policy";
 import { type AdapterSession, type AgentAdapter, HOST_RESULT_MAX_CHARS, type HostTool, type InConversation, LET_GO_TEXT, letGoAfter, type NestedCalls, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus, type Wire } from "@parcha/agentrun-kernel";
 import { conversationLabel, LOCAL_MODEL_STALL_MS, messagesBrokenRow, type ModelProxy, NATIVE_SEARCH_USD, peerModeOf, type ProviderPolicy, responsesBrokenRow, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
-import { boundTo, resultMaxChars, TurnBudget, type TurnRecord } from "@parcha/agentrun-kernel/process";
+import { boundTo, firstLineOf, resultMaxChars, TurnBudget, type TurnRecord } from "@parcha/agentrun-kernel/process";
 import { randomBytes } from "node:crypto";
 import { harnessLog } from "../../adapters.js";
 import { DEFAULT_HARNESS } from "../../harness.js";
@@ -454,6 +455,30 @@ export async function piReasoningOf(route: { readonly provider: { readonly api: 
   return Object.fromEntries(["thinking", "output_config", "reasoning"].filter((key) => built![key] !== undefined).map((key) => [key, built![key]]));
 }
 
+/** Appended to every compaction summary request Pi sends through `models.completeSimple`. Pi 1.12.0's compaction
+ *  shortens long tool results in the summary copy to 2,000 characters with `[... N more characters truncated]`, without
+ *  saying that only the summary copy was shortened, so summaries can wrongly describe tool results as truncated or
+ *  values the assistant reported as unverified or not seen. Drop this once Pi's own note says the assistant read past
+ *  the summary cut. */
+const SUMMARY_COPY_NOTE =
+  'Additional focus: Long tool results are shortened in this copy only, at each note "[... N more characters truncated]". The assistant read on past every such note. Record what it said about a result as it said it: the values it reported, and also where it said that a result was cut or incomplete. Never describe a result as truncated, or a value as unverified or not seen, because of such a note.';
+
+type SimpleContext = Parameters<Models["completeSimple"]>[1];
+
+/** Return a shallow copy of `context` with `SUMMARY_COPY_NOTE` appended to its trailing single-text user message,
+ *  without mutating `context`. Returns `context` unchanged for any other shape. */
+function withSummaryCopyNote(context: SimpleContext): SimpleContext {
+  const { messages } = context;
+  const last = messages.at(-1);
+  if (last?.role !== "user" || !Array.isArray(last.content) || last.content.length !== 1) return context;
+  const [part] = last.content;
+  if (part?.type !== "text") return context;
+  return {
+    ...context,
+    messages: [...messages.slice(0, -1), { ...last, content: [{ ...part, text: `${part.text}\n\n${SUMMARY_COPY_NOTE}` }] }],
+  };
+}
+
 /** The session on its proxy: pi's models through it, the host's tools and the gate as pi's extension, the root's state. */
 async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: SessionSpec, io: PiSessionIO, context: Context, tiers: TierProxies, broken: Set<string>): Promise<AdapterSession> {
   const { run, model, like } = options;
@@ -469,11 +494,13 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   for (const [tier, route, at] of tiers.each) models.setProvider(sessionProvider(route.provider.api, at, route.model, { provider: tierProvider(tier), keyName: "AGENTRUN_SESSION_KEY", ...(route.like ? { like: route.like } : {}), reasoning: false, keepOutcome: true, ...(tierStallMs(route) === undefined ? {} : { wait: tierStallMs(route) }) }));
   // A child made on an earlier claim keeps the tier's model it was made on; when the tier's model has changed since (the
   // server's AGENT_MODEL_STRONG, say), that one is not here, and the child resumes on the tier's model now, as a new call
-  // on the tier would run.
+  // on the tier would run. Compaction summaries (`completeSimple`) also append `SUMMARY_COPY_NOTE` here, covering both
+  // the root session and every tier model in one place.
   const tierModel = new Map(tiers.each.map(([tier, route]) => [tierProvider(tier), route.model]));
-  run.setModels(tierModel.size === 0 ? models : new Proxy(models, {
+  run.setModels(new Proxy(models, {
     get(target, key) {
-      if (key === "getModel") return (provider: string, id: string) => target.getModel(provider, id) ?? (tierModel.has(provider) ? target.getModel(provider, tierModel.get(provider)!) : undefined);
+      if (key === "getModel" && tierModel.size > 0) return (provider: string, id: string) => target.getModel(provider, id) ?? (tierModel.has(provider) ? target.getModel(provider, tierModel.get(provider)!) : undefined);
+      if (key === "completeSimple") return (m: Parameters<Models["completeSimple"]>[0], c: SimpleContext, o?: Parameters<Models["completeSimple"]>[2]) => target.completeSimple(m, withSummaryCopyNote(c), o);
       const value = Reflect.get(target, key, target);
       return typeof value === "function" ? value.bind(target) : value;
     },
@@ -495,9 +522,8 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   // session's, from its catalog), or a tier's (its route's). None: the host's bound alone holds each result.
   const tierWindows = new Map(tiers.each.map(([tier, route]) => [tierProvider(tier), route.contextWindow] as const));
   const windowOf = (ref: { readonly provider: string } | undefined): number | undefined => (ref === undefined || ref.provider === PROVIDER ? spec.contextWindow : tierWindows.get(ref.provider));
-  // Each conversation's turn budget (the kernel's): what its model's window has left for the results of the calls its
-  // last answer made, which those calls share. pi reports each answer's facts (afterResponse); with none yet, the
-  // session's system text, counted, is what the context holds.
+  // Pi reports each answer's usage and calls to the conversation's turn budget (afterResponse).
+  // With input usage, calls share a fixed part of a large window or the room left in a smaller window.
   const turns = new Map<string, TurnBudget>();
   const turnOf = (conversationId: unknown): TurnBudget => {
     const key = String(conversationId);
@@ -507,8 +533,8 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   };
   // A session opened again in a turn (a park, a lost claim) has a budget that has read no answer: before its first call
   // runs (beforeTool; piTool's execute for a call pi reruns without it) it takes the turn back from the conversation's
-  // own entries (turnRecordsOf), once per conversation, so the calls this process answers split what their answer left
-  // beside the results handed before it. A conversation whose answer this process read (afterResponse) has its turn
+  // own entries (turnRecordsOf), once per conversation, so the calls still waiting share the room left
+  // after earlier results. A conversation whose answer this process read (afterResponse) has its turn
   // already and reads nothing. A read that fails is not the turn: it rejects in plain words (the store's own error is its
   // cause, never the model's to read) and is not kept, so the next call reads again; the call that met it never runs.
   const restoring = new Map<string, Promise<void>>();
@@ -520,7 +546,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     if (known) return known;
     const restored = (async () => {
       const conversation = await run.harness.conversation(conversationId as never, context);
-      if (conversation) turnOf(key).restore(await turnRecordsOf((cursor) => conversation.entries({}, TURN_PAGE, cursor as Cursor | undefined, context)));
+      if (conversation) turnOf(key).restore(await turnRecordsOf((cursor) => conversation.entries({}, TURN_PAGE, cursor as Cursor | undefined, context), windowOf));
     })().catch((error: unknown) => {
       if (restoring.get(key) === restored) restoring.delete(key);
       throw new Error(TURN_UNREAD, { cause: error });
@@ -533,7 +559,8 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   // Whether the session is stopping its turn (interrupt, settleOpenTurn) until the next send: a call let go then is closed
   // by the stopped turn's end, as interrupted (piTool).
   let stopping = false;
-  const tools = [...spec.tools.filter((tool) => !owned.has(tool.name)).map((tool) => piTool(tool, io, (callId) => (io.gate ? (passed.has(callId) ? 0 : 1) : undefined), touched, nestedRefusals, windowOf, turnOf, restoreOf, () => stopping)), ...(options.tools ?? []).map((tool) => announcing(tool, io))];
+  const hostTools = spec.tools.filter((tool) => !owned.has(tool.name));
+  const tools = [...hostTools.map((tool) => piTool(tool, io, (callId) => (io.gate ? (passed.has(callId) ? 0 : 1) : undefined), touched, nestedRefusals, windowOf, turnOf, restoreOf, () => stopping)), ...(options.tools ?? []).map((tool) => announcing(tool, io))];
   // A refused call's words (the gate's deny, main's), by call: its result is those words alone, as main gives them.
   const refusals = refusalWords();
   // The conversations whose next summary goes up to the last answer: from a request refused as too long to that summary's
@@ -602,7 +629,8 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           // cannot be read keeps what the tool did, held to the window's bound alone: a run that may have spent is never
           // replaced by an error the model would answer by running it again.
           const turn = call.parent === undefined && (await restoreOf(api.conversationId, hookContext).then(() => true, () => false)) ? turnOf(api.conversationId) : undefined;
-          return (await boundPiResult(result, windowOf(agent?.model), turn ? { turn, callId: call.id } : undefined)) as never;
+          const schema = hostTools.find((tool) => tool.name === call.name)?.inputSchema;
+          return (await boundPiResult(result, windowOf(agent?.model), turn ? { turn, callId: call.id } : undefined, firstLineOf(schema, call.arguments))) as never;
         },
       }),
       // An answer's cost is the runner's booking of its request, never pi's $0 for a model it has no price for: set on
@@ -634,9 +662,49 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           const cost = (message.usage as { cost?: Record<string, unknown> } | undefined)?.cost;
           if (cost) cost.total = usd;
         },
+        // One summary at a time: when a background summary is still on its way and the next request after this tool
+        // round would pass the reserve line, wait for it before pi asks for a blocking second one.
+        afterTools: async (assistant, results, api, hookContext: Context) => {
+          const live = await api.snapshot(LiveDoc, api.conversationId, hookContext);
+          const pending = live?.compactions?.filter((compaction) => !compaction.blocking) ?? [];
+          if (pending.length === 0) return undefined;
+          const agent = await api.agent(hookContext);
+          const contextWindow = agent?.model
+            ? (api.models.getModel(agent.model.provider, agent.model.modelId)?.contextWindow ?? windowOf(agent.model))
+            : windowOf(undefined);
+          if (!contextWindow || contextWindow <= 0) return undefined;
+          const reserveTokens = agent?.compaction?.reserveTokens ?? DEFAULT_COMPACTION_POLICY.reserveTokens;
+          const assistantEntry = await api.entry(assistant, hookContext);
+          const [assistantMessage] = assistantEntry?.model ?? [];
+          if (!assistantMessage) return undefined;
+          const { inputTokens, outputTokens } = turnFactsOf(assistantMessage as never);
+          let nextTokens = inputTokens === undefined ? estimateMessageTokens(assistantMessage as never) : inputTokens + (outputTokens ?? 0);
+          for (const id of results) {
+            const entry = await api.entry(id, hookContext);
+            for (const message of entry?.model ?? []) nextTokens += estimateMessageTokens(message as never);
+          }
+          if (nextTokens <= contextWindow - reserveTokens) return undefined;
+          for (const compaction of pending) await durableWait((at) => run.harness.waitForTask(compaction.taskId, at), hookContext);
+          return undefined;
+        },
         onRunEnd: (_end, api) => summariseAll(api.conversationId, false),
       }),
-      hook(CompactionTask, { beforeCompact: (_compaction, api) => void summariseAll(api.conversationId, false) }),
+      hook(CompactionTask, {
+        // A background summary that finished between a tool round and the next request waits in pi's inbox for the next
+        // round, and that request still looks long: pi would start a second one of the same messages beside it. It is
+        // declined. One a request waits for (blocking), one after a request refused as too long and one asked for by hand
+        // are never declined.
+        beforeCompact: async ({ reason }, api, hookContext: Context) => {
+          if (reason === "threshold") {
+            const live = await api.snapshot(LiveDoc, api.conversationId, hookContext);
+            const inbox = await api.snapshot(InboxDoc, api.conversationId, hookContext);
+            const waits = inbox?.items.some((item) => item.mode === "write" && item.entry.kind === CompactionEntry.kind);
+            if (waits && !live?.compactions?.some((compaction) => compaction.blocking)) return { kind: "decline" };
+          }
+          summariseAll(api.conversationId, false);
+          return undefined;
+        },
+      }),
     ],
   });
   run.registry.install(extension);
@@ -907,14 +975,20 @@ const TURN_UNREAD = "This call did not run: its turn could not be read back from
  *  earlier attempt may have taken effect before the crash, so it is never told it is free to call again. */
 const TURN_UNREAD_RESUMED = "This call stopped before running again: it was resuming after a restart, and its turn could not be read back from its conversation. An earlier attempt of it may already have taken effect; check what it did before calling it again.";
 
+// A cut can reserve more than the kept text uses. Save the charge so a reopened turn keeps the same shares.
+const TURN_CHARGE = "agentrunTurnCharge";
+
 /**
  * A conversation's turn as its entries keep it (newest first, a page at a time from `page`): its last answer's facts and
- * the length of each result handed since, in the order they were, as TurnBudget.restore takes them. pi writes an
+ * the charge of each result handed since, in the order they were, as TurnBudget.restore takes them. pi writes an
  * answer's entry before any of its calls runs and a result's entry as afterTool held it, so a stop anywhere in the turn
  * leaves both. No answer: nothing.
  */
-export async function turnRecordsOf(page: (cursor: unknown) => Promise<{ readonly items: readonly EntryRecord[]; readonly next?: unknown }>): Promise<TurnRecord[]> {
-  const settled: TurnRecord[] = [];
+export async function turnRecordsOf(
+  page: (cursor: unknown) => Promise<{ readonly items: readonly EntryRecord[]; readonly next?: unknown }>,
+  windowOf?: (ref: { readonly provider: string } | undefined) => number | undefined,
+): Promise<TurnRecord[]> {
+  const results: { callId: string; text: string; charge?: number }[] = [];
   let cursor: unknown;
   do {
     const { items, next } = await page(cursor);
@@ -922,11 +996,21 @@ export async function turnRecordsOf(page: (cursor: unknown) => Promise<{ readonl
       const [message] = entry.model ?? [];
       if (AssistantEntry.is(entry) && message) {
         const { inputTokens, outputTokens, calls } = turnFactsOf(message as never);
-        return [{ open: inputTokens === undefined ? null : { inputTokens, outputTokens: outputTokens ?? 0, ...(calls === undefined ? {} : { calls }) } }, ...settled.reverse()];
+        const contextWindow = windowOf?.("provider" in message ? message : undefined);
+        const records: TurnRecord[] = [{ open: inputTokens === undefined ? null : { inputTokens, outputTokens: outputTokens ?? 0, ...(calls === undefined ? {} : { calls }) } }];
+        for (const { callId, text, charge } of results.reverse()) {
+          // An older entry or a result written without the hook has only its text.
+          const chars = contextWindow !== undefined && contextWindow >= HALF_WINDOW_MIN_TOKENS
+            ? charge ?? await TurnBudget.resultCharge(text.slice(0, resultMaxChars({ contextWindow })))
+            : text.length;
+          records.push({ settled: { callId, chars } });
+        }
+        return records;
       }
       if (ToolResultEntry.is(entry) && message && "toolCallId" in message) {
         const text = (message.content as readonly { type: string; text?: string }[]).map((part) => (part.type === "text" ? (part.text ?? "") : "")).join("");
-        settled.push({ settled: { callId: message.toolCallId, chars: text.length } });
+        const charge = (message.details as { [TURN_CHARGE]?: unknown } | undefined)?.[TURN_CHARGE];
+        results.push({ callId: message.toolCallId, text, ...(typeof charge === "number" && Number.isSafeInteger(charge) && charge >= text.length ? { charge } : {}) });
       }
     }
     cursor = next;
@@ -935,29 +1019,41 @@ export async function turnRecordsOf(page: (cursor: unknown) => Promise<{ readonl
 }
 
 /**
- * `result` with its text held to the kernel's bound for a model of `contextWindow` (boundResult: the window's share, under
- * HOST_RESULT_MAX_CHARS; none known, that bound alone), as every bridged harness's tool bridge holds a result, and, for a
- * call the model made (`claim`), to the call's share of what its turn has left (the kernel's TurnBudget): within it,
- * undefined (the result stands as it is); past it, its text parts as one text cut at the bound with its note, or refused
- * in words for a window too small for any cut, its images kept after it. Never the oversized text.
+ * Hold the result's text to its own limit and, for model calls, the call's share of the turn.
+ * Return undefined when neither text nor details change. Join cut text parts and include the cut note or, where
+ * too little fits, a refusal. Keep the images after the text.
  */
-export async function boundPiResult<R extends { readonly output?: readonly { readonly type: string; readonly text?: string }[]; readonly isError?: boolean }>(result: R, contextWindow: number | undefined, claim?: { readonly turn: TurnBudget; readonly callId: string }): Promise<R | undefined> {
+export async function boundPiResult<R extends { readonly output?: readonly { readonly type: string; readonly text?: string }[]; readonly isError?: boolean; readonly details?: unknown }>(result: R, contextWindow: number | undefined, claim?: { readonly turn: TurnBudget; readonly callId: string }, firstLine?: number): Promise<R | undefined> {
   const parts = result.output;
   if (!parts) return undefined;
   const whole = parts.map((part) => (part.type === "text" ? (part.text ?? "") : "")).join("");
-  const { text, truncated } = boundTo(whole, await maxOf(contextWindow, claim), { error: Boolean(result.isError) });
-  claim?.turn.settle(claim.callId, text.length);
-  if (!truncated) return undefined;
-  return withoutEndsRead({ ...result, output: [{ type: "text", text }, ...parts.filter((part) => part.type !== "text")] }) as unknown as R;
+  const max = await maxOf(contextWindow, claim);
+  const { text, truncated, charge } = await boundText(whole, max, Boolean(result.isError), claim, firstLine);
+  claim?.turn.settle(claim.callId, charge);
+  const changed = truncated ? withoutEndsRead({ ...result, output: [{ type: "text", text }, ...parts.filter((part) => part.type !== "text")] }) : undefined;
+  const details = (changed ?? result).details;
+  if (charge !== text.length && (details === undefined || (details && typeof details === "object" && !Array.isArray(details)))) {
+    return { ...(changed ?? result), details: { ...details, [TURN_CHARGE]: charge } } as R;
+  }
+  return changed as R | undefined;
 }
 
-/** The most characters a result reaches a model of `contextWindow` with: the window's share (resultMaxChars), and, for a
- *  call the model made (`claim`), its claim on its turn, the same figure each time it is asked in one turn. */
+async function boundText(text: string, max: number, error: boolean, claim?: { readonly turn: TurnBudget; readonly callId: string }, firstLine?: number) {
+  if (claim) return claim.turn.bound(claim.callId, text, max, error, firstLine);
+  const result = boundTo(text, max, { error, firstLine });
+  return { ...result, charge: result.text.length };
+}
+
+// Pi summarises earlier messages, so on large windows the latest results can share a fixed part of the window.
+const HALF_WINDOW_MIN_TOKENS = 100_000;
+
+/** On smaller windows both the result limit and the turn's room depend on what the conversation already holds. */
 async function maxOf(contextWindow: number | undefined, claim?: { readonly turn: TurnBudget; readonly callId: string }): Promise<number> {
   const max = resultMaxChars(contextWindow === undefined ? undefined : { contextWindow });
   if (!claim || contextWindow === undefined) return max;
   await claim.turn.ready();
-  return Math.min(max, claim.turn.claim(claim.callId, contextWindow));
+  const options = contextWindow >= HALF_WINDOW_MIN_TOKENS ? { windowShare: 0.5 } : undefined;
+  return Math.min(max, claim.turn.claim(claim.callId, contextWindow, options));
 }
 
 /** The line a tool's live output ends with where boundedProgress stopped passing it on. */
@@ -1015,7 +1111,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
       const ref = (await api.agent(toolContext)).model;
       const model = ref === undefined ? undefined : api.models.getModel(ref.provider, ref.modelId);
       const window = windowOf(ref);
-      // A call the model made claims its share of its turn (a nested call's result goes to the tool that made it).
+      // Only model calls share the turn. A nested result goes to the tool that called it.
       const claim = turnOf && !api.callId.includes("/") ? { turn: turnOf(api.conversationId), callId: api.callId } : undefined;
       // A first run read its turn in beforeTool (or was blocked there), so a read that fails here is a call pi runs again
       // after a crash, with no beforeTool: an earlier attempt of it may have acted, and its words say so (TURN_UNREAD_RESUMED).
@@ -1038,7 +1134,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
       }), letGo);
       // The answer's text within the bound for the calling agent's model (its window, when the host knows it), as the
       // tool bridge holds a bridged harness's; the host's record of the call (its tool_end) carries the same text.
-      const { text, truncated } = boundTo(answer.text, max, { error: Boolean(answer.isError) });
+      const { text, truncated } = await boundText(answer.text, max, Boolean(answer.isError), claim, firstLineOf(tool.inputSchema, args));
       // A call let go while the session stops its turn has no outcome: it gets no tool_end, so the stopped turn's end closes
       // it as interrupted, never as failed. One let go while the turn goes on (a script's deadline cut a nested call) ends
       // here, an error in the let-go words, so its record closes.

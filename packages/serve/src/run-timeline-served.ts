@@ -9,8 +9,9 @@
 // servedTriggerRow): its name read by its id from the store at each read, never one the run's launch froze, cut as the
 // row's words are; a trigger gone keeps the id the journal wrote.
 import type { Context } from "@earendil-works/chord/context";
-import { TRIGGER_LABELS, type TimelineEvent } from "./timeline/index.js";
-import { originOf } from "./timeline/origin.js";
+import { sameRound, TRIGGER_LABELS, type TimelineEvent } from "./timeline/index.js";
+import { isMessageRow, originOf } from "./timeline/origin.js";
+import { ASK_TOOL } from "./tools.js";
 import { bookingEntries, type TimelineBookings } from "./in-flight.js";
 import { outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { withDecisions } from "./decision-rows.js";
@@ -21,17 +22,22 @@ import { runLearningEnd } from "./store-reads/learning.js";
 import { RowCutUnserved } from "./row-cut-pool.js";
 import { widestForm } from "./held-form.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
+import type { MadeAt } from "./token-made.js";
 import { answersOf, asksOf, CANCEL_PHASE_ID, type SignInReader, shownOf, stopAsked, withApprovalRows, withAsks, withBudgetRows, withOverCap } from "./run-view.js";
 import { launchOf } from "./handed-values.js";
 import { capNowOf, type EndData, KINDS } from "./runner/journal-kinds.js";
-import { journalRecords } from "./runner/journal-reader.js";
+import { redactedOutputWhole } from "./key-refusal.js";
+import { commandRequest } from "./runner/loop.js";
+import { type JournalRecords, journalRecords } from "./runner/journal-reader.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
 import { runKindAndState } from "./store-reads/runs.js";
 import { callCutsOnce, runTimeline, servedSince, wholeAnswerFor, wholeAnswers, paneReadsAhead, SERVED_JOURNAL } from "./store-reads/journal.js";
-import { FINAL_STATES, type Store } from "./store/store.js";
+import { FINAL_STATES, type Command, type Store } from "./store/store.js";
 
 export type ServedTimelineDeps = {
   readonly serverSecrets: () => string[];
+  /** When a short-lived one of them was made (token-made.ts). */
+  readonly madeAt?: MadeAt;
   readonly signIns?: SignInReader;
   /** The server's seal key (ViewDeps.sealKey). */
   readonly sealKey: Buffer | undefined;
@@ -70,6 +76,96 @@ export function servedTimelineRows(deps: ServedTimelineDeps, store: Store, runId
   return inTurn(store, runId, calls, () => timelineRowsNow(deps, store, runId, context, calls, bookings));
 }
 
+/** A row that is a message to the run: a person's, or a trigger's (its row is a phase). */
+const isMessage = (row: TimelineEvent): boolean => isMessageRow(row) && (row.kind === "user_message" || row.origin === "trigger");
+
+/** Each message with what its command and its place say of it: the answers picked, linked by the command request, never by
+ *  message text (two identical messages can have different answers); and `of`, on each that follows questions asked as a
+ *  list (afterChoices) and on each sent with answers, whether or not those can be shown. A message taken again after a
+ *  lost runner is the same message, so it says the same. */
+function withQuestionAnswers(rows: TimelineEvent[], commands: readonly Command[], records: JournalRecords, values: readonly string[]) {
+  const { marked, asked } = afterChoices(rows);
+  const byRequest = new Map<string, { places: number; shown: TimelineEvent["answers"] }>();
+  for (const command of commands) {
+    const answers = (command.body as { answers?: unknown } | null)?.answers;
+    if (command.kind !== "steer" || command.refused !== null || command.takenAt === null || !Array.isArray(answers)) continue;
+    const shown = redactedOutputWhole(answers, values);
+    // Each place was checked against the question when the message was written.
+    const places = answers.reduce((most: number, one: { question?: unknown } | null) => Math.max(most, Number(one?.question) + 1 || 1), 1);
+    byRequest.set(commandRequest(command.id), { places, shown: Array.isArray(shown) ? shown : undefined });
+  }
+  if (!byRequest.size && !marked.size) return rows;
+  const requests = new Map<number, string>();
+  for (const item of records.submissions ?? []) {
+    if (item.type === "input" && item.entry !== undefined && item.requestId) requests.set(Number(item.entry), item.requestId);
+  }
+  for (const entry of records.entries) {
+    if (entry.kind !== KINDS.message) continue;
+    const data = entry.data as { requestId?: unknown; commandId?: unknown } | null;
+    if (typeof data?.requestId === "string") requests.set(Number(entry.id), data.requestId);
+    else if (typeof data?.commandId === "number") requests.set(Number(entry.id), commandRequest(data.commandId));
+  }
+  const requestOf = (row: TimelineEvent) => requests.get(Number(row.id.split(":")[1]))?.replace(/(:again)+$/, "");
+  const ofRequest = new Map<string, number>();
+  for (const [row, of] of marked) {
+    const request = requestOf(row);
+    if (request !== undefined) ofRequest.set(request, of);
+  }
+  return rows.map(row => {
+    if (!isMessage(row)) return row;
+    const request = requestOf(row);
+    const sent = request === undefined ? undefined : byRequest.get(request);
+    const of = marked.get(row) ?? (request === undefined ? undefined : ofRequest.get(request)) ?? (sent && (asked.get(row) ?? sent.places));
+    return of === undefined ? row : { ...row, ...(sent?.shown ? { answers: sent.shown } : {}), of };
+  });
+}
+
+/** What an agent does next: a row of these after its question says it went on. */
+const WENT_ON: ReadonlySet<TimelineEvent["kind"]> = new Set(["thinking", "text_block", "tool_use", "final_answer"]);
+
+/** `marked`: the messages that stand after questions asked as a list and before the agent went on, each with how many
+ *  questions the round asked. By place in the whole timeline, so it holds whichever way a message came and whatever the
+ *  server knew when it was written. The question's own call opens it, so a message sent while another call of the round
+ *  still runs is there too; so does its waiting row, for a program that called on from a script before the round ended.
+ *  Words or a call of the asking conversation in another round close it. A row that names no round (a program's words
+ *  beside its call) does so only once a message came: until then the run still waits.
+ *  `asked`: each message's newest such list before it, open or not. */
+function afterChoices(rows: readonly TimelineEvent[]): { marked: Map<TimelineEvent, number>; asked: Map<TimelineEvent, number> } {
+  const marked = new Map<TimelineEvent, number>();
+  const asked = new Map<TimelineEvent, number>();
+  let open: { at: TimelineEvent; uses: TimelineEvent[]; of?: number; answered: boolean } | undefined;
+  let newest: number | undefined;
+  for (const row of rows) {
+    const mine = open !== undefined && row.conversation_id === open.at.conversation_id;
+    if (isMessage(row)) {
+      if (newest !== undefined) asked.set(row, newest);
+      const of = open && mine ? open.of ?? choicesOf(open.uses) : undefined;
+      if (of === undefined) continue;
+      marked.set(row, of);
+      open!.answered = true;
+    } else if (row.kind === "waiting" && row.of !== undefined) {
+      open = { at: row, uses: [], of: row.of, answered: false };
+      newest = row.of;
+    } else if (row.kind === "tool_result" && open && mine && row.tool_status === "failed") {
+      open.uses = open.uses.filter((use) => use.tool_use_id !== row.tool_use_id);
+    } else if (WENT_ON.has(row.kind)) {
+      const beside = open !== undefined && mine && sameRound(open.at, row);
+      if (open && mine && !beside && (open.answered || row.round !== undefined)) open = undefined;
+      if (row.kind === "tool_use" && row.tool_name === ASK_TOOL) {
+        if (open && beside) open.uses.push(row);
+        else open = { at: row, uses: [row], answered: false };
+        newest = choicesOf(open.uses) ?? newest;
+      }
+    }
+  }
+  return { marked, asked };
+}
+
+/** How many questions a round's calls ask, when one of them asks as a list. The waiting row's own rule (withAsks): choices
+ *  that could not be used are left out of a question, and it is asked as a list all the same. */
+const choicesOf = (uses: readonly TimelineEvent[]): number | undefined =>
+  uses.some((use) => use.questions?.length) ? uses.reduce((sum, use) => sum + (use.questions?.length || 1), 0) : undefined;
+
 async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls: boolean, bookings?: (read: TimelineBookings) => void): Promise<TimelineEvent[]> {
   // The run's rows, its decisions, its learning end and the triggers' names, all read in one snapshot of the store (one
   // moment, whatever the run's runner writes meanwhile): a row from before an answer never sits beside one from after it.
@@ -104,8 +200,9 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
       // state alone: the rows read no spend (a running run's is its whole journal's).
       const view = await runKindAndState(snapshot, runId);
       // And every call still waiting once a stop is asked and not yet taken, as the run's view reads it (stopAsked).
+      const commands = await snapshot.commands(runId, 0);
       const final = run?.state === "stopped" || run?.state === "failed" ? run.state
-        : stopAsked(view, run, await snapshot.commands(runId, 0)) ? "stopped" as const : undefined;
+        : stopAsked(view, run, commands) ? "stopped" as const : undefined;
       // A call's arguments, or a web call's output, split across two strings are withheld whole in every read, with calls
       // or without (TimelineOptions.holds).
       const costWords = deps.costWords !== false;
@@ -117,7 +214,7 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
       const overCap = capNow === undefined ? timeline : withOverCap(timeline, capNow, { costWords });
       // Each pause at its cap shown as the server's row, and the one it stands at now as its waiting row (withBudgetRows).
       const capped = withBudgetRows(overCap, records.entries as never, { ended });
-      const rows = withApprovalRows(withAsks(capped), asksOf(records.entries), answersOf(records.entries, { final }), redact);
+      const rows = withApprovalRows(withQuestionAnswers(withAsks(capped), commands, records, values), asksOf(records.entries), answersOf(records.entries, { final }), redact);
       // A workflow's decisions: their rows among the model nodes' by time, each text shown through the cut set, with as many
       // characters held back from a text stored cut as a held value takes in its widest form (main's decisionShown).
       const receipts = await decisionsOverStore(snapshot, runId, context).catch(() => null);

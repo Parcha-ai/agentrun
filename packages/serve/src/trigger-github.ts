@@ -9,7 +9,7 @@ import { ACCEPT_SCHEMA, acceptOf, acceptRefusal, type Rule } from "./trigger-acc
 import { closedSchema, type Source, type TriggerAdapter, unknownSourceFields } from "./trigger-adapter.js";
 import { type Scheme, SIGNATURE_SCHEMES } from "./trigger-signatures.js";
 import { isObject } from "./validate.js";
-import { pullNews, watchedPull } from "./wake-pull-request.js";
+import { newsTold, pullNews, watchedPull } from "./wake-pull-request.js";
 
 /** The longest of a sender's words a payload's attrs keep. */
 const ATTR_CHARS = 200;
@@ -59,8 +59,8 @@ export const github: TriggerAdapter = {
     const pull = watchedPull(source.pull_request);
     const news = pull && pullNews(pull, event.event, event.body, setting(FIELDS.slug));
     if (!news) return undefined;
-    if ("moved" in news) return { text: "", attrs: { ...event.attrs, moved: news.moved } };
-    return { text: news.line, attrs: { ...event.attrs, ...(news.head ? { head: news.head } : {}), ...(news.closed ? { closed: "true" } : {}) } };
+    const [text, attrs] = newsTold(news);
+    return { text, attrs: { ...event.attrs, ...attrs } };
   },
   push: {
     maxBodyBytes: 256 << 10,

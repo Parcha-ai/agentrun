@@ -200,3 +200,49 @@ describe("Timeline, the recorded run", () => {
     }
   });
 });
+
+describe("Timeline question choices", () => {
+  const format = { question: "Which format?", multiSelect: false, options: [{ label: "PDF" }, { label: "CSV" }] };
+  const ask = row({ kind: "waiting", summary: "Waiting for you: Which format?", questions: [format], first: 0, of: 1 });
+  const reply = row({ id: "2", seq: 2, kind: "user_message", summary: "CSV", answers: [{ question: 0, picked: ["CSV"] }] });
+  function show(rows: TimelineRow[], shared = false) {
+    const el = document.createElement("div");
+    el.innerHTML = renderToStaticMarkup(<Timeline rows={rows} live={false} shared={shared} />);
+    return el;
+  }
+
+  it("shows the offered choices and marks only the picked one in words", () => {
+    const el = show([{ ...ask, summary: "Waiting for you: Which format? [PDF, CSV]", text: "Which format? [PDF, CSV]" }, reply]);
+    expect(el.textContent).toContain("Which format?");
+    expect(el.textContent).not.toContain("[PDF, CSV]");
+    expect([...el.querySelectorAll("ul li")].map(item => item.textContent)).toEqual(["PDF", "CSVPicked"]);
+    expect(el.querySelector("button ul, ul button, ul input")).toBeNull();
+  });
+
+  it("groups several questions and multiple picks", () => {
+    const extras = { question: "Which extras?", multiSelect: true, options: [{ label: "Index" }, { label: "Notes" }, { label: "Map" }] };
+    const el = show([{ ...ask, of: 2, questions: [format, extras] },
+      { ...reply, answers: [{ question: 1, picked: ["Index", "Map"] }, ...reply.answers!] }]);
+    const lists = [...el.querySelectorAll("ul")];
+    expect(lists.map(list => list.getAttribute("aria-label"))).toEqual(["Which format?", "Which extras?"]);
+    expect([...lists[1].children].map(item => item.textContent)).toEqual(["IndexPicked", "Notes", "MapPicked"]);
+  });
+
+  it("keeps a question without choices unchanged", () => {
+    const plain = { ...ask, questions: [{ question: format.question, multiSelect: false }] };
+    expect(html(plain)).toBe(html({ ...plain, questions: undefined }));
+  });
+
+  it("never infers a pick from a written answer matching a label", () => {
+    const el = show([ask, { ...reply, answers: [{ question: 0, text: "CSV" }] }]);
+    expect(el.querySelector("ul")?.textContent).toContain("CSV");
+    expect(el.textContent).toContain("CSV");
+    expect(el.textContent).not.toContain("Picked");
+  });
+
+  it("leaves the public timeline unchanged even with structured data", () => {
+    const el = show([ask, reply], true);
+    expect(el.innerHTML).toBe(show([{ ...ask, questions: undefined }, reply], true).innerHTML);
+    expect(el.textContent).not.toMatch(/PDF|Picked/);
+  });
+});

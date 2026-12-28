@@ -4,12 +4,13 @@
 import type { Json } from "./validate.js";
 import type { RunCut } from "./run-cut.js";
 import { redacted } from "./key-refusal.js";
-import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, wakeOf, WAKES_SPENT_KEPT, wakeToldWith } from "./run-wakes.js";
+import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith } from "./run-wakes.js";
 import { hostKeptUntil, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import type { Store } from "./store/index.js";
 import type { FiringRow, TriggerRow } from "./store/store.js";
+import { type WatchedPull, watchedPull } from "./wake-pull-request.js";
 
-export type NextWake = { trigger_id: string; why: string; /** When it comes; null for one that waits on an event. */ at: string | null };
+export type NextWake = { trigger_id: string; why: string; /** When it comes; null for one that waits on an event. */ at: string | null; /** Every pull request its live wakes wait for, the next one's or not. */ pull_requests?: WatchedPull[] };
 /** `at`: when the wake was due. `reason`: why it did not wake the run, as its firing keeps it: a sentence, or its host's code. */
 export type MissedWake = { at: string; reason: string };
 /** What a wake's reason reads as while this server can't read back what to cut from it. */
@@ -46,14 +47,17 @@ async function nextWakes(rows: readonly TriggerRow[], waiting: readonly FiringRo
   const due = new Map<string, number>();
   for (const firing of waiting) due.set(firing.triggerId, Math.min(due.get(firing.triggerId) ?? Infinity, firing.nominalAt));
   const soonest = new Map<string, { id: string; why: string; at: number }>();
+  const pulls = new Map<string, WatchedPull[]>();
   for (const row of rows) {
     const at = due.get(row.id) ?? (row.enabled && lastOf(wakeOf(row.target)!) > now ? (row.nextAt ?? Infinity) : undefined);
     if (at === undefined) continue;
     const runId = (row.target as { run_id: string }).run_id;
+    const pull = row.enabled ? watchedPull((row.source as { pull_request?: unknown }).pull_request) : undefined;
+    if (pull) pulls.set(runId, [...(pulls.get(runId) ?? []), pull]);
     if (!soonest.has(runId) || at < soonest.get(runId)!.at) soonest.set(runId, { id: row.id, why: wakeOf(row.target)!.reason, at });
   }
   for (const [runId, { id, why, at }] of soonest) {
-    next.set(runId, { trigger_id: id, why: await shownReason(why, runId, cut), at: at === Infinity ? null : new Date(at).toISOString() });
+    next.set(runId, { trigger_id: id, why: await shownReason(why, runId, cut), at: at === Infinity ? null : new Date(at).toISOString(), ...(pulls.has(runId) ? { pull_requests: pulls.get(runId)! } : {}) });
   }
   return next;
 }
@@ -78,10 +82,8 @@ const ENDED_READ = WAKES_SPENT_KEPT;
 function worthReading(rows: readonly TriggerRow[], waiting: readonly FiringRow[]): TriggerRow[] {
   const due = new Set(waiting.map((firing) => firing.triggerId));
   const toCome = (row: TriggerRow) => row.disabled === null && (row.enabled || due.has(row.id));
-  // A spent wake's row was last written as its one time came.
-  const endedAt = (row: TriggerRow) => (row.disabled as { at?: string } | null)?.at === undefined ? row.updatedAt : Date.parse((row.disabled as { at: string }).at);
   const read = new Map<string, number>();
-  return [...rows.filter(toCome), ...rows.filter((row) => !toCome(row)).sort((a, b) => endedAt(b) - endedAt(a)).filter((row) => {
+  return [...rows.filter(toCome), ...rows.filter((row) => !toCome(row)).sort((a, b) => wakeEndedAt(b) - wakeEndedAt(a)).filter((row) => {
     const runId = (row.target as { run_id: string }).run_id;
     read.set(runId, (read.get(runId) ?? 0) + 1);
     return read.get(runId)! <= ENDED_READ;
