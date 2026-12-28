@@ -116,6 +116,11 @@ test("the installed entry point renders connect help without a connector executa
   const help = execFileSync(process.execPath, [join(out, "bin/agentrun.mjs"), "connect", "--help"],
     { encoding: "utf8", env: { PATH: out } });
   assert.match(help, /agentrun connect .*--origin/);
+  assert.match(help, /--pass-env NAME/);
+  const args = ["--allow-remote-commands", "--pass-env", "CUSTOM", "--pass-env", "OPENAI_API_KEY"];
+  const command = observerCommand(args, { XDG_CONFIG_HOME: out, CUSTOM: "sample" });
+  assert.deepEqual(command.args.slice(0, 1 + args.length), ["connect", ...args]);
+  assert.equal(command.env.CUSTOM, "sample");
   const topHelp = execFileSync(process.execPath, [join(out, "bin/agentrun.mjs"), "help"],
     { encoding: "utf8", env: { PATH: out } });
   assert.doesNotMatch(topHelp, /agentrun connect .*Codex and Claude Code/);

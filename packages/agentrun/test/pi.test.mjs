@@ -540,6 +540,9 @@ test("POST refused with 402 and 409 shows the server's words, keeps the text, an
   await drawn(run);
   const keys = stand.seen.messages.map((m) => m.key);
   assert.equal(new Set(keys).size, 3, `expected 3 distinct keys, got ${keys}`);
+  const after = (await run.term.screen()).replace(/\s+/g, " ");
+  assert.doesNotMatch(after, /Out of credits\./, "402 refusal is not said again after history");
+  assert.doesNotMatch(after, /Run is busy\./, "409 refusal is not said again after history");
 });
 
 test("POST whose answer is lost repeats with the same Idempotency-Key", { timeout: 60_000 }, async (t) => {
@@ -565,7 +568,11 @@ test("POST whose answer is lost repeats with the same Idempotency-Key", { timeou
   run.term.type("\r");
   await until(() => run.over() || stand.seen.messages.length === 2, "the repeated POST");
   await drawn(run);
+  assert.equal(stand.seen.messages.length, 2, "two POSTs");
   assert.equal(stand.seen.messages[1].key, stand.seen.messages[0].key, "same Idempotency-Key on repeat");
+  const after = (await run.term.screen()).replace(/\s+/g, " ");
+  assert.doesNotMatch(after, /may have your message/, "lost-answer line gone once taken");
+  assert.doesNotMatch(after, /send the same words again/, "resend prompt gone once taken");
 });
 
 test("a turn that ends before the terminal rejoins shows its final answer", { timeout: 60_000 }, async (t) => {
@@ -876,6 +883,70 @@ test("a message the server can't take yet is kept: its words and the wait said, 
   const screen = await onOneLine(run);
   assert.equal(screen.split("go on").length - 1, 1, screen);
   assert.doesNotMatch(screen, /may have your message/);
+});
+
+test("a lost answer, lost again, then history without the message: the lost-answer line is shown once", { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, {
+    answers: (n) => (n === 1 || stand.run.status === "running" ? undefined : 404),
+    status: "completed",
+    onMessage: (_entry, { req }) => void req.socket.destroy(),
+  });
+  const run = joined(t, stand);
+  await shows(run, ENDED_NOTICE);
+  say(run, "go on");
+  await shows(run, "send the same words again");
+  run.term.type("\r");
+  await until(async () => stand.seen.messages.length === 2 && (await onOneLine(run)).split("send the same words again").length - 1 === 2, "second lost-answer notice");
+  assert.equal(stand.seen.messages[1].key, stand.seen.messages[0].key, "one key");
+  stand.run.status = "running";
+  await drawn(run);
+  const screen = await onOneLine(run);
+  assert.equal(screen.split("send the same words again").length - 1, 1, screen);
+});
+
+test("a lost answer, not yet for a short wait, then taken: three POSTs under one key, and the lost-answer line is gone", { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, {
+    answers: (n) => (n === 1 || stand.run.status === "running" ? undefined : 404),
+    status: "completed",
+    history: withMessages,
+    onMessage: (_entry, { req, json, run, seen }) => {
+      if (seen.messages.length === 1) return void req.socket.destroy();
+      if (seen.messages.length === 2) return json(503, later(200));
+      run.status = "running";
+      return json(202, { message_id: "m-1", status: "queued" });
+    },
+  });
+  const run = joined(t, stand);
+  await shows(run, ENDED_NOTICE);
+  say(run, "go on");
+  await shows(run, "send the same words again");
+  run.term.type("\r");
+  await shows(run, `The server is busy. ${GOES_IN}`);
+  await until(() => run.over() || stand.seen.messages.length === 3, "third POST");
+  await drawn(run);
+  assert.equal(stand.seen.messages.length, 3, "three POSTs");
+  assert.equal(new Set(stand.seen.messages.map((m) => m.key)).size, 1, "one key");
+  const screen = await onOneLine(run);
+  assert.doesNotMatch(screen, /may have your message/, screen);
+  assert.doesNotMatch(screen, /send the same words again/, screen);
+});
+
+test("a refusal is still said, once, under a history that comes without the message having gone in", { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, {
+    answers: (n) => (n === 1 || stand.run.status === "running" ? undefined : 404),
+    status: "completed",
+    onMessage: (_entry, { json }) => json(402, { error: { code: "payment_required", message: "Out of credits." } }),
+  });
+  const run = joined(t, stand);
+  await shows(run, ENDED_NOTICE);
+  say(run, "go on");
+  await shows(run, "Out of credits.");
+  // Another person's message starts the run again.
+  stand.run.status = "running";
+  await drawn(run);
+  const screen = await onOneLine(run);
+  assert.equal(screen.split("Out of credits.").length - 1, 1, screen);
+  assert.match(screen, /go on/, "its words are still in the editor");
 });
 
 test("a message refused again after its wait is not sent a third time: the server's words, the text in the editor", { timeout: 60_000 }, async (t) => {

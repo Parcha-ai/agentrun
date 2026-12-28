@@ -9,11 +9,14 @@ import fcntl
 from uuid import uuid4
 from contextlib import contextmanager
 
+from .reply_environment import valid_name
+
 
 def heartbeat_epoch(data):
     return {key: copy.deepcopy(data.get(key)) for key in (
         "origin", "workspace_id", "connector_id", "credential", "selections_revision",
         "approved_selections", "selections", "observing", "allow_remote_commands",
+        "remote_tools", "pass_env",
     )}
 
 
@@ -54,6 +57,9 @@ class State:
                 not isinstance(value.get(name), dict) or not all(isinstance(key, str) and isinstance(item, str) for key, item in value[name].items())
                 for name in ("identities", "projects")
             ):
+                raise ValueError("unsafe_state")
+            names = value.get("pass_env", [])
+            if not isinstance(names, list) or not all(valid_name(name) for name in names):
                 raise ValueError("unsafe_state")
             return value
 

@@ -11,7 +11,7 @@
 #   - PostgreSQL 17 with pgvector and Valkey (Redis's protocol, also as redis-server and redis-cli; Debian's own redis
 #     is Redis 8, under the AGPL), from Debian, with no cluster and nothing started: agentrun-dev-services starts both
 #     as the tool user, on 127.0.0.1 alone, with their data under that user's home;
-#   - jq, zip and unzip, openssh-client, procps, lsof, less and gpgv;
+#   - jq, zip and unzip, openssh-client, procps, lsof, less, gpgv and tmux (terminal tests run a CLI in it);
 #   - op, the 1Password CLI's shim, comes from the box image (../op), which the dev image is built FROM.
 #
 # No docker, no sudo, and no secret or account of any kind. Every step is install-dev.sh's, which this file copies with

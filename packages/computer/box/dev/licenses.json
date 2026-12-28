@@ -76,9 +76,9 @@
       "where": "/usr/include, /usr/lib"
     },
     {
-      "name": "jq, zip, unzip, openssh-client, procps, lsof, less, gpgv",
+      "name": "jq, zip, unzip, openssh-client, procps, lsof, less, gpgv, tmux",
       "version": "Debian 13",
-      "license": "MIT, Info-ZIP, Info-ZIP, BSD-2-Clause and others, GPL-2.0-or-later, lsof, GPL-3.0-or-later OR BSD-2-Clause, GPL-3.0-or-later",
+      "license": "MIT, Info-ZIP, Info-ZIP, BSD-2-Clause and others, GPL-2.0-or-later, lsof, GPL-3.0-or-later OR BSD-2-Clause, GPL-3.0-or-later, ISC",
       "source": "Debian 13 main",
       "where": "/usr/bin"
     },

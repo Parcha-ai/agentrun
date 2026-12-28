@@ -4318,6 +4318,7 @@ class _RunSummaryRequired(TypedDict):
 
 
 class RunSummary(_RunSummaryRequired, total=False):
+    agent_name: str
     idle_paused: Literal[True]
     wake: RunSummaryWake
     wake_missed: RunSummaryWakeMissed
