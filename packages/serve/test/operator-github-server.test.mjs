@@ -79,7 +79,7 @@ const FAKE_ARCHIL = "fake-test-key-archil-op-0001";
 const UNSET = ["AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "AGENTRUN_UPLOAD_RETENTION"];
 
 /** A Mode 2 server apart from its runner, with a launch hook whose host mints each run's token at the fake GitHub. */
-async function split(t, { childRuns, envWith, expiresIn, tokenOf = (token) => token } = {}) {
+async function split(t, { childRuns, envWith, expiresIn, serveWith = {}, tokenOf = (token) => token } = {}) {
   withEnv(t, { ARCHIL_API_KEY: FAKE_ARCHIL, AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") }, ["ARCHIL_API_KEY", ...UNSET]);
   const github = await startFauxGitHub();
   t.after(() => github.close());
@@ -103,7 +103,7 @@ async function split(t, { childRuns, envWith, expiresIn, tokenOf = (token) => to
   };
   const control = archilControlFetch({ region: REGION });
   const archilControl = { baseUrl: control.baseUrl, fetch: control.fetch };
-  const server = await startServe({ data, port: 0, faux: FAUX_CALLS, runnerApart: true, mcpLoopback: true, drainTimeout: "5s", launchHook: { url: hook.url, secret }, archilControl: { ...archilControl, makeDisk: diskOf } });
+  const server = await startServe({ data, port: 0, faux: FAUX_CALLS, runnerApart: true, mcpLoopback: true, drainTimeout: "5s", launchHook: { url: hook.url, secret }, archilControl: { ...archilControl, makeDisk: diskOf }, ...serveWith });
   const store = await openSqliteStore({ dataDir: data, role: "runner" });
   let runner;
   t.after(async () => {
@@ -230,7 +230,10 @@ test("the operator's token leaves the other runs' cut texts as they are: their n
   const { CLOCK_SLACK_MS } = await import("../dist/token-made.js");
   // The host hands on a token that starts as GitHub's installation tokens do (token-made.ts). It expires far
   // enough ahead that its time, less the clocks' slack, is after the first read.
-  const { api, minted } = await split(t, { expiresIn: 60 * 60_000 + CLOCK_SLACK_MS, tokenOf: () => `ghs_${randomBytes(20).toString("hex")}` });
+  // The count is the whole process's, and the server cuts the second run's title as that run ends: in its listing passes,
+  // off here, and for its end's notice, waited for below.
+  const { api, hook, minted } = await split(t, { serveWith: { listerIdleMs: Infinity, webhookPrivateTargets: true }, expiresIn: 60 * 60_000 + CLOCK_SLACK_MS, tokenOf: () => `ghs_${randomBytes(20).toString("hex")}` });
+  assert.equal((await api("PUT", "/settings/webhook", { url: hook.url })).status, 201);
   assert.equal((await whenFree(() => api("POST", "/agents", agent("builder", { harness: "pi", tools: ["bash"] })))).status, 201);
   const run = async (commands, more = {}) => {
     const started = await whenFree(() => api("POST", "/agents/builder/runs", { input: { content: `Email calls: ${JSON.stringify(commands.map((command) => ["bash", { command }]))}` }, ...more }));
@@ -249,8 +252,9 @@ test("the operator's token leaves the other runs' cut texts as they are: their n
     const now = await read();
     return now.cut === 0 && now;
   }, 15_000, "the first run's rows never settled");
-  await run(["echo hi"], { github: "operator" });
+  const operator = await run(["echo hi"], { github: "operator" });
   assert.equal(minted.length, 1, "the second run was given a token");
+  await until(() => hook.got.some(({ sent }) => sent.type === "run.ended" && sent.data.run_id === operator), 15_000, "the second run's end was never told");
   const after = await read();
   assert.equal(after.rows, settled.rows);
   // The run's title is cut at each build, whatever is held: it is not among the rows.
