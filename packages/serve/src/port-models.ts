@@ -97,6 +97,22 @@ export function sessionProvider(api: SessionPort["api"], proxy: { readonly url: 
   } as never);
 }
 
+interface WireItem { readonly role?: string; readonly content?: string | readonly unknown[] }
+
+/** `items`, a request's messages as its wire has them, with several of the user's in a row as one, its parts in their
+ *  order: a server's note and the person's words after it, or a call's results and what came meanwhile. A provider may
+ *  refuse two in a row (Messages asks for roles in turn). `text`: the wire's own type for a text part. */
+function oneMessageATurn(items: readonly WireItem[], text: "text" | "input_text"): WireItem[] {
+  const parts = ({ content = [] }: WireItem) => (typeof content === "string" ? [{ type: text, text: content }] : content);
+  const joined: WireItem[] = [];
+  for (const item of items) {
+    const last = joined.at(-1);
+    if (item.role === "user" && last?.role === "user") joined[joined.length - 1] = { ...last, content: [...parts(last), ...parts(item)] };
+    else joined.push(item);
+  }
+  return joined;
+}
+
 /** The session's client of `api`. Each request names its conversation to the proxy (CONVERSATION_HEADER: pi's own id for
  *  it, the request's `sessionId`, one per conversation), so the host knows which of several conversations asking at once
  *  a booking is; the proxy sends that header no further. A translated Chat Completions session also carries its cache
@@ -109,10 +125,16 @@ function sessionApi(api: SessionPort["api"], like?: SessionLike, wait?: number, 
   const own = attachingImages(api === "anthropic-messages" ? anthropicMessagesApi() : openAIResponsesApi());
   const translated = api === "anthropic-messages" && like?.translatedChatCompletions === true;
   const waiting = wait === undefined ? undefined : { fetch: proxyNetwork(), timeoutMs: wait + HEADERS_GRACE_MS };
-  const withSession = <O extends { sessionId?: string; cacheRetention?: "none" | "short" | "long"; metadata?: Record<string, unknown>; headers?: Record<string, string | null>; fetch?: typeof fetch; timeoutMs?: number }>(options?: O) => {
+  type OnPayload = NonNullable<SimpleStreamOptions["onPayload"]>;
+  const sentAs = (given?: OnPayload): OnPayload => async (payload, model) => {
+    const body = ((await given?.(payload, model)) ?? payload) as { messages?: WireItem[]; input?: WireItem[] };
+    return api === "anthropic-messages" ? { ...body, messages: oneMessageATurn(body.messages ?? [], "text") } : { ...body, input: oneMessageATurn(body.input ?? [], "input_text") };
+  };
+  const withSession = <O extends { onPayload?: OnPayload; sessionId?: string; cacheRetention?: "none" | "short" | "long"; metadata?: Record<string, unknown>; headers?: Record<string, string | null>; fetch?: typeof fetch; timeoutMs?: number }>(options?: O) => {
     const conversation = conversationLabel(options?.sessionId);
     return {
       ...options,
+      onPayload: sentAs(options?.onPayload),
       // The caller's own fetch or wait, when it gives one, holds.
       ...(waiting ? { fetch: options?.fetch ?? waiting.fetch, timeoutMs: options?.timeoutMs ?? waiting.timeoutMs } : {}),
       ...(conversation === undefined ? {} : { headers: { ...options?.headers, [CONVERSATION_HEADER]: conversation } }),

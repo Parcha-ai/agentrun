@@ -12,6 +12,7 @@ import { model, PROGRAMS, RUN, until, WORDS } from "./message-programs.mjs";
 import { release, stores } from "./runner-support.mjs";
 import { linkHarnesses } from "./support.mjs";
 
+const { structureProblem } = await import("@parcha/agentrun-harness-claude/testing");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
@@ -86,6 +87,9 @@ const afterCalls = (text) => {
   const parts = (body.messages ?? body.input).flatMap((message) => (Array.isArray(message.content) ? message.content.map((part) => part.type) : [message.type ?? message.role]));
   return parts.flatMap((type, at) => (type === "tool_use" || type === "function_call" ? [parts[at + 1]] : []));
 };
+/** Why a provider that holds a request to the Messages API's structure (roles in turn, a call's results first) refuses
+ *  one of these. */
+const refusals = (seen) => seen.flatMap((text) => structureProblem(JSON.parse(text).messages ?? [{ role: "user", content: "-" }]) ?? []);
 /** Each request begins with the notes the one before it held, at the same places. */
 const keepsPlaces = (held) => held.forEach((now, n) => n > 0 && assert.deepEqual(now.slice(0, held[n - 1].length), held[n - 1], `request ${n + 1} holds the earlier ones where they were: ${JSON.stringify(held)}`));
 
@@ -103,6 +107,7 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: the notes abo
     await run.rests("ended");
     const held = run.held();
     keepsPlaces(held);
+    assert.deepEqual(refusals(run.llm.seen), [], "a strict provider takes every request");
     assert.deepEqual(run.llm.seen.flatMap(afterCalls).filter((type) => type !== "tool_result" && type !== "function_call_output"), [], "a call's result comes right after it, the note behind them");
     assert.deepEqual(held.map((one) => one.map(([, words]) => words)), [run.notes, [...run.notes, REPLACED], [...run.notes, REPLACED, REPLACED]], "the reach and the files from the first request on, and each new computer from its own");
     const rows = await runTimeline(run.server, RUN, ctx, { settled: true });
@@ -121,6 +126,7 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: the notes abo
     run.start(1);
     await run.rests("ended");
     const held = run.held();
+    assert.deepEqual(refusals(run.llm.seen), [], "a strict provider takes every request");
     assert.deepEqual(held.at(-1).map(([, words]) => words).toSorted(), [...run.notes, REPLACED].toSorted(), JSON.stringify(held));
     const told = (await runTimeline(run.server, RUN, ctx, { settled: true })).filter((row) => row.summary?.startsWith("AgentRun: "));
     assert.equal(told.length, 3, `a row each: ${JSON.stringify(told.map((row) => row.summary))}`);
