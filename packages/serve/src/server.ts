@@ -5677,7 +5677,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const costHeal = startCostHeal(store, log);
   const notices = createRunNotices({
     store, webhooks, slack, push, log,
-    summary: (id) => summaryOverStore(store, id, viewDepsFor(ownOriginOf())),
+    summary: (id) => summaryOverStore(store, id, viewDepsFor(ownOriginOf()), true),
     // A wait is told once, by the card and the row these show: a refused cut is read again, never told from a withheld view.
     view: (id) => viewOverStore(store, id, viewDepsFor(ownOriginOf()), true),
     timeline: (id) => timelineOverStore(store, id, viewDepsFor(ownOriginOf()), true),

@@ -1591,9 +1591,10 @@ async function toolQuotasRead(store: Store, runId: string, launch: RunLaunch, re
   }));
 }
 
-/** The run list's answer from the store, byte-identical to runs.ts's summary: the view's subset a list shows. */
-export async function summaryOverStore(store: Store, runId: string, deps: ViewDeps): Promise<Record<string, unknown> | undefined> {
-  const run = await storeRunOf(store, runId, deps);
+/** The run list's answer from the store, byte-identical to runs.ts's summary: the view's subset a list shows.
+ *  With `readAgain`, an end notice can retry a summary read that can't be served yet. */
+export async function summaryOverStore(store: Store, runId: string, deps: ViewDeps, readAgain = false): Promise<Record<string, unknown> | undefined> {
+  const run = await storeRunOf(store, runId, deps, false, false, readAgain);
   return run && summaryOfView(await viewOfRun(store, runId, deps, run, undefined, "summary"));
 }
 
