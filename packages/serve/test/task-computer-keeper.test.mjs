@@ -9,6 +9,8 @@ import { fakeArchil, KEY, REGION } from "../../computer/test/fake-archil-sandbox
 import { storeOn, T0 } from "./store-helpers.mjs";
 
 const { ArchilLasting } = await import("../../computer/dist/archil-lasting.js");
+const { UnclearAnswer } = await import("../../computer/dist/lasting.js");
+const { HostError } = await import("../../computer/dist/host.js");
 const { TaskComputerKeeper } = await import("../dist/task-computer-keeper.js");
 
 const MINUTE = 60_000;
@@ -234,6 +236,25 @@ test("a clear no from the vendor is no machine: the start fails, and counts noth
   assert.deepEqual([used.why, (await it.rows.get(it.id)).runningSince, forks(it.vendor).length], ["failed", null, 0]);
 });
 
+test("a clear no after an answer that was lost does not say there is no machine: it still counts, and the next use goes on with it", async (t) => {
+  let asked = 0;
+  const change = over({
+    fork: async (fork, _vendor, ...args) => {
+      asked += 1;
+      if (asked === 2) throw new HostError("denied", "the account is at its limit");
+      const made = await fork(...args);
+      if (asked === 1) throw new UnclearAnswer("the fork's answer was lost");
+      return made;
+    },
+  });
+  const it = await setup(t, { change });
+  const used = await it.a.use(it.id, "agent", "claimed");
+  assert.deepEqual([used.ok, used.why, used.computer.state, used.computer.runningSince], [false, "unclear", "starting", T0]);
+  const next = await it.b.use(it.id, "agent", "claimed");
+  assert.equal(next.ok, true, next.error);
+  assert.deepEqual([next.computer.computerCount, next.computer.machine.id, it.vendor.named("fork").length], [1, live(it.vendor)[0].id, 1]);
+});
+
 test("a wake brings the same machine back with its programs, held to what is left of the task's time", async (t) => {
   const it = await setup(t);
   const { machine } = await paused(it);
@@ -286,7 +307,8 @@ test("a visitor who comes during a pause waits it out, and finds the programs as
 });
 
 test("a pause that takes longer than one call's bound goes on in the next sweep, and is never made a stop", async (t) => {
-  const it = await setup(t);
+  let stops = 0;
+  const it = await setup(t, { change: over({ stop: (stop, _vendor, ...args) => ((stops += 1), stop(...args)) }) });
   const { machine } = await ready(it);
   it.clock.now += 30 * MINUTE;
   it.vendor.moves = true;
@@ -295,7 +317,7 @@ test("a pause that takes longer than one call's bound goes on in the next sweep,
   assert.deepEqual([row.state, row.runningSince, row.change, machine.status], ["pausing", T0, null, "pausing"]);
   it.vendor.settle(machine.id, "paused");
   await it.b.sweep();
-  assert.deepEqual([(await it.rows.get(it.id)).state, it.vendor.named("pause").length, it.vendor.named("stop").length], ["paused", 1, 0]);
+  assert.deepEqual([(await it.rows.get(it.id)).state, it.vendor.named("pause").length, stops], ["paused", 1, 0]);
 });
 
 test("a machine that can't be paused is stopped, and its disk is kept", async (t) => {
@@ -345,6 +367,35 @@ test("a task whose time is up is paused, and nobody wakes it", async (t) => {
   assert.deepEqual([running.status, (await late.rows.get(late.id)).state], ["paused", "paused"], "the server pauses it where the vendor did not, in use or not");
 });
 
+test("a computer past its task's time is not let in though the vendor still runs it, whatever woke it", async (t) => {
+  const it = await setup(t);
+  const { machine } = await ready(it);
+  it.clock.now += 6 * HOUR;
+  const used = await it.a.use(it.id, "agent", "claimed");
+  assert.deepEqual([used.ok, used.why, used.computer.state, used.computer.ranMs], [false, "time_up", "paused", 6 * HOUR]);
+  assert.deepEqual([machine.status, sent(it.vendor)], ["paused", ["pause"]]);
+});
+
+test("a pause whose port tokens could not be deleted stays open, its machine paused, until a later sweep has deleted them", async (t) => {
+  const it = await setup(t, { settings: { mostRunning: 1 } });
+  const { machine } = await ready(it);
+  machine.tokens.set("t1", { id: "t1", port: 3000 });
+  // A clear no is not asked again by the same change: one in each of the first two sweeps.
+  it.vendor.fail("deletePortToken", { status: 400, times: 2 });
+  it.clock.now += 30 * MINUTE;
+  await it.a.sweep();
+  const row = await it.rows.get(it.id);
+  assert.deepEqual([row.state, row.runningSince, row.change, machine.status, machine.tokens.size], ["pausing", null, null, "paused", 1], "it takes no time and no place meanwhile");
+  assert.match(row.error, /port token/);
+  // A request with the token that is left wakes it, and the next sweep pauses it again.
+  machine.status = "running";
+  await it.b.sweep();
+  assert.deepEqual([(await it.rows.get(it.id)).state, machine.status, machine.tokens.size], ["pausing", "paused", 1]);
+  await it.a.sweep();
+  assert.deepEqual([(await it.rows.get(it.id)).state, (await it.rows.get(it.id)).error, machine.status, machine.tokens.size], ["paused", null, "paused", 0]);
+  assert.equal(it.vendor.named("pause").length, 2);
+});
+
 test("no more run at once than may, and a computer paused makes room", async (t) => {
   const it = await setup(t, { settings: { mostRunning: 1 } });
   await ready(it);
@@ -375,6 +426,35 @@ test("a start whose server went down is gone on with by the next, with the machi
     assert.deepEqual([used.computer.computerCount, live(it.vendor).length, it.vendor.named("fork").length], [1, 1, asked ? 0 : 1]);
     if (asked) assert.equal(used.computer.machine.id, machine.id);
     assert.deepEqual(it.checked, [used.computer.machine.id], "checked before it is let in, whoever forked it");
+  }
+});
+
+test("a start, wake or rebuild whose server went down is paused by the sweep once the task's time is up, though none may take it over", async (t) => {
+  for (const kind of ["start", "wake", "rebuild"]) {
+    const it = await setup(t);
+    let machine;
+    if (kind === "start") machine = await leftStarting(it, { asked: true });
+    else {
+      ({ machine } = await paused(it));
+      const row = await it.rows.get(it.id);
+      if (kind === "rebuild") {
+        assert.equal((await it.rows.begin(it.id, { id: "lost", kind: "pause", holder: "server-c", leaseMs: LEASE, from: ["paused"], cause: "test" })).ok, true);
+        await it.rows.end(it.id, "lost", { state: "failed", running: false, error: "test" });
+        machine = it.vendor.seed({ name: `agentrun-task-${it.id}-2`, labels: machine.labels, forkedFrom: "disk" });
+      }
+      const begun = await it.rows.begin(it.id, { id: "gone", kind, holder: "server-c", leaseMs: LEASE, from: ["paused", "failed"], cause: "claimed", mostRunning: 10, ...(kind === "rebuild" ? { machineName: (count) => `agentrun-task-${it.id}-${count}` } : {}) });
+      assert.deepEqual([begun.ok, begun.row.machine.name], [true, machine.name], `${kind} after ${row.state}`);
+      machine.status = "running";
+    }
+    it.clock.now += 6 * HOUR;
+    const during = { start: "starting", wake: "waking", rebuild: "rebuilding" }[kind];
+    const used = await it.a.use(it.id, "agent", "claimed");
+    assert.deepEqual([used.ok, used.why, used.computer.state, machine.status], [false, "time_up", during, "running"], kind);
+    await it.b.sweep();
+    const row = await it.rows.get(it.id);
+    assert.deepEqual([row.state, row.change, row.runningSince, row.machine.id, machine.status], ["paused", null, null, machine.id, "paused"], kind);
+    assert.ok(row.ranMs >= 6 * HOUR, `${kind}: its time still counts`);
+    assert.deepEqual([(await it.a.use(it.id, "visitor", "a visit")).why, live(it.vendor).filter(({ status }) => status === "running").length], ["time_up", 0], kind);
   }
 });
 
@@ -442,6 +522,28 @@ test("two servers that pause, wake and close the same computer at once do each o
   await Promise.all([it.a.idle(), it.b.idle()]);
   assert.deepEqual([(await it.rows.get(it.id)).state, it.vendor.named("delete").length, live(it.vendor).length], ["closed", 1, 0]);
   assert.equal((await it.a.use(it.id, "visitor", "a late visit")).why, "closing");
+});
+
+test("a task that closes while its computer starts, wakes or is looked at lets nobody in, and a sweep deletes the machine", async (t) => {
+  for (const during of ["fork", "resume", "read"]) {
+    let close;
+    const it = await setup(t, { change: over(Object.fromEntries(["fork", "resume", "read"].map((name) => [name, async (real, _vendor, ...args) => {
+      const answer = await real(...args);
+      if (name === during) await close?.();
+      return answer;
+    }]))) });
+    if (during === "resume") await paused(it);
+    if (during === "read") await ready(it);
+    close = async () => {
+      close = undefined;
+      // Another server hears of it, and its answer waits for no change.
+      await it.b.close(it.id, "merged");
+    };
+    const used = await it.a.use(it.id, "agent", "claimed");
+    assert.deepEqual([used.ok, used.why, used.computer.closingAt !== null], [false, "closing", true], during);
+    await it.a.sweep();
+    assert.deepEqual([(await it.rows.get(it.id)).state, live(it.vendor).length], ["closed", 0], during);
+  }
 });
 
 test("a close deletes every machine the task had, and one that fails is finished by a sweep", async (t) => {
@@ -517,6 +619,24 @@ test("a sweep that reads an old list does not pause a computer that was woken si
   open();
   await sweeping;
   assert.deepEqual([machine.status, (await it.rows.get(it.id)).state], ["running", "ready"]);
+});
+
+test("a visitor who comes after the sweep has read the record, and before its pause begins, keeps the computer awake", async (t) => {
+  let comes;
+  const it = await setup(t, { rows: (all) => ({ ...all, open: async () => {
+    const read = await all.open();
+    await comes?.();
+    return read;
+  } }) });
+  const { machine } = await ready(it);
+  it.clock.now += 30 * MINUTE;
+  comes = () => it.rows.seen(it.id, "visitor");
+  await it.a.sweep();
+  assert.deepEqual([machine.status, (await it.rows.get(it.id)).state, sent(it.vendor)], ["running", "ready", []]);
+  comes = undefined;
+  it.clock.now += 20 * MINUTE;
+  await it.a.sweep();
+  assert.equal(machine.status, "paused");
 });
 
 test("a ready computer the vendor lost is put right by the sweep, and made again by the next use", async (t) => {

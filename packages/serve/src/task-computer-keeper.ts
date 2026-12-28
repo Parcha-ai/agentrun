@@ -76,6 +76,8 @@ const NEXT: Readonly<Record<Exclude<TaskComputerState, "ready" | "closing" | "cl
 };
 /** The states in which a machine takes no memory and no processor. */
 const resting = (state: LastingState | undefined): boolean => state === undefined || state === "stopped" || state === "failed" || state === "deleting";
+/** Whether a ready row's machine is past the moment the vendor should have paused it. */
+const overdue = (row: TaskComputer, at: number): boolean => row.limitAt !== null && at >= row.limitAt;
 const gone = (state: LastingState | undefined): boolean => state === undefined || state === "failed" || state === "deleting";
 
 const wordsOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -199,11 +201,15 @@ export class TaskComputerKeeper {
       let next: "start" | "wake" | "rebuild" | "pause";
       if (row.state === "ready") {
         try {
-          if (await this.#runs(row)) return { ok: true, computer: row };
+          if (!overdue(row, await this.#rows.now()) && (await this.#runs(row))) {
+            // Its task may have closed, or another change begun, while the vendor was asked.
+            if ((await this.#rows.get(id))?.revision === row.revision) return { ok: true, computer: row };
+            continue;
+          }
         } catch (error) {
           return no("unclear", row, wordsOf(error));
         }
-        // The vendor paused or lost it: the record is put right, then it is woken.
+        // Its time is up, or the vendor paused or lost it: the record is put right, then it is woken, if it may be.
         next = "pause";
       } else next = NEXT[row.state];
       if (row.state === "failed" && (await this.#rows.now()) < row.updatedAt + FAILED_REST_MS) return no("failed");
@@ -211,6 +217,8 @@ export class TaskComputerKeeper {
       if (begun.ok) {
         const ended = await within(this.#carry(begun.row), until - performance.now(), signal);
         if (ended === "late") return no("busy", begun.row);
+        // Its task closed while it came up: a sweep deletes the machine.
+        if (ended !== undefined && ended.closingAt !== null) return no("closing", ended);
         if (ended?.state === "ready") return { ok: true, computer: ended };
         if (ended?.state === "failed") return no("failed", ended);
         if (ended !== undefined && ended.state !== "paused") return no("unclear", ended);
@@ -267,7 +275,7 @@ export class TaskComputerKeeper {
     if (row.closingAt !== null) return void (await this.#changed(row, "close", "its task closed"));
     if (row.state === "new" || row.state === "failed") return;
     if (row.state === "ready") {
-      if (row.limitAt !== null && at >= row.limitAt) return void (await this.#changed(row, "pause", "its time limit"));
+      if (overdue(row, at)) return void (await this.#changed(row, "pause", "its time limit"));
       // The list is older than the row, so what it says against the row is read once more.
       if (listed?.state !== "running" && !(await this.#runs(row))) return void (await this.#changed(row, "pause", "the vendor does not run it"));
       const { agentIdleMs: agentMs, visitorIdleMs: visitorMs } = this.settings;
@@ -369,7 +377,7 @@ export class TaskComputerKeeper {
     return this.#make(hold);
   }
 
-  /** Everything the row's machine has open is closed, then the machine is paused: stopped, where it can't be paused. */
+  /** Every port token of the row's machine is deleted, then the machine is paused: stopped, where it can't be paused. */
   async #pause(hold: Hold): Promise<TaskChangeEnd> {
     const { row } = hold;
     let machine = row.machine === null ? undefined : row.machine.id === null ? await this.#named(hold) : await hold.call((ctx) => this.#machines.read(row.machine!.id!, ctx));
@@ -383,7 +391,8 @@ export class TaskComputerKeeper {
       error = wordsOf(failure);
     };
     // A request with a good token wakes a paused machine, so the tokens go first, and go also where it is paused already.
-    await hold.call((ctx) => this.#machines.closePorts(id, ctx)).catch(kept);
+    // Where one is left, the machine is paused all the same, and the row stays "pausing" for a sweep to go on with.
+    const closed = await hold.call((ctx) => this.#machines.closePorts(id, ctx)).then(() => true, (failure: unknown) => (kept(failure), false));
     if (machine.state !== "paused" && !resting(machine.state)) {
       try {
         await hold.call((ctx) => this.#machines.pause(id, ctx));
@@ -394,7 +403,7 @@ export class TaskComputerKeeper {
         await this.#halt(hold, id);
       }
     }
-    return { state: "paused", running: false, ...(error === undefined ? {} : { error }) };
+    return { state: closed ? "paused" : "pausing", running: false, ...(error === undefined ? {} : { error }) };
   }
 
   /** Every machine the task ever had is deleted, and read as gone. */
