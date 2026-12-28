@@ -132,3 +132,10 @@ test('a dense prefix fits its share and a cut keeps the full share reserved', as
   turn.settle('first', result.charge);
   assert.equal(turn.claim('next', 100_000, half), 30_000);
 });
+
+test('parallel claims without reported input each get the single-result limit', () => {
+  const turn = new TurnBudget();
+  turn.open({ calls: 2 });
+  const limits = ['first', 'second'].map((id) => turn.claim(id, 100_000, { windowShare: 0.5 }));
+  assert.deepEqual(limits, [75_000, 75_000]);
+});

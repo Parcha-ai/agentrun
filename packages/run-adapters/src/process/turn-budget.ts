@@ -243,6 +243,7 @@ export class TurnBudget {
    * Each call holds its share of the remaining room until settle. A repeated claim gets the same bound.
    * With `windowShare`, the result limit uses the whole window and the turn gets that fraction of it,
    * independent of earlier messages. Otherwise both limits take the current input into account.
+   * Without an input count there is no turn to split, so each call gets its own limit.
    */
   claim(callId: string, contextWindow: number | undefined, options?: { windowShare: number }): number {
     if (!usableWindow(contextWindow)) return HOST_RESULT_MAX_CHARS;
@@ -251,10 +252,10 @@ export class TurnBudget {
     const facts = this.#facts;
     const held = options ? 0 : (facts?.inputTokens ?? this.#fixedTokens ?? 0);
     const share = resultMaxChars({ contextWindow, baseInputTokens: held });
-    if (!facts && !options) return share;
+    if (!facts) return share;
     const room = options ? contextWindow * options.windowShare * RESULT_CHARS_PER_TOKEN : this.room(contextWindow)! * this.#share;
     const left = Math.max(0, room - this.#held);
-    const unanswered = Math.max(1, (facts?.calls ?? 0) - this.#claims.size);
+    const unanswered = Math.max(1, (facts.calls ?? 0) - this.#claims.size);
     // The character limit caps the length of a single result. Dense text can use its full token share even
     // when that share would allow more plain characters than the limit.
     const reserved = Math.floor(left / unanswered);

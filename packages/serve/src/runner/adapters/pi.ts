@@ -496,7 +496,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   const tierWindows = new Map(tiers.each.map(([tier, route]) => [tierProvider(tier), route.contextWindow] as const));
   const windowOf = (ref: { readonly provider: string } | undefined): number | undefined => (ref === undefined || ref.provider === PROVIDER ? spec.contextWindow : tierWindows.get(ref.provider));
   // Pi reports each answer's usage and calls to the conversation's turn budget (afterResponse).
-  // The calls share a fixed part of a large window or the room left in a smaller window.
+  // With input usage, calls share a fixed part of a large window or the room left in a smaller window.
   const turns = new Map<string, TurnBudget>();
   const turnOf = (conversationId: unknown): TurnBudget => {
     const key = String(conversationId);
@@ -906,7 +906,7 @@ const TURN_UNREAD = "This call did not run: its turn could not be read back from
  *  earlier attempt may have taken effect before the crash, so it is never told it is free to call again. */
 const TURN_UNREAD_RESUMED = "This call stopped before running again: it was resuming after a restart, and its turn could not be read back from its conversation. An earlier attempt of it may already have taken effect; check what it did before calling it again.";
 
-// A cut's original density cannot be recovered from its prefix. Keep the charge in Pi's result details.
+// A cut can reserve more than the kept text uses. Save the charge so a reopened turn keeps the same shares.
 const TURN_CHARGE = "agentrunTurnCharge";
 
 /**

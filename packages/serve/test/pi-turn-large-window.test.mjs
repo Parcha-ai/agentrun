@@ -58,13 +58,15 @@ const resultOf = (n, size) => `result ${n} `.padEnd(size, "r");
 // Count answers outside the conversation so a summary never starts the script over.
 async function runPi(t, {
   contextWindow = WINDOW, held = 0, rounds = 1, calls = 1, size = 30_000, park = false,
-  largePrompt = false, shortFirst = false, dense = false, encoded, result = resultOf,
+  largePrompt = false, shortFirst = false, dense = false, encoded, result = resultOf, usage,
 } = {}) {
   const { server, runners: [store] } = await stores({ runners: 1 });
   await queue(server, "run-1");
   const trace = [];
   const received = [];
   const ran = [];
+  // When usage is unknown, keep every call open until the last has claimed its result.
+  const started = usage === 0 ? Promise.withResolvers() : undefined;
   let summaries = 0;
   let answers = 0;
   let claims = 0;
@@ -77,6 +79,10 @@ async function runPi(t, {
     replay: "safe",
     call: async ({ n }) => {
       ran.push(n);
+      if (started) {
+        if (ran.length === calls) started.resolve();
+        await started.promise;
+      }
       return { text: dense ? "語".repeat(size) : result(n, size) };
     },
   };
@@ -112,7 +118,7 @@ async function runPi(t, {
       })) } : { say: "done" };
     }
     const step = body.messages.filter((m) => m.role === "assistant").length;
-    return scriptedOrigin(Array(step + 1).fill(next), [], { inputOf: () => tokens })(url, init);
+    return scriptedOrigin(Array(step + 1).fill(next), [], { inputOf: () => usage ?? tokens })(url, init);
   };
   const loop = createAdapterLoop(async (_claim, run) => {
     claims++;
@@ -305,3 +311,9 @@ for (const calls of [5, 10]) {
     });
   }
 }
+
+test("Pi returns both parallel results whole when the provider reports zero input tokens", async (t) => {
+  const { received } = await runPi(t, { usage: 0, calls: 2 });
+  assert.deepEqual(received.map((text) => text.length), [30_000, 30_000]);
+  for (const [n, text] of received.entries()) assert.equal(text, resultOf(n, 30_000));
+});
