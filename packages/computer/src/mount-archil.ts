@@ -643,6 +643,7 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
 			return fail(synced.error.code, `${method} ran, but the run's folder could not be made durable: ${synced.error.message}${beganPush === undefined ? "" : "; the push it began is ended"}`);
 		},
 		close: () => client.close(),
+		brought: () => client.brought?.(),
 	};
 }
 

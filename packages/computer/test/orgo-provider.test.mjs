@@ -295,6 +295,12 @@ test("Orgo create: init not yet listening is tried again within helloMs; one tha
 	const patient = setup({ timeouts: { ...TIMEOUTS, helloMs: 5_000 } }, { channel: { notListening: 2 } });
 	assert.equal((await patient.provider.create(SPEC, newRequest())).ok, true);
 	assert.equal(patient.channel.calls.filter((call) => call.op === "stdio").length, 3, "two bridges found no daemon, the third did");
+	const wordy = setup({ timeouts: { ...TIMEOUTS, helloMs: 5_000 } }, { channel: { notListening: 2, says: 1 } });
+	assert.equal((await wordy.provider.create(SPEC, newRequest())).ok, true, "a line of its own before each end is no reason to stop trying");
+	const flooding = setup({ timeouts: { ...TIMEOUTS, helloMs: 5_000 } }, { channel: { notListening: 9, says: 600 } });
+	const given = await flooding.provider.create(SPEC, newRequest());
+	assert.equal(given.ok, false);
+	assert.equal(flooding.channel.calls.filter((call) => call.op === "stdio").length, 2, "1,200 lines over two bridges: no third");
 	const never = setup({}, { channel: { startFails: "the terminal closed with 4503" } });
 	const refused = await never.provider.create(SPEC, newRequest());
 	assert.equal(refused.ok, false);

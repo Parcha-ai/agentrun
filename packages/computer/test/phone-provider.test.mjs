@@ -1027,7 +1027,7 @@ test("without phoned's jar, connect is not_found in words naming the build; a ph
 	});
 	const quiet = await silent.provider.connect((await silent.provider.create(SPEC, req())).value);
 	assert.equal(quiet.ok, false);
-	assert.deepEqual([quiet.error.code, quiet.error.vendor], ["vendor", "phone-harness"]);
+	assert.deepEqual([quiet.error.code, quiet.error.vendor, quiet.error.unaskedSent?.lines], ["vendor", "phone-harness", 1], "its words are kept, and the line it brought counts");
 	assert.match(quiet.error.message, new RegExp(`^phoned did not say hello on the phone \\(gone: .+\\); its log on the phone is ${REMOTE.replace(/\.jar$/, ".log").replaceAll(".", "\\.")}$`));
 	assert.equal(silent.fake.phone.connected.size, 0);
 });
