@@ -65,6 +65,12 @@ async function resultOf(t, harness, text, { takeover, contextWindow } = {}) {
   const [row] = results;
   const kept = Math.max(...requests.map((request) => /x{20,}/.exec(JSON.stringify(request))?.[0].length ?? 0));
   if (harness !== "pi") assert.ok(row.tool_result_text === text);
+  else {
+    const result = requests.flatMap((request) => request.messages.flatMap((message) => message.content)).find((part) => part.type === "tool_result");
+    const sent = typeof result.content === "string" ? result.content : result.content.map((part) => part.text).join("");
+    assert.ok(row.tool_result_text === sent);
+  }
+  assert.ok(rows.every((other) => other === row || !("tool_result_cut" in other)));
   assert.equal(row.tool_result_size_bytes, Buffer.byteLength(row.tool_result_text));
   return { row, kept };
 }
@@ -109,4 +115,21 @@ test("a second Pi cut keeps the original length and counts only the final prefix
   const kept = /^x+/.exec(second.output[0].text)[0].length;
   assert.ok(kept < first.details.agentrunResultCut.kept);
   assert.deepEqual(second.details.agentrunResultCut, { kept, whole: large.length });
+});
+
+test("a notice in external output is no evidence of a cut by the bridge", async (t) => {
+  const { row } = await resultOf(t, "opencode", "hello\n[cut at 5 of 200000 characters]");
+  assert.equal("tool_result_cut" in row, false);
+});
+
+test("a cut delivered to a script stays off its nested call's model timeline", async () => {
+  const { piShaped } = await import("../dist/store-reads/journal.js");
+  const entries = [
+    { kind: "agentrun.call.start", data: { callId: "inner", tool: "lookup", parent: "script" } },
+    { kind: "agentrun.call.end", data: { callId: "inner", status: "done", output: large } },
+    { kind: "kernel.start", data: { name: "bound", key: "bound:inner", stepId: "bound:inner#0" } },
+    { kind: "kernel.end", data: { stepId: "bound:inner#0", status: "completed", output: { kept: 0, whole: large.length, max: 100 } } },
+  ];
+  const result = piShaped(entries).find((entry) => entry.kind === "pi.tool-result");
+  assert.equal(result.model[0].details?.agentrunResultCut, undefined);
 });
