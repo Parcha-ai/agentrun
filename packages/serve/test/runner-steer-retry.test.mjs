@@ -79,14 +79,17 @@ for (const [name, specOf, close] of [
       const runner = startRunner({ store, createLoop, name: "runner-a", ...STEADY_LEASE, pollMs: 10, commandPollMs: 10 });
       t.after(async () => { letSlowGo(); await runner.close(); await close(); });
       await within(slowStarted, "the tool call in flight", 30_000);
-      const send = (text) => sendCommand(server, "run", { kind: "steer", body: { text } });
+      // A message for this turn alone stays withdrawn at a stop. Other untaken messages can reopen the run.
+      const send = (text) => sendCommand(server, "run", { kind: "steer", body: { text, ...(fault === "then stop" ? { reopens: false } : {}) } });
       const rows = [await send(first)];
       const run = () => server.runs.get("run");
       if (fault === "then stop") {
         await until(() => answers.length, "the failed placement");
-        await sendCommand(server, "run", { kind: "stop" });
+        const stop = await sendCommand(server, "run", { kind: "stop" });
         await until(async () => (await run()).state === "stopped", "the stop", 20_000);
         await sleep(350);
+        assert.equal((await commandRow(server, "run", stop.id)).refused, null);
+        assert.match((await commandRow(server, "run", rows[0].id)).refused, /stopped/);
         assert.equal(attempts.length, 1);
         assert.deepEqual(placed, []);
         assert.deepEqual(answers, [{ taken: true }]);
