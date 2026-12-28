@@ -3386,7 +3386,8 @@ run: nothing is written into a saved definition. `GET /capabilities` marks each 
 server's own web tools, on the providers Settings → Tools picks for them, never a catalog's. A paid search or page read
 books on the run's ledger and is held to its cap as a named grant's is, and a run that never reads the web spends
 nothing on it. Each is decided as the browser is, below, and turned off the same way, with its own name
-(`"tool_settings": {"web_search": {"permission": "deny"}}`); one the run can't be given (a provider picked `off`, or
+(`"tool_settings": {"web_search": {"permission": "deny"}}`; a template package says it in its `tool_policy`,
+`web_search: deny`); one the run can't be given (a provider picked `off`, or
 picked with no key) is left out, its run's launch keeping why. An agent that grants a Monid endpoint doing one's
 work (a Monid search or research endpoint, or a page read) keeps that endpoint, and its run gets no default built-in
 tool for it (the launch says which grant does its work); naming `web_search` or `web_fetch` still runs the built-in

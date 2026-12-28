@@ -8295,6 +8295,9 @@ export type GetTemplateResponse = {
         models: Array<string> | Record<string, number>;
         only_listed?: true;
       };
+      web_fetch?: "deny";
+      web_search?: "deny";
+      browser?: "deny";
     } | null;
     computer: Array<"shell" | "none"> | null;
     needs: Array<string> | null;
@@ -8422,6 +8425,9 @@ export type ImportTemplateResponse = {
         models: Array<string> | Record<string, number>;
         only_listed?: true;
       };
+      web_fetch?: "deny";
+      web_search?: "deny";
+      browser?: "deny";
     } | null;
     computer: Array<"shell" | "none"> | null;
     needs: Array<string> | null;
@@ -8542,6 +8548,9 @@ export type ListTemplatesResponse = {
         models: Array<string> | Record<string, number>;
         only_listed?: true;
       };
+      web_fetch?: "deny";
+      web_search?: "deny";
+      browser?: "deny";
     } | null;
     computer: Array<"shell" | "none"> | null;
     needs: Array<string> | null;

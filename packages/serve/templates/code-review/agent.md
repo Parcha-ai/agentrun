@@ -41,7 +41,8 @@ checkout: pull_request
 tools: [read, bash]
 # bash is read-only (bash-read-only.ts): the gate refuses a command that could write, run code or read outside the run's
 # folder.
-tool_policy: { bash: read-only }
+# No web and no browser, which every agent gets by default: all it reads is the pull request and its repository.
+tool_policy: { bash: read-only, web_fetch: deny, web_search: deny, browser: deny }
 mcp:
   - source: github
     toolkit: github
