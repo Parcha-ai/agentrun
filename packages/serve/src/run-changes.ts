@@ -137,7 +137,7 @@ export async function servedRunChanges(deps: ServedTimelineDeps, store: Store, r
   if ((await runCutValues(deps, store, runId)) === "unreadable") throw new ApiError("forbidden", WITHHELD_SIGN_IN);
   // Before the rows: a run that ends meanwhile is said to go on, and is read once more.
   const run = await store.runs.get(runId);
-  const rows = await servedTimelineRows(deps, store, runId, context, true);
+  const rows = await servedTimelineRows(deps, store, runId, context, "inputs");
   if ((await runCutValues(deps, store, runId)) === "unreadable") throw new ApiError("forbidden", WITHHELD_SIGN_IN);
   return { run_id: runId, ...(await changesIn(rows)), final: run ? FINAL_STATES.includes(run.state) : false };
 }

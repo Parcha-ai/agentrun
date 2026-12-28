@@ -2,7 +2,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CHANGED_FILES_MAX, changesIn, STEP_PATCH_CHARS } from "../dist/run-changes.js";
+import { timelineOf } from "../dist/timeline/timeline.js";
 import { agent, follow, serve } from "./support.mjs";
+import { assistant, call as called, result as answered, user } from "./timeline-lib-support.mjs";
 
 const FAUX = new URL("./fixtures/faux-template-eval.mjs", import.meta.url).pathname;
 const HELD = ["not", "a", "real", "key", "changes", "3f7b1c9e52d0"].join("-");
@@ -84,6 +86,15 @@ test("past a bound the numbers stay and the patch goes, and files past the most 
   assert.deepEqual([all.files.length, all.more], [CHANGED_FILES_MAX, 2]);
   const late = await changesIn(call("edit", { path: "a", oldText: "1", newText: "2" }), 0);
   assert.deepEqual([late.files[0].steps[0].whole, late.files[0].steps[0].added], [true, null], "no time left to compare");
+});
+
+test("a read of the calls' arguments alone never cuts nor carries their output", () => {
+  const cut = [];
+  const rows = timelineOf([user("Run it."), assistant([called("c1", "write", { path: "a", content: "x" })]), answered("c1", "write", "the long output")],
+    { settled: true, calls: { result: 1_000, noOutput: true, redact: (text) => (cut.push(text), text) } });
+  assert.deepEqual(rows.find((row) => row.kind === "tool_use").tool_input, { path: "a", content: "x" });
+  assert.equal("tool_result_text" in rows.find((row) => row.kind === "tool_result"), false);
+  assert.deepEqual(cut, []);
 });
 
 test("served: a run's write and edit, a held value in it never shown, final once it is over, 404 for no run", { timeout: 180_000 }, async (t) => {
