@@ -405,7 +405,7 @@ export async function refuseRunToolDeniesWhileEarlierRunner(runners: Pick<Runner
 
 /** The first release whose runner reads a start's `on_model_key_spent: "wait"`: one before it fails the run on the
  *  refusal. By LOWER_CAP_FLOOR's rule. */
-export const RUN_KEY_WAIT_FLOOR = "0.1.0-beta.1400";
+export const RUN_KEY_WAIT_FLOOR = "0.1.0-beta.1443";
 
 /** Refuses a start that asks to wait on a spent key while a runner that would fail it instead is there, by
  *  refuseRunToolDeniesWhileEarlierRunner's rule. 503 `unavailable`, retryable: nothing is written. */
