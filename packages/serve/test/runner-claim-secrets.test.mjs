@@ -67,6 +67,19 @@ test("a run on a model login its host supplies is laid no model key, the server'
   assert.equal((await router({})).OPENROUTER_API_KEY, ENV_DUMMY, "positive control");
 });
 
+test("a Codex run on a ChatGPT login its host supplies is laid no model key, and its tools' keys all the same", async (t) => {
+  const store = await storeWith(t, { OPENAI_API_KEY: STORE_DUMMY, PARALLEL_API_KEY: PARALLEL_DUMMY });
+  const onLogin = { model: { provider: "chatgpt", modelId: "gpt-6.1-sol" }, modelAccess: { ...HOST_LOGIN.modelAccess, provider: "chatgpt" } };
+  const onKey = { model: { provider: "openai", modelId: "gpt-6.1-sol" } };
+  for (const env of [{}, { OPENAI_API_KEY: ENV_DUMMY }]) {
+    const laid = (launch) => claimSecrets({ store, sealKey: KEY, env }, { kind: "agentic", body: { harness: "codex", model: `${launch.model.provider}/${launch.model.modelId}`, tools: ["web_search"] } }, { ...WEB_ON_PARALLEL, ...launch });
+    const got = await laid(onLogin);
+    assert.deepEqual(MODEL_KEY_NAMES.filter((one) => got[one] !== undefined), []);
+    assert.equal(got.PARALLEL_API_KEY, PARALLEL_DUMMY);
+    assert.equal((await laid(onKey)).OPENAI_API_KEY, env.OPENAI_API_KEY ?? STORE_DUMMY, "positive control: a run on the server's key is laid it");
+  }
+});
+
 test("the runner of a run on its host's model login answers its process no tier's model key, whatever it asks", async (t) => {
   const store = await storeWith(t, { ANTHROPIC_API_KEY: STORE_DUMMY });
   const revision = { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: "anthropic/claude-sonnet-5-5", tools: ["subagent"], modelTiers: { fast: "anthropic/claude-haiku-5-5" } } };

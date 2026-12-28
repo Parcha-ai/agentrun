@@ -110,6 +110,9 @@ export interface RunLaunch {
   /** The run left its host's model login for a model key (model-access-move.ts): the message that moved it, the turn it
    *  came after (a `completed_turn`) and when. Written with that message, in `model_access`'s place, and kept for good. */
   readonly modelAccessMoved?: ModelAccessMoved;
+  /** On a run started on a ChatGPT login its host supplies, once it moved to a model key: every move between the two, and
+   *  what a move back needs. Beside `modelAccess` while it is on the login, `modelAccessMoved` while on a key. */
+  readonly modelAccessMoves?: ModelAccessMoves;
   /** Whether the run's harness may start sub-agents, and how many (RunCreate `subagents`, subagents-setting.ts): each field
    *  it gives over its revision's and the server's default, resolved at each claim. Absent: the revision's, else the
    *  server's. */
@@ -381,6 +384,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.github ? { github: launch.github } : {}),
     ...(launch.modelAccess ? { model_access: modelAccessBody(launch.modelAccess) } : {}),
     ...(launch.modelAccessMoved ? { model_access_moved: modelAccessMovedBody(launch.modelAccessMoved) } : {}),
+    ...(launch.modelAccessMoves ? { model_access_moves: modelAccessMovesBody(launch.modelAccessMoves) } : {}),
     ...(launch.subagents ? { subagents: launch.subagents } : {}),
     ...(launch.subagentsDefault ? { subagentsDefault: launch.subagentsDefault } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
@@ -495,6 +499,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   // none, the run would go on a key in its host's login's place.
   const modelAccess = keptModelAccessOf(stored.model_access);
   if (stored.model_access !== undefined && !modelAccess) return undefined;
+  const modelAccessMoves = readModelAccessMoves(stored.model_access_moves);
+  if (stored.model_access_moves !== undefined && !modelAccessMoves) return undefined;
   return {
     input: stored.input,
     ...(turnRates && { turnRates }),
@@ -520,6 +526,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.github === "operator" ? { github: "operator" as const } : {}),
     ...(modelAccess ? { modelAccess } : {}),
     ...(readModelAccessMoved(stored.model_access_moved) ? { modelAccessMoved: readModelAccessMoved(stored.model_access_moved)! } : {}),
+    ...(modelAccessMoves ? { modelAccessMoves } : {}),
     ...(subagentsSettingOf(stored.subagents) ? { subagents: subagentsSettingOf(stored.subagents)! } : {}),
     ...(subagentsSettingOf(stored.subagentsDefault) ? { subagentsDefault: subagentsSettingOf(stored.subagentsDefault)! } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
@@ -567,6 +574,37 @@ export interface ModelAccessMoved {
 export const modelAccessMovedBody = (moved: ModelAccessMoved): Json => ({ message_id: moved.messageId, after_turn: moved.afterTurn, at: moved.at });
 const readModelAccessMoved = (value: unknown): ModelAccessMoved | undefined =>
   isObject(value) && typeof value.message_id === "string" && typeof value.after_turn === "string" && typeof value.at === "number" ? { messageId: value.message_id, afterTurn: value.after_turn, at: value.at } : undefined;
+
+/** A run's moves between a ChatGPT login its host supplies and a model key, as its launch keeps them. */
+export interface ModelAccessMoves {
+  /** The login it last left: a move back is to this connection, at this generation or a later one. */
+  readonly login: ModelAccess;
+  /** Its model on the login, and on the key it last moved to: what each payer's turns were asked of. */
+  readonly loginModel: { readonly provider: string; readonly modelId: string };
+  readonly keyModel: { readonly provider: string; readonly modelId: string };
+  /** Each move, oldest first. */
+  readonly moves: readonly (ModelAccessMoved & { readonly to: "model_key" | "host_login" })[];
+}
+/** `kept` as a launch body keeps it. */
+export const modelAccessMovesBody = (kept: ModelAccessMoves): Json => ({
+  login: modelAccessBody(kept.login), login_model: { ...kept.loginModel }, key_model: { ...kept.keyModel }, moves: kept.moves.map((one) => ({ to: one.to, ...modelAccessMovedBody(one) })),
+});
+/** The moves a launch body keeps (modelAccessMovesBody), or undefined where it is not them. */
+export function readModelAccessMoves(value: unknown): ModelAccessMoves | undefined {
+  if (!isObject(value) || !Array.isArray(value.moves)) return undefined;
+  const modelAt = (model: unknown) => (isObject(model) && typeof model.provider === "string" && typeof model.modelId === "string" ? { provider: model.provider, modelId: model.modelId } : undefined);
+  const [login, loginModel, keyModel] = [keptModelAccessOf(value.login), modelAt(value.login_model), modelAt(value.key_model)];
+  const moves = value.moves.flatMap((one) => {
+    const moved = readModelAccessMoved(one);
+    const to = (one as { to?: unknown } | null)?.to;
+    return moved && (to === "model_key" || to === "host_login") ? [{ ...moved, to: to as "model_key" | "host_login" }] : [];
+  });
+  return login && loginModel && keyModel && moves.length === value.moves.length ? { login, loginModel, keyModel, moves } : undefined;
+}
+/** The provider of the login a launch body's run was started on, whichever payer it is on now: what a claim of it must
+ *  know. A run on a ChatGPT login that moved to a key keeps it; one on a Claude login is on a key like any other. */
+export const loginProviderOf = (body: unknown): ModelAccess["provider"] | undefined =>
+  isObject(body) ? (keptModelAccessOf(body.model_access) ?? readModelAccessMoves(body.model_access_moves)?.login)?.provider : undefined;
 
 /** A launch's tool quotas as it keeps them (launchBody), else undefined (none kept), or null for ones that can't be read
  *  (a corrupt row, another version's): read as none, the run would call its tools unheld. Checked for shape alone: their

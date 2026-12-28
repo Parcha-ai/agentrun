@@ -829,6 +829,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     id: row.id,
     agentId: row.agent,
     harness,
+    ...(launch?.modelAccess || launch?.modelAccessMoves ? { modelLogin: (launch.modelAccess ?? launch.modelAccessMoves!.login).provider } : {}),
     ...(row.importedFrom ? { imported: { source: row.importedFrom.source, session: row.importedFrom.session } } : {}),
     kind: row.kind,
     ...(outcome ? { outcome } : {}),

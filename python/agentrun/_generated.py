@@ -1400,6 +1400,7 @@ __all__ = [
     "RunListWorkingItemSpendToolsLinesItem",
     "RunModelPayer",
     "RunModelPayerMoved",
+    "RunModelPayerMovesItem",
     "RunNative",
     "RunNativeSelector",
     "RunNativeUsage",
@@ -8585,9 +8586,17 @@ class _RunModelPayerRequired(TypedDict):
 
 class RunModelPayer(_RunModelPayerRequired, total=False):
     moved: RunModelPayerMoved
+    moves: list[RunModelPayerMovesItem]
 
 
 class RunModelPayerMoved(TypedDict):
+    after_turn: str
+    message_id: str
+    at: str
+
+
+class RunModelPayerMovesItem(TypedDict):
+    to: Literal["model_key", "host_login"]
     after_turn: str
     message_id: str
     at: str
@@ -10846,7 +10855,7 @@ class RunCreateInlineSubagents(TypedDict, total=False):
 
 class RunCreateInlineModelAccess(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude"]
+    provider: Literal["claude", "chatgpt"]
     connection_id: str
     generation: int
 
@@ -11371,7 +11380,7 @@ class MessageCreateModelAccess1(TypedDict):
 
 class MessageCreateModelAccess2(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude"]
+    provider: Literal["claude", "chatgpt"]
     connection_id: str
     generation: int
 
@@ -11422,7 +11431,7 @@ class QuestionAnswerCreateModelAccess1(TypedDict):
 
 class QuestionAnswerCreateModelAccess2(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude"]
+    provider: Literal["claude", "chatgpt"]
     connection_id: str
     generation: int
 
@@ -11625,7 +11634,7 @@ class RunCreateSubagents(TypedDict, total=False):
 
 class RunCreateModelAccess(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude"]
+    provider: Literal["claude", "chatgpt"]
     connection_id: str
     generation: int
 
@@ -12398,6 +12407,7 @@ class Features(_FeaturesRequired, total=False):
     model_login: bool
     model_login_move: bool
     model_login_generation: bool
+    model_login_providers: list[Literal["claude", "chatgpt"]]
     model_login_store: bool
     operator_system: bool
     egress_open: bool

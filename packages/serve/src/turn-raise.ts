@@ -2,6 +2,7 @@ import { invalid } from "./errors.js";
 import { ceilingIssues, limitsAfterRaisesOf, limitsBody, raisedLimits, type KnownProviders, type RunLimits } from "./run-limits.js";
 import type { RunMoment, State, Status } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
+import { refuseLoginTurnWhileEarlierRunner } from "./runner/presence.js";
 import type { MutationKey, MutationResult } from "./store/mutation-receipt.js";
 import { CommandRaced, RunFinal, TurnConflict, type Store } from "./store/store.js";
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
@@ -53,6 +54,7 @@ export async function raiseTurn(store: Store, runId: string, body: Json, key: Mu
   if (errors.length) throw invalid(errors);
   const ceilingUsd = typeof body.ceiling_usd === "number" ? body.ceiling_usd : undefined;
   checkTurnAmount(ceilingUsd, "ceiling_usd", maximum);
+  await refuseLoginTurnWhileEarlierRunner(store.runners, moment.modelLogin);
   const view = moment.paused ? { status: "queued", state: "working" } : await status(runId);
   try {
     const result = await sendCommand(store, runId, { kind: "raise", body: { capUsd, ...(limits && { limits: limitsBody(limits) }), ceilingUsd } }, {

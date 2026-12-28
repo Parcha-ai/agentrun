@@ -467,8 +467,8 @@ function upstreamOf(model: string | null, launch: Pick<RunLaunch, "model"> | und
 /** The provider a request on `model` went to where a plan paid for it: as upstreamOf, over the model the run's login ran.
  *  A run that moved to a model key (model-access-move.ts) has the key's route in its launch, so the login's is read back:
  *  the lines of the login's turns, and the ids a host settles them by, stay as they were. */
-const planUpstreamOf = (model: string | null, launch: Pick<RunLaunch, "model" | "modelAccessMoved"> | undefined): string | null =>
-  upstreamOf(model, launch?.modelAccessMoved ? { model: hostLoginModel(launch.model, MODEL_PROVIDER) } : launch);
+const planUpstreamOf = (model: string | null, launch: Pick<RunLaunch, "model" | "modelAccessMoved" | "modelAccessMoves"> | undefined): string | null =>
+  upstreamOf(model, launch?.modelAccessMoves ? { model: launch.modelAccessMoves.loginModel } : launch?.modelAccessMoved ? { model: hostLoginModel(launch.model, MODEL_PROVIDER) } : launch);
 
 /** Whose money a run's own model request on `model` drew (model-charger.ts modelChargedBy): the deployment its gateway
  *  said served it (`servedHost`, kept on its booking), else the provider this server sent it to (`upstream`, on a direct
@@ -486,7 +486,7 @@ function chargedByOf(model: string | null, upstream: string | null, servedHost: 
  *  provider (`browser_time`); and their join, `total`. A meter with nothing booked has no line. `launch` names the
  *  run's own model's provider; `receipts`, a workflow's decisions by id, the model and provider each was answered on
  *  (its booking names the decision alone), which this server called itself. */
-export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features" | "modelAccessMoved">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number; readonly bookedOnly?: boolean } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly uncheckedReceipts?: boolean; readonly pendingRedirects?: ReceiptReports["pendingRedirects"]; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; unknowns?: Map<RunUsageLine, string[]>; overlap?: OperatorOverlap; absorbedTurns?: Set<string>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
+export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features" | "modelAccessMoved" | "modelAccessMoves">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number; readonly bookedOnly?: boolean } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly uncheckedReceipts?: boolean; readonly pendingRedirects?: ReceiptReports["pendingRedirects"]; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; unknowns?: Map<RunUsageLine, string[]>; overlap?: OperatorOverlap; absorbedTurns?: Set<string>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
   // A recovered zero amendment on a keyed cut releases its hold. Count
   // neither a charge nor an extra tool invocation for that unused turn.
   entries = entries.map(e => {
@@ -583,6 +583,8 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     if (host !== undefined) servedHosts.set(turnOf(e), host);
   }
   const absorbed = absorbedProviders(process.env);
+  // What a key paid for went on the key's route, which a run back on its host's login has no longer in its launch.
+  const onKey = launch?.modelAccessMoves ? { model: launch.modelAccessMoves.keyModel } : launch;
   const modelGroup = (e: EntryLike, name: string | null, provider: string | null): Group => {
     const group = { meter: "tokens" as const, name, provider };
     if (planByTurn.get(turnOf(e)) ?? billedToPlan(e.data)) {
@@ -591,7 +593,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     // A request admitted against a provider this server absorbs is the server's to pay whatever deployment served it: its
     // line keeps that provider, as the run's cap does.
     const admitted = named((e.data as { charged_by?: unknown } | undefined)?.charged_by);
-    const chargedBy = e.kind === RUNNER_RECORDS.request && (admitted && absorbed.has(admitted) ? { provider: admitted, fallback: false } : chargedByOf(name, provider, servedHosts.get(turnOf(e)), launch));
+    const chargedBy = e.kind === RUNNER_RECORDS.request && (admitted && absorbed.has(admitted) ? { provider: admitted, fallback: false } : chargedByOf(name, provider, servedHosts.get(turnOf(e)), onKey));
     return { ...group, ...(chargedBy ? { chargedBy } : {}), at: at(e) };
   };
   for (const e of entries) {
@@ -620,7 +622,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       if (input !== undefined && output !== undefined) decisionTokens.set(turnOf(e), { input, output });
     } else {
       const model = named(d.model);
-      const upstream = upstreamOf(model, launch);
+      const upstream = upstreamOf(model, onKey);
       groups.set(turnOf(e), modelGroup(e, model, upstream));
     }
     // Attribute the journal copy before grouping. Two claims can have the same attempt

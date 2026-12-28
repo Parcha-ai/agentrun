@@ -1073,6 +1073,12 @@ export type Run = {
       message_id: string;
       at: string;
     };
+    moves?: Array<{
+      to: "model_key" | "host_login";
+      after_turn: string;
+      message_id: string;
+      at: string;
+    }>;
   };
   plan_limit?: {
     limit?: string;
@@ -1465,7 +1471,7 @@ export type RunCreateInline = {
   egress?: "open";
   model_access?: {
     kind: "host_login";
-    provider: "claude";
+    provider: "claude" | "chatgpt";
     connection_id: string;
     generation: number;
   };
@@ -1548,7 +1554,7 @@ export type MessageCreate = {
     kind: "model_key";
   } | {
     kind: "host_login";
-    provider: "claude";
+    provider: "claude" | "chatgpt";
     connection_id: string;
     generation: number;
   };
@@ -1584,7 +1590,7 @@ export type QuestionAnswerCreate = {
     kind: "model_key";
   } | {
     kind: "host_login";
-    provider: "claude";
+    provider: "claude" | "chatgpt";
     connection_id: string;
     generation: number;
   };
@@ -1649,7 +1655,7 @@ export type RunCreate = {
   egress?: "open";
   model_access?: {
     kind: "host_login";
-    provider: "claude";
+    provider: "claude" | "chatgpt";
     connection_id: string;
     generation: number;
   };
@@ -2197,6 +2203,7 @@ export type Features = {
   model_login?: boolean;
   model_login_move?: boolean;
   model_login_generation?: boolean;
+  model_login_providers?: Array<"claude" | "chatgpt">;
   model_login_store?: boolean;
   operator_system?: boolean;
   egress_open?: boolean;

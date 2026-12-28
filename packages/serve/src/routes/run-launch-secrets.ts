@@ -148,7 +148,8 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
    *  written. A value the run held that the message replaces is kept sealed as `retired`, only to be cut, until the turn's
    *  end erases the seal; where what the run holds does not open here, or past RETIRED_MAX values replaced, the seal says
    *  so (`lost`), and the run is withheld until its end, which counts nothing (handed-values.ts launchValuesOf). `moved`:
-   *  where its model requests go once this message moved the run to a model key (model-access-move.ts), over its launch's. */
+   *  where its model requests go once this message moved the run to a model key, or back to its host's login
+   *  (model-access-move.ts), over its launch's. */
   async function messageSeal(run: { id: string; kind: string }, handed: Handed, moved?: ModelKeyTarget): Promise<LaunchSealed | undefined> {
     const launch = readLaunchBody((await store.runs.launch(run.id)).body);
     // A held run its model kept from running takes no message (runs-over-store.ts message refuses it in its create's
@@ -174,13 +175,14 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
     // spent-key end erased the last one.
     const waits = launch?.onModelKeySpent === "wait";
     const ownKeyOnly = handed.model === undefined && (launch?.learning?.settings !== undefined || waits);
-    if (handed.mcp === undefined && handed.model === undefined && handed.keys === undefined && handed.onepassword === undefined && !needsKey && !ownKeyOnly && !owed.length) return undefined;
+    if (handed.mcp === undefined && handed.model === undefined && handed.keys === undefined && handed.onepassword === undefined && !needsKey && !ownKeyOnly && !owed.length && !moved?.hostLogin) return undefined;
     const origin = runModelOrigin(getEnv());
     return (current) => {
       const opened = openRunLaunch(sealKey, run.id, current);
       const held = opened ?? {};
       const mcp = handed.mcp ?? held.mcp;
-      const model = handed.model !== undefined && origin ? { key: handed.model, origin } : held.model;
+      // A run moved back to its host's login holds no model key: one it still held is only cut from here on (`retired`).
+      const model = handed.model !== undefined && origin ? { key: handed.model, origin } : moved?.hostLogin ? undefined : held.model;
       const keys = handed.keys ?? held.keys;
       // A message that hands no token keeps the run's; one that hands one replaces it from the run's next claim on, an
       // empty one with none.
