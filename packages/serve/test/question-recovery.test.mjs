@@ -23,7 +23,7 @@ for (const harness of Object.keys(PROGRAMS)) {
     const model = harness === "claude-agent" ? "claude-sonnet-5-5" : "gpt-5.4-mini";
     withEnv(t, {
       AGENTRUN_SERVE_HARNESSES: Object.keys(PROGRAMS).join(), AGENT_MODEL_BASE_URL: gateway.url,
-      AGENT_MODEL: model, AGENT_MODEL_PRICE: "1,2", AGENT_MODEL_API_KEY: "not-a-secret-gateway",
+      AGENT_MODEL: model, AGENT_MODEL_PRICE: "1,2", AGENT_MODEL_API_KEY: "fake-test-key",
       ...(harness === "opencode" ? PROGRAMS.opencode.env(gateway.url) : {}),
     }, ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL_STRONG", "AGENT_MODEL_FAST"]);
     const settings = { faux: undefined, runnerTiming: { leaseMs: 6000, stopMarginMs: 2000, renewEveryMs: 1000, cleanupMs: 1000, releaseMarginMs: 500 } };
