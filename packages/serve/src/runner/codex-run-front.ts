@@ -1016,13 +1016,15 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
   // The message's receipt, written in its own commit: what it said and who sent it, under the client's id.
   const slot = { scope: messageScope(runId), key: `attach.${id}`, fingerprint: `v1:${digest(JSON.stringify([caller ?? null, text])).toString("hex")}`, lifetimeMs: ATTACH_RECEIPT_DAYS * IDEMPOTENCY_TTL_S * 1000 };
   /** The first sending's answer, or a refusal of another message or person under its id. */
-  const answered = (first: { fingerprint: string; answer: { body: unknown } }): void => {
+  const answered = (first: { fingerprint: string; answer: { body: unknown } }): undefined => {
     if (first.fingerprint !== slot.fingerprint) throw new Error(ANOTHER);
     if ((first.answer.body as { messageId: string }).messageId !== id) throw new Error(DECLINED);
   };
-  // A second sending of a message already written writes nothing. Any other goes through every check below.
+  /** Whether a second sending wrote this same message of this person's: its first sending, come late, writes nothing. */
+  const overtaken = (saved: { fingerprint: string; answer: { body: unknown } }): boolean => (saved.answer.body as { again?: boolean }).again === true && saved.fingerprint === slot.fingerprint;
+  // A message already written by or for this sending writes nothing. Any other goes through every check below.
   const first = await store.mutationReceipt(slot);
-  if (first && again) return answered(first);
+  if (first && (again || overtaken(first))) return answered(first);
   // A console message's guards (message-guards.ts): its harness offered, in its agent's delete turn, cut of what the run
   // holds read there. A client's turn hands no secret of its own (a message's mcp_auth, model_key or keys), so none is cut.
   const guards = runnerMessageGuards(store, sealKey, refuseHarness);
@@ -1056,10 +1058,10 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
     if (hostSent !== undefined && !furtherCut(written, hostSent)) enveloped(messageRefusal(UNCHECKED_TEXT));
     // `anyMode`: the client names no mode. `steerOnly`, a second sending's: its write never opens a run that has ended. A
     // first sending under an id that has a receipt is written as any is, with none of its own.
-    const write = (keyed: boolean) => message(store, now, written, { requestId: id, env, anyMode: true, steerOnly: again, ...(keyed ? { receipt: (_mode, messageId) => ({ ...slot, answer: { status: 202, body: { messageId } } }) } : {}) });
+    const write = (keyed: boolean) => message(store, now, written, { requestId: id, env, anyMode: true, steerOnly: again, ...(keyed ? { receipt: (_mode, messageId) => ({ ...slot, answer: { status: 202, body: { messageId, ...(again ? { again } : {}) } } }) } : {}) });
     // Two first sendings under one id at once are two messages: the one the receipt refuses is written with none.
     return write(!first).catch((error: unknown) => {
-      if (!again && error instanceof AlreadyCommitted) return write(false);
+      if (!again && error instanceof AlreadyCommitted) return overtaken(error.result) ? answered(error.result) : write(false);
       throw error;
     });
   }).catch(async (error: unknown) => {

@@ -27,6 +27,7 @@ import { ATTACH_ASKED_MAX, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED
 import { ChannelBroken, ChannelClosed, ChannelRefused } from "../dist/runner/run-channel.js";
 import { CLAUDE_FRAME_MAX, claudeClient, claudeFrameIn, claudeFrameOut, HISTORY_WITHHELD, withheldMessage } from "../dist/runner/claude-run-screen.js";
 import { journalEntries } from "../dist/runner/journal-reader.js";
+import { LEARNING_JUDGE_KEY } from "../dist/learning-judge.js";
 import { heldRedactor, runProcessRedactor, secretRedactor } from "../dist/runner/redact.js";
 import { cutAhead, runCuts } from "../dist/runner/run-cut-pool.js";
 import { runFolder } from "../dist/workspace/index.js";
@@ -549,6 +550,51 @@ test("a message sent as the connection closes is sent once more after it is back
   const other = randomUUID();
   await Promise.all([submit("one", other), submit("two", other)]);
   assert.deepEqual((await written()).slice(1).sort((a, b) => a[1].localeCompare(b[1])), [[other, "one"], [other, "two"]]);
+});
+
+test("a message sent as the connection closes is sent once more after it is back (5)", async (t) => {
+  // The first, with no mark, is held in its message check while the second is written.
+  let checking = false;
+  let read = 0;
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const { dial, written } = await terminals(t, { wrap: (store) => {
+    const counted = stepped(store, "mutationReceipt", (receipt) => (slot) => ((read += 1), receipt(slot)));
+    const settings = stepped(store.settings, "get", (get) => async (key) => {
+      if (key === LEARNING_JUDGE_KEY && !checking) ((checking = true), await held);
+      return get(key);
+    });
+    return new Proxy(counted, { get: (target, key) => (key === "settings" ? settings : target[key]) });
+  } });
+  const [one, two] = [await dial("token:t1/user:alice"), await dial("token:t1/user:alice")];
+  const id = randomUUID();
+  const first = one.say(id, "slow");
+  await until(() => checking, "the first in its check");
+  assert.equal(read, 1, "it has read that nothing was written");
+  assert.equal((await two.say(id, "slow", true)).error, undefined);
+  assert.deepEqual(await written(), [[id, "slow"]]);
+  release();
+  assert.equal((await first).error, undefined);
+  assert.deepEqual(await written(), [[id, "slow"]]);
+});
+
+test("a message sent as the connection closes is sent once more after it is back (6)", async (t) => {
+  // The first, with no mark, reads the receipt only once the second has written it.
+  let reading = false;
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const { dial, written } = await terminals(t, { wrap: (store) => stepped(store, "mutationReceipt", (receipt) => async (slot) => {
+    if (!reading) ((reading = true), await held);
+    return receipt(slot);
+  }) });
+  const [one, two] = [await dial(), await dial()];
+  const id = randomUUID();
+  const first = one.say(id, "late");
+  await until(() => reading, "the first about to read");
+  assert.equal((await two.say(id, "late", true)).error, undefined);
+  release();
+  assert.equal((await first).error, undefined);
+  assert.deepEqual(await written(), [[id, "late"]]);
 });
 
 // The whole path on the pinned Claude Code CLI (the Agent SDK's, a dev dependency here), against a fake Anthropic
