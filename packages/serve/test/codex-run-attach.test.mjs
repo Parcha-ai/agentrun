@@ -1295,6 +1295,25 @@ async function heldBetweenTurns(t, server) {
   return { id, tui };
 }
 
+test("a joined terminal sees the message limit before the refusal and can send a shorter message once", { timeout: 240_000 }, async (t) => {
+  const server = await codexServe(t, { childRuns: {} });
+  const { tui } = await heldBetweenTurns(t, server);
+  const send = (text) => tui.ask("turn/start", { threadId: "any", input: [{ type: "text", text }] });
+  const before = tui.got.length;
+  const refused = await send("some words ".repeat(2_000));
+  assert.ok(refused.error, JSON.stringify(refused).slice(0, 300));
+  assert.match(refused.error.message, /a message is at most 20000 characters/);
+  assert.equal(server.gw.seen.length, 1, "only the initial turn reached the model");
+  assert.deepEqual(tui.got.slice(before).map((m) => m.method ?? m.id), ["warning", refused.id]);
+  assert.equal(tui.got[before].params.message, refused.error.message);
+  assert.ok((await send("shorter message")).result?.turn?.id);
+  await until(() => completed(tui) >= 2, "the shorter turn ends", 60_000);
+  assert.equal(server.gw.seen.length, 2);
+  assert.equal(askedWith(server.gw, "shorter message"), 1);
+  assert.equal(completed(tui), 2);
+  assert.equal(tui.got.slice(before).filter((m) => m.method === "warning").length, 1);
+});
+
 test("a steer (expect_mode steer) to a run held live between turns for its attached TUI is taken as the run's next turn in the same run, and the TUI hears it", { timeout: 240_000 }, async (t) => {
   const server = await codexServe(t);
   const { api, gw } = server;
