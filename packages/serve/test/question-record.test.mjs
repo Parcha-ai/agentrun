@@ -177,3 +177,96 @@ test("14. the list cuts held words before shortening and withholds the first que
   });
   assert.equal(attempt.status, 412);
 });
+
+test("the row of a question with choices says the question, without its choices or header", () => {
+  const rich = {
+    question: "Where?",
+    header: "Destination",
+    multiSelect: false,
+    options: [
+      { label: "Move", description: "Relocate files", preview: "mv a b" },
+      { label: "Stay", description: "Leave in place", preview: "noop" },
+    ],
+  };
+  const three = [
+    rich,
+    { question: "When?", header: "Timing", multiSelect: true, options: [{ label: "Now", description: "Right away" }, { label: "Later" }] },
+    { question: "Why?", header: "Reason", multiSelect: false, options: [{ label: "Cleanup" }, { label: "Release" }] },
+  ];
+
+  // Single question: running and after tool_result (through withAsks).
+  const singleRunning = timelineOf([{
+    id: 1, conversationId: 1, kind: "pi.assistant",
+    model: [{ role: "assistant", stopReason: "tool_use", content: [{ type: "toolCall", id: "c1", name: "ask_person", arguments: { questions: [rich] } }] }],
+  }], { calls: { result: 120000 } }).find(r => r.kind === "tool_use");
+  assert.equal(singleRunning.summary, "Asked you: Where?");
+
+  const singleRows = replay({ questions: [rich] });
+  const singleUse = singleRows.find(r => r.kind === "tool_use");
+  const singleResult = singleRows.find(r => r.kind === "tool_result");
+  const singleWaiting = singleRows.find(r => r.kind === "waiting");
+  assert.equal(singleUse.summary, "Asked you: Where?");
+  assert.equal(singleResult.summary, "Asked you: Where?: ok");
+  for (const forbidden of ["Destination", "Move", "Stay", "Relocate", "Leave", "mv a b", "noop"]) {
+    assert.ok(!singleUse.summary.includes(forbidden), `single summary leaked ${forbidden}`);
+  }
+  assert.equal(singleWaiting.summary, "Waiting for you: Where? [Move, Stay]");
+
+  // Three questions: running and after tool_result (through withAsks).
+  const multiRunning = timelineOf([{
+    id: 1, conversationId: 1, kind: "pi.assistant",
+    model: [{ role: "assistant", stopReason: "tool_use", content: [{ type: "toolCall", id: "c3", name: "ask_person", arguments: { questions: three } }] }],
+  }], { calls: { result: 120000 } }).find(r => r.kind === "tool_use");
+  assert.equal(multiRunning.summary, "Asked you: 1. Where? 2. When? 3. Why?");
+
+  const multiRows = replay({ questions: three });
+  const multiUse = multiRows.find(r => r.kind === "tool_use");
+  const multiResult = multiRows.find(r => r.kind === "tool_result");
+  const multiWaiting = multiRows.find(r => r.kind === "waiting");
+  assert.equal(multiUse.summary, "Asked you: 1. Where? 2. When? 3. Why?");
+  assert.equal(multiResult.summary, "Asked you: 1. Where? 2. When? 3. Why?: ok");
+  for (const forbidden of ["Destination", "Timing", "Reason", "Move", "Stay", "Now", "Later", "Cleanup", "Release", "Relocate", "Right away", "mv a b"]) {
+    assert.ok(!multiUse.summary.includes(forbidden), `multi summary leaked ${forbidden}`);
+  }
+  assert.equal(multiWaiting.summary, "Waiting for you: 1. Where? [Move, Stay]\n\n2. When? [Now, Later]\n\n3. Why? [Cleanup, Release]");
+
+  // Plain question and empty questions list stay unchanged.
+  assert.equal(replay(plain).find(r => r.kind === "tool_use").summary, "Asked you: Why?");
+  const emptyRows = replay({ questions: [] });
+  assert.equal(emptyRows.find(r => r.kind === "tool_use").summary, "Asked you: ");
+  assert.equal(emptyRows.find(r => r.kind === "waiting").summary, "Waiting for you: the agent asked you a question");
+});
+
+test("the question row redacts held words before clipping its summary length", async t => {
+  const held = "held-question-123456789";
+  withEnv(t, { FAUX_HELD_API_KEY: held }, ["FAUX_HELD_API_KEY"]);
+  const { api } = await serve(t, { faux: new URL("./fixtures/faux-question-choices.mjs", import.meta.url).pathname });
+  assert.equal((await api("POST", "/agents", { definition: { id: "forms", name: "Forms", instructions: "Ask.", tools: ["ask_person"] } })).status, 201);
+  // "Asked you: " (11) + 484 "a"s = 495, so the held value starts at 495 and crosses the 500-character summary cap.
+  const prefix = "a".repeat(484);
+  const questions = [{ ...one, question: prefix + "HELD_VALUE?" }];
+  const id = (await api("POST", "/agents/forms/runs", { input: { content: JSON.stringify([{ questions }]) } })).body.run_id;
+  await follow(api, id, ["input_required"]);
+
+  const check = (rows, phase) => {
+    const use = rows.find(r => r.kind === "tool_use" && r.tool_name === "ask_person");
+    assert.ok(use, `${phase}: tool_use row`);
+    assert.ok(use.summary.length <= 500, `${phase}: summary capped at 500`);
+    assert.ok(use.summary.endsWith("..."), `${phase}: summary clipped`);
+    assert.ok(!use.summary.includes("held"), `${phase}: no held prefix leaked`);
+    assert.equal(use.summary, `Asked you: ${prefix}[r...`, `${phase}: redacted before clipping`);
+    assert.ok(!use.summary.includes("Move"), `${phase}: no choice label in summary`);
+  };
+
+  const waitingRows = (await api("GET", "/runs/" + id + "/timeline")).body.rows;
+  check(waitingRows, "while waiting");
+
+  const pending = (await api("GET", "/runs/" + id)).body.pending;
+  assert.equal((await api("POST", "/runs/" + id + "/messages", {
+    answers: [{ question: 0, picked: ["Move"] }], question_asked_at: pending.asked_at,
+  })).status, 200);
+  await follow(api, id, ["completed"]);
+
+  const answeredRows = (await api("GET", "/runs/" + id + "/timeline")).body.rows;
+  check(answeredRows, "after answer");
+});
