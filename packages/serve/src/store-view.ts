@@ -104,7 +104,7 @@ import { approvalsOf, type Approvals } from "./approvals.js";
 import { type Command, FINAL_STATES, type KeptListing, lastMessageId, type RunListing, type RunRow, stopHolds, stoppedByPerson, type Store } from "./store/store.js";
 import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
 import { createHash } from "node:crypto";
-import type { RecordingView } from "./run-recordings.js";
+import { type RecordingView, shownRecordings } from "./run-recordings.js";
 import { workflowReport, type WorkflowBody } from "./workflow-run.js";
 import { runArtifactOf, withArtifactFile } from "./run-artifact.js";
 import { learningWorkOf, type OwnLearning } from "./learning-work.js";
@@ -829,6 +829,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     id: row.id,
     agentId: row.agent,
     harness,
+    ...(launch?.modelAccess || launch?.modelAccessMoves ? { modelLogin: (launch.modelAccess ?? launch.modelAccessMoves!.login).provider } : {}),
     ...(row.importedFrom ? { imported: { source: row.importedFrom.source, session: row.importedFrom.session } } : {}),
     kind: row.kind,
     ...(outcome ? { outcome } : {}),
@@ -1562,7 +1563,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // Its screen recordings (computer.record), from the files on this machine, where its read asks for them; none for a
     // withheld run, whose files are refused. A run that left running with no end stamped (parked) ends now, each read: only
     // a file's trailer finishes it there.
-    ...(deps.recordings ? { recordings: unshown ? [] : await deps.recordings(row.agent, row.id, ended ? (runRow.endedAt ?? Date.now()) : null) } : {}),
+    ...(deps.recordings ? { recordings: unshown ? [] : shownRecordings(await deps.recordings(row.agent, row.id, ended ? (runRow.endedAt ?? Date.now()) : null), values) } : {}),
     poll_after_ms: settled ? 0 : 1000,
     last_progress_at: run.lastProgressAt,
   };
@@ -1717,9 +1718,11 @@ const LISTING_SINCE = ["stopped_for", "budget_refused_calls"] as const;
 /** A listing's list item as a list serves it (listingOverStore): its console link at `origin`, its archive time now
  *  (`archivedAt`, ms, the run's or its agent's), and, when the server's secrets moved between its build and this (within
  *  one list), every string in it cut again of them (cutAtServe), so a secret saved since never shows. */
-export function listedItem(listing: KeptListing, origin: string, archivedAt: number | null, serverSecrets: readonly string[], passing: readonly string[] = []): Record<string, unknown> {
+export function listedItem(listing: KeptListing, origin: string, archivedAt: number | null, serverSecrets: readonly string[], passing: readonly string[] = [], agentName = ""): Record<string, unknown> {
   const item = { ...listing.item, console_url: runLink(origin, String(listing.item.run_id)), archived_at: archivedAt === null ? null : iso(archivedAt) };
-  return cutAtServe(listing, item, serverSecrets, passing) as Record<string, unknown>;
+  const served = cutAtServe(listing, item, serverSecrets, passing) as Record<string, unknown>;
+  // The name is read now and is in no listing, so it is cut here of everything, whatever the listing was built of.
+  return agentName ? { ...served, agent_name: redactedAnswer(agentName, serverSecrets) } : served;
 }
 
 /** A set of secrets' digest, the same for the same set in any order: what a listing was cut of. Of the sorted values'

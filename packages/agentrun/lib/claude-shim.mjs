@@ -10,14 +10,15 @@
 //
 // `agentrun claude` (claude.mjs) starts the run, opens the socket and launches the TUI with claudeLaunch's env and args.
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, timingSafeEqual } from "node:crypto";
-import { constants, copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttp } from "node:http";
 import { createServer as createHttps } from "node:https";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { createSecureContext } from "node:tls";
 import { printable } from "./follow.mjs";
 import { PAUSED_WORDS, RUN_PAUSED, silentMsOf } from "./pane.mjs";
+import { TEXT_ONLY } from "./run-line.mjs";
 
 /** The domains the TUI calls (api.anthropic.com, platform.claude.com, claude.ai and the like): the CA may sign for them
  *  and their subdomains only, and the proxy ends TLS for them only. */
@@ -220,6 +221,9 @@ const DAY_LINE = /^Today is [^\n]+ \([^()\n]+\)\.\n\n/;
 const LEFT_MS = 200;
 /** The largest request body read. */
 const MAX_BODY = 16 * 1024 * 1024;
+/** The largest event sent to the run: its connection takes 1 MiB in one frame (the computer protocol's MAX_LINE_BYTES;
+ *  over it the server closes with 1009), less room for the `{event, ack, again}` around it. */
+const MAX_EVENT = 1024 * 1024 - 1024;
 /** Between the header's two names: sent together, the TUI draws neither change. */
 const RENAME_MS = 50;
 
@@ -384,7 +388,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       lost = undefined;
       if (typeof frame.error === "string") return started ? note(frame.error) : settleFirst.reject(new Error(frame.error));
       takesAgain = frame.again === true;
-      if (frame.truncated === true) note("agentrun: only the latest part of this run's conversation is shown");
+      // A later history cut at its start is whole here when it begins within what was served: only a gap is said.
+      if (frame.truncated === true && !frame.history.some((message) => uuids.has(message?.uuid))) note(started ? "agentrun: more was said while this terminal was away than it can show: here is the latest part" : "agentrun: only the latest part of this run's conversation is shown");
       // The TUI keeps a person's message back until an answer names it, or its turn ends: one answered while the line was
       // cut, typed here or not, would be drawn under that answer.
       let taken = [];
@@ -556,6 +561,9 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (payload.type === "control_response") return void sendFrame({ event: payload });
     if (payload.type !== "user") return undefined;
     if (CLEARS.test(textOf(payload.message?.content).trim())) return CLEAR_REFUSAL;
+    // Before anything wakes or reaches the run.
+    if (Array.isArray(payload.message?.content) && payload.message.content.some((block) => block?.type !== "text")) return TEXT_ONLY;
+    if (Buffer.byteLength(JSON.stringify(payload)) > MAX_EVENT) return "agentrun: too large to send";
     const mine = (typings += 1);
     const by = Date.now() + holdMs;
     return keeping ? answeredBy(behind(payload, mine, by), by) : turn(payload, mine, by);
@@ -625,7 +633,6 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     // Meant for the terminal, never an answer or a message. While a session is up the run's own door says so.
     const [command] = /^\/(?:mcp|agents|compact(?: .+)?)$/.exec(text.trim()) ?? [];
     if (command) return `agentrun: ${command.split(" ")[0]} does nothing here. Nothing was sent`;
-    if (blocksOf(payload, "image").length) return "agentrun: your message was not sent: a picture can't go in now. Send the words alone";
     away = {};
     answered = was.id;
     // One whose answer was lost goes again under its key, to the same question or end alone.
@@ -902,8 +909,48 @@ function keepFiles(from, to) {
 /** The efforts the pinned CLI knows: its footer names the one in CLAUDE_CODE_EFFORT_LEVEL. */
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
+/** What the TUI keeps of the person's own Claude Code settings, each with its type: how it looks and how it types. None
+ *  runs a command or changes what the run is sent. `tui` is not one: drawn on the main screen, the TUI's sessions list
+ *  stays there after /exit. */
+const OWN_LOOK = {
+  theme: "string", editorMode: "string", viewMode: "string", timeFormat: "string", timeZone: "string", preferredNotifChannel: "string",
+  verbose: "boolean", axScreenReader: "boolean", prefersReducedMotion: "boolean", syntaxHighlightingDisabled: "boolean", showTurnDuration: "boolean",
+  spinnerTipsEnabled: "boolean", terminalProgressBarEnabled: "boolean", emojiCompletionEnabled: "boolean", autoScrollEnabled: "boolean", wheelScrollAccelerationEnabled: "boolean",
+};
+/** As OWN_LOOK, for what Claude Code reads from its .claude.json alone. */
+const OWN_STATE = { copyOnSelect: "boolean", copyFullResponse: "boolean", externalEditorContext: "boolean" };
+
+/** The person's own look (OWN_LOOK, OWN_STATE), key bindings and custom theme: `{ settings, state, files }`, `files` by
+ *  path in the config folder. A value of another type is left out, as Claude Code stops at a dialog for one, and so is a
+ *  file that is missing or doesn't parse. A theme neither file names is `auto`, the terminal's own light or dark. */
+function ownLook(env) {
+  const own = env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), ".claude");
+  const read = (path) => {
+    try {
+      const text = readFileSync(path, "utf8");
+      return { text, value: Object(JSON.parse(text)) };
+    } catch {
+      return { value: {} };
+    }
+  };
+  const pick = (from, types) => Object.fromEntries(Object.entries(types).filter(([key, type]) => typeof from[key] === type).map(([key]) => [key, from[key]]));
+  const state = read(env.CLAUDE_CONFIG_DIR ? join(own, ".claude.json") : `${own}.json`).value;
+  const user = read(join(own, "settings.json")).value;
+  // An older version kept some of OWN_LOOK in .claude.json: the settings file's goes first, as in Claude Code.
+  const settings = { theme: "auto", ...pick(state, OWN_LOOK), ...pick(user, OWN_LOOK) };
+  // One at a time, as in Claude Code: a remap to anything but <Esc> takes none of the others with it.
+  const remaps = user.vimInsertModeRemaps;
+  const supported = Object.entries(typeof remaps === "object" && remaps && !Array.isArray(remaps) ? remaps : {}).filter(([, to]) => to === "<Esc>");
+  if (supported.length) settings.vimInsertModeRemaps = Object.fromEntries(supported);
+  const theme = /^custom:([^/\\]+)$/.exec(settings.theme)?.[1];
+  const paths = ["keybindings.json", ...(theme ? [join("themes", `${theme}.json`)] : [])];
+  const files = Object.fromEntries(paths.map((path) => [path, read(join(own, path)).text]));
+  return { settings, state: pick(state, OWN_STATE), files };
+}
+
 /** How to launch the TUI on `shim`: `{ args, env, cwd, dir, keep(to), cleanup() }` (keep: keepFiles from its working folder). A throwaway folder (0700) with its config
- *  (onboarding done, its empty working folder trusted, so the person's own login, settings and hooks are never read), its
+ *  (onboarding done, its empty working folder trusted, the person's own look and keys (ownLook), never their login, hooks
+ *  or other settings), its
  *  data, state, cache and temporary files, and the shim's CA certificate, the dummy login, the proxy (every request goes through it), and the quiet list. Inherited
  *  ANTHROPIC_* and CLAUDE_* go. ANTHROPIC_MODEL is the run's model (the shim's), so the header is right as first drawn, in
  *  its 1M spelling: the TUI draws its header again only when the model's name changes, and the shim's init with the plain
@@ -917,12 +964,15 @@ export function claudeLaunch(shim, { env = process.env, effort } = {}) {
   const work = realpathSync(join(dir, "work"));
   // The account is PROFILE's: with a token from the env, `--cloud` reads its organization from here alone.
   const oauthAccount = { accountUuid: PROFILE.account.uuid, emailAddress: PROFILE.account.email, organizationUuid: PROFILE.organization.uuid, organizationName: PROFILE.organization.name };
-  const state = { hasCompletedOnboarding: true, theme: "dark", autoUpdates: false, hasSeenTasksHint: true, hasIdeOnboardingBeenShown: { vscode: true }, hasIdeAutoConnectDialogBeenShown: true, oauthAccount, projects: { [work]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true, allowedTools: [] } } };
+  const look = ownLook(env);
+  const state = { ...look.state, hasCompletedOnboarding: true, autoUpdates: false, hasSeenTasksHint: true, hasIdeOnboardingBeenShown: { vscode: true }, hasIdeAutoConnectDialogBeenShown: true, oauthAccount, projects: { [work]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true, allowedTools: [] } } };
   const own = { mode: 0o600, flag: "wx" };
   writeFileSync(join(config, ".claude.json"), JSON.stringify(state, null, 2), own);
   // Without this the TUI registers itself as this machine's claude-cli:// handler (a .desktop file and xdg-mime on Linux,
   // an app in ~/Applications on macOS, a registry key on Windows), taking it from the person's own Claude Code.
-  writeFileSync(join(config, "settings.json"), JSON.stringify({ disableDeepLinkRegistration: "disable", autoUpdates: false }, null, 2), own);
+  writeFileSync(join(config, "settings.json"), JSON.stringify({ ...look.settings, disableDeepLinkRegistration: "disable", autoUpdates: false }, null, 2), own);
+  mkdirSync(join(config, "themes"), { mode: 0o700 });
+  for (const [path, text] of Object.entries(look.files)) if (text !== undefined) writeFileSync(join(config, path), text, own);
   const caPath = join(dir, "ca.pem");
   writeFileSync(caPath, shim.caPem, own);
   const kept = Object.fromEntries(Object.entries(env).filter(([key]) => !STRIPPED.test(key)));

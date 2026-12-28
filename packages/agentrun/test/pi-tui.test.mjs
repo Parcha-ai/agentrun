@@ -759,6 +759,20 @@ test("a line about a message the run did not take is drawn, and nothing is sent"
   assert.deepEqual(hub.got, []);
 });
 
+test("a line about a message the run did not take, said while no history is drawn, is still said again after the history", async (t) => {
+  const hub = await hubOf(t);
+  let controls;
+  let calls = 0;
+  const attach = async () => (++calls === 1 ? { park: "completed", notice: "ended notice" } : hub.attach());
+  const { term } = await tuiOf(t, hub, { attach, pausing: (tui) => (controls = tui) });
+  await until(async () => (await term.screen()).includes("ended notice"), "parked before history");
+  controls.told("agentrun: message m-1 to this run: it did not run.");
+  await until(async () => (await term.screen()).includes("message m-1 to this run: it did not run."), "the line before history");
+  controls.looking()({ status: "running", idle_paused: false });
+  await until(async () => (await term.screen()).includes("Fixed add"), "the history");
+  assert.match(await term.screen(), /message m-1 to this run: it did not run\./, "still said after history");
+});
+
 test("SIGTERM and SIGHUP end the TUI and name the signal that left it", async (t) => {
   const hub = await hubOf(t);
   for (const signal of ["SIGTERM", "SIGHUP"]) {

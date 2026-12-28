@@ -2238,12 +2238,12 @@ async function claimPlaceOf(deps: Pick<AdapterSpecDeps, "store" | "data" | "env"
   // own login, never a key.
   if (launch.modelAccess) {
     const refusal = claimRefusal({
-      isolation: isolation.kind, harness, inRunner: runsInRunner(harness, launch), personStarted: personStarted(launch),
+      provider: launch.modelAccess.provider, isolation: isolation.kind, harness, inRunner: runsInRunner(harness, launch), personStarted: personStarted(launch),
       learns: launch.learning !== undefined, subagents: launch.subagents?.enabled === true, model: launch.model,
       modelKey: (await openRunModelKey({ store: deps.store, sealKey: deps.sealKey }, runId)) !== undefined,
       // This runner asks its server's launch hook for the login (heldFor modelLogin), so it has a source where the server
       // says it has a hook to ask (its learning_judge row's relay); a row that can't be read is none.
-      egress: await loginEgressProblem(deps.env ?? {}, launch.modelAccess.egress),
+      egress: await loginEgressProblem(deps.env ?? {}, launch.modelAccess.egress, launch.modelAccess.provider),
       source: await readLearningJudge(deps.store.settings).then((row) => row !== "unreadable" && row?.relay === true, () => false),
     });
     // Its login missing is the sign-in its harness needs: typed as every failure of the hand-off is (model_login_no_host,

@@ -17,7 +17,7 @@ import { accessSync, closeSync, constants, mkdtempSync, openSync, readSync, rmSy
 import { type FileHandle, lstat, mkdir, open, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import type { ModelPort, ModelUsage, PlanLimit } from "@parcha/agentrun-kernel";
+import type { ModelPort, ModelUsage, PlanLimit, PlanRefusal } from "@parcha/agentrun-kernel";
 import type { TurnBudget, TurnSpan } from "@parcha/agentrun-kernel/process";
 import { parentWatched, watchedEnv, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import type { LoginEgress } from "./host/egress.js";
@@ -76,12 +76,9 @@ export interface ClaudeLoginToken {
   planRefused?(refusal: ClaudePlanRefusal): Error;
 }
 
-/** Why Anthropic refused a login's request, where its token was not the reason:
- *  - `plan_limit`: a limit of the plan is reached (a 429 with the plan's own headers, never an ordinary one);
- *  - `forbidden`: HTTP 403. The answer does not say whether the login may not make the request or the plan does not
- *    include the model, and the CLI calls both a failed sign-in, so neither is guessed;
- *  - `model_unavailable`: HTTP 404 for the model: no such model, or none this login has. */
-export type ClaudePlanRefusal = { readonly why: "plan_limit"; readonly limit: PlanLimit } | { readonly why: "forbidden" } | { readonly why: "model_unavailable" };
+/** Why Anthropic refused a login's request, where its token was not the reason (the kernel's PlanRefusal). A plan's limit is
+ *  a 429 with the plan's own headers, never an ordinary one; the CLI calls a 403 a failed sign-in, whatever its reason. */
+export type ClaudePlanRefusal = PlanRefusal;
 
 const PLAN_STATUSES: ReadonlySet<unknown> = new Set<PlanLimit["status"]>(["allowed", "allowed_warning", "rejected"]);
 /** A limit's name: a short word, so nothing else of the provider's answer can come through as one. */

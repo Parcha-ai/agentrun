@@ -13,6 +13,7 @@ import { CAP_TOLERANCE, FIT_TOLERANCE, roomRefusal, SPEND_CAP_REACHED } from "./
 import { coveringRaise, overCapFigures } from "@parcha/agentrun-kernel/kernel/cap";
 import type { Turns } from "./turns.js";
 import type { RunLimits } from "./run-limits.js";
+import type { HostLoginProvider } from "./model-access.js";
 import { isTerminalStatus, type RunStatus, type TerminalStatus } from "./run-status.js";
 import type { PendingAsk } from "./browser-person.js";
 import { APPROVAL_ROW, type ApprovalPrice, type PendingApproval, previewOf } from "./tool-gate.js";
@@ -155,9 +156,21 @@ export function withOverCap(rows: TimelineEvent[], cap: number | undefined, { co
 /** A text clipped to `max` characters, with an ellipsis where it is cut (runs.ts' clip). */
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 const ASKED = "Asked you: ";
+/** The question words an `ask_person` call asked, without any choice labels, descriptions, previews, or headers. */
+function askedWords(args: Record<string, unknown>): string {
+  if (!Array.isArray(args.questions)) return typeof args.question === "string" ? args.question : "";
+  const words: string[] = [];
+  for (const item of args.questions) {
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      const text = (item as Record<string, unknown>).question;
+      if (typeof text === "string" && text.trim()) words.push(text.trim());
+    }
+  }
+  return words.length <= 1 ? (words[0] ?? "") : words.map((text, index) => `${index + 1}. ${text}`).join(" ");
+}
 // ask_person's label and that it ends its turn: a person's reply is their next message, never a steer (runs.ts). Registered
 // here so both the file path and the store-backed view render the call the same, whichever module loads first.
-registerLabel(ASK_TOOL, (args) => `${ASKED}${typeof args.question === "string" ? args.question : ""}`, undefined, { name: "Ask you a question" });
+registerLabel(ASK_TOOL, (args) => `${ASKED}${askedWords(args)}`, undefined, { name: "Ask you a question" });
 registerTurnEnding(ASK_TOOL);
 
 /** The waiting row of each answered `ask_person` call, which the timeline module does not know, after the last row of the
@@ -457,6 +470,8 @@ export interface RunView {
   agentId: string;
   /** The harness its revision names, for whether a message steers it mid-turn (momentOf). */
   harness: string;
+  /** The provider of the model login its host supplies (its launch's `model_access`); absent for a run on a key. */
+  modelLogin?: HostLoginProvider;
   /** Imported history (`agentrun-serve import`): the source it ran in; absent for a run started here. */
   imported?: { source: string; session: string };
   kind: RevisionKind;
@@ -715,6 +730,9 @@ export interface RunMoment {
   /** The harness its revision names (run.harness): a trigger's message to a run on a plan-billed recipe is refused
    *  (trigger-targets.ts). Absent only where a caller builds a moment by hand. */
   readonly harness?: string;
+  /** The provider of the model login its host supplies (run.modelLogin): what brings the run back to a claim waits while a
+   *  runner that can't read its launch is there (runner/presence.ts refuseLoginTurnWhileEarlierRunner). */
+  readonly modelLogin?: HostLoginProvider;
   /** Where an imported run came from (run.imported?.source); absent for a run started here. An imported run takes no act. */
   readonly importedSource?: string;
   /** A cancel is in flight (run.cancel), whether or not its end is written yet. */
@@ -809,6 +827,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
     agentId: run.agentId,
     kind: run.kind,
     harness: run.harness,
+    ...(run.modelLogin ? { modelLogin: run.modelLogin } : {}),
     ...(run.imported ? { importedSource: run.imported.source } : {}),
     cancelled: run.cancel,
     terminal,

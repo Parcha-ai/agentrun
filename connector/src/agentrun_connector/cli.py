@@ -20,6 +20,7 @@ from .network import MAX_SELECTIONS, APIError, origin, read_credential, request
 from .picker import choose_sessions
 from .picker import supported as interactive_picker_supported
 from .queue import Queue
+from .reply_environment import valid_name
 from .startup import configure as startup
 from .state import State
 from . import telemetry
@@ -209,6 +210,7 @@ def _connect(args, state):
     share_details = getattr(args, "share_session_details", False)
     allow_remote_commands = getattr(args, "allow_remote_commands", False)
     remote_tools = getattr(args, "remote_tools", "read-only")
+    pass_env = list(dict.fromkeys(getattr(args, "pass_env", [])))
     capabilities = None
     if share_details:
         if mode != "polling":
@@ -319,6 +321,9 @@ def _connect(args, state):
             print("Also share existing and future conversation text, tool arguments and tool results for these sessions with this workspace.")
         if allow_remote_commands:
             print("Also allow this workspace to execute remote replies, new turns, and setup capture on the selected harnesses on this machine.")
+            print("Remote turns start with a small, documented environment. Use --pass-env NAME for additional variables.")
+            if pass_env:
+                print("Additional variables for all selected CLIs and their tools: " + ", ".join(pass_env))
             print("Remote replies and new turns run on this machine with nobody watching, and their tools run unattended. " +
                   ("They run with your own CLI permission settings (--remote-tools own-config), so whatever those allow runs without asking."
                    if remote_tools == "own-config" else
@@ -429,6 +434,7 @@ def _connect(args, state):
                        "detail_files": approved_files,
                        "allow_remote_commands": bool(allow_remote_commands),
                        "remote_tools": remote_tools if allow_remote_commands else "read-only",
+                       "pass_env": pass_env if allow_remote_commands else [],
                        "credential": registered["credential"], "credential_expires_at": registered["credential_expires_at"],
                        "selections": selections, "approved_selections": selections,
                        "selections_revision": connector["selections_revision"],
@@ -472,6 +478,8 @@ def main(argv=None):
     parser.add_argument("--telemetry", action="store_true", help="Configure native OTLP collection for explicit future harness subscriptions")
     parser.add_argument("--share-session-details", action="store_true", help="Share selected sessions' conversation text, tool arguments and results with this workspace")
     parser.add_argument("--allow-remote-commands", action="store_true", help="Allow this workspace to run interactive replies, new turns, and setup capture on selected harnesses")
+    parser.add_argument("--pass-env", action="append", default=[], metavar="NAME",
+                        help="Share a local environment variable with every selected remote CLI and its tools. Repeat for more names.")
     parser.add_argument("--remote-tools", choices=["read-only", "own-config"], default="read-only",
                         help="How remote replies and new turns run their tools, unattended: read-only (the default: no writes and no MCP servers; Claude in restricted safe mode with no hooks and file tools inside the project directory, Codex read-only network-disabled sandbox without web search or apps, pi with only its file-reading tools and no extensions, Copilot with only its file-reading tools, no plugins, no child processes, and no hooks, Goose chat mode with --no-profile; fails closed on unsupported CLI versions; opencode, Cursor and Antigravity refused; readable files can still be read and returned in replies on harnesses without path confinement) or own-config (your own CLI permission settings, on every harness)")
     parser.add_argument("--target", choices=["auto", "existing-sessions", "deployment"], default="auto", help="Setup recommendation target")
@@ -490,6 +498,13 @@ def main(argv=None):
     parser.add_argument("--queue-byte-limit", type=int, default=1_000_000)
     parser.add_argument("--refresh-seconds", type=float, default=60)
     args = parser.parse_args(argv)
+    if args.pass_env:
+        if args.command != "connect" or not args.allow_remote_commands:
+            parser.error("--pass-env requires connect --allow-remote-commands")
+        if not all(valid_name(name) for name in args.pass_env):
+            parser.error("--pass-env expects a variable name matching [A-Za-z_][A-Za-z0-9_]*")
+        if "SSH_AUTH_SOCK" in args.pass_env and args.remote_tools != "own-config":
+            parser.error("SSH_AUTH_SOCK is available only with --remote-tools own-config")
     try:
         capture_enrollment_environment(args)
         if args.command == "hook":

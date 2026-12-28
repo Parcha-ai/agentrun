@@ -1,7 +1,8 @@
 // AGENTRUN_LOGIN_EGRESS (runner/login-egress.ts): a run on a model login its host supplies runs its Claude CLI only where
 // its network can be held to Anthropic. A runner that can't hold it refuses the run at its claim and says so on the store;
 // the server then refuses the start and says features.model_login false. Made-up runners and a stand-in jail; the held
-// CLI itself is run-adapters-claude-agent/test/login-egress.test.mjs, and a run of it host-model-login.test.mjs.
+// CLI itself is run-adapters-claude-agent/test/login-egress.test.mjs, and a run of it host-model-login.test.mjs. No jail
+// holds Codex's network yet: a ChatGPT login's run is refused wherever the setting asks for one, whatever jail is there.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,6 +21,8 @@ const { writeLearningJudge } = await import("../dist/learning-judge.js");
 const { openSqliteStore } = await import("../dist/store/index.js");
 
 const ACCESS = { kind: "host_login", provider: "claude", connection_id: "conn-0001", generation: 3 };
+const CHATGPT = { ...ACCESS, provider: "chatgpt" };
+const UNHELD = /no runner can hold the network of a run's Codex yet/;
 const NO_JAIL = "/nonexistent/agentrun-jail";
 
 async function storeOn(t) {
@@ -116,6 +119,44 @@ test("each runner says whether it holds it, and what the server makes of them", 
   await settled({}, undefined);
   await holds.close();
   assert.deepEqual(await settings.all({ prefix: "runner.login_egress." }), [], "a runner's word goes with it");
+});
+
+test("a claim of a run on its host's ChatGPT login is refused where its network must be held, by the runner's setting or the run's own, even with a jail that holds a Claude CLI's", async (t) => {
+  const { dir, store } = await storeOn(t);
+  await writeLearningJudge(store.settings, { judged: false, relay: true });
+  const launch = { input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "chatgpt", modelId: "gpt-6.1-sol" }, modelAccess: modelAccessOf(CHATGPT) };
+  const runs = { ...store.runs, launch: async () => ({ body: launchBody(launch), sealed: null }) };
+  const claim = (env, what = launch) => staysInRunner({ store: { ...store, runs }, sealKey: Buffer.alloc(32, 9), env: { ...env, AGENTRUN_SCRIPT_JAIL_PATH: standInJail(dir, HELD, 0) }, data: dir }, "codex", what, "run", { kind: "uid", helper: "/nonexistent/agentrun-runas", first: 0, slots: 1 });
+  const unheld = (error) => error.name === "ClaimRefused" && error.failure === "refused" && UNHELD.test(error.message) && !/Claude|Anthropic/.test(error.message);
+  await assert.rejects(claim({ AGENTRUN_LOGIN_EGRESS: "required" }), unheld);
+  await assert.rejects(claim({}, { ...launch, modelAccess: { ...launch.modelAccess, egress: "required" } }), unheld);
+  assert.equal((await claim({})).stays, false, "positive control: with the setting off it is claimed");
+});
+
+test("a server takes no start on a ChatGPT login while it, or a runner that claims, is set to hold a login's network", async (t) => {
+  const { dir, store: { runners, settings } } = await storeOn(t);
+  const why = (env) => loginEgressUnkept(runners, settings, env, "chatgpt");
+  assert.match(await why({ AGENTRUN_LOGIN_EGRESS: "required" }), UNHELD);
+  assert.equal(await why({}), undefined);
+  await runners.put({ runner: "plain", incarnation: "i-plain", refused: null, version: RUNNER_VERSION, slots: 1 });
+  assert.equal(await why({}), undefined, "a runner with the setting off runs it");
+  const holds = keepPresence(runners, "holds", null, { settings, env: { AGENTRUN_LOGIN_EGRESS: "required", AGENTRUN_SCRIPT_JAIL_PATH: standInJail(dir, HELD, 0) }, renewMs: 50 });
+  t.after(() => holds.close());
+  for (const end = Date.now() + 10_000; !UNHELD.test(await why({}) ?? "") && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.match(await why({}), /a runner here is set to hold it \(holds\)/);
+  assert.equal(await loginEgressUnkept(runners, settings, {}), undefined, "a Claude login's start is taken there");
+});
+
+test("over HTTP: a server set to hold a login's network answers a ChatGPT login's start 503 and leaves it out of model_login_providers", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_LOGIN_EGRESS: "required" });
+  const { api } = await serve(t, { runner: false, runnerApart: true, launchHook: { url: "http://127.0.0.1:9/agentrun/firings", secret: mintSecret() } });
+  assert.equal((await api("POST", "/agents", agent("coder", { harness: "codex", model: "chatgpt/gpt-6.1-sol" }))).status, 201);
+  const refused = await api("POST", "/agents/coder/runs", { input: { content: "hi" }, model_access: CHATGPT });
+  assert.equal(refused.status, 503, JSON.stringify(refused.body));
+  assert.deepEqual(refused.body.error.details, { reason: "model_login_egress", field: "model_access" });
+  assert.match(refused.body.error.message, UNHELD);
+  assert.deepEqual((await api("GET", "/agents/coder/runs")).body.runs, []);
+  assert.deepEqual((await api("GET", "/capabilities")).body.features.model_login_providers, ["claude"]);
 });
 
 test("over HTTP: a start is 503 while a runner has not said it holds the network, and nothing is written", { timeout: 120_000 }, async (t) => {

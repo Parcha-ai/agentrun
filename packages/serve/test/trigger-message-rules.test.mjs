@@ -154,7 +154,9 @@ test("a run that comes to wait on a person between the firing's check and its do
   assert.equal(reached, 1, "the firing's message reached the door's seam");
   // The store's door takes the row (its firing sent) and marks it answers:false: it waits untaken, and answers no park.
   assert.deepEqual([skipped.status, skipped.reason], ["sent", null], JSON.stringify(skipped));
-  const read = (await api("GET", `/runs/${run.run_id}`)).body;
+  // The run may still read working just after the firing settles: read it until its question stands.
+  let read;
+  for (const end = Date.now() + 30_000; (read = (await api("GET", `/runs/${run.run_id}`)).body).pending?.kind !== "question"; await new Promise((resolve) => setTimeout(resolve, 50))) assert.ok(Date.now() < end, `the question still waits: ${JSON.stringify([read.status, read.state, read.pending])}`);
   assert.deepEqual([read.status, read.state, read.pending?.kind], ["input_required", "waiting", "question"], "the question stands, unanswered");
   const { rows } = await follow(api, run.run_id, ["input_required"]);
   assert.equal(rows.filter(isMessageRow).length, 1, "no message reached it");

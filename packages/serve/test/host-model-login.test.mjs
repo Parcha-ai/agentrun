@@ -9,15 +9,13 @@
 // test's process (the server and the runner) holds no token it did not open itself; the vectors are checked against the
 // module and the host. Every token is made up, and nothing leaves 127.0.0.1.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import fs, { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import fs, { lstatSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createServer, request as forward } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { claudeAgentExecutable } from "@parcha/agentrun-harness-claude";
@@ -26,113 +24,22 @@ import { childLoops } from "../dist/runner/run-child-host.js";
 import { writeHeapSnapshot } from "node:v8";
 import { raw } from "./store-target.mjs";
 import { endsWith } from "./fixtures/endings.mjs";
-import { agent, client, follow, linkHarnesses, startInProcessRunner, startServe, whenFree, withEnv as setEnv, writableTree } from "./support.mjs";
-import { ofType, PRIVATE_OK, receiver } from "./webhook-support.mjs";
-
-// A test here ends its runner before the server and the folder that runner works in (fixtures/endings.mjs), its
-// environment put back among them.
-const withEnv = (t, vars, names) => setEnv({ after: (step) => endsWith(t, step) }, vars, names);
+import { absent, filesText, keepingHelper, relayed, spellings, standInHelper, storeText, withEnv } from "./host-login-support.mjs";
+import { agent, client, follow, linkHarnesses, startInProcessRunner, whenFree } from "./support.mjs";
+import { ofType, receiver } from "./webhook-support.mjs";
 
 const envelope = await import("../dist/model-login-envelope.js");
 const { modelAccessOf, modelLoginStop, MODEL_LOGIN_FAILURES: F } = await import("../dist/model-access.js");
 const { HOST_LOGIN_MARGIN_MS, HostModelLoginRefused, hostModelLogin, runnerModelLogin } = await import("../dist/runner/host-model-login.js");
 const { keepPresence, MODEL_LOGIN_FLOOR } = await import("../dist/runner/presence.js");
-const { SECRETS_LEN_ENV } = await import("../dist/secrets.js");
-const { mintSecret } = await import("../dist/standard-webhooks.js");
 const { launchBody } = await import("../dist/run-launch.js");
-const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
-const { LEARNING_ASK_PREFIX, LEARNING_JUDGE_KEY, modelLoginOf } = await import("../dist/learning-judge.js");
+const { LEARNING_JUDGE_KEY, modelLoginOf } = await import("../dist/learning-judge.js");
 
 const VECTORS = JSON.parse(readFileSync(new URL("./fixtures/model-login-envelope.json", import.meta.url), "utf8"));
-const HOST = new URL("./fixtures/model-login-host.mjs", import.meta.url).pathname;
 const marker = (what) => `not-a-secret-model-login-${what}-${randomBytes(6).toString("hex")}`;
 const accessOf = (connection) => modelAccessOf({ kind: "host_login", provider: "claude", connection_id: connection, generation: 5 });
 const snakeBinding = (b) => ({ eventId: b.event_id, runId: b.run_id, epoch: b.epoch, turn: b.turn, provider: b.provider, connectionId: b.connection_id, generation: b.generation, workerPublicKey: b.worker_public_key, expiresAt: b.expires_at });
 const later = () => new Date(Date.now() + 3_600_000).toISOString();
-
-/** Every spelling of `token` a leak could take: as written, hex, JSON- and percent-escaped, and base64 / base64url at
- *  each of the three byte alignments it could sit at inside a longer encoded text. */
-function spellings(token) {
-  const bytes = Buffer.from(token, "utf8");
-  const out = new Set([token, bytes.toString("hex"), JSON.stringify(token).slice(1, -1), encodeURIComponent(token)]);
-  for (let pad = 0; pad < 3; pad++) {
-    for (const enc of ["base64", "base64url"]) {
-      const text = Buffer.concat([Buffer.alloc(pad), bytes]).toString(enc).replace(/=+$/, "");
-      out.add(text.slice(pad ? 4 : 0, text.length - 4));
-    }
-  }
-  return [...out];
-}
-/** Asserts no spelling of any of `tokens` is in `text`, said as `where`. */
-function absent(text, where, tokens) {
-  for (const token of tokens) for (const form of spellings(token)) assert.ok(!text.includes(form), `${where} holds a token (as ${form === token ? "written" : "an encoding"})`);
-}
-/** Every value of every row of every table of the store at `data`. */
-function storeText(data) {
-  const db = new DatabaseSync(join(data, "store.sqlite"), { readOnly: true, timeout: 5_000 });
-  try {
-    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name);
-    return tables.map((name) => db.prepare(`SELECT * FROM "${name}"`).all().map((row) => Object.values(row).map((value) => (value instanceof Uint8Array ? Buffer.from(value).toString("latin1") : String(value))).join("\n")).join("\n")).join("\n");
-  } finally {
-    db.close();
-  }
-}
-/** Every regular file under `dir`, read as bytes (latin1). */
-function filesText(dir) {
-  const out = [];
-  const walk = (at) => {
-    let names;
-    try {
-      names = readdirSync(at);
-    } catch {
-      return;
-    }
-    for (const name of names) {
-      const path = join(at, name);
-      // Gone since the listing (an install's staging folder): passed over. Any other error still throws.
-      const stat = lstatSync(path, { throwIfNoEntry: false });
-      if (stat?.isDirectory()) walk(path);
-      else if (stat?.isFile() && stat.size < 64 * 1024 * 1024) {
-        try {
-          out.push(readFileSync(path).toString("latin1"));
-        } catch {
-          // A file shut to this user (a run's own chmod): the run's user wrote nothing it could not read back.
-        }
-      }
-    }
-  };
-  walk(dir);
-  return out.join("\n");
-}
-
-/** The tokens the host seals, made from `seed` as it makes them: each read builds its text, so a test that never reads
- *  them holds none (`bytes`, as bytes alone, for a look at this process's heap). */
-const markersOf = (seed) => ({
-  seed,
-  get a() { return `not-a-secret-model-login-a-${seed}`; },
-  get b() { return `not-a-secret-model-login-b-${seed}`; },
-  bytes: () => ["a", "b"].map((which) => Buffer.concat([Buffer.from(`not-a-secret-model-login-${which}-`), Buffer.from(seed)])),
-});
-
-/** The host, in a process of its own, on the launch hook's `secret`, sealing the tokens of `markers` (markersOf). */
-async function fakeHost(t, secret, markers) {
-  const child = spawn(process.execPath, [HOST], { env: { PATH: process.env.PATH, MARKER_SEED: markers.seed, HOOK_SECRET: secret }, stdio: ["ignore", "pipe", "inherit"] });
-  const asks = [];
-  const port = await new Promise((resolve, reject) => {
-    createInterface({ input: child.stdout }).on("line", (line) => {
-      const one = JSON.parse(line);
-      if (one.port) resolve(one.port);
-      else asks.push(one);
-    });
-    child.once("exit", (code) => reject(new Error(`the fake host exited ${code}`)));
-  });
-  endsWith(t, () => new Promise((resolve) => {
-    if (child.exitCode !== null || child.signalCode !== null) return resolve();
-    child.once("exit", resolve);
-    child.kill("SIGTERM");
-  }));
-  return { url: `http://127.0.0.1:${port}/agentrun/firings`, asks };
-}
 
 /** A claimed run whose launch names `connection`, in the relay's store: the server asks the host for no other. `before`:
  *  how many claims held it and let it go first. Its claim, on `turn`. */
@@ -143,30 +50,6 @@ async function heldRun(store, runId, connection, { turn = 0, before = 0 } = {}) 
   return { ...(await store.claim(runId, "runner-1", { leaseMs: 300_000 })), turn };
 }
 
-/** A server apart from its runner (the ask relayed through the store), with a launch hook on the fake host (none with
- *  `hook: false`), and the runner's store, data folder and seal key; the relay's rows recorded as they pass. */
-async function relayed(t, { hook = true } = {}) {
-  const secret = mintSecret();
-  const markers = markersOf(randomBytes(6).toString("hex"));
-  const host = hook ? await fakeHost(t, secret, markers) : undefined;
-  const sealKey = randomBytes(32);
-  withEnv(t, { AGENTRUN_SEAL_KEY: sealKey.toString("base64") });
-  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "host-model-login-"));
-  const data = join(dir, "server");
-  const runnerData = join(dir, "runner");
-  mkdirSync(runnerData);
-  const server = await startServe({ data, port: 0, runnerApart: true, drainTimeout: "5s", ...PRIVATE_OK, ...(host ? { launchHook: { url: host.url, secret } } : {}) });
-  const store = await openSqliteStore({ dataDir: data, role: "runner" });
-  const rows = [];
-  const poll = setInterval(() => void store.settings.all({ prefix: LEARNING_ASK_PREFIX }).then((all) => rows.push(...all.map((row) => JSON.stringify(row.value))), () => {}), 5);
-  endsWith(t, async () => {
-    clearInterval(poll);
-    await store.close().catch(() => {});
-    await server.close();
-    await writableTree(dir).then(() => rm(dir, { recursive: true, force: true }));
-  });
-  return { server, store, data, runnerData, sealKey, host, markers, rows, dir, secret };
-}
 
 test("the envelope's vectors: the module seals them byte for byte, opens them, and opens them under no other run, epoch, turn, connection, generation, ask, expiry or key", () => {
   const worker = envelope.newWorkerKeys(Buffer.from(VECTORS.worker_private_key, "base64url"));
@@ -426,13 +309,6 @@ test("an answer the server did not seal for this ask (one written into the store
   assert.equal(answer.login, undefined);
 });
 
-/** A stand-in for the image's helper that runs each run as the same user: `run` becomes the run's process, the rest succeed. */
-function standInHelper(dir) {
-  const helper = join(dir, "agentrun-runas");
-  writeFileSync(helper, `#!/bin/sh\ncase "$1" in\nrun) shift 2; while [ "$1" != -- ]; do shift; done; shift; exec "$@" ;;\nown) [ "$2" = runner ] && { shift 2; chmod -R u+rwx "$@" 2>/dev/null; }; exit 0 ;;\nesac\nexit 0\n`);
-  chmodSync(helper, 0o755);
-  return helper;
-}
 
 async function loginRun(t, connection, tools = [], start = {}, kept = {}) {
   withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret" }, ["AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
@@ -753,14 +629,6 @@ test("a plan limit after a finished tool call: the follow-up after the reset has
   assert.deepEqual(["tool_use", "tool_result"].map((type) => blocks.filter((block) => block.type === type).length), [1, 1], "the call and its result are in the conversation, once");
 });
 
-/** standInHelper, keeping what the runner wrote to each run's process on its secrets pipe before it hands that on.
- *  `handed()`: every key handed so far. */
-function keepingHelper(dir) {
-  const keys = join(dir, "handed-keys");
-  const helper = join(dir, "keeps-handed-keys");
-  writeFileSync(helper, `#!/bin/sh\nif [ "$1" = run ]; then\n  head -c "$${SECRETS_LEN_ENV}" <&3 > ${JSON.stringify(`${keys}.one`)}\n  cat ${JSON.stringify(`${keys}.one`)} >> ${JSON.stringify(keys)}\n  exec 3< ${JSON.stringify(`${keys}.one`)}\nfi\nexec ${JSON.stringify(standInHelper(dir))} "$@"\n`, { mode: 0o755 });
-  return { helper, handed: () => readFileSync(keys, "utf8") };
-}
 
 /** The host's model gateway: it lists the pinned model and answers on made-up keys, `keys` those its model requests came with
  *  and `seen` every request as it came, without its key: when, what it asked, and the status it was answered (null: none).

@@ -7,7 +7,7 @@
 import { ApiError } from "./errors.js";
 import { SERVER_MIB } from "./host.js";
 import { answerPasses, type CutRead, cutPasses } from "./key-refusal.js";
-import type { RowCutAsk } from "./row-cut.js";
+import { askedWhether, type RowCutAsk } from "./row-cut.js";
 import type { RowCutReply } from "./row-cut-worker.js";
 import { serveFile } from "./serve-file.js";
 import { memoryNow, noMemory, processWorker, SPARE_MIB } from "./worker-apart.js";
@@ -52,12 +52,16 @@ export const ROW_CUT_MOST_CHARS = 32 * MIB;
  *  to 32M characters, one and two bytes each, and rounded up. */
 const heapFor = (chars: number): number => Math.ceil(96 + (40 * chars) / MIB);
 const roomFor = (chars: number): number => Math.ceil(130 + (56 * chars) / MIB);
+/** What a web call's output takes beside that (MiB): its JSON as read, and its strings joined for each view (row-cut.ts
+ *  webRead). Measured from 2M to 31M characters, and rounded up. */
+const WEB_ROOM_MIB = 160;
+const roomOf = (ask: RowCutAsk): number => roomFor(ask.text.length) + (ask.how === "web" ? WEB_ROOM_MIB : 0);
 /** The memory and the heap in force (memoryNow, heapFor; a test sets others). */
 export const rowCutMemory = { now: memoryNow, heapMb: heapFor };
-/** Whether a text of `chars` characters is never cut here: longer than any a run writes, or than this server's memory
+/** Whether `ask`'s text is never cut here: longer than any a run writes, or than this server's memory
  *  could hold the cut of with nothing else running. It would be refused on every read, so it reads withheld whole. */
-const neverCut = (chars: number): boolean =>
-  chars > ROW_CUT_MOST_CHARS || (chars > ROW_CUT_THREAD_CHARS && roomFor(chars) > rowCutMemory.now().limitBytes / MIB - SERVER_MIB - SPARE_MIB);
+const neverCut = (ask: RowCutAsk): boolean =>
+  ask.text.length > ROW_CUT_MOST_CHARS || (ask.text.length > ROW_CUT_THREAD_CHARS && roomOf(ask) > rowCutMemory.now().limitBytes / MIB - SERVER_MIB - SPARE_MIB);
 /** A read that sent more characters than this lets the thread go once nothing waits for it, its heap with it. */
 const REST_CHARS = 1024 * 1024;
 
@@ -79,9 +83,10 @@ const poolOf = () => (pool ??= new WorkerPool<Job, Made>(serveFile("dist/row-cut
 
 /** The worker's own code in a process of its own, for the one text of `job`: refused while the memory left does not hold it. */
 function processOf(url: URL, job: object): PoolWorker {
-  const chars = (job as Job).asks.reduce((sum, ask) => sum + ask.text.length, 0);
+  const { asks } = job as Job;
+  const chars = asks.reduce((sum, ask) => sum + ask.text.length, 0);
   const { limitBytes, usedBytes } = rowCutMemory.now();
-  if (roomFor(chars) + SPARE_MIB > (limitBytes - usedBytes) / MIB) throw noMemory();
+  if (asks.reduce((sum, ask) => sum + roomOf(ask), 0) + SPARE_MIB > (limitBytes - usedBytes) / MIB) throw noMemory();
   const heap = rowCutMemory.heapMb(chars);
   return processWorker(url, heap);
 }
@@ -94,7 +99,7 @@ const apartPool = () => (apart ??= new WorkerPool<Job, Made>(serveFile("dist/row
 export async function cutRowsOffLoop(given: readonly RowCutAsk[], values: readonly string[], made: (ask: RowCutAsk, cut: string | boolean, whole: boolean) => void): Promise<void> {
   const asks: RowCutAsk[] = [];
   for (const ask of given) {
-    if (neverCut(ask.text.length)) made(ask, ask.how === "holds" ? true : WITHHELD, false);
+    if (neverCut(ask)) made(ask, askedWhether(ask) ? true : WITHHELD, false);
     else asks.push(ask);
   }
   let sent = 0;
@@ -113,10 +118,10 @@ export async function cutRowsOffLoop(given: readonly RowCutAsk[], values: readon
       const cuts = await (chars > ROW_CUT_THREAD_CHARS ? apartPool() : poolOf()).run({ asks: texts, values }, rowCutBudget.ms);
       texts.forEach((ask, at) => {
         const cut = cuts[at];
-        if (typeof cut?.made !== (ask.how === "holds" ? "boolean" : "string")) throw new RowCutUnserved("the row cut's answer does not fit what was asked");
+        if (typeof cut?.made !== (askedWhether(ask) ? "boolean" : "string")) throw new RowCutUnserved("the row cut's answer does not fit what was asked");
         // Counted here as a read made here is.
         if (ask.how === "answer") answerPasses.count++;
-        else if (ask.how === "redact" || ask.how === "holds") cutPasses.count++;
+        else if (ask.how === "redact" || askedWhether(ask)) cutPasses.count++;
         made(ask, cut!.made, cut!.whole);
       });
       from = to;

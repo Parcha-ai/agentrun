@@ -333,10 +333,11 @@ export interface RootMarks extends RootCursor {
   readonly again: boolean;
   readonly marks: readonly { readonly id: number; readonly kind: string; readonly data?: unknown }[];
 }
-/** A run as a list reads it (Runs.listed): its row, its agent's archive time, and its listing as kept (null: none built). */
+/** A run as a list reads it (Runs.listed): its row, its agent's archive time and name ("" once purged, and where the run is another workspace's than its agent), and its listing as kept (null: none built). */
 export interface ListedRun {
   readonly row: RunRow;
   readonly agentArchivedAt: number | null;
+  readonly agentName: string;
   readonly listing: KeptListing | null;
   readonly listStatus: string | null;
   /** The run's list_mark now: the mark a listing built from here is written at. */
@@ -1657,10 +1658,10 @@ export interface Runs {
    *  read again from the start. Only the two kinds reflectRanges reads are read as records. */
   rootMarks(cursors: ReadonlyMap<string, RootCursor | undefined>): Promise<Map<string, RootMarks>>;
   /** The listings of the runs `runIds`, in one read: each run there is that is not purged, with its listing as its row
-   *  keeps it, its mark, whether it is behind and its agent's archive time, as `listed` gives them. Whatever the run
+   *  keeps it, its mark, whether it is behind and its agent's archive time and name, as `listed` gives them. Whatever the run
    *  otherwise: a built-in learning run and an audit's shadow run too, which the Agent Factory's active scope shows
    *  (`list`'s `scope`). In no order. */
-  listings(runIds: readonly string[]): Promise<readonly (Pick<ListedRun, "agentArchivedAt" | "listing" | "listMark" | "behind"> & { readonly id: string })[]>;
+  listings(runIds: readonly string[]): Promise<readonly (Pick<ListedRun, "agentArchivedAt" | "agentName" | "listing" | "listMark" | "behind"> & { readonly id: string })[]>;
   /** Agent `agentId`'s runs counted in one read (an agent's view): every run it has (`count`), and those still going
    *  (`live`: queued, running or parked, or an agentic run a person stopped, which a message continues). A built-in learning
    *  run and an audit's shadow run are none of them. */
@@ -2732,6 +2733,8 @@ export interface Store {
   /** The answers kept under Idempotency-Keys, shared by every server on the store (replay-records.ts): the server keeps
    *  them here on Postgres, in place of its data root's file. */
   readonly replays: import("./replay-records.js").ReplayRecords;
+  /** The computers that live as long as a coding task, one row each (task-computers.ts). */
+  readonly taskComputers: import("./task-computers.js").TaskComputers;
   readonly mcp: Mcp;
   readonly live: Live;
   readonly liveViewers: LiveViewers;

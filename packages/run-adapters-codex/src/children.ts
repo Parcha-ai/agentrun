@@ -708,6 +708,10 @@ export class Children {
     for (const child of this.known.values()) child.code.wordsOver();
   }
 
+  async waitForEnds(): Promise<void> {
+    await Promise.all([...this.known.values()].map((child) => child.code.waitForEnds()));
+  }
+
   /** The session's turn ended: what a restart armed was for it alone. */
   turnEnded(): void {
     for (const child of this.known.values()) child.code.turnEnded();

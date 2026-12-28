@@ -147,7 +147,10 @@ const { effort, ...options } = JSON.parse(optionsJson ?? "{}");
 const shim = await startClaudeShim({ runId: "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d", attach, log: (line) => log.push(line), ...options });
 let closed;
 shim.closed.then((how) => (closed = how));
-const launch = claudeLaunch(shim, { effort });
+// The person's own look is read from the row's scratch folder, never from the settings of whoever runs the tests. The TUI
+// keeps the HOME this was given, which its row checks it left as it found it.
+const launch = claudeLaunch(shim, { effort, env: { ...process.env, HOME: dir, CLAUDE_CONFIG_DIR: undefined } });
+launch.env.HOME = process.env.HOME;
 // The TUI under tmux, its env in a script: tmux would hand it the server's env, not this one.
 const script = join(dir, "tui.sh");
 const quote = (text) => `'${String(text).replace(/'/g, "'\\''")}'`;

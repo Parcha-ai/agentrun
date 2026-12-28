@@ -1258,3 +1258,63 @@ test("one transcript with a message sent beside a host's note and a call that wa
   assert.equal(shown.at(-1).message.content[0].content, INTERRUPTED);
   assert.deepEqual(shown.at(-1).tool_result_meta, [{ id: CALL.callId, non_execution_kind: 'cancelled' }]);
 });
+
+const stoppedLines = [STOPPED_BEGUN_CALL, STOPPED_CALL].map((text, i) =>
+  resultLine(ASKED, { ...CALL, callId: 'toolu_stopped_' + (i + 1) }, { text, isError: true }));
+
+for (const next of [false, true]) test(`stopped answers reach both clients ${next ? 'without ending the next turn' : 'then restore rest'}`, async () => {
+  const hub = hubOn();
+  const clients = [client(true), client(true)];
+  for (const one of clients) hub.join(one, door());
+  await tick();
+  hub.turnStarted();
+  hub.turnEnded();
+  if (next) hub.turnStarted();
+  for (const one of clients) one.frames.length = 0;
+  hub.callsStopped(stoppedLines);
+  for (const { frames } of clients) {
+    assert.deepEqual(frames.map(({ message }) => message.type), next ? ['user', 'user'] : ['user', 'user', 'result']);
+    for (const [i, line] of stoppedLines.entries()) {
+      const { message } = frames[i];
+      const id = 'toolu_stopped_' + (i + 1);
+      assert.equal(message.uuid, line.uuid);
+      assert.deepEqual(message.message.content, [{ tool_use_id: id, type: 'tool_result', content: INTERRUPTED, is_error: true }]);
+      assert.deepEqual(message.tool_result_meta, [{ id, non_execution_kind: 'cancelled' }]);
+    }
+  }
+});
+
+test('stopped answers appear once each on a later join', async () => {
+  const hub = hubOn({ history: async () => ({ lines: stoppedLines, submissionOf: () => undefined }) });
+  hub.turnStarted();
+  hub.turnEnded();
+  hub.callsStopped(stoppedLines);
+  const one = client();
+  hub.join(one, door());
+  await tick();
+  assert.equal(one.frames.length, 1);
+  assert.equal(one.frames[0].open, false);
+  assert.deepEqual(one.frames[0].history.map((m) => m.uuid), stoppedLines.map((line) => line.uuid));
+});
+
+test('no stopped answers send no frames', async () => {
+  const hub = hubOn();
+  const one = client(true);
+  hub.join(one, door());
+  await tick();
+  hub.turnStarted();
+  hub.turnEnded();
+  one.frames.length = 0;
+  hub.callsStopped([]);
+  assert.deepEqual(one.frames, []);
+});
+
+for (const open of [false, true]) test(`stopped answers keep a fresh hub ${open ? 'running' : 'idle'}`, async () => {
+  const hub = hubOn({ open: () => open });
+  const one = client();
+  hub.join(one, door());
+  await tick();
+  assert.equal(one.frames[0].open, open);
+  hub.callsStopped(stoppedLines);
+  assert.deepEqual(one.frames.slice(1).map(({ message }) => message.type), open ? ['user', 'user'] : ['user', 'user', 'result']);
+});

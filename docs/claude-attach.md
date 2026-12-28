@@ -13,19 +13,19 @@ posts the person's turns, while the loop runs elsewhere. A small shim on the per
 mode's session calls from one WebSocket to the run. What the pinned CLI (2.1.355) does in that mode, checked against a
 stand-in session with the CLI's own recorded output:
 
-- It draws each block once the block ends, with a token counter while it streams, exactly as it does with a local loop.
-  So a client is sent whole messages and no stream events: each frame is redacted whole, and no delta has to be held
-  back across pieces.
+- It is sent whole messages and no stream events, so a block is drawn once it has ended (with a local loop the CLI draws
+  the lines as they arrive): each frame is redacted whole, and no delta has to be held back across pieces.
 - It draws a tool call only under a name it knows (`Bash(npm test)`); a call to `mcp__hands__bash` draws nothing. The
   shim renames the run's tools for display only. The journal and the console keep their real names.
 - It draws the person's own prompt as they send it and drops a second copy with the same id. So a client's turn is sent
   back under the client's own id, live and in the history.
-- `!command` is refused by the TUI itself in this mode. `@file` asks the session for suggestions and sends the text
+- A message with a picture or a file, or too large for the run's connection (1 MiB), is refused in words by the shim
+  before it is sent or wakes the run; the terminal stays.
+- `!command` stays in the TUI's editor in this mode and is not sent. `@file` asks the session for suggestions and sends the text
   plain: no file of the person's machine is attached. `/model` asks the session (`list_models`, `set_model`): the list
   holds the run's model alone, and another is refused, as the run's model is set at its start. `/context` asks it too
-  (`get_context_usage`); after a turn stopped with Esc, or on a new runner, `/context` says to ask again after the next answer. `/compact`, `/mcp` and `/agents` arrive as plain text and are refused in words: none
-  reaches the run. `/clear` arrives as plain text too, and the harness sends its turns as typed text (`client_composed`),
-  so the CLI in the run reads it as words, never as a command. Esc is an `interrupt`.
+  (`get_context_usage`); after a turn stopped with Esc, or on a new runner, `/context` says to ask again after the next answer. `/compact`, `/mcp` and `/agents` arrive as plain text and the run's side refuses them in words; the shim refuses `/clear`: none
+  reaches the agent. Esc is an `interrupt`.
 
 ## Step 1: the attach point (this package)
 
@@ -34,7 +34,7 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
 - **History from the journal.** On joining, a client is sent the conversation as the Agent SDK's messages, read from the
   transcript the journal keeps (already cut of the run's held values): the main thread's user and assistant lines only
   (a message taken mid-turn as the user message it was, and a prompt a recovery message carried under its submission's
-  id, as it went live), the latest 4 MiB of them whole. The latest messages sent live
+  id, as it went live), the latest 128 KB of them (whole messages; a tool result over 4,000 characters is given as its size only). The latest messages sent live
   follow it unless it holds them, since the journal takes a message a moment after it is sent. No drive needs to run: a
   client that attaches between turns starts nothing. Nothing else reaches a client before its history.
 - **Live messages.** Each message a drive's CLI emits goes to every client: each turn's user message, whoever sent it
@@ -96,7 +96,7 @@ as a first one is, and it does not open a run that has ended.
   request's id. Only the messages a TUI draws: never a system message (it names the runner's folders) or a stream event.
 - **In.** `{"event", "ack"}`, with `again` when it is `true`, and nothing else. Its event is a `user` turn (with an
   ack) or a `control_request`; any other event is refused under its ack, anything else dropped. At most 256 acks of one
-  client wait at once, and an ack still waiting is refused again.
+  client wait at once, and an ack still waiting, sent again, is dropped.
 - **One door.** A client's turn is the console's message (`attachMessage`), with its checks, as the person named at the
   attach. A failure on the server's side (its store, its network) is refused in plain words; the server's own refusals
   keep theirs. The hub answers `interrupt`, `stop_task`, `get_context_usage` and `list_models`, and refuses `set_model`
@@ -118,6 +118,10 @@ Idempotency-Key, and the terminal dials until the run's session is up. An answer
 (`question_asked_at`), and after an end the run is read once more before the message is sent: when the run has gone on
 meanwhile, nothing is sent and the terminal says so. At an approval a message is refused in words. A run
 that failed, was cancelled or expired, or that waits at its cap, closes the terminal.
+
+The terminal keeps how the person's own Claude Code looks and types (its theme, `auto` when none is set, editor mode, key
+bindings, motion and screen reader settings), and nothing else of its settings: never hooks, a status line, `env`,
+permissions, plugins, the login or the model.
 
 ## Next steps
 

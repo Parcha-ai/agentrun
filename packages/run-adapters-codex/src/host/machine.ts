@@ -96,7 +96,10 @@ export interface LocalMachineOptions {
     maxOutputTokens?: number;
     /** On a person's ChatGPT plan: its rules (CodexPolicyOptions.plan). */
     plan?: boolean;
+    /** The reasoning its requests leave out (CodexPolicyOptions.sealedByOthers). */
+    sealedByOthers?: ReadonlySet<string>;
     credentialRefused?: ModelProxyOptions["credentialRefused"];
+    planRefused?: ModelProxyOptions["planRefused"];
     /** Headers the host adds to every forwarded request (a gateway's spend-logs metadata). */
     headers?: ModelProxyOptions["headers"];
     gateway?: ModelProxyOptions["gateway"];
@@ -526,6 +529,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
           tools: options.proxy.tools,
           ...(options.proxy.maxOutputTokens ? { maxOutputTokens: options.proxy.maxOutputTokens } : {}),
           ...(options.proxy.plan ? { plan: true } : {}),
+          ...(options.proxy.sealedByOthers ? { sealedByOthers: options.proxy.sealedByOthers } : {}),
           ...(options.proxy.resultRoom ? { resultRoom: options.proxy.resultRoom } : {}),
           ...(search ? { webSearch: "live" as const, ...(options.searchAllowed ? { searchAllowed: options.searchAllowed } : {}) } : {}),
           announce: main.announce,
@@ -537,6 +541,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         origin: route.target,
         credential: async () => (await route.credential()) ?? "",
         ...(options.proxy.credentialRefused ? { credentialRefused: options.proxy.credentialRefused } : {}),
+        ...(options.proxy.planRefused ? { planRefused: options.proxy.planRefused } : {}),
         ...(options.proxy.headers ? { headers: options.proxy.headers } : {}),
         ...(options.proxy.gateway ? { gateway: options.proxy.gateway } : {}),
         ...(price ? { price } : {}),
