@@ -19,4 +19,5 @@ test('a message sent with a note is shown as the person sent it, and one sent wi
 test("a person's own words are never taken for a note: only a whole block that begins as one is", () => {
   for (const said of [`About this: ${NOTE}`, '<system-reminder>mine</system-reminder>']) assert.deepEqual(withoutHostNotes([{ type: 'text', text: said }]), [{ type: 'text', text: said }]);
   assert.equal(withoutHostNotes(NOTE), NOTE, 'nor a message that is only text');
+  assert.equal(shown([{ type: 'text', text: NOTE }, { type: 'text', text: `${NOTE} What does this mean?` }]), `${NOTE} What does this mean?`, 'nor one sent with a note that begins as a note does');
 });
