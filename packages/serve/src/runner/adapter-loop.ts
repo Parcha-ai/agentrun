@@ -4201,7 +4201,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               const stopped = record ? (ends ?? []).filter((end) => end.stopped) : [];
               for (const { key, ranMs } of stopped) {
                 toldNow.add(key);
-                computerNotes.push(stoppedNote({ key, ranMs }));
+                if (!readNow.has(key)) computerNotes.push(stoppedNote({ key, ranMs }));
                 await notesTo.commit((tx) => tx.appendEntry(wrapUpRoot.id, { kind: KINDS.backgroundStopped, data: { key, ranMs } }), context);
               }
               const own = (ends ?? []).filter((end) => !stopped.includes(end));

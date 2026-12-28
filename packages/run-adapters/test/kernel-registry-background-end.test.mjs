@@ -254,6 +254,14 @@ test("a person's stop ends the one command it names: the other goes on, and the 
   assert.deepEqual(backgroundAlive(hands).map((one) => one.id), ["2"]);
 });
 
+test("a tool that reads a person's stop before the runner's look does leaves that end to the look, once", async (t) => {
+  const { hands, r } = await started(t, "sleep 30");
+  await stopBackground(hands, "1");
+  assert.match((await r.invoke("bash_list", {}, { hands })).text, /^1: was stopped by the person at the terminal; /m);
+  assert.deepEqual(await looked(hands), [["1", STOPPED]]);
+  assert.deepEqual(await looked(hands), []);
+});
+
 test("a command that ignores TERM is killed", async (t) => {
   const { hands, r } = await started(t, "trap '' TERM; echo ready; sleep 30");
   await until(async () => (await r.invoke("bash_output", { id: "1" }, { hands })).text.includes("ready"), "its trap");

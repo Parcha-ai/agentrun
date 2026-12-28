@@ -63,11 +63,12 @@ const watchOf = (processes: Processes) => watched.get(processes) ?? watched.set(
 /** A start or a signal through the tools: whoever watches the run's processes looks now, not at its next turn of the clock. */
 const changed = (processes: Processes) => watchOf(processes).listeners.forEach((_, listen) => listen());
 
-/** An answer says these processes ended: their keys, kept as read. */
+/** An answer says these processes ended: their keys, kept as read. One a person stopped stays the look's to report, once
+ *  (lookBackground), since the run records it there. */
 function noteRead(processes: Processes, ended: readonly ProcessInfo[]): string[] {
   const watch = watchOf(processes);
   const keys = ended.map(keyOf);
-  for (const key of keys) watch.read.add(key);
+  for (const info of ended) if (!stoppedByPerson(watch.stopped, info)) watch.read.add(keyOf(info));
   if (ended.length) watch.alive = watch.alive.filter(({ id }) => !ended.some((info) => idIn(info) === id));
   return keys;
 }
@@ -515,6 +516,7 @@ export async function lookBackground(hands: Hands, told: ReadonlySet<string>, ah
   const ends: BackgroundEnd[] = [...watch.lost];
   for (const info of ended) {
     const stopped = stoppedByPerson(watch.stopped, info);
+    if (stopped) watch.read.add(keyOf(info));
     ends.push({ ...(stopped ? { stopped } : {}), key: keyOf(info), id: idIn(info), command: commandOf(info), how: stopped ? STOPPED_BY_PERSON : stateWords(stateOf(info)), ranMs: Math.max(0, (info.endedAt ?? now) - info.startedAt), ...(await tailOf(processes, info, ahead)), log: logOf(idIn(info)) });
   }
   return ends.sort((a, b) => Number(a.id) - Number(b.id));

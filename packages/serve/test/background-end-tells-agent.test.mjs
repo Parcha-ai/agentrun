@@ -1048,6 +1048,35 @@ test("a stopped command a tool's answer named as stopped, in a turn that ended w
   await run.release();
 });
 
+// A look still on its way keeps the next one from starting, so the model's own tool can read the stop first.
+for (const [turn, end, said] of [["ends well", "finish", 0], ["an Esc ends", "esc", 1]]) test(`a stop a tool read before the runner's look did, in a turn that ${turn}: on the record all the same, and ${said ? "said once" : "said no more"}`, { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  const run = await scenario(t, { box, open: true, steers: true, tools: boundTools(box) });
+  await until(() => run.sends.length === 1, "the job's turn");
+  const tool = (name, args, callId) => run.tools.find((one) => one.name === name).call(args, { callId, signal: run.io.signal });
+  await tool("bash_background", { command: "bash suite.sh" }, "call-1");
+  await quiet();
+  const { list } = box.hands.processes;
+  let answer;
+  box.hands.processes.list = async () => {
+    box.hands.processes.list = list;
+    const stood = await list();
+    await new Promise((resolve) => (answer = resolve));
+    return stood;
+  };
+  await until(() => answer, "a look on its way");
+  await stopOne(box, "1");
+  assert.match((await tool("bash_list", {}, "call-2")).text, /^1: was stopped by the person at the terminal; /m);
+  run[end]();
+  await quiet();
+  answer();
+  await until(async () => (await run.entries()).some((entry) => entry.kind === KINDS.backgroundStopped), "the stop on the record");
+  await says(run, "go on");
+  await until(() => run.sends.length === 2, "the message's turn");
+  assert.equal(run.notes.length, said, run.notes.join("\n"));
+  await run.release();
+});
+
 for (const replaced of [false, true]) test(`a runner lost after a person's stop, before the next message${replaced ? ", its computer with it" : ""}: the later claim starts no turn for it, and says who stopped it, once`, { timeout: 30_000 }, async (t) => {
   const box = computer();
   const first = await scenario(t, { box, open: true, tools: boundTools(box) });
