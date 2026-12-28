@@ -6,6 +6,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { connect as tcp } from "node:net";
+import { constants as osConstants } from "node:os";
 import { connect as tls } from "node:tls";
 import { basename, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -722,13 +723,101 @@ export const noAgentHint = (name, envName) => `Run agentrun ${name} in a checkou
  *  with the server's words on a line led by `say` ("agentrun codex"). If the server has no such agent, the line ends
  *  with `missing`. A start on a `body.revision` that is no longer the agent's current one (412) is sent once more, with
  *  the body `again` makes. */
-export async function startPane({ cli, target, io, say, agent, body, missing, again }) {
+/** What a hung-up terminal is told: nothing (its writes would fail). */
+export const QUIET = Object.freeze({ stdout: { write: () => true }, stderr: { write: () => true } });
+
+/** A command's exit status when a signal ended it: 128 and the signal's number, as a shell's. */
+export const signalled = (signal) => 128 + (osConstants.signals[signal] ?? 0);
+
+/** While a command starts, before its TUI: a Ctrl-C, SIGTERM or SIGHUP calls `undo(signal)` (a run it started, cancelled),
+ *  then each cleanup given to `also` (a folder made meanwhile), and exits as signalled says; a second signal meanwhile
+ *  ends it at once. `go()`, just before the TUI is started, hands signals on to it (true), or says a stop is under way
+ *  (false): then no TUI is started, and the stop ends the command (`stopping`, which never settles, is awaited). Handed
+ *  on, its handlers stay, taking no signal, until `off()` once the TUI's own are in place (childSignals): a signal that
+ *  met no handler between would end this process where it lands. */
+export function startingSignals(undo) {
+  const cleanups = [];
+  let stopping = false;
+  let handed = false;
+  const stop = async (signal) => {
+    if (handed) return;
+    stopping = true;
+    off();
+    try {
+      await undo(signal);
+    } finally {
+      for (const cleanup of cleanups) {
+        try {
+          cleanup();
+        } catch {
+          // Each tried; the exit is what matters.
+        }
+      }
+      process.exit(signalled(signal));
+    }
+  };
+  const off = () => ["SIGINT", "SIGTERM", "SIGHUP"].forEach((signal) => process.off(signal, stop));
+  ["SIGINT", "SIGTERM", "SIGHUP"].forEach((signal) => process.on(signal, stop));
+  return { also: (cleanup) => void cleanups.push(cleanup), go: () => !stopping && (handed = true), off, stopping: new Promise(() => {}) };
+}
+
+/** How long a cancel or an in-flight create may wait when stopped (CANCEL_MS, overridable in tests via AGENTRUN_CANCEL_MS). */
+const cancelMsOf = (env) => (/^[1-9]\d*$/.test(env?.AGENTRUN_CANCEL_MS ?? "") ? Number(env.AGENTRUN_CANCEL_MS) : CANCEL_MS);
+
+export async function startPane({ cli, target, io, say, agent, body, missing, again, ownMessages = 0, cancelMs = CANCEL_MS, flags = "" }) {
   const unread = await namedPaneCheck({ cli, target, io, say, agent, name: body.pane_name });
   if (unread) throw paneReadFailed({ cli, say, name: body.pane_name, refused: unread, missing });
-  const start = (sent) => call(cli, target, io, "POST", `/agents/${encodeURIComponent(agent)}/runs`, sent);
-  let made = await start(body);
-  if (made.refused?.status === 412 && body.revision !== undefined && again) made = await start(await again());
+  let inFlight;
+  let runId;
+  let existing = false;
+  let cancelled;
+  let stopped = false;
+  const ownRun = (why, said = io) => (cancelled ??= cancelUnattached({ cli, target, io: said, say, runId, ownMessages, deadlineMs: cancelMs, ...(why ? { why } : {}) }));
+  const starting = startingSignals(async (signal) => {
+    stopped = true;
+    const said = signal === "SIGHUP" ? QUIET : io;
+    if (runId === undefined && inFlight) {
+      let timer;
+      const done = await Promise.race([
+        inFlight.catch(() => undefined),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve({ late: true }), cancelMs);
+          timer.unref?.();
+        }),
+      ]);
+      clearTimeout(timer);
+      if (done?.late) {
+        said.stderr.write(`${say}: a run may have been started (no answer within ${Math.round(cancelMs / 1000)} s): check with agentrun runs list --agent ${agent}${flags}\n`);
+        return;
+      }
+      if (typeof done?.answer?.run_id === "string" && ID.test(done.answer.run_id)) {
+        runId = done.answer.run_id;
+        existing = done.answer.existing === true;
+      }
+    }
+    if (runId !== undefined && !existing) await ownRun("its terminal never attached", said);
+  });
+  const start = (sent) => (inFlight = call(cli, target, io, "POST", `/agents/${encodeURIComponent(agent)}/runs`, sent));
+  let made;
+  try {
+    made = await start(body);
+    inFlight = undefined;
+    if (stopped) return await starting.stopping;
+    if (made.refused?.status === 412 && body.revision !== undefined && again) {
+      const next = await again();
+      if (stopped) return await starting.stopping;
+      made = await start(next);
+      inFlight = undefined;
+      if (stopped) return await starting.stopping;
+    }
+  } catch (error) {
+    inFlight = undefined;
+    if (stopped) return await starting.stopping;
+    starting.off();
+    throw error;
+  }
   if (made.refused) {
+    starting.off();
     const words = `${spoken(made.refused.code)}: ${spoken(made.refused.message)}`;
     // A workspace out of credits (402 insufficient_credits): where to add funds, from the refusal.
     const funds = fundsLine(made.refused, consoleOf(target.base));
@@ -736,9 +825,17 @@ export async function startPane({ cli, target, io, say, agent, body, missing, ag
     const next = extra ? `${/[.!?]$/.test(words) ? "" : "."} ${extra}` : "";
     throw cli.fail(1, `${say}: the run was not started: ${words}${next}`);
   }
-  const runId = made.answer?.run_id;
-  if (typeof runId !== "string" || !ID.test(runId)) throw cli.fail(1, `${say}: the server started a run and named no run id.`);
-  return { runId, existing: made.answer?.existing === true };
+  runId = made.answer?.run_id;
+  if (typeof runId !== "string" || !ID.test(runId)) {
+    starting.off();
+    throw cli.fail(1, `${say}: the server started a run and named no run id.`);
+  }
+  existing = made.answer?.existing === true;
+  if (existing) {
+    starting.off();
+    return { runId, existing: true };
+  }
+  return { runId, existing: false, ownRun, starting };
 }
 
 /** A new run of pane CLI `name`'s agent on `harness` (`label` names the agent made for it): `{ runId, made, agent, model }`,
@@ -772,9 +869,10 @@ export async function startPaneRun({ cli, target, io, values, env, name, harness
     on = (own ?? bound ?? read?.definition)?.model;
     return { input: { content: values.task ?? "" }, ...(bound ? { repo } : {}), ...extra, ...(cap !== undefined ? { max_cost_usd: cap } : {}), ...(own?.revision !== undefined ? { revision: own.revision } : {}) };
   };
-  const started = await startPane({ cli, target, io, say, agent, body: await bodyOf(), missing, again: bodyOf });
+  const ownMessages = values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0;
+  const started = await startPane({ cli, target, io, say, agent, body: await bodyOf(), missing, again: bodyOf, ownMessages, cancelMs: cancelMsOf(env), flags: targetFlags(values) });
   io.stderr.write(`${say}: run ${started.runId}\n`);
-  return { runId: started.runId, made: !started.existing, agent, ...(typeof on === "string" && !started.existing ? { model: on } : {}) };
+  return { runId: started.runId, made: !started.existing, agent, ...(typeof on === "string" && !started.existing ? { model: on } : {}), ...(started.ownRun ? { ownRun: started.ownRun, starting: started.starting } : {}) };
 }
 
 /** What `say` (a pane command) tells a person who gave --max-cost-usd `asked` to a run already started (--run, or the

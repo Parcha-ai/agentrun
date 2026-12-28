@@ -98,7 +98,7 @@ const HISTORY = { history: [{ type: "user", uuid: "u-1", message: { role: "user"
  *  write; `closeWith` ({ code, reason, afterMs, once }) closes each socket, once the file `once` names exists when it
  *  names one, `endsWith` the status the run reads once it did, or its read, whose attach route then answers 404;
  *  `staleReads` the reads after it still answered as before (an end written just after the close). */
-async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, first = "queued", refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyCutMs, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, messageAnswers = [], cloud, history: conversation = HISTORY } = {}) {
+async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, first = "queued", refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyCutMs, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, messageAnswers = [], cloud, onCreate, history: conversation = HISTORY } = {}) {
   const seen = { requests: [], reads: [], creates: [], upgrades: [], cancels: 0, stalled: [], puts: [], messages: [] };
   let status = first;
   let stale = [];
@@ -124,7 +124,12 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
     const agent = /^\/v2\/agents\/([^/]+)(\/runs)?$/.exec(req.url);
     if (agent && !Object.hasOwn(agents, agent[1])) return json(404, { error: { code: "not_found", message: `no agent ${agent[1]}` } });
     if (agent && req.method === "GET" && !agent[2]) return json(200, { agent_id: agent[1], definition: agents[agent[1]], home_etag: '"rev-1"' });
-    if (agent && req.method === "POST") return seen.creates.push({ agent: agent[1], body: JSON.parse(body) }), json(201, { run_id: "run-7", status: "queued" });
+    if (agent && req.method === "POST") {
+      const entry = { agent: agent[1], body: JSON.parse(body) };
+      seen.creates.push(entry);
+      if (onCreate) return onCreate(entry, { req, res, json, seen });
+      return json(201, { run_id: "run-7", status: "queued" });
+    }
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && stall) return seen.stalled.push(res);
     if (req.method === "GET" && req.url === "/v2/runs/run-7") seen.reads.push(Date.now());
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && runAnswers.length) {
@@ -1008,6 +1013,32 @@ test("stopped while it starts (Ctrl-C, a SIGTERM), before its TUI: the run it st
     assert.equal(seen.cancels, 1, `${signal}: the run it started cancelled`);
     assert.match(err, /run run-7: cancellation requested, as its terminal never attached/);
     assert.equal(existsSync(join(dir, "saw.json")), false, "no TUI started");
+  }
+});
+
+test("stopped while its run is made (SIGINT, SIGTERM): the late run is cancelled once, it exits as signalled, and no TUI starts", { timeout: 60_000 }, async (t) => {
+  for (const [signal, group] of [["SIGTERM", false], ["SIGINT", true]]) {
+    const { dir, claude, env } = setUp(`claude-creating-${signal}`);
+    let release;
+    const { seen, base } = await standIn(t, {
+      onCreate: (_entry, { json }) => void (release = () => json(201, { run_id: "run-7", status: "queued" })),
+    });
+    const child = spawn(process.execPath, [BIN, "claude", "--agent", "coder", "--base-url", base, "--claude", claude], { env, cwd: dir, stdio: ["pipe", "pipe", "pipe"], detached: group });
+    t.after(() => child.kill("SIGKILL"));
+    let err = "";
+    child.stderr.on("data", (chunk) => (err += chunk));
+    const closed = once(child, "close");
+    await until(() => seen.creates.length === 1 && release !== undefined);
+    if (group) process.kill(-child.pid, signal);
+    else child.kill(signal);
+    await sleep(80);
+    release();
+    const [code] = await closed;
+    assert.equal(code, 128 + osConstants.signals[signal], `${signal}: ${err}`);
+    assert.equal(seen.cancels, 1, `${signal}: one cancel`);
+    assert.equal(seen.upgrades.length, 0, `${signal}: no probe started`);
+    assert.equal(existsSync(join(dir, "saw.json")), false, `${signal}: no TUI started`);
+    assert.match(err, /run run-7: cancellation requested, as its terminal never attached/);
   }
 });
 

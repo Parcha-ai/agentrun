@@ -2,9 +2,11 @@
 // terminal of the test's, attached to the run's socket on this CLI's token. Against a stand-in server: the agent's read
 // and make, the run's create, read and cancel, and the attach route's WebSocket speaking the attach frames.
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { constants as osConstants } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
@@ -56,7 +58,7 @@ const HISTORY = { history: [{ role: "user", content: "hello from the history", t
  *  a refusal), else 101 and the history; `closeWith` ({ code, reason }) closes each socket past the first (the TUI's,
  *  after the wait's probe) once its history is out, or with `closeOnce` the first of them alone. The read says what `run`
  *  holds, the test's to change, or what `reads(n, seen)` gives for the nth read; the TUI's dials are taken after `dialMs`; each upgrade is noted with `wake` where it asked to wake the run. */
-async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith, closeOnce = false, status = "running", pending, reads, dialMs = 0, onMessage, history } = {}) {
+async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith, closeOnce = false, status = "running", pending, reads, dialMs = 0, onCreate, onMessage, history } = {}) {
   const seen = { requests: [], made: [], creates: [], upgrades: [], wakes: [], messages: [], ws: [], cancels: 0, reads: 0 };
   const run = { run_id: "run-7", status, pending };
   let closes = 0;
@@ -80,7 +82,12 @@ async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith
     const agent = /^\/v2\/agents\/([^/]+)(\/runs)?$/.exec(req.url);
     if (agent && !Object.hasOwn(agents, agent[1])) return notFound();
     if (agent && req.method === "GET" && !agent[2]) return json(200, { agent_id: agent[1], definition: agents[agent[1]] });
-    if (agent && req.method === "POST") return seen.creates.push({ agent: agent[1], body: JSON.parse(body) }), json(201, { run_id: "run-7", status: "queued" });
+    if (agent && req.method === "POST") {
+      const entry = { agent: agent[1], body: JSON.parse(body) };
+      seen.creates.push(entry);
+      if (onCreate) return onCreate(entry, { req, res, json, seen });
+      return json(201, { run_id: "run-7", status: "queued" });
+    }
     if (req.method === "GET" && req.url === "/v2/runs/run-7") return json(200, reads?.(++seen.reads, seen) ?? run);
     if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) return json(200, { rows: [], has_more: false, next_after: 0 });
     if (req.method === "POST" && req.url === "/v2/runs/run-7/messages") {
@@ -833,4 +840,132 @@ test("a lost answer, sent again and refused with 429: the next send keeps the ke
   run.term.type("\r");
   await until(() => stand.seen.messages.length === 3, "the third POST");
   assert.equal(new Set(stand.seen.messages.map((m) => m.key)).size, 1, "one key");
+});
+
+/** Spawn `agentrun pi` as its own process so signals reach it as a person's do. */
+const PI_CHILD = `
+import { runLocal } from ${JSON.stringify(new URL("../lib/cli.mjs", import.meta.url).href)};
+import { PI } from ${JSON.stringify(new URL("../lib/pi.mjs", import.meta.url).href)};
+const io = { stdin: { isTTY: true }, stdout: { isTTY: true, write: (s) => process.stdout.write(s) }, stderr: process.stderr };
+process.exit(await runLocal(PI, process.argv.slice(1), process.env, io));
+`;
+function piProcess(t, base, { extraEnv = {}, detached = false } = {}) {
+  const { dir, env } = scratch("pi-create-stop");
+  const child = spawn(process.execPath, ["--input-type=module", "-e", PI_CHILD, "pi", "--agent", "box", "--base-url", base], { env: { ...env, AGENTRUN_API_KEY: TOKEN, ...extraEnv }, cwd: dir, stdio: ["pipe", "pipe", "pipe"], detached });
+  t.after(() => child.kill("SIGKILL"));
+  const job = { child, err: "", out: "", closed: once(child, "close") };
+  child.stderr.on("data", (chunk) => (job.err += chunk));
+  child.stdout.on("data", (chunk) => (job.out += chunk));
+  return job;
+}
+
+test("stopped while its run is made (SIGINT, SIGTERM): the late run is cancelled once, it exits as signalled, and no TUI starts", { timeout: 60_000 }, async (t) => {
+  for (const [signal, group] of [["SIGTERM", false], ["SIGINT", true]]) {
+    let release;
+    const { seen, base } = await standIn(t, {
+      agents: { box: SANDBOX },
+      onCreate: (_entry, { json }) => void (release = () => json(201, { run_id: "run-7", status: "queued" })),
+    });
+    const job = piProcess(t, base, { detached: group });
+    await until(() => seen.creates.length === 1 && release !== undefined, `${signal}: create in flight`);
+    if (group) process.kill(-job.child.pid, signal);
+    else job.child.kill(signal);
+    await sleep(80);
+    release();
+    const [code] = await job.closed;
+    assert.equal(code, 128 + osConstants.signals[signal], `${signal}: ${job.err}`);
+    assert.equal(seen.cancels, 1, `${signal}: one cancel`);
+    assert.equal(seen.upgrades.length, 0, `${signal}: no TUI started`);
+    assert.match(job.err, /run run-7: cancellation requested, as its terminal never attached/);
+  }
+});
+
+test("stopped while its run is made: SIGHUP is silent, a 402 or existing run is not cancelled, a silent server prints the list line, and a second signal ends at once", { timeout: 60_000 }, async (t) => {
+  // SIGHUP: one cancel, nothing printed.
+  {
+    let release;
+    const { seen, base } = await standIn(t, {
+      agents: { box: SANDBOX },
+      onCreate: (_entry, { json }) => void (release = () => json(201, { run_id: "run-7", status: "queued" })),
+    });
+    const job = piProcess(t, base);
+    await until(() => seen.creates.length === 1 && release !== undefined, "SIGHUP: create in flight");
+    job.child.kill("SIGHUP");
+    await sleep(80);
+    release();
+    const [code] = await job.closed;
+    assert.equal(code, 128 + osConstants.signals.SIGHUP, job.err);
+    assert.equal(seen.cancels, 1, "SIGHUP: one cancel");
+    assert.equal(job.err, "", "SIGHUP: nothing printed on stderr");
+    assert.equal(job.out, "", "SIGHUP: nothing printed on stdout");
+    assert.equal(seen.upgrades.length, 0, "SIGHUP: no TUI started");
+  }
+
+  // Refused with 402 while stopped: no cancel, exit as signalled.
+  {
+    let release;
+    const { seen, base } = await standIn(t, {
+      agents: { box: SANDBOX },
+      onCreate: (_entry, { json }) => void (release = () => json(402, { error: { code: "insufficient_credits", message: "out of credits" } })),
+    });
+    const job = piProcess(t, base);
+    await until(() => seen.creates.length === 1 && release !== undefined, "402: create in flight");
+    job.child.kill("SIGTERM");
+    await sleep(80);
+    release();
+    const [code] = await job.closed;
+    assert.equal(code, 128 + osConstants.signals.SIGTERM, job.err);
+    assert.equal(seen.cancels, 0, "402: no cancel");
+  }
+
+  // Never answered (shortened bound): one line saying a run may have been started and how to list runs, exit as signalled.
+  {
+    const { seen, base } = await standIn(t, {
+      agents: { box: SANDBOX },
+      onCreate: () => {},
+    });
+    const job = piProcess(t, base, { extraEnv: { AGENTRUN_CANCEL_MS: "400" } });
+    await until(() => seen.creates.length === 1, "unanswered: create in flight");
+    job.child.kill("SIGTERM");
+    const [code] = await job.closed;
+    assert.equal(code, 128 + osConstants.signals.SIGTERM, job.err);
+    assert.equal(seen.cancels, 0, "unanswered: no cancel");
+    assert.match(job.err, /^agentrun pi: a run may have been started .*: check with agentrun runs list --agent box\b/m);
+  }
+
+  // Second signal meanwhile: ends at once.
+  {
+    const { seen, base } = await standIn(t, {
+      agents: { box: SANDBOX },
+      onCreate: () => {},
+    });
+    const job = piProcess(t, base);
+    await until(() => seen.creates.length === 1, "second signal: create in flight");
+    job.child.kill("SIGTERM");
+    await sleep(80);
+    const secondAt = Date.now();
+    job.child.kill("SIGTERM");
+    const [code, sig] = await job.closed;
+    assert.ok(Date.now() - secondAt < 2_000, `ended ${Date.now() - secondAt} ms after second signal`);
+    assert.ok(sig === "SIGTERM" || code === 128 + osConstants.signals.SIGTERM, `code=${code} sig=${sig}`);
+    assert.equal(seen.cancels, 0, "second signal: no cancel");
+  }
+
+  // existing: true: not this command's run, so never cancelled.
+  {
+    let release;
+    const { seen, base } = await standIn(t, {
+      agents: { box: SANDBOX },
+      onCreate: (_entry, { json }) => void (release = () => json(200, { run_id: "run-7", status: "running", existing: true })),
+    });
+    const job = piProcess(t, base);
+    await until(() => seen.creates.length === 1 && release !== undefined, "existing: create in flight");
+    job.child.kill("SIGTERM");
+    await sleep(80);
+    release();
+    const [code] = await job.closed;
+    assert.equal(code, 128 + osConstants.signals.SIGTERM, job.err);
+    assert.equal(seen.cancels, 0, "existing: no cancel");
+    assert.equal(seen.upgrades.length, 0, "existing: no TUI started");
+  }
 });

@@ -14,9 +14,9 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { attachOf, refusal, refusedClose } from "./claude.mjs";
-import { endedFirst, QUIET, startingSignals } from "./codex.mjs";
+import { endedFirst } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, call, cancelUnattached, endOf, endRead, goOn, ID, paneUp, PAUSED_POLL_MS, READY_MS, REFUSED, refusedMessages, sayCapKept, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, call, endOf, endRead, goOn, ID, paneUp, PAUSED_POLL_MS, QUIET, READY_MS, REFUSED, refusedMessages, sayCapKept, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
 
 /** The model of the agent this command makes on AgentRun cloud when there is none to run, by its provider there: the
  *  cloud takes no bare id on pi. Any other server's own model is the one its agents are made on: it may reach no other. */
@@ -69,19 +69,9 @@ export const PI = {
     let over;
     let path;
     try {
-      let made = false;
-      if (runId === undefined) ({ runId, made, agent } = await startPaneRun({ cli, target, io, values, env, name: "pi", harness: "pi", label: "pi", variable: "AGENTRUN_PI_AGENT", madeOn: PI_MODEL }));
+      if (runId === undefined) ({ runId, agent, ownRun, starting } = await startPaneRun({ cli, target, io, values, env, name: "pi", harness: "pi", label: "pi", variable: "AGENTRUN_PI_AGENT", madeOn: PI_MODEL }));
       capLine = values.run !== undefined ? await sayCapKept({ cli, target, io, say, runId, cap }) : undefined;
       path = attachPath(target, runId, "pi");
-      // A run this command started that its TUI never came to is cancelled while it holds no work but this command's (as
-      // claude.mjs), once, whichever way that happens: refused, no session in time, a stop before the TUI, or a TUI the
-      // run never sent anything. A run named with --run is the person's own, never cancelled here.
-      let cancelled;
-      const ownMessages = values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0;
-      if (made) ownRun = (why, said = io) => (cancelled ??= cancelUnattached({ cli, target, io: said, say, runId, ownMessages, ...(why ? { why } : {}) }));
-      // Stopped while it starts (Ctrl-C, a SIGTERM, a closed terminal), before its TUI: that run goes too. A hung-up terminal
-      // (SIGHUP) is told nothing.
-      starting = ownRun ? startingSignals((signal) => ownRun("its terminal never attached", signal === "SIGHUP" ? QUIET : io)) : undefined;
       // The wait for the run's session stops at a refusal of the attach route as the TUI's own dial does (a 4xx but 408 and
       // 429), but for its 404: a session not up yet. A --run already waiting on a pending question skips paneUp so the TUI
       // can show and answer it even if the session was released (404).

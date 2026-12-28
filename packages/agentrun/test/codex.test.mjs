@@ -58,7 +58,7 @@ c.on("data", (d) => {
 /** A Codex agent's definition as the server answers it: Codex's harness on a sandbox. */
 const CODEX_SANDBOX = { harness: "codex", computer: { kind: "sandbox", provider: "e2b" } };
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0, pauseMissed, pausedAfterMs, refusedOncePaused = false, slowOncePaused = false, limitedOnce } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0, pauseMissed, pausedAfterMs, refusedOncePaused = false, slowOncePaused = false, limitedOnce, onCreate } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [], agentReads: 0, messages: [] };
   // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
   const held = [];
@@ -100,8 +100,11 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
       return res.writeHead(said.status, { "content-type": "application/json" }).end(said.body);
     }
     if (req.method === "POST" && req.url === `/v2/agents/${agent}/runs`) {
-      seen.creates.push(JSON.parse(body));
-      return res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status: "queued", ...(existing ? { existing: true } : {}) }));
+      const entry = JSON.parse(body);
+      seen.creates.push(entry);
+      const reply = (code, value) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(value));
+      if (onCreate) return onCreate(entry, { req, res, json: reply, seen });
+      return reply(201, { run_id: "run-7", status: "queued", ...(existing ? { existing: true } : {}) });
     }
     // `readDelayMs`: the run's read answered that late once the session was probed (the refused attach's cancel reads it).
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && readDelayMs && seen.probes > 0) await new Promise((resolve) => setTimeout(resolve, readDelayMs));
@@ -2371,6 +2374,32 @@ test("stopped while it starts (Ctrl-C, a SIGTERM), before Codex: the run it crea
   await named.closed;
   assert.equal(seen.cancels, undefined, "a run named with --run is the person's own");
   assert.equal(existsSync(join(dir, "saw.json")), false, "no Codex started");
+});
+
+test("stopped while its run is made (SIGINT, SIGTERM): the late run is cancelled once, it exits as signalled, and no Codex starts", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-creating");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const runEnv = { ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") };
+  for (const [signal, group] of [["SIGTERM", false], ["SIGINT", true]]) {
+    let release;
+    const { seen, base } = await standIn(t, {
+      onCreate: (_entry, { json }) => void (release = () => json(201, { run_id: "run-7", status: "queued" })),
+    });
+    const job = codexJob(t, runEnv, ["--agent", "coder", "--base-url", base, "--codex", codex], dir);
+    await until(() => seen.creates.length === 1 && release !== undefined);
+    if (group) process.kill(-job.child.pid, signal);
+    else job.child.kill(signal);
+    await sleep(80);
+    release();
+    const [code] = await job.closed;
+    assert.equal(code, 128 + osConstants.signals[signal], `${signal}: ${job.err}`);
+    assert.equal(seen.cancels?.length, 1, `${signal}: one cancel`);
+    assert.equal(seen.probes, 0, `${signal}: no probe started`);
+    assert.equal(existsSync(join(dir, "saw.json")), false, `${signal}: no Codex started`);
+    assert.match(job.err, /run run-7: cancellation requested, as its terminal never attached/);
+  }
 });
 
 test("a SIGTERM while Codex runs ends the command at once, a read of the run the server never answers included", { timeout: 60_000 }, async (t) => {

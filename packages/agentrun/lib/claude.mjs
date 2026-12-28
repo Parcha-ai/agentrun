@@ -16,9 +16,9 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
-import { childSignals, endedFirst, keptTerminal, QUIET, signalled, startingSignals, textMessages } from "./codex.mjs";
+import { childSignals, endedFirst, keptTerminal, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, cancelUnattached, CLOSE_MS, endOf, goOn, ID, paneUp, probe, recordPace, REFUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, endOf, goOn, ID, paneUp, probe, QUIET, recordPace, REFUSED, sayCapKept, signalled, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
 
 /** The ends a message goes on from, with the conversation as it was. */
@@ -185,20 +185,11 @@ export const CLAUDE = {
     if (values.run !== undefined && values.task !== undefined) io.stderr.write(`${say}: --task is not sent with --run: send it with agentrun runs message RUN_ID --content TEXT\n`);
     let agent;
     let model;
-    let made = false;
-    if (runId === undefined) ({ runId, made, agent, model } = await startPaneRun({ cli, target, io, values, env, name: "claude", harness: "claude-agent", label: "Claude Code", variable: "AGENTRUN_CLAUDE_AGENT", model: ownModel(env) }));
+    let ownRun;
+    let starting;
+    if (runId === undefined) ({ runId, agent, model, ownRun, starting } = await startPaneRun({ cli, target, io, values, env, name: "claude", harness: "claude-agent", label: "Claude Code", variable: "AGENTRUN_CLAUDE_AGENT", model: ownModel(env) }));
     const capLine = values.run !== undefined ? await sayCapKept({ cli, target, io, say, runId, cap }) : undefined;
     const path = attachPath(target, runId, "claude");
-    // A run this command started whose TUI never comes to it is cancelled while it holds no work but this command's (as
-    // codex.mjs), once, whichever way that happens: refused, no session in time, a read that failed, no conversation read,
-    // or a TUI that never started. `why` ends the line said.
-    // Once: a later call (a signal while a refusal's cancel is out) waits on the same cancel rather than ending first.
-    let cancelled;
-    const ownMessages = values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0;
-    const ownRun = made ? (why, said = io) => (cancelled ??= cancelUnattached({ cli, target, io: said, say, runId, ownMessages, ...(why ? { why } : {}) })) : undefined;
-    // Stopped while it starts (Ctrl-C, a SIGTERM, a closed terminal), before its TUI: that run goes too. A hung-up terminal
-    // (SIGHUP) is told nothing.
-    const starting = ownRun ? startingSignals((signal) => ownRun("its terminal never attached", signal === "SIGHUP" ? QUIET : io)) : undefined;
     let over;
     // The wait for the run's session stops at a refusal of the attach route as the shim's own does (a 4xx but 408 and
     // 429), but for its 404: a session not up yet.

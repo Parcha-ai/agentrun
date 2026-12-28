@@ -7,9 +7,9 @@ import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { attachOf, closedWords, refusal, refusedClose } from "./claude.mjs";
-import { childSignals, endChild, endedFirst, keptTerminal, QUIET, signalled, startingSignals } from "./codex.mjs";
+import { childSignals, endChild, endedFirst, keptTerminal } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, cancelUnattached, endOf, endRead, goOn, ID, paneUp, REFUSED, refusedMessages, sayCapKept, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, endOf, endRead, goOn, ID, paneUp, QUIET, REFUSED, refusedMessages, sayCapKept, signalled, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
 import { cacheOf, PinError } from "./pin.mjs";
 import { inert } from "./run-line.mjs";
 
@@ -75,16 +75,11 @@ export async function runTui(tui, { values, env, io, cli }) {
   if (runId !== undefined && values.task !== undefined) io.stderr.write(`${say}: --task is not sent with --run: send it with agentrun runs message RUN_ID --content TEXT\n`);
   let agent;
   let model;
-  let made = false;
-  if (runId === undefined) ({ runId, made, agent, model } = await startPaneRun({ cli, target, io, values, env, name: tui.name, harness: tui.harness, label: tui.label, variable: tui.variable }));
+  let ownRun;
+  let starting;
+  if (runId === undefined) ({ runId, agent, model, ownRun, starting } = await startPaneRun({ cli, target, io, values, env, name: tui.name, harness: tui.harness, label: tui.label, variable: tui.variable }));
   const capLine = values.run !== undefined ? await sayCapKept({ cli, target, io, say, runId, cap }) : undefined;
   const path = attachPath(target, runId, tui.name);
-  // A run this command started whose TUI never comes to it is cancelled while it holds no work but this command's: once,
-  // whichever way that happens, and a later call waits on the same cancel.
-  let cancelled;
-  const ownMessages = values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0;
-  const ownRun = made ? (why, said = io) => (cancelled ??= cancelUnattached({ cli, target, io: said, say, runId, ownMessages, ...(why ? { why } : {}) })) : undefined;
-  const starting = ownRun ? startingSignals((signal) => ownRun("its terminal never attached", signal === "SIGHUP" ? QUIET : io)) : undefined;
   let over;
   const waitRefusal = (status) => status !== 404 && refusal(status);
   try {
