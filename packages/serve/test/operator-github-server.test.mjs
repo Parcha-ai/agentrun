@@ -79,7 +79,7 @@ const FAKE_ARCHIL = "fake-test-key-archil-op-0001";
 const UNSET = ["AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "AGENTRUN_UPLOAD_RETENTION"];
 
 /** A Mode 2 server apart from its runner, with a launch hook whose host mints each run's token at the fake GitHub. */
-async function split(t, { childRuns, envWith } = {}) {
+async function split(t, { childRuns, envWith, expiresIn } = {}) {
   withEnv(t, { ARCHIL_API_KEY: FAKE_ARCHIL, AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") }, ["ARCHIL_API_KEY", ...UNSET]);
   const github = await startFauxGitHub();
   t.after(() => github.close());
@@ -89,7 +89,7 @@ async function split(t, { childRuns, envWith } = {}) {
     if (sent.kind !== "github_token") return res.writeHead(200, { "content-type": "application/json" }).end("{}");
     const token = await (await fetch(`${github.url}/app/installations/1/access_tokens`, { method: "POST", body: "{}" })).json();
     minted.push(token.token);
-    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ token: token.token, expires_at: token.expires_at }));
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ token: token.token, expires_at: expiresIn === undefined ? token.expires_at : new Date(Date.now() + expiresIn).toISOString() }));
   });
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "operator-github-"));
   const data = join(dir, "server");
@@ -222,6 +222,37 @@ test("the operator's token leaves the other runs' kept listings as they were bui
   const after = await keptOf(plain);
   assert.equal(after.listing.cut, before.listing.cut, "the token is no part of what the first run's listing was cut of");
   assert.deepEqual([after.listMark, after.behind], [before.listMark, false], "and it was not built again");
+});
+
+test("the operator's token leaves the other runs' cut texts as they are: their next read cuts no row of them again", { timeout: 180_000 }, async (t) => {
+  const { cutPasses } = await import("../dist/key-refusal.js");
+  const { CLOCK_SLACK_MS } = await import("../dist/token-made.js");
+  // The token expires far enough ahead that its time, less the clocks' slack, is after the first read.
+  const { api, minted } = await split(t, { expiresIn: 60 * 60_000 + CLOCK_SLACK_MS });
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("builder", { harness: "pi", tools: ["bash"] })))).status, 201);
+  const run = async (commands, more = {}) => {
+    const started = await whenFree(() => api("POST", "/agents/builder/runs", { input: { content: `Email calls: ${JSON.stringify(commands.map((command) => ["bash", { command }]))}` }, ...more }));
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    await follow(api, started.body.run_id, ["completed", "failed"], { deadlineMs: 120_000 });
+    return started.body.run_id;
+  };
+  const plain = await run(Array.from({ length: 8 }, (_, i) => `echo line ${i}`));
+  // Its rows through the calls-free read a page follows, and what that read cut: nothing once it is read twice.
+  const read = async () => {
+    const before = cutPasses.count;
+    const { body } = await api("GET", `/runs/${plain}/timeline?limit=100`);
+    return { rows: JSON.stringify(body.rows ?? body), cut: cutPasses.count - before };
+  };
+  const settled = await until(async () => {
+    const now = await read();
+    return now.cut === 0 && now;
+  }, 15_000, "the first run's rows never settled");
+  await run(["echo hi"], { github: "operator" });
+  assert.equal(minted.length, 1, "the second run was given a token");
+  const after = await read();
+  assert.equal(after.rows, settled.rows);
+  // The run's title is cut at each build, whatever is held: it is not among the rows.
+  assert.ok(after.cut <= 2, `no row of the first run was cut again: ${after.cut}`);
 });
 
 test("Mode 2: a run started without the field asks nothing and its command gets no token", { timeout: 180_000 }, async (t) => {

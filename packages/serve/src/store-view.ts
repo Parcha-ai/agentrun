@@ -90,6 +90,7 @@ import { answerBudget, childRow, CUT_ENTRY, forgetServedAnswers, isCliRecord, LI
 import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { costOfRun, type RunReadState, readRun, readRunReads, runReadState } from "./store-reads/runs.js";
 import { feedbackOf, type KeptEnd, keptEndOf } from "./runner/feedback-round.js";
+import type { MadeAt } from "./token-made.js";
 import { CutNotReadYet, type RunCut, runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
 import { RowCutUnserved } from "./row-cut-pool.js";
 import { Turns } from "./turns.js";
@@ -125,6 +126,8 @@ export interface ViewDeps {
   readonly serverSecrets: () => string[];
   /** Those of serverSecrets that are made while the server runs and soon stop working (ServerSecrets.passingValues). */
   readonly passingSecrets?: () => string[];
+  /** When one of them was made (token-made.ts). */
+  readonly madeAt?: MadeAt;
   readonly signIns?: SignInReader;
   /** The server's seal key, which opens what a run's caller handed it while its launch holds it (run-cut.ts runCutValues);
    *  undefined when it has none, and a run that holds some is then withheld. */

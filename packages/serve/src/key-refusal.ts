@@ -76,17 +76,32 @@ export const redactionWindow = (secrets: readonly string[], shown = SHOWN): numb
  *  starts before SHOWN, so it ends inside that head and is found whole; one that starts later is never shown. So a long
  *  error costs no more to redact than a short one, whatever it holds. `shown`: a head of another length, for a reader
  *  that is shown more. */
-export function redacted(text: string, secrets: readonly string[], shown = SHOWN): string {
+export const redacted = (text: string, secrets: readonly string[], shown = SHOWN): string => redactedRead(text, secrets, shown).made;
+
+/** What a cut made of a text, and whether it cut nothing at all of what it read (`whole`): no value and no shape found in
+ *  any form, so what it made is the text's own. */
+export type CutRead<T> = { readonly made: T; readonly whole: boolean };
+
+/** Whether `out`, what redactSecrets made of `read`, is all of it: nothing cut in place, nothing withheld. A text that
+ *  holds the mark itself says nothing either way, so it counts as cut. */
+const uncut = (read: string, out: string): boolean => out === read && !read.includes("[redacted]");
+
+/** redacted, and whether it cut nothing of the head it read, its end past what is shown included. */
+export function redactedRead(text: string, secrets: readonly string[], shown = SHOWN): CutRead<string> {
   cutPasses.count++;
   const window = redactionWindow(secrets, shown);
-  if (text.length <= window) return redactSecrets(text, secrets, Buffer.byteLength(text));
-  const out = redactSecrets(text.slice(0, window), secrets, window * 4);
+  if (text.length <= window) {
+    const out = redactSecrets(text, secrets, Buffer.byteLength(text));
+    return { made: out, whole: uncut(text, out) };
+  }
+  const head = text.slice(0, window);
+  const out = redactSecrets(head, secrets, window * 4);
   // A replacement moves what follows it left by at most S characters in all: the shortening, plus 2 for each "[redacted]"
   // (a value of 8 or 9 characters grows into it). So output[0, shown - S) comes from raw text before `shown`, where every
   // key that starts ends inside the window and was found whole; past that, a copy the window cut could come into view.
   const shift = window - out.length + 2 * out.split("[redacted]").length - 2;
   const keep = shown - shift;
-  return keep <= 0 ? "[redacted]" : `${out.slice(0, keep)}...`;
+  return { made: keep <= 0 ? "[redacted]" : `${out.slice(0, keep)}...`, whole: uncut(head, out) };
 }
 
 /** The most of a run's answer one redaction pass reads: learning's redactSecrets restarts after each overlapping match,
@@ -194,9 +209,13 @@ export function redactedCall(text: string, secrets: readonly string[], shown: nu
  *  (a call's arguments or a web call's output: TimelineOptions.holds). `held`: spans of `text` cut in place beside its
  *  own finds, so a value read wholly inside one of them is taken there (sdk/runs.ts withheldParts: a part withheld by
  *  itself). */
-export function withheldWhole(text: string, secrets: readonly string[], held: readonly (readonly [number, number])[] = []): boolean {
+export const withheldWhole = (text: string, secrets: readonly string[], held: readonly (readonly [number, number])[] = []): boolean => withheldRead(text, secrets, held).made;
+
+/** withheldWhole, and whether nothing of the text is cut at all. */
+export function withheldRead(text: string, secrets: readonly string[], held: readonly (readonly [number, number])[] = []): CutRead<boolean> {
   cutPasses.count++;
-  return redactSecrets(text, secrets, Number.POSITIVE_INFINITY, held) === "[redacted]";
+  const out = redactSecrets(text, secrets, Number.POSITIVE_INFINITY, held);
+  return { made: out === "[redacted]", whole: uncut(text, out) };
 }
 
 /** Whether the text a reader is about to be shown (`shown`, what the caller returns) holds a held value, or the joined
