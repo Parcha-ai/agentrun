@@ -2513,20 +2513,30 @@ class SqliteStore implements Store, LeaseStore {
         const place = `CASE WHEN ${waits} THEN CASE ${pending("kind")} WHEN 'question' THEN 1 WHEN 'stopped' THEN NULL ELSE CASE WHEN ${pending("kind")} IS NOT NULL THEN 2 END END
               WHEN runs.list_status = 'working' OR (runs.list_status IS NULL AND runs.state = 'running') THEN 3
               WHEN runs.list_status = 'queued' OR (runs.list_status IS NULL AND runs.state = 'queued') THEN 4 END`;
-        const rows = await db.all<{ agent_id: string; asks: number; waiting: number; working: number; queued: number; last_at: number | string; top: string | null }>(
-          `SELECT agent_id, SUM(CASE WHEN place = 1 THEN 1 ELSE 0 END) AS asks, SUM(CASE WHEN place = 2 THEN 1 ELSE 0 END) AS waiting,
-                  SUM(CASE WHEN place = 3 THEN 1 ELSE 0 END) AS working, SUM(CASE WHEN place = 4 THEN 1 ELSE 0 END) AS queued,
-                  MAX(started_at) AS last_at, MAX(CASE WHEN turn = 1 AND place IS NOT NULL THEN id END) AS top
-             FROM (SELECT id, agent_id, started_at, place,
-                          ROW_NUMBER() OVER (PARTITION BY agent_id ORDER BY COALESCE(place, 9), COALESCE(since, '') DESC, started_at DESC, id DESC) AS turn
-                     FROM (SELECT runs.id, runs.agent_id, runs.started_at, ${place} AS place, CASE WHEN ${waits} THEN ${since} END AS since
-                             FROM runs JOIN agents ON agents.id = runs.agent_id
-                            WHERE runs.agent_id IN (${agentIds.map(() => "?").join(", ")}) AND runs.${NOT_A_LEARNING_RUN} AND ${NOT_A_SHADOW_RUN} AND runs.purged_at IS NULL
-                              AND COALESCE(runs.archived_at, agents.archived_at) IS NULL${workspace === undefined ? "" : " AND COALESCE(runs.workspace, agents.workspace) = ?"}) AS placed) AS turned
-            GROUP BY agent_id`,
-          ...agentIds, ...(workspace === undefined ? [] : [workspace]),
+        const marks = agentIds.map(() => "?").join(", ");
+        const shown = `runs.${NOT_A_LEARNING_RUN} AND ${NOT_A_SHADOW_RUN} AND runs.purged_at IS NULL AND runs.archived_at IS NULL${workspace === undefined ? "" : " AND COALESCE(runs.workspace, agents.workspace) = ?"}`;
+        const inWorkspace = workspace === undefined ? [] : [workspace];
+        // Two short reads, neither of which grows with the runs that are over: those going, by runs_by_list_status and
+        // runs_claimable, and each agent's newest from runs_by_agent.
+        const rows = await db.all<{ agent_id: string; asks: number | null; waiting: number | null; working: number | null; queued: number | null; last_at: number | string | null; top: string | null }>(
+          `SELECT agents.id AS agent_id, stand.asks, stand.waiting, stand.working, stand.queued, stand.top,
+                  (SELECT runs.started_at FROM runs WHERE runs.agent_id = agents.id AND ${shown} ORDER BY runs.started_at DESC LIMIT 1) AS last_at
+             FROM agents LEFT JOIN (
+               SELECT agent_id, SUM(CASE WHEN place = 1 THEN 1 ELSE 0 END) AS asks, SUM(CASE WHEN place = 2 THEN 1 ELSE 0 END) AS waiting,
+                      SUM(CASE WHEN place = 3 THEN 1 ELSE 0 END) AS working, SUM(CASE WHEN place = 4 THEN 1 ELSE 0 END) AS queued,
+                      MAX(CASE WHEN turn = 1 THEN id END) AS top
+                 FROM (SELECT id, agent_id, place, ROW_NUMBER() OVER (PARTITION BY agent_id ORDER BY place, COALESCE(since, '') DESC, started_at DESC, id DESC) AS turn
+                         FROM (SELECT runs.id, runs.agent_id, runs.started_at, ${place} AS place, CASE WHEN ${waits} THEN ${since} END AS since
+                                 FROM (SELECT id FROM runs WHERE list_status IN ('input_required', 'working', 'queued')
+                                       UNION ALL SELECT id FROM runs WHERE state IN ('queued', 'running') AND list_status IS NULL) AS going
+                                      CROSS JOIN runs JOIN agents ON agents.id = runs.agent_id
+                                WHERE runs.id = going.id AND runs.agent_id IN (${marks}) AND ${shown}) AS placed
+                        WHERE place IS NOT NULL) AS turned
+                GROUP BY agent_id) AS stand ON stand.agent_id = agents.id
+            WHERE agents.id IN (${marks}) AND agents.archived_at IS NULL`,
+          ...inWorkspace, ...agentIds, ...inWorkspace, ...agentIds,
         );
-        for (const row of rows) out.set(row.agent_id, {
+        for (const row of rows) if (row.last_at !== null) out.set(row.agent_id, {
           asks: Number(row.asks), waiting: Number(row.waiting), working: Number(row.working), queued: Number(row.queued), lastAt: Number(row.last_at), ...(row.top === null ? {} : { top: row.top }),
         });
         return out;
