@@ -342,6 +342,22 @@ export async function refuseLowerCapWhileEarlierRunner(runners: Pick<Runners, "l
   await refuseWhileEarlierRunner(runners, build, compatible, "max_cost_usd", LOWER_CAP_FLOOR, "it would run the turn under the run's old cap");
 }
 
+/** The first release whose runner goes on with a run on another version of its agent (revisionmove/1): one before it takes
+ *  the version and leaves a harness's conversation on the instructions and tools it began with. Set past
+ *  the newest release as the change lands, by LOWER_CAP_FLOOR's rule. */
+export const REVISION_MOVE_FLOOR = "0.1.0-beta.1553";
+const knowsRevisionMove = (beside: BesideRunner | undefined) => (version: string | null, server: string, row: RunnerRow): boolean =>
+  knowsSince(REVISION_MOVE_FLOOR, version, server) || (beside !== undefined && version === server && row.runner === beside.runner && row.incarnation === beside.incarnation);
+/** Refuses a message sent with `revision` while a runner that does not know it is there. 503 `unavailable`, retryable:
+ *  nothing is written. */
+export async function refuseRevisionMoveWhileEarlierRunner(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsRevisionMove(beside), "revision", REVISION_MOVE_FLOOR, "it could go on with the instructions of the version the run was on");
+}
+/** features.messages.revision (GET /capabilities): true while such a message is not refused for a runner there. */
+export async function revisionMoveKnown(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsRevisionMove(beside)(row.version, build, row));
+}
+
 /** Refuses a message sent with `expect_mode` while a runner that does not know it (knowsExpectMode) is there, by
  *  refuseLearnWhileEarlierRunner's rule: such a runner's end would open a completed run again for a steer its host held
  *  no turn for. 503 `unavailable`, retryable: nothing is written. */
@@ -547,12 +563,10 @@ export function knowsModelLogin(version: string | null, server: string = RUNNER_
 /** The first release whose runners run a run on a ChatGPT login its host supplies (`model_access` provider `chatgpt`). A
  *  runner that knows the field and not the provider can't read the launch, and refuses every such claim; one that knows
  *  neither would run it on a key. Nor does either leave out the reasoning sealed for the login once the run is on a key, so
- *  the floor holds for the run's whole life. The first release that can also hold Codex's network (login-egress.ts): one
- *  before it refuses such a run at its claim where that is asked for. By EXPECT_MODE_FLOOR's rule: past the newest release
- *  tag when this was written (v0.1.0-beta.1519), with room for the releases cut before it lands: a release at or past it
- *  without this change moves the floor past that release. Once it has shipped, the floor moves down to the first release
- *  tag that carries it. */
-export const CHATGPT_LOGIN_FLOOR = "0.1.0-beta.1800";
+ *  the floor holds for the run's whole life. It can also hold Codex's network (login-egress.ts): a runner before that
+ *  refuses such a run at its claim where that is asked for. v0.1.0-beta.1537 is the first release tag that carries all of
+ *  it: v0.1.0-beta.1536 was cut before the network hold landed. */
+export const CHATGPT_LOGIN_FLOOR = "0.1.0-beta.1537";
 
 /** Whether a runner whose row says `version` runs a run on its host's ChatGPT login (CHATGPT_LOGIN_FLOOR), by knowsLearn's
  *  rule. */

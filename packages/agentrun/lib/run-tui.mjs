@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { attachOf, closedWords, refusal, refusedClose } from "./claude.mjs";
 import { childSignals, endChild, endedFirst, keptTerminal } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, endOf, endRead, goOn, ID, paneUp, QUIET, REFUSED, refusedMessages, sayCapKept, signalled, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, endOf, endRead, goOn, ID, joinRun, paneUp, QUIET, REFUSED, refusedMessages, signalled, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
 import { cacheOf, PinError } from "./pin.mjs";
 import { inertPlain } from "./run-line.mjs";
 
@@ -27,7 +27,7 @@ export const tuiEnv = (env) => Object.fromEntries(Object.entries(env).filter(([k
 const NOWHERE = "http://127.0.0.1:9";
 export const NO_NETWORK = Object.freeze({ ...Object.fromEntries(["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"].flatMap((name) => [[name, NOWHERE], [name.toLowerCase(), NOWHERE]])), NO_PROXY: "", no_proxy: "" });
 
-export const TUI_OPTIONS = Object.freeze({ agent: { type: "string" }, run: { type: "string" }, task: { type: "string" }, "max-cost-usd": { type: "string" } });
+export const TUI_OPTIONS = Object.freeze({ agent: { type: "string" }, run: { type: "string" }, continue: { type: "boolean" }, task: { type: "string" }, "max-cost-usd": { type: "string" } });
 
 /** The guard's lines (tui-guard.mjs), one JSON object each, handed to `on` as they come. */
 function linesOf(stream, on) {
@@ -71,19 +71,18 @@ export async function runTui(tui, { values, env, io, cli }) {
     if (error instanceof PinError) throw cli.fail(1, `${say}: ${error.message}`);
     throw error;
   }
+  const { capLine, sent } = await joinRun({ cli, target, io, env, name: tui.name, values, cap });
   let runId = values.run;
-  if (runId !== undefined && values.task !== undefined) io.stderr.write(`${say}: --task is not sent with --run: send it with agentrun runs message RUN_ID --content TEXT\n`);
   let agent;
   let model;
   let ownRun;
   let starting;
   if (runId === undefined) ({ runId, agent, model, ownRun, starting } = await startPaneRun({ cli, target, io, values, env, name: tui.name, harness: tui.harness, label: tui.label, variable: tui.variable }));
-  const capLine = values.run !== undefined ? await sayCapKept({ cli, target, io, say, runId, cap }) : undefined;
   const path = attachPath(target, runId, tui.name);
   let over;
   const waitRefusal = (status) => status !== 404 && refusal(status);
   try {
-    await paneUp({ cli, target, io, runId, path, name: tui.name, label: `${tui.label} session`, flags, refusal: waitRefusal, ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
+    await paneUp({ cli, target, io, env, joined: values.run !== undefined, sent, runId, path, name: tui.name, label: `${tui.label} session`, flags, refusal: waitRefusal, ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined ? { ended: (status) => void (over = status) } : {}) });
   } catch (error) {
     await ownRun?.("its terminal never attached");
     throw error;
@@ -203,7 +202,7 @@ export async function runTui(tui, { values, env, io, cli }) {
     if (status || runEnded) ended = { status };
   }
   if (ended) {
-    io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its ${tui.label} session with it${goOn(ended.status, runId, flags)}\n`);
+    io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its ${tui.label} session with it${goOn(ended.status, back)}\n`);
     return 0;
   }
   if (closed) {
@@ -214,6 +213,6 @@ export async function runTui(tui, { values, env, io, cli }) {
     io.stderr.write(`${say}: ${helper.line.paused ? `run ${runId} stays paused; a message wakes it` : helper.line.away.replace("the run", `run ${runId}`)}. To attach again: ${back}\n`);
     return 0;
   }
-  io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId}${flags} --content TEXT, or the console\n  ${backgroundLine(runId, values)}\n`);
+  io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To go on with it, now or later: ${back}\n  ${backgroundLine(runId, values)}\n`);
   return code === 0 ? 0 : 1;
 }

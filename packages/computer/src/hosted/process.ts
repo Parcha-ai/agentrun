@@ -378,7 +378,8 @@ export function rootOf(host: MachineHost, id: string, name: string): ArchilRoot 
 
 /**
  * A connection the bridge opened, with why it could not be: notListening when no daemon listens yet (try again). ended,
- * on a bridge's connection, settles when the bridge's stream ends, for any reason (its close, or the vendor's end).
+ * on a bridge's connection, settles when the bridge's stream ends, for any reason (its close, the vendor's end, or the
+ * client's end of a stream it reads no further).
  */
 export type Opened = Result<ComputerConnection> & { notListening?: true; ended?: Promise<void> };
 
@@ -406,9 +407,14 @@ export async function openBridge(
 	const proc = started.value;
 	const readable = new PassThrough();
 	let stderr = "";
-	const ended = (async () => {
+	// The client ended the stream over lines nobody asked for: what still comes is read no further.
+	let cut = false;
+	const pumped = (async () => {
 		try {
-			for await (const chunk of proc.stdout) if (!readable.destroyed) readable.write(Buffer.from(chunk));
+			for await (const chunk of proc.stdout) {
+				if (cut) break;
+				if (!readable.destroyed) readable.write(Buffer.from(chunk));
+			}
 		} catch {
 			// The bridge's end, for any reason, ends what the client reads.
 		}
@@ -446,6 +452,10 @@ export async function openBridge(
 		},
 	});
 	const client = new DaemonClient({ readable, writable });
+	const ended = Promise.race([pumped, new Promise<void>((done) => readable.once("close", () => {
+		cut = client.unasked;
+		done();
+	}))]);
 	let closed: Promise<void> | undefined;
 	const close = () =>
 		(closed ??= (async () => {
@@ -462,7 +472,7 @@ export async function openBridge(
 		// A write the vendor's rate limit refused past its waits: that limit, its status and flag kept, never a daemon not
 		// listening yet (which would open another bridge, more calls under the same limit).
 		if (refused instanceof HostError && refused.rateLimited === true) return withStatusOf(fail(refused.code, `hello to the daemon in ${name} could not be written: ${refused.message}`), refused);
-		if (hello.error.code !== "gone") return hello;
+		if (hello.error.code !== "gone" || hello.error.unasked) return hello;
 		// Its stderr may come a moment after its stdout ended.
 		await pause(20);
 		return { ...fail("vendor", `cannot reach the daemon in ${name}: ${stderr.trim() || hello.error.message}`), notListening: true };

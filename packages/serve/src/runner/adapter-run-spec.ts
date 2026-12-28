@@ -34,7 +34,7 @@ import { liveForRun, type RunnerLive, runnerLiveOf } from "../live-reach.js";
 import { gatewayBaseCeiling, llmTiers, type ModelRef, nodeTiers, type PinnedModel, type Tier, thinkingLevel, TIERS, tierModelOf, workflowNodes } from "../model.js";
 import { heldRefusedProvider } from "../provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
-import { learningStartOf, seedFailed, type RunLaunch } from "../run-launch.js";
+import { conversationOf, learningStartOf, seedFailed, type RunLaunch } from "../run-launch.js";
 import { launchAllowancesOf } from "../run-limits.js";
 import { offKeyProviders } from "../prices.js";
 import type { RevisionRow, RunRow, Store } from "../store/store.js";
@@ -1485,7 +1485,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const folder = tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined;
   // With the browser bound (its durable extension among the run's native ones), pi renders its section itself: the prompt
   // takes none of it, only the # Web line that points at it.
-  const system = systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, folder), note: checkout?.note, instructions, web: webOn, ...(browsing ? { browser: { section: undefined } } : {}), outputSchema: body.outputSchema, learned: seeded });
+  const system = systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, folder), note: checkout?.note, instructions, web: webOn, ...(browsing ? { browser: { section: undefined } } : {}), outputSchema: body.outputSchema, changed: conversationOf(launch) !== undefined, learned: seeded });
 
   // The subagent tool, one of the session's own tools (no extension of its own): a child's tools are a subset of the
   // revision's grants (each by its session name: an MCP tool's wire name, the browser's registrations), its model the

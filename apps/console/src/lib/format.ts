@@ -106,6 +106,17 @@ export function tokensWords(c: Cost | null | undefined): string | undefined {
  *  four places under a cent, two from a cent up. */
 export const dollars = (usd: number) => (usd > 0 && usd < 0.0001 ? "<$0.0001" : usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`);
 
+/** `usd`, or its share of `of`, rounded up to `places`: what a figure said as "at most" is shown from, so it is never
+ *  below the bound. The one rule for it, dollars and shares alike. The two are held against each other in dollars at
+ *  twelve decimal places, which the server's costs are rounded to: a figure that already fits its places stays
+ *  (0.1 + 0.2 is 0.30), and any excess the server sends counts. */
+export const roundedUp = (usd: number, places: number, of = 1): number => {
+  const unit = 10 ** places;
+  const nearest = Math.round((usd / of) * unit);
+  const short = Number(((nearest / unit) * of).toFixed(12)) < Number(usd.toFixed(12));
+  return (short ? nearest + 1 : nearest) / unit;
+};
+
 /** A cost known so far in dollars: up to four places under a dollar, as the run's own usage row says it ("Cost so far:
  *  $0.0123 known"), since a partial sum is often cents and two places would disagree with the row beside it. Zeros past
  *  the cents go ($0.07, not $0.0700); above zero it never reads as $0. */
@@ -139,13 +150,14 @@ const freeCost = (c: { usd: number | null; free?: boolean }) => c.usd === 0 && c
 
 /** A known cost that counts a request cut with no answer at what its cap held for it (the server's `upper_bound`,
  *  cutathold/1): the most the run can have cost, said "at most $0.25", never as the exact figure. */
-const atMost = (c: { upper_bound?: boolean }) => (c.upper_bound === true ? "at most " : "");
+const boundOrCost = (c: { upper_bound?: boolean }, usd: number) =>
+  c.upper_bound === true ? `at most ${dollars(roundedUp(usd, usd < 0.01 ? 4 : 2))}` : dollars(usd);
 
 /** A charge on a timeline row, in words: "$0.0018", or what is known so far ("so far $0.001, 1 not priced") when one of its
  *  charges has no price; on a run that has ended (`ended`), what is known without "so far" ("$0.001 known, 1 not priced"),
  *  as cost says the run's. */
 export const chargeWords = (u: { usd: number | null; so_far_usd?: number; unpriced?: number; upper_bound?: boolean }, { ended = false }: { ended?: boolean } = {}): string =>
-  u.usd !== null ? `${atMost(u)}${dollars(u.usd)}`
+  u.usd !== null ? boundOrCost(u, u.usd)
     : typeof u.so_far_usd === "number" ? (ended ? `${soFarDollars(u.so_far_usd)} known, ${u.unpriced ?? 0} not priced` : `so far ${soFarDollars(u.so_far_usd)}, ${u.unpriced ?? 0} not priced`)
     : "not priced";
 
@@ -170,7 +182,7 @@ function dollarWords(c: Cost | null | undefined, ended: boolean): string {
   if (known) return ended ? `${soFarDollars(known.so_far_usd)}${est(known)} known · ${known.unpriced} not priced` : `so far ${soFarDollars(known.so_far_usd)}${est(known)} · ${known.unpriced} not priced`;
   if (!c || c.usd === null) return c?.unknown === "booking_unread" ? UNREAD_COST : "Unknown";
   if (freeCost(c)) return FREE_COST;
-  return `${atMost(c)}${dollars(c.usd)}${est(c)}`;
+  return `${boundOrCost(c, c.usd)}${est(c)}`;
 }
 
 /** What a run used on a person's plan (chatgpt/1 `cost.plan`): its requests there, their tokens, and which plan (`on`:

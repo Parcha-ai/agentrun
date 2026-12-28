@@ -18,13 +18,15 @@ try { verifyClaudeAgent({}); } catch (error) { problem = `${error.name}: ${error
 const options = { skip: problem && !required ? problem : false, timeout: 90_000 };
 
 const SUMMARISED = 'The conversation got long, so its earlier part was summarised to make room. The work goes on from the summary.';
+/** The run's step for a summary, the words of a Pi run's timeline. */
+const STEP = 'Summarized older context';
 
 const tokensOf = (request) => Math.ceil(JSON.stringify(request.body).length / 4);
 const asksSummary = (request) => /Respond with TEXT ONLY/.test(JSON.stringify(request.messages.slice(-3).map((m) => m.content)));
 
 /** A session whose model reads long files, `atOnce` in an answer, for `answers` answers a turn. `summary`: what the
  *  provider answers the n-th ask for a summary with (from 1). `admit`: the host's word on each request before it is sent. */
-async function reader(t, { model = 'claude-opus-5-6', window, atOnce, answers, summary = () => ({ text: '<summary>THE-SUMMARY</summary>' }), admit = () => {} }) {
+async function reader(t, { model = 'claude-opus-5-6', window, atOnce, answers, subagents, summary = () => ({ text: '<summary>THE-SUMMARY</summary>' }), admit = () => {} }) {
   const root = mkdtempSync(join(tmpdir(), 'agentrun-claude-window-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const seen = { summaries: 0, withheld: 0, answered: 0, requests: [], asked: [] };
@@ -33,13 +35,15 @@ async function reader(t, { model = 'claude-opus-5-6', window, atOnce, answers, s
     seen.withheld = Math.max(seen.withheld, JSON.stringify(request.messages).split('[not shown').length - 1);
     if (tokensOf(request) > window) return { error: { status: 400, type: 'invalid_request_error', message: `prompt is too long: ${tokensOf(request)} tokens > ${window} maximum` } };
     if (asksSummary(request)) return seen.asked.push(seen.requests.at(-1)), summary(++seen.summaries);
+    // With sub-agents, the main conversation has one do the reading.
+    if (subagents && !JSON.stringify(request.messages[0]).includes('READ-THEM')) return seen.delegated ? { text: 'done' } : (seen.delegated = true, { tools: [{ name: 'Agent', input: { description: 'read', prompt: 'READ-THEM', subagent_type: 'general-purpose', run_in_background: false } }] });
     if (++seen.answered > answers) return { text: 'all read' };
     return { tools: Array.from({ length: atOnce }, () => ({ name: 'mcp__hands__read', input: {} })) };
   } });
   t.after(() => provider.close());
   const tool = { name: 'read', description: 'Reads the next file.', inputSchema: { type: 'object', properties: {} }, replay: 'never', call: async () => ({ text: 'word '.repeat(9_600) }) };
   const store = memorySessionStore(), events = [], frames = [];
-  const adapter = claudeAgentAdapter({ model, provider: { origin: provider.url, credential: () => 'provider-secret' }, sessionsDir: root, attach: true });
+  const adapter = claudeAgentAdapter({ model, provider: { origin: provider.url, credential: () => 'provider-secret' }, sessionsDir: root, attach: true, ...(subagents ? { subagents } : {}) });
   const session = await adapter.open({ key: 'step:window', label: 'window', system: ['Answer briefly.'], tools: [tool], context: 'fresh', contextWindow: window }, { store, writer: await store.open('step:window'), models: { beforeRequest: async () => admit(seen), afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: (event) => events.push(event) });
   t.after(() => session.close());
   session.attach({ send: (frame) => void frames.push(frame) }, { submit: async () => {}, interrupt: async () => {} });
@@ -48,7 +52,18 @@ async function reader(t, { model = 'claude-opus-5-6', window, atOnce, answers, s
     await session.send(text);
     return session.turnEnd();
   };
-  return { seen, turn, session, notices: () => events.filter((event) => event.type === 'notice').map((event) => event.text), screen: () => frames.map((frame) => frame.message).filter((message) => message?.subtype === 'informational').map((message) => message.content) };
+  const said = () => events.filter((event) => event.type === 'notice').map((event) => event.text);
+  // The session opened again on the same records, as the claim after a lost runner opens it: what it says from then on.
+  const again = async () => {
+    await session.close();
+    const after = [];
+    const next = await adapter.open({ key: 'step:window', label: 'window', system: ['Answer briefly.'], tools: [tool], context: 'fresh', contextWindow: window }, { store, writer: await store.open('step:window'), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: (event) => after.push(event) });
+    t.after(() => next.close());
+    return { session: next, events: after };
+  };
+  /** The calls and the summary steps in the order the host heard them, each stretch of calls once. */
+  const order = () => events.flatMap((event) => (event.type === 'tool_end' ? ['calls'] : event.type === 'notice' && event.text === STEP ? ['summary'] : [])).filter((one, i, all) => one !== all[i - 1]);
+  return { events, seen, turn, session, again, order, steps: () => said().filter((text) => text === STEP).length, notices: () => said().filter((text) => text !== STEP), screen: () => frames.map((frame) => frame.message).filter((message) => message?.subtype === 'informational').map((message) => message.content) };
 }
 
 describe('real CLI', { concurrency: 3 }, () => {
@@ -63,8 +78,52 @@ describe('real CLI', { concurrency: 3 }, () => {
       for (const at of s.seen.asked) assert.ok(at > least && at < most, `${at} tokens`);
       assert.deepEqual(s.notices(), []);
       assert.deepEqual(s.screen(), Array(s.seen.summaries).fill(SUMMARISED), 'an attached screen is told of each summary');
+      assert.equal(s.steps(), s.seen.summaries, 'one step of the run for each summary');
     });
   }
+
+  test('a conversation summarised twice has two steps, in the order of the work, and the session opened again says neither again', options, async (t) => {
+    const late = Promise.withResolvers(), held = Promise.withResolvers();
+    t.after(() => held.resolve());
+    let s;
+    // The turn is left open at the first request after the second summary's step of work, as a runner lost there leaves it.
+    let after = 0, hold = true;
+    s = await reader(t, { model: 'another-vendors-model', window: 128_000, atOnce: 5, answers: 99, admit: async (seen) => {
+      if (hold && seen.summaries === 2 && ++after === 3) {
+        late.resolve();
+        await held.promise;
+        throw new AdmissionClosed('the runner was lost');
+      }
+    } });
+    const ended = s.turn('Read the files.').catch(() => {});
+    await late.promise;
+    assert.deepEqual(s.order(), ['calls', 'summary', 'calls', 'summary', 'calls']);
+    assert.equal(s.steps(), 2);
+    hold = false;
+    held.resolve();
+    await s.session.interrupt();
+    await ended;
+    s.seen.answered = 99;
+    const next = await s.again();
+    await next.session.send('Go on.');
+    assert.deepEqual(await next.session.turnEnd(), { status: 'completed' });
+    assert.equal(s.seen.summaries, 2, 'nothing more was summarised');
+    assert.deepEqual(next.events.filter((event) => event.type === 'notice'), []);
+  });
+
+  test("a sub-agent's summary is a step of its own conversation", options, async (t) => {
+    const s = await reader(t, { model: 'another-vendors-model', window: 128_000, atOnce: 5, answers: 25, subagents: { maxThreads: 2 } });
+    assert.deepEqual(await s.turn('Delegate.'), { status: 'completed' });
+    const child = s.events.find((event) => event.type === 'child')?.id;
+    assert.ok(child && s.seen.summaries >= 1, `${s.seen.summaries} summaries`);
+    assert.deepEqual(s.events.filter((event) => event.type === 'notice').map((event) => [event.text, event.conversation]), Array(s.seen.summaries).fill([STEP, child]));
+  });
+
+  test('a turn with no summary has no such step', options, async (t) => {
+    const s = await reader(t, { window: 1_000_000, atOnce: 1, answers: 2 });
+    assert.deepEqual(await s.turn('Read the files.'), { status: 'completed' });
+    assert.deepEqual([s.seen.summaries, s.steps(), s.notices()], [0, 0, []]);
+  });
 
   // The first summary comes while there is one long step to summarise: the pinned CLI finds nothing in it yet, and told no
   // window it then goes on to the model's whole million.
@@ -94,6 +153,7 @@ describe('real CLI', { concurrency: 3 }, () => {
       assert.deepEqual(await s.turn('Go on.'), { status: 'completed' });
       assert.equal(s.seen.withheld, 0);
       assert.equal(s.notices().length, 2, 'nothing more to tell');
+      assert.equal(s.steps(), s.screen().filter((words) => words === SUMMARISED).length, 'steps for the summaries that were made, none for a failed one');
     });
   }
 
@@ -104,6 +164,7 @@ describe('real CLI', { concurrency: 3 }, () => {
     assert.equal(s.notices().length, 1);
     // Four asks made the one that failed; each ask after them worked.
     assert.deepEqual(s.screen(), [...s.notices(), ...Array(s.seen.summaries - 4).fill(SUMMARISED)], 'an attached screen reads the failure first');
+    assert.equal(s.steps(), s.seen.summaries - 4, 'no step for the one that failed');
     assert.equal(s.seen.withheld, 0);
     assert.ok(s.seen.summaries >= 6, `${s.seen.summaries} asks`);
   });
@@ -112,7 +173,7 @@ describe('real CLI', { concurrency: 3 }, () => {
     const s = await reader(t, { model: 'another-vendors-model', window: 128_000, atOnce: 1, answers: 6 });
     assert.deepEqual(await s.turn('word '.repeat(80_000)), { status: 'completed' });
     assert.ok(s.seen.requests[0] > 95_000 && s.seen.summaries === 1, `${s.seen.summaries} summaries, ${s.seen.requests[0]} tokens at first`);
-    assert.deepEqual([s.notices(), s.screen(), s.seen.withheld], [[], [SUMMARISED], 0]);
+    assert.deepEqual([s.notices(), s.screen(), s.steps(), s.seen.withheld], [[], [SUMMARISED], 1, 0]);
   });
 
   // The provider refuses the first summary (four asks), one step follows, and from the next summary on the host refuses.

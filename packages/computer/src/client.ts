@@ -38,6 +38,16 @@ type ReplyError = { code?: unknown; message?: unknown; data?: { kind?: unknown }
  */
 export const ANSWER_SLACK_MS = 5_000;
 
+/**
+ * How many lines, and how many bytes of them, a connection may bring that answer no call: an empty line, one that is not
+ * JSON, one with no id or an id never asked for, a second answer to one call. Past either the connection ends. A driver
+ * sends none by itself; the late answer to a call this client gave up is not one of them.
+ */
+export const UNASKED_LINES = 1_000;
+export const UNASKED_BYTES = 4 * 1024 * 1024;
+/** Why a connection past either limit ended. */
+export const UNASKED_WORDS = "the computer sent lines nobody asked for, so its connection was ended";
+
 /** The timeout errors a client gave itself, a call's bound passed with no answer: never one the daemon answered. */
 const UNANSWERED = new WeakSet<ComputerError>();
 
@@ -82,12 +92,17 @@ function fromReply(error: ReplyError): ComputerError {
  * $/cancelRequest and returns `aborted` at once; the daemon still ends what the call started. A call whose params carry
  * a timeoutMs and that has no answer ANSWER_SLACK_MS past it sends the same cancel and returns `timeout`. When the
  * stream ends, every pending and later call fails with `gone`; a later one says it was never sent (goneReason
- * not_connected). A line that is not a reply to a pending call is dropped.
+ * not_connected). A line that is not a reply to a pending call is dropped, and a stream that brings more of them than
+ * UNASKED_LINES or UNASKED_BYTES ends.
  */
 export class DaemonClient implements ComputerClient {
 	readonly #writable: Writable;
 	readonly #readable: Readable;
 	readonly #pending = new Map<number, (result: Result<unknown>) => void>();
+	/** The calls this client gave up whose answer has not come: it may still, once each. */
+	readonly #late = new Set<number>();
+	#unaskedLines = 0;
+	#unaskedBytes = 0;
 	#nextId = 1;
 	#chunks: Buffer[] = [];
 	#buffered = 0;
@@ -121,6 +136,7 @@ export class DaemonClient implements ComputerClient {
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			const giveUp = (result: Result<never>) => {
 				if (!this.#pending.delete(id)) return;
+				this.#late.add(id);
 				clearTimeout(timer);
 				signal?.removeEventListener("abort", onAbort);
 				this.#write({ jsonrpc: "2.0", method: CANCEL_METHOD, params: { id } });
@@ -158,6 +174,11 @@ export class DaemonClient implements ComputerClient {
 		return this.#heard;
 	}
 
+	/** Whether this client ended the connection over lines nobody asked for. */
+	get unasked(): boolean {
+		return this.#gone?.unasked === true;
+	}
+
 	/** Ends the connection: pending and later calls fail with `gone`. */
 	close(): void {
 		this.#end("the connection was closed");
@@ -180,7 +201,7 @@ export class DaemonClient implements ComputerClient {
 			const line = this.#chunks.length === 0 ? piece : Buffer.concat([...this.#chunks, piece]);
 			this.#chunks = [];
 			this.#buffered = 0;
-			this.#line(line.toString("utf8"));
+			if (!this.#line(line)) this.#unasked(line.length);
 		}
 		if (this.#gone || start === chunk.length) return;
 		this.#buffered += chunk.length - start;
@@ -189,32 +210,47 @@ export class DaemonClient implements ComputerClient {
 	}
 
 	#overflow(): void {
+		this.#cut("the daemon sent a line over the 1 MiB limit");
+	}
+
+	/** One more line that answers no call, of `bytes`: too many of them end the connection. */
+	#unasked(bytes: number): void {
+		this.#unaskedLines += 1;
+		this.#unaskedBytes += bytes;
+		if (this.#unaskedLines > UNASKED_LINES || this.#unaskedBytes > UNASKED_BYTES) this.#cut(UNASKED_WORDS, true);
+	}
+
+	#cut(why: string, unasked = false): void {
 		this.#chunks = [];
 		this.#buffered = 0;
-		this.#end("the daemon sent a line over the 1 MiB limit");
+		this.#end(why, unasked);
 		this.#readable.destroy();
 	}
 
-	#line(text: string): void {
+	/** Whether `line` answers a call: one that waits, or one given up that has had no answer yet. */
+	#line(line: Buffer): boolean {
+		if (line.length === 0) return false;
 		let message: { id?: unknown; result?: unknown; error?: ReplyError | null };
 		try {
-			message = JSON.parse(text);
+			message = JSON.parse(line.toString("utf8"));
 		} catch {
-			return;
+			return false;
 		}
-		if (typeof message?.id !== "number") return;
+		if (typeof message?.id !== "number") return false;
 		const settle = this.#pending.get(message.id);
-		if (settle === undefined) return;
+		if (settle === undefined) return this.#late.delete(message.id);
 		this.#pending.delete(message.id);
 		settle(message.error != null ? { ok: false, error: fromReply(message.error) } : ok(message.result));
+		return true;
 	}
 
-	#end(why: string): void {
+	#end(why: string, unasked = false): void {
 		if (this.#gone) return;
-		const gone: ComputerError = { code: "gone", message: why };
+		const gone: ComputerError = { code: "gone", message: why, ...(unasked ? { unasked: true as const } : {}) };
 		this.#gone = gone;
 		const pending = [...this.#pending.values()];
 		this.#pending.clear();
+		this.#late.clear();
 		for (const settle of pending) settle({ ok: false, error: gone });
 	}
 }

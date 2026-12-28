@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { ATTACH_CLOSE, ATTACH_SUBPROTOCOL, AttachHub, attachedProvider, conformanceCases, formatReport, kindServed, MACHINE_TOKEN_SOURCE, mintedComputer, newMachineToken, PROTOCOL_VERSION, redialDelay, redials, runConformance, socketStreams, upgradeRefusal } from "../dist/index.js";
+import { ATTACH_CLOSE, ATTACH_SUBPROTOCOL, AttachHub, attachedProvider, conformanceCases, formatReport, kindServed, MACHINE_TOKEN_SOURCE, mintedComputer, newMachineToken, PROTOCOL_VERSION, redialDelay, redials, runConformance, socketStreams, UNASKED_LINES, upgradeRefusal } from "../dist/index.js";
 import { FakeUiDriver, serveUiSocket, UI_FIXTURE } from "../dist/fake-ui-driver.js";
 
 const APP = UI_FIXTURE.id;
@@ -934,4 +934,40 @@ test("a machine token's shape is one source: computerd's tokenPattern is MACHINE
 	const go = readFileSync(new URL("../daemon/internal/attach/attach.go", import.meta.url), "utf8");
 	assert.equal(go.match(/^var tokenPattern = regexp\.MustCompile\(`([^`]*)`\)$/m)?.[1], `^${MACHINE_TOKEN_SOURCE}$`);
 	assert.match(newMachineToken(), new RegExp(`^${MACHINE_TOKEN_SOURCE}$`));
+});
+
+test("a computer whose frames nobody asked for end its connection is closed with 1008 and may dial once more; the second time it is told to pair again, and no dial of it is taken", async () => {
+	const driver = new Mac();
+	const hub = new AttachHub();
+	const paired = pairedFor(driver);
+	const flood = async (computer) => {
+		for (let n = 0; n <= UNASKED_LINES; n++) computer.send("{}");
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	};
+	const first = await dial(hub, paired, driver);
+	const given = hub.connection(paired.id, paired.name);
+	await flood(first.computer);
+	assert.deepEqual(first.serve.closed, { code: ATTACH_CLOSE.unasked, reason: "the computer sent lines nobody asked for, so its connection was ended" });
+	assert.equal(ATTACH_CLOSE.unasked, 1008);
+	assert.equal(redials(1008), true);
+	assert.equal(hub.online(paired.id), false);
+	assert.equal((await given.client.call("ping", {})).error.unasked, undefined, "it may dial again");
+	assert.equal(hub.refused(paired.id), false);
+	const second = await dial(hub, paired, driver);
+	assert.equal(second.accepted.ok, true);
+	await flood(second.computer);
+	assert.equal(second.serve.closed.code, 1008);
+	assert.equal(hub.refused(paired.id), true);
+	const words = "Test Mac sent lines nobody asked for on two connections, so no more are taken from it: update its driver, then pair it again";
+	const over = { code: "gone", goneReason: "not_connected", standing: "failed", message: words, unasked: true };
+	assert.deepEqual((await given.client.call("ping", {})).error, over);
+	// A claim that connects again reads that nothing is left to wait for.
+	assert.deepEqual((await attachedProvider(paired, hub).connect({ id: paired.id })).error, over);
+	const third = await dial(hub, paired, driver);
+	assert.deepEqual(third.accepted, { ok: false, error: over });
+	assert.deepEqual(third.serve.closed, { code: ATTACH_CLOSE.mismatch, reason: words });
+	assert.equal(redials(third.serve.closed.code), false);
+	// Another computer is not touched by it.
+	assert.equal((await dial(hub, pairedFor(driver, "c-2"), driver)).accepted.ok, true);
+	driver.close();
 });

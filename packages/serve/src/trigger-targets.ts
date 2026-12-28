@@ -18,6 +18,7 @@ import { toldCap } from "./trigger-launch-hook.js";
 import { firingsOwe, keysOwedRefusal } from "./run-keys.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { isObject, type Json } from "./validate.js";
+import type { RevisionMove } from "./run-revision-move.js";
 import { RUN_STOPPED, WAKE_BEHIND_TURN, wakeOf } from "./run-wakes.js";
 import type { RunTrigger, Target } from "./triggers.js";
 import { DEFAULT_HARNESS } from "./harness.js";
@@ -211,7 +212,7 @@ export type TriggerTargets = {
   targetIssues(target: Target, options?: { readonly awaitsEvent?: boolean }): Promise<InputIssue[]>;
   targetRefusal(target: Target): Promise<ApiError | undefined>;
   start(target: Extract<Target, { kind: "start_run" }>, input: unknown, origin: RunTrigger, from: MessageOrigin, title: string | undefined, previous: boolean, host?: HostStart): Promise<{ run_id: string }>;
-  message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string; handed?: MessageHanded; expectMode?: MessageMode; wake?: WakeSend }): Promise<void | { skipped: string; working?: true }>;
+  message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string; handed?: MessageHanded; expectMode?: MessageMode; wake?: WakeSend; /** The delivery names the version its turn runs on: the run's move there, or null where the run was not at rest when it was read. */ move?: RevisionMove | null }): Promise<void | { skipped: string; working?: true }>;
   statusOf(runId: string): Promise<string | null>;
   runOf(key: string): Promise<{ run_id: string } | null>;
 };
@@ -253,7 +254,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
   /** A message that opens a completed run again, its firing marked sent in that write: a conversation's event, and, with
    *  AGENTRUN_RUN_WAKES on, any message_run trigger's (no `conversation`), which answers no question and leaves a run a
    *  person stopped as it is. */
-  async function openingMessage(run: RunMoment, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, conversation: string | undefined, handed?: MessageHanded, expected?: MessageMode, wake?: WakeSend): Promise<void | { skipped: string; working?: true }> {
+  async function openingMessage(run: RunMoment, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, conversation: string | undefined, handed?: MessageHanded, expected?: MessageMode, wake?: WakeSend, move?: RevisionMove | null): Promise<void | { skipped: string; working?: true }> {
     const steerOnly = expected === "steer" || expected === "answer";
     const triggerId = (from as { trigger_id: string }).trigger_id;
     // Either write reads the conversation again under its trigger's lock: one that no longer reaches the run (its trigger
@@ -275,6 +276,11 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       return (await store.commands(run.id, 0)).some((row) => row.kind === "stop" && row.takenAt === null && row.refused === null);
     };
     if (await stopped()) return { skipped: RUN_STOPPED };
+    // Its version is moved between two turns alone. It works on, or ended since it was read: brought again after that turn.
+    if (move === null && (!run.terminal || run.terminalKind === "completed")) {
+      if (wake) return { skipped: WAKE_BEHIND_TURN, working: true };
+      throw modeNotExpected(modeOf(run));
+    }
     // The run as the write turn last read it: what the catch below decides on, since the door it took was read off it.
     let seen = run;
     try {
@@ -284,6 +290,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         const now = await stillAs(run, expected);
         seen = now;
         if (wake && !now.terminal) throw new RunFinal(run.id);
+        if (move && !now.terminal) throw modeNotExpected(modeOf(now));
         return message(store, now, await deps.cutHeld(run.id, String((input as { content?: unknown }).content), handed?.values), {
         env: deps.env,
         answers: conversation === undefined ? false : "question",
@@ -291,6 +298,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         requestId: key,
         ...(handed?.sealed ? { launchSealed: handed.sealed } : {}),
         ...(handed?.newKey ? { newKey: handed.newKey } : {}),
+        ...(move ? { relaunch: move.relaunch, revision: move.revision } : {}),
         ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
         // A completed run opens again with it (`firing`); a run running takes it through `queue`, whichever door it reaches.
         // A steer alone (steerOnly) never opens one again.
@@ -310,6 +318,11 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // It ended between its write turn's read and its door: read again, a run that completed opens again with the
       // message; a steer alone is refused instead, nothing written. The read is the write turn's (`seen`), never the one
       // before it: a run read completed, opened again since, took the queue's door and may have ended once more.
+      // Never sent on without its version: it moves the run at its next rest instead.
+      if (move && error instanceof RunFinal && (await deps.momentOf(run.id))?.terminalKind === "completed") {
+        if (wake) return { skipped: WAKE_BEHIND_TURN, working: true };
+        throw modeNotExpected("follow_up");
+      }
       if (error instanceof RunFinal && !seen.terminal && steerOnly) throw modeNotExpected("follow_up");
       if (error instanceof RunFinal && !seen.terminal) {
         const again = await deps.momentOf(run.id);
@@ -418,7 +431,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (owes) throw owes;
       // Behind a launch hook only a run's own wake (`wake`) opens a completed run: another trigger's message goes as it does
       // with wakes off, since the host in front of this server decides on each turn.
-      if (conversation !== undefined || (runWakes(deps.env) && (options?.wake !== undefined || !deps.hooked))) return openingMessage(run, input, key, from, bound, conversation, options?.handed, expected, options?.wake);
+      if (conversation !== undefined || (runWakes(deps.env) && (options?.wake !== undefined || !deps.hooked))) return openingMessage(run, input, key, from, bound, conversation, options?.handed, expected, options?.wake, options?.move);
+      if (options?.move !== undefined) throw modeNotExpected(modeOf(run));
       try {
         // The firing's key is the message's id; the message answers no person (answers false), its origin the trigger's.
         // Its command row is written with its firing marked sent, in one transaction, within the trigger's bound per run
