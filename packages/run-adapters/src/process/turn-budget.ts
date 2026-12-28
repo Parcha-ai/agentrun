@@ -252,7 +252,13 @@ export class TurnBudget {
     const facts = this.#facts;
     const held = facts ? (options ? 0 : facts.inputTokens) : (this.#fixedTokens ?? 0);
     const share = resultMaxChars({ contextWindow, baseInputTokens: held });
-    if (!facts) return share;
+    if (!facts) {
+      if (options) {
+        this.#claims.set(callId, { max: share, settled: false, fixed: { limit: share, reserved: share } });
+        this.#held += share;
+      }
+      return share;
+    }
     const room = options ? contextWindow * options.windowShare * RESULT_CHARS_PER_TOKEN : this.room(contextWindow)! * this.#share;
     const left = Math.max(0, room - this.#held);
     const unanswered = Math.max(1, (facts.calls ?? 0) - this.#claims.size);
