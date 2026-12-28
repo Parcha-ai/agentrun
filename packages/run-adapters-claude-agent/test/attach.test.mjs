@@ -1025,6 +1025,32 @@ test('the terminal is sent the run\'s background commands after the history at e
   assert.deepEqual(later.frames.at(-2), { message: { type: 'control_response', response: { subtype: 'error', request_id: 'r1', error: 'agentrun: ask the agent to stop it' } } });
 });
 
+test('with a door that stops one command, stop_task gives it the run\'s number for it and answers once it has; a rejection comes back in its words; an id that is no number never reaches the door', async () => {
+  const hub = hubOn();
+  const one = client();
+  const asked = [];
+  let ended;
+  const attached = hub.join(one, { ...door(), stopTask: (id) => (asked.push(id), id === '2' ? new Promise((resolve) => (ended = resolve)) : Promise.reject(new Error('agentrun: that background command had ended already'))) });
+  await tick();
+  const stop = (request_id, task_id) => asks(attached, request_id, { subtype: 'stop_task', task_id });
+  const answers = () => one.frames.map((f) => f.message?.response).filter(Boolean);
+  stop('r1', '2');
+  await tick();
+  assert.deepEqual([asked, answers()], [['2'], []], 'not answered before the command has ended');
+  ended();
+  await tick();
+  assert.deepEqual(answers(), [{ subtype: 'success', request_id: 'r1' }]);
+  stop('r2', '3');
+  await tick();
+  assert.deepEqual(answers().at(-1), refused('r2', 'agentrun: that background command had ended already'));
+  for (const [n, id] of ['a1f3c9', '-1', '01', '1 ', 1, undefined].entries()) {
+    stop(`bad-${n}`, id);
+    await tick();
+    assert.deepEqual(answers().at(-1), refused(`bad-${n}`, 'agentrun: this run has no such background command'), String(id));
+  }
+  assert.deepEqual(asked, ['2', '3']);
+});
+
 const COMPACT_WORDS = 'agentrun: the run shortens its conversation by itself when it gets long, so /compact does nothing here. Nothing was sent';
 const MCP_WORDS = 'agentrun: the run\'s tools are set on its agent, so /mcp does nothing here. Nothing was sent';
 const AGENTS_WORDS = 'agentrun: /agents does nothing here. Nothing was sent';

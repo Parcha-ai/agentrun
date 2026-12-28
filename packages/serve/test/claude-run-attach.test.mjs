@@ -23,6 +23,7 @@ import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
 import { callerProof } from "../dist/run-caller.js";
+import { mintSecret } from "../dist/standard-webhooks.js";
 import { ATTACH_ASKED_MAX, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, heldDoor, startRunFront, STOP_FAILED, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
 import { ChannelBroken, ChannelClosed, ChannelRefused } from "../dist/runner/run-channel.js";
 import { CLAUDE_FRAME_MAX, claudeClient, claudeFrameIn, claudeFrameOut, HISTORY_WITHHELD, withheldMessage } from "../dist/runner/claude-run-screen.js";
@@ -754,7 +755,7 @@ async function readPaused({ api, store }, id) {
  *  the run's folder. `say` runs a model turn on a message holding the word: a command, else words. */
 async function idleClaude(t, launch = {}, more = {}) {
   const asked = (request) => JSON.stringify(request.messages.findLast((message) => message.role === "user")?.content ?? "");
-  const commands = { "write them": ["bash", "echo one > changed.txt && echo two >> changed.txt && echo new > untracked.txt"], "read them": ["bash", "cat changed.txt untracked.txt > read-back.txt"], "start the watcher": ["bash_background", "sleep 15; touch watcher-done"] };
+  const commands = { "write them": ["bash", "echo one > changed.txt && echo two >> changed.txt && echo new > untracked.txt"], "read them": ["bash", "cat changed.txt untracked.txt > read-back.txt"], "start the watcher": ["bash_background", "sleep 15; touch watcher-done"], "start the sleeper": ["bash_background", "exec sleep 600"] };
   let release;
   const hung = new Promise((resolve) => (release = resolve));
   const fake = await fakeAnthropic({ reply: (request) => {
@@ -792,7 +793,7 @@ async function idleClaude(t, launch = {}, more = {}) {
   }, "the run paused and released", 90_000);
   const send = (client, text) => client.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text }] } }, ack: randomUUID() });
   const askedWith = (words) => fake.messages().filter((request) => !Object.keys(request.results).length && asked(request).includes(words)).length;
-  return { ...server, id, fake, boxes, row, paused, send, askedWith, lose: () => lose(), folder: runFolder(data, "claude", id) };
+  return { ...server, id, fake, boxes, row, paused, send, askedWith, release: () => release(), lose: () => lose(), folder: runFolder(data, "claude", id) };
 }
 
 test("an idle claude-agent run pauses with its TUI open; a message wakes it once, the same conversation and its changed and untracked files there in a new box", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
@@ -935,6 +936,41 @@ test("a claude-agent run whose TUI closed on a running background command stays 
   assert.ok(existsSync(join(run.folder, "watcher-done")), "the command ran to its end");
   assert.equal(run.askedWith("Background process 1 ended"), 1);
 });
+
+for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+  test(`${where}: the TUI's stop of a background command the run started stops it, and the turn in flight ends as it would have; a person who may not attach stops nothing`, { timeout: 150_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    // A launch hook's host fronts this server: a member it has not let in attaches to nothing (message-check.ts memberAttach).
+    const run = await idleClaude(t, {}, { ...more, launchHook: { url: "http://127.0.0.1:9/hook", secret: mintSecret() } });
+    const tui = await attachClaude(t, run.url, run.token, run.id);
+    run.send(tui, "start the sleeper");
+    await until(() => results(tui) >= 1, "the turn that started the command", 120_000);
+    const listed = () => tui.got.findLast((f) => f.message?.subtype === "background_tasks_changed").message.tasks.map((one) => one.task_id);
+    await until(() => listed().join() === "1", "the command listed", 10_000);
+    run.send(tui, "hang here");
+    await until(() => run.askedWith("hang here") === 1, "a turn in flight", 60_000);
+    const member = new WebSocket(`${run.url.replace(/^http/, "ws")}/v2/runs/${run.id}/attach/claude`, { headers: { authorization: `Bearer ${run.token}`, "AgentRun-Caller": "person-1" } });
+    t.after(() => member.terminate());
+    member.on("error", () => {});
+    const status = await new Promise((resolve) => (member.once("unexpected-response", (_req, res) => resolve(res.statusCode)), member.once("open", () => resolve(101))));
+    assert.equal(status, 403, "no socket to send a stop_task on");
+    const stop = async (request_id, task_id) => {
+      tui.send({ event: { type: "control_request", request_id, request: { subtype: "stop_task", task_id } } });
+      await until(() => tui.got.some((f) => f.message?.response?.request_id === request_id), `${request_id} answered`, 20_000);
+      return tui.got.find((f) => f.message?.response?.request_id === request_id).message.response;
+    };
+    assert.deepEqual(await stop("s0", "7"), { subtype: "error", request_id: "s0", error: "agentrun: this run has no such background command" });
+    assert.deepEqual(await stop("s1", "1"), { subtype: "success", request_id: "s1" });
+    await until(() => listed().length === 0, "the list without it", 10_000);
+    assert.equal(results(tui), 1, "the turn in flight goes on");
+    run.release();
+    await until(() => run.fake.messages().some((one) => one.text.includes("Background process 1 ended: stopped by the person at the terminal.")), "the model is told", 60_000);
+    await until(() => results(tui) >= 2 && said(tui, "assistant", "Late."), "the turn in flight ends as it would have", 60_000);
+    assert.ok(tui.got.every((f) => f.message?.type !== "result" || f.message.is_error !== true), "no turn was stopped");
+    const last = JSON.stringify(run.fake.messages().at(-1).body.messages);
+    assert.equal(last.split("Background process 1 ended").length - 1, 1, "told once");
+    await tui.close();
+  });
+}
 
 for (const late of [false, true]) {
   test(`a claude-agent run parked for a raise and stopped takes a message with a new model_key, ${late ? "parks again with nothing spent until the raise" : "then a raise"}, and the kept message reaches the model once`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
