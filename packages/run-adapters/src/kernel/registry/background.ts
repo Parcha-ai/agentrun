@@ -9,7 +9,8 @@
 // one: every call reaches only those, never one bash or anything else started on the computer. The computer writes the
 // first 16 MiB of its stdout and stderr to work/background/<id>/output.log, a file it makes itself and never through a
 // link, runs the process until it and every process left in its group have ended, and keeps what left the group
-// running. The run's end ends every one still running (endBackground: TERM, then KILL 3 s later). With no computer the
+// running. The run's end ends every one still running (endBackground: TERM, then KILL 3 s later), and a person's stop
+// ends one the same way (stopBackground). With no computer the
 // five tools are refused in words: a process left on the owner's machine is what that refusal prevents.
 import { answerOf, type Executor, type Hands, type ProcessInfo, type Processes, type ToolAnswer } from "./hands.js";
 import { BACKGROUND_DIR, BACKGROUND_INPUT_BYTES, BACKGROUND_LIST_MAX, BACKGROUND_LOG_BYTES, BACKGROUND_MAX, BACKGROUND_PAGE_BYTES, BACKGROUND_SIGNALS } from "./limits.js";
@@ -26,6 +27,13 @@ const TTY_SIZE = Object.freeze({ cols: 80, rows: 24 });
 const SIGNAL_WAIT_MS = 2_000;
 /** How long the run's end waits after TERM before KILL, and after KILL. */
 const END_GRACE_MS = 3_000;
+/** A person's stop of one command, refused in words. NO_SUCH_COMMAND is said of every id the run has no command under,
+ *  whatever it looks like. */
+export const NO_SUCH_COMMAND = "agentrun: this run has no such background command";
+const COMMAND_ENDED = "agentrun: that background command had ended already";
+const NOT_STOPPED = "agentrun: the run's computer did not stop the command, or did not answer: it may still run";
+/** How an end the person's stop made is told, in place of its signal. */
+const STOPPED_BY_PERSON = "stopped by the person at the terminal";
 /** The shell's script: stderr into stdout (one stream, in order), then the command. $1 is the id, $2 the command. */
 const SCRIPT = 'exec 2>&1; eval "$2"';
 /** $0 of a background process's shell: what tells one from any other process on the computer. */
@@ -48,16 +56,18 @@ type Running = { id: string; command: string; startedAt: number };
  *  only then), `revision` changes on a start or loss so an older look cannot undo either, `quiet` since when none
  *  runs and an end only waits to be told, `read` the keys whose end a tool's answer told the model (for this process's
  *  looks: the answer's `endsRead` says the same to the run's record),
+ *  `stopped` the keys a person's stop sent its signal to while they ran,
  *  `listeners` who looks, each with whether the run now stays open to tell an end. */
-const watched = new WeakMap<Processes, { armed: boolean; revision: number; quiet?: number; read: Set<string>; alive: Running[]; lost: BackgroundEnd[]; listeners: Map<() => void, () => string | undefined> }>();
-const watchOf = (processes: Processes) => watched.get(processes) ?? watched.set(processes, { armed: false, revision: 0, read: new Set(), alive: [], lost: [], listeners: new Map() }).get(processes)!;
+const watched = new WeakMap<Processes, { armed: boolean; revision: number; quiet?: number; read: Set<string>; stopped: Set<string>; alive: Running[]; lost: BackgroundEnd[]; listeners: Map<() => void, () => string | undefined> }>();
+const watchOf = (processes: Processes) => watched.get(processes) ?? watched.set(processes, { armed: false, revision: 0, read: new Set(), stopped: new Set(), alive: [], lost: [], listeners: new Map() }).get(processes)!;
 /** A start or a signal through the tools: whoever watches the run's processes looks now, not at its next turn of the clock. */
 const changed = (processes: Processes) => watchOf(processes).listeners.forEach((_, listen) => listen());
 
 /** An answer says these processes ended: their keys, kept as read. */
 function noteRead(processes: Processes, ended: readonly ProcessInfo[]): string[] {
-  const keys = ended.map(keyOf);
   const watch = watchOf(processes);
+  // A tool's answer cannot say who stopped a command, so the runner still tells that end.
+  const keys = ended.filter((info) => !stoppedByPerson(watch.stopped, info)).map(keyOf);
   for (const key of keys) watch.read.add(key);
   if (ended.length) watch.alive = watch.alive.filter(({ id }) => !ended.some((info) => idIn(info) === id));
   return keys;
@@ -353,18 +363,53 @@ export const BACKGROUND_EXECUTORS: Readonly<Record<string, Executor>> = {
   bash_list: onProcesses("bash_list", (processes) => bashList(processes)),
 };
 
+/** TERM to each of `running`, KILL to each one still running 3 s later: each as it was last seen, undefined where the
+ *  computer did not say. */
+async function terminate(processes: Processes, running: readonly ProcessInfo[]): Promise<(ProcessInfo | undefined)[]> {
+  const gone = (info: ProcessInfo) => settled(processes, info.handle, END_GRACE_MS).catch(() => undefined);
+  for (const info of running) await processes.signal(info.handle, "TERM").catch(() => undefined);
+  const after = await Promise.all(running.map(gone));
+  const left = running.filter((_, i) => after[i] === undefined || after[i]!.running);
+  for (const info of left) await processes.signal(info.handle, "KILL").catch(() => undefined);
+  const killed = await Promise.all(left.map(gone));
+  return running.map((info, i) => (left.includes(info) ? killed[left.indexOf(info)] : after[i]));
+}
+
 /** The run's end: TERM to every background process still running, KILL to each one still running 3 s later. How many it
  *  ended; with no computer's processes, none. Call it before the computer is released. */
 export async function endBackground(hands: Hands): Promise<number> {
   const processes = hands.processes;
   if (!processes) return 0;
   const running = (await backgrounds(processes)).filter((info) => info.running);
-  for (const info of running) await processes.signal(info.handle, "TERM").catch(() => undefined);
-  const after = await Promise.all(running.map((info) => settled(processes, info.handle, END_GRACE_MS).catch(() => undefined)));
-  const left = running.filter((_, i) => after[i] === undefined || after[i]!.running);
-  for (const info of left) await processes.signal(info.handle, "KILL").catch(() => undefined);
-  await Promise.all(left.map((info) => settled(processes, info.handle, END_GRACE_MS).catch(() => undefined)));
+  await terminate(processes, running);
   return running.length;
+}
+
+/** Whether `info` ended by a signal a person's stop sent it: one that ran when they asked, and ended by TERM or KILL. */
+const stoppedByPerson = (stopped: ReadonlySet<string>, info: ProcessInfo): boolean => {
+  const state = stateOf(info);
+  return stopped.has(keyOf(info)) && state.state === "exited" && (state.signal === "TERM" || state.signal === "KILL");
+};
+
+/** A person's stop of the run's background command `id` (the run's number for it, never a process's): that one is ended
+ *  as the run's end ends each. Resolves once the signal ended it; else rejects in words for the person, among them that it
+ *  had ended by itself. The next look tells the model how it ended. */
+export async function stopBackground(hands: Hands, id: string): Promise<void> {
+  const processes = hands.processes;
+  if (!processes) throw new Error(NO_SUCH_COMMAND);
+  const listed = await backgrounds(processes).catch(() => Promise.reject(new Error(NOT_STOPPED)));
+  const info = listed.findLast((one) => idIn(one) === id);
+  if (!info) throw new Error(NO_SUCH_COMMAND);
+  if (!info.running) throw new Error(COMMAND_ENDED);
+  const { stopped } = watchOf(processes);
+  // Marked before the signal: a look that finds it ended by the signal says who stopped it, however soon it looks.
+  stopped.add(keyOf(info));
+  const [after] = await terminate(processes, [info]);
+  // Still running: a later end is not this stop's.
+  if (after?.running) stopped.delete(keyOf(info));
+  changed(processes);
+  if (!after || after.running) throw new Error(NOT_STOPPED);
+  if (!stoppedByPerson(stopped, after)) throw new Error(COMMAND_ENDED);
 }
 
 /** How long an end that waits to be told is a reason to hold the run: one that cannot be told (a run at its cap) is none. */
@@ -460,7 +505,7 @@ export async function lookBackground(hands: Hands, told: ReadonlySet<string>, ah
   watch.alive = listed.filter((info) => info.running).map((info) => ({ id: idIn(info), command: commandOf(info), startedAt: info.startedAt }));
   const ends: BackgroundEnd[] = [...watch.lost];
   for (const info of ended) {
-    ends.push({ key: keyOf(info), id: idIn(info), command: commandOf(info), how: stateWords(stateOf(info)), ranMs: Math.max(0, (info.endedAt ?? now) - info.startedAt), ...(await tailOf(processes, info, ahead)), log: logOf(idIn(info)) });
+    ends.push({ key: keyOf(info), id: idIn(info), command: commandOf(info), how: stoppedByPerson(watch.stopped, info) ? STOPPED_BY_PERSON : stateWords(stateOf(info)), ranMs: Math.max(0, (info.endedAt ?? now) - info.startedAt), ...(await tailOf(processes, info, ahead)), log: logOf(idIn(info)) });
   }
   return ends.sort((a, b) => Number(a.id) - Number(b.id));
 }

@@ -502,6 +502,7 @@
         "TimelineRow.media_job",
         "TimelineRow.computer_calls_dropped",
         "TimelineRow.tool_input",
+        "TimelineRow.tool_result_cut",
         "TimelineRow.tool_result_text",
         "TimelineRow.learning",
         "ErrorBody.problems",
@@ -77498,6 +77499,26 @@
             "additionalProperties": true,
             "description": "On a `tool_use` row of a timeline read with `calls=whole` alone: the call's arguments as the agent sent them, each string through the run's redaction (a value this server holds, or text shaped like a key, reads `[redacted]`). Its names, values and brackets together are cut at 120000 characters, the bound `tool_result_text` has, in order, each name and value at least one character and each array or object its two brackets: the name or string that reaches it is cut there, a number, boolean or null that would pass it shows as `...`, an array or object then ends with one `...` (an item, or a `...` name), and a value past it shows as `...`. Its URLs keep their query values, as an approval's arguments do. Absent when the call's arguments are withheld whole, as they are when a held value is split across two of their strings, or across a property name and its value (the row's `tool_input_preview` then reads `[redacted]`), and absent otherwise.",
             "x-agentrun-serve": "callswhole/1"
+          },
+          "tool_result_cut": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kept",
+              "whole"
+            ],
+            "properties": {
+              "kept": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "whole": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "description": "Only on a tool_result row when AgentRun shortened the result for the model. Counts original characters kept (zero if refused as too long) and the whole length before shortening. Excludes any shortening by external programs.",
+            "x-agentrun-serve": "toolresultcut/1"
           },
           "tool_result_text": {
             "type": [

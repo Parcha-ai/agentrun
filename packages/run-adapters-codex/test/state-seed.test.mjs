@@ -5,18 +5,22 @@
 // own: a seed is shared by every run of the runner that made it, so nothing of any run may reach it.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import fsp from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
-import { after, test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import { codexTarget, findCodex } from '../dist/binary.js';
 import { localMachine } from '../dist/host/machine.js';
 import { CODEX_ROUTES, gatewayHandler } from '../dist/host/process.js';
-import { compactInto, holdStateSeed, makeStateSeed, readStateSeed, seedBytesWhy, STATE_SEED_FILES, STATE_SEED_STAMP, STATE_SEED_TRIGGERS, stateSeedEnv } from '../dist/state-seed.js';
+import { compactInto, holdStateSeed, makeStateSeed, readStateSeed, seedBytesWhy, STATE_SEED_ARGS, STATE_SEED_FILES, STATE_SEED_STAMP, STATE_SEED_TRIGGERS, stateSeedEnv } from '../dist/state-seed.js';
 import { CODEX_BINARY_SHA256, CODEX_VERSION } from '../dist/versions.js';
 import { codexAdapter } from '../dist/index.js';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
@@ -45,6 +49,71 @@ const target = codexTarget()?.target;
 const PINNED = target ? CODEX_BINARY_SHA256[target] : undefined;
 const real = found && PINNED ? { command: found.path, version: CODEX_VERSION, sha256: PINNED } : undefined;
 const noBinary = real ? false : 'no pinned Codex binary for this platform';
+
+describe('Codex startup in an empty seed home', { skip: noBinary }, () => {
+  const github = /^CONNECT github\.com:443 /;
+  const seed = { requests: [] };
+  const control = { requests: [] };
+
+  async function start(probe, args) {
+    const proxy = createServer((socket) => {
+      const lines = createInterface({ input: socket });
+      lines.once('line', (line) => {
+        probe.requests.push(line);
+        socket.destroy();
+      });
+    });
+    proxy.listen(0, '127.0.0.1');
+    await once(proxy, 'listening');
+    const env = stateSeedEnv({ home: scratch(), codexHome: scratch(), tmp: scratch() });
+    for (const key of ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY']) {
+      env[key] = env[key.toLowerCase()] = `http://127.0.0.1:${proxy.address().port}`;
+    }
+    const child = spawn(real.command, args, { cwd: env.HOME, env, stdio: ['pipe', 'pipe', 'ignore'] });
+    Object.assign(probe, { proxy, child });
+    const output = createInterface({ input: child.stdout });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {
+      clientInfo: { name: 'agentrun-codex-state-seed', version: '0', title: null }, capabilities: { experimentalApi: true },
+    } }) + '\n');
+    for await (const line of output) {
+      const reply = JSON.parse(line);
+      if (reply.id === 1) {
+        assert.ok(reply.result, line);
+        return;
+      }
+    }
+    assert.fail('Codex exited before answering initialize');
+  }
+
+  before(async () => {
+    await Promise.all([start(seed, STATE_SEED_ARGS), start(control, ['app-server', '--stdio'])]);
+    const deadline = performance.now() + 10_000;
+    while (!control.requests.some((line) => github.test(line)) && performance.now() < deadline) await delay(25);
+    // Keep both starts alive for two more seconds after the control's request.
+    await delay(2_000);
+  }, { timeout: 30_000 });
+
+  after(async () => {
+    for (const { child, proxy } of [seed, control]) {
+      if (!child) continue;
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+        await once(child, 'close');
+      }
+      proxy.close();
+    }
+  });
+
+  test('without the switch Codex asks the proxy for github.com', () => {
+    assert.ok(control.requests.some((line) => github.test(line)), JSON.stringify(control.requests));
+  });
+
+  test('the seed answers initialize without asking the proxy for anything', () => {
+    assert.equal(seed.child.exitCode, null);
+    assert.equal(seed.child.signalCode, null);
+    assert.deepEqual(seed.requests, []);
+  });
+});
 
 /** The rows the pinned binary writes itself when it makes its databases, by file and table: its migrations' own
  *  bookkeeping (`_sqlx_migrations`, `sqlite_sequence` at 0) and the fixed rows of an empty home (a finished backfill of

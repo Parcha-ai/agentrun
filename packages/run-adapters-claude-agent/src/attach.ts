@@ -9,7 +9,8 @@
 //   blocks, tool results, and each turn's result. Never a stream event (a TUI draws a block only once it ends, as it
 //   does with a local loop) and never a system message (it names the runner's folders and config).
 // - A client's `user` event is the run's next message, through the host's door (the console's own way in), under the
-//   client's id. Its `interrupt` is the host's stop of the run's turn. `get_context_usage` and `list_models` are answered
+//   client's id. Its `interrupt` is the host's stop of the run's turn. Its `stop_task` is the host's stop of one
+//   background command, where the door has one. `get_context_usage` and `list_models` are answered
 //   (the context by the run's program, the run's one model). Every other control request is refused in words.
 // The host applies the run's redactor to every frame it sends a client: the CLI's messages come as it wrote them, and
 // only the host holds the run's secrets. The frames are the ones docs/claude-attach.md lists.
@@ -17,6 +18,7 @@ import { randomUUID } from 'node:crypto';
 import { STOPPED_BEGUN_CALL, STOPPED_CALL, withoutHostNotes } from '@parcha/agentrun-kernel/process';
 import { joinedUuids, type TranscriptLine } from './store.js';
 import { uuidFrom } from './ids.js';
+import { NO_SUCH_COMMAND } from '@parcha/agentrun-kernel/kernel';
 
 export type Frame = Record<string, unknown>;
 
@@ -36,6 +38,9 @@ export interface AttachDoor {
   submit(text: string, id: string, caller?: undefined, again?: boolean): Promise<void>;
   /** A client's stop: the run's turn stopped, as a person's stop-turn does. */
   interrupt(): Promise<void>;
+  /** A client's stop of one background command, by the id the terminal's list names it by. Resolves once it has ended;
+   *  a rejection is the client's answer. Absent: a client is told to ask the agent. */
+  stopTask?(id: string): Promise<void>;
 }
 
 /** A client joined: the host hands it each frame the client sent, and closes it when the client goes. */
@@ -530,10 +535,13 @@ export class ClaudeAttachHub implements AttachTap {
       }
       if (subtype === 'list_models' && this.source.model) return (reply(undefined, { models: [{ value: this.source.model, displayName: this.source.model, description: "The run's model. For another one, start another run" }] }), done(), false);
       if (subtype === 'set_model') return (reply(MODEL_KEPT), done(), false);
-      if (subtype === 'stop_task') return (reply(STOP_TASK_REFUSED), done(), false);
-      if (subtype !== 'interrupt') return (reply(NOT_OFFERED), done(), false);
+      if (subtype === 'stop_task' && !door.stopTask) return (reply(STOP_TASK_REFUSED), done(), false);
+      if (subtype !== 'interrupt' && subtype !== 'stop_task') return (reply(NOT_OFFERED), done(), false);
+      const task = (request as { task_id?: unknown }).task_id;
+      // A command's id is a number; a sub-agent's, in the same list, is not.
+      if (subtype === 'stop_task' && !(typeof task === 'string' && /^[1-9][0-9]{0,8}$/.test(task))) return (reply(NO_SUCH_COMMAND), done(), false);
       try {
-        await door.interrupt();
+        await (subtype === 'interrupt' ? door.interrupt() : door.stopTask!(task as string));
         reply();
         done();
       } catch (error) {

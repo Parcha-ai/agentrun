@@ -9,6 +9,13 @@ import { type FailureCause, isFailureCause } from "../runner/failure-cause.js";
 import { webHeld, webShownOf, webWithin } from "./web-calls.js";
 import { moveRequestUsage, usageRead, type Clamp, type RequestCostEvent, type RequestPrice, type RequestUsageState, type Tokens, type UsageRead } from "./request-usage.js";
 
+/** The bridge records its limit too. Only the lengths of the original text belong on the timeline. */
+export function resultCut(value: unknown): TimelineEvent["tool_result_cut"] {
+  const { kept, whole } = obj(value) ?? {};
+  return typeof kept === "number" && Number.isSafeInteger(kept) && kept >= 0 &&
+    typeof whole === "number" && Number.isSafeInteger(whole) && whole > kept ? { kept, whole } : undefined;
+}
+
 export type TimelineKind =
   | "thinking" | "text_block" | "tool_use" | "tool_result" | "phase"
   | "subagent_started" | "subagent_progress" | "subagent_completed" | "final_answer" | "error"
@@ -41,6 +48,8 @@ export type TimelineEvent = {
   tool_input_preview: string | null;
   tool_result_preview: string | null;
   tool_result_size_bytes: number | null;
+  /** Original characters kept for the model and total before AgentRun cut the result. External cuts are unknown. */
+  tool_result_cut?: { kept: number; whole: number };
   text: string | null;
   sandbox?: SandboxEvent;
   /** Log order inside the run; a page sorts by it, never by time. */
@@ -1220,11 +1229,13 @@ function createProjector(options: TimelineOptions) {
     const unended = endedWithRun(view);
     const interrupted = view.isError && !refused(view) && (cut || unended || obj(view.details)?.[CALL_INTERRUPTED] === true);
     const bytes = obj(view.details)?.workflowReadBytes;
+    const lengths = resultCut(obj(view.details)?.agentrunResultCut);
     return make("tool_result", conv, rowId, {
       summary: interrupted ? `${named} interrupted` : !view.isError && pageChanged(tool.name, view) ? PAGE_CHANGED_ROW : view.isError ? failedSummary() : worded ? `${named}: ${saidOf(worded.text)}` : outcome?.failed ? `${named}: failed` : `${named}: ok`, tool_name: tool.name, tool_use_id: tool.callId,
       tool_status: unended ? null : failedWith(view, outcome) ? "failed" : "success", tool_result_preview: shown.text ? scrubbedCut(shown.text, caps.preview) : null,
       tool_result_size_bytes: typeof bytes === "number" ? bytes : utf8Bytes(view.text), round: tool.round, parent_tool_use_id: parent, ...(refused(view) ? { refused: true as const } : {}),
       ...(interrupted ? { interrupted: true as const } : {}),
+      ...(lengths ? { tool_result_cut: lengths } : {}),
       ...(options.calls ? { tool_result_text: resultText(tool.name, view.text) } : {}),
     });
   };

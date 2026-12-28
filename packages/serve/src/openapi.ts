@@ -6410,6 +6410,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: `On a \`tool_use\` row of a timeline read with \`calls=whole\` alone: the call's arguments as the agent sent them, each string through the run's redaction (a value this server holds, or text shaped like a key, reads \`[redacted]\`). Its names, values and brackets together are cut at ${CALL_RESULT_CHARS} characters, the bound \`tool_result_text\` has, in order, each name and value at least one character and each array or object its two brackets: the name or string that reaches it is cut there, a number, boolean or null that would pass it shows as \`...\`, an array or object then ends with one \`...\` (an item, or a \`...\` name), and a value past it shows as \`...\`. Its URLs keep their query values, as an approval's arguments do. Absent when the call's arguments are withheld whole, as they are when a held value is split across two of their strings, or across a property name and its value (the row's \`tool_input_preview\` then reads \`[redacted]\`), and absent otherwise.`,
       "x-agentrun-serve": "callswhole/1",
     },
+    tool_result_cut: {
+      ...closed({ kept: { type: "integer", minimum: 0 }, whole: { type: "integer", minimum: 1 } }),
+      description: "Only on a tool_result row when AgentRun shortened the result for the model. Counts original characters kept (zero if refused as too long) and the whole length before shortening. Excludes any shortening by external programs.",
+      "x-agentrun-serve": "toolresultcut/1",
+    },
     tool_result_text: {
       type: ["string", "null"],
       description: `On a \`tool_result\` row of a timeline read with \`calls=whole\` alone: the call's output whole to ${CALL_RESULT_CHARS} characters (its head past that), through the run's redaction, its URLs' query values elided as \`tool_result_preview\`'s are; null for an empty output. A \`web_search\`'s or \`web_fetch\`'s is its JSON whole but for its long texts: every result's \`url\`, \`title\` and \`published\` (a page's \`url\` and \`title\`) as it came, each snippet, the provider's \`text\` and a page's \`text\` cut to fit and ending in "…" where cut, a page's \`links\` past the cut counted in \`links_cut\`; longer than ${CALL_RESULT_CHARS} only when its urls alone pass it. Absent otherwise.`,

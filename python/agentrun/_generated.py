@@ -1691,6 +1691,7 @@ __all__ = [
     "TimelineRowQuestionsItem",
     "TimelineRowQuestionsItemOptionsItem",
     "TimelineRowSandbox",
+    "TimelineRowToolResultCut",
     "TimelineRowTrigger",
     "TimelineUsage",
     "Timestamp",
@@ -11767,6 +11768,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     media_job: TimelineRowMediaJob
     computer_calls_dropped: int
     tool_input: dict[str, Any]
+    tool_result_cut: TimelineRowToolResultCut
     tool_result_text: str | None
     learning: TimelineRowLearning
 
@@ -11913,6 +11915,11 @@ class TimelineRowMediaJob(_TimelineRowMediaJobRequired, total=False):
     reason: str
     outputs: int
     runner_metered_usd: float | None
+
+
+class TimelineRowToolResultCut(TypedDict):
+    kept: int
+    whole: int
 
 
 class TimelineRowLearning(TypedDict):

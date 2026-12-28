@@ -216,7 +216,7 @@ test("a server's clean stop mid-request, then a restart: the resumed sandbox run
   assert.equal(await run.made(), 2, "each claim's pass recorded the sandbox it made");
 });
 
-const HOLD = "The sandbox is kept for 10 minutes while you decide.";
+const HOLD = "The sandbox is kept for up to 10 minutes while the run waits.";
 const SAME = `${READY} It's the same sandbox, as the wait left it.`;
 const LAPSED_NEW = `${READY} The time to keep the sandbox has expired. It's a new sandbox: the one before is gone, with what was on it.`;
 const BASH_ASKS = { tools: ["bash", "read"], toolSettings: { bash: { permission: "ask" } } };
