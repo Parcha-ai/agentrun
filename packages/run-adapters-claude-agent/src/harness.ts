@@ -43,7 +43,7 @@ import { sandboxSpawn } from './spawn.js';
 import { MCP_OUTPUT_TOKENS, toolServer } from './host/tool-server.js';
 import { AGENT_TOOLS, AGENT_TOOLS_WERE, Children, type HarnessSubagents } from './children.js';
 import { answerCutAgents, answeredCalls, releasedSearches, resumeDanglingCalls, danglingSearches, resumeDanglingSearches, searchKey, WEB_SEARCH } from './resume.js';
-import { JournalSessionStore, toolUseIds, type BarrierTimers } from './store.js';
+import { BARRIER_MS, JournalSessionStore, toolUseIds, type BarrierTimers } from './store.js';
 import { MCP_SERVER, SYNTHETIC_MODEL, TranscriptBuilder, type TurnEnd } from './transcript.js';
 import { EDIT_HUNKS_META, NOTE, RUNNER_ID, type AttachTap } from './attach.js';
 import { CLI_OOM_KILLED, cgroupOomKills, oomKilledCli } from './oom.js';
@@ -274,8 +274,7 @@ export interface ClaudeCodeHarnessOptions {
   name?: string;
   /** The Agent SDK module. Default: `import('@anthropic-ai/claude-agent-sdk')` on the first drive, after its version is checked against the pin. */
   sdk?: ClaudeAgentSdk;
-  /** How long a `never` tool waits for its call to reach the log before it is refused, from the last stream event of the
-   *  message that made the call (the SDK mirrors a message's lines once it ends). Default 10 s. */
+  /** How long a tool waits for the mirror after its message ends, or when no stream names it. Default 10 s. */
   barrierMs?: number;
   /** The timers that wait runs on. Default the system's; a test passes a fake clock. */
   barrierTimers?: BarrierTimers;
@@ -534,7 +533,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
   const skills = options.skills?.names.length ? options.skills : undefined;
   const model = nativeModelId(options.model ?? DEFAULT_MODEL);
   const smallModel = options.smallModel ? nativeModelId(options.smallModel) : undefined;
-  const barrierMs = options.barrierMs ?? 10_000;
+  const barrierMs = options.barrierMs ?? BARRIER_MS;
   const executable = options.executable ?? CLAUDE_VM_EXECUTABLE;
   const oomKills = options.oomKills ?? (() => cgroupOomKills());
   const replay = typeof options.builtinReplay === 'function' ? options.builtinReplay : options.builtinReplay ? (name: string) => (options.builtinReplay as Record<string, ReplayPolicy>)[name] ?? claudeBuiltinReplay(name) : claudeBuiltinReplay;
@@ -660,13 +659,16 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         const input = new MessageQueue<CliUserMessage>();
         /** User messages sent and not yet consumed by a turn (by `uuid`). */
         const outstanding = new Set<string>();
+        // A turn can end with handlers still waiting for lines the CLI will never send.
+        let turn = new AbortController();
+        let barriers = AbortSignal.any([ctx.signal, turn.signal]);
         const transcript = new TranscriptBuilder({
           message: (e) => store.message(e),
           // A refusal is told once its answer is in the log, as a host tool's end is told once its outcome is.
           live: (e) => {
             const refused = e as { type?: string; callId?: string };
             if (refused.type !== 'tool_refused' || typeof refused.callId !== 'string') return ctx.live(e);
-            void store.resultBarrier(refused.callId, barrierMs).then(
+            void store.resultBarrier(refused.callId, barrierMs, barriers).then(
               () => ctx.live(e),
               (error: unknown) => log('claude-agent: a refused call is not shown: its answer never reached the log', { callId: refused.callId, error: String((error as Error)?.message ?? error).slice(0, 200) })
             );
@@ -678,7 +680,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         // call it held dangling in the transcript, under the same id (resumeDanglingCalls, resumeDanglingSearches).
         // A call a tool makes inside its own (tools_call, codemode) has the id `<tool_use id>/<key>`: no line of the
         // transcript names it, so it waits on the line that made the call it runs inside.
-        const logged = (callId: string) => store.barrier(callId.split('/')[0]!, barrierMs);
+        const logged = (callId: string) => store.barrier(callId.split('/')[0]!, barrierMs, barriers);
         /** What the calls of one conversation run through: the main one's, or a sub-agent's (`id`), whose gate calls and live
          *  events say it is its, and which waits on no other's call. */
         const talkOf = (id?: string) => {
@@ -712,7 +714,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               beforeNever: ({ callId }) => logged(callId),
             }),
             // The built-ins: each call an intent before it runs, its outcome after (the hooks below).
-            builtins: new BuiltinCalls(own, { replay, beforeNever: ({ callId }) => store.barrier(callId, barrierMs), live: true }),
+            builtins: new BuiltinCalls(own, { replay, beforeNever: ({ callId }) => store.barrier(callId, barrierMs, barriers), live: true }),
             /** The WebSearch calls the gate held and a person let run that no search has taken up yet (releasedSearches, read
              *  from the transcript at the resume): the model's next search with one's input is put to the gate under its id. */
             released: [] as { callId: string; key: string }[],
@@ -1133,6 +1135,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
          * output can end before its exit is read.
          */
         const cliExited = async (why: string): Promise<Error> => {
+          turn.abort();
           const tail = proc ? proc.stderrTail().slice(-500) : '';
           const exited = proc?.exited.catch(() => undefined);
           const exit = exited
@@ -1299,6 +1302,10 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         };
 
         const runTurn = async () => {
+          if (turn.signal.aborted) {
+            turn = new AbortController();
+            barriers = AbortSignal.any([ctx.signal, turn.signal]);
+          }
           const stopSteering = steering();
           let failed = false;
           try {
@@ -1354,6 +1361,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               if (outstanding.size === 0) break;
             }
           } finally {
+            turn.abort();
             await stopSteering();
           }
           // The CLI writes its end-of-turn lines (last-prompt, mode, cost) right
@@ -1407,6 +1415,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           await drain(messages, 10_000);
           await store.flush();
         } finally {
+          turn.abort();
           // A call still running (the CLI exited mid-call) finishes first; a
           // stopped drive's calls stop with it (their signal), given
           // HOST_CALL_STOP_MS: a paid call reads back what it was charged.
