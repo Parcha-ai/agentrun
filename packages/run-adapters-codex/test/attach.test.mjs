@@ -1138,6 +1138,19 @@ for (const from of ['the terminal', 'the console']) test(`the next message after
   tui.close();
 });
 
+test("a person's command recorded after a stop waits for the next message's drive: only the terminal's requests are refused", { timeout: 60_000 }, async (t) => {
+  const { s, tui } = await stoppedFromTerminal(t);
+  let failed;
+  const recorded = s.session.record('<user_shell_command>\n<command>\nls\n</command>\n</user_shell_command>').catch((error) => (failed = error));
+  assert.match((await tui.ask('thread/list', {})).error?.message ?? '', STOPPED_WORDS);
+  assert.equal(failed, undefined, String(failed));
+  await s.session.send('next');
+  await recorded;
+  assert.equal(failed, undefined, String(failed));
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  tui.close();
+});
+
 // Neither is a person's stop: the host recovers the turn by itself, so the terminal waits for it.
 for (const [how, cut] of [
   ['a lost runner', async (s) => {

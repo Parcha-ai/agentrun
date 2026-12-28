@@ -90,6 +90,8 @@ export const NOT_RUNNING = 'agentrun: that turn is not running';
 export const CHILD_READ_ONLY = "agentrun: a sub-agent takes its work from the agent that started it: go back to the main agent to type or stop";
 /** A request whose drive ended at once (it could not start, or had no time to hold): the client asks again. */
 export const DRIVE_DOWN = 'agentrun: the session could not start its drive: try again';
+/** A request after a client's stop left the turn open: no drive runs until the next message. */
+export const TURN_STOPPED = 'agentrun: the turn was stopped: the next message goes on';
 
 export const NEW_RUN = 'agentrun: a new conversation is a new run: start one with `agentrun codex`. This run keeps one thread.';
 
@@ -179,6 +181,8 @@ export class CodexAttachHub implements AttachPoint {
   private graceTimer: ReturnType<typeof setTimeout> | undefined;
   /** The Codex turn running, as app-server's notifications say (`turn/started` to its end). */
   private turnId: string | undefined;
+  /** Each client request waiting for a link: what refuses it alone (refuseRequests). */
+  private readonly asking = new Set<(error: Error) => void>();
   /** Clients' turns not yet started, by submission id. */
   private readonly starts = new Map<string, (answer: unknown) => void>();
 
@@ -187,8 +191,8 @@ export class CodexAttachHub implements AttachPoint {
    * repeated id is replaced, as the session would replace it, before its start is waited on.
    * `children`: the sub-agents' threads the session's log holds, known before a drive links.
    */
-  /** `host`: the session's host signal, whose abort is a stop. */
-  constructor(private readonly options: { graceMs?: number; linkWaitMs?: number; host?: AbortSignal; wake?: () => void; used?: (id: string) => boolean; children?: () => readonly string[]; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
+  /** `host`: the session's host signal, whose abort is a stop. `stopping`: a client is stopping the run's turn. */
+  constructor(private readonly options: { graceMs?: number; linkWaitMs?: number; host?: AbortSignal; wake?: () => void; stopping?: () => void; used?: (id: string) => boolean; children?: () => readonly string[]; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
     this.linked = this.waiting();
   }
 
@@ -251,6 +255,12 @@ export class CodexAttachHub implements AttachPoint {
     const waited = this.linked;
     this.linked = this.waiting();
     waited.reject(new Refused(INVALID_REQUEST, reason));
+  }
+
+  /** As refuseWaiting, the clients' requests alone: the host's own wait (record) stays for the next message's drive. */
+  refuseRequests(reason: string): void {
+    if (this.live) return;
+    for (const refuse of this.asking) refuse(new Refused(INVALID_REQUEST, reason));
   }
 
   /** `notification`, or for the runner's own user message (RUNNER_ID) a `warning` (its client draws a notice, never a typed
@@ -400,18 +410,23 @@ export class CodexAttachHub implements AttachPoint {
     await link.request('thread/inject_items', { threadId: link.threadId, items: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }] });
   }
 
-  /** The live drive's link, waited for (a drive is starting) up to LINK_WAIT_MS. */
-  private async whenLinked(): Promise<AttachLink> {
+  /** The live drive's link, waited for (a drive is starting) up to LINK_WAIT_MS. `asked`: for a client's request. */
+  private async whenLinked(asked = false): Promise<AttachLink> {
     if (this.live) return this.live;
     this.options.wake?.();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let refuse: ((error: Error) => void) | undefined;
     try {
       return await Promise.race([
         this.linked.promise,
-        new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Refused(INVALID_REQUEST, 'agentrun: the session did not come up in time: attach again')), this.options.linkWaitMs ?? LINK_WAIT_MS))),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Refused(INVALID_REQUEST, 'agentrun: the session did not come up in time: attach again')), this.options.linkWaitMs ?? LINK_WAIT_MS);
+          if (asked) this.asking.add((refuse = reject));
+        }),
       ]);
     } finally {
       clearTimeout(timer);
+      if (refuse) this.asking.delete(refuse);
     }
   }
 
@@ -462,7 +477,10 @@ export class CodexAttachHub implements AttachPoint {
         // A stop for a turn that already ended (sent late, or another client's turn runs now) stops nothing.
         const named = params.turnId;
         if (typeof named === 'string' && named !== this.turnId) throw new Refused(INVALID_REQUEST, NOT_RUNNING);
-        if (!(await this.live?.interrupt?.())) await door.interrupt();
+        if (!(await this.live?.interrupt?.())) {
+          this.options.stopping?.();
+          await door.interrupt();
+        }
         return {};
       }
       case 'hooks/list':
@@ -478,7 +496,7 @@ export class CodexAttachHub implements AttachPoint {
         return { status: 'unsubscribed' };
     }
     if (method !== 'initialize' && !CLIENT_METHODS.includes(method)) throw new Refused(METHOD_NOT_FOUND, `agentrun: ${method.slice(0, 80)} is not offered to an attached client`);
-    const link = await this.whenLinked();
+    const link = await this.whenLinked(true);
     const threadId = this.childOf(params) ?? link.threadId;
     switch (method) {
       case 'initialize':
