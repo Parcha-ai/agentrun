@@ -1908,6 +1908,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     },
     async release() {
       const held = state.current;
+      const starting = held === undefined ? state.pending : undefined;
       const waiting = held && cutOf(held);
       record({ type: "released" });
       askNoMore();
@@ -1915,6 +1916,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       waiting?.stop.abort();
       if (held && !waiting && !lost.has(held) && (await silentFor(held)) === 0) letGoAlive.add(held);
       await waiting?.done;
+      // A first start still under way lets its computer go and ends its interval before release returns.
+      await starting?.catch(() => undefined);
       // Its own ask of each, never a wait for one under way that may hang, as for the current one below.
       const others = [...unfreed].filter((one) => one !== held).map((one) => one.release().catch(() => undefined));
       await (held === undefined || foreign.has(held) || (state.loss && state.loss.ended === held) ? undefined : held.release());

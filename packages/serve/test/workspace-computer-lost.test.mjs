@@ -120,7 +120,7 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
   // `gate`: a promise each create waits on before it answers (a create held open). `sent`: each call with its params.
   // `gone`: the images the vendor no longer holds (a create from one is refused, hasImage says false); `built`: each
   // build of a spec, which answers img-<n>.
-  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], said: [], made: [], calls: [], sent: [], gate: undefined, lose: () => false, fail: () => undefined, releaseFails: false, attachOf: undefined, refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE, gone: new Set(), built: [] };
+  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], said: [], made: [], calls: [], sent: [], gate: undefined, releaseGate: undefined, lose: () => false, fail: () => undefined, releaseFails: false, attachOf: undefined, refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE, gone: new Set(), built: [] };
   const held = new Map();
   if (kept) {
     held.set("c0", fakeComputer(root));
@@ -154,11 +154,11 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
     },
     async connect(ref) {
       const client = {
-        async call(method, params) {
+        async call(method, params, options) {
           record.calls.push(method);
           record.sent.push([method, params]);
           if (!held.has(ref.id)) return record.lostAnswer(ref.id);
-          const failed = await record.fail(ref.id, method);
+          const failed = await record.fail(ref.id, method, options?.signal);
           if (failed) return { ok: false, error: failed };
           if (record.lose(ref.id, method)) {
             held.delete(ref.id);
@@ -179,6 +179,7 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
     },
     async release(ref, how) {
       record.released.push([ref.id, how]);
+      await record.releaseGate;
       if (record.releaseFails) return { ok: false, error: { code: "vendor", message: "the delete failed" } };
       held.delete(ref.id);
       return { ok: true, value: undefined };
@@ -917,14 +918,100 @@ test("a run that ends while its sandbox is being made lets that sandbox go once 
     const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], EXEC)).then(() => undefined, (error) => error);
     await until(() => record.requests.length === 1);
     hands.ending();
-    await answer.release();
+    const released = answer.release();
     open();
+    await released;
     await first;
-    await until(() => record.released.length === 1);
     assert.deepEqual(record.released, [["c1", "delete"]], "the sandbox was released");
     assert.deepEqual(await intervalsOf(store), [["c1", true]], "its time ended");
   } finally {
     open?.();
+  }
+});
+
+test("releasing a claim while a lazy sandbox start's clean-up is underway waits until the sandbox is let go and its interval has ended", async () => {
+  const claimStop = new AbortController();
+  const { record, answer, inTool, store, workspace } = await claim({ lazy: true, signal: claimStop.signal });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT, signal: claimStop.signal });
+  // Hang the sandbox's set-up on its scratch mkdir until its call signal aborts, as a real daemon call cut by claimCutClient does.
+  record.fail = (_id, method, signal) =>
+    method === "files.mkdir"
+      ? new Promise((resolve) => {
+          const end = () => resolve({ code: "aborted", message: "aborted" });
+          if (signal?.aborted) end();
+          else signal?.addEventListener("abort", end, { once: true });
+        })
+      : undefined;
+  let openRelease;
+  record.releaseGate = new Promise((resolve) => (openRelease = resolve));
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], { ...EXEC, signal: claimStop.signal }));
+    await until(() => record.calls.includes("files.mkdir"));
+    assert.equal(record.calls.includes("files.mkdir"), true, "set-up reached files.mkdir");
+    assert.deepEqual(await intervalsOf(store), [["c1", false]], "interval is open while set-up hangs");
+    claimStop.abort(new Error("runner closing"));
+    await rejectsWithin(first, 1_000, "the command leaves at once on close");
+    await until(() => record.released.length === 1);
+    assert.equal(record.released.length, 1, "start clean-up reached provider.release");
+    assert.deepEqual(await intervalsOf(store), [["c1", false]], "interval is still open while clean-up is held");
+    hands.ending();
+    let releaseDone = false;
+    const released = answer.release().then(() => { releaseDone = true; });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(releaseDone, false, "claim release waits for the start's clean-up");
+    assert.deepEqual(await intervalsOf(store), [["c1", false]], "interval has not ended before the gate opens");
+    openRelease();
+    await released;
+    assert.equal(releaseDone, true);
+    assert.deepEqual(record.released, [["c1", "delete"]], "the sandbox was let go");
+    assert.deepEqual(await intervalsOf(store), [["c1", true]], "its interval ended before release returned");
+  } finally {
+    openRelease?.();
+  }
+});
+
+test("a person's stop leaves a hung lazy start at once, and a claim release right after still waits until the sandbox is let go and its interval has ended", async () => {
+  const claimStop = new AbortController();
+  const personStop = new AbortController();
+  const reason = new Error("person stopped the turn");
+  const { record, answer, inTool, store, workspace } = await claim({ lazy: true, signal: claimStop.signal });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT, signal: claimStop.signal });
+  record.fail = (_id, method, signal) =>
+    method === "files.mkdir"
+      ? new Promise((resolve) => {
+          const end = () => resolve({ code: "aborted", message: "aborted" });
+          if (signal?.aborted) end();
+          else signal?.addEventListener("abort", end, { once: true });
+        })
+      : undefined;
+  let openRelease;
+  record.releaseGate = new Promise((resolve) => (openRelease = resolve));
+  try {
+    const first = inTool(() => hands.workspace.exec(["/bin/sh", "-c", "echo never"], { ...EXEC, signal: personStop.signal }));
+    await until(() => record.calls.includes("files.mkdir"));
+    assert.equal(record.calls.includes("files.mkdir"), true, "set-up reached files.mkdir");
+    assert.deepEqual(await intervalsOf(store), [["c1", false]], "interval is open while set-up hangs");
+    // Person stops first: the command leaves immediately while the claim is still open.
+    personStop.abort(reason);
+    const error = await rejectsWithin(first, 1_000, "the command leaves at once on person's stop");
+    assert.equal(error, reason, "rejected with the person's stop reason");
+    // Runner closes right after: claim aborts and release must wait until clean-up ends the interval.
+    claimStop.abort(new Error("runner closing"));
+    await until(() => record.released.length === 1);
+    assert.equal(record.released.length, 1, "start clean-up reached provider.release");
+    assert.deepEqual(await intervalsOf(store), [["c1", false]], "interval is still open while clean-up is held");
+    hands.ending();
+    let releaseDone = false;
+    const released = answer.release().then(() => { releaseDone = true; });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(releaseDone, false, "claim release waits for the start's clean-up");
+    openRelease();
+    await released;
+    assert.equal(releaseDone, true);
+    assert.deepEqual(record.released, [["c1", "delete"]], "the sandbox was let go");
+    assert.deepEqual(await intervalsOf(store), [["c1", true]], "its interval ended before release returned");
+  } finally {
+    openRelease?.();
   }
 });
 
