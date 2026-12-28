@@ -1,4 +1,4 @@
-// The locks the CLI harnesses' first-use installs go by (src/harness-install.ts): harnesses/<harness>/, a package.json that
+// The locks the CLI harnesses' installs go by (src/harness-install.ts: a first use's, and an image's build's): harnesses/<harness>/, a package.json that
 // names the harness's package at the version its adapter pins and nothing else, and npm's own lock for it
 // (package-lock.json, lockfileVersion 3, every package of the tree by sha512, the CLI's optional platform packages
 // included). Made against npm's public registry, with no install script run and nothing installed.
@@ -10,11 +10,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CLAUDE_AGENT_SDK_VERSION } from "@parcha/agentrun-harness-claude";
 import { CODEX_VERSION } from "@parcha/agentrun-harness-codex";
+import { OPENCODE_VERSION } from "../dist/harness-opencode/binary.js";
 
-/** Each harness that installs on first use: its directory here, the package its install names, and that package's pin. */
+/** Each harness npm lays, on first use or at an image's build alone (opencode): its directory here, the package its install
+ *  names, and that package's pin. */
 export const HARNESS_LOCKS = [
   { id: "claude-agent", name: "agentrun-claude-code", package: "@anthropic-ai/claude-agent-sdk", version: CLAUDE_AGENT_SDK_VERSION },
   { id: "codex", name: "agentrun-codex", package: "@openai/codex", version: CODEX_VERSION },
+  { id: "opencode", name: "agentrun-opencode", package: "opencode-ai", version: OPENCODE_VERSION },
 ];
 
 const dirOf = (id) => new URL(`../harnesses/${id}/`, import.meta.url);

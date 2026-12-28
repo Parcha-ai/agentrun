@@ -746,6 +746,15 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     if (ownProcess && (await baked()) === undefined) dataRoot = await realpath(dir).catch(() => dir);
     mark("spec.install", installAt);
   }
+  // A harness only an image installs (OpenCode): in a run's own process, the runner's look alone, held to as above, with no
+  // wait and no install. None there is handed on as that (noImageInstall), and the adapter says what it runs. In a runner
+  // the adapter looks itself.
+  if (entry.bakes && entry.pins && ownProcess) {
+    const pinned = await entry.pins();
+    looked = Promise.resolve(heldHarnessLook(await runnerSeam()!.harnessLook(), claim, entry.bakes, pinned, process.env));
+    const { found } = await looked;
+    if (found && "why" in found) throw new HarnessUnavailable(bakeRefusal(entry.bakes, installDirOf(deps.data, name), pinned, found.why).message, "install");
+  }
   // An owner-installed harness (agy's) in a run's own process: the runner's look for this claim, from its channel alone,
   // taken before its adapter's own check (harness-owned.ts missing). Where this process can't see owners it holds the
   // image's install to that look, and a refusal of it (no look, another claim's, an install that changed since) fails the
@@ -758,7 +767,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // run's own process with none baked, the data's install.
   const installed = looked ? await looked : undefined;
   const installRoot = installed?.found && "at" in installed.found ? installed.found.at : undefined;
-  const fromLook: Pick<AdapterNeeds, "installRoot" | "cliVouch"> = installRoot ? { installRoot, ...(installed?.vouch ? { cliVouch: installed.vouch } : {}) } : dataRoot ? { installRoot: dataRoot } : {};
+  const fromLook: Pick<AdapterNeeds, "installRoot" | "noImageInstall" | "cliVouch"> = installRoot ? { installRoot, ...(installed?.vouch ? { cliVouch: installed.vouch } : {}) } : dataRoot ? { installRoot: dataRoot } : entry.bakes && installed ? { noImageInstall: true } : {};
 
   // The run's mode is the server's: Mode 2 where its Archil settings are saved (archil-settings.ts), the run's folder then
   // on the claim's Archil disk (archil-claim.ts: its keys from the store's sealed rows, under the runner's seal key, in

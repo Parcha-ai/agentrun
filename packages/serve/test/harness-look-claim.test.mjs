@@ -101,7 +101,7 @@ const deps = { env, data: env.AGENTRUN_SERVE_DATA, store, journal: (claim) => st
 const run = { redact: heldRedactor((text) => text), harness: { root: async () => {} }, phase: () => {}, signal: new AbortController().signal };
 let outcome;
 try {
-  const spec = await cliRunSpecFromLaunch(readLaunchBody((await store.runs.launch(${JSON.stringify(RUN)})).body), run, deps, JSON.parse(claimText));
+  const spec = await cliRunSpecFromLaunch(readLaunchBody((await store.runs.launch(JSON.parse(claimText).runId)).body), run, deps, JSON.parse(claimText));
   outcome = { built: true };
   await spec.release?.().catch(() => {});
 } catch (error) {
@@ -213,4 +213,54 @@ test("the look a runner begins as the run's process starts is that process's fir
   chmodSync(fx.file, 0o664);
   refusedIn(fx, claimIn(fx, early), MODE_CHANGED);
   assert.ok("why" in (await side.held.harnessLook()).baked, "and a look taken now refuses it too");
+});
+
+/** The fixture with an opencode run in place of its claude-agent one, and OpenCode's packages (its binary a stub, so its
+ *  check's refusal says which binary was checked) sealed in the image; `baked` false: the image holds none. */
+async function openCodeFixture(t, baked = true) {
+  const fx = await fixture(t);
+  const { openCodePackages } = await import("../dist/harness-opencode/binary.js");
+  const pins = await adapters.openCodeInstallPins();
+  const entry = install.IMAGE_INSTALLS.opencode;
+  const at = install.bakedDirOf(fx.env[BAKED], "opencode", pins);
+  const [pkg] = openCodePackages();
+  if (baked) {
+    for (const name of [entry.package, pkg]) {
+      mkdirSync(join(at, "node_modules", name, "bin"), { recursive: true, mode: 0o755 });
+      writeFileSync(join(at, "node_modules", name, "package.json"), JSON.stringify({ name, version: pins.version }), { mode: 0o644 });
+    }
+    writeFileSync(join(at, "node_modules", pkg, "bin", "opencode"), "#!/bin/sh\necho 0.0.1\n", { mode: 0o755 });
+    await install.sealArchiveBake("opencode", at, [`node_modules/${pkg}/bin/opencode`], createHash("sha256").update(readFileSync(entry.lock)).digest("hex"));
+  }
+  const server = await openSqliteStore({ dataDir: fx.data, role: "server" });
+  await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness: "opencode", tools: [] } });
+  await server.runs.create({ id: "run-opencode", agentId: "agent-2", revisionId: "rev-2" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness: "opencode", model: { provider: "agent-model", modelId: "gpt-test" } } });
+  await server.flush?.();
+  await server.close();
+  const claim = { ...CLAIM, runId: "run-opencode" };
+  const env = { ...fx.env, OPENCODE_BIN: join(fx.top, "beside-the-server") };
+  return { ...fx, env, at, claim, look: () => runnerHarnessLook(harnessOf(env, "opencode"), claim, env) };
+}
+
+test("an opencode claim runs the image's binary by its runner's look alone, walked once; where that look found none, the one beside the server", { skip: skip || (!["x64", "arm64"].includes(process.arch) && "OpenCode ships no build here") }, async (t) => {
+  const fx = await openCodeFixture(t);
+  const look = await fx.look();
+  assert.equal(look.baked?.at, fx.at, JSON.stringify(look));
+  const held = claimIn(fx, look, fx.claim);
+  assert.match(held.message, /its image's install of it for .* can't be used \(its binary is not the pinned build: /, "the image's stub is the binary checked");
+  assert.deepEqual([held.walks, held.installs], [1, []]);
+  for (const [handed, why] of [[undefined, NO_LOOK], [{ ...look, claim: { runId: "run-other", epoch: 1 } }, OTHER_CLAIM]]) {
+    const refused = claimIn(fx, handed, fx.claim);
+    assert.deepEqual([refused.error, refused.message.includes(why), refused.installs], ["HarnessUnavailable", true, []], refused.message);
+  }
+  const none = await openCodeFixture(t, false);
+  const nothing = await none.look();
+  assert.deepEqual(nothing, { claim: { runId: "run-opencode", epoch: CLAIM.epoch } });
+  // Its image names a root its process could not check: handed "none", it never looks there itself.
+  const beside = claimIn({ ...none, env: { ...none.env, [BAKED]: fx.env[BAKED] } }, nothing, none.claim);
+  assert.match(beside.message, /OpenCode [\d.]+ is not installed \(no file at .*beside-the-server\)/);
+  assert.equal(beside.walks, 0);
+  // On an API-only server there is no other to run.
+  const only = claimIn({ ...none, env: { ...none.env, AGENTRUN_API_ONLY: "1", AGENTRUN_SERVE_HARNESSES: "opencode" } }, nothing, none.claim);
+  assert.match(only.message, /this server is API-only .* its image holds no install of it for/);
 });

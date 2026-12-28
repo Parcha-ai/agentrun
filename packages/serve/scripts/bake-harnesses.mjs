@@ -5,20 +5,25 @@
 // install directly, with no link from its data or fetch at run time. Each install is sealed (sealBake) once laid, its
 // programs left exec-only, and a server's user checks them by their seal, unread, only under the root that file names.
 // AGENTRUN_BAKED_HARNESSES=<root> alone serves an image built before that file, whose programs are readable.
+// OpenCode is laid and sealed the same way, from its own lock, and by an image's build alone: no server installs it. Its
+// two x64 packages hold one binary, which the install keeps once (about 205 MiB). An API-only server runs OpenCode only
+// from here, and only where AGENTRUN_SERVE_HARNESSES names it.
 // agy, Muse and Grok Build, each a pinned native release its owner installs (harness-owned.ts), are laid by that same
 // checked download (and agy's unpack) into <root>/<id>@<version>-<platform> and sealed with its binary exec-only
 // (sealArchiveBake); a server uses that install in place of its data's. Grok's binary is run once to unpack its runtime
 // beside it, and its two programs are left readable; only where its pin holds that runtime for the build's platform, and
 // the build says so and goes on where it does not. Baked is not served: AGENTRUN_SERVE_HARNESSES still decides whether a
 // server runs it.
-//   node scripts/bake-harnesses.mjs <root> <harness>[,<harness>...]     claude-agent, codex, agy, muse, grok
-import { HARNESS_INSTALLS, bakedDirOf, npmInstall, sealBake } from "../dist/harness-install.js";
-import { claudePins, codexPins } from "../dist/adapters.js";
+//   node scripts/bake-harnesses.mjs <root> <harness>[,<harness>...]     claude-agent, codex, opencode, agy, muse, grok
+import { HARNESS_INSTALLS, IMAGE_INSTALLS, bakedDirOf, npmInstall, sealBake } from "../dist/harness-install.js";
+import { claudePins, codexPins, openCodeInstallPins } from "../dist/adapters.js";
 import { AGY } from "../dist/harness-agy.js";
 import { GROK } from "../dist/harness-grok.js";
 import { MUSE } from "../dist/harness-muse.js";
 
-const PINS = { "claude-agent": claudePins, codex: codexPins };
+const PINS = { "claude-agent": claudePins, codex: codexPins, opencode: openCodeInstallPins };
+/** The harnesses laid by npm from a lock serve ships, by id. */
+const LOCKED = { ...HARNESS_INSTALLS, ...IMAGE_INSTALLS };
 /** The harnesses laid from a pinned archive, by id. */
 const OWNED = { [AGY.id]: AGY, [MUSE.id]: MUSE, [GROK.id]: GROK };
 
@@ -43,9 +48,9 @@ for (const id of list.split(",").map((each) => each.trim()).filter(Boolean)) {
     console.log(`bake-harnesses: ${OWNED[id].label} ${version} for ${platform} in ${at}`);
     continue;
   }
-  const entry = HARNESS_INSTALLS[id];
+  const entry = LOCKED[id];
   if (!entry || !PINS[id]) {
-    console.error(`bake-harnesses: no harness ${id}; one of ${[...Object.keys(HARNESS_INSTALLS), ...Object.keys(OWNED)].join(", ")}`);
+    console.error(`bake-harnesses: no harness ${id}; one of ${[...Object.keys(LOCKED), ...Object.keys(OWNED)].join(", ")}`);
     process.exit(1);
   }
   const pins = await PINS[id]();

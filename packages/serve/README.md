@@ -7754,11 +7754,12 @@ harness this server does not run yet saves with a warning on `definition.harness
 `reason` says what is missing. With a ChatGPT plan signed in, pi and codex need no key
 ([on a ChatGPT plan](#on-a-chatgpt-plan)); claude-agent and opencode still do.
 
-An image built with `AGENTRUN_BAKE_HARNESSES` can supply `claude-agent` and `codex` directly. A verified install at
+An image built with `AGENTRUN_BAKE_HARNESSES` can supply `claude-agent`, `codex` and `opencode` directly. A verified install at
 the pin needs no link in the data and no fetch. Each claim checks it again. A refused install blocks that harness
 even if a copy exists in the data. On upgrade, stop older writers and check for `harness_links_clean` for each
 harness. If a volume mount already changed image permissions, start a fresh container after cleanup.
-See [install checks, pending cleanup and rollback](src/harness-install-SPEC.md).
+See [install checks, pending cleanup and rollback](src/harness-install-SPEC.md), and, for a server that fetches nothing,
+[OpenCode on an API-only server](#opencode-on-an-api-only-server).
 
 Without the image's install, the first run on each harness (or the first agent saved on it) installs the version AgentRun
 pins (`@anthropic-ai/claude-agent-sdk@0.3.355`, `@openai/codex@0.180.0`) from npm into `<data>/harnesses/claude-agent`
@@ -7863,6 +7864,30 @@ and never carries a run's.
 `definition.harness` and `capabilities.harnesses` are this server's, outside the `agentrun.v2/0` contract:
 `GET /v2/openapi.json` marks each `x-agentrun-serve: "harness/1"`, beside the other properties it adds (`model/1`,
 `serve/1`), and lists them in `info.x-agentrun-serve.fields`.
+
+### OpenCode on an API-only server
+
+An API-only server (`AGENTRUN_API_ONLY`) runs `opencode` only when both hold, and refuses it otherwise:
+
+1. Its image holds OpenCode, sealed. The public image does not hold a sealed one. Build your own from a checkout with
+   `--build-arg AGENTRUN_BAKE_HARNESSES=opencode` (a comma list: `codex,opencode`), or add it to the public image:
+
+   ```dockerfile
+   FROM ghcr.io/parcha-ai/agentrun-server:<version>
+   USER root
+   RUN --mount=type=cache,target=/root/.npm \
+       node /opt/agentrun/packages/serve/scripts/bake-harnesses.mjs /opt/harnesses opencode
+   USER node
+   ```
+
+   It adds about 205 MiB to the image (80 MB compressed). The cache mount keeps npm's download cache out of it.
+2. `AGENTRUN_SERVE_HARNESSES` names it. The list is the whole offer, so name every harness the server offers:
+   `AGENTRUN_SERVE_HARNESSES=pi,codex,opencode`. A runner of its own needs the same list.
+
+Nothing is fetched at run time: the build lays OpenCode from the lock the server ships, every package by sha512, and each
+claim checks it against its seal. The server never uses the `opencode-ai` beside it, or `OPENCODE_BIN`, there. OpenCode also
+needs a user of its own for each run, as the image gives by default (not `AGENTRUN_RUN_USER=same`). On any other server, an
+image that holds OpenCode runs that one, and an image that holds none runs the one beside the server.
 
 ### Email hook
 

@@ -15,6 +15,10 @@ The image's root file takes precedence over `AGENTRUN_BAKED_HARNESSES`.
 | A refused install | Keep the refusal. Neither a data install nor an npm fetch can replace it. |
 | No install | Check the data install with `entry.lacking`. If needed, install with the shipped lock where fetching is permitted. An API-only server never fetches a harness. |
 
+OpenCode is an image's alone (`IMAGE_INSTALLS`): the same bake, seal and look, and no first use. With no install at the
+pin, an API-only server refuses it and any other runs the one beside the server. A refused install is refused on both. An
+API-only server also refuses it unless `AGENTRUN_SERVE_HARNESSES` names it.
+
 Anyone who can write the data could plant a folder or link there. While the image holds the pin, a claim
 ignores that path. [The runner](runner/cli-run-spec.ts) checks the image again at each claim and passes
 the checked path to the adapter. A separate run process checks its runner's observation with `bakedHolds`.
@@ -75,5 +79,7 @@ its target at the target's entry. If another failure interrupts the walk, the re
   claim runs, an older writer, a refused mount and recovery with the same data.
 - [Startup sweep](../test/harness-install-sweep.test.mjs) covers competing holds, release failures, failed unlink, a link
   appearing during cleanup, a linked parent and shutdown.
+- [OpenCode](../test/opencode-bake.test.mjs) covers its bake, each refusal, and the pinned binary started from the bake with
+  no network, by a run of a user of its own.
 - [Seal](../test/sealed-bake.test.mjs), [runner](../test/harness-look.test.mjs) and
   [claim](../test/harness-look-claim.test.mjs) check ownership, refusals and the path used by the adapter.
