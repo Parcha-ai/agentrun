@@ -522,6 +522,8 @@ export class Triggers {
   /** Each run's wakes, told one message after another on this server (another server's wait on the run's turn in the
    *  store): the time between two is read, and the message written, with no other wake of the run in between. */
   private readonly waking = new Map<string, Promise<void>>();
+  /** The due firings another server had in hand when this one looked, by key: when this one looks again, at the soonest. */
+  private readonly elsewhere = new Map<string, number>();
   /** The due firings that wait for a place among those this server drives (DRIVEN_AT_ONCE), oldest first, by key: the
    *  trigger of each. */
   private readonly line = new Map<string, string>();
@@ -1552,7 +1554,7 @@ export class Triggers {
     try {
       const drive = (taken = await this.take(triggerId, key, "drive"));
       // Another server has it: that one's until it settles it, or goes down (the timer comes back to a firing still due).
-      if (drive.others.some((other) => other.key === key)) return;
+      if (drive.others.some((other) => other.key === key)) return void this.elsewhere.set(key, this.clock.now() + BACKOFF_MS[0]);
       const firing = await this.store.triggers.firing(triggerId, key);
       if (!firing || firing.status !== "due") return;
       // Its run already started (the store has its key) is its run, whatever runs now.
@@ -1617,7 +1619,11 @@ export class Triggers {
         let found = false;
         try {
           const now = await this.store.triggers.firing(triggerId, key);
-          if (!now || now.status !== "due" || this.starting.has(key) || room.others.some((other) => other.key === key)) return { gone: true as const };
+          if (!now || now.status !== "due" || this.starting.has(key)) return { gone: true as const };
+          if (room.others.some((other) => other.key === key)) {
+            this.elsewhere.set(key, this.clock.now() + BACKOFF_MS[0]);
+            return { gone: true as const };
+          }
           const busy = await this.busy(trigger, now, room.others);
           if (busy) return busy;
           found = true;
@@ -2550,14 +2556,16 @@ export class Triggers {
       if (atHost != null) soonest = Math.min(soonest, Math.max(atHost + 1, this.clock.now() + BACKOFF_MS[0]));
       const pending = await this.store.triggers.pending();
       const asleep = await this.asleep(pending);
+      for (const [key, at] of this.elsewhere) if (at <= this.clock.now()) this.elsewhere.delete(key);
       for (const f of pending) {
         if (asleep.has(f.triggerId)) continue;
         const { state } = f;
         if (state.kind === "failed") soonest = Math.min(soonest, this.clock.now() + BACKOFF_MS[0]);
         // A due firing not being driven: at its next try; one with none (its last write did not land, so it holds no retry
         // time) after the table's first wait, never left with no time to drive it. A waiting one is the poll's.
-        // One its host's start is writing is that start's until it ends (startHold arms again then).
-        else if (state.kind === "due" && !this.driving.has(f.key) && !this.line.has(f.key) && !this.starting.has(f.key) && state.waitsOn === null) soonest = Math.min(soonest, state.retryAt ?? this.clock.now() + BACKOFF_MS[0]);
+        // One its host's start is writing is that start's until it ends (startHold arms again then). One another server has
+        // in hand is looked at again after the table's first wait, however long its next try has been due.
+        else if (state.kind === "due" && !this.driving.has(f.key) && !this.line.has(f.key) && !this.starting.has(f.key) && state.waitsOn === null) soonest = Math.min(soonest, Math.max(state.retryAt ?? this.clock.now() + BACKOFF_MS[0], this.elsewhere.get(f.key) ?? 0));
       }
     } catch {
       soonest = this.clock.now() + BACKOFF_MS[0];
