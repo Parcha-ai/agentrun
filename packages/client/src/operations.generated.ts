@@ -10,6 +10,91 @@ export type Agent = {
   runs: {
     count: number;
     live: number;
+    asks?: number;
+    waiting?: number;
+    working?: number;
+    queued?: number;
+    last_at?: string | null;
+    top?: {
+      run_id: Id;
+      title: string;
+      status: RunStatus;
+      pending: {
+        kind: "question";
+        question: string;
+        questions?: Array<{
+          question: string;
+          multiSelect: boolean;
+          header?: string;
+          options?: Array<{
+            label: string;
+            description?: string;
+            preview?: string;
+            left_out?: Array<"description" | "preview">;
+          }>;
+        }>;
+        first_question?: string;
+        question_count?: number;
+        asked_at: string;
+        expires_at?: string;
+      } | {
+        kind: "approval";
+        id: string;
+        tool: string;
+        call_id: string;
+        args_preview: string;
+        summary?: string;
+        asks_because?: string;
+        child?: string;
+        requested_at: string;
+        price?: number | "not metered" | "priced by usage";
+        destructive?: true;
+      } | {
+        kind: "budget";
+        limit?: "user" | "guard";
+        cap_usd: number;
+        spent_usd?: number;
+        held_usd?: number;
+        needs_usd?: number;
+        least_cap_usd?: number;
+        suggested_cap_usd?: number;
+        allowance?: {
+          provider: string | null;
+          allowance_left_usd: number | null;
+          pool_left_usd: number;
+        };
+        said: string;
+        at: string;
+        node?: string | null;
+      } | {
+        kind: "browser";
+        instruction: string;
+        completion_condition: string;
+        asked_at: string;
+        expires_at: string;
+      } | {
+        kind: "computer";
+        computer: "desktop" | "phone";
+        instruction: string;
+        completion_condition: string;
+        asked_at: string;
+        expires_at: string;
+      } | {
+        kind: "stopped";
+        reason?: string;
+        message?: string;
+        plan_limit?: {
+          limit?: string;
+          status: "allowed" | "allowed_warning" | "rejected";
+          used_percent?: number;
+          resets_at?: string;
+        };
+      } | {
+        kind: "model_key_spent";
+        said: string;
+        at: string;
+      } | null;
+    } | null;
   };
   region: string;
   home_etag: string;
@@ -361,6 +446,8 @@ export type SecretMeta = {
   changed_at: string | null;
 };
 
+export type RunStatus = "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
+
 export type InputIssue = {
   field: string;
   reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "unread" | "refused" | "built_in_web" | "not_granted" | "fallback_metadata";
@@ -705,8 +792,6 @@ export type RunSummary = {
   }> | null;
   first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
 };
-
-export type RunStatus = "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
 
 export type RunState = "working" | "waiting" | "idle";
 

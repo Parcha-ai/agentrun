@@ -68,13 +68,15 @@ async function fixture(t, scoped = false) {
     assert.equal(reply.status, status, path);
     assert.equal(reply.headers.etag, etag, path);
     assert.deepEqual(reads, trace, path);
-    assert.equal(sha(reply.text), digest, path);
+    // How its runs stand has rows of its own (agent-standing.test.mjs); none of these agents has a run. The rest is held byte for byte.
+    assert.equal(sha(reply.text.replaceAll(NO_RUNS, "")), digest, path);
     return reply.json;
   }
   t.after(() => assert.ok(logs.every((line) => !line.includes(synthetic))));
   return { read, api: server.api };
 }
 
+const NO_RUNS = ',"asks":0,"waiting":0,"working":0,"queued":0,"last_at":null,"top":null';
 const missing = "55e48f3f5451e67bc0bb74f1c6c711b599cf2da608e9720c34885ec6ca49a1fd";
 const gone = "092be9fd17c70dec4f6a874a63d85e159e71ba41188c1deaa1b0305a06933e1c";
 const original = "4f2274e3e1da458dc261433d9a017316a9256963cb67831c84cb30ade329fce7";

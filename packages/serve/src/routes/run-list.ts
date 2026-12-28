@@ -246,5 +246,26 @@ export function runListRoutes({
     return send(res, 200, await withWakes(await runsPage(res, url, { ...(agent ? { agent } : {}), ...(revision ? { revision } : {}) }, linkOrigin(req), runsOnly(url))));
   }
 
-  return { listRuns, listAllRuns };
+  /** How the runs of each of `agentIds` stand (Runs.standing), as an agent's `runs` says it: the numbers, when its newest
+   *  run started, and the one run to show (`top`), as the runs list lists it. That run's listing is built only when it is
+   *  behind or cut of other secrets, all of them within LIST_BUILD_MS: past it, `top` is left out rather than waited for. */
+  async function standingOf(agentIds: readonly string[], origin: string): Promise<Map<string, Record<string, unknown>>> {
+    const vd = viewDepsFor(origin);
+    const secrets = serverSecrets(), passing = vd.passingSecrets?.() ?? [];
+    const standing = await store.runs.standing(agentIds, scopeOf());
+    const kept = new Map((await store.runs.listings([...standing.values()].flatMap(({ top }) => top ?? []))).map((read) => [read.id, read]));
+    const out = new Map<string, Record<string, unknown>>();
+    const began = clock();
+    for (const agentId of agentIds) {
+      const { lastAt, top, ...counts } = standing.get(agentId) ?? { asks: 0, waiting: 0, working: 0, queued: 0, lastAt: null, top: undefined };
+      const read = top === undefined ? undefined : kept.get(top);
+      let listing = read?.listing ?? undefined;
+      if (read && (!listing || !builtOfNow(listing, secrets, passing))) listing = clock() - began < LIST_BUILD_MS ? (await lister.build(read.id, read.listMark, vd)).listing : undefined;
+      const { run_id, title, status, pending } = listing ? listedItem(listing, origin, null, secrets, passing) : {};
+      out.set(agentId, { ...counts, last_at: lastAt === null ? null : new Date(lastAt).toISOString(), top: run_id === undefined ? null : { run_id, title, status, pending } });
+    }
+    return out;
+  }
+
+  return { listRuns, listAllRuns, standingOf };
 }

@@ -41,18 +41,28 @@ interface AgentReadDeps {
   metaSeen(): ReadonlyMap<string, { readonly tools: readonly McpTool[] }>;
   shellOfRevision(revision: Revision): Promise<ShellPlace>;
   runBlockersOf(entry: AgentEntry): Promise<{ message: string; fields: InputIssue[] } | null>;
+  /** How each agent's runs stand, as its `runs` says it (routes/run-list.ts standingOf). */
+  standingOf(agentIds: readonly string[], origin: string): Promise<ReadonlyMap<string, object>>;
 }
 
 export function agentReadRoutes({
   store, list, settings, getEnv, getCaps, needAgent,
   linkOrigin, agentExtra, metaSeen, shellOfRevision, runBlockersOf,
-  triggers, registry, harnesses, metaPackaged, packageNow,
+  triggers, registry, harnesses, metaPackaged, packageNow, standingOf,
 }: AgentReadDeps) {
+  /** `views` with how each agent's runs stand beside their counts. */
+  async function standing<View extends ReturnType<typeof agentView>>(views: readonly View[], origin: string) {
+    if (views.length === 0) return [];
+    const stand = await standingOf(views.map((view) => view.agent_id), origin);
+    return views.map((view) => ({ ...view, runs: { ...view.runs, ...stand.get(view.agent_id) } }));
+  }
+
   async function listAgents(req: IncomingMessage, res: ServerResponse, url: URL) {
     const { limit, offset } = pageOf(url);
     const archived = archivedParam(url);
     const all = await list({ archived });
-    return send(res, 200, { agents: await Promise.all(all.slice(offset, offset + limit).map(async (entry) => agentView(entry, linkOrigin(req), await agentExtra(entry)))), next_cursor: nextCursor(offset + limit, all.length) });
+    const views = await Promise.all(all.slice(offset, offset + limit).map(async (entry) => agentView(entry, linkOrigin(req), await agentExtra(entry))));
+    return send(res, 200, { agents: await standing(views, linkOrigin(req)), next_cursor: nextCursor(offset + limit, all.length) });
   }
 
   async function getAgent(req: IncomingMessage, res: ServerResponse, id: string) {
@@ -73,7 +83,8 @@ export function agentReadRoutes({
       return tool ? toolEffect(tool.annotations) : undefined;
     };
     const tools = revision && tooling ? agentTools(getEnv(), settings.get(), tooling, getCaps().tools.map((tool) => tool.name), await shellOfRevision(revision), effectOf) : [];
-    return send(res, 200, { ...agentView(entry, linkOrigin(req), await agentExtra(entry)), tools, run_blockers: await runBlockersOf(entry) }, { etag: etagOf(entry) });
+    const [view] = await standing([agentView(entry, linkOrigin(req), await agentExtra(entry))], linkOrigin(req));
+    return send(res, 200, { ...view, tools, run_blockers: await runBlockersOf(entry) }, { etag: etagOf(entry) });
   }
 
   async function listRevisions(res: ServerResponse, url: URL, id: string) {
