@@ -430,7 +430,7 @@ for (const [what, reads, body, expected] of [
   ["a pi run on no sandbox, which takes no terminal", agentOn("pi", runWith({})), "", PLAIN],
   ["a run whose agent was changed after it started", agentOn("claude-agent", RUN, "rev-2"), "", PLAIN],
   ["a Codex pane of a Claude Code agent", agentOn("claude-agent", runWith({ pane: "codex" })), "", PLAIN],
-  ["a saved pi pane, which no command opens", agentOn("pi", runWith({ pane: "pi", computer: { kind: "sandbox" } })), "", PLAIN],
+  ["a saved pi pane, which no command opens", agentOn("pi", runWith({ pane: "pi", computer: { kind: "sandbox" } })), "", "This pane kind is no longer supported. Start a regular run instead."],
   ["a harness with no terminal", agentOn("constructor"), "", PLAIN],
   ["a run the key may not read", {}, "", PLAIN],
   ["an agent the key may not read", RUN, "", PLAIN],
@@ -450,14 +450,14 @@ for (const [what, reads, body, expected] of [
 /** Run run-9 of a server, ended, with an answer: a message (`sent`) opens its session again, unless `refuse` is the words
  *  it is refused with. `then`: what the run reads as after its first read. `unread`: the words its reads are refused with.
  *  `harness`: what its agent runs on, when the reads say it. */
-async function endedRun(t, { status = "completed", refuse, later = [], after = [], pending, then, unread, harness, computer } = {}) {
+async function endedRun(t, { status = "completed", refuse, later = [], after = [], pending, then, unread, harness, computer, pane } = {}) {
   const sent = [];
   const keys = [];
   let reads = 0;
   const server = createServer(async (req, res) => {
     const answer = (code, body) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(body));
     if (req.method === "GET" && req.url === "/v2/runs/run-9" && unread) return answer(500, { error: { code: "internal", message: unread } });
-    if (req.method === "GET" && req.url === "/v2/runs/run-9") return answer(200, { run_id: "run-9", status, ended_at: "2026-12-01T09:00:00.000Z", result: { final_answer: "\u001b[2JThe first answer.\n" }, ...(computer ? { computer } : {}), ...(pending ? { pending } : {}), ...(harness ? { agent_id: "helper", revision: "rev-1" } : {}), ...(reads++ ? then : {}), ...(sent.length ? after.shift() : {}) });
+    if (req.method === "GET" && req.url === "/v2/runs/run-9") return answer(200, { run_id: "run-9", status, ended_at: "2026-12-01T09:00:00.000Z", result: { final_answer: "\u001b[2JThe first answer.\n" }, ...(computer ? { computer } : {}), ...(pane ? { pane } : {}), ...(pending ? { pending } : {}), ...(harness ? { agent_id: "helper", revision: "rev-1" } : {}), ...(reads++ ? then : {}), ...(sent.length ? after.shift() : {}) });
     if (harness && req.url === "/v2/agents/helper") return answer(200, { agent_id: "helper", revision: "rev-1", definition: { harness } });
     if (req.method !== "POST" || req.url !== "/v2/runs/run-9/messages") return res.writeHead(404).end();
     let body = "";
@@ -594,11 +594,14 @@ test("a run on another tool gets no message, typed or --task: the command that o
   assert.equal(own.sent.length, 1);
 });
 
-test("a run no terminal opens gets no message, typed or --task: the command that sends one is named instead", { timeout: 30_000 }, async (t) => {
+test("a run no terminal opens gets no message, typed or --task: the command that sends one is named instead, but for an old pane, which takes none", { timeout: 30_000 }, async (t) => {
   const { env } = scratch("pane-up-no-terminal");
-  for (const run of [{ harness: "opencode" }, { harness: "pi", computer: { kind: "desktop" } }]) {
+  const send = "No terminal opens this run. Send it with agentrun runs message run-9 --content TEXT.";
+  // A pane takes no message by that command either.
+  const old = "This pane kind is no longer supported. Start a regular run instead.";
+  for (const [run, words] of [[{ harness: "opencode" }, send], [{ harness: "pi", computer: { kind: "desktop" } }, send], [{ pane: "claude" }, old]]) {
     const { base, sent } = await endedRun(t, run);
-    const why = (what) => `agentrun claude: ${what} was not sent. No terminal opens this run. Send it with agentrun runs message run-9 --content TEXT.\n`;
+    const why = (what) => `agentrun claude: ${what} was not sent. ${words}\n`;
     const task = await opened(env, base, ["--run", "run-9", "--task", "go on"]);
     assert.deepEqual([task.code, task.said], [1, why("--task")]);
     const typed = await opened(env, base, ["--run", "run-9"], ["go on\r"]);
