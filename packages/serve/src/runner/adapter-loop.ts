@@ -1462,7 +1462,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const attached = specNow?.attached;
     holdIdle = false;
     if (!attached) return false;
-    attached.used();
+    if (turnOver) attached.used();
     // A stop, or the harness closed under the hold (a session with clients still attached): the hold is over, and no
     // message is sent on it. A close is said in heldClosed, for the caller to end as any close of its session ends.
     heldClosed = false;

@@ -39,7 +39,7 @@ export interface RunFrontOpen {
   /** Whether the run is parking idle: its clients are told it paused (RUN_PAUSED). */
   readonly pausedIdle: () => boolean;
   /** What differs by harness: its screen, a person's `!command` shell and its row, its bounds, its notice. */
-  readonly options: Pick<RunFrontOptions, "screen" | "shell" | "shellRow" | "firstMs" | "graceMs" | "idleMs" | "heldSinceEnd" | "woken" | "alive" | "backgroundMs" | "notice">;
+  readonly options: Pick<RunFrontOptions, "screen" | "shell" | "shellRow" | "firstMs" | "graceMs" | "idleMs" | "heldSinceEnd" | "heldAt" | "woken" | "alive" | "backgroundMs" | "notice">;
   readonly log: (line: string) => void;
 }
 
@@ -115,13 +115,20 @@ export async function idlePauseOf(deps: Pick<AdapterSpecDeps, "journal">, claim:
   // A message can reopen an ended run. Neither a hold nor a pause before that end carries over.
   let pausedOnce = woken;
   let heldSinceEnd = false;
+  let heldAt: number | undefined;
   if (attaches && claim.epoch > 1) {
     const journal = deps.journal(claim);
     if (await journal.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT)) {
       const entries = await entriesOf(journal, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
       const end = entries.findLastIndex((entry) => entry.kind === KINDS.end);
-      pausedOnce ||= pauses && entries.findLastIndex(pauseEntry) > end;
-      heldSinceEnd = entries.findLastIndex((entry) => entry.kind === HOLD_TURN) > end;
+      const pause = entries.findLastIndex(pauseEntry);
+      pausedOnce ||= pauses && pause > end;
+      const hold = entries.findLastIndex((entry) => entry.kind === HOLD_TURN);
+      heldSinceEnd = hold > end;
+      if (!woken && heldSinceEnd && hold > pause) {
+        const at = (entries[hold]?.data as { at?: unknown } | undefined)?.at;
+        if (typeof at === "number" && Number.isFinite(at)) heldAt = at;
+      }
     }
   }
   return {
@@ -129,6 +136,7 @@ export async function idlePauseOf(deps: Pick<AdapterSpecDeps, "journal">, claim:
     pausedOnce,
     options: (bounds?: { readonly attachIdleMs?: number; readonly attachFirstMs?: number }) => ({
       heldSinceEnd,
+      ...(heldAt !== undefined ? { heldAt } : {}),
       ...(pauses ? { idleMs: bounds?.attachIdleMs ?? IDLE_PAUSE_MS } : {}),
       ...(pausedOnce ? { woken: true, firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS } : {}),
     }),

@@ -11,7 +11,7 @@
 //
 // What crosses is the agent CLI's own protocol (Codex's app-server JSON-RPC, pi's RPC), unread: the server checks who dials and
 // where to, nothing else. The socket ends with the run (watched like a live viewer's) or the session's stop.
-import { idlePaused } from "./idle-pause.js";
+import { idlePaused, WAKE_HEADER } from "./idle-pause.js";
 import { type AttachCaller, SESSION_CALLER } from "./run-caller.js";
 import type { IncomingMessage } from "node:http";
 import { connect, type Socket } from "node:net";
@@ -158,6 +158,7 @@ export function proxyAgentAttach(req: IncomingMessage, socket: Duplex, head: Buf
         `Host: ${host}:${handover.port}`,
         `Authorization: Bearer ${handover.token}`,
         ...(caller !== undefined && SESSION_CALLER.test(caller.caller) && /^[0-9a-f]{64}$/.test(caller.proof) ? [`AgentRun-Caller: ${caller.caller}`, `AgentRun-Caller-Proof: ${caller.proof}`] : []),
+        ...(req.headers[WAKE_HEADER] !== undefined ? [`${WAKE_HEADER}: 1`] : []),
         "Upgrade: websocket",
         "Connection: Upgrade",
         `Sec-WebSocket-Key: ${key}`,

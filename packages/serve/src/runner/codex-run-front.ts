@@ -30,6 +30,7 @@ import { widestForm } from "../held-form.js";
 import { WebSocket, WebSocketServer } from "ws";
 import type { Store } from "../store/store.js";
 import { endClients, quoted, recordOutput, SESSION_GONE, SHELL_MS, type SessionEnd, userShellRecord } from "./codex-front.js";
+import { WAKE_HEADER } from "../idle-pause.js";
 import { type AttachCaller, CALLER_PROOF_HEADER, provenCaller, SESSION_CALLER } from "../run-caller.js";
 import { CLAUDE_SCREEN, type ScreenRules, screenClient } from "./claude-run-screen.js";
 import { PI_SCREEN } from "./pi-run-screen.js";
@@ -160,6 +161,8 @@ export interface RunFrontOptions {
   readonly woken?: boolean;
   /** A previous claim held this run between turns. Give its clients the usual grace to reconnect. */
   readonly heldSinceEnd?: boolean;
+  /** Start the idle clock at the previous claim's hold, keeping reconnect grace relative to this claim. */
+  readonly heldAt?: number;
   /** A line the run's clients are told once, such as that its computer is the one kept for it: a `warning` on the thread
    *  of the first Codex client whose thread is answered once there are words (`words`, undefined while there are none or
    *  once told), then `told`. Claude Code's screen is told none. */
@@ -301,7 +304,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   let joined = false;
   let leftAt = opts.heldSinceEnd ? openedAt : -Infinity;
   let promised = false;
-  let usedAt = openedAt;
+  let usedAt = opts.heldAt ?? openedAt;
   const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     // The session's token alone (the attach route's, put in place of the person's bearer), compared in constant time.
     const given = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
@@ -315,14 +318,15 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     const named = req.headers["agentrun-caller"];
     const proof = req.headers[CALLER_PROOF_HEADER];
     const caller = typeof named === "string" && SESSION_CALLER.test(named) && typeof proof === "string" ? { caller: named, proof } : undefined;
-    wss.handleUpgrade(req, socket, head, (ws) => join(ws, caller));
+    wss.handleUpgrade(req, socket, head, (ws) => join(ws, caller, req.headers[WAKE_HEADER] !== undefined));
   };
 
-  function join(ws: WebSocket, caller: AttachCaller | undefined): void {
+  function join(ws: WebSocket, caller: AttachCaller | undefined, wake: boolean): void {
     clients.add(ws);
-    // A client attaching is a use of the run: the idle bound counts from it.
     opts.onClients?.(true);
-    heard.set(ws, (usedAt = Date.now()));
+    const now = Date.now();
+    heard.set(ws, now);
+    if (wake) usedAt = now;
     const alive = () => void heard.set(ws, Date.now());
     // A client has joined once it says something: a connection that opens and closes unheard (a CLI's readiness probe)
     // leaves a run started with no input its first client's wait (firstMs), not the grace past a client.
