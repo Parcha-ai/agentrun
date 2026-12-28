@@ -40,6 +40,10 @@ export const SYNC_MAX_ENTRIES = 20_000;
 export const SYNC_MAX_BYTES = 2 * 1024 ** 3;
 /** How many pulls (files.read or tar.pull) are in flight at once, and how many puts: computerd's MaxPulls is 8. */
 const IN_FLIGHT = 8;
+/** How many small files (SMALL_BYTES or less) are put at once, and how many entries are deleted: each is one short request,
+ *  so a folder of many small files waits on the sink, not on work, and its time falls with this number. */
+const SMALL_IN_FLIGHT = 32;
+const SMALL_BYTES = 256 * 1024;
 /** A file whose mtime is within this of the newest in its listing may be rewritten unseen in the same millisecond. */
 const RACY_MS = 1000;
 /**
@@ -236,6 +240,8 @@ export class FolderSync {
 	#moved: (() => void) | undefined;
 	/** Whether the daemon pages a listing by offset alone: one from before `after` refused it. */
 	#byOffset = false;
+	/** Where each page of the last listing of a directory ended: the next one asks for its pages from there, side by side. */
+	readonly #marks = new Map<string, readonly string[]>();
 
 	/** `budget`: what the bytes this sync holds are granted from, the process's syncBudget unless given. */
 	constructor(client: ComputerClient, sink: SyncSink, { root = WORKSPACE, now = Date.now, budget = syncBudget }: { root?: string; now?: () => number; budget?: ByteBudget } = {}) {
@@ -405,12 +411,14 @@ export class FolderSync {
 		const retyped = [...listing].filter(([path, entry]) => manifest.has(path) && manifest.get(path)?.type !== entry.type).map(([path]) => path);
 		const retypedSet = new Set(retyped);
 		const early = new Set(retypedSet.size === 0 ? [] : [...manifest.keys()].filter((path) => atOrUnder(path, retypedSet)));
-		const removed = [...manifest.keys()].filter((path) => !listing.has(path) && !early.has(path)).sort(deepestFirst);
-		for (const path of [...early].sort(deepestFirst)) {
+		const removed = [...manifest.keys()].filter((path) => !listing.has(path) && !early.has(path));
+		const gone: [string, "file" | "dir"][] = [];
+		for (const path of early) {
 			const known = manifest.get(path) as Known;
 			if (known.type === "symlink") manifest.delete(path);
-			else await this.#remove(path, known.type, counts, failed);
+			else gone.push([path, known.type]);
 		}
+		await this.#removeAll(gone, counts, failed);
 		// A path whose old entry is still there keeps it in the manifest, and nothing is written there or under it, so the
 		// next sync removes it again first.
 		const stuck = new Set(retyped.filter((path) => manifest.has(path)));
@@ -459,9 +467,12 @@ export class FolderSync {
 		// file that went from where it was listed may be where the manifest still has it on the sink and nowhere else yet
 		// (moved a to b, listed at b, moved b to c): the next sync, listing it where it is, puts it, then deletes.
 		const went: string[] = [];
-		// The puts, IN_FLIGHT pulls at once and IN_FLIGHT puts at once; each advances its entry once it answered.
+		// The puts, IN_FLIGHT pulls at once, and IN_FLIGHT puts of a tree's files at once with SMALL_IN_FLIGHT of its small
+		// ones beside them; each advances its entry once it answered.
 		const pulls = new Slots(IN_FLIGHT);
-		const puts = new Slots(IN_FLIGHT);
+		const large = new Slots(IN_FLIGHT);
+		const small = new Slots(SMALL_IN_FLIGHT);
+		const puts = (size: number): Slots => (size > SMALL_BYTES ? large : small);
 		// Settled: read again at least RACY_MS after the listing that found it racy, as it was then. Bytes that are the ones
 		// last put there are not put again.
 		const landed = (path: string, entry: FileEntry, sha256: string) => {
@@ -572,11 +583,13 @@ export class FolderSync {
 		// missing from both places.
 		const settledListing = failures.length === 0 && went.length === 0;
 		if (settledListing) {
+			const gone: [string, "file" | "dir"][] = [];
 			for (const path of removed) {
 				const known = manifest.get(path) as Known;
 				if (known.type === "symlink") manifest.delete(path);
-				else if (unsaved.size === 0) await this.#remove(path, known.type, counts, failed);
+				else if (unsaved.size === 0) gone.push([path, known.type]);
 			}
+			await this.#removeAll(gone, counts, failed);
 		}
 
 		// The modes and links last, once everything else landed (the deletes too, read again here), where they differ from
@@ -618,6 +631,21 @@ export class FolderSync {
 		const [first] = failures as [{ code: ComputerErrorCode; words: string }];
 		const shown = failures.slice(0, 3).map(({ words }) => words);
 		return fail(first.code, `${failures.length} of the folder's changes did not land, and are sent again at the next sync: ${shown.join("; ")}${failures.length > shown.length ? "; ..." : ""}${paths.length > 0 ? `; ${unsavedWords(paths)}` : ""}`);
+	}
+
+	/** `entries` deleted, SMALL_IN_FLIGHT at once: the files, then the directories a depth at a time, the deepest first. */
+	async #removeAll(entries: readonly [string, "file" | "dir"][], counts: SyncCounts, failed: (code: ComputerErrorCode, words: string) => void): Promise<void> {
+		const slots = new Slots(SMALL_IN_FLIGHT);
+		const levels = new Map<number, [string, "file" | "dir"][]>();
+		for (const one of entries) {
+			const level = one[1] === "file" ? Number.POSITIVE_INFINITY : depthOf(one[0]);
+			const at = levels.get(level);
+			if (at === undefined) levels.set(level, [one]);
+			else at.push(one);
+		}
+		for (const level of [...levels.keys()].sort((a, b) => b - a)) {
+			await Promise.all((levels.get(level) ?? []).map(([path, type]) => slots.run(() => this.#remove(path, type, counts, failed))));
+		}
 	}
 
 	async #remove(path: string, type: "file" | "dir", counts: SyncCounts, failed: (code: ComputerErrorCode, words: string) => void): Promise<void> {
@@ -785,7 +813,7 @@ export class FolderSync {
 	async #pullTree(
 		dir: string,
 		wanted: ReadonlyMap<string, FileEntry>,
-		puts: Slots,
+		puts: (size: number) => Slots,
 		put: (path: string, body: Uint8Array, entry: FileEntry) => Promise<void>,
 		pieces: Pieces | undefined,
 		failed: (code: ComputerErrorCode, words: string) => void,
@@ -842,7 +870,7 @@ export class FolderSync {
 				}
 				taken.add(path);
 				kept += body.length;
-				const slot = await puts.acquire();
+				const slot = await puts(body.length).acquire();
 				writing.push(
 					put(path, body, entry).finally(() => {
 						slot();
@@ -902,26 +930,44 @@ export class FolderSync {
 
 	/**
 	 * Every entry files.list gives below dir, MAX_LIST_DEPTH deep, page by page, each asked for after the last entry of the
-	 * one before (by the count read so far where the daemon is older than that). More than `room` entries (what the
-	 * folder's cap leaves) fails at once, kind limit, so no listing past the cap is held.
+	 * one before (by the count read so far where the daemon is older than that). The pages after each place the last listing
+	 * ended one (#marks) are asked for at the start, IN_FLIGHT at once, and one is read where the listing comes to its
+	 * place; where that entry is gone, or others came before it, the listing goes on from its own last entry until it comes
+	 * to the next, so what it gives never rests on the last one. More than `room` entries (what the folder's cap leaves)
+	 * fails at once, kind limit, so no listing past the cap is held.
 	 */
 	async #pages(dir: string, room: number, signal?: AbortSignal): Promise<Result<FileEntry[]>> {
 		const entries: FileEntry[] = [];
+		const marks: string[] = [];
+		const slots = new Slots(IN_FLIGHT);
+		let over = false;
 		const ask = (from: { after?: string; offset?: number }) => this.#client.call("files.list", { path: dir, depth: MAX_LIST_DEPTH, ...from }, signal ? { signal } : {});
-		for (;;) {
-			const last = entries.at(-1);
-			let page = await ask(last === undefined || this.#byOffset ? { offset: entries.length } : { after: last.path });
-			if (!page.ok && page.error.code === "invalid" && last !== undefined && !this.#byOffset) {
-				this.#byOffset = true;
-				page = await ask({ offset: entries.length });
+		const ahead = new Map((this.#byOffset ? [] : (this.#marks.get(dir) ?? [])).map((after) => [after, slots.run(async () => (over ? undefined : await ask({ after })))]));
+		for (const page of ahead.values()) page.catch(() => undefined);
+		try {
+			for (;;) {
+				const last = entries.at(-1);
+				let page = (last === undefined ? undefined : await ahead.get(last.path)) ?? (await ask(last === undefined || this.#byOffset ? { offset: entries.length } : { after: last.path }));
+				if (!page.ok && page.error.code === "invalid" && last !== undefined && !this.#byOffset) {
+					this.#byOffset = true;
+					page = await ask({ offset: entries.length });
+				}
+				if (!page.ok) return fail(page.error.code, `files.list of ${dir} at ${entries.length}: ${page.error.message}`);
+				this.#moved?.();
+				// Up to the last place in it another page was asked for from: that page gives what comes after.
+				const next = page.value.entries.findLastIndex((entry) => ahead.has(entry.path));
+				for (const entry of next < 0 ? page.value.entries : page.value.entries.slice(0, next + 1)) entries.push(entry);
+				if (entries.length > room) return fail("limit", TOO_MANY);
+				if (next < 0 && !page.value.truncated) {
+					this.#marks.set(dir, marks);
+					return ok(entries);
+				}
+				// Each truncated page holds an entry at least, so the room bounds how many pages there are.
+				if (page.value.entries.length === 0) return fail("refused", `files.list of ${dir} at ${entries.length} gave a truncated page with no entries`);
+				marks.push((entries.at(-1) as FileEntry).path);
 			}
-			if (!page.ok) return fail(page.error.code, `files.list of ${dir} at ${entries.length}: ${page.error.message}`);
-			this.#moved?.();
-			for (const entry of page.value.entries) entries.push(entry);
-			if (entries.length > room) return fail("limit", TOO_MANY);
-			if (!page.value.truncated) return ok(entries);
-			// Each truncated page holds an entry at least, so the room bounds how many pages there are.
-			if (page.value.entries.length === 0) return fail("refused", `files.list of ${dir} at ${entries.length} gave a truncated page with no entries`);
+		} finally {
+			over = true;
 		}
 	}
 }

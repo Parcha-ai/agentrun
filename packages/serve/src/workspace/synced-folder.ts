@@ -26,11 +26,11 @@
 //   say so, held or not), it is refused, never sent.
 import { logLine } from "../print.js";
 import { ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
-import { WRITE_TRIES_MS } from "./archil-disk.js";
+import { brokenTries, WRITE_TRIES_MS } from "./archil-disk.js";
 import { within } from "./computer-reconnect.js";
 import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
 import { openStep } from "../open-steps.js";
-import { type StepMarks, stepNow } from "../step-marks.js";
+import { type StepFields, type StepMarks, stepNow } from "../step-marks.js";
 import type { Behind, LandedOptions } from "./attach.js";
 import type { Workspace } from "./workspace.js";
 
@@ -54,8 +54,11 @@ export interface FolderStore extends SyncSink {
  *  from the disk, which keeps a synced folder's links in sync.json alone. */
 export type StoredFolder = { readonly entries: readonly StoredEntry[]; readonly meta: FolderMeta; readonly linkObjects: readonly string[] };
 
-/** How many files a push reads ahead of the one the tar is writing (each up to SYNC_WINDOW_BYTES). */
+/** How many files a push reads ahead of the one the tar is writing (each up to SYNC_WINDOW_BYTES), and how many where the
+ *  next is a small one (SMALL_BYTES or less): each is one short request. */
 const AHEAD = 4;
+const SMALL_AHEAD = 32;
+const SMALL_BYTES = 256 * 1024;
 /** How many large files of one folder go into its computer at once. The first of them asks nobody, so a folder is always on
  *  its way in; the others take turns with those of every other folder this process opens (EXTRA_AT_ONCE between them), on a
  *  budget of their own: a computer that stops answering holds up no other's folder, and no save (syncBudget). */
@@ -201,7 +204,7 @@ async function* largeEntries(store: Pick<FolderStore, "read">, queue: StoredEntr
 }
 
 /** The folder's entries but its large files (largeEntries) as tar entries, by path (a directory before what is in it),
- *  then its links (FolderSync.push gives each file its mtime). A file is read whole, AHEAD ahead of the one written, each
+ *  then its links (FolderSync.push gives each file its mtime). A file is read whole, AHEAD (SMALL_AHEAD) ahead of the one written, each
  *  under a grant of its size from `budget`, let go once the tar took it. So what is held is those few, never the folder,
  *  and every push and sync of the process together hold at most the budget. */
 async function* tarEntries(store: Pick<FolderStore, "read">, { entries, meta }: StoredFolder, budget: ByteBudget = syncBudget, signal?: AbortSignal): AsyncGenerator<TarEntry> {
@@ -219,7 +222,7 @@ async function* tarEntries(store: Pick<FolderStore, "read">, { entries, meta }: 
   const reads: Promise<{ readonly body: Uint8Array; readonly release: Release }>[] = [];
   let next = 0;
   const ahead = () => {
-    for (; next < files.length && reads.length < AHEAD; next++) reads.push(quiet(readWhole(files[next]!)));
+    for (; next < files.length && reads.length < (files[next]!.size > SMALL_BYTES ? AHEAD : SMALL_AHEAD); next++) reads.push(quiet(readWhole(files[next]!)));
   };
   ahead();
   try {
@@ -500,7 +503,8 @@ type FolderSyncs = (asked?: SyncAsked, how?: SyncHow) => Promise<Result<void>>;
  *  at release), as syncingClient takes it. `held` is set before the first. `mark`: the run's step marks, told each sync
  *  (computer.sync) with the call that asked it (`why`: its computerd method; `claim`, the claim's own, asked by none), the
  *  entries the computer listed, the entries it put (files and directories), whether its answer is shared by more than
- *  one call (`coalesced`), `failed` where it failed, and how many files it left not saved (`unsaved`) where that is all. `runId`: each sync is open under it while it runs (open-steps.ts),
+ *  one call (`coalesced`), `failed` where it failed, and how many files it left not saved (`unsaved`) where that is all, and the
+ *  tries of its store calls that broke off (`broke`, and `broke_why`, their names), landed on a later try or not. `runId`: each sync is open under it while it runs (open-steps.ts),
  *  with the bytes it has taken of its budget, for a runner's stall profile. */
 export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): FolderSyncs {
   let before: Promise<unknown> = Promise.resolve();
@@ -511,9 +515,11 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): Fold
         const why = asked?.why ?? "claim";
         const coalesced = (asked?.calls ?? 1) > 1 ? 1 : 0;
         let listed = 0;
+        const broke = new Map<string, number>();
+        const brokeFields = (): StepFields => (broke.size === 0 ? {} : { broke: [...broke.values()].reduce((sum, tries) => sum + tries, 0), broke_why: [...broke.keys()].join(",") });
         const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
         try {
-          const once = () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } });
+          const once = () => brokenTries.run(broke, () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } }));
           // One that failed is made again, once, while its computer is there: what landed is not sent again. After a
           // connection that died under it, its calls wait for the connection first (computer-for-claim.ts lostAware's
           // ownOf), and fail at once where the computer was lost. A folder over a cap, or a file refused until it changes,
@@ -521,10 +527,10 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): Fold
           const folder = held.folder;
           let synced = await once();
           if (!synced.ok && synced.error.code !== "limit" && !synced.error.unsaved && held.folder === folder) synced = await once();
-          mark?.("computer.sync", at, synced.ok ? { why, listed, put: synced.value.put + synced.value.mkdir, coalesced } : { why, listed, coalesced, failed: 1, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved.paths.length } : {}) });
+          mark?.("computer.sync", at, synced.ok ? { why, listed, put: synced.value.put + synced.value.mkdir, coalesced, ...brokeFields() } : { why, listed, coalesced, failed: 1, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved.paths.length } : {}), ...brokeFields() });
           return synced;
         } catch (error) {
-          mark?.("computer.sync", at, { why, listed, coalesced, failed: 1 });
+          mark?.("computer.sync", at, { why, listed, coalesced, failed: 1, ...brokeFields() });
           throw error;
         } finally {
           open?.close();
