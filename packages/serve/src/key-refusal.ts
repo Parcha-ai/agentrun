@@ -451,6 +451,24 @@ function tailOf(text: string, start: number, to: number, count: number, fold: bo
   return undefined;
 }
 
+/** Where the last `count` characters of `text` begin, as the view of the matcher that shows least of its end counts them
+ *  (match.ts shownIn, with `fold` as peek's, read as tailOf reads a run's end), so what a view reads as nothing between
+ *  them moves the place back; 0 where a view shows fewer. For a text still being written (runner/live-answer.ts). */
+export function tailStart(text: string, count: number, fold: boolean): number {
+  if (text.length <= count) return 0;
+  const marks = marksOf(text);
+  for (let size = 2 * count; ; size *= 4) {
+    const from = referenceStart(text, 0, Math.max(0, text.length - size));
+    let start = text.length;
+    for (const ends of shownIn(text.slice(from), fold, undefined, Number.POSITIVE_INFINITY, marks.openAt(from))) {
+      const before = (ends?.length ?? 0) - count;
+      start = before > 0 ? Math.min(start, from + ends![before - 1]!) : 0;
+      if (start === 0) break;
+    }
+    if (start > 0 || from === 0) return start;
+  }
+}
+
 /** text from `from` on, each run of whitespace written short as every view reads it alike (match.ts shortRun: one
  *  space where it stands outside any terminal sequence and no backspace after it can strike past it), as far as `size`
  *  characters so written (`whole` where that reaches the text's end), and, short of its end, never ending inside an

@@ -77,6 +77,52 @@ for (const [name, spell] of Object.entries(SPELLINGS)) {
   });
 }
 
+/** What may stand between a value's characters that the redactor reads as nothing, with a blank a piece could end at. */
+const GAPS = {
+  "many blanks": () => " ".repeat(24),
+  "a line break and an indent": () => `\n${" ".repeat(40)}`,
+  "blanks written as an address does": () => `${"%20".repeat(6)} `,
+  "marks that render as nothing": () => `${"\u200b".repeat(12)} `,
+  "a terminal's colours": () => `${"\u001b[31m\u001b[0m".repeat(2)} `,
+  "a terminal's title": () => "\u001b]0;a title of some length, in words\u0007 ",
+};
+for (const [name, gap] of Object.entries(GAPS)) {
+  test(`a held value with ${name} between its characters is not shown, nor its beginning`, () => {
+    const roll = dice(name);
+    for (let round = 0; round < 6; round++) {
+      const value = random(roll, round % 2 ? 90 : 33);
+      const before = prose(roll, 40);
+      const text = `${before}${[...value].join(gap())} ${prose(roll, 90)}`;
+      assert.equal(redactor([value])(text), "[redacted]", "the whole answer is withheld");
+      const shown = streamed(text, [value], roll);
+      assert.ok(before.startsWith(shown), `shown of it: ${JSON.stringify(shown.slice(before.length, before.length + 60))}`);
+    }
+  });
+}
+
+test("a held value in parts, each under a long name of its own, is not shown", () => {
+  const roll = dice("names");
+  const value = random(roll, 36);
+  const before = prose(roll, 40);
+  const parts = value.match(/.{6}/g).map((part, at) => `"the_name_of_part_${at}_of_this_object_which_is_a_long_one_with_many_words_in_it": "${part}"`);
+  const text = `${before}{${parts.join(", ")}} ${prose(roll, 90)}`;
+  assert.equal(redactor([value])(text), "[redacted]", "the whole answer is withheld");
+  const shown = streamed(text, [value], roll);
+  assert.ok(text.startsWith(shown) && !shown.includes(value.slice(0, 6)), `shown of it: ${JSON.stringify(shown.slice(before.length))}`);
+});
+
+test("words a long held value begins with hold back a few lines, not the rest of the answer", () => {
+  const roll = dice("begins alike");
+  const value = `{"type":"service_account","id":"${random(roll, 2400)}"}`;
+  const before = `${prose(roll, 30)}{"type": "object"} `;
+  const text = before + prose(roll, 400);
+  const shown = streamed(text, [value], roll);
+  assert.ok(text.startsWith(shown) && text.length - shown.length < 260, `${text.length - shown.length} characters behind at the end`);
+  // Its own first part stands there: nothing more is shown.
+  const own = streamed(`${before}${value.slice(0, 300)} ${prose(roll, 400)}`, [value], roll);
+  assert.ok(before.startsWith(own), `shown of it: ${JSON.stringify(own.slice(before.length, before.length + 60))}`);
+});
+
 const b64url = (roll, length) => random(roll, length, `${ALNUM}-_`);
 /** One of each kind of key's shape, made here in parts. */
 const SHAPES = {

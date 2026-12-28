@@ -71,26 +71,28 @@ export function valueLeft(text: string, values: readonly string[], cuts?: readon
   return holds(text, needles, { cuts: cuts ?? cutSpans(text, needles, SECRET_SHAPES) });
 }
 
-/** Each set's needles, each cut to its first MIN_SECRET characters (beginsHeld). */
-const BEGINNINGS = new WeakMap<Needles, Needles>();
+/** Each set's needles, each cut to its first characters, by how many (beginsHeld). */
+const BEGINNINGS = new WeakMap<Needles, Map<number, Needles>>();
 
-/** Whether the beginning of one of `values`, its first MIN_SECRET characters, stands in `text` in a form the matcher
- *  finds: a value a text is still being written with may have begun in it. */
-export function beginsHeld(text: string, values: readonly string[]): boolean {
+/** Whether the beginning of one of `values`, its first `most` characters or all of a shorter one, stands in `text` in a
+ *  form the matcher finds: a value a text is still being written with may have begun in it. */
+export function beginsHeld(text: string, values: readonly string[], most: number): boolean {
   const needles = derivedOf(values);
-  let begun = BEGINNINGS.get(needles);
+  const made = BEGINNINGS.get(needles) ?? new Map<number, Needles>();
+  BEGINNINGS.set(needles, made);
+  let begun = made.get(most);
   if (!begun) {
-    const heads = (list: readonly string[] = []) => [...new Set(list.map((needle) => needle.slice(0, MIN_SECRET)))];
-    BEGINNINGS.set(needles, (begun = { forms: heads(needles.forms), hexes: heads(needles.hexes), folds: heads(needles.folds), plain: heads(needles.plain), joined: heads(needles.joined) }));
+    const heads = (list: readonly string[] = []) => [...new Set(list.map((needle) => needle.slice(0, most)))];
+    made.set(most, (begun = { forms: heads(needles.forms), hexes: heads(needles.hexes), folds: heads(needles.folds), plain: heads(needles.plain), joined: heads(needles.joined) }));
   }
   return holds(text, begun);
 }
 
-/** The first characters of `value` that hold MIN_SECRET of those the matcher reads (redact/match.ts squeeze: no blank,
- *  no mark), so beginsHeld finds any text that has them; the whole value where it holds no more. */
-export function beginningOf(value: string): string {
-  let end = MIN_SECRET;
-  while (end < value.length && squeeze(value.slice(0, end)).length < MIN_SECRET) end *= 2;
+/** The first characters of `value` that hold `most` of those the matcher reads (redact/match.ts squeeze: no blank, no
+ *  mark), so beginsHeld finds any text that has them; the whole value where it holds no more. */
+export function beginningOf(value: string, most: number): string {
+  let end = most;
+  while (end < value.length && squeeze(value.slice(0, end)).length < most) end *= 2;
   return value.slice(0, end);
 }
 
