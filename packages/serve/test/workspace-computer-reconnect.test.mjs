@@ -116,7 +116,7 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
       let using = live;
       const pending = new Set();
       let why = {};
-      const end = () => { dead ||= !machine.dials; why = machine.unasked ? { unasked: true } : {}; for (const one of pending) one(err("gone", why)); pending.clear(); };
+      const end = () => { dead ||= !machine.dials; why = machine.unasked ? { unasked: true } : machine.sent ? { unaskedSent: { lines: machine.sent, bytes: 0 } } : {}; for (const one of pending) one(err("gone", why)); pending.clear(); };
       const refuse = async () => (await machine.reading, err("gone", { goneReason: "not_connected", ...why }));
       machine.live.add(end);
       const client = {
@@ -124,6 +124,8 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
           if (dead || !machine.up) return refuse();
           if (machine.socket !== (stays ? live : using)) { using = machine.socket; return refuse(); }
           seen.sent.push([id, method, params]);
+          // `mumbles`: a machine that answers whether it started again with nothing to read.
+          if (machine.mumbles && method === "exec.run") return ok({ exitCode: 0, stdout: "", stderr: "" });
           return new Promise((resolve) => {
             pending.add(resolve);
             options?.signal?.addEventListener("abort", () => resolve(err("aborted")), { once: true });
@@ -131,6 +133,8 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
           });
         },
         close() {},
+        // As a package client counts them: lines sent on this connection, before its end too.
+        brought: () => (machine.sent ? { lines: machine.sent, bytes: 0 } : undefined),
       };
       return ok({ client, hello: kind === "phone" ? { ...HELLO, os: "android", kind: "android", groups: [...PHONE_GROUPS] } : kind === "desktop" ? { ...HELLO, kind, groups: [...HELLO.groups, "screen", "input.pointer", "input.keys"] } : HELLO, close: async () => { seen.closed += 1; dead = true; machine.live.delete(end); end(); }, stay: () => void (stays = true), ...(kind === "phone" ? { endedBy: () => (dead ? machine.endedBy : undefined) } : {}) });
     },
@@ -665,6 +669,49 @@ test("the first connection that ends so while an ordinary cut is waited out is t
   assert.match((await call(...STAT)).error.message, /kept sending lines nobody asked for/);
   await until(() => seen.released.length === 1);
   assert.deepEqual(seen.created, ["c1"]);
+  await answer.release();
+});
+
+for (const sent of [900, 0]) test(sent ? "a computer whose connections each hang up after 900 lines nobody asked for is given up at the third" : "a computer that only drops its line, three times, is connected to again each time", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  const connects = seen.connects;
+  machine.sent = sent;
+  for (let n = 1; n <= 2; n++) {
+    machine.cut(true);
+    assert.equal((await call(...STAT)).ok, true, `connection ${n}`);
+  }
+  machine.cut(true);
+  const third = await call(...STAT);
+  if (sent) {
+    assert.match(third.error.message, KEPT_SENDING);
+    await until(() => seen.released.length === 1);
+    assert.deepEqual([seen.connects, seen.created], [connects + 2, ["c1"]]);
+  } else {
+    assert.equal(third.ok, true);
+    assert.deepEqual([seen.connects, seen.created, seen.released], [connects + 3, ["c1"], []]);
+  }
+  await answer.release();
+});
+
+test("a connection left while it is still up counts what it brought: a computer that says at none whether it started again, 900 lines on each, is given up at the third", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  const connects = seen.connects;
+  machine.cut(true);
+  machine.sent = 900;
+  machine.mumbles = true;
+  assert.match((await call(...STAT)).error.message, /kept sending lines nobody asked for/);
+  await until(() => seen.released.length === 1);
+  assert.deepEqual([seen.connects, seen.created], [connects + 3, ["c1"]]);
+  await answer.release();
+});
+
+test("connections that never come up add their lines to the others'", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  const connects = seen.connects;
+  machine.connect = err("gone", { unaskedSent: { lines: 900, bytes: 0 } });
+  machine.cut();
+  assert.match((await call(...STAT)).error.message, /kept sending lines nobody asked for/);
+  assert.deepEqual([seen.connects, seen.created], [connects + 3, ["c1"]]);
   await answer.release();
 });
 

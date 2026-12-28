@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { gzip } from "node:zlib";
 import { ATTACH_EGRESS_ENV, ATTACH_PATH, type AttachHub, attachEgressOf, DAEMON_PATH, MACHINE_TOKEN_SOURCE, type MachineTokens, refusedError } from "../attach.js";
+import { UnaskedTries } from "../client.js";
 import { CreateRequests, endedWords, otherSpecWords, readBackDiffer } from "../create-requests.js";
 import { noDaemonWords } from "../daemon-fix.js";
 import { DAEMON_VERSION } from "../daemon-version.js";
@@ -2344,6 +2345,7 @@ export class HostedProvider implements ComputerProvider {
 		let carried = ready;
 		let said: string[] = [];
 		let tries = 0;
+		const brought = new UnaskedTries();
 		for (;;) {
 			let words = "";
 			let passed = () => {};
@@ -2353,7 +2355,7 @@ export class HostedProvider implements ComputerProvider {
 				if (words.split("\n").includes(READY_DONE)) passed();
 			};
 			tries += 1;
-			const opened = await this.#open(ref, signal, Math.max(1, until - Date.now()), early, carried?.argv, carried === undefined ? undefined : heard);
+			const opened = brought.add(await this.#open(ref, signal, Math.max(1, until - Date.now()), early, carried?.argv, carried === undefined ? undefined : heard));
 			if (carried !== undefined) {
 				if (opened.ok) {
 					// ready passed (the bridge runs only after it), and said so before the first frame; stderr is read on its
@@ -2368,7 +2370,7 @@ export class HostedProvider implements ComputerProvider {
 				said = this.#readyNotes(words);
 				carried = undefined;
 			}
-			if (opened.ok || !opened.notListening || signal?.aborted || Date.now() + LISTEN_RETRY_MS >= until) {
+			if (opened.ok || !opened.notListening || brought.over || signal?.aborted || Date.now() + LISTEN_RETRY_MS >= until) {
 				// A bridge tried after others is given what is left of helloMs: its timeout is said in the whole wait's
 				// words, never in the last try's remainder ("within 0.365 s" after 30 s).
 				if (!opened.ok && opened.error.code === "timeout" && tries > 1) return { ...this.#fail("timeout", `the daemon in ${ref.name} did not answer hello within ${seconds(this.#timeouts.helloMs)} (${tries} bridges tried)`), said };
@@ -3570,6 +3572,7 @@ function shared(connection: ComputerConnection, onClosed: () => void): Shared {
 				close() {
 					void release().catch(() => undefined);
 				},
+				brought: () => connection.client.brought?.(),
 			};
 			return { ...connection, client, close: release };
 		},
@@ -3626,6 +3629,7 @@ function deletedSaid(host: MachineHost, ref: ComputerRef, label: string, request
 			close() {
 				void close();
 			},
+			brought: () => client.brought?.(),
 		},
 		close,
 	};

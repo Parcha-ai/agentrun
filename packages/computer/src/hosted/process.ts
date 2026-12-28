@@ -7,7 +7,7 @@ import { type HostCall, HostError, type MachineHost, type MachineProcess } from 
 import type { ArchilRoot } from "../mount-archil.js";
 import type { ComputerConnection } from "../provider.js";
 import type { HelloResult } from "../protocol.js";
-import { type ComputerErrorCode, failFor, ok, type Result } from "../result.js";
+import { type ComputerErrorCode, failFor, ok, type Result, withBrought } from "../result.js";
 
 /** The host's exec; a dial host has none, and a call of it throws unsupported, in words. */
 export function execOf(host: MachineHost): NonNullable<MachineHost["exec"]> {
@@ -475,7 +475,7 @@ export async function openBridge(
 		if (hello.error.code !== "gone" || hello.error.unasked) return hello;
 		// Its stderr may come a moment after its stdout ended.
 		await pause(20);
-		return { ...fail("vendor", `cannot reach the daemon in ${name}: ${stderr.trim() || hello.error.message}`), notListening: true };
+		return { ...withBrought(fail("vendor", `cannot reach the daemon in ${name}: ${stderr.trim() || hello.error.message}`), hello.error), notListening: true };
 	}
 	return { ...ok({ client, hello: hello.value as HelloResult, close }), ended };
 }
