@@ -333,7 +333,7 @@ export interface RootMarks extends RootCursor {
   readonly again: boolean;
   readonly marks: readonly { readonly id: number; readonly kind: string; readonly data?: unknown }[];
 }
-/** A run as a list reads it (Runs.listed): its row, its agent's archive time and name ("" once purged), and its listing as kept (null: none built). */
+/** A run as a list reads it (Runs.listed): its row, its agent's archive time and name ("" once purged, and where the run is another workspace's than its agent), and its listing as kept (null: none built). */
 export interface ListedRun {
   readonly row: RunRow;
   readonly agentArchivedAt: number | null;

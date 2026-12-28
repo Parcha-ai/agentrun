@@ -1718,8 +1718,10 @@ const LISTING_SINCE = ["stopped_for", "budget_refused_calls"] as const;
  *  (`archivedAt`, ms, the run's or its agent's), and, when the server's secrets moved between its build and this (within
  *  one list), every string in it cut again of them (cutAtServe), so a secret saved since never shows. */
 export function listedItem(listing: KeptListing, origin: string, archivedAt: number | null, serverSecrets: readonly string[], passing: readonly string[] = [], agentName = ""): Record<string, unknown> {
-  const item = { ...listing.item, console_url: runLink(origin, String(listing.item.run_id)), archived_at: archivedAt === null ? null : iso(archivedAt), ...(agentName ? { agent_name: agentName } : {}) };
-  return cutAtServe(listing, item, serverSecrets, passing) as Record<string, unknown>;
+  const item = { ...listing.item, console_url: runLink(origin, String(listing.item.run_id)), archived_at: archivedAt === null ? null : iso(archivedAt) };
+  const served = cutAtServe(listing, item, serverSecrets, passing) as Record<string, unknown>;
+  // The name is read now and is in no listing, so it is cut here of everything, whatever the listing was built of.
+  return agentName ? { ...served, agent_name: redactedAnswer(agentName, serverSecrets) } : served;
 }
 
 /** A set of secrets' digest, the same for the same set in any order: what a listing was cut of. Of the sorted values'
