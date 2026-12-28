@@ -2,7 +2,7 @@
 // person, showing every question it asked, and sends nothing until they answer. The same rows for every program, through
 // the real store, runner and loop, against a stand-in model on loopback.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -87,6 +87,33 @@ const withoutRequests = (journal, lost, gone = false) => new Proxy(journal, { ge
   };
 } });
 
+function removeRun(t, dir, remove = rmSync) {
+  remove(dir, { recursive: true, force: true });
+}
+
+test("a failed removal reports the late file after later cleanups run", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "question-cleanup-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hooks = [];
+  const row = { after: (hook) => hooks.push(hook) };
+  let closed = false;
+  row.after(() => removeRun(row, dir, (path) => {
+    writeFileSync(join(path, "late.txt"), "private");
+    rmdirSync(path);
+  }));
+  row.after(async () => { closed = true; });
+  await assert.rejects(async () => {
+    for (const hook of hooks) await hook();
+  }, (error) => {
+    assert.equal(error.code, "ENOTEMPTY");
+    assert.equal(closed, true);
+    assert.match(error.message, /late[.]txt.*7 bytes.*mtime/);
+    assert.match(error.message, /children/);
+    assert.doesNotMatch(error.message, /private/);
+    return true;
+  });
+});
+
 /** A run whose first answer makes the calls of `round`. `approval`: its writes ask a person first. `cap`: the run's cap is
  *  spent once that answer is in. `lose`: its runner can be lost (a short lease). `hang`: the first runner's writes never
  *  end; `paid`: after a paid request its provider charged. `then`: what the second request gets. `origin`: what started the run, when no person did.
@@ -107,7 +134,7 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
     for (const letGo of hung) letGo();
     for (const runner of runners) await runner.close().catch(() => {});
     await release(opened);
-    rmSync(dir, { recursive: true, force: true });
+    removeRun(t, dir);
   });
   const program = round.script ? CODEX_SCRIPT : PROGRAMS[harness];
   const llm = await model(t, [round, then]);
