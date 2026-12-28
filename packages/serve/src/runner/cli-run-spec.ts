@@ -1462,7 +1462,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     gate,
     runCap,
     // The answer's schema: a miss is asked again once (adapter-loop.ts, the output contract's retry), as on pi.
-    ...(body.outputSchema !== undefined ? { outputSchema: body.outputSchema } : {}),
+    ...(body.outputSchema !== undefined ? { outputSchema: body.outputSchema, grantedTools: granted } : {}),
     ...(cap ? { cap } : {}),
     // Its model, as its GenAI trace names it (otel/genai.ts); its requests' host is its CLI's own to choose. And the agent
     // the run is of (its id and name) and its launch's caller (the loop cuts them).

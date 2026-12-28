@@ -129,6 +129,8 @@ import { END_CUT_FIELD } from "./metrics.js";
 import { createSessionIO } from "./loop/session-io.js";
 import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, REAL_TIMER, type BoundTimer, readAgain, settleRace, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, placesSubmission, quiet, restartLimited, saidNothing, cutBlank, writesEntry, writesSubmission } from "./loop.js";
 import { outputMiss, outputRetryWords } from "../answer-json.js";
+import { namesLanded, notLanded, withNotLanded } from "../landed.js";
+import { journalEntries } from "./journal-reader.js";
 import type { PiRun, PiSessionIO, PreIntentAnswer, PreIntentCall } from "./adapters/pi.js";
 import { HAND_BACK } from "./hand-back.js";
 import { type ChannelPass, createClaimCommands } from "./loop/claim-commands.js";
@@ -448,6 +450,9 @@ export interface AdapterRunSpec {
    *  that misses it is asked again once, in the same session under the same cap (the output contract's retry); absent:
    *  the run's answer is never checked here. */
   readonly outputSchema?: unknown;
+  /** The tools the run's agent is granted, by their catalog names (its revision's `tools`), whether or not this claim could
+   *  offer them: what `x-landed` is read against (landed.ts). Beside an outputSchema alone. */
+  readonly grantedTools?: readonly string[];
   /** The model route its requests take, as the run's GenAI trace names it (otel/genai.ts TracedRun): the provider id its
    *  model is named by, the host its requests go to, its model. Each where the spec knows it; absent, its spans name none.
    *  `routes`: the session's other routes (a subagent's tier), by the name its requests carry (ModelRequest.route).
@@ -1260,6 +1265,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const modelPasses = new WeakMap<Gate, ModelPass>();
   /** An early end on a retry still accounts for the last port that opened. */
   let bookingPass: ModelPass | undefined;
+  /** The tools this claim offered its agent: none until it has opened them. */
+  let offeredTools: readonly string[] = [];
   const closeParkAdmission = (theGate: Gate): void => {
     modelPasses.get(theGate)!.parkClosed ??= new AdmissionClosed("the run parked before the request could be sent");
   };
@@ -3174,6 +3181,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           ...(spec.jailedOnly ? { jailedOnly: true } : {}),
         });
         const tools: HostTool[] = [...own.map((one): HostTool => (offered && isCatalogWire(one.name) ? { ...one, deferred: true } : one)), ...metas.map(hosted)];
+        offeredTools = tools.map((tool) => tool.name);
         // The session's model port, counting what it admitted and has not booked yet (a stop's booking comes once the
         // session's proxy sees its upstream end, which can be after pi went idle).
         const port = booking.models;
@@ -4732,6 +4740,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             return { state: "parked", wakeAt, again: true };
           }
         }
+        // Before the job's end is kept, so a reader of the kept end is served its review (x-landed); writeEnd asks again
+        // for the ends that never pass here. A look-back and a grade's round end on that kept end.
+        if (!lookingBack && !feedbackNow) data = withNotLanded(data, await missedCall(gate));
         // A run waiting on a spent key is not over: no end-of-run step, which would ask with that key and learn from a job
         // it has not finished.
         if (spentWait) return withModelError(await writeEnd(harness, root, gate, data, [], [], failedWith), modelError);
@@ -5049,6 +5060,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       compiling = false;
       clearTimeout(timer);
     }
+  }
+
+  /** The reason this run's end waits for a person: its agent was given a tool its output schema names in `x-landed`
+   *  (offered this claim, or left out of it for want of its server's credential, or granted by name) and no call landed. A replay or an audit's
+   *  shadow (learningChild) makes no outside call to check. */
+  async function missedCall(theGate: Gate): Promise<string | undefined> {
+    const spec = specNow;
+    if (!spec || spec.learningChild || !namesLanded(spec.outputSchema)) return undefined;
+    return notLanded(spec.outputSchema, await journalEntries(theGate.journal, context), [...offeredTools, ...(mcp.current?.leftOutTools ?? []), ...(spec.grantedTools ?? [])], (name) => mcp.current?.catalogOf(name));
   }
 
   /** The end's patch from the run's spec (AdapterRunSpec.endPatch), bounded (END_PATCH_MS): late or failing, the end says
@@ -5523,6 +5543,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       return unansweredMessages(theGate.journal, conversation.id, await messageEntries(theGate.journal, context), context);
     };
     const held = base.state === "stopped" ? await notAnswered() : undefined;
+    // Read ahead of the late stop's look, as every read of this end's is.
+    const missed = await missedCall(theGate);
     // A person's stop that came while the end waited (its host's release, its bookings, its patch's reads, up to
     // END_PATCH_MS on a busy store) is this end's, as a stop during any earlier await of the end path is: the run ends
     // stopped and the end takes its row, never written completed with the stop left to be refused (refuseLeftovers).
@@ -5532,6 +5554,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (lateStop) take = [...take, lateStop.commandId];
     // An end that keeps the job's takes it too, and stays the job's.
     let data: EndData = { ...base, ...(projectCheckpoint ? { projectCheckpoint } : {}), ...(patch.outcome !== undefined ? { outcome: patch.outcome } : {}), ...(costUsd !== undefined ? { costUsd, ...(costUpperBound ? { costUpperBound: true } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}), ...(lateStop && keptAt === undefined ? { ...stopEnd(lateStop.cancel), modelKeySpent: undefined } : {}) };
+    data = withNotLanded(data, missed);
     if (data.state === "stopped") {
       const list = held ?? (await notAnswered());
       if (list.length) data = { ...data, unanswered: list };

@@ -1580,7 +1580,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     gate,
     runCap,
     // The answer's schema: a miss is asked again once (adapter-loop.ts, the output contract's retry).
-    ...(body.outputSchema !== undefined ? { outputSchema: body.outputSchema } : {}),
+    ...(body.outputSchema !== undefined ? { outputSchema: body.outputSchema, grantedTools: granted } : {}),
     ...(cap ? { cap } : {}),
     // Its routes, as its GenAI trace names them (otel/genai.ts): the session's, and each tier's by its name.
     // And the agent the run is of (its id and name) and its launch's caller (the loop cuts them).
