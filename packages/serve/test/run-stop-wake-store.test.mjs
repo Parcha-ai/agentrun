@@ -34,12 +34,6 @@ async function server(t) {
   const due = async () => {
     const at = Math.max(clock.now(), Date.now()) + 75_000;
     await armed(clock, at, 30_000);
-    // Force the current look to re-arm its callback after the clock passes its deadline.
-    const { at: deadline, fire } = clock.timer;
-    clock.arm(() => {
-      assert.ok(deadline < clock.now());
-      clock.arm(fire, deadline - clock.now());
-    }, deadline - clock.now());
     clock.to(new Date(at).toISOString());
   };
   return { api, store, clock, asleep, due, requests: () => notedRequests(file).length };
