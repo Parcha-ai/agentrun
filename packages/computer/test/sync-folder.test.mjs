@@ -243,6 +243,7 @@ test("a folder listed again: a file rewritten at the same size in the same secon
  * answer not_found while their files.stat still finds them. `state.walkStops`: directories whose tar.pull.begin answers
  * not_found, as computerd's walk stops where a file under one goes while it is walked. `state.shut`: files, and the
  * directories that hold them, whose files.read and tar.pull.begin answer denied, as where the computer's user can't read one.
+ * `state.shrinks`: directories whose tar ends as computerd's does where a file shrank while it was read into it.
  */
 const scripted = (state) => ({
 	async call(method, params) {
@@ -252,6 +253,7 @@ const scripted = (state) => ({
 		if (state.unseen?.includes(under) && (method === "files.read" || method === "tar.pull.begin")) return notFound;
 		if (state.walkStops?.includes(under) && method === "tar.pull.begin") return notFound;
 		if (state.shut?.includes(under) && (method === "files.read" || method === "tar.pull.begin")) return { ok: false, error: { code: "denied", message: `open ${params.path}: permission denied` } };
+		if (state.shrinks?.includes(under) && method === "tar.pull.begin") return { ok: false, error: { code: "invalid", message: `${params.path}/log changed while it was read: EOF` } };
 		if (method === "files.stat") return { ok: true, value: { type: "file", size: 1, mode: 0o644, mtimeMs: 1 } };
 		if (method === "files.list" && params.path === "/workspace") return { ok: true, value: { entries: state.entries, truncated: false } };
 		if (method === "files.list") {
@@ -373,6 +375,18 @@ test("a directory read as one tar where one of its files can't be read: that one
 	state.shut = ["d", "d/c"];
 	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "denied", message: "1 of the folder's changes did not land, and are sent again at the next sync: d/c: open /workspace/d/c: permission denied" } });
 	assert.deepEqual(sink.calls, ["d/a", "d/b", "d/d", "d/e"].map((path) => ["put", path, "A"]));
+});
+
+test("a directory whose tar ends where one of its files shrank while it was read: every file is read on its own, and all land", async () => {
+	const names = ["a", "b", "c", "log"].map((name) => `d/${name}`);
+	const state = { entries: [] };
+	const sink = fakeSink();
+	const sync = new FolderSync(scripted(state), sink);
+	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
+	state.entries = [dir("d"), ...names.map((name) => file(name))];
+	state.shrinks = ["d"];
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual(sink.calls, names.map((path) => ["put", path, "A"]));
 });
 
 test("directories whose tars stop at their first file: their files are read side by side, not one after the other, and all land; a file that can't be read fails alone", { timeout: 10_000 }, async () => {

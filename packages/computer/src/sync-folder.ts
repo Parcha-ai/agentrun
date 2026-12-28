@@ -46,6 +46,8 @@ const SMALL_IN_FLIGHT = 32;
 const SMALL_BYTES = 256 * 1024;
 /** The fewest files worth one tar of their directory: a tar takes three requests, a file read on its own takes one. */
 const TREE_FILES = 4;
+/** What one file of a directory can end its tar with: what the tar did not reach is read file by file. */
+const ENDS_TAR: ReadonlySet<ComputerErrorCode> = new Set(["not_found", "denied", "invalid"]);
 /** A file whose mtime is within this of the newest in its listing may be rewritten unseen in the same millisecond. */
 const RACY_MS = 1000;
 /**
@@ -932,10 +934,11 @@ export class FolderSync {
 			if (refused) return failed("limit", `${dir}/: its files grew since the listing past what is left of the ${SYNC_MAX_BYTES} bytes a sync reads`), [];
 			// Something under the directory, or the directory itself, went since the listing (computerd's walk stops at a
 			// file that goes while it is walked, as a temporary file moved into place does; tar.pull.begin or a
-			// tar.pull.read answers not_found), or the computer's user can't read a file of it (denied). The tar ended
+			// tar.pull.read answers not_found), or the computer's user can't read a file of it (denied), or one shrank while
+			// it was read (invalid). The tar ended
 			// there: the bytes its headers took for bodies never handed to a put are given back, and each listed file it
 			// did not reach is the caller's to read on its own, where one gone writes nothing and one unreadable fails alone.
-			if (!done.ok && (done.error.code === "not_found" || done.error.code === "denied")) {
+			if (!done.ok && ENDS_TAR.has(done.error.code)) {
 				giveBack(charged - kept);
 				return [...wanted].filter(([path]) => !taken.has(path));
 			}
