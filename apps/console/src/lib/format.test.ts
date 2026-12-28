@@ -113,6 +113,8 @@ describe("a cost that is an upper bound", () => {
     [0.00123, "$0.0013"],
     [0.00004, "$0.0001"],
     [0.00996, "$0.01"],
+    [1.230000000001, "$1.24"],
+    [1234.560000000001, "$1234.57"],
   ])("rounds %s up, so the figure is never below the bound", (usd, said) => {
     expect(cost({ ...bound, usd })).toBe(`at most ${said} est.`);
     expect(costOfCap({ ...bound, usd }, 1)).toBe(`at most ${said} est. of $1.00`);

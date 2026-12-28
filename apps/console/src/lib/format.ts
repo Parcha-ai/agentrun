@@ -106,10 +106,16 @@ export function tokensWords(c: Cost | null | undefined): string | undefined {
  *  four places under a cent, two from a cent up. */
 export const dollars = (usd: number) => (usd > 0 && usd < 0.0001 ? "<$0.0001" : usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`);
 
-/** `n` rounded up to `places`: what a figure said as "at most" is shown from, so it is never below the bound. The one
- *  rule for it, dollars and shares alike. The product is first read to twelve significant digits, so a figure that
- *  already fits its places stays (0.07 * 100 is a little over 7, and is 7 here). */
-export const roundedUp = (n: number, places: number): number => Math.ceil(Number((n * 10 ** places).toPrecision(12))) / 10 ** places;
+/** `usd`, or its share of `of`, rounded up to `places`: what a figure said as "at most" is shown from, so it is never
+ *  below the bound. The one rule for it, dollars and shares alike. The two are held against each other in dollars at
+ *  twelve decimal places, which the server's costs are rounded to: a figure that already fits its places stays
+ *  (0.1 + 0.2 is 0.30), and any excess the server sends counts. */
+export const roundedUp = (usd: number, places: number, of = 1): number => {
+  const unit = 10 ** places;
+  const nearest = Math.round((usd / of) * unit);
+  const short = Number(((nearest / unit) * of).toFixed(12)) < Number(usd.toFixed(12));
+  return (short ? nearest + 1 : nearest) / unit;
+};
 
 /** A cost known so far in dollars: up to four places under a dollar, as the run's own usage row says it ("Cost so far:
  *  $0.0123 known"), since a partial sum is often cents and two places would disagree with the row beside it. Zeros past

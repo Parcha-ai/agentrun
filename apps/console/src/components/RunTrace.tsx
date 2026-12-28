@@ -903,7 +903,7 @@ export function RunTrace({ run, read, readUsage, version, live, panel, now: fixe
   // figure. A cost that is a ceiling (a request cut before its usage was known counts at what was held for it) is at most
   // that share of the cap.
   const cap = typeof run.cost?.cap_usd === "number" ? run.cost.cap_usd : null;
-  const ofCap = cap === null ? null : typeof runUsd === "number" && cap > 0 ? `${run.cost?.upper_bound ? `at most ${percent(roundedUp(runUsd / cap, 2))}` : percent(runUsd / cap)} of its ${capDollars(cap)} cap` : `cap ${capDollars(cap)}`;
+  const ofCap = cap === null ? null : typeof runUsd === "number" && cap > 0 ? `${run.cost?.upper_bound ? `at most ${percent(roundedUp(runUsd, 2, cap))}` : percent(runUsd / cap)} of its ${capDollars(cap)} cap` : `cap ${capDollars(cap)}`;
   const costParts = priced ? `requests ${spendWords(priced)}${totals!.cost.charged ? ` · tools ${spendWords(totals!.cost.charges)}` : ""}` : totals!.cost.charged ? `tools ${spendWords(totals!.cost.charges)}` : "Booked for the run as a whole";
   const stopped = budgetStop(run);
   const besideWords = [[beside.computers.bars.length, "computer"], [beside.browsers.bars.length, "browser session"]].filter(([n]) => (n as number) > 0).map(([n, word]) => `${n} ${word}${n === 1 ? "" : "s"}`).join(" and ");

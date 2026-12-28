@@ -65,9 +65,9 @@ describe("the Dev tools tab", () => {
     const held = await open(TRACE, { run: { ...RUN, cost: { ...RUN.cost!, cap_usd: 0.75, upper_bound: true } } });
     expect(tile(held, "Cost, estimated")?.textContent ?? tile(held, "Cost")?.textContent).toMatch(/at most 85% of its \$0\.75 cap/);
     // The share rounds up too: under 1% is at most 1%, just under the whole at most 100%, one that fits stays.
-    for (const [usd, cap, said] of [[0.001, 0.75, "1%"], [0.7499, 0.75, "100%"], [0.0525, 0.75, "7%"]] as const) {
+    for (const [usd, cap, said] of [[0.001, 0.75, "1%"], [0.7499, 0.75, "100%"], [0.0525, 0.75, "7%"], [4.950000000001, 5, "100%"]] as const) {
       const at = await open(TRACE, { run: { ...RUN, cost: { ...RUN.cost!, usd, cap_usd: cap, upper_bound: true } } });
-      expect(at.textContent).toContain(`at most ${said} of its $0.75 cap`);
+      expect(at.textContent).toContain(`at most ${said} of its $${cap.toFixed(2)} cap`);
     }
     // A run with no cap says none, and one that never came near its cap says nothing of a stop.
     const plain = await open(TRACE, { run: { ...RUN, cost: { ...RUN.cost!, cap_usd: 5 } }, view: "breakdown" });
