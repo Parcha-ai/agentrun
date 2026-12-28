@@ -451,6 +451,134 @@ test("a wake whose turn its host ended unrun is fired again under a new key, eac
   assert.equal((await at.row("w")).failuresInARow, 0);
 });
 
+const SPENT = answers(409, { code: "wake_tries_spent", wake: "rest", tries_spent: true });
+const HOUR = 60 * MINUTE;
+const NOT_REACHED = "It was tried as often as a wake is, and did not reach the run.";
+const GOES_ON = `${NOT_REACHED} The wake stays on.`;
+
+test("a repeating wake its host has no try left for ends that time alone: it stays on, the run says it missed one, and its next time is handed with no earlier firing named and told once", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("w", { every_s: 3_600 });
+  at.host.say = (res, sent, n) => (n < 3 ? UNRUN : n === 3 ? SPENT : TAKEN)(res);
+  for (const n of [1, 2, 3]) {
+    await at.on(T + n * MINUTE, n);
+    if (n < 3) await until(async () => (await at.fired("w")).length === n + 1, 10_000, "fired again");
+  }
+  await settled(at, "w", 3);
+  const row = await at.row("w");
+  assert.deepEqual([row.enabled, row.nextAt, row.failuresInARow, row.disabled], [true, T + MINUTE + HOUR, 0, null]);
+  assert.deepEqual(await said(at), { wake: "w", missed: { at: iso(T + MINUTE), reason: GOES_ON } });
+  await at.on(T + 30 * MINUTE);
+  assert.equal(at.hook.got.length, 3, "that time is over");
+  assert.equal(refusal(await at.deliver(at.hands()[2])), "not_due");
+  await at.on(T + MINUTE + HOUR, 4);
+  await atHost(at);
+  const [first, , , next] = at.hands();
+  assert.deepEqual([next.earlier_firing_ids, next.fired_at === first.fired_at], [undefined, false]);
+  assert.equal((await at.deliver(next)).status, 202);
+  assert.equal((await at.messages(2)).filter((text) => text.includes(NOTE)).length, 1);
+  assert.deepEqual(await said(at), { wake: "w" });
+});
+
+test("a repeating wake and one for a pull request, told in one message its host has no try left for, both stay on, and the next event names no earlier firing", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("hourly", { every_s: 3_600 });
+  const event = (n, ms) => at.store().triggers.record("pull", [{ key: `event-${n}`, by: "github", nominalAt: ms, status: "due", payload: `Check ${n} failed.` }]);
+  await at.store().triggers.create({ id: "pull", agentId: "chat", name: "wake pull", enabled: true, source: { kind: "github", accept: [{ event: "check_run" }], pull_request: { repository: "acme/app", number: 7 } }, nextAt: null, catchupWindowS: 0,
+    target: { kind: "message_run", run_id: at.run, input: { content: "Wake." }, wake: { by: "run", reason: "Mend it.", until: iso(T + 30 * DAY) } } });
+  await event(1, T + MINUTE);
+  at.host.say = SPENT;
+  await at.on(T + MINUTE, 1);
+  for (const id of ["hourly", "pull"]) {
+    const [over] = await settled(at, id, 1);
+    assert.deepEqual([over.status, over.reason], ["skipped", GOES_ON], id);
+    const row = await at.row(id);
+    assert.deepEqual([row.enabled, row.disabled], [true, null], id);
+  }
+  const { content } = at.hands()[0].input;
+  assert.ok(content.includes(NOTE) && content.includes("Check 1 failed."), content);
+  at.host.say = TAKEN;
+  await event(2, T + 5 * MINUTE);
+  await at.on(T + 5 * MINUTE, 2);
+  const next = at.hands()[1];
+  assert.deepEqual([next.trigger_id, next.earlier_firing_ids], ["pull", undefined]);
+  assert.ok(next.input.content.includes("Check 2 failed.") && !next.input.content.includes("Check 1 failed."), next.input.content);
+});
+
+test("a wake for one time alone, its host out of tries, is over and said as missed", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("w");
+  at.host.say = SPENT;
+  await at.on(T + MINUTE, 1);
+  await settled(at, "w", 1);
+  const row = await at.row("w");
+  assert.deepEqual([row.enabled, row.nextAt, row.disabled], [false, null, null]);
+  assert.deepEqual(await said(at), { missed: { at: iso(T + MINUTE), reason: NOT_REACHED } });
+  await at.on(T + 2 * HOUR);
+  assert.equal(at.hook.got.length, 1);
+});
+
+test("a repeating wake is put to rest once nothing has reached its run for seven days and its time before was out of tries too; a time that was delivered between starts that anew", { timeout: 180_000 }, async (t) => {
+  const at = await hosted(t);
+  const ended = Date.parse((await at.api("GET", `/runs/${at.run}`)).body.ended_at);
+  const first = Math.ceil(ended / HOUR) * HOUR + HOUR;
+  await at.wake("w", { every_s: 3_600, due: first, until: null });
+  /** The host's answer to the wake's time at `ms`; what the wake is then. */
+  const hour = async (ms, answer) => {
+    const n = at.hook.got.length + 1;
+    at.host.say = answer;
+    await at.on(ms, n);
+    if (answer === TAKEN) {
+      await atHost(at);
+      assert.equal((await at.deliver(at.hands()[n - 1])).status, 202);
+      await at.messages(2);
+    }
+    await until(async () => (await at.fired("w")).every((f) => f.status !== "due"), 10_000, "settled");
+    const row = await at.row("w");
+    return row.enabled ? "on" : row.disabled.detail;
+  };
+  const late = first + 8 * DAY;
+  assert.deepEqual([await hour(first, SPENT), await hour(first + HOUR, SPENT)], ["on", "on"], "within the seven days");
+  assert.equal(await hour(late, TAKEN), "on");
+  // The store's own clock dates the run's end, so the days since still read as eight.
+  assert.equal(await hour(late + HOUR, SPENT), "on", "its time before was delivered");
+  assert.equal(await hour(late + 2 * HOUR, SPENT), `${NOT_REACHED} Nothing has reached the run for seven days, so the wake is off.`);
+  const row = await at.row("w");
+  assert.deepEqual([row.nextAt, row.disabled.reason], [null, "wake_rests"]);
+});
+
+for (const [what, body] of [["a plain rest", {}], ["a rest whose tries_spent is not true", { tries_spent: "true" }]]) {
+  test(`${what} after a time its host was out of tries for turns the wake off`, { timeout: 120_000 }, async (t) => {
+    const at = await hosted(t);
+    await at.wake("w", { every_s: 3_600 });
+    at.host.say = SPENT;
+    await at.on(T + MINUTE, 1);
+    await settled(at, "w", 1);
+    at.host.say = answers(409, { code: "wake_access_gone", wake: "rest", ...body });
+    await at.on(T + MINUTE + HOUR, 2);
+    await until(async () => (await at.row("w")).disabled !== null, 10_000, "at rest");
+    assert.deepEqual([(await at.row("w")).enabled, (await at.row("w")).disabled.detail], [false, "wake_access_gone"]);
+  });
+}
+
+test("a repeating wake's next time is not handed while its host may still bring the one before; once that is out of tries, it is, naming none", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("w", { every_s: 3_600 });
+  at.host.say = answers(202, { open: true, retry_after_s: 3_600 });
+  await at.on(T + MINUTE, 1);
+  await atHost(at);
+  await at.on(T + MINUTE + HOUR);
+  await until(async () => (await at.fired("w")).length === 2, 10_000, "the next time came due");
+  assert.equal(at.hook.got.length, 1, "no second message beside an open one");
+  at.host.say = (res, sent, n) => (n === 2 ? SPENT : TAKEN)(res);
+  await at.on(T + 2 * MINUTE + HOUR, 2);
+  await at.on(T + 4 * MINUTE + HOUR, 3);
+  const [one, again, next] = at.hands();
+  assert.equal(again.firing_id, one.firing_id, "asked again about the same");
+  assert.deepEqual([next.firing_id === one.firing_id, next.earlier_firing_ids], [false, undefined]);
+  await atHost(at);
+});
+
 test("an unrun or a maybe_missed that crosses the delivery changes nothing: no new key, and the wake reads delivered", { timeout: 120_000 }, async (t) => {
   for (const said of [UNRUN, answers(202, { maybe_missed: true })]) {
     const at = await hosted(t);

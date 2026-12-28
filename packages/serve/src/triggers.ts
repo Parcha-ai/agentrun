@@ -47,7 +47,7 @@ import { API_ONLY_ENV } from "./env-switch.js";
 import { MAX_EVERY_S } from "./trigger-schedule.js";
 import { shownReason } from "./run-wake-view.js";
 import type { RunCut } from "./run-cut.js";
-import { earlierFirings, hostKeptUntil, WAKE_AT_HOST, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_UNDELIVERED } from "./run-wakes-host.js";
+import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEPT_MS, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_SPENT, WAKE_SPENT_GOES_ON, WAKE_SPENT_RESTS, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import { type HandedEvent, handedNews, newsTold, samePull, type WatchedPull } from "./wake-pull-request.js";
 import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, wakeToldWith } from "./run-wakes.js";
 import { isFinalRunState } from "./store/run-states.js";
@@ -1831,7 +1831,8 @@ export class Triggers {
       await later(others, now + LAUNCH_HOOK_LATE_START_MS, with_);
       await later(since, now + LOOK_MS, WAKE_AT_HOST);
       if (!asked) await this.store.triggers.hooked(lead.triggerId, lead.key, { max_cost_usd: null });
-      const earlier = earlierFirings(await Promise.all([...new Set([lead, ...others].map((f) => f.triggerId))].map((id) => this.store.triggers.firings(id))));
+      const histories = new Map(await Promise.all([...new Set([lead, ...others].map((f) => f.triggerId))].map(async (id) => [id, await this.store.triggers.firings(id)] as const)));
+      const earlier = earlierFirings([...histories.values()]);
       const sent: HookMessage = {
         kind: "message", firing_id: lead.key, trigger_id: lead.triggerId, agent_id: trigger.agentId, run_id: runId, conversation: null,
         input, fired_at: second(lead.nominalAt), made_by_run: true, ...(earlier.length ? { earlier_firing_ids: earlier } : {}),
@@ -1842,6 +1843,18 @@ export class Triggers {
         const { wake: said, wakeCode } = handed;
         const message = [lead, ...others];
         if (said === undefined) return handed.retryable ? failedTry(handed) : skip(message, handed.hostCode ?? handed.message);
+        if (said.kind === "spent") {
+          // This message is over, and each wake it told of goes on by itself: its next time has tries of its own. One whose
+          // time before was spent too, on a run nothing has reached for WAKE_HOST_KEPT_MS, is put to rest.
+          const quiet = run.endedAt !== null && run.endedAt <= this.clock.now() - WAKE_HOST_KEPT_MS;
+          for (const [id, history] of histories) {
+            const mine = message.filter((f) => f.triggerId === id);
+            const { enabled } = rows.get(id)!;
+            if (enabled && quiet && spentBefore(history, Math.min(...mine.map((f) => f.nominalAt)))) await rest(WAKE_SPENT_RESTS, mine);
+            else await skip(mine, enabled ? WAKE_SPENT_GOES_ON : WAKE_SPENT);
+          }
+          return;
+        }
         if (said.kind !== "keep" && said.kind !== "unrun") return rest(wakeCode ?? handed.message, message);
         const at = this.clock.now();
         if (said.kind === "unrun") return void (await this.fireAgain(lead.triggerId, lead.key, runId, at + said.retryMs));
