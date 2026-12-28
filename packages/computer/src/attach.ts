@@ -11,7 +11,7 @@ import { EPOCH_LABEL, epochOf } from "./labels.js";
 import { checkMount, type MountReadBack, WORKSPACE } from "./mount.js";
 import { type ComputerClient, type ComputerKind, type ComputerOs, type DaemonMethod, type DaemonMethods, embeddedHelloProblem, type HelloResult, helloProblem, PROTOCOL_VERSION } from "./protocol.js";
 import { type ComputerCapabilities, type ComputerConnection, type ComputerProvider, type ComputerRef, checkLifetime, kindRefusals, runLifetimeMs } from "./provider.js";
-import { fail, ok, type Result } from "./result.js";
+import { type ComputerError, fail, ok, type Result } from "./result.js";
 
 export const ATTACH_PATH = "/v2/computers/attach";
 /** Where a hosted machine that dials fetches the server's computerd for its arch (?arch=amd64|arm64), with its token. */
@@ -97,6 +97,8 @@ export const stoppedAtWords = (name: string): string => `the person at ${name} p
 const UNASKED_CONNECTIONS = 2;
 /** What such a computer is, to a run and to its driver. */
 export const refusedWords = (name: string): string => `${name} sent lines nobody asked for on two connections, so no more are taken from it: update its driver, then pair it again`;
+/** What a connect or a call to such a computer answers: its connections are over, so nothing waits for another one. */
+export const refusedError = (name: string): ComputerError => ({ code: "gone", goneReason: "not_connected", standing: "failed", message: refusedWords(name), unasked: true });
 
 /** How long a call to a computer its person stopped waits for its run's own stop, so the agent takes no step after it. */
 export const STOPPED_CALL_MS = 15_000;
@@ -415,9 +417,9 @@ export class AttachHub {
 	 */
 	async accept(paired: PairedComputer, socket: AttachSocket, acceptsHello?: (hello: HelloResult) => boolean): Promise<Result<HelloResult>> {
 		if (this.refused(paired.id)) {
-			const why = refusedWords(paired.name);
-			socket.close(ATTACH_CLOSE.mismatch, why);
-			return { ok: false, error: { code: "gone", message: why, unasked: true } };
+			const error = refusedError(paired.name);
+			socket.close(ATTACH_CLOSE.mismatch, error.message);
+			return { ok: false, error };
 		}
 		const dial = ++this.#dials;
 		const pending = this.#pending.get(paired.id) ?? new Set<AttachSocket>();
@@ -560,7 +562,7 @@ export class AttachHub {
 				const signal = options?.signal === undefined ? stop.signal : AbortSignal.any([options.signal, stop.signal]);
 				const now = this.#live.get(id);
 				if (now === undefined && this.#stopped.has(id)) return this.#stoppedAnswer(fail("gone", `${stoppedAtWords(name)} (this call did not run)`), signal);
-				if (now === undefined && this.refused(id)) return { ok: false, error: { code: "gone", goneReason: "not_connected", message: refusedWords(name), unasked: true } };
+				if (now === undefined && this.refused(id)) return { ok: false, error: refusedError(name) };
 				if (now === undefined) return Promise.resolve(notSent("the computer is not attached now: it dials back on its own, so try again shortly"));
 				if (now !== (stays ? live : using)) {
 					using = now;
@@ -812,7 +814,8 @@ export function attachedProvider(paired: PairedComputer, hub: AttachHub): Comput
 	const startingBy = new Map<string, { readonly hold: string; readonly answer: Promise<Result<ComputerRef & { notes: string[] }>> }>();
 	const ended = () => fail("gone", `this run's hold on ${paired.name} has ended (released, or at its deadline): another run may hold it now`);
 	const unknown = (id: string) => fail("not_found", `no attached computer ${id}: this provider is ${paired.name}'s (${paired.id})`);
-	const offline = () => fail("gone", hub.stopped(paired.id) ? stoppedAtWords(paired.name) : hub.refused(paired.id) ? refusedWords(paired.name) : `${paired.name} is not attached now: open its driver, which dials this server`);
+	const offline = (): Result<never> =>
+		!hub.stopped(paired.id) && hub.refused(paired.id) ? { ok: false, error: refusedError(paired.name) } : fail("gone", hub.stopped(paired.id) ? stoppedAtWords(paired.name) : `${paired.name} is not attached now: open its driver, which dials this server`);
 	const holds = (labels: Record<string, string>, wanted: Record<string, string>) => Object.entries(wanted).every(([key, value]) => labels[key] === value);
 	/** Why a network other than open is refused: a run never narrows a person's own machine's network. */
 	const networkRefusal = (asked: unknown) =>

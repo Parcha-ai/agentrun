@@ -21,7 +21,8 @@ export type Tried = { readonly is: "back" } | { readonly is: "again" | "paused" 
 
 /** What `error`, a failed connect's or attach's, says of the computer. */
 export function triedOf(error: ComputerError): Tried {
-  if (error.goneReason === "provider_deleted" || error.unasked) return { is: "lost", error };
+  // Before not_connected: its connections are taken no more, so no later try reaches it.
+  if (error.goneReason === "provider_deleted" || (error.unasked && error.standing === "failed")) return { is: "lost", error };
   if (error.goneReason === "not_connected") return { is: "again", error };
   switch (error.standing) {
     case "failed":
@@ -63,6 +64,9 @@ export type Line = {
   stay(): void;
   /** Which end the last connection to end by itself had (ComputerConnection.endedBy), once known. */
   endedBy(): "connection" | "program" | undefined;
+  /** How many of its connections ended over lines nobody asked for (ComputerError.unasked), those that never came up
+   *  included: the second is the last (UNASKED_LAST). */
+  strikes(): number;
   /** Told what the folder read back as, so a computer that comes back is held to the same. */
   readAs(mount: unknown): void;
   /** Has the provider open a new way to the computer (ComputerProvider.renewLine), where it can. */
@@ -88,6 +92,9 @@ export async function dialedBack(provider: ComputerProvider, ref: ComputerRef, a
   }
 }
 
+/** The connections of a computer that may end over lines nobody asked for: with this many it is lost. */
+export const UNASKED_LAST = 2;
+
 /** The codes a client gives a call itself, when no answer came. */
 const UNHEARD: ReadonlySet<string> = new Set(["gone", "timeout", "aborted", "limit"]);
 
@@ -101,9 +108,18 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
   let closed = false;
   let mount: string | undefined;
   let last: "connection" | "program" | undefined;
+  // Each connection counts once, however many of its calls say so.
+  const struck = new Set<unknown>();
+  /** What a try that failed says, the one connection it made (`on`) counted. */
+  const read = (error: ComputerError, on: unknown): Tried => {
+    if (error.unasked) struck.add(on);
+    return error.unasked && struck.size >= UNASKED_LAST ? { is: "lost", error } : triedOf(error);
+  };
   const client: ComputerClient = {
     async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> {
-      const answered = await current.client.call(method, params, options);
+      const on = current;
+      const answered = await on.client.call(method, params, options);
+      if (!answered.ok && answered.error.unasked) struck.add(on);
       if (answered.ok || !UNHEARD.has(answered.error.code)) heard = now();
       return answered;
     },
@@ -123,13 +139,14 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
       current.stay?.();
     },
     endedBy: () => current.endedBy?.() ?? last,
+    strikes: () => struck.size,
     readAs(read) {
       mount = JSON.stringify(read);
     },
     ...(provider.renewLine ? { renew: (signal: AbortSignal) => provider.renewLine!(ref, { signal }) } : {}),
     async reconnect(signal) {
       const connected = await provider.connect(ref);
-      if (!connected.ok) return triedOf(connected.error);
+      if (!connected.ok) return read(connected.error, {});
       const fresh = connected.value;
       // Before its checks: what they read is of the machine on this socket, never of one that dialed in since.
       fresh.stay?.();
@@ -149,7 +166,7 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
       // The provider's word comes first: a machine it no longer has answers nothing inside.
       if (!attached.ok) return leave(triedOf(attached.error));
       if (mount !== undefined && JSON.stringify(attached.value.spec.mount) !== mount) return leave({ is: "lost", error: { code: "stale", message: "the computer no longer holds the run's folder as it did" } });
-      if (!restarted.ok) return leave({ is: restarted.error.unasked ? "lost" : "again", error: restarted.error });
+      if (!restarted.ok) return leave(restarted.error.unasked ? read(restarted.error, fresh) : { is: "again", error: restarted.error });
       // One that does not say is asked again, to the end of the wait: a check that could not run is no sign of a restart.
       if (restarted.value === undefined) return leave({ is: "again", error: { code: "timeout", message: "the computer does not say whether it started again" } });
       if (restarted.value) return leave({ is: "lost", error: { code: "stale", message: "the computer started again since it last answered" } });

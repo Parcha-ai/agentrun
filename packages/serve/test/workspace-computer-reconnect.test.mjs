@@ -642,9 +642,39 @@ test("a connection ended over lines nobody asked for is made again once; the sec
   assert.deepEqual([seen.connects, seen.created], [connects + 1, ["c1"]]);
   assert.ok(seen.notes.some((words) => words.startsWith("Its computer was given up: it kept sending lines nobody asked for")), JSON.stringify(seen.notes));
   assert.deepEqual(seen.paused, [], "the run is not stopped");
+  await pause(80);
   await answer.settle();
   await answer.release();
-  assert.deepEqual([seen.created, [...new Set(seen.released)]], [["c1"], ["c1"]]);
+  assert.deepEqual([seen.created, seen.released], [["c1"], ["c1"]], "deleted once: the run's end asks for no second delete");
+});
+
+test("the first connection that ends so while an ordinary cut is waited out is the first time: the computer comes back, and only the next one is its loss", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  const connects = seen.connects;
+  machine.connect = err("gone", { unasked: true });
+  machine.cut();
+  const waits = call(...STAT);
+  await until(() => seen.connects > connects);
+  machine.connect = undefined;
+  machine.up = true;
+  assert.equal((await waits).ok, true);
+  assert.deepEqual([seen.created, seen.released], [["c1"], []]);
+  flood(machine);
+  assert.match((await call(...STAT)).error.message, /kept sending lines nobody asked for/);
+  await until(() => seen.released.length === 1);
+  assert.deepEqual(seen.created, ["c1"]);
+  await answer.release();
+});
+
+test("a computer whose connections are taken no more is lost at the first try, not at the end of the wait", async (t) => {
+  const { seen, answer, call, machine } = await claim(t, { reconnect: { withinMs: 60_000, pausesMs: [5], sayMs: 200, pingMs: 200, deleteAgainMs: 60_000 } });
+  const connects = seen.connects;
+  machine.connect = err("gone", { goneReason: "not_connected", standing: "failed", unasked: true });
+  machine.cut();
+  assert.equal((await call(...STAT)).ok, false);
+  await until(() => seen.released.length === 1);
+  assert.deepEqual([seen.connects, seen.created], [connects + 1, ["c1"]]);
+  await answer.release();
 });
 
 test("the one new connection that ends the same way before it is up is the second time: no third, and no new computer", async (t) => {

@@ -12,7 +12,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { gzip } from "node:zlib";
-import { ATTACH_EGRESS_ENV, ATTACH_PATH, type AttachHub, attachEgressOf, DAEMON_PATH, MACHINE_TOKEN_SOURCE, type MachineTokens, refusedWords } from "../attach.js";
+import { ATTACH_EGRESS_ENV, ATTACH_PATH, type AttachHub, attachEgressOf, DAEMON_PATH, MACHINE_TOKEN_SOURCE, type MachineTokens, refusedError } from "../attach.js";
 import { CreateRequests, endedWords, otherSpecWords, readBackDiffer } from "../create-requests.js";
 import { noDaemonWords } from "../daemon-fix.js";
 import { DAEMON_VERSION } from "../daemon-version.js";
@@ -2310,7 +2310,7 @@ export class HostedProvider implements ComputerProvider {
 			// A dial machine's connection is over the socket it dialed, which the hub holds under its name: a drop fails the
 			// calls in flight gone, and the first call after a redial is refused gone (attach.ts, AttachHub.connection).
 			const connection = this.#dial?.hub.connection(ref.name);
-			if (connection === undefined && this.#dial?.hub.refused(ref.name)) return { ok: false, error: { code: "gone", message: refusedWords(ref.name), unasked: true } };
+			if (connection === undefined && this.#dial?.hub.refused(ref.name)) return { ok: false, error: refusedError(ref.name) };
 			if (connection === undefined) return { ok: false, error: { code: "gone", goneReason: "not_connected", message: `${ref.name} is not attached to this server now: its computerd dials back on its own, so try again shortly` } };
 			// The hub holds the hello of the machine's dial; a desktop's display answered after it, so each open asks again,
 			// as a bridge's open does.

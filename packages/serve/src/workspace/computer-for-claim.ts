@@ -102,7 +102,7 @@ import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js"
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
 import { logLine } from "../print.js";
 import type { DialHandover } from "../dial-handover.js";
-import { comeBack, dialedBack, type Ended, type Line, lineOf, RECONNECT, type ReconnectBounds, type Renewed, type Tried, within } from "./computer-reconnect.js";
+import { comeBack, dialedBack, type Ended, type Line, lineOf, RECONNECT, type ReconnectBounds, type Renewed, type Tried, UNASKED_LAST, within } from "./computer-reconnect.js";
 import { claimHolds, type CopyLost, FINAL_SYNC_MS, fencedStore, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, finalSyncFailedLine, type LostCopy, lostWithin, type ReleaseCopyBounds, type SyncHow } from "./synced-folder.js";
 import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, redactedProviderText, reworded } from "./provider-error-words.js";
 import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
@@ -1566,6 +1566,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     const words = own ?? ofLoss(renewal.said(why, "lost"));
     lost.add(held);
     const spent = renewal.replaces && state.made >= renewal.max;
+    // The loss is recorded too, so the let go below is, and the release asks for no second delete.
+    if (refused) record({ type: "lost", error: { code: why.code, message: words } });
     if (refused) record({ type: "spent", error: { code: "gone", message: `The computer was lost: ${words}` } });
     else if (spent) record({ type: "spent", error: { code: "gone", message: lostEnd(renewal.max, words) } });
     else record({ type: "lost", error: { code: why.code, message: words } });
@@ -1586,8 +1588,6 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   };
   const lost = new WeakSet<ProviderComputer>();
   const foreign = new WeakSet<ProviderComputer>();
-  /** Those whose connection ended once over lines nobody asked for (ComputerError.unasked): the next such end is a loss. */
-  const unasked = new WeakSet<ProviderComputer>();
   /** Those whose wait ended without the connection back: never shown to be the machine they were. */
   const unproven = new WeakSet<ProviderComputer>();
   /** The wait for the current one's connection, while one goes on: `done` settles once it is back (true), or the claim
@@ -1641,8 +1641,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     const run = async (): Promise<boolean> => {
       await Promise.resolve();
       if (why.goneReason !== "provider_deleted") noted = setTimeout(() => renewal.note(connectionCutWords(bounds.withinMs)), bounds.sayMs);
-      const twice = why.unasked === true && unasked.has(held);
-      if (why.unasked) unasked.add(held);
+      const twice = why.unasked === true && held.line.strikes() >= UNASKED_LAST;
       const end: Ended = why.goneReason === "provider_deleted" || twice
         ? { is: "lost", error: why }
         : await comeBack(held.line, { bounds, signal: stop.signal, resume: (signal) => renewal.provider.attach({ id: held.ref.id }, { signal }), asked: (tried, ms) => renewal.asked(held, tried, ms), renewed: (how, ms) => renewal.renewed(held, how, ms) });

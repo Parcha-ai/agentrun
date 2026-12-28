@@ -959,9 +959,12 @@ test("a computer whose frames nobody asked for end its connection is closed with
 	assert.equal(second.serve.closed.code, 1008);
 	assert.equal(hub.refused(paired.id), true);
 	const words = "Test Mac sent lines nobody asked for on two connections, so no more are taken from it: update its driver, then pair it again";
-	assert.deepEqual((await given.client.call("ping", {})).error, { code: "gone", goneReason: "not_connected", message: words, unasked: true });
+	const over = { code: "gone", goneReason: "not_connected", standing: "failed", message: words, unasked: true };
+	assert.deepEqual((await given.client.call("ping", {})).error, over);
+	// A claim that connects again reads that nothing is left to wait for.
+	assert.deepEqual((await attachedProvider(paired, hub).connect({ id: paired.id })).error, over);
 	const third = await dial(hub, paired, driver);
-	assert.deepEqual(third.accepted, { ok: false, error: { code: "gone", message: words, unasked: true } });
+	assert.deepEqual(third.accepted, { ok: false, error: over });
 	assert.deepEqual(third.serve.closed, { code: ATTACH_CLOSE.mismatch, reason: words });
 	assert.equal(redials(third.serve.closed.code), false);
 	// Another computer is not touched by it.
