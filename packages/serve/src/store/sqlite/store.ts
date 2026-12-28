@@ -2508,16 +2508,19 @@ class SqliteStore implements Store, LeaseStore {
         const pending = (name: string) => d.jsonText(listing, ["item", "pending", name]);
         // Each pending kind says when under a name of its own (run-view.ts Pending).
         const since = `COALESCE(${pending("asked_at")}, ${pending("requested_at")}, ${pending("at")})`;
-        const waits = "runs.list_status = 'input_required'";
+        // Its listing's status. A run that moved since it was listed has none on its row (runs_list_moved) until it is listed
+        // again: it stands as it was listed, else as its row says. One a person stopped since waits for nobody.
+        const listed = d.jsonText(listing, ["item", "status"]);
+        const status = `COALESCE(runs.list_status, CASE WHEN runs.state = 'stopped' THEN NULL WHEN ${listed} IN ('input_required', 'working', 'queued') THEN ${listed}
+              WHEN runs.state = 'running' THEN 'working' WHEN runs.state = 'queued' THEN 'queued' END)`;
         // 1 asks, 2 waits for something else, 3 works, 4 is queued. A turn a person stopped waits for nobody.
-        const place = `CASE WHEN ${waits} THEN CASE ${pending("kind")} WHEN 'question' THEN 1 WHEN 'stopped' THEN NULL ELSE CASE WHEN ${pending("kind")} IS NOT NULL THEN 2 END END
-              WHEN runs.list_status = 'working' OR (runs.list_status IS NULL AND runs.state = 'running') THEN 3
-              WHEN runs.list_status = 'queued' OR (runs.list_status IS NULL AND runs.state = 'queued') THEN 4 END`;
+        const place = `CASE status WHEN 'input_required' THEN CASE kind WHEN 'question' THEN 1 WHEN 'stopped' THEN NULL ELSE CASE WHEN kind IS NOT NULL THEN 2 END END
+              WHEN 'working' THEN 3 WHEN 'queued' THEN 4 END`;
         const marks = agentIds.map(() => "?").join(", ");
         const shown = `runs.${NOT_A_LEARNING_RUN} AND ${NOT_A_SHADOW_RUN} AND runs.purged_at IS NULL AND runs.archived_at IS NULL${workspace === undefined ? "" : " AND COALESCE(runs.workspace, agents.workspace) = ?"}`;
         const inWorkspace = workspace === undefined ? [] : [workspace];
-        // Two short reads, neither of which grows with the runs that are over: those going, by runs_by_list_status and
-        // runs_claimable, and each agent's newest from runs_by_agent.
+        // Two short reads, neither of which grows with the runs that are over: those going, by runs_by_list_status and,
+        // moved since they were listed, runs_listing_behind, and each agent's newest from runs_by_agent.
         const rows = await db.all<{ agent_id: string; asks: number | null; waiting: number | null; working: number | null; queued: number | null; last_at: number | string | null; top: string | null }>(
           `SELECT agents.id AS agent_id, stand.asks, stand.waiting, stand.working, stand.queued, stand.top,
                   (SELECT runs.started_at FROM runs WHERE runs.agent_id = agents.id AND ${shown} ORDER BY runs.started_at DESC LIMIT 1) AS last_at
@@ -2526,11 +2529,12 @@ class SqliteStore implements Store, LeaseStore {
                       SUM(CASE WHEN place = 3 THEN 1 ELSE 0 END) AS working, SUM(CASE WHEN place = 4 THEN 1 ELSE 0 END) AS queued,
                       MAX(CASE WHEN turn = 1 THEN id END) AS top
                  FROM (SELECT id, agent_id, place, ROW_NUMBER() OVER (PARTITION BY agent_id ORDER BY place, COALESCE(since, '') DESC, started_at DESC, id DESC) AS turn
-                         FROM (SELECT runs.id, runs.agent_id, runs.started_at, ${place} AS place, CASE WHEN ${waits} THEN ${since} END AS since
+                         FROM (SELECT id, agent_id, started_at, ${place} AS place, CASE WHEN status = 'input_required' THEN since END AS since FROM (
+                               SELECT runs.id, runs.agent_id, runs.started_at, ${status} AS status, ${pending("kind")} AS kind, ${since} AS since
                                  FROM (SELECT id FROM runs WHERE list_status IN ('input_required', 'working', 'queued')
-                                       UNION ALL SELECT id FROM runs WHERE state IN ('queued', 'running') AND list_status IS NULL) AS going
+                                       UNION ALL SELECT id FROM runs WHERE listing_mark < list_mark AND list_status IS NULL) AS going
                                       CROSS JOIN runs JOIN agents ON agents.id = runs.agent_id
-                                WHERE runs.id = going.id AND runs.agent_id IN (${marks}) AND ${shown}) AS placed
+                                WHERE runs.id = going.id AND runs.agent_id IN (${marks}) AND ${shown}) AS going_now) AS placed
                         WHERE place IS NOT NULL) AS turned
                 GROUP BY agent_id) AS stand ON stand.agent_id = agents.id
             WHERE agents.id IN (${marks}) AND agents.archived_at IS NULL`,

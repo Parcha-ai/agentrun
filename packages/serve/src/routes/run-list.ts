@@ -7,7 +7,7 @@ import { ApiError } from "../errors.js";
 import { observationOf } from "../factory-activity.js";
 import { factoryRunsPage } from "../factory-runs.js";
 import type { Lister } from "../run-listing.js";
-import type { ListedFilter, RunRow, Store } from "../store/store.js";
+import type { KeptListing, ListedFilter, RunRow, Store } from "../store/store.js";
 import { builtOfNow, keptFactory, listedItem, liveOf, type ViewDeps } from "../store-view.js";
 import { archivedParam, nextCursor, pageOf } from "../http-list-params.js";
 import { labelFilter } from "../run-labels.js";
@@ -247,20 +247,39 @@ export function runListRoutes({
   }
 
   /** How the runs of each of `agentIds` stand (Runs.standing), as an agent's `runs` says it: the numbers, when its newest
-   *  run started, and the one run to show (`top`), as the runs list lists it. That run's listing is built only when it is
-   *  behind or cut of other secrets, all of them within LIST_BUILD_MS: past it, `top` is left out rather than waited for. */
+   *  run started, and the one run to show (`top`), as the runs list lists it. That run's listing is built when it is behind
+   *  or cut of other secrets, and if it then says another status, the runs are read again: another may be the one to show,
+   *  and the numbers are of the same moment as it. Each run is built once at most, all within LIST_BUILD_MS: past it, `top`
+   *  is left out rather than waited for. */
   async function standingOf(agentIds: readonly string[], origin: string): Promise<Map<string, Record<string, unknown>>> {
     const vd = viewDepsFor(origin);
     const secrets = serverSecrets(), passing = vd.passingSecrets?.() ?? [];
-    const standing = await store.runs.standing(agentIds, scopeOf());
-    const kept = new Map((await store.runs.listings([...standing.values()].flatMap(({ top }) => top ?? []))).map((read) => [read.id, read]));
+    const shown = new Map<string, KeptListing | undefined>();
+    const saysOf = (listing: KeptListing | null | undefined) => JSON.stringify([listing?.item.status, (listing?.item.pending as { kind?: unknown } | null | undefined)?.kind]);
+    let began: number | undefined;
+    let standing: Awaited<ReturnType<typeof store.runs.standing>>;
+    for (let moved = true; moved; ) {
+      moved = false;
+      standing = await store.runs.standing(agentIds, scopeOf());
+      const tops = [...standing.values()].flatMap(({ top }) => (top === undefined || shown.has(top) ? [] : [top]));
+      for (const read of await store.runs.listings(tops)) {
+        let listing: KeptListing | undefined = read.listing ?? undefined;
+        if (!listing || read.behind || !builtOfNow(listing, secrets, passing)) {
+          const row = read.behind ? await store.runs.get(read.id) : undefined;
+          listing = row && (await lister.recent(row, vd));
+          if (!listing && (began === undefined || clock() - began < LIST_BUILD_MS)) {
+            began ??= clock();
+            listing = (await lister.build(read.id, read.listMark, vd)).listing;
+          }
+          if (listing && saysOf(listing) !== saysOf(read.listing)) moved = true;
+        }
+        shown.set(read.id, listing);
+      }
+    }
     const out = new Map<string, Record<string, unknown>>();
-    const began = clock();
     for (const agentId of agentIds) {
-      const { lastAt, top, ...counts } = standing.get(agentId) ?? { asks: 0, waiting: 0, working: 0, queued: 0, lastAt: null, top: undefined };
-      const read = top === undefined ? undefined : kept.get(top);
-      let listing = read?.listing ?? undefined;
-      if (read && (!listing || !builtOfNow(listing, secrets, passing))) listing = clock() - began < LIST_BUILD_MS ? (await lister.build(read.id, read.listMark, vd)).listing : undefined;
+      const { lastAt, top, ...counts } = standing!.get(agentId) ?? { asks: 0, waiting: 0, working: 0, queued: 0, lastAt: null, top: undefined };
+      const listing = top === undefined ? undefined : shown.get(top);
       const { run_id, title, status, pending } = listing ? listedItem(listing, origin, null, secrets, passing) : {};
       out.set(agentId, { ...counts, last_at: lastAt === null ? null : new Date(lastAt).toISOString(), top: run_id === undefined ? null : { run_id, title, status, pending } });
     }

@@ -1667,8 +1667,8 @@ export interface Runs {
   counts(agentId: string): Promise<{ readonly count: number; readonly live: number }>;
   /** How the runs of each of `agentIds` stand (AgentStanding), in one read of the rows: no journal is read and nothing is
    *  built. Only runs GET /runs lists: none archived (itself or its agent), purged, a built-in learning run or an audit's
-   *  shadow run. A run counts as its listing last said, so one that moved a moment ago counts as before until the lister's
-   *  next pass; one never listed, by its row. `workspace` as `listed` takes it. An agent with no such run has no entry. */
+   *  shadow run. A run counts as its listing last said, so one that moved a moment ago counts as before until it is
+   *  listed again; one never listed, by its row. `workspace` as `listed` takes it. An agent with no such run has no entry. */
   standing(agentIds: readonly string[], filter?: { readonly workspace?: string }): Promise<Map<string, AgentStanding>>;
   /** Up to `limit` runs whose listing is behind, the runs no runner holds first, then newest first: built never, or before
    *  the latest write that moved what the run's view shows (listing_mark < list_mark), or built while a runner held it and

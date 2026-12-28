@@ -51,9 +51,9 @@ export function agentReadRoutes({
   triggers, registry, harnesses, metaPackaged, packageNow, standingOf,
 }: AgentReadDeps) {
   /** `views` with how each agent's runs stand beside their counts. */
-  async function standing<View extends ReturnType<typeof agentView>>(views: readonly View[], origin: string) {
+  async function standing<View extends ReturnType<typeof agentView>>(views: readonly View[], req: IncomingMessage) {
     if (views.length === 0) return [];
-    const stand = await standingOf(views.map((view) => view.agent_id), origin);
+    const stand = await standingOf(views.map((view) => view.agent_id), linkOrigin(req));
     return views.map((view) => ({ ...view, runs: { ...view.runs, ...stand.get(view.agent_id) } }));
   }
 
@@ -62,7 +62,7 @@ export function agentReadRoutes({
     const archived = archivedParam(url);
     const all = await list({ archived });
     const views = await Promise.all(all.slice(offset, offset + limit).map(async (entry) => agentView(entry, linkOrigin(req), await agentExtra(entry))));
-    return send(res, 200, { agents: await standing(views, linkOrigin(req)), next_cursor: nextCursor(offset + limit, all.length) });
+    return send(res, 200, { agents: await standing(views, req), next_cursor: nextCursor(offset + limit, all.length) });
   }
 
   async function getAgent(req: IncomingMessage, res: ServerResponse, id: string) {
@@ -83,7 +83,7 @@ export function agentReadRoutes({
       return tool ? toolEffect(tool.annotations) : undefined;
     };
     const tools = revision && tooling ? agentTools(getEnv(), settings.get(), tooling, getCaps().tools.map((tool) => tool.name), await shellOfRevision(revision), effectOf) : [];
-    const [view] = await standing([agentView(entry, linkOrigin(req), await agentExtra(entry))], linkOrigin(req));
+    const [view] = await standing([agentView(entry, linkOrigin(req), await agentExtra(entry))], req);
     return send(res, 200, { ...view, tools, run_blockers: await runBlockersOf(entry) }, { etag: etagOf(entry) });
   }
 

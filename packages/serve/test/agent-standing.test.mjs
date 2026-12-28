@@ -92,7 +92,40 @@ test("the run to show is cut of a secret saved since its listing was built", { t
   await run(store, "mine", "held", 1, { state: "queued", status: "input_required", pending: { kind: "question", question: "stale words", asked_at: asked(1) } });
   const { body } = await api("GET", "/agents/mine");
   assert.equal(body.runs.top.status, "queued");
+  // Its new status is read into the numbers too.
+  assert.deepEqual([body.runs.asks, body.runs.queued], [0, 1]);
   assert.ok(!JSON.stringify(body.runs).includes("stale words"), JSON.stringify(body.runs));
+});
+
+test("a run that moved since it was listed stands as it was listed, until it is listed again", { timeout: 60_000 }, async (t) => {
+  const { store } = await quiet(t);
+  await agent(store, "mine");
+  await store.runs.create({ id: "asking", agentId: "mine", revisionId: "rev-mine", startedAt: 1 }, { body: { input: { content: "Go." }, title: "asking", place: { mode: "runner" } } });
+  const claim = await store.claim("asking", "test-runner", { leaseMs: 600_000 });
+  await store.runs.putListing("asking", await store.runs.listMark("asking"), { item: { run_id: "asking", title: "asking", status: "input_required", pending: question(3) }, cut: "none", status: "input_required", live: false, until: null, flags: 0 });
+  // Listed as asking while its runner held it, which then let go: its question still stands.
+  await store.release(claim, { state: "parked" });
+  assert.deepEqual((await store.runs.standing(["mine"])).get("mine"), { asks: 1, waiting: 0, working: 0, queued: 0, lastAt: 1, top: "asking" });
+});
+
+test("a question answered since is not shown, and the next one that still asks is", { timeout: 60_000 }, async (t) => {
+  const { api, store } = await quiet(t);
+  await agent(store, "mine");
+  await run(store, "mine", "still-asks", 1, { state: "queued" });
+  await run(store, "mine", "answered", 2, { state: "queued" });
+  await api("GET", "/runs"); // lists both, each cut of what the server holds
+  for (const [id, minute] of [["still-asks", 1], ["answered", 2]]) {
+    const [{ listing, listMark }] = await store.runs.listings([id]);
+    await store.runs.putListing(id, listMark, { ...listing, item: { ...listing.item, status: "input_required", pending: question(minute) }, status: "input_required", live: false, until: null, flags: 0 });
+  }
+  const runs = async () => (await api("GET", "/agents/mine")).body.runs;
+  const before = await runs();
+  assert.deepEqual([before.asks, before.working, before.top.run_id], [2, 0, "answered"]);
+  // It goes on: its row moves, its listing is behind.
+  await store.claim("answered", "test-runner", { leaseMs: 600_000 });
+  const after = await runs();
+  // Claimed, with nothing written by its runner yet, it reads as queued.
+  assert.deepEqual([after.asks, after.working, after.queued, after.top.run_id, after.top.pending.kind], [1, 0, 1, "still-asks", "question"]);
 });
 
 test("a workspace's read counts its own runs alone", { timeout: 60_000 }, async (t) => {
