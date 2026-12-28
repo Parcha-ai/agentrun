@@ -448,15 +448,17 @@ for (const [what, reads, body, expected] of [
 }
 
 /** Run run-9 of a server, ended, with an answer: a message (`sent`) opens its session again, unless `refuse` is the words
- *  it is refused with. `then`: what the run reads as after its first read. `unread`: the words its reads are refused with. */
-async function endedRun(t, { status = "completed", refuse, later = [], after = [], pending, then, unread } = {}) {
+ *  it is refused with. `then`: what the run reads as after its first read. `unread`: the words its reads are refused with.
+ *  `harness`: what its agent runs on, when the reads say it. */
+async function endedRun(t, { status = "completed", refuse, later = [], after = [], pending, then, unread, harness } = {}) {
   const sent = [];
   const keys = [];
   let reads = 0;
   const server = createServer(async (req, res) => {
     const answer = (code, body) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(body));
     if (req.method === "GET" && req.url === "/v2/runs/run-9" && unread) return answer(500, { error: { code: "internal", message: unread } });
-    if (req.method === "GET" && req.url === "/v2/runs/run-9") return answer(200, { run_id: "run-9", status, ended_at: "2026-12-01T09:00:00.000Z", result: { final_answer: "\u001b[2JThe first answer.\n" }, ...(pending ? { pending } : {}), ...(reads++ ? then : {}), ...(sent.length ? after.shift() : {}) });
+    if (req.method === "GET" && req.url === "/v2/runs/run-9") return answer(200, { run_id: "run-9", status, ended_at: "2026-12-01T09:00:00.000Z", result: { final_answer: "\u001b[2JThe first answer.\n" }, ...(pending ? { pending } : {}), ...(harness ? { agent_id: "helper", revision: "rev-1" } : {}), ...(reads++ ? then : {}), ...(sent.length ? after.shift() : {}) });
+    if (harness && req.url === "/v2/agents/helper") return answer(200, { agent_id: "helper", revision: "rev-1", definition: { harness } });
     if (req.method !== "POST" || req.url !== "/v2/runs/run-9/messages") return res.writeHead(404).end();
     let body = "";
     for await (const chunk of req) body += chunk;
@@ -576,6 +578,29 @@ test("nothing answers a question the run came to ask after it was shown as ended
   const dark = await endedRun(t, { unread: "The store is down." });
   const unread = await opened(env, dark.base, ["--run", "run-9", "--task", "go on"]);
   assert.deepEqual([unread.code, dark.sent, unread.said.endsWith("agentrun claude: --task was not sent: run run-9 was not read: The store is down.\n")], [1, [], true], unread.said);
+});
+
+test("a run on another tool gets no message, typed or --task: the command that opens it is named instead", { timeout: 30_000 }, async (t) => {
+  const { env } = scratch("pane-up-other-tool");
+  const { base, sent } = await endedRun(t, { harness: "codex" });
+  const why = (what, flags = "") => `agentrun claude: ${what} was not sent. This run is on Codex, which \`agentrun claude\` can't open. Use \`agentrun codex --run run-9${flags}\`.\n`;
+  const task = await opened(env, base, ["--run", "run-9", "--task", "go on"]);
+  assert.deepEqual([task.code, task.said], [1, why("--task", ` --base-url ${base}`)]);
+  const typed = await opened(env, base, ["--run", "run-9"], ["go on\r"]);
+  assert.deepEqual([typed.code, typed.said.endsWith(why("your message"))], [1, true], typed.said);
+  assert.deepEqual(sent, []);
+  const own = await endedRun(t, { harness: "claude-agent" });
+  assert.equal((await opened(env, own.base, ["--run", "run-9", "--task", "go on"])).code, 0);
+  assert.equal(own.sent.length, 1);
+});
+
+test("a turn that ends before the terminal is up shows its answer above the next question", { timeout: 30_000 }, async (t) => {
+  const { env } = scratch("pane-up-short-turn");
+  const { base, sent } = await endedRun(t, { after: [{ ended_at: "2026-12-01T09:00:05.000Z", result: { final_answer: "The second answer." } }] });
+  const { code, said } = await opened(env, base, ["--run", "run-9"], ["go on\r", "\x03"]);
+  assert.equal(sent.length, 1);
+  assert.ok(said.indexOf("The second answer.\n\nagentrun claude: run run-9 has ended (completed). Your next message goes on with it:\n") > said.indexOf("go on"), said);
+  assert.equal(code, 1);
 });
 
 test("--task with --run or --continue is the run's next message; one the server refuses fails the command in its words", { timeout: 30_000 }, async (t) => {

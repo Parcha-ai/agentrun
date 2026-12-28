@@ -197,7 +197,8 @@ const OLD_END_MS = 10_000;
  *  that waits for an answer or an approval by then gets nothing, since the person has not seen what it asks. A refusal is
  *  the command's failure. Returns what paneUp asks each later read (`sent`): whether it still shows the end from before; a
  *  run that took the message and then refused it is the command's failure too. Undefined when nothing was sent. */
-async function sendNext({ cli, target, io, say, what, runId, content }) {
+async function sendNext({ cli, target, io, name, what, runId, flags, content }) {
+  const say = `agentrun ${name}`;
   const path = `/runs/${encodeURIComponent(runId)}`;
   const headers = { "idempotency-key": randomUUID() };
   let run;
@@ -208,6 +209,9 @@ async function sendNext({ cli, target, io, say, what, runId, content }) {
     if (run.pending && !endOf(run)) return;
     return call(cli, target, io, "POST", `${path}/messages`, { content }, { headers });
   };
+  // A run on another tool never opens here: said before the message starts a turn on it, not after.
+  const other = await otherTool({ cli, target, io, runId, name, flags });
+  if (other) throw cli.fail(1, `${say}: ${what} was not sent. ${other}`);
   let posted = await post();
   const later = notYet(posted?.refused);
   if (later?.ms) {
@@ -263,7 +267,7 @@ export async function joinRun({ cli, target, io, env, name, values, cap }) {
   }
   if (values.run === undefined) return {};
   if (!values.task?.trim()) delete values.task;
-  const sent = values.task === undefined ? undefined : await sendNext({ cli, target, io, say, what: "--task", runId: values.run, content: values.task });
+  const sent = values.task === undefined ? undefined : await sendNext({ cli, target, io, name, what: "--task", runId: values.run, flags: targetFlags(values), content: values.task });
   return { sent, capLine: await sayCapKept({ cli, target, io, say, runId: values.run, cap }) };
 }
 /** What is said of a run that waits at its cap (its read's pending kind budget), with the raise its server suggests and what
@@ -1377,7 +1381,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
           io.stderr.write(`${answer ? `${answer}\n\n` : ""}agentrun ${name}: run ${runId} has ended (${over}). Your next message goes on with it:\n`);
           const content = await typedHere(io);
           if (content) {
-            sent = await sendNext({ cli, target, io, say: `agentrun ${name}`, what: "your message", runId, content });
+            sent = await sendNext({ cli, target, io, name, what: "your message", runId, flags, content });
             until = Date.now() + READY_MS;
             nextAt = 0;
             last = undefined;
