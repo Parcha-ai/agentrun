@@ -13,8 +13,8 @@ posts the person's turns, while the loop runs elsewhere. A small shim on the per
 mode's session calls from one WebSocket to the run. What the pinned CLI (2.1.355) does in that mode, checked against a
 stand-in session with the CLI's own recorded output:
 
-- It is sent whole messages and no stream events, so a block is drawn once it has ended (with a local loop the CLI draws
-  the lines as they arrive): each frame is redacted whole, and no delta has to be held back across pieces.
+- It draws an answer line by line from the model's own stream events, as with a local loop, and the whole message takes
+  their place once it is there. A server that sends no pieces (see `live` below) has each block drawn once it has ended.
 - It draws a tool call only under a name it knows (`Bash(npm test)`); a call to `mcp__hands__bash` draws nothing. The
   shim renames the run's tools for display only. The journal and the console keep their real names.
 - It draws the person's own prompt as they send it and drops a second copy with the same id. So a client's turn is sent
@@ -39,7 +39,9 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
   client that attaches between turns starts nothing. Nothing else reaches a client before its history.
 - **Live messages.** Each message a drive's CLI emits goes to every client: each turn's user message, whoever sent it
   (the CLI does not echo it, so the harness tells the hub as it sends it), the model's blocks, tool results, and each
-  turn's result with no cost of the CLI's own (the run is billed by its own meter). Never a stream event, never a
+  turn's result with no cost of the CLI's own (the run is billed by its own meter). Of the CLI's stream events only the
+  text of the main thread's answer goes on, in pieces, to the clients that were attached when the answer began; one that
+  joins in its middle is sent it whole. Never a call's input or the model's thinking as it is written, never a
   system message of the CLI's (it names the runner's folders and config; that it summarised the conversation, or
   could not, is said in a notice of the harness's own words), never a sub-agent's message: the sub-agents
   at work are in the list of tasks, beside the background commands. A turn that ends with no
@@ -79,6 +81,8 @@ Hub to client:
   `tool_use_result._meta["agentrun/editHunks"]`, a list of `{oldStart, oldLines, newStart, newLines, lines}`, each line
   starting `" "`, `"-"` or `"+"`. A patch over 4,000 characters has none. The history takes that one key from the
   transcript line's `mcpMeta`, and nothing else of it.
+- `{"live": {"id", "at", "text"}}`: more of the answer the model is writing now: the message's id, its block, and the text
+  that follows what was sent of that block. The whole message comes as a `message` after it. A client may pass it over.
 - `{"ack": A}` or `{"ack": A, "error": {"message", "data"?}}`: the answer to a client's event that carried `ack`.
 
 Client to hub: `{"event": <payload as the TUI posted it>, "ack"?: A, "again"?: true}`, where the payload is a `user`
@@ -93,11 +97,16 @@ as a first one is, and it does not open a run that has ended.
   (`runner/codex-run-front.ts`): the same session token, the person the server named at the attach bound to each client
   with its proof, the same liveness, send bound and hold. A Claude client's frames go through Claude's screen
   (`runner/claude-run-screen.ts`); Codex's screen is unchanged.
-- **Out.** The hub's three frames alone, each built again from its own fields. Every message is redacted whole by the
+- **Out.** The hub's frames alone, each built again from its own fields. Every message is redacted whole by the
   run's redactor, each one apart, before any is put beside another, and a history is checked whole once more: one a
   held value runs across goes as no history, with an error saying so. A message the redactor leaves no longer JSON, or
   one past 4 MiB, goes in its shape with its words withheld; an answer the client waits on goes as an error under its
   request's id. Only the messages a TUI draws: never a system message (it names the runner's folders) or a stream event.
+- **An answer as it is written.** Its text is sent up to a blank, and only as far as what comes next can change nothing of
+  how it is redacted (`runner/live-answer.ts`): the last characters are held back, more of them while the beginning of a
+  held value stands in the text, and all of a private key block until its end is there. What is held back is never sent
+  as a piece: the whole message follows, redacted whole. So of an answer that is stopped or refused the terminal shows
+  what was sent by then and no more. An answer with over 64 KB held back is sent whole at its end.
 - **In.** `{"event", "ack"}`, with `again` when it is `true`, and nothing else. Its event is a `user` turn (with an
   ack) or a `control_request`; any other event is refused under its ack, anything else dropped. At most 256 acks of one
   client wait at once, and an ack still waiting, sent again, is dropped.

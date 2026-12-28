@@ -210,6 +210,8 @@ export function shownAs(message, tools) {
 /** Claude Code's own words for a call that a stop cut. 2.1.355 draws a result as interrupted by these words and the mark
  *  `non_execution_kind` together: one without the other is drawn as an error. */
 const CUT = "[Request interrupted by user for tool use]";
+/** The same for an answer that Esc cut: 2.1.355 draws it as "Interrupted" under what was written. */
+const STOPPED = "[Request interrupted by user]";
 
 /** The startup answers the TUI waits on, each the least that lets it go on. */
 const PROFILE = {
@@ -359,6 +361,33 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     waiting.clear();
     idle();
   };
+  // The answer the model is writing now, in pieces: the TUI draws them as it does a local session's. The whole message
+  // follows and takes their place.
+  let writing; // the message and the block the last piece was of, its text so far, and whether Esc was pressed in it
+  const streamed = (event) => push({ type: "stream_event", event, parent_tool_use_id: null, uuid: randomUUID() });
+  const begun = (id, content) => ({ id, type: "message", role: "assistant", model, content, stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } });
+  const written = () => {
+    if (!writing) return;
+    const { id, at, text, cut } = writing;
+    writing = undefined;
+    streamed({ type: "content_block_stop", index: at });
+    streamed({ type: "message_stop" });
+    if (!cut) return;
+    // Stopped here, so the whole message never comes: what the person has read of it stays, as in a local session.
+    push({ type: "assistant", message: begun(id, [{ type: "text", text }]), parent_tool_use_id: null, uuid: randomUUID() });
+    push({ type: "user", message: { role: "user", content: [{ type: "text", text: STOPPED }] }, parent_tool_use_id: null, uuid: randomUUID() });
+  };
+  const write = ({ id, at, text }) => {
+    if (typeof id !== "string" || !Number.isSafeInteger(at) || typeof text !== "string") return;
+    if (writing?.id !== id || writing.at !== at) {
+      written();
+      streamed({ type: "message_start", message: begun(id, []) });
+      streamed({ type: "content_block_start", index: at, content_block: { type: "text", text: "" } });
+      writing = { id, at, text: "" };
+    }
+    writing.text += text;
+    streamed({ type: "content_block_delta", index: at, delta: { type: "text_delta", text } });
+  };
   // One of the run's messages, once: a uuid already served is dropped (a reconnect's history repeats them).
   const serve = (message) => {
     if (!isObject(message) || typeof message.type !== "string" || message.type === "stream_event") return;
@@ -386,6 +415,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       // The model's next answer: the calls before it are done, those whose result was never sent here too.
       if (shown.message?.id !== answer) waiting.clear();
       answer = shown.message?.id;
+      if (writing && writing.id === answer) writing.cut = false; // it is whole
       for (const block of blocksOf(shown, "tool_use")) waiting.add(block.id);
     }
     if (shown.type === "user") for (const block of blocksOf(shown, "tool_result")) waiting.delete(block.tool_use_id);
@@ -418,6 +448,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         serve(names ? { ...message, user_message_uuid: taken.at(-1), user_message_uuids: taken } : message);
         if (names) taken = [];
       }
+      // Of an answer cut with the line no more pieces come: it is in the history, or comes whole.
+      written();
       if (frame.open === false && last !== "result") idle();
       started = true;
       paused = false;
@@ -425,7 +457,14 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       for (const resolve of live.splice(0)) resolve();
       return settleFirst.resolve();
     }
-    if (isObject(frame.message)) return serve(frame.message);
+    if (isObject(frame.message)) {
+      // Before the result: a stream's event after it would set the spinner going again.
+      if (frame.message.type === "result") written();
+      serve(frame.message);
+      if (writing && frame.message.message?.id === writing.id) written();
+      return;
+    }
+    if (isObject(frame.live)) return write(frame.live);
     if (typeof frame.ack === "string") acks.get(frame.ack)?.(frame);
   };
 
@@ -567,7 +606,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // same uuid.
   const take = async (payload) => {
     if (payload.type === "control_request") {
-      if (payload.request?.subtype === "interrupt") typings += 1;
+      if (payload.request?.subtype === "interrupt") {
+        typings += 1;
+        if (writing) writing.cut = true;
+      }
       if (payload.request?.subtype === "get_session_cost") {
         push({ type: "control_response", response: { subtype: "error", request_id: payload.request_id, error: `agentrun: see the run's cost with \`agentrun runs get ${runId}\`` } });
         return undefined;
@@ -745,7 +787,9 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 100, 1), 1000);
     const cursor = Number(url.searchParams.get("cursor"));
     const desc = url.searchParams.get("sort_order") === "desc";
-    const from = desc ? events.filter((event) => !cursor || event.sequence_num < cursor).reverse() : events.filter((event) => !cursor || event.sequence_num > cursor);
+    // An answer's pieces are for the stream alone: a page has it whole.
+    const kept = events.filter((event) => event.event_type !== "stream_event");
+    const from = desc ? kept.filter((event) => !cursor || event.sequence_num < cursor).reverse() : kept.filter((event) => !cursor || event.sequence_num > cursor);
     const data = from.slice(0, limit);
     const more = from.length > limit;
     return { data, has_more: more, next_cursor: more ? String(data.at(-1).sequence_num) : null, first_id: data[0] ? String(data[0].sequence_num) : null, last_id: data.at(-1) ? String(data.at(-1).sequence_num) : null };
