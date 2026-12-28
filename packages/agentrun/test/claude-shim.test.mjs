@@ -753,6 +753,15 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
     ["key", "Enter"],
     ["wait", "after the cut[\\s\\S]*Bash\\(npm test\\)"],
     ["sleep", 1500],
+    // A turn holds at its call and takes the next message typed: the answer names it.
+    ["type", "one to hold at its call"],
+    ["key", "Enter"],
+    ["wait", "one to hold at its call[\\s\\S]*Bash\\(npm test\\)"],
+    ["type", "typed while it works"],
+    ["key", "Enter"],
+    ["wait", "one to hold at its call[\\s\\S]*All 12 tests pass"],
+    ["sleep", 1500],
+    ["cap", "taken"],
     ["key", "C-c"],
     ["sleep", 300],
     ["key", "C-c"],
@@ -782,8 +791,10 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.match(out.caps.end, /Couldn't send your message.{1,3}agentrun: a new conversation is a new run/);
   assert.match(out.caps.end, /❯ please run the tests/);
   const users = out.got.filter((frame) => frame.event?.type === "user").map((frame) => frame.event.message.content);
-  assert.deepEqual(users, ["hello from the tui", "hello after the pause", "please refuse this one", "another turn", "one to cut short", "after the cut"]);
+  assert.deepEqual(users, ["hello from the tui", "hello after the pause", "please refuse this one", "another turn", "one to cut short", "after the cut", "one to hold at its call", "typed while it works"]);
   assert.doesNotMatch(out.caps.stopped, /Interrupted/, "not before the run reads idle");
+  assert.match(out.caps.taken, /❯ one to hold at its call[\s\S]*❯ typed while it works[\s\S]*All 12 tests pass/, "drawn above the answer that took it, not under it");
+  assert.equal(out.caps.taken.match(/❯ typed while it works/g).length, 1, "once");
   assert.ok(out.got.some((frame) => frame.event?.type === "control_request" && frame.event.request.subtype === "interrupt"), "Esc sent an interrupt");
   assert.deepEqual(out.closed, { left: true }, "two Ctrl-C: the person left");
   // On a Linux desktop the TUI asks `gsettings` whether the person wants less animation, and that program keeps this cache.
