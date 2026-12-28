@@ -26,11 +26,12 @@
 //   say so, held or not), it is refused, never sent.
 import { logLine } from "../print.js";
 import { ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
-import { brokenTries, WRITE_TRIES_MS } from "./archil-disk.js";
+import { WRITE_TRIES_MS } from "./archil-disk.js";
+import { SyncTally, syncTally } from "./sync-tally.js";
 import { within } from "./computer-reconnect.js";
 import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
 import { openStep } from "../open-steps.js";
-import { type StepFields, type StepMarks, stepNow } from "../step-marks.js";
+import { type StepMarks, stepNow } from "../step-marks.js";
 import type { Behind, LandedOptions } from "./attach.js";
 import type { Workspace } from "./workspace.js";
 
@@ -504,7 +505,7 @@ type FolderSyncs = (asked?: SyncAsked, how?: SyncHow) => Promise<Result<void>>;
  *  (computer.sync) with the call that asked it (`why`: its computerd method; `claim`, the claim's own, asked by none), the
  *  entries the computer listed, the entries it put (files and directories), whether its answer is shared by more than
  *  one call (`coalesced`), `failed` where it failed, and how many files it left not saved (`unsaved`) where that is all, and the
- *  tries of its store calls that broke off (`broke`, and `broke_why`, their names), landed on a later try or not. `runId`: each sync is open under it while it runs (open-steps.ts),
+ *  tries of its store calls that broke off and the time its large files' checks took (SyncTally.fields). `runId`: each sync is open under it while it runs (open-steps.ts),
  *  with the bytes it has taken of its budget, for a runner's stall profile. */
 export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): FolderSyncs {
   let before: Promise<unknown> = Promise.resolve();
@@ -515,11 +516,10 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): Fold
         const why = asked?.why ?? "claim";
         const coalesced = (asked?.calls ?? 1) > 1 ? 1 : 0;
         let listed = 0;
-        const broke = new Map<string, number>();
-        const brokeFields = (): StepFields => (broke.size === 0 ? {} : { broke: [...broke.values()].reduce((sum, tries) => sum + tries, 0), broke_why: [...broke.keys()].join(",") });
+        const tally = new SyncTally();
         const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
         try {
-          const once = () => brokenTries.run(broke, () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } }));
+          const once = () => syncTally.run(tally, () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } }));
           // One that failed is made again, once, while its computer is there: what landed is not sent again. After a
           // connection that died under it, its calls wait for the connection first (computer-for-claim.ts lostAware's
           // ownOf), and fail at once where the computer was lost. A folder over a cap, or a file refused until it changes,
@@ -527,10 +527,10 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): Fold
           const folder = held.folder;
           let synced = await once();
           if (!synced.ok && synced.error.code !== "limit" && !synced.error.unsaved && held.folder === folder) synced = await once();
-          mark?.("computer.sync", at, synced.ok ? { why, listed, put: synced.value.put + synced.value.mkdir, coalesced, ...brokeFields() } : { why, listed, coalesced, failed: 1, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved.paths.length } : {}), ...brokeFields() });
+          mark?.("computer.sync", at, synced.ok ? { why, listed, put: synced.value.put + synced.value.mkdir, coalesced, ...tally.fields() } : { why, listed, coalesced, failed: 1, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved.paths.length } : {}), ...tally.fields() });
           return synced;
         } catch (error) {
-          mark?.("computer.sync", at, { why, listed, coalesced, failed: 1, ...brokeFields() });
+          mark?.("computer.sync", at, { why, listed, coalesced, failed: 1, ...tally.fields() });
           throw error;
         } finally {
           open?.close();

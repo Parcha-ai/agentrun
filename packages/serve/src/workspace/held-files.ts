@@ -138,7 +138,7 @@ function wholeAnswer(kind: HeldCutAsk["kind"], reply: unknown): HeldCutAnswer | 
  *  `owner`'s turn. */
 async function askedOff(owner: object, ask: HeldCutAsk, size: number): Promise<HeldCutAnswer> {
   if (size <= APART_BYTES) return poolOf().run(ask, heldCutTime.ms(size));
-  const got = wholeAnswer(ask.kind, await checkApart(owner, { ...ask, id: 1 }, heldCutTime.ms(size), (why, own) => new HeldCutUnserved(`the secret check of a file was not made: ${why}`, own)));
+  const got = wholeAnswer(ask.kind, await checkApart(owner, { ...ask, id: 1 }, size, heldCutTime.ms(size), (why, own) => new HeldCutUnserved(`the secret check of a file was not made: ${why}`, own)));
   if (got === undefined) throw new HeldCutUnserved("the secret check of a file gave no whole answer");
   if ("failed" in got) throw new HeldCutUnserved(`the secret check of a file failed (${got.failed})`);
   return got;

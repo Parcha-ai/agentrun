@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import vm from "node:vm";
-import { COMPUTER_CALL_GLOBAL, chordKeys, createSurface, opsOf, outlineOf, scriptPrelude, SurfaceError, withoutImageData } from "../dist/surface/index.js";
+import { COMPUTER_CALL_GLOBAL, actText, chordKeys, createSurface, opsOf, outlineOf, scriptPrelude, SurfaceError, withoutImageData } from "../dist/surface/index.js";
 import { fakeUiConnection } from "../dist/fake-ui-driver.js";
 import { fakeComputer, PNG } from "./fake-surface-driver.mjs";
 
@@ -57,6 +57,11 @@ test("act: each step's route and readback, the expect, and the new state", async
 	assert.equal(answer.text, ["1. set: semantic, verified", "2. press: semantic, verified", "expect: met", "changed · state s2"].join("\n"));
 });
 
+test("act reports an unverified scroll even if another step changed the window", () => {
+	const steps = [{ route: "semantic", verified: false }, { route: "semantic", verified: true }];
+	assert.equal(actText(["scroll", "press"], { steps, changed: true }), "1. scroll: semantic, no change seen\n2. press: semantic, verified\nchanged");
+});
+
 test("act at a point takes the app's last observed state, and a refused step says why and stops the rest", async () => {
 	const { surface, calls } = surfaceOf();
 	await surface.call("observe", { app: "com.apple.Notes" });
@@ -78,7 +83,7 @@ test("act after an observation names each step's element as the outline does, so
 	const { surface } = surfaceOf();
 	await surface.call("observe", { app: "com.apple.Notes" });
 	const answer = await surface.call("act", { app: "com.apple.Notes", steps: [{ set: "@e2", value: "Groceries" }, { press: "@e3" }, { key: "enter" }] });
-	assert.equal(answer.text, ['1. set @e2 textbox "Title": semantic, verified', '2. press @e3 button "Save": semantic, verified', "3. key: background", "changed · state s2"].join("\n"));
+	assert.equal(answer.text, ['1. set @e2 textbox "Title": semantic, verified', '2. press @e3 button "Save": semantic, verified', "3. key: background, no change seen", "changed · state s2"].join("\n"));
 });
 
 test("an element with no name of its own is named by its first named element inside it (an Android row), a secure one says so", async () => {
@@ -105,7 +110,7 @@ test("an element with no name of its own is named by its first named element ins
 	const surface = createSurface(fake.client, fake.hello);
 	await surface.call("observe", {});
 	const answer = await surface.call("act", { steps: [{ press: "@e2" }, { type: "1234", into: "@e4" }, { type: "5" }, { press: "@e9" }] });
-	assert.deepEqual(answer.text.split("\n").slice(0, 3), ['1. press @e2 generic "Display": background', '2. type into @e4 textbox "PIN" [secure]: background', "3. type: background"], "a type with no element names none");
+	assert.deepEqual(answer.text.split("\n").slice(0, 3), ['1. press @e2 generic "Display": background, no change seen', '2. type into @e4 textbox "PIN" [secure]: background, no change seen', "3. type: background, no change seen"], "a type with no element names none");
 	assert.match(answer.text.split("\n")[3], /^4\. press: refused \(stale\)/, "a ref never observed is named by its step alone");
 });
 
@@ -135,10 +140,10 @@ test("a type with no element names no field, whatever the last observation had f
 	const surface = createSurface(fake.client, fake.hello);
 	const first = (answer) => answer.text.split("\n").slice(0, 2);
 	await surface.call("observe", {});
-	assert.deepEqual(first(await surface.call("act", { steps: [{ type: "dark" }] })), ["1. type: background", "changed · state s2"], "the observed focus was an ordinary field: still none named");
-	assert.deepEqual(first(await surface.call("act", { app: "com.example.bank", steps: [{ type: "hunter2" }] })), ["1. type: background", "changed · state s2"], "another app's focus is none of this observation's");
-	assert.deepEqual(first(await surface.call("act", { steps: [{ press: "@e4" }, { type: "hunter2" }] })), ['1. press @e4 button "Show sign-in": background', "2. type: background"]);
-	assert.deepEqual(first(await surface.call("act", { steps: [{ type: "hunter2", into: "@e3" }, { type: "dark", into: "@e2" }] })), ['1. type into @e3 textbox "Password" [secure]: background', '2. type into @e2 textbox "Search": background'], "a type that names its field names it, secure by the field's own flag");
+	assert.deepEqual(first(await surface.call("act", { steps: [{ type: "dark" }] })), ["1. type: background, no change seen", "changed · state s2"], "the observed focus was an ordinary field: still none named");
+	assert.deepEqual(first(await surface.call("act", { app: "com.example.bank", steps: [{ type: "hunter2" }] })), ["1. type: background, no change seen", "changed · state s2"], "another app's focus is none of this observation's");
+	assert.deepEqual(first(await surface.call("act", { steps: [{ press: "@e4" }, { type: "hunter2" }] })), ['1. press @e4 button "Show sign-in": background, no change seen', "2. type: background, no change seen"]);
+	assert.deepEqual(first(await surface.call("act", { steps: [{ type: "hunter2", into: "@e3" }, { type: "dark", into: "@e2" }] })), ['1. type into @e3 textbox "Password" [secure]: background, no change seen', '2. type into @e2 textbox "Search": background, no change seen'], "a type that names its field names it, secure by the field's own flag");
 });
 
 test("an empty act with an expect is a wait, and gone waits for the opposite", async () => {

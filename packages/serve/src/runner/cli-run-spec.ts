@@ -96,8 +96,8 @@ import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { hostModelLogin, type HostModelLogin, hostPlanOf } from "./host-model-login.js";
-import { CODEX_UNHELD, loginEgressOf, missetEgress } from "./login-egress.js";
-import { endedOnLoginEgress, endedOnModelLogin, LOGIN_CLI_WORDS, withHostModelLogin } from "../model-access.js";
+import { loginEgressOf, missetEgress } from "./login-egress.js";
+import { endedOnLoginEgress, endedOnModelLogin, withHostModelLogin } from "../model-access.js";
 import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
@@ -597,7 +597,6 @@ function hostLoginOf(deps: Pick<CliSpecDeps, "sealKey" | "env" | "testModelLogin
   // Read again here, where the CLI starts: a value the claim's check never saw starts none.
   const egress = loginEgressOf(deps.env ?? {}, access.egress);
   if (egress.mode === "misset") throw new ClaimRefused(`This run is on a model login its host supplies, and ${missetEgress(egress.value)}.`, { failure: "refused" });
-  if (egress.mode === "required" && access.provider === "chatgpt") throw new ClaimRefused(`This run is on a model login its host supplies, and it runs ${LOGIN_CLI_WORDS.chatgpt}: ${CODEX_UNHELD}.`, { failure: "refused" });
   const login = hostModelLogin({ ask: (ask) => seam.modelLogin(ask), claim, access, hold });
   return { ...login, ...(egress.mode === "required" ? { egress: { jail: egress.jail } } : {}), ...(deps.testModelLoginBaseUrl ? { testBaseUrl: deps.testModelLoginBaseUrl } : {}) };
 }

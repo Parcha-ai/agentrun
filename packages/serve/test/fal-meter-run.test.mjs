@@ -83,7 +83,7 @@ test("a fal job whose output states more than its input asked is booked at what 
   const costs = rows.filter((row) => row.kind === "phase" && /^Tool cost:/.test(row.summary ?? ""));
   assert.deepEqual(costs.map((row) => row.usage?.usd), [1], "booked at the 2 megapixels its output states, never the 1 it was held at");
   assert.equal(view.cost.tools_usd, 1);
-  assert.deepEqual([view.status, view.error?.code, view.error?.message], ["failed", "spend_cap_reached", "The run cost $1, $0.01 over its cap of $1."], "ended in the cap's words");
+  assert.deepEqual([view.status, view.error?.code, view.error?.message], ["failed", "spend_cap_reached", "The run cost $1, less than $0.01 over its cap of $1."], "ended in the cap's words");
 });
 
 test("in a run's own process, a fal job its runner sends and settles past the run's cap stops the run at once too", { timeout: 120_000 }, async (t) => {
@@ -91,7 +91,7 @@ test("in a run's own process, a fal job its runner sends and settles past the ru
   assert.equal(called("run_model"), 1, "the job was sent once");
   assert.equal(called("get_model_schema"), 0, "nothing ran after the job that passed the cap");
   assert.equal(view.cost.tools_usd, 1);
-  assert.deepEqual([view.status, view.error?.code, view.error?.message], ["failed", "spend_cap_reached", "The run cost $1, $0.01 over its cap of $1."], "ended in the cap's words");
+  assert.deepEqual([view.status, view.error?.code, view.error?.message], ["failed", "spend_cap_reached", "The run cost $1, less than $0.01 over its cap of $1."], "ended in the cap's words");
 });
 
 test("a fal job booked above its hold that leaves the run within its cap stops nothing", { timeout: 120_000 }, async (t) => {

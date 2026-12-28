@@ -30,6 +30,7 @@ import { CODEX_BINARY_SHA256, CODEX_VERSION, CodexHostJailNotInstalled } from ".
 import { APP_SERVER_RESTARTS, codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
 import type { SessionPayer } from "./payer.js";
 import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM, type ThreadRecord } from "./rollout.js";
+import type { CodexEgress } from "./host/egress.js";
 import { type ConfineChild, localMachine, type MachineSeed, sessionDir } from "./host/machine.js";
 import type { HeldStateSeed } from "./state-seed.js";
 import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
@@ -87,6 +88,10 @@ export interface CodexProvider {
    *  request then leaves out the reasoning made under another payer, which the provider would not open (payer.ts). Absent:
    *  one payer for the session's life, and nothing is left out. */
   payer?: string;
+  /** Hold Codex's network, and that of all it starts, to the session's own model proxy: it runs in this jail
+   *  (agentrun-jail), or the turn ends in words that begin `model_login_egress`. Linux 6.7 or newer. Absent: this
+   *  process's own network. */
+  egress?: CodexEgress;
   /** Headers sent with every model request, a side call's included (a gateway's spend-logs metadata:
    *  `{ "x-litellm-spend-logs-metadata": "{\"agentrun_run_id\":...}" }`). Codex can neither set nor override them, and
    *  they never reach its process. Send a gateway's only to it. */
@@ -260,8 +265,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
     }
   }
   // The binary is checked once, here, against the pins: a mismatch or a missing binary is the host's to report, before
-  // any run starts (CodexPinMismatch, CodexNotInstalled). A test's stand-in runs no Codex.
-  const checked = options.standIn ? undefined : verifyCodex(binary).path;
+  // any run starts (CodexPinMismatch, CodexNotInstalled). A test's stand-in runs no Codex. Where Codex's network is held,
+  // the check doesn't start it: it starts in its jail alone.
+  const checked = options.standIn ? undefined : verifyCodex(binary, undefined, { start: !options.provider?.egress }).path;
   // The seed is for the binary checked above: its pinned version and sha256 (a stand-in has none).
   const pinnedSha = CODEX_BINARY_SHA256[codexTarget()?.target ?? ""];
   // A seed is shared by every run after this one: only a process of another uid than its owner's may be given it, as it
@@ -433,6 +439,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             // The host's workspace, when it names one: Codex works where the host's file tools write (io.cwd).
             ...(io.cwd ? { cwd: io.cwd } : {}),
             ...(options.confine ? { confine: options.confine } : {}),
+            ...(options.provider.egress ? { egress: options.provider.egress } : {}),
             ...(seed ? { seed } : {}),
             ...(stateSeed ? { stateSeed } : heldSeed ? { stateSeed: heldSeed } : {}),
             // The built-ins are off: Codex's own apply_patch, with no environment to run in, is offered to no model

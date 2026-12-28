@@ -54,6 +54,23 @@ test("a binary whose sha256 is not the pinned build's is refused, typed, with th
   assert.equal(result.path, other.path);
 });
 
+test('a check told not to start Codex rests on the pinned sha256: another binary is refused, and one with none pinned', async () => {
+  const mark = join(ROOT, 'started');
+  const path = join(ROOT, 'marks');
+  writeFileSync(path, `#!/bin/sh\necho run >> '${mark}'\necho "codex-cli 0.180.0"\n`, { mode: 0o755 });
+  const sha256 = createHash('sha256').update(readFileSync(path)).digest('hex');
+  const pins = { version: '0.180.0', hostSha256: null, sha256 };
+  const unstarted = { start: false };
+  assert.deepEqual(verifyCodexBinary({ path }, pins, unstarted), { path });
+  // Another key, so not the pass just kept.
+  assert.deepEqual(await verifyCodexBinaryAsync({ path }, { ...pins, packageVersion: 'other-key' }, unstarted), { path });
+  assert.ok(mismatch('binary_sha256', 'f'.repeat(64), sha256)(verifyCodexBinary({ path }, { ...pins, sha256: 'f'.repeat(64) }, unstarted)));
+  assert.ok(mismatch('binary_sha256', 'a pinned sha256', 'unpinned on this platform')(verifyCodexBinary({ path }, { ...pins, sha256: undefined }, unstarted)));
+  assert.equal(existsSync(mark), false, 'it never started');
+  assert.deepEqual(verifyCodexBinary({ path }, { ...pins, packageVersion: 'started' }), { path });
+  assert.equal(existsSync(mark), true, 'positive control: the check that may start it does');
+});
+
 /** A `mib` MiB executable that says `out` when asked its version: its script, then zeros the shell never reaches (a
  *  sparse file), with its sha256, hashed here a chunk at a time. */
 function large(name, out, mib) {
