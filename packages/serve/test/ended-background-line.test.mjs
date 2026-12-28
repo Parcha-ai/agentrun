@@ -239,7 +239,7 @@ test("cli (codex): 1 background command left running at end shows one phase line
   t.after(() => gw.close());
   const seeded = [{ id: "p-cli-1", argv: ["sh", "-c", "echo SECRET_CLI_BG && sleep 60", "agentrun-background", "1"], running: true, exitCode: null, signal: null, startedAt: 1 }];
   const run = await opened(t, { harness: "codex", instructions: "Comment, then write.", tools: ["read", "write"] }, CODEX, { seeded });
-  const env = { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL: "gpt-6.1-sol", AGENT_MODEL_API_KEY: "not-a-secret-gateway", AGENT_MODEL_PRICE: "1,2,0.5", AGENTRUN_HARNESS_TABLE: fauxTable(FAUX_HARNESS), NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1" };
+  const env = { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL: "gpt-6.1-sol", AGENT_MODEL_API_KEY: "not-a-secret", AGENT_MODEL_PRICE: "1,2,0.5", AGENTRUN_HARNESS_TABLE: fauxTable(FAUX_HARNESS), NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1" };
   const deps = { env, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: claimComputer, computerDeps: run.computerDeps };
   run.runners.push(startRunner({
     store: run.store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000, onEvent: run.onEvent,
@@ -336,7 +336,6 @@ test("claim lost while ending writes no line from the lost claim and no second l
 
 test("run saving a project in its own process (settleProject then end) records one ended-background line", { timeout: 60_000 }, async (t) => {
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "ended-bg-project-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
   const processes = [{ id: "p1", argv: ["sh", "-c", "echo SECRET_PROJ_CMD && sleep 60", "agentrun-background", "7"], running: true, exitCode: null, signal: null, startedAt: 1 }];
   const computer = fakeComputer(root);
   computer.overrides["process.list"] = () => ({ processes, truncated: false, next: 0 });
