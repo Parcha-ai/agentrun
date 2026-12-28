@@ -276,3 +276,6 @@ for (const [name, fixture] of SHAPES) {
     assert.match(refusal(runProcess(fx, look)) ?? "", /not the ones its runner looked at \((ctime|mtime|size)/);
   });
 }
+
+// The image's OpenCode started by a run's own user with no network (opencode-bake.test.mjs), where this file runs as root.
+if (!skip) await import("./opencode-bake.test.mjs");

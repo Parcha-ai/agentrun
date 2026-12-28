@@ -3,7 +3,7 @@
 //     own install at the pin (AGENTRUN_BAKED_HARNESSES) when there is one, and fails, saying so, when there is none;
 //   - the image's install is used only when nobody else can write to it;
 //   - on any other server the first use is `npm ci` from the lock serve ships, every package held to its sha512;
-//   - OpenCode is off on an API-only server;
+//   - OpenCode is off on an API-only server that does not name it (opencode-bake.test.mjs: one that does);
 //   - no ACP recipe serve ships names a package runner, and no source of a runner-side package spawns one.
 // npm here is a script of the test's (npm_execpath), which writes what it was asked into a file and installs nothing.
 import assert from "node:assert/strict";
@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 const install = await import("../dist/harness-install.js");
-const { npmInstall, HarnessNotInstalled, HARNESS_INSTALLS } = install;
+const { npmInstall, HarnessNotInstalled, HARNESS_INSTALLS, IMAGE_INSTALLS } = install;
 const adapters = await import("../dist/adapters.js");
 
 const REPO = fileURLToPath(new URL("../../../", import.meta.url));
@@ -646,10 +646,11 @@ test("on a server that is not API-only, with no image install, the first use is 
   assert.ok(!args.some((arg) => arg.includes(PACKAGE)), `npm was handed a package spec: ${JSON.stringify(args)}`);
 });
 
-test("every lock a first use installs by pins its package at the adapter's version and every package of the tree by sha512", async () => {
-  const pins = { "claude-agent": adapters.claudePins, codex: adapters.codexPins };
-  assert.deepEqual(Object.keys(HARNESS_INSTALLS).sort(), Object.keys(pins).sort(), "a harness that installs on first use has no pin here");
-  for (const [id, entry] of Object.entries(HARNESS_INSTALLS)) {
+test("every lock a first use, or an image's build, installs by pins its package at the adapter's version and every package of the tree by sha512", async () => {
+  const pins = { "claude-agent": adapters.claudePins, codex: adapters.codexPins, opencode: adapters.openCodeInstallPins };
+  const entries = { ...HARNESS_INSTALLS, ...IMAGE_INSTALLS };
+  assert.deepEqual(Object.keys(entries).sort(), Object.keys(pins).sort(), "a harness npm lays has no pin here");
+  for (const [id, entry] of Object.entries(entries)) {
     const { version } = await pins[id]();
     assert.match(version, /^\d+\.\d+\.\d+(?:-[\w.]+)?$/, `${entry.package} is pinned to ${version}, not one version`);
     const lock = JSON.parse(readFileSync(entry.lock, "utf8"));
@@ -663,7 +664,7 @@ test("every lock a first use installs by pins its package at the adapter's versi
   }
 });
 
-test("OpenCode is off on an API-only server: its adapter is never loaded, so it never starts", async () => {
+test("OpenCode is off on an API-only server that does not name it: its adapter is never loaded, so it never starts", async () => {
   let loaded = false;
   const load = async () => {
     loaded = true;
