@@ -4,7 +4,10 @@
 // (run-adapters-claude-agent/src/host/egress.ts), or it does not start: a runner whose jail can't hold a network refuses
 // each such run at its claim, and says so where the server reads it (presence.ts), whose features.model_login is then
 // false. A value that is neither refuses too. No run is ever put on the forwarder alone, which a CLI could go around.
-import type { ModelAccess } from "../model-access.js";
+//
+// A ChatGPT login's run has no such jail yet: its token never leaves the run's own process, but Codex's app-server can open
+// any connection the runner can. Where the setting asks for a held network, such a run is refused, never run unheld.
+import type { HostLoginProvider, ModelAccess } from "../model-access.js";
 import { PANE_JAIL, paneNetwork } from "./pane-jail.js";
 
 export const LOGIN_EGRESS_ENV = "AGENTRUN_LOGIN_EGRESS";
@@ -26,15 +29,19 @@ export const heldAccess = (access: ModelAccess, env: NodeJS.ProcessEnv): ModelAc
 
 export const missetEgress = (value: string): string => `${LOGIN_EGRESS_ENV} is ${JSON.stringify(value.slice(0, 80))}, which is neither off nor required`;
 
+/** Why a run on a ChatGPT login is refused wherever its network must be held. */
+export const CODEX_UNHELD = "no runner can hold the network of a run's Codex yet";
+
 /** The jails that held a network once in this process: the kernel and the binary that made it so stay. */
 const held = new Set<string>();
 
-/** Why this runner can't hold a login's CLI to its provider as the setting or the run asks, or undefined where it can, or
- *  where neither does. Asked of the jail itself, on a program that opens no connection. */
-export async function loginEgressProblem(env: NodeJS.ProcessEnv, asked?: "required"): Promise<string | undefined> {
+/** Why this runner can't hold the CLI of `provider`'s login to its provider as the setting or the run asks, or undefined
+ *  where it can, or where neither does. Asked of the jail itself, on a program that opens no connection. */
+export async function loginEgressProblem(env: NodeJS.ProcessEnv, asked?: "required", provider: HostLoginProvider = "claude"): Promise<string | undefined> {
   const setting = loginEgressOf(env, asked);
   if (setting.mode === "off") return undefined;
   if (setting.mode === "misset") return missetEgress(setting.value);
+  if (provider === "chatgpt") return CODEX_UNHELD;
   if (held.has(setting.jail)) return undefined;
   const network = await paneNetwork(setting.jail, { program: "/bin/sh", args: ["-c", "exit 0"], cwd: "/", read: [] })
     .catch((error: unknown) => ({ held: false as const, why: error instanceof Error ? error.message : String(error) }));

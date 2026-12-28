@@ -12,6 +12,9 @@
 //   conn-again     a connection signed in again: MARKER_A at generation 5 and MARKER_B at any later one, each even after a
 //                  refusal; once it was asked for a later generation, {"error": "generation_stale"} for an earlier
 //   conn-cut       MARKER_A; after a refusal of it, the connection closed with no answer
+//   conn-short     MARKER_A, which the worker holds for SHORT_MS alone (its expiry is that far past the worker's margin),
+//                  then MARKER_B
+//   conn-ends      as conn-short, then {"error": "connection_revoked"}
 //   conn-revoked   {"error": "connection_revoked"}
 //   conn-lost      MARKER_A for the first claim that asks, after a refusal of it too; "connection_revoked" for each later one
 //   conn-old       422 {"code": "unknown_kind"}, as a host from before the kind answers
@@ -55,6 +58,11 @@ function seal(token, binding) {
 }
 
 const fingerprint = (token) => `sha256:${createHash("sha256").update(token, "utf8").digest("hex")}`;
+/** The worker asks again once a token has a minute left (HOST_LOGIN_MARGIN_MS). */
+const SHORT_MS = 3_000;
+const short = () => new Date(Date.now() + 60_000 + SHORT_MS).toISOString();
+/** The runs that have had their first token. */
+const answered = new Set();
 const later = () => new Date(Date.now() + 3_600_000).toISOString();
 
 /** The epoch of the first claim conn-lost was asked by. */
@@ -92,6 +100,13 @@ const server = createServer((req, res) => {
         if (!ask.refused_fingerprint) return answerWith(MARKER_A);
         say({ ask, headers: { "user-agent": req.headers["user-agent"], "webhook-id": req.headers["webhook-id"] }, verified: ok, answered: "cut" });
         return void req.socket.destroy();
+      case "conn-short":
+      case "conn-ends":
+        if (!answered.has(ask.run_id)) {
+          answered.add(ask.run_id);
+          return answerWith(MARKER_A, {}, short());
+        }
+        return ask.connection_id === "conn-short" ? answerWith(MARKER_B) : send(200, { error: "connection_revoked" }, "error");
       case "conn-lost":
         first ??= ask.epoch;
         return ask.epoch === first ? answerWith(MARKER_A) : send(200, { error: "connection_revoked" }, "revoked");

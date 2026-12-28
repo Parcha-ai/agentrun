@@ -14,9 +14,11 @@ REDACTED = "[redacted]"
 
 _FIXED = {"upper-digit": "[A-Z0-9]", "part": "[A-Za-z0-9_-]"}
 _RUN = {"alnum": "[A-Za-z0-9]", "word": "[A-Za-z0-9_]", "part": "[A-Za-z0-9_-]", "alnum-dash": "[A-Za-z0-9-]"}
-# A secret starts where no letter or digit precedes it, or right after an escaped newline, tab or return, as a
-# tool argument serialized with json.dumps holds it ("\\nhf_..."), the boundary session_labels also takes.
-_NOT_ALNUM_BEFORE = r"(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))"
+# A secret starts where no letter or digit precedes it, or right after a JSON escape, as a tool argument serialized with
+# json.dumps holds it ("\\nhf_...", "\\u2028hf_...").
+_AFTER_ESCAPE = r"(?<=\\[bfnrt])|(?<=\\u[0-9A-Fa-f]{4})"
+_NOT_ALNUM_BEFORE = rf"(?:(?<![A-Za-z0-9])|{_AFTER_ESCAPE})"
+_NOT_WORD_BEFORE = rf"(?:(?<![A-Za-z0-9_])|{_AFTER_ESCAPE})"
 _CREDENTIAL_NAMES = (
     "api[_-]?key|access[_-]?token|auth[_-]?token|id[_-]?token|refresh[_-]?token|client[_-]?secret|"
     "x-amz-signature|x-amz-security-token|x-goog-signature|token|secret|password|passwd|signature|sig"
@@ -43,7 +45,7 @@ _NAMED = {
     "agentrun-api-key": r"ar_key_[A-Za-z0-9_-]{43,}",
     "jwt": r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
     "webhook-secret": r"whsec_[A-Za-z0-9+/]{24,}={0,2}",
-    "bearer-token": r"(?<![A-Za-z0-9_])bearer\s+[^\s\"',;}]+",
+    "bearer-token": _NOT_WORD_BEFORE + r"bearer\s+(?:[^\s\\\"',;}]|\\+(?:/|u00(?:2[bf]|3d)))+",
 }
 
 

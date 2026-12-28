@@ -1627,6 +1627,20 @@ test("a request the run's cap refused is shown to a Codex terminal as a pause wi
   assert.deepEqual(codexCapWords({ id: 1, result: { thread: { turns: [{ items: [read], error: { message: words } }] } } }).result.thread.turns, [{ items: [read], error: { message: "Paused at the run's cap." } }]);
 });
 
+test("a request refused because the run parked is shown to a Codex terminal as a pause that names no reason, in an error and in a resumed thread's turns", async () => {
+  const { codexCapWords } = await import("../dist/runner/cap-terminal.js");
+  const words = "refused before it was sent: the run parked before the request could be sent";
+  const said = "The run paused before this request was sent.";
+  const live = { method: "error", params: { error: { message: words, codexErrorInfo: null, additionalDetails: words }, willRetry: false } };
+  assert.deepEqual(codexCapWords(live).params.error, { message: said, codexErrorInfo: null, additionalDetails: null });
+  const resumed = { id: 1, result: { thread: { turns: [{ id: "t", error: { message: words } }, { id: "u", error: { message: "something else" } }] } } };
+  assert.deepEqual(codexCapWords(resumed).result.thread.turns.map((turn) => turn.error.message), [said, "something else"]);
+  // A tool's own error holding the same words stays.
+  const read = { type: "mcpToolCall", error: { message: words }, result: { structuredContent: { error: { message: words } } } };
+  assert.deepEqual(codexCapWords({ method: "item/completed", params: { item: read } }).params.item, read);
+  assert.deepEqual(codexCapWords({ id: 1, result: { thread: { turns: [{ items: [read], error: { message: words } }] } } }).result.thread.turns, [{ items: [read], error: { message: said } }]);
+});
+
 // A held run with nothing to do pauses (idle-pause.ts): its claim is released, so it holds no slot, and a message wakes
 // it. IDLE: the bound these rows shorten it to.
 const IDLE = 3_000;

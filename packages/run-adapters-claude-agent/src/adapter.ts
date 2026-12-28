@@ -777,7 +777,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       let opening: Promise<void> | undefined;
       /** The stopped turn's calls with no answer, its sub-agents' too, answered as stopped in the CLI's transcript. */
       const answerStopped = async (transcript: JournalSessionStore) => {
-        for (const child of [undefined, ...childIds(new NativeJournal(drive))]) await answerStoppedCalls(drive, transcript, child);
+        for (const child of [undefined, ...childIds(new NativeJournal(drive))]) {
+          const lines = await answerStoppedCalls(drive, transcript, child);
+          if (child === undefined && lines.length > 0) hub?.callsStopped(lines);
+        }
       };
       const ready = async () => {
         if (session.phase === "closed") throw new Error("agentrun-harness-claude: the session is closed");

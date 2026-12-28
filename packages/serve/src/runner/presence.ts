@@ -14,13 +14,13 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { ApiError, invalid } from "../errors.js";
 import { POLICY_VERSION } from "../timeline/sandbox.js";
-import { isolationIssue, MODEL_ACCESS_CODES } from "../model-access.js";
+import { HOST_LOGIN_PROVIDERS, type HostLoginProvider, isolationIssue, LOGIN_CLI_WORDS, MODEL_ACCESS_CODES } from "../model-access.js";
 import { needsOwnUser, ownUserRefusal } from "../harness-own-user.js";
 import { HARNESS_NOT_ALLOWED } from "../harness-allow.js";
 import { IMAGE_ENV } from "../place-offers.js";
 import { RUNNER_DRAIN_PREFIX, RUNNER_STALE_MS, type RunnerRow, type Runners, type Settings } from "../store/store.js";
 import { serveFile } from "../serve-file.js";
-import { LOGIN_EGRESS_ENV, loginEgressOf, loginEgressProblem, missetEgress } from "./login-egress.js";
+import { CODEX_UNHELD, LOGIN_EGRESS_ENV, loginEgressOf, loginEgressProblem, missetEgress } from "./login-egress.js";
 
 /** How often a runner says again that it is there. */
 export const PRESENCE_RENEW_MS = 10_000;
@@ -542,10 +542,41 @@ export function knowsModelLogin(version: string | null, server: string = RUNNER_
   return knowsSince(MODEL_LOGIN_FLOOR, version, server);
 }
 
-/** Refuses a start with `model_access` while a runner that does not know it (knowsModelLogin) is there: such a runner
- *  could claim the run and run it on a key. 503 `unavailable`, retryable: nothing is written. */
-export async function refuseModelLoginWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+/** The first release whose runners run a run on a ChatGPT login its host supplies (`model_access` provider `chatgpt`). A
+ *  runner that knows the field and not the provider can't read the launch, and refuses every such claim; one that knows
+ *  neither would run it on a key. Nor does either leave out the reasoning sealed for the login once the run is on a key, so
+ *  the floor holds for the run's whole life. By EXPECT_MODE_FLOOR's rule: past the newest release tag when this was written
+ *  (v0.1.0-beta.1513), with room for the releases cut before it lands: a release at or past it without this change moves the
+ *  floor past that release. Once it has shipped, the floor moves down to the first release tag that carries it. */
+export const CHATGPT_LOGIN_FLOOR = "0.1.0-beta.1800";
+
+/** Whether a runner whose row says `version` runs a run on its host's ChatGPT login (CHATGPT_LOGIN_FLOOR), by knowsLearn's
+ *  rule. */
+export function knowsChatGPTLogin(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(CHATGPT_LOGIN_FLOOR, version, server);
+}
+
+/** The providers of `model_access` every runner seen within RUNNER_STALE_MS runs, or all of them with none there:
+ *  features.model_login_providers, where the server takes `model_access` at all. */
+export async function modelLoginProvidersKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<HostLoginProvider[]> {
+  const live = await runners.live(RUNNER_STALE_MS);
+  return HOST_LOGIN_PROVIDERS.filter((provider) => live.every((row) => (provider === "chatgpt" ? knowsChatGPTLogin : knowsModelLogin)(row.version, build)));
+}
+
+/** Refuses a start with `model_access` while a runner that does not know it (knowsModelLogin; a `chatgpt` login's,
+ *  knowsChatGPTLogin) is there: such a runner could claim the run and run it on a key, or fail it. 503 `unavailable`,
+ *  retryable: nothing is written. */
+export async function refuseModelLoginWhileEarlierRunner(runners: Pick<Runners, "live">, provider: HostLoginProvider = "claude", build: string = RUNNER_VERSION): Promise<void> {
+  if (provider === "chatgpt") return refuseWhileEarlierRunner(runners, build, knowsChatGPTLogin, "model_access on a ChatGPT login", CHATGPT_LOGIN_FLOOR, "it could claim this run and can't run it on its host's ChatGPT login");
   await refuseWhileEarlierRunner(runners, build, knowsModelLogin, "model_access", MODEL_LOGIN_FLOOR, "it could claim this run and run it on a model key, never on its host's login");
+}
+
+/** Refuses what brings a run already started back to a claim (a message, a raise of its cap, an approval's answer, an
+ *  attach that wakes it), its launch on `login`'s provider, while a runner that can't read that launch is there: such a
+ *  runner could claim the turn and fail it. A ChatGPT login's alone: every runner a Claude login's run started among reads
+ *  its launch. 503 `unavailable`, retryable: called before anything is written. A stop or cancel never waits on it. */
+export async function refuseLoginTurnWhileEarlierRunner(runners: Pick<Runners, "live">, login: HostLoginProvider | undefined, build: string = RUNNER_VERSION): Promise<void> {
+  if (login === "chatgpt") await refuseModelLoginWhileEarlierRunner(runners, login, build);
 }
 
 /** Refuses a run's move from its host's login to a model key (model-access-move.ts) while such a runner is there: what the
@@ -590,14 +621,20 @@ export async function refuseModelLoginWhileShared(runners: Pick<Runners, "live">
 /** Why a run on its host's model login would not have its CLI's network held here as it is set to be (login-egress.ts), or
  *  undefined: a runner that claims says it can't hold it, or this server is set to `required` and a runner has not said
  *  that it does, one of a build before the setting among them, which would run the CLI on its open network. Half of
- *  features.model_login. */
-export async function loginEgressUnkept(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+ *  features.model_login. A `chatgpt` login's (CODEX_UNHELD): wherever this server or a runner that claims has the setting,
+ *  which features.model_login_providers then leaves out. */
+export async function loginEgressUnkept(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, env: NodeJS.ProcessEnv, provider: HostLoginProvider = "claude"): Promise<string | undefined> {
   const asked = loginEgressOf(env);
   if (asked.mode === "misset") return missetEgress(asked.value);
+  if (provider === "chatgpt" && asked.mode === "required") return CODEX_UNHELD;
   const live = (await runners.live(RUNNER_STALE_MS)).filter((row) => row.refused === null);
   if (live.length === 0) return undefined;
   const marks = new Map((await settings.all({ prefix: EGRESS_PREFIX })).map((row) => [row.key, row.value]));
   const named = (rows: typeof live) => rows.map((row) => row.runner).join(", ");
+  if (provider === "chatgpt") {
+    const holding = live.filter((row) => marks.has(EGRESS_PREFIX + row.incarnation));
+    return holding.length > 0 ? `a runner here is set to hold it (${named(holding)}), and ${CODEX_UNHELD}` : undefined;
+  }
   const cannot = live.filter((row) => marks.get(EGRESS_PREFIX + row.incarnation) === EGRESS_CANNOT);
   if (cannot.length > 0) return `a runner's jail can't hold its network (${named(cannot)}; its log says why)`;
   const silent = asked.mode === "required" ? live.filter((row) => marks.get(EGRESS_PREFIX + row.incarnation) !== EGRESS_HELD) : [];
@@ -607,9 +644,9 @@ export async function loginEgressUnkept(runners: Pick<Runners, "live">, settings
 
 /** Refuses a start with `model_access` while its CLI's network would not be held as set (loginEgressUnkept). 503
  *  `unavailable`, retryable: nothing is written. */
-export async function refuseLoginEgressUnkept(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, env: NodeJS.ProcessEnv): Promise<void> {
-  const why = await loginEgressUnkept(runners, settings, env);
-  if (why !== undefined) throw new ApiError("unavailable", `A run on a model login its host supplies runs its Claude CLI only where its network is held to Anthropic alone, and ${why}.`, { retry_after_ms: PRESENCE_RENEW_MS, details: { reason: MODEL_ACCESS_CODES.egress, field: "model_access" } });
+export async function refuseLoginEgressUnkept(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, env: NodeJS.ProcessEnv, provider: HostLoginProvider = "claude"): Promise<void> {
+  const why = await loginEgressUnkept(runners, settings, env, provider);
+  if (why !== undefined) throw new ApiError("unavailable", `A run on a model login its host supplies runs ${LOGIN_CLI_WORDS[provider]}, and ${why}.`, { retry_after_ms: PRESENCE_RENEW_MS, details: { reason: MODEL_ACCESS_CODES.egress, field: "model_access" } });
 }
 
 export const OPERATOR_SYSTEM_FLOOR = "0.1.0-beta.735";

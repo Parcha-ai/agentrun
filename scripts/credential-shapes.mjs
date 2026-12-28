@@ -16,7 +16,6 @@ const credentialProbe = new RegExp(CREDENTIAL_FAMILIES.flatMap((row) => row.pref
 
 export const couldHoldCredential = (text) => credentialProbe.test(text);
 
-const alnum = (char) => char !== undefined && /[A-Za-z0-9]/.test(char);
 const classes = {
   "upper-digit": /[A-Z0-9]/,
   alnum: /[A-Za-z0-9]/,
@@ -36,6 +35,14 @@ const runEnd = (text, from, pattern, limit = text.length) => {
   let end = from;
   while (end < limit && pattern.test(text[end])) end++;
   return end;
+};
+
+// A word starts after a JSON escape too (`\n`, `\u001f`), as redact/match.ts wordStart reads it.
+const wordStart = (text, at, pattern) => {
+  if (at === 0 || !pattern.test(text[at - 1])) return true;
+  if (text[at - 2] === "\\") return "nrtbf".includes(text[at - 1]);
+  const escaped = /^\\u([0-9a-f]{4})$/i.exec(text.slice(Math.max(0, at - 6), at));
+  return escaped !== null && !pattern.test(String.fromCharCode(Number.parseInt(escaped[1], 16)));
 };
 
 const namedResult = (end, at, prefix, next = at + Math.max(1, prefix.length)) => ({ end, next });
@@ -70,7 +77,7 @@ function namedMatch(text, at, row, prefix) {
     return namedResult(found ? at + found[0].length : -1, at, prefix);
   }
   if (row.id === "bearer-token") {
-    if (at > 0 && classes.word.test(text[at - 1])) return namedResult(-1, at, prefix);
+    if (!wordStart(text, at, classes.word)) return namedResult(-1, at, prefix);
     const found = /^bearer\s{1,3}([A-Za-z0-9._~+\/-]{20,}={0,2})/i.exec(text.slice(at));
     return namedResult(found && /\d/.test(found[1]) ? at + found[0].length : -1, at, prefix);
   }
@@ -88,19 +95,21 @@ function endAt(text, at, row, prefix) {
     return runEnd(text, from, classes[row.chars], from + row.count) === from + row.count ? from + row.count : -1;
   }
   if (row.scan === "run") {
-    if (row.nonAlnumStart && alnum(text[at - 1])) return -1;
+    if (row.nonAlnumStart && !wordStart(text, at, classes.alnum)) return -1;
     const from = at + prefix.length;
     const end = runEnd(text, from, classes[row.chars]);
     return end - from >= row.min ? end : -1;
   }
-  const previous = text[at - 1];
-  if (alnum(previous) && !(text[at - 2] === "\\" && "nrt".includes(previous))) return -1;
+  if (!wordStart(text, at, classes.alnum)) return -1;
   const from = at + prefix.length;
   const end = runEnd(text, from, row.body ? bodies[row.body] : classes.part, Math.min(text.length, from + row.look));
   const found = new RegExp(row.tail).exec(text.slice(from, end));
   if (!found) return -1;
   return row.extend ? runEnd(text, from + found[0].length, classes.part) : from + found[0].length;
 }
+
+// The same for a gate's own pattern that begins at a word's edge.
+const afterEscapeToo = (pattern) => pattern.replace(/^\\b/, String.raw`(?:\b|(?<=\\[bfnrt])|(?<=\\u[0-9A-Fa-f]{4}))`);
 
 export function credentialMatches(text, families = CREDENTIAL_FAMILIES, boundary) {
   const found = [];
@@ -109,12 +118,12 @@ export function credentialMatches(text, families = CREDENTIAL_FAMILIES, boundary
     if (boundary && (!release || release.off)) continue;
     if (release?.pattern) {
       const flags = release.flags.includes("g") ? release.flags : release.flags + "g";
-      for (const match of text.matchAll(new RegExp(release.pattern, flags))) found.push({ id: row.id, name: row.name, start: match.index, end: match.index + match[0].length });
+      for (const match of text.matchAll(new RegExp(afterEscapeToo(release.pattern), flags))) found.push({ id: row.id, name: row.name, start: match.index, end: match.index + match[0].length });
       continue;
     }
     if (row.scan === "release") {
       const flags = row.flags.includes("g") ? row.flags : row.flags + "g";
-      for (const match of text.matchAll(new RegExp(row.pattern, flags))) found.push({ id: row.id, name: row.name, start: match.index, end: match.index + match[0].length });
+      for (const match of text.matchAll(new RegExp(afterEscapeToo(row.pattern), flags))) found.push({ id: row.id, name: row.name, start: match.index, end: match.index + match[0].length });
       continue;
     }
     const hay = row.ci ? text.toLowerCase() : text;

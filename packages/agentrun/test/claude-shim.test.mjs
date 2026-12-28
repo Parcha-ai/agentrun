@@ -389,6 +389,24 @@ test("a lost connection: the shim dials again and serves only what it had not se
   assert.deepEqual(await since(said), ["agentrun: the connection to the run was lost: reconnecting", "agentrun: connected to the run again"]);
 });
 
+test("a long run's line cut and back: that only its latest part is sent is said at the first history alone, and after it only for messages this terminal never had", async (t) => {
+  const hub = standIn({ history: fixture("history.jsonl").slice(-2), open: false, truncated: true });
+  const { events } = await shimOf(t, hub);
+  const reply = (n) => ({ type: "assistant", uuid: `u-late-${n}`, message: { id: `msg_late_${n}`, role: "assistant", content: [{ type: "text", text: `late ${n}` }] } });
+  const back = async (history) => {
+    hub.history = { history, open: false, truncated: true };
+    const dials = hub.sockets.length;
+    hub.drop(1006);
+    await until(() => hub.sockets.length === dials + 1);
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  await back([fixture("history.jsonl").at(-1), reply(1)]);
+  await back([reply(1), reply(2)]);
+  await back([reply(4), reply(5)]);
+  const drawn = (await events("sort_order=asc")).data.map(({ payload }) => payload.content ?? payload.uuid).filter((one) => /^(agentrun: |u-late)/.test(one));
+  assert.deepEqual(drawn, ["agentrun: only the latest part of this run's conversation is shown", "u-late-1", "u-late-2", "agentrun: more was said while this terminal was away than it can show: here is the latest part", "u-late-4", "u-late-5"]);
+});
+
 // A line that dies without a word sends no close for many minutes. The server pings; the shim leaves a socket
 // that has pinged and then said nothing for `silentMs`, and the stand-in here never closes it.
 const quietly = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

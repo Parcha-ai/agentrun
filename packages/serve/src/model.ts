@@ -277,6 +277,8 @@ export type ModelNeeds = "key" | "model";
 /** A run's model as its start pinned it (`pinned`: what chooseModel chose then, runs-over-store StartDeps.modelOf), with
  *  the revision's own ref (`ref`, absent for the host's model): what the runner routes a claimed run on. */
 export type PinnedModel = { readonly pinned: ModelRef; readonly ref?: string | undefined };
+/** A model that can't run here, in the words of why: a key it needs, or another model (chooseModel). */
+export class NoModelHere extends Error {}
 type Choice = { model: ModelRef; namedProvider?: string } | { why: string; host: boolean; needs: ModelNeeds };
 
 /**
@@ -491,7 +493,7 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
   const namedBy = new Map<Tier, string>();
   for (const tier of new Set(tiers)) {
     const chosen = await chooseModel(env, tier === "default" ? ref : tierRefs[tier], tier, harness);
-    if ("why" in chosen) throw new Error(chosen.why);
+    if ("why" in chosen) throw new NoModelHere(chosen.why);
     byTier.set(tier, chosen.model);
     if (chosen.namedProvider) namedBy.set(tier, chosen.namedProvider);
   }
@@ -709,7 +711,7 @@ async function gatewayPrices(env: NodeJS.ProcessEnv, byTier: ReadonlyMap<Tier, M
 export async function wireModels(entry: HarnessEntry, env: NodeJS.ProcessEnv, ref: string | undefined) {
   const choice = await entry.model(env, ref, true);
   if (!choice) throw new Error(`${entry.id} does not run here.`);
-  if ("why" in choice) throw new Error(choice.why);
+  if ("why" in choice) throw new NoModelHere(choice.why);
   // The gateway's Claude model (claude-agent's default behind it: gatewayClaudeModel) is priced and keyed as runModels
   // prices the gateway's models, pinned to the id chosen here.
   if (choice.model.provider === MODEL_PROVIDER) return runModels(env, { pinned: choice.model as ModelRef }, ["default"], entry.id);

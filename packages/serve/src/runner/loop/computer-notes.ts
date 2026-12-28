@@ -23,7 +23,7 @@ export interface ComputerNote { readonly words: string; readonly reach?: true; r
 export const stoppedNote = ({ key, ranMs }: StoppedData): ComputerNote =>
   ({ words: `${SERVER_NOTE_LABEL}background process ${idOfKey(key)} was stopped by the person at the terminal. It ran ${lasted(ranMs)}.`, stopped: key });
 
-interface Row { readonly kind: string; readonly data?: unknown }
+interface Row { readonly kind: string; readonly data?: unknown; readonly model?: readonly unknown[] }
 interface NoteData { readonly words?: unknown; readonly reach?: unknown; readonly files?: unknown; readonly placed?: unknown; readonly answered?: unknown }
 
 /** A note the model was told (it begins with SERVER_NOTE_LABEL) as the server's row for it says it: the words after the
@@ -33,8 +33,13 @@ export const rowWords = (told: string): string => {
   return words.charAt(0).toUpperCase() + words.slice(1);
 };
 
-const answered = ({ kind, data }: Row): boolean =>
-  kind === "pi.assistant" || kind === KINDS.callStart || (kind === KINDS.message && (data as { role?: unknown } | undefined)?.role === "model");
+// pi leaves assistant messages with these stop reasons out of its next request.
+const UNANSWERED_STOPS = new Set<unknown>(["aborted", "error", "deferred"]);
+
+const answered = ({ kind, data, model }: Row): boolean =>
+  (kind === "pi.assistant" && !UNANSWERED_STOPS.has((model?.[0] as { stopReason?: unknown } | undefined)?.stopReason)) ||
+  kind === KINDS.callStart ||
+  (kind === KINDS.message && (data as { role?: unknown } | undefined)?.role === "model");
 
 /** The notes still to be said, in order, over the root's `entries`. Where the computer reaches and where the files are:
  *  once in the run. The replaced computer's: at each new computer, unless the conversation already holds it with no

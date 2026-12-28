@@ -90,6 +90,7 @@
     "unarchiveRun": ["runs", "unarchive"],
     "getRunGraph": ["runs", "graph"],
     "getRunTrace": ["runs", "trace"],
+    "listRunRecordings": ["runs", "recordings"],
     "listRunRollouts": ["runs", "rollouts"],
     "listRollouts": ["rollouts", "list"],
     "getRunUsage": ["runs", "usage"],
