@@ -832,6 +832,7 @@ const piProviderFailureLog = (
   const error = body?.error && typeof body.error === "object" && !Array.isArray(body.error)
     ? body.error as Record<string, unknown>
     : body;
+  if (error?.type === "agentrun_proxy") return "";
 
   const parsedStatus = rawMessage ? providerStatus(rawMessage) : undefined;
   const status = parsedStatus !== undefined && parsedStatus >= 100 && parsedStatus <= 599 ? parsedStatus : undefined;

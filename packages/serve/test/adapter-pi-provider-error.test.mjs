@@ -209,8 +209,28 @@ test("a pi provider refusal with only free text (no status, plain token code, or
 
 test("our own model proxy's answers (type agentrun_proxy) keep 'no error given'", async (t) => {
   const cases = [
-    { name: "content_filter", status: 403, code: "content_filter" },
-    { name: "spend_cap_reached", status: 402, code: "spend_cap_reached" },
+    {
+      name: "content_filter",
+      fetch: async () => new Response(
+        JSON.stringify({ type: "error", error: { type: "agentrun_proxy", code: "content_filter", message: "blocked by proxy" } }),
+        { status: 403, headers: { "content-type": "application/json" } },
+      ),
+    },
+    {
+      name: "spend_cap_reached",
+      fetch: async () => new Response(
+        JSON.stringify({ type: "error", error: { type: "agentrun_proxy", code: "spend_cap_reached", message: "blocked by proxy" } }),
+        { status: 402, headers: { "content-type": "application/json" } },
+      ),
+    },
+    {
+      name: "content_filter (403: {...})",
+      api: "openai-responses",
+      fetch: async () => new Response(
+        sse([{ name: "error", data: { type: "error", message: '403: {"type":"error","error":{"type":"agentrun_proxy","code":"content_filter","message":"blocked by proxy"}}' } }]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      ),
+    },
   ];
   for (const one of cases) await t.test(one.name, async (t) => {
     const { row, lines } = await loggedPiRun(t, {
@@ -219,11 +239,8 @@ test("our own model proxy's answers (type agentrun_proxy) keep 'no error given'"
           redact: heldRedactor((text) => text),
           run,
           model: MODEL,
-          provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "sk-test-unused" },
-          fetch: async () => new Response(
-            JSON.stringify({ type: "error", error: { type: "agentrun_proxy", code: one.code, message: "blocked by proxy" } }),
-            { status: one.status, headers: { "content-type": "application/json" } },
-          ),
+          provider: { api: one.api ?? "anthropic-messages", origin: "https://faux.invalid", credential: () => "sk-test-unused" },
+          fetch: one.fetch,
           price: () => 0,
         }),
         session: { key: "root", label: "root", system: ["Answer."], tools: hostTools({}), context: "fresh" },
