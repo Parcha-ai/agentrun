@@ -10,6 +10,7 @@
 // members").
 import type { ProviderDescriptor } from "./descriptor.js";
 import type { ImageSpec } from "./image-spec.js";
+import type { LastingMachines } from "./lasting.js";
 import type { BulkRecoveryFilter, CapacityChoice, ComputerCapabilities, ComputerResources, ComputerSpec, GpuSpec, PortOpen, Refusal } from "./provider.js";
 import type { ComputerErrorCode } from "./result.js";
 
@@ -177,6 +178,12 @@ export interface MachineHost {
 	resume?(id: string, ctx: HostCall): Promise<void>;
 	/** With facts.keeps "pause": give an agent's running machine a fresh backstop when a claim takes it. */
 	backstop?(id: string, at: string, ctx: HostCall): Promise<void>;
+	/**
+	 * The vendor's machines that outlive a run (./lasting.ts), each a fork of a stopped template. Optional: a vendor that
+	 * can't deny a machine all outbound traffic, hold it to a time limit and take back a port's token has none. The adapter
+	 * calls none of it.
+	 */
+	readonly lasting?: LastingMachines;
 	/**
 	 * Makes images of the vendor's own that hold the daemon (./hosted/bake.ts): the adapter installs the daemon in a seed
 	 * machine made for that alone, then snapshot makes an image of it, which later creates name as MachineRequest.image.
