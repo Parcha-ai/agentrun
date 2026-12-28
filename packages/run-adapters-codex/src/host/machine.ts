@@ -96,6 +96,8 @@ export interface LocalMachineOptions {
     maxOutputTokens?: number;
     /** On a person's ChatGPT plan: its rules (CodexPolicyOptions.plan). */
     plan?: boolean;
+    /** The reasoning its requests leave out (CodexPolicyOptions.sealedByOthers). */
+    sealedByOthers?: ReadonlySet<string>;
     credentialRefused?: ModelProxyOptions["credentialRefused"];
     planRefused?: ModelProxyOptions["planRefused"];
     /** Headers the host adds to every forwarded request (a gateway's spend-logs metadata). */
@@ -527,6 +529,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
           tools: options.proxy.tools,
           ...(options.proxy.maxOutputTokens ? { maxOutputTokens: options.proxy.maxOutputTokens } : {}),
           ...(options.proxy.plan ? { plan: true } : {}),
+          ...(options.proxy.sealedByOthers ? { sealedByOthers: options.proxy.sealedByOthers } : {}),
           ...(options.proxy.resultRoom ? { resultRoom: options.proxy.resultRoom } : {}),
           ...(search ? { webSearch: "live" as const, ...(options.searchAllowed ? { searchAllowed: options.searchAllowed } : {}) } : {}),
           announce: main.announce,

@@ -96,8 +96,8 @@ import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { hostModelLogin, type HostModelLogin, hostPlanOf } from "./host-model-login.js";
-import { loginEgressOf, missetEgress } from "./login-egress.js";
-import { endedOnLoginEgress, endedOnModelLogin, withHostModelLogin } from "../model-access.js";
+import { CODEX_UNHELD, loginEgressOf, missetEgress } from "./login-egress.js";
+import { endedOnLoginEgress, endedOnModelLogin, LOGIN_CLI_WORDS, withHostModelLogin } from "../model-access.js";
 import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
@@ -597,9 +597,19 @@ function hostLoginOf(deps: Pick<CliSpecDeps, "sealKey" | "env" | "testModelLogin
   // Read again here, where the CLI starts: a value the claim's check never saw starts none.
   const egress = loginEgressOf(deps.env ?? {}, access.egress);
   if (egress.mode === "misset") throw new ClaimRefused(`This run is on a model login its host supplies, and ${missetEgress(egress.value)}.`, { failure: "refused" });
+  if (egress.mode === "required" && access.provider === "chatgpt") throw new ClaimRefused(`This run is on a model login its host supplies, and it runs ${LOGIN_CLI_WORDS.chatgpt}: ${CODEX_UNHELD}.`, { failure: "refused" });
   const login = hostModelLogin({ ask: (ask) => seam.modelLogin(ask), claim, access, hold });
   return { ...login, ...(egress.mode === "required" ? { egress: { jail: egress.jail } } : {}), ...(deps.testModelLoginBaseUrl ? { testBaseUrl: deps.testModelLoginBaseUrl } : {}) };
 }
+
+/** Who pays for the model requests of a run started on a ChatGPT login, as its Codex session is told it (CodexProvider
+ *  payer): its host's login at the generation it is on, or its key. Each is another organization to OpenAI, so a turn after
+ *  a move sends none of the sealed reasoning of the turns before it. Undefined for any other run, whose payer stays. */
+const codexPayerOf = (launch: RunLaunch): string | undefined => {
+  const access = launch.modelAccess;
+  if (access) return access.provider === "chatgpt" ? `login ${access.connectionId} ${access.generation}` : undefined;
+  return launch.modelAccessMoves ? "key" : undefined;
+};
 
 /**
  * One claimed CLI run's AdapterRunSpec, built from its launch record and its revision.
@@ -1049,7 +1059,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // Its own sub-agents, where the operator lets this harness run them and the run's setting says so: never on
   // a login its host supplies (model-access.ts).
   const children = launch.modelAccess === undefined && harnessSubagents(deps.env, name, entry.facts) ? claimSubagents(launch, (body as { subagents?: unknown }).subagents, deps.env) : undefined;
-  const built = await entry.adapter(env, { codeModeHostJail, zone, ...(children?.enabled ? { subagents: { maxThreads: children.maxThreads, maxDepth: children.maxDepth } } : {}), redact: (text: string) => run.redact(cut(text)), model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
+  const payer = codexPayerOf(launch);
+  const built = await entry.adapter(env, { codeModeHostJail, zone, ...(payer !== undefined ? { payer } : {}), ...(children?.enabled ? { subagents: { maxThreads: children.maxThreads, maxDepth: children.maxDepth } } : {}), redact: (text: string) => run.redact(cut(text)), model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
   mark("spec.adapter", adapterAt);
   // The harness's own session options, its private directory and its working directory (SessionIO's dir and cwd, which
   // every CLI adapter reads), set on its open here, so the loop lends the session nothing of its own. A turn that ends on

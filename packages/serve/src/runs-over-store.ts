@@ -459,7 +459,8 @@ export async function message(
     } catch (error) {
       if (error instanceof TurnConflict) throw staleTurn();
       if (!(error instanceof RunFinal)) throw error;
-      if (readLaunchBody((await store.runs.launch(moment.id)).body)?.modelAccessMoved) throw alreadyMoved();
+      const current = readLaunchBody((await store.runs.launch(moment.id)).body);
+      if (current?.modelAccessMoved && !current.modelAccessMoves) throw alreadyMoved();
       const state = (await store.runs.get(moment.id))?.state;
       if (state === undefined || !(FINAL_STATES as readonly string[]).includes(state)) throw new ApiError("precondition_failed", "Not sent: the run's turn has not ended, and model_access moves a run between turns alone. Send it once the run waits for a message or is done.", { details: { reason: "mode_not_expected", mode: modeOf(moment) } });
       throw finished({ ...moment, terminal: true, terminalKind: state === "failed" ? "failed" : state === "stopped" ? "cancelled" : "completed" });

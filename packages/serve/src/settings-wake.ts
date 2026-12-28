@@ -6,7 +6,7 @@
 import { SERVED_JOURNAL } from "./store-reads/journal.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { approvalsOf } from "./approvals.js";
-import { modelAccessOf } from "./model-access.js";
+import { loginProviderOf } from "./run-launch.js";
 import { answersOf, asksOf } from "./run-view.js";
 import { journalEntries } from "./runner/journal-reader.js";
 import { modelLoginProvidersKnown } from "./runner/presence.js";
@@ -22,7 +22,7 @@ export type WakeStore = Pick<Store, "runs" | "agents" | "readJournal" | "mcp">;
 /** Whether every runner here can read run `runId`'s launch, by the login its host supplies for it (runner/presence.ts
  *  modelLoginProvidersKnown, the rule its messages are held to): a ChatGPT login's alone waits on one. */
 export async function loginTurnReadable(store: Pick<Store, "runs" | "runners">, runId: string): Promise<boolean> {
-  const login = modelAccessOf(((await store.runs.launch(runId).catch(() => undefined))?.body as { model_access?: unknown } | undefined)?.model_access)?.provider;
+  const login = loginProviderOf((await store.runs.launch(runId).catch(() => undefined))?.body);
   return login !== "chatgpt" || (await modelLoginProvidersKnown(store.runners)).includes(login);
 }
 

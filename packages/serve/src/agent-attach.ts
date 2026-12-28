@@ -23,7 +23,7 @@ import type { Claim, Store } from "./store/store.js";
 import { ATTACH_CLIS, type AttachCli, attachSlot, PI_CLI, RUN_ATTACH_CLIS, runAttachCliOf, runAttachHarnessOf } from "./attach-clis.js";
 import { nativeOf } from "./native/binding.js";
 import { harnessOfBody } from "./harness.js";
-import { modelAccessOf } from "./model-access.js";
+import { loginProviderOf } from "./run-launch.js";
 import { refuseLoginTurnWhileEarlierRunner } from "./runner/presence.js";
 
 
@@ -109,12 +109,12 @@ export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs" | 
   // A pane of `cli`, or a Codex-harness run, whose session hands its front over once it opens (a queued run's, too). A
   // harness run parked (on its cap, on a question) has no session to attach to: an attach wakes a pane alone.
   const harnessRun = await harnessAttach(store, runId, cli);
-  const body = (await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown; model_access?: unknown } | undefined;
+  const body = (await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown } | undefined;
   // A pane only of a CLI a pane still runs: a retired pane's run (Claude Code's) is never woken.
   if (!harnessRun && (body?.pane !== cli || !ATTACH_CLIS.includes(cli))) return undefined;
   if (harnessRun && run.state === "parked" && !paused) return undefined;
   const wake = async (): Promise<void> => {
-    await refuseLoginTurnWhileEarlierRunner(store.runners, modelAccessOf(body?.model_access)?.provider);
+    await refuseLoginTurnWhileEarlierRunner(store.runners, loginProviderOf(body));
     await store.runs.wake(runId);
   };
   if (run.state === "parked") await wake();

@@ -31,18 +31,25 @@ const ACCESS = { kind: "host_login", provider: "chatgpt", generation: 5 };
  *  "b", or the bearer's own text when it is neither), its path and its body. One with a token of `refuses` is a 401; any
  *  other takes the next of `replies` (the last one again after that): `{ text }`, or `{ call }`, a call to that tool,
  *  answered `afterMs` late; `{ status, error }`, that HTTP error; or `{ breaks }`, an answer that begins and then fails with
- *  that error, as a limit met mid-answer does. */
+ *  that error, as a limit met mid-answer does. Every answer begins with reasoning sealed for who paid for it (the login, or
+ *  a key), and a request that carries another's is refused as OpenAI refuses it, taking no reply. It is a model gateway
+ *  too, for a run on a key: `GET /v1/models` lists its models, and is not kept. */
 async function fakeOpenAI(t, { refuses = [], replies = [{ text: "Forty-two." }] } = {}) {
   const requests = [];
   let answered = 0;
   const server = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
+    if (req.method === "GET") return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: "openai/gpt-6.1-sol" }] }));
     const bearer = req.headers.authorization ?? "";
     const token = /-login-([ab])-/.exec(bearer)?.[1] ?? bearer;
     requests.push({ token, path: `${req.method} ${req.url}`, body: JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") });
     // As a provider echoes a wrong key back: whatever it says of the token must not reach the run.
     if (refuses.includes(token)) return void res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: `Incorrect API key provided: ${bearer.slice(7)}`, type: "invalid_request_error", code: "invalid_api_key" } }));
+    const payer = token === bearer ? "key" : "login";
+    if (requests.at(-1).body.input?.some((item) => item.encrypted_content !== undefined && !item.encrypted_content.startsWith(`sealed-for-${payer}-`))) {
+      return void res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "The encrypted content could not be verified.", type: "invalid_request_error", code: "invalid_encrypted_content" } }));
+    }
     const reply = replies[Math.min(answered++, replies.length - 1)];
     if (reply.afterMs) await new Promise((resolve) => setTimeout(resolve, reply.afterMs));
     if (reply.status) return void res.writeHead(reply.status, { "content-type": "application/json" }).end(JSON.stringify(reply.detail ? { detail: reply.detail } : { error: reply.error }));
@@ -56,6 +63,7 @@ async function fakeOpenAI(t, { refuses = [], replies = [{ text: "Forty-two." }] 
       : { type: "message", id: `msg_${id}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: reply.text, annotations: [] }] };
     const events = [
       { type: "response.created", response: { id: `resp_${id}`, status: "in_progress", output: [] } },
+      { type: "response.output_item.done", output_index: 0, item: { type: "reasoning", id: `rs_${id}`, summary: [], encrypted_content: `sealed-for-${payer}-${id}` } },
       { type: "response.output_item.added", output_index: 0, item: reply.call ? { ...item, arguments: "" } : { ...item, content: [] } },
       ...(reply.call ? [] : [{ type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: item.id, delta: reply.text }]),
       { type: "response.output_item.done", output_index: 0, item },
@@ -69,11 +77,14 @@ async function fakeOpenAI(t, { refuses = [], replies = [{ text: "Forty-two." }] 
 }
 
 /** A server apart from its runner, with a host and a Codex agent, its runner's runs users of their own. `env`: the
- *  server's and the runner's own settings (a key, a gateway). `plan`: the server is signed in to ChatGPT itself.
+ *  server's and the runner's own settings (a key, a gateway); `gateway`: the fake OpenAI is their model gateway, with no key
+ *  of the server's. `plan`: the server is signed in to ChatGPT itself.
  *  `start(connection)` starts a run on the host's login; `end(runId)` waits for its turn's end and reads it. `codexSaw()`: every
  *  environment, argument and config file Codex was started with, and every frame it was sent. `handed()`: the keys the
  *  runner handed each run's process over its secrets pipe. */
-async function chatgptServer(t, { env = {}, plan, openai: fake = {}, definition = {} } = {}) {
+async function chatgptServer(t, { env: set = {}, gateway = false, plan, openai: fake = {}, definition = {} } = {}) {
+  const openai = await fakeOpenAI(t, fake);
+  const env = { ...set, ...(gateway ? { AGENT_MODEL_BASE_URL: `${openai.url}/v1` } : {}) };
   withEnv(t, { AGENTRUN_CODEX_STANDIN: "1", ...env }, [...MODEL_VARS.filter((name) => !(name in env)), "AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
   const made = await relayed(t);
   const { server, store, data, runnerData, sealKey, dir } = made;
@@ -83,7 +94,6 @@ async function chatgptServer(t, { env = {}, plan, openai: fake = {}, definition 
   withEnv(t, { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: codex, args: [], env: { FAKE_CODEX_MODEL: "responses", FAKE_CODEX_FRAMES: frames } }) });
   if (plan) await putSealedKey(store, sealKey, "chatgpt:plan", JSON.stringify({ v: 1, state: "signed_in", credential: { type: "oauth", access: plan, refresh: `fake-${randomBytes(8).toString("hex")}`, expires: Date.now() + 3_600_000 }, models: ["gpt-6.1-sol"], listedAt: Date.now() }));
   const { helper, handed } = keepingHelper(dir);
-  const openai = await fakeOpenAI(t, fake);
   const api = client(server.baseUrl, server.token);
   const lines = [];
   const saved = await whenFree(() => api("POST", "/agents", agent("coder", { harness: "codex", model: MODEL, ...definition })));
@@ -113,8 +123,15 @@ async function chatgptServer(t, { env = {}, plan, openai: fake = {}, definition 
     const { rows: timeline } = await follow(api, runId, ["completed", "failed", "input_required"], { deadlineMs: 100_000 });
     return { view: (await api("GET", `/runs/${runId}`)).body, timeline };
   };
+  /** A message to the run, taken as a follow-up, and its turn's end. */
+  const say = async (runId, body) => {
+    await known();
+    const sent = await whenFree(() => api("POST", `/runs/${runId}/messages`, body));
+    assert.deepEqual([sent.status, sent.body.mode], [202, "follow_up"], JSON.stringify(sent.body));
+    return { sent: sent.body, ...(await end(runId)) };
+  };
   const codexSaw = () => [started, frames].map((file) => readFileSync(file, "utf8")).join("\n");
-  return { ...made, api, openai, lines, known, post, start, end, close, codexSaw, handed };
+  return { ...made, api, openai, lines, known, post, start, end, say, close, codexSaw, handed };
 }
 
 /** What the host was asked, one line per ask: what it answered, and the refused token named. */
@@ -300,6 +317,102 @@ for (const [why, reply, limit, code = "model_login_plan_limit"] of [
     assert.deepEqual(askedOf(host, markers), [["sealed A", undefined]]);
   });
 }
+
+test("a run its plan's limit stopped goes on on a model key, and back on the plan, and on a key again, each when its host asks: one conversation, each payer's turns counted as its own, and nothing sealed for one sent to the other", { timeout: 300_000 }, async (t) => {
+  const limited = { status: 429, error: { type: "usage_limit_reached", code: "usage_limit_exceeded", resets_at: RESETS } };
+  const { api, start, end, say, openai, host, markers, rows, lines, data, runnerData, known, close } = await chatgptServer(t, { gateway: true, openai: { replies: [{ call: "no_such_tool" }, limited, { text: "Paid by the key." }] } });
+  const runId = await start("conn-ok");
+  const stopped = await end(runId);
+  stoppedBy(stopped.view, F.planLimit);
+  assert.deepEqual(stopped.view.model_payer, { now: "host_login" });
+  assert.deepEqual(openai.tokens(), ["a", "a"]);
+
+  // To a key: the same run, its conversation and its model, and the host is asked for nothing.
+  const [one, two] = ["one", "two"].map((which) => `not-a-secret-key-${which}-${randomBytes(4).toString("hex")}`);
+  const moved = await say(runId, { content: "Go on, on credits.", model_access: { kind: "model_key" }, model_key: one });
+  assert.equal(moved.view.status, "completed", JSON.stringify(moved.view.error));
+  assert.equal(moved.view.plan_limit, undefined);
+  const toKey = { after_turn: stopped.view.completed_turn, message_id: moved.sent.message_id, at: moved.view.model_payer.moved?.at };
+  assert.deepEqual(moved.view.model_payer, { now: "model_key", moved: toKey, moves: [{ to: "model_key", ...toKey }] });
+  assert.deepEqual([openai.requests.length, openai.requests[2].token, openai.requests[2].body.model], [3, `Bearer ${one}`, "openai/gpt-6.1-sol"]);
+  const conversation = JSON.stringify(openai.requests[2].body.input);
+  for (const words of ["Do the task.", "no_such_tool", "Go on, on credits."]) assert.ok(conversation.includes(words), words);
+  assert.equal(host.asks.length, 1);
+
+  // Back: its own connection alone, at no generation before the one it left, and never beside a key.
+  await known();
+  const back = (access, more = {}) => api("POST", `/runs/${runId}/messages`, { content: "Back on my plan.", model_access: { ...ACCESS, connection_id: "conn-ok", ...access }, ...more });
+  for (const [refused, code] of [[await back({ connection_id: "conn-again" }), "model_access_connection"], [await back({ generation: 4 }), "model_access_generation"], [await back({ provider: "claude" }), "model_access_connection"], [await back({}, { model_key: two }), "model_access_model_key"]]) {
+    assert.deepEqual([refused.status, refused.body.error.fields?.map((field) => field.code)], [422, [code]], JSON.stringify(refused.body));
+  }
+  const returned = await say(runId, { content: "Back on my plan.", model_access: { ...ACCESS, connection_id: "conn-ok" } });
+  assert.equal(returned.view.status, "completed", JSON.stringify(returned.view.error));
+  assert.equal(returned.view.model_payer.now, "host_login");
+  assert.equal(returned.view.model_payer.moved, undefined);
+  assert.deepEqual(returned.view.model_payer.moves.map((move) => [move.to, move.message_id, move.after_turn]), [["model_key", moved.sent.message_id, stopped.view.completed_turn], ["host_login", returned.sent.message_id, moved.view.completed_turn]]);
+  assert.deepEqual([openai.requests.length, openai.requests[3].token, openai.requests[3].body.model], [4, "a", "gpt-6.1-sol"]);
+  assert.match(JSON.stringify(openai.requests[3].body.input), /Paid by the key\./, "what the key's turn said is in the conversation");
+  assert.deepEqual(askedOf(host, markers), [["sealed A", undefined], ["sealed A", undefined]]);
+  const twice = await back({});
+  assert.deepEqual([twice.status, twice.body.error.fields?.[0].code], [422, "model_access_generation"], "it is on that generation already");
+
+  const again = await say(runId, { content: "On credits again.", model_access: { kind: "model_key" }, model_key: two });
+  assert.equal(again.view.status, "completed", JSON.stringify(again.view.error));
+  assert.deepEqual(again.view.model_payer.moves.map((move) => move.to), ["model_key", "host_login", "model_key"]);
+  assert.equal(openai.tokens().at(-1), `Bearer ${two}`);
+  assert.equal(host.asks.length, 2);
+
+  // Each payer's own reasoning goes back to it, and none of the other's (the fake refuses the request).
+  const sealed = openai.requests.map((request) => request.body.input.flatMap((item) => item.encrypted_content ?? []));
+  assert.deepEqual(sealed, [[], ["sealed-for-login-1"], [], ["sealed-for-login-1"], ["sealed-for-key-3"]]);
+
+  // What the login's turns used stays at zero, by its provider; what the keys paid is the whole of the run's cost.
+  const tokens = (await api("GET", `/runs/${runId}/usage`)).body.lines.filter((line) => line.meter === "tokens");
+  const plan = tokens.filter((line) => line.billing === "plan");
+  const paid = tokens.filter((line) => line.billing !== "plan");
+  assert.ok(plan.length && paid.length, JSON.stringify(tokens));
+  for (const line of plan) assert.deepEqual([line.provider, line.billable, line.usd], ["chatgpt", false, 0], JSON.stringify(line));
+  for (const line of paid) assert.equal(line.provider, null, JSON.stringify(line));
+  const spent = paid.reduce((sum, line) => sum + line.usd, 0);
+  assert.ok(spent > 0, JSON.stringify(paid));
+  assert.ok(Math.abs(again.view.cost.usd - spent) < 1e-9, JSON.stringify([again.view.cost, spent]));
+
+  const secrets = [markers.a, markers.b, one, two];
+  absent(storeText(data), "the store", secrets);
+  absent(rows.join("\n"), "a relay row", secrets);
+  absent(lines.join("\n"), "the runner's or the run's log", secrets);
+  await close();
+  absent(filesText(runnerData), "the runner's folder", secrets);
+});
+
+test("a run whose sign-in was refused goes on at a newer sign-in of the same connection, and one on a key goes back to a newer one", { timeout: 240_000 }, async (t) => {
+  const refuses = ["a"];
+  const { start, end, say, openai, host } = await chatgptServer(t, { gateway: true, openai: { refuses } });
+  const runId = await start("conn-again");
+  stoppedBy((await end(runId)).view, F.tokenRefused);
+  const generations = () => host.asks.map(({ ask }) => ask.generation);
+  const asked = generations().length;
+  const access = (generation) => ({ model_access: { ...ACCESS, connection_id: "conn-again", generation } });
+  const newer = await say(runId, { content: "I signed in again.", ...access(6) });
+  assert.equal(newer.view.status, "completed", JSON.stringify(newer.view.error));
+  assert.deepEqual([newer.view.model_payer, generations().slice(asked), openai.tokens().at(-1)], [{ now: "host_login" }, [6], "b"]);
+  assert.match(JSON.stringify(openai.requests.at(-1).body.input), /Do the task\./);
+  await say(runId, { content: "On credits.", model_access: { kind: "model_key" }, model_key: "not-a-secret-key" });
+  const back = await say(runId, { content: "And again.", ...access(8) });
+  assert.equal(back.view.status, "completed", JSON.stringify(back.view.error));
+  assert.deepEqual(generations().slice(asked), [6, 8]);
+});
+
+test("a move to a model key is refused, and the run stays on its login, where no route here takes a key for its model", { timeout: 120_000 }, async (t) => {
+  const { api, start, end, known, openai } = await chatgptServer(t);
+  const runId = await start("conn-ok");
+  await end(runId);
+  await known();
+  const refused = await api("POST", `/runs/${runId}/messages`, { content: "On credits.", model_access: { kind: "model_key" }, model_key: "not-a-secret-key" });
+  assert.deepEqual([refused.status, refused.body.error.fields?.map((field) => field.code)], [422, ["model_access_key_model"]], JSON.stringify(refused.body));
+  assert.deepEqual((await api("GET", `/runs/${runId}`)).body.model_payer, { now: "host_login" });
+  assert.deepEqual(openai.tokens(), ["a"]);
+});
 
 for (const [why, options] of [
   ["a server key and the server's own ChatGPT sign-in", { env: { OPENAI_API_KEY: "not-a-secret", OPENROUTER_API_KEY: "not-a-secret" }, plan: `fake-server-sign-in-${randomBytes(8).toString("hex")}` }],

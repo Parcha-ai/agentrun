@@ -164,7 +164,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       await refuseModelLoginWhileEarlierRunner(store.runners, modelAccessOf(body.model_access)?.provider);
       // A server with no runner of its own takes its runners' word for how they keep runs apart.
       if (runnerApart) await refuseModelLoginWhileShared(store.runners, store.settings);
-      await refuseLoginEgressUnkept(store.runners, store.settings, env);
+      await refuseLoginEgressUnkept(store.runners, store.settings, env, modelAccessOf(body.model_access)?.provider);
     }
     // Open egress for the run's computer (RunCreate `egress`): the host's decision alone, like operator_system. A key made
     // in the console, the owner's or the console's session, and so every workspace member's key, is refused by name.

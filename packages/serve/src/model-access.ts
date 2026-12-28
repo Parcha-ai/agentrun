@@ -270,6 +270,12 @@ export function modelAccessRunIssues(run: ModelAccessRun, gatewayProvider: strin
   return out;
 }
 
+/** The CLI of a run on its host's login where its network is held (login-egress.ts), in words. */
+export const LOGIN_CLI_WORDS: Readonly<Record<HostLoginProvider, string>> = {
+  claude: "its Claude CLI only where its network is held to Anthropic alone",
+  chatgpt: "its Codex only where its network is held to the run's own model proxy alone",
+};
+
 /** What a claim of a run on its host's login knows of itself. */
 export interface ModelAccessClaim {
   /** Whose login its launch names (absent: `claude`). */
@@ -303,7 +309,7 @@ export function claimRefusal(claim: ModelAccessClaim): { readonly code: string; 
   if (claim.learns) return refuse(MODEL_ACCESS_CODES.learning, "it learns, which spends on a key.");
   if (claim.subagents) return refuse(MODEL_ACCESS_CODES.subagents, "it starts sub-agents.");
   if (!hostLoginModelOf(provider, claim.model)) return refuse(MODEL_ACCESS_CODES.model, `its model is not ${LOGIN_WORDS[provider].own}.`);
-  if (claim.egress !== undefined) return refuse(MODEL_ACCESS_CODES.egress, `its Claude CLI runs only where its network is held to Anthropic alone: ${claim.egress}.`);
+  if (claim.egress !== undefined) return refuse(MODEL_ACCESS_CODES.egress, `it runs ${LOGIN_CLI_WORDS[provider]}: ${claim.egress}.`);
   if (!claim.source) return refuse(MODEL_ACCESS_CODES.noSource, "its server has no launch hook to fetch it from.");
   return undefined;
 }

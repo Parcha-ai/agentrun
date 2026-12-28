@@ -322,6 +322,7 @@ async function modelTurn(turnId) {
           text += event.delta ?? '';
           piece(event.delta ?? '', event.item_id);
         } else if (event.type === 'response.output_item.done' && event.item?.type === 'function_call') calls.push(event.item);
+        else if (event.type === 'response.output_item.done' && event.item?.type === 'reasoning') write('response_item', { type: 'reasoning', summary: event.item.summary ?? [], encrypted_content: event.item.encrypted_content });
         else if (event.type === 'response.output_item.done' && event.item?.type === 'custom_tool_call' && event.item.name === 'exec') execs.push(event.item);
         else if (event.type === 'response.completed') {
           completed = true;

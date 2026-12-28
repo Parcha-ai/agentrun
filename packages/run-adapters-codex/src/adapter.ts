@@ -28,6 +28,7 @@ import type { SubagentsOption } from "./config.js";
 import { codexRunsCodeMode } from "./catalog.js";
 import { CODEX_BINARY_SHA256, CODEX_VERSION, CodexHostJailNotInstalled } from "./versions.js";
 import { APP_SERVER_RESTARTS, codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
+import type { SessionPayer } from "./payer.js";
 import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM, type ThreadRecord } from "./rollout.js";
 import { type ConfineChild, localMachine, type MachineSeed, sessionDir } from "./host/machine.js";
 import type { HeldStateSeed } from "./state-seed.js";
@@ -82,6 +83,10 @@ export interface CodexProvider {
   /** The words a turn ends in when the provider refused its request for the plan or the model, not for the credential
    *  (ModelProxyOptions.planRefused). With it, a turn's end also says where the plan stands (the kernel's PlanLimit). */
   planRefused?: ModelProxyOptions["planRefused"];
+  /** Who pays for the session's requests now, as the host names it, where that may change between the session's turns: a
+   *  request then leaves out the reasoning made under another payer, which the provider would not open (payer.ts). Absent:
+   *  one payer for the session's life, and nothing is left out. */
+  payer?: string;
   /** Headers sent with every model request, a side call's included (a gateway's spend-logs metadata:
    *  `{ "x-litellm-spend-logs-metadata": "{\"agentrun_run_id\":...}" }`). Codex can neither set nor override them, and
    *  they never reach its process. Send a gateway's only to it. */
@@ -355,6 +360,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       let stopped = false;
       /** Where the plan's limit stands: the refusal the running turn met, which its end says. */
       let planLimit: PlanLimit | undefined;
+      const payer: SessionPayer | undefined = options.provider.payer === undefined ? undefined : { payer: options.provider.payer, others: new Set() };
       const told = options.provider.planRefused;
       const planRefused: ModelProxyOptions["planRefused"] = told && ((refusal) => {
         if (refusal.why === "plan_limit") planLimit = refusal.limit;
@@ -412,6 +418,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         ...(options.streamIdleMs !== undefined ? { streamIdleMs: options.streamIdleMs } : {}),
         ...budget,
         ...(turn ? { turn } : {}),
+        ...(payer ? { payer } : {}),
         ...(options.log ? { log: options.log } : {}),
         ...(options.clock ? { clock: options.clock } : {}),
         ...(options.idleClock ? { idleClock: options.idleClock } : {}),
@@ -443,6 +450,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
               ...(options.provider.plan ? { plan: true } : {}),
               ...(options.provider.refused ? { credentialRefused: options.provider.refused } : {}),
               ...(planRefused ? { planRefused } : {}),
+              ...(payer ? { sealedByOthers: payer.others } : {}),
               ...(options.provider.headers ? { headers: options.provider.headers } : {}),
               ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
               ...(options.fetch ? { fetch: options.fetch } : {}),
