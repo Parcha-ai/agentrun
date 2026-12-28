@@ -45,11 +45,16 @@ export const jailed = (egress: OpenCodeEgress, command: ChildCommand, env: Reado
   args: ["pane", "--network-only", ...OPENCODE_PANE_FLAGS, "--parent", String(process.pid), ...ports.flatMap((port) => ["--connect", String(port)]), ...Object.keys(env).flatMap((name) => ["--keep-env", name]), "--", command.command, ...command.args],
 });
 
+const JAIL_TOO_OLD = "the jail doesn't know --serve: it takes an agentrun-jail of this server's release";
+
 /** Why the jail started nothing, from how it ended (its status and its own last words, or this process's where it could not
  *  be started at all), or undefined where it did. */
 export function jailRefused(exit: { code: number | null; signal: string | null }, stderr: string): string | undefined {
   if (exit.code === null && exit.signal === null) return `the jail did not start: ${stderr.trim().split("\n").at(-1) ?? ""}`.slice(0, 300);
-  const words = exit.code === 126 ? stderr.split("\n").findLast((line) => line.startsWith("agentrun-jail:") && line.endsWith("nothing ran")) : undefined;
+  const said = stderr.split("\n").filter((line) => line.startsWith("agentrun-jail: "));
+  // A jail older than --serve answers a flag it doesn't know with its usage.
+  if (exit.code === 2 && said.some((line) => line.startsWith("agentrun-jail: usage: "))) return `${JAIL_TOO_OLD}; nothing ran`;
+  const words = exit.code === 126 ? said.findLast((line) => line.endsWith("nothing ran") || line.startsWith("agentrun-jail: exec ")) : undefined;
   return words?.slice(0, 300);
 }
 

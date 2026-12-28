@@ -33,7 +33,7 @@ export const openCodePins = (): OpenCodePins => ({ version: OPENCODE_VERSION, sh
  * directory, where a relative `OPENCODE_BIN` names nothing.
  */
 export function verifyOpenCodeBinary(found: { path: string; pkg?: string; packageVersion?: string } | undefined, pins: OpenCodePins = openCodePins(), how: OpenCodeCheck = {}): { path: string } | OpenCodePinMismatch | OpenCodeNotInstalled {
-  const at = located(found, pins);
+  const at = located(found, pins, how);
   // Hashed a chunk at a time, and checked once per binary in this process while it stays the same file, unchanged (the
   // kernel's checkedOnce): a host that checks it for each model it resolves, and a run's process that makes its adapter,
   // check it once. Its reads hold the event loop: a host checks with verifyOpenCodeBinaryAsync first.
@@ -42,15 +42,15 @@ export function verifyOpenCodeBinary(found: { path: string; pkg?: string; packag
 
 /** verifyOpenCodeBinary without holding the event loop (the kernel's checkedOnceAsync), its pass kept for it too. */
 export async function verifyOpenCodeBinaryAsync(found: { path: string; pkg?: string; packageVersion?: string } | undefined, pins: OpenCodePins = openCodePins(), how: OpenCodeCheck = {}): Promise<{ path: string } | OpenCodePinMismatch | OpenCodeNotInstalled> {
-  const at = located(found, pins);
+  const at = located(found, pins, how);
   return at instanceof Error ? at : checkedOnceAsync(at.path, at.key, () => checkBinary(at.path, pins.version, at.expected, how), passed);
 }
 
 const passed = (result: { path: string } | Error): boolean => !(result instanceof Error);
 
-/** The absolute path of `found`, there and of the pinned version, with the sha256 values it may have and the pins' key;
- *  or why not. */
-function located(found: { path: string; pkg?: string; packageVersion?: string } | undefined, pins: OpenCodePins): { path: string; expected: string[]; key: string } | OpenCodePinMismatch | OpenCodeNotInstalled {
+/** The absolute path of `found`, there and of the pinned version, with the sha256 values it may have and the check's
+ *  key, its pins and whether it starts the binary: a pass of one kind is not the other's; or why not. */
+function located(found: { path: string; pkg?: string; packageVersion?: string } | undefined, pins: OpenCodePins, { start = true }: OpenCodeCheck): { path: string; expected: string[]; key: string } | OpenCodePinMismatch | OpenCodeNotInstalled {
   if (!found) return new OpenCodeNotInstalled("no OpenCode binary found for this platform, and OPENCODE_BIN is not set");
   const path = resolve(found.path);
   if (!existsSync(path)) return new OpenCodeNotInstalled(`no file at ${path}`);
@@ -58,7 +58,7 @@ function located(found: { path: string; pkg?: string; packageVersion?: string } 
   // A binary from a platform package is checked against that package's pin; one named by OPENCODE_BIN (no package) against
   // the pins of every package this machine may run.
   const expected = (found.pkg ? [found.pkg] : openCodePackages()).map((pkg) => pins.sha256[pkg]).filter((sha): sha is string => typeof sha === "string");
-  return { path, expected, key: JSON.stringify({ version: pins.version, expected }) };
+  return { path, expected, key: JSON.stringify({ version: pins.version, expected, start }) };
 }
 
 /** The binary at `path` (absolute, there) against the sha256 values it may have and the version it must report, as the

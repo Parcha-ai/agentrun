@@ -60,13 +60,15 @@ test("a check that may not start OpenCode rests on the pinned sha256 alone: it n
   const found = { path, pkg: "opencode-linux-x64" };
   const pins = (value, version = "1.19.5") => ({ version, sha256: value ? { "opencode-linux-x64": value } : {} });
   assert.deepEqual(verifyOpenCodeBinary(found, pins(sha256), { start: false }), { path });
-  // Another key, so not the pass just kept.
+  // Another version, so not the pass just kept.
   assert.deepEqual(await verifyOpenCodeBinaryAsync(found, pins(sha256, "0.0.1"), { start: false }), { path });
   assert.ok(mismatch("binary_sha256", "f".repeat(64), sha256)(verifyOpenCodeBinary(found, pins("f".repeat(64)), { start: false })));
   assert.ok(mismatch("binary_sha256", "a pinned sha256", "unpinned on this platform")(verifyOpenCodeBinary(found, pins(undefined), { start: false })));
   assert.equal(existsSync(mark), false, "it never started");
-  verifyOpenCodeBinary(found, pins(sha256, "0.0.2"));
-  assert.equal(existsSync(mark), true, "positive control: the check that may start it does");
+  assert.deepEqual(verifyOpenCodeBinary(found, pins(sha256)), { path });
+  assert.equal(existsSync(mark), true, "the check that may start it does, whatever the other one passed");
+  assert.deepEqual(verifyOpenCodeBinary(found, pins(undefined)), { path });
+  assert.ok(verifyOpenCodeBinary(found, pins(undefined), { start: false }) instanceof OpenCodePinMismatch, "nor does its pass stand for the other's");
 });
 
 test("a binary whose sha256 is not the pinned build's is refused, typed, with the pin, what was expected and what was found", () => {

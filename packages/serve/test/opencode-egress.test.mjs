@@ -238,6 +238,7 @@ testPinned("a host that is SIGKILLed leaves neither the jail nor OpenCode behind
 
 for (const [why, make, words] of [
   ["refuses", (dir) => { const jail = join(dir, "jail"); writeFileSync(jail, '#!/bin/sh\necho "agentrun-jail: gate: a network-only pane\'s network can\'t be held here: Landlock is below ABI 4; nothing ran" >&2\nexit 126\n', { mode: 0o755 }); return jail; }, /Landlock is below ABI 4; nothing ran/],
+  ["is older than --serve", (dir) => { const jail = join(dir, "jail"); writeFileSync(jail, '#!/bin/sh\necho "agentrun-jail: usage: agentrun-jail exec --parent PID -- <program> [args...]" >&2\nexit 2\n', { mode: 0o755 }); return jail; }, /doesn't know --serve/],
   ["is not there", (dir) => join(dir, "no-jail"), /ENOENT/],
 ]) {
   nodeTest(`a jail that ${why} ends the turn in words, and OpenCode never starts without it`, onLinux, async (t) => {
@@ -276,8 +277,8 @@ nodeTest("a process that never checked OpenCode makes its adapter without starti
 });
 
 nodeTest("the jail's command names its ports, the way in and its environment's names, never a value", () => {
-  assert.deepEqual(jailCommand({ jail: "/j" }, { command: "/oc", args: ["serve"] }, { OPENCODE_SERVER_PASSWORD: "not-on-the-command-line" }, [4001, 4002]), {
+  assert.deepEqual(jailCommand({ jail: "/j" }, { command: "/oc", args: ["serve"] }, { GIVEN: "not-on-the-command-line" }, [4001, 4002]), {
     command: "/j",
-    args: ["pane", "--network-only", "--hold-stops", "--serve", "3", "--parent", String(process.pid), "--connect", "4001", "--connect", "4002", "--keep-env", "OPENCODE_SERVER_PASSWORD", "--", "/oc", "serve"],
+    args: ["pane", "--network-only", "--hold-stops", "--serve", "3", "--parent", String(process.pid), "--connect", "4001", "--connect", "4002", "--keep-env", "GIVEN", "--", "/oc", "serve"],
   });
 });
