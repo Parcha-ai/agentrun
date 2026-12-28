@@ -199,6 +199,28 @@ test("Stop pressed while the run is between two runners: its first runner gone a
   assert.equal(stops.length, 1, "no run to stop");
 });
 
+for (const back of ["a", "b"]) test(`a Stop that lands only once the person has let the computer in again, on server ${back}, leaves no word of it`, { timeout: 60_000 }, async (t) => {
+  const [asked, landed] = [Promise.withResolvers(), Promise.withResolvers()];
+  t.after(() => landed.resolve());
+  const all = await pair(t, undefined, async () => (asked.resolve(), await landed.promise));
+  const { store, a, next, computer, driver } = all;
+  next.to = "a";
+  driver.start();
+  await until("the computer on a", () => a.hub.online(computer));
+  // The note a route leaves once its runner went.
+  await store.settings.put(`paired_route:${computer}`, { runner: null, incarnation: null, run: "run-1", until: Date.now() + 60_000, refused: null });
+  driver.pressStop();
+  await asked.promise;
+  await until("a let it go", () => !a.hub.online(computer));
+  next.to = back;
+  driver.start();
+  await until("the person let it in again", async () => all[back].hub.online(computer) && !all[back].hub.stopped(computer) && (await rowOf(store, computer))?.server === back);
+  landed.resolve();
+  await until("the Stop is told", () => a.events.includes("computer_stopped_by_person"));
+  await until("no note of it is left", async () => (await store.settings.get(`paired_route:${computer}`)) === undefined, 5_000);
+  assert.ok(all[back].hub.online(computer));
+});
+
 test("a Stop pressed after the run between two runners is no longer the computer's names no run: another run took it and let it go, or the row's time was over; within it, the box dialing twice changes nothing", { timeout: 60_000 }, async (t) => {
   const stops = [];
   const { store, a, next, computer, driver } = await pair(t, undefined, async (run, held) => void stops.push([run, held]));
