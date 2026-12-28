@@ -228,6 +228,9 @@ export function taskComputers(db: StoreConnection, now: () => number) {
       return row && rowOf(row);
     },
 
+    /** The store's clock, which every time in a row is by. */
+    now: (): Promise<number> => clockIn(db),
+
     /** Every row that is not closed, the oldest first, and the store's clock as they were read. */
     async open(): Promise<{ readonly at: number; readonly rows: readonly TaskComputer[] }> {
       const at = await clockIn(db);
