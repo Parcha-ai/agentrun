@@ -12,7 +12,7 @@ import { mintSecret } from "../dist/standard-webhooks.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
-import { armed, fakeClock, hookServer, keyOf, made, until } from "./trigger-support.mjs";
+import { armed, fakeClock, hookServer, keyOf, LOOK_MS, made, until } from "./trigger-support.mjs";
 import { killed, processOn } from "./webhook-support.mjs";
 
 const fixture = (name) => new URL(`./fixtures/${name}`, import.meta.url).pathname;
@@ -78,7 +78,8 @@ async function hosted(t, { wakes = true, cap = 1, ...more } = {}) {
      *  without that wait. */
     on: async (ms, n) => {
       await free();
-      await armed(clock, ms);
+      // A restart at ms already looked then. Its next timer can be the next periodic look.
+      await armed(clock, ms === clock.now() ? ms + LOOK_MS : ms);
       const end = Date.now() + 300;
       const look = () => {
         clock.to(iso(ms));
