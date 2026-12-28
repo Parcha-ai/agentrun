@@ -411,8 +411,8 @@ test("a long list or prose with line breaks and no space is read in pieces insid
   }
   // A backslash and an "n" of the text's own is no line break: nowhere to cut, so the run is withheld as before.
   assert.equal(redactedAnswer(framed("dir\\new\\n".repeat(1200)), []), "[redacted]");
-  // A line of its own past a piece is unread, as it is without JSON.
-  assert.ok(!redactedAnswer(framed(`${paths}\n${"x".repeat(9000)}\n${paths}`), []).includes("xxxx"));
+  // One line longer than a piece leaves nowhere to cut in it: the run it is in is withheld whole, as before.
+  assert.equal(redactedAnswer(framed(`${paths}\n${"x".repeat(9000)}\n${paths}`), []), "[redacted]");
   // A private key's body reads on across its line breaks, so a run that holds its header is not cut at one.
   const header = ["-----BEGIN", "PRIVATE", "KEY-----"].join(" ");
   const key = framed(`${"a/b\n".repeat(1500)}${header}\n${"MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n".repeat(200)}`);
