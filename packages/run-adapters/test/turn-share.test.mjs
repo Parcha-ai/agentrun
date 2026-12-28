@@ -1,6 +1,7 @@
 // The part of what a window has left that one turn's results may take together (TurnBudget's `share`).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { o200kTokens } from '@parcha/agentrun-kernel/host';
 import { openDrive } from '@parcha/agentrun-kernel/kernel';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { ChildTurns, RESULT_CHARS_PER_TOKEN, RESULT_LEAST_KEPT_CHARS, resultMaxChars, resultsEnd, SUMMARISED_TURN_MAX_WINDOW, summarisedTurnShare, toolBridge, TurnBudget, windowBudget } from '@parcha/agentrun-kernel/process';
@@ -114,4 +115,20 @@ test('a fixed share gives back unused room and counts results restored from the 
     assert.equal(turn.claim('second', 100_000, half), 70_000);
     assert.equal(turn.claim('third', 100_000, half), 70_000);
   }
+});
+
+test('a dense prefix fits its share and a cut keeps the full share reserved', async () => {
+  const turn = new TurnBudget();
+  turn.open({ inputTokens: 60_740, calls: 5 });
+  const half = { windowShare: 0.5 };
+  const max = turn.claim('first', 100_000, half);
+  const text = '語'.repeat(20_000).padEnd(75_000, ' ');
+  const result = await turn.bound('first', text, max, false);
+  assert.equal(result.truncated, true);
+  const used = Math.max(result.text.length, 3 * await o200kTokens(result.text));
+  assert.ok(used <= 30_000, `the kept text uses ${used} character units`);
+  assert.match(result.text, /^語+\n\[kept \d+ of 75000 characters: [^\n]*\]$/);
+  assert.equal(result.charge, Math.max(30_000, used));
+  turn.settle('first', result.charge);
+  assert.equal(turn.claim('next', 100_000, half), 30_000);
 });

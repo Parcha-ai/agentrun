@@ -282,3 +282,26 @@ test("Pi completes with a 45,000-character dense result after a 60,000-token fir
   assert.deepEqual(received.map((text) => text.length), [45_000]);
   assert.equal(received[0], "語".repeat(45_000));
 });
+
+for (const calls of [5, 10]) {
+  for (const denseFirst of [true, false]) {
+    test(`Pi shares the window across ${calls} results with dense text at the ${denseFirst ? "start" : "end"}`, async (t) => {
+      const dense = encodedText("base64").slice(0, (denseFirst ? 100_000 : 200_000) / calls);
+      const plain = "".padEnd((denseFirst ? 500_000 : 100_000) / calls, "plain words go here ");
+      const block = denseFirst ? dense + plain : plain + dense;
+      const { received, trace } = await runPi(t, {
+        held: 60_000, largePrompt: true, calls, encoded: true, result: () => block,
+      });
+      assert.equal(trace[0].fixed, 25_000);
+      assert.equal(received.length, calls);
+      let tokens = 0;
+      for (const text of received) {
+        assert.ok(text.startsWith(block.slice(0, 100)));
+        assert.match(text, /\n\[kept \d+ of \d+ characters: [^\n]*context window[^\n]*\]$/);
+        tokens += Math.max(text.length / 3, await o200kTokens(text));
+      }
+      t.diagnostic(`Results used ${tokens} tokens`);
+      assert.ok(tokens <= WINDOW / 2 * 1.06, `results used ${tokens} tokens`);
+    });
+  }
+}

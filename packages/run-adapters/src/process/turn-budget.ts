@@ -20,6 +20,8 @@ import { boundTo, RESULT_CHARS_PER_TOKEN, resultMaxChars } from './tools.js';
  * to its share of the rest.
  */
 
+const MAX_RESULT_CUTS = 6;
+
 /** The share of the window a turn keeps for the model's answer after its results: the results never take it. */
 export const ANSWER_RESERVE_SHARE = 0.25;
 
@@ -276,12 +278,17 @@ export class TurnBudget {
       return { ...result, charge: result.text.length };
     }
     if (fixed.measured?.text === text) return fixed.measured;
-    const single = boundTo(text, fixed.limit, { error });
-    const units = await TurnBudget.resultCharge(single.text);
-    const result = units > fixed.reserved
-      ? boundTo(text, Math.floor(fixed.reserved * single.text.length / units), { error })
-      : single;
-    const charge = result === single || !result.truncated ? units : Math.max(result.text.length, fixed.reserved);
+    let result = boundTo(text, fixed.limit, { error });
+    let charge = await TurnBudget.resultCharge(result.text);
+    // A prefix can be denser than the full result. Count the kept text and its note after each cut.
+    for (let cuts = 0; charge > fixed.reserved && cuts < MAX_RESULT_CUTS; cuts++) {
+      const limit = Math.floor(result.text.length * fixed.reserved / charge);
+      const cut = boundTo(text, limit, { error });
+      if (cut.text === result.text) break;
+      result = cut;
+      // Keep the full share charged so the remaining calls still get equal shares.
+      charge = Math.max(fixed.reserved, await TurnBudget.resultCharge(result.text));
+    }
     fixed.measured = { text: result.text, charge };
     return { ...result, charge };
   }
