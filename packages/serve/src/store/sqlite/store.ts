@@ -2325,7 +2325,7 @@ class SqliteStore implements Store, LeaseStore {
         const scope = `FROM runs JOIN agents ON agents.id = runs.agent_id WHERE ${where.join(" AND ")}`;
         const stale = `(${SETTLED_LIST_STATUS}) IS NULL AND ${behind.sql}`;
         const order = "ORDER BY runs.started_at DESC, runs.id DESC";
-        const columns = `${RUN_COLUMNS.split(", ").map((column) => `runs.${column}`).join(", ")}, agents.archived_at AS agent_archived_at, runs.listing, runs.list_status, runs.list_mark,
+        const columns = `${RUN_COLUMNS.split(", ").map((column) => `runs.${column}`).join(", ")}, agents.archived_at AS agent_archived_at, agents.name AS agent_name, runs.listing, runs.list_status, runs.list_mark,
                   ${behind.sql} AS behind`;
         // orStale: the status's rows (runs_by_list_status) and the stale ones (each by its partial index), each read in
         // list order to the page's end, so neither part scans the history the other skips.
@@ -2338,11 +2338,11 @@ class SqliteStore implements Store, LeaseStore {
         const pageParams = parts.length > 0
           ? [...behind.params(n.params), ...params, ...(status === undefined ? [] : [status]), reach, ...STALE_CANDIDATES.flatMap(() => [...params, ...behind.params(n.params), reach]), limit + 1, offset]
           : [...behind.params(n.params), ...params, ...(going ? behind.params(n.params) : []), ...(status === undefined ? [] : [status]), limit + 1, offset];
-        type PageRow = RunRecord & { agent_archived_at: number | null; listing: string | null; list_status: string | null; list_mark: number; behind: number };
+        type PageRow = RunRecord & { agent_archived_at: number | null; agent_name: string; listing: string | null; list_status: string | null; list_mark: number; behind: number };
         const rows = await db.all<PageRow>(page, ...pageParams);
         return {
           rows: rows.slice(0, limit).map((row) => ({
-            row: runOf(row), agentArchivedAt: row.agent_archived_at, listStatus: row.list_status, listMark: Number(row.list_mark), behind: Boolean(Number(row.behind)),
+            row: runOf(row), agentArchivedAt: row.agent_archived_at, agentName: row.agent_name, listStatus: row.list_status, listMark: Number(row.list_mark), behind: Boolean(Number(row.behind)),
             listing: row.listing === null ? null : (JSON.parse(row.listing) as KeptListing),
           })),
           more: rows.length > limit,
@@ -2482,13 +2482,13 @@ class SqliteStore implements Store, LeaseStore {
         if (runIds.length === 0) return [];
         const n = clock();
         const behind = listingBehind(n.sql);
-        const rows = await db.all<{ id: string; agent_archived_at: number | null; listing: string | null; list_mark: number; behind: number }>(
-          `SELECT runs.id, agents.archived_at AS agent_archived_at, runs.listing, runs.list_mark, ${behind.sql} AS behind
+        const rows = await db.all<{ id: string; agent_archived_at: number | null; agent_name: string; listing: string | null; list_mark: number; behind: number }>(
+          `SELECT runs.id, agents.archived_at AS agent_archived_at, agents.name AS agent_name, runs.listing, runs.list_mark, ${behind.sql} AS behind
              FROM runs JOIN agents ON agents.id = runs.agent_id WHERE runs.purged_at IS NULL AND runs.id IN (${runIds.map(() => "?").join(", ")})`,
           ...behind.params(n.params), ...runIds,
         );
         return rows.map((row) => ({
-          id: row.id, agentArchivedAt: row.agent_archived_at, listMark: Number(row.list_mark), behind: Boolean(Number(row.behind)),
+          id: row.id, agentArchivedAt: row.agent_archived_at, agentName: row.agent_name, listMark: Number(row.list_mark), behind: Boolean(Number(row.behind)),
           listing: row.listing === null ? null : (JSON.parse(row.listing) as KeptListing),
         }));
       },

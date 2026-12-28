@@ -1972,6 +1972,7 @@ export interface components {
     created_at: components["Timestamp"];
     ended_at: components["Timestamp"] | null;
     cost: components["Cost"];
+    agent_name?: string;
     idle_paused?: true;
     wake?: {
       trigger_id: string;

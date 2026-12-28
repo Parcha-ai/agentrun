@@ -6203,6 +6203,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     example: { description: "A value the field accepts, said in `message` too: the operation's documented request body's value there, else the schema's example, const or option, else one made from its type; each is suggested only once the route's own check of the body takes it in place (else the schema, for a value the document gives), so this server never suggests a value it refuses. Absent when there is none. For a field the body does not keep that an object inside it does, the body with the field where it belongs, as `fix` shows it: `{\"definition\": {\"name\": \"Due diligence\"}}`.", "x-agentrun-serve": "explain/1" },
   },
   RunSummary: {
+    agent_name: { type: "string", description: "The name of the run's agent, an archived one's too. Absent on an earlier server.", "x-agentrun-serve": "runagentname/1" },
     idle_paused: IDLE_PAUSED,
     wake: RUN_WAKE,
     wake_missed: RUN_WAKE_MISSED,

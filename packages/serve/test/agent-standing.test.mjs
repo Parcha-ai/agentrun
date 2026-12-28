@@ -169,3 +169,16 @@ test("who may read an agent here may read its runs, so what `runs` says of them 
   }
   assert.equal(audienceOf("listAgents"), audienceOf("listAllRuns"));
 });
+
+test("a run's row names its agent, however the list is asked for, and an archived agent's too", { timeout: 60_000 }, async (t) => {
+  const { api, store, listingSettled } = await quiet(t);
+  await store.agents.create({ id: "mine", name: "Lamp shop" }, { id: "rev-mine", kind: "agentic", body: { instructions: "Answer.", tools: [] } });
+  await run(store, "mine", "run-1", 1_000, { state: "queued" });
+  await listingSettled();
+  const names = async (query) => (await api("GET", `/runs${query}`)).body.runs.map((row) => [row.run_id, row.agent_name]);
+  for (const query of ["", "?status=queued", "?agent=mine", "?scope=active"]) assert.deepEqual(await names(query), [["run-1", "Lamp shop"]], query);
+  assert.equal((await api("POST", "/agents/mine/archive")).status, 200);
+  assert.deepEqual(await names("?archived=true"), [["run-1", "Lamp shop"]]);
+  const { body: document } = await api("GET", "/openapi.json");
+  assert.deepEqual(schemaProblems(document, { $ref: "#/components/schemas/RunSummary" }, (await api("GET", "/runs?archived=true")).body.runs[0]), []);
+});
