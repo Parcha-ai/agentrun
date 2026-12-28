@@ -55,10 +55,12 @@ export interface AttachableSession {
  *  named at its attach, `caller` with its proof, when it named one: taken as theirs only where the proof holds,
  *  attachMessage) and its stop of the turn; and `check`, a person's `!command` held to the checks a turn of theirs is
  *  (attachCheck) before it runs, as the same person: it resolves with the text to run and record (the text the checks
- *  read, cut once), and a rejection is its refusal, in words: it never runs. */
+ *  read, cut once), and a rejection is its refusal, in words: it never runs. `stopTask` stops one background command
+ *  (a Claude Code terminal's list): whoever may stop the turn here may, and nobody else. */
 export interface AttachDoor {
   submit(text: string, id: string, caller?: AttachCaller): Promise<void>;
   interrupt(): Promise<void>;
+  stopTask?(id: string): Promise<void>;
   check?(text: string, caller?: AttachCaller): Promise<string>;
 }
 
@@ -259,7 +261,7 @@ const digest = (text: string) => createHash("sha256").update(text).digest();
 export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   // A stop of the run's turn that failed is told each client in plain words (STOP_FAILED), on either screen.
   const given = opts.door;
-  opts = { ...opts, door: { submit: (text, id, caller) => given.submit(text, id, caller), interrupt: () => stopTold(() => given.interrupt()), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}) } };
+  opts = { ...opts, door: { submit: (text, id, caller) => given.submit(text, id, caller), interrupt: () => stopTold(() => given.interrupt()), ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}) } };
   const graceMs = opts.graceMs ?? ATTACH_HOLD_GRACE_MS;
   const idleMs = opts.idleMs ?? Infinity;
   const { heartbeatMs, silentMs, sendMax = ATTACH_SEND_MAX } = opts.liveness ?? { heartbeatMs: ATTACH_HEARTBEAT_MS, silentMs: ATTACH_IDLE_MS };
@@ -572,7 +574,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     const client = screenClient({
       rules,
       session: opts.session,
-      door: { submit: (text, id) => unsure(caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller)), interrupt: () => opts.door.interrupt() },
+      door: { submit: (text, id) => unsure(caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller)), interrupt: () => opts.door.interrupt(), ...(opts.door.stopTask ? { stopTask: opts.door.stopTask } : {}) },
       redact: opts.redact,
       ...(opts.ahead ? { ahead: opts.ahead } : {}),
       sendMax,
