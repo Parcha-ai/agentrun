@@ -123,6 +123,22 @@ test("words a long held value begins with hold back a few lines, not the rest of
   assert.ok(before.startsWith(own), `shown of it: ${JSON.stringify(own.slice(before.length, before.length + 60))}`);
 });
 
+test("a held value in the answer holds back a few lines, whatever longer one is held beside it", () => {
+  const roll = dice("beside a longer one");
+  const long = random(roll, 3000);
+  for (const length of [12, 64, 90, 400]) {
+    const value = random(roll, length);
+    const before = prose(roll, 30);
+    const text = `${before}${value} ${prose(roll, 1200)}`;
+    const whole = redactor([value, long])(text);
+    const shown = streamed(text, [value, long], roll);
+    assert.ok(whole.startsWith(shown) && whole.length - shown.length < 260, `${length}: ${whole.length - shown.length} characters behind at the end`);
+    // The longer one after it is still held back whole.
+    const cut = streamed(`${text}${long.slice(0, 1500)} ${prose(roll, 90)}`, [value, long], roll);
+    assert.ok(whole.startsWith(cut), `${length}: shown of the longer one: ${JSON.stringify(cut.slice(whole.length, whole.length + 40))}`);
+  }
+});
+
 const b64url = (roll, length) => random(roll, length, `${ALNUM}-_`);
 /** One of each kind of key's shape, made here in parts. */
 const SHAPES = {

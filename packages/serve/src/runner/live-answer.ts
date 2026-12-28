@@ -44,18 +44,24 @@ function openBlock(text: string): number {
  *    cut runs across it. */
 export function liveAnswer(redact: (text: string) => string, held: () => readonly string[]): (more: string) => string {
   let values: readonly string[] = [];
+  /** Each of them as a set of its own, for beginsHeld. */
+  let apart: readonly (readonly string[])[] = [];
   let text = "";
   let fresh = 0;
   let over = false;
   const upTo = (): number => {
     const now = held();
     // One array for one set of values: the matcher keeps what it derives of them by it.
-    if (now.length !== values.length || now.some((value, at) => value !== values[at])) values = [...now];
+    if (now.length !== values.length || now.some((value, at) => value !== values[at])) {
+      values = [...now];
+      apart = values.map((value) => [value]);
+    }
     const block = openBlock(text);
     if (block === 0) return 0;
-    // The next beginning a value could have in the text: the first, the second where the first stands, then all of it.
-    const next = BEGUN.find((most) => !beginsHeld(text, values, most)) ?? Number.POSITIVE_INFINITY;
-    const count = widestForm(values.map((value) => beginningOf(value, next)));
+    // The next beginning a value could have in the text: the first, the second where one's first stands, then all of
+    // each value whose second does (a short one's second is all of it, and a long one beside it has not begun).
+    const next = BEGUN.find((most) => !beginsHeld(text, values, most));
+    const count = widestForm(values.map((value, at) => beginningOf(value, next ?? (beginsHeld(text, apart[at]!, BEGUN[1]) ? Number.POSITIVE_INFINITY : BEGUN[1]))));
     let end = count > COUNTED_MAX ? 0 : tailStart(text, count, foldsHeld(values));
     if (block > 0) end = Math.min(end, block);
     while (end > 0 && (!/\s/.test(text[end - 1]!) || endsInScheme(text.slice(Math.max(0, end - 16), end)))) end--;
