@@ -167,7 +167,7 @@ export const PI = {
       send.key ??= randomUUID();
       const why = await sendOnce(send, signal, again);
       if (!why?.ms) return why;
-      pausing?.keeping(`${why.say} ${why.sentence}`);
+      pausing?.keeping(`${why.say} ${why.sentence}`, why.lost);
       await sleep(why.ms, undefined, { signal }).catch(() => {});
       if (signal.aborted) return why;
       pausing?.keeping();

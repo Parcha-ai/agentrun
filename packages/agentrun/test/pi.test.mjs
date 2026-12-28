@@ -923,6 +923,34 @@ test("a second message typed while one is kept stays in the editor; left during 
   assert.equal(run.err().trimEnd().split("\n").at(-1), "agentrun pi: your last message was not sent: the run was not ready.", run.err());
 });
 
+test("left while words whose first answer was lost are kept: the run may have them, and they are never said not sent", { timeout: 60_000 }, async (t) => {
+  // Sent again from the ended notice, and sent again once back on the run.
+  await Promise.all(["ended", "running"].map(async (after) => {
+    const stand = await standIn(t, {
+      answers: () => (stand.run.status === "completed" ? 404 : undefined),
+      onMessage: (_entry, { req, json, run, seen }) => {
+        if (seen.messages.length > 1) return json(503, later(3_000));
+        run.status = after === "ended" ? "completed" : "running";
+        req.socket.destroy();
+      },
+    });
+    const run = joined(t, stand);
+    await drawn(run);
+    stand.run.status = "completed";
+    await shows(run, ENDED_NOTICE);
+    say(run, "go on");
+    if (after === "ended") await shows(run, "the server did not answer");
+    else await until(async () => stand.seen.messages.length === 1 && !(await onOneLine(run)).includes(ENDED_NOTICE), "back on the run");
+    await sleep(300);
+    run.term.type("\r");
+    await shows(run, "It goes in by itself in about 3 s.");
+    run.term.type("\x04");
+    assert.equal(await within(run.code), 0, run.err());
+    assert.equal(run.err().trimEnd().split("\n").at(-1), "agentrun pi: the run may still have taken your last message: read it before you send it again.", `${after}: ${run.err()}`);
+    assert.doesNotMatch(run.err(), /was not sent/, after);
+  }));
+});
+
 /** Spawn `agentrun pi` as its own process so signals reach it as a person's do. */
 const PI_CHILD = `
 import { runLocal } from ${JSON.stringify(new URL("../lib/cli.mjs", import.meta.url).href)};

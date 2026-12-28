@@ -1619,6 +1619,16 @@ test("a kept message is not sent again once the run has gone on, or the terminal
   assert.deepEqual([left.run.posts.length, left.shim.unsent], [1, ["go on"]]);
 });
 
+test("words sent again after a lost answer and then kept are not named as not sent: `unsure` names them", async (t) => {
+  const { shim, type } = await endedShim(t, [{ refused: "no answer came", unsure: true }, notNow(5_000)], { holdMs: 20 });
+  assert.equal((await type("typed-1", "go on")).status, 422);
+  assert.equal((await type("typed-2", "go on")).status, 200);
+  await sleep(100);
+  assert.deepEqual([shim.unsent, shim.unsure], [[], "go on"]);
+  shim.close();
+  assert.deepEqual([shim.unsent, shim.unsure], [[], "go on"]);
+});
+
 test("words sent again after a lost answer keep their key when the server then says not yet, however long the wait", async (t) => {
   const lost = { refused: "no answer came", unsure: true };
   for (const [refusal, posts] of [[[{ refused: "Come back later.", about: "20 min" }], 3], [[notNow(), { refused: "Still busy.", about: "1 s", ms: 30 }], 4]]) {

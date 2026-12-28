@@ -330,7 +330,8 @@ export const CLAUDE = {
     const sayKept = () => {
       if (kept.saved.length) io.stderr.write(`  Saved in this folder: ${kept.saved.map((name) => printable(name)).join(", ")}\n`);
       if (kept.left.length) io.stderr.write(`  Not saved in this folder, still at: ${kept.left.map((path) => printable(path)).join(", ")}\n`);
-      // Last, so that it is the command's last line.
+      // Last, so that one of these is the command's last line.
+      if (shim.unsure) io.stderr.write(`${say}: the run may still have taken your message "${shim.unsure}": read it before you send it again\n`);
       for (const words of shim.unsent) io.stderr.write(`${say}: your message "${words}" was not sent: the terminal closed before the run was back\n`);
     };
     if (unstarted) {

@@ -31,7 +31,7 @@ const times = (text, words) => text.split(words).length - 1;
  *  it was launched with (SAW, once its signal handlers are in place), writes in its temp folder as the TUI does
  *  ($TMPDIR/claude-<uid>), stays FAKE_STAY_MS (FAKE_LEAVES: having left its session at once), and on SIGTERM or SIGHUP
  *  prints the resume hint Claude Code prints and writes there again a moment before it exits. With FAKE_SENDS too,
- *  FAKE_LEAVES leaves once the message is sent. FAKE_WRITES: a file of that name written into its working folder first. */
+ *  FAKE_LEAVES leaves once the message is sent, and FAKE_AGAIN types it once more first, once the first send is answered. FAKE_WRITES: a file of that name written into its working folder first. */
 const FAKE_CLAUDE = `#!/usr/bin/env node
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
 import { connect } from "node:net";
@@ -60,9 +60,14 @@ if (process.env.FAKE_LEAVES && !process.env.FAKE_SENDS) leave();
 if (process.env.FAKE_READS) setInterval(() => ask("GET", "/events?limit=500&sort_order=desc", "", (text) => text && (writeFileSync(process.env.FAKE_READS + ".next", text), renameSync(process.env.FAKE_READS + ".next", process.env.FAKE_READS))), 500);
 // FAKE_SENDS: a message typed, under the id typed-1, once the TUI is up; the file it names is written then.
 // FAKE_SENDS_AFTER: only once the session's events hold these words. FAKE_SAID: the shim's answer to it, kept there.
-const typedNow = () => (ask("POST", "/events", JSON.stringify({ events: [{ payload: { type: "user", uuid: "typed-1", message: { role: "user", content: "fix the tests" } } }] }), (text) => process.env.FAKE_SAID && (writeFileSync(process.env.FAKE_SAID + ".next", text), renameSync(process.env.FAKE_SAID + ".next", process.env.FAKE_SAID))), setTimeout(() => (writeFileSync(process.env.FAKE_SENDS, "x"), process.env.FAKE_LEAVES && leave()), 500));
+const sent = () => setTimeout(() => (writeFileSync(process.env.FAKE_SENDS, "x"), process.env.FAKE_LEAVES && leave()), 500);
+const typedNow = (again) => {
+  const once = process.env.FAKE_AGAIN && !again;
+  ask("POST", "/events", JSON.stringify({ events: [{ payload: { type: "user", uuid: again ? "typed-2" : "typed-1", message: { role: "user", content: "fix the tests" } } }] }), (text) => (once && (typedNow(true)), process.env.FAKE_SAID && (writeFileSync(process.env.FAKE_SAID + ".next", text), renameSync(process.env.FAKE_SAID + ".next", process.env.FAKE_SAID))));
+  if (!once) sent();
+};
 const after = process.env.FAKE_SENDS_AFTER;
-if (process.env.FAKE_SENDS && !after) setTimeout(typedNow, 500);
+if (process.env.FAKE_SENDS && !after) setTimeout(() => typedNow(), 500);
 else if (process.env.FAKE_SENDS) {
   const look = setInterval(() => existsSync(process.env.FAKE_READS) && readFileSync(process.env.FAKE_READS, "utf8").includes(after) && (clearInterval(look), typedNow()), 100);
 }
@@ -719,6 +724,16 @@ test("left while a message is kept for the server's wait: it is not sent, and th
   assert.equal(out.code, 0, out.err);
   assert.equal(seen.messages.length, 1);
   assert.equal(out.err.trimEnd().split("\n").at(-1), 'agentrun claude: your message "fix the tests" was not sent: the terminal closed before the run was back', out.err);
+});
+
+test("left while words whose first answer was lost are kept: the last line says the run may have them", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-kept-doubt");
+  const { base, seen } = await standIn(t, { first: "running", closeWith: { code: 1012, reason: "restarting", afterMs: 0, once: env.SAW }, endsWith: { status: "completed" }, messageAnswers: [{ lost: true }, later(10_000)] });
+  const out = await cli({ ...env, FAKE_READS: join(dir, "reads.txt"), FAKE_SENDS: join(dir, "sent"), FAKE_SENDS_AFTER: "agentrun: the run", FAKE_AGAIN: "1", FAKE_LEAVES: "1", FAKE_STAY_MS: "50000" }, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
+  assert.equal(out.code, 0, out.err);
+  assert.equal(seen.messages.length, 2);
+  assert.equal(out.err.trimEnd().split("\n").at(-1), 'agentrun claude: the run may still have taken your message "fix the tests": read it before you send it again', out.err);
+  assert.doesNotMatch(out.err, /was not sent/);
 });
 
 test("left while its run had ended, nothing typed here: its end is said, not that it holds a short while", { timeout: 60_000 }, async (t) => {

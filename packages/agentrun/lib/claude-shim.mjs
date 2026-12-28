@@ -279,6 +279,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   let away;
   let answered; // the question answered here, by its id: a read from before the answer names it once more
   let keeping; // while a message is kept for the server's wait: resolves once it went in or was given back
+  let doubted; // a kept message's first words, when an earlier send of it got no answer: the run may have it
   let givenBack = 0; // `typings` when a kept message was last given back: what was typed up to then does not go in
   let unsure; // the last message `post` got no answer for: the same words typed again go under its key, so they are one message
   // Said here with no session: the run's own copy comes in the next history under another uuid, on a new day with a line
@@ -641,12 +642,14 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     // Not yet: kept for the wait the server names, then sent once more.
     if (sent.ms) {
       keeping = new Promise((resolve) => (settle = resolve));
-      held.set(payload, firstWords(payload.message?.content));
+      doubted = again ? firstWords(payload.message?.content) : undefined;
+      held.set(payload, again ? undefined : firstWords(payload.message?.content));
       away = { ended: was.ended };
       note(`agentrun: ${sent.refused} ${sent.sentence}`);
       await new Promise((resolve) => setTimeout(resolve, sent.ms).unref());
       if (shut) return "agentrun: closed";
       held.delete(payload);
+      doubted = undefined;
       sent = await send();
     }
     const { id, moved, unsure: lostAnswer } = sent;
@@ -857,7 +860,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const proxyUrl = new URL(`http://127.0.0.1:${port}`);
   proxyUrl.username = "agentrun";
   proxyUrl.password = secret;
-  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, get unsent() { return [...held.values()].filter((words) => words !== undefined); }, note };
+  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, get unsent() { return [...held.values()].filter((words) => words !== undefined); }, get unsure() { return doubted; }, note };
 }
 
 /** The TUI's dummy login: valid at the shim alone, which never checks it. In the env, not a credentials file: on macOS
