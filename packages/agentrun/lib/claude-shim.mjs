@@ -241,8 +241,8 @@ const RENAME_MS = 50;
  * only where the run was paused before it. `post(text, key, was)` sends the run a message without a session, as the answer
  * to the question `was` (`state`'s answer) names, or to go on after its end: `{ id }`, `{ moved: true }` when the run
  * no longer waits on that question, or `{ refused }` in words, with `unsure` when no answer came and the run may have the
- * message (`words`: what the server did say), or with `ms` and `sentence` (pane.mjs notYet) when the message is to be kept that
- * long and sent once more. The same key twice is one message.
+ * message (`words`: what the server did say), or with pane.mjs notYet's fields when it is refused for now: with `ms`, the
+ * message is kept that long and sent once more. The same key twice is one message.
  */
 export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, folderMs = 1_000, firstMs = 60_000, holdMs = 20_000, silentMs = silentMsOf(), awayMs = 2_000, state = async () => ({}), post }) {
   const sessionId = sessionIdOf(runId);
@@ -656,7 +656,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       keeping = undefined;
       settle();
     }
-    if (!moved) unsure = lostAnswer ? { text, key, to: was.id } : undefined;
+    // One sent again keeps its key past a refusal for now (`about`), which says nothing of the first try.
+    if (!moved) unsure = lostAnswer || (again && sent.about) ? { text, key, to: was.id } : undefined;
     if (moved || refused) {
       // The question or the end stands as before, unless a session came meanwhile, or the run is past it: read again then.
       if (moved) wake?.(false);

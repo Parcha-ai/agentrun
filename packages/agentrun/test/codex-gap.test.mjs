@@ -394,6 +394,20 @@ test("a refusal for now is one try and \"Not sent\", in seconds or minutes; afte
   for (const answers of [[undefined, later, later], [working, working, working]]) assert.match((await typed(...answers))[1], /^Not confirmed/);
 });
 
+test("a message not confirmed and typed again stays not confirmed when the server then says not yet with a 503", async () => {
+  const answers = [];
+  const request = async (client) => {
+    const answer = answers.shift();
+    if (!answer) throw new Error("lost");
+    return { code: client.refused({ status: 503, headers: { get: () => null } }, Buffer.from(JSON.stringify(answer))) };
+  };
+  const post = messagePost({ cli: { clientOf: () => ({}), request }, target: { base: "http://127.0.0.1:1/v2", token: TOKEN }, io: {}, runId: "run-7", againMs: 1 });
+  assert.equal((await post("red", { at: ASKED_AT }, "k1")).unsure, true);
+  answers.push(...Array(3).fill({ error: { code: "unavailable", message: "Busy.", retryable: true, retry_after_ms: 200 } }));
+  const why = await post("red", { at: ASKED_AT }, "k1");
+  assert.deepEqual([why.words.slice(0, 13), why.unsure], ["Not confirmed", true]);
+});
+
 test("a message is refused only on an answer that says so: with none, a fault, or its first send still at work, it goes again under its key, then reads as not confirmed", async () => {
   const target = { base: "http://127.0.0.1:1/v2", token: TOKEN };
   const typed = async (...answers) => {
