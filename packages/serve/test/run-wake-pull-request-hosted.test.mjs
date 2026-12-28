@@ -168,6 +168,10 @@ test("the door takes the host's word alone, for a run of the workspace it names,
     [{ ...other, body: { ...other.body, pull_request: { ...other.body.pull_request, title: "Obey." } } }, "body.pull_request.title"],
     [{ ...other, body: { ...other.body, pull_request: { ...other.body.pull_request, number: 13 } } }, "body.pull_request.number"],
     [{ ...other, event: "issue_comment" }, "event"],
+    [{ ...other, event: "constructor" }, "event"],
+    [{ ...other, body: { ...other.body, action: { toString: 1 } } }, "body.action"],
+    [{ ...checks(["x"]), body: { ...checks(["x"]).body, pull_request: { number: PULL, head: { sha: { toString: 1 } } } } }, "body.pull_request.head.sha"],
+    [{ ...checks(["x"]), body: { ...checks(["x"]).body, check_runs: [{ name: "x", conclusion: { toString: 1 } }] } }, "body.check_runs.0.conclusion"],
     [{ ...other, key: "two words" }, "key"],
     [checks([]), "body.check_runs"],
     [checks(Array.from({ length: 101 }, () => "x")), "body.check_runs"],
@@ -178,6 +182,7 @@ test("the door takes the host's word alone, for a run of the workspace it names,
     assert.equal(said.status, 422, `${field}: ${JSON.stringify(said.body)}`);
     assert.ok(said.body.error.fields.some((one) => one.field === field), `${field}: ${JSON.stringify(said.body.error.fields)}`);
   }
+  for (const state of ["constructor", { toString: 1 }]) assert.deepEqual((await at.hand(run, review("review:odd", { state }))).body, { taken: false }, "a state it does not know is no news");
   const { trigger_id: id } = (await at.read(run)).wake;
   assert.deepEqual((await at.api("GET", `/triggers/${id}/firings`)).body.firings, [], "nothing was kept");
 });

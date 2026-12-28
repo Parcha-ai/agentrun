@@ -29,6 +29,8 @@ const FAILED = ["failure", "timed_out", "startup_failure", "action_required"];
 const REVIEWS: Readonly<Record<string, string>> = { approved: "approved it", changes_requested: "asked for changes", commented: "commented" };
 
 const at = (value: unknown, ...path: string[]): unknown => path.reduce<unknown>((one, key) => (isObject(one) ? one[key] : undefined), value);
+/** `value` when it is text, else "": what a body carries where a word belongs may be anything. */
+const word = (value: unknown): string => (typeof value === "string" ? value : "");
 /** A check's name as a line may carry it: its letters, digits and plain marks, 80 characters at most. */
 const plain = (value: unknown): string => (typeof value === "string" ? value.replace(/[^\p{L}\p{N} .,()/:+_-]/gu, "").trim().slice(0, 80) : "") || "unnamed";
 /** `value` when it is a link into `repository` on the host that names it. */
@@ -77,7 +79,7 @@ export function pullNews(pull: WatchedPull, event: string | undefined, doc: unkn
     const pulls = at(check, "pull_requests");
     const mine = Array.isArray(pulls) ? pulls.find((one) => at(one, "number") === pull.number) : undefined;
     const head = at(check, "head_sha");
-    if (action !== "completed" || !mine || typeof head !== "string" || !SHA.test(head) || at(mine, "head", "sha") !== head || !FAILED.includes(String(at(check, "conclusion")))) return undefined;
+    if (action !== "completed" || !mine || typeof head !== "string" || !SHA.test(head) || at(mine, "head", "sha") !== head || !FAILED.includes(word(at(check, "conclusion")))) return undefined;
     const link = linkIn(at(check, "html_url"), repository);
     return { line: `Check "${plain(at(check, "name"))}" ended ${String(at(check, "conclusion"))} on commit ${head.slice(0, 12)}${link ? `: ${link}` : "."}`, head };
   }
@@ -89,10 +91,11 @@ export function pullNews(pull: WatchedPull, event: string | undefined, doc: unkn
   if (event === "pull_request" && action === "closed") return { line: `The pull request was ${at(doc, "pull_request", "merged") === true ? "merged" : "closed without a merge"}: ${page}`, closed: true };
   if (event === "pull_request_review" && action === "submitted") {
     const login = at(doc, "review", "user", "login");
-    const said = REVIEWS[String(at(doc, "review", "state")).toLowerCase()];
+    const state = word(at(doc, "review", "state")).toLowerCase();
+    const said = Object.hasOwn(REVIEWS, state) ? REVIEWS[state] : undefined;
     if (typeof login !== "string" || !LOGIN.test(login) || !said) return undefined;
     const bot = at(doc, "review", "user", "type") === "Bot";
-    if (!judged && (bot ? app !== undefined && login.toLowerCase() === `${app.toLowerCase()}[bot]` : !TRUSTED.includes(String(at(doc, "review", "author_association"))))) return undefined;
+    if (!judged && (bot ? app !== undefined && login.toLowerCase() === `${app.toLowerCase()}[bot]` : !TRUSTED.includes(word(at(doc, "review", "author_association"))))) return undefined;
     return { line: `A review: ${login} ${said}: ${linkIn(at(doc, "review", "html_url"), repository) ?? page}` };
   }
   return undefined;
@@ -126,23 +129,24 @@ export function handedEvent(body: Json): HandedEvent | { readonly issues: InputI
   if (typeof key !== "string" || key.length > HANDED_KEY_MAX || !/^[\x21-\x7e]+$/.test(key)) bad("key", `key names the event, the same each time it is sent: 1 to ${HANDED_KEY_MAX} printable characters.`);
   const pull = watchedPull(body.pull_request);
   if (!pull) bad("pull_request", 'pull_request is { repository: "owner/name", number }, as the run named it.');
-  if (typeof event !== "string" || !Object.hasOwn(HANDED, event)) bad("event", `event is one of ${Object.keys(HANDED).join(", ")}.`);
+  const actions = typeof event === "string" && Object.hasOwn(HANDED, event) ? HANDED[event] : undefined;
+  if (!actions) bad("event", `event is one of ${Object.keys(HANDED).join(", ")}.`);
   const doc = body.body;
   const review = event === "pull_request_review";
   const checks = event === "check_runs";
   if (only(doc, "body", ["action", "repository", "pull_request", ...(review ? ["review"] : []), ...(checks ? ["check_runs"] : [])])) {
-    if (typeof event === "string" && !HANDED[event]?.includes(String(doc.action))) bad("body.action", `the action of ${event} is ${HANDED[event]?.join(" or ") ?? "missing"}.`);
+    if (actions && !actions.includes(word(doc.action))) bad("body.action", `the action of ${event} is ${actions.join(" or ")}.`);
     only(doc.repository, "body.repository", ["full_name"]);
     if (watchedPull({ repository: at(doc, "repository", "full_name"), number: 1 }) === undefined) bad("body.repository.full_name", "full_name is owner/name, as it is now.");
     if (only(doc.pull_request, "body.pull_request", ["number", "html_url", "merged", "head"]) && doc.pull_request.head !== undefined) only(doc.pull_request.head, "body.pull_request.head", ["sha"]);
     if (pull && at(doc, "pull_request", "number") !== pull.number) bad("body.pull_request.number", "number is that of pull_request.");
-    if ((checks || doc.action === "synchronize") && !SHA.test(String(at(doc, "pull_request", "head", "sha")))) bad("body.pull_request.head.sha", "sha is the commit, 40 hex characters.");
+    if ((checks || doc.action === "synchronize") && !SHA.test(word(at(doc, "pull_request", "head", "sha")))) bad("body.pull_request.head.sha", "sha is the commit, 40 hex characters.");
     if (review && only(doc.review, "body.review", ["state", "html_url", "user"])) only(doc.review.user, "body.review.user", ["login", "type"]);
     if (checks) {
       const runs = doc.check_runs;
       if (!Array.isArray(runs) || runs.length === 0 || runs.length > CHECKS_HANDED) bad("body.check_runs", `check_runs lists the failed checks, 1 to ${CHECKS_HANDED}.`);
       else runs.forEach((one, index) => {
-        if (only(one, `body.check_runs.${index}`, ["name", "conclusion", "html_url"]) && !FAILED.includes(String(one.conclusion))) bad(`body.check_runs.${index}.conclusion`, `conclusion is one of ${FAILED.join(", ")}.`);
+        if (only(one, `body.check_runs.${index}`, ["name", "conclusion", "html_url"]) && !FAILED.includes(word(one.conclusion))) bad(`body.check_runs.${index}.conclusion`, `conclusion is one of ${FAILED.join(", ")}.`);
       });
     }
   }
