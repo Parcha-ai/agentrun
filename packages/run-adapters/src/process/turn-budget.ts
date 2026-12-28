@@ -272,19 +272,19 @@ export class TurnBudget {
 
   /** Count only the text within the result limit. The host tool and the final result hook see the same text, so keep
    *  its charge on the claim until settlement. A cut uses the measured density and keeps the original length in its note. */
-  async bound(callId: string, text: string, max: number, error: boolean): Promise<{ text: string; truncated?: true; charge: number }> {
+  async bound(callId: string, text: string, max: number, error: boolean, firstLine?: number): Promise<{ text: string; truncated?: true; charge: number }> {
     const fixed = this.#claims.get(callId)?.fixed;
     if (!fixed) {
-      const result = boundTo(text, max, { error });
+      const result = boundTo(text, max, { error, firstLine });
       return { ...result, charge: result.text.length };
     }
     if (fixed.measured?.text === text) return fixed.measured;
-    let result = boundTo(text, fixed.limit, { error });
+    let result = boundTo(text, fixed.limit, { error, firstLine });
     let charge = await TurnBudget.resultCharge(result.text);
     // A prefix can be denser than the full result. Count the kept text and its note after each cut.
     for (let cuts = 0; charge > fixed.reserved && cuts < MAX_RESULT_CUTS; cuts++) {
       const limit = Math.floor(result.text.length * fixed.reserved / charge);
-      const cut = boundTo(text, limit, { error });
+      const cut = boundTo(text, limit, { error, firstLine });
       if (cut.text === result.text) break;
       result = cut;
       // Keep the full share charged so the remaining calls still get equal shares.

@@ -3,6 +3,7 @@
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { type DriveContext, EffectFailure, type EffectError, type HostTool, hostToolIO, type ReplayPolicy, type ToolOutput } from '../kernel/index.js';
 import { type GateAnswer, type GateCall, HOST_RESULT_MAX_CHARS, type HostTool as AdapterTool, type JsonValue, type NestedCalls, type ToolImage } from '../types.js';
+import { hostToolDefs } from '../kernel/registry/defs.js';
 import { TurnBudget } from './turn-budget.js';
 
 /**
@@ -119,11 +120,22 @@ export interface ResultBound {
   kept: number;
   whole: number;
   max: number;
+  /** Absent on character cuts, including records from before line paging. */
+  firstLine?: number;
+}
+
+const lineTools = new Set(hostToolDefs({ shell: 'none', maxExecS: 0 }).filter((tool) => tool.lineOffset).map((tool) => tool.name));
+
+export function firstLineOf(name: string, args: unknown): number | undefined {
+  if (!lineTools.has(name)) return undefined;
+  const offset = (args as { offset?: number } | null)?.offset ?? 1;
+  return Number.isSafeInteger(offset) && offset > 0 ? offset : undefined;
 }
 
 const isBound = (value: unknown): value is ResultBound => {
   const v = value as Partial<ResultBound> | null;
-  return typeof v === 'object' && v !== null && [v.kept, v.whole, v.max].every((n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0);
+  return typeof v === 'object' && v !== null && (v.firstLine === undefined || (Number.isSafeInteger(v.firstLine) && v.firstLine > 0))
+    && [v.kept, v.whole, v.max].every((n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0);
 };
 
 /** A call the gate parked: held, never answered here, until `signal` is aborted (the run parked and this process lets
@@ -173,7 +185,7 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
    * (not one nested in a tool's), to its claim on the turn. A cut is recorded by its lengths (`boundKey`), once; a call
    * whose cut is recorded is cut again by that record, so a replay hands the harness what the first run did.
    */
-  const deliver = async (callId: string, whole: string, nested?: true, error?: true): Promise<{ text: string; truncated?: true }> => {
+  const deliver = async (callId: string, whole: string, nested?: true, error?: true, firstLine?: number): Promise<{ text: string; truncated?: true }> => {
     const key = boundKey(callId);
     const recorded = ctx.state().effects.get(key);
     const known = recorded?.status === 'completed' && isBound(recorded.output) ? recorded.output : undefined;
@@ -183,7 +195,7 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
     const claims = known || script ? undefined : options.turnNow ? options.turnNow() : turn;
     if (claims) await claims.ready();
     const max = known ? known.max : Math.min(resultMaxChars(options.budget), script ? Infinity : charsWithin(whole, options.budget?.maxBytes), claims ? claims.claim(callId, options.budget?.contextWindow) : HOST_RESULT_MAX_CHARS);
-    const { text, truncated, bound } = boundTo(whole, max, { script, error: Boolean(error) });
+    const { text, truncated, bound } = boundTo(whole, max, { script, error: Boolean(error), firstLine: known ? known.firstLine : firstLine });
     claims?.settle(callId, text.length);
     await claims?.kept();
     if (bound && !known) await ctx.effect(key, { name: 'bound', replay: 'safe', input: null }, async () => bound);
@@ -241,7 +253,7 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
         );
         // A tool answers in text, or in text with images (a screenshot) and its value: they come back as recorded.
         const { text: whole, images, structured } = typeof output === 'object' && output !== null ? (output as ToolOutput) : { text: String(output), images: undefined, structured: undefined };
-        const { text, truncated } = await deliver(callId, String(whole), nested);
+        const { text, truncated } = await deliver(callId, String(whole), nested, undefined, firstLineOf(tool.name, args));
         if (fresh && live) ctx.live({ type: 'tool_end', name: tool.name, callId, result: text, ...(truncated ? { truncated } : {}) });
         return { text, isError: false, ...(images?.length ? { images } : {}), ...(structured !== undefined ? { structured } : {}), ...(truncated ? { truncated } : {}) };
       } catch (err) {
@@ -279,7 +291,7 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
       // effect's failure does, so the harness is never handed it.
       const handed = async (whole: string, error?: true): Promise<{ text: string; truncated?: true }> => {
         try {
-          return await deliver(callId, whole, nested, error);
+          return await deliver(callId, whole, nested, error, firstLineOf(tool.name, args));
         } catch (err) {
           ctx.halt?.(err);
           throw err;
@@ -464,10 +476,24 @@ function isJsonDocument(text: string): boolean {
  *  when it was. The window's note wherever `max` is under HOST_RESULT_MAX_CHARS. `script`: a code-mode script's read,
  *  which computes on what it is handed: a JSON document past the bound is handed as a note alone (scriptCutNote).
  *  `error`: a failed call's error, which a refusal never hides whole: its first line stays (errorRefusedNote). */
-export function boundTo(text: string, max: number, how: { script?: boolean; error?: boolean } = {}): { text: string; truncated?: true; bound?: ResultBound } {
+export function boundTo(text: string, max: number, how: { script?: boolean; error?: boolean; firstLine?: number } = {}): { text: string; truncated?: true; bound?: ResultBound } {
   if (text.length <= max || text.length <= RESULT_ALWAYS_WHOLE_CHARS) return { text };
   if (how.script && !how.error && isJsonDocument(text)) return { text: scriptCutNote(text.length, max, max < HOST_RESULT_MAX_CHARS), truncated: true, bound: { kept: 0, whole: text.length, max } };
   const windowed = max < HOST_RESULT_MAX_CHARS;
+  const { firstLine } = how;
+  if (firstLine !== undefined && !how.error) {
+    const why = windowed ? " to fit this model's context window" : '';
+    const prefix = text.slice(0, max);
+    let next = firstLine + (prefix.match(/\n/g)?.length ?? 0);
+    for (let end = prefix.lastIndexOf('\n'); end >= 0; end = prefix.lastIndexOf('\n', end - 1)) {
+      const note = `[kept lines ${firstLine}-${next - 1}: the rest was cut${why}. Use offset=${next} to continue.]`;
+      if (end + 1 + note.length <= max) {
+        return { text: prefix.slice(0, end + 1) + note, truncated: true, bound: { kept: end + 1, whole: text.length, max, firstLine } };
+      }
+      if (end === 0) break;
+      next--;
+    }
+  }
   // The note's own length counted at the bound: what is kept is never longer than that, so neither is its note.
   let kept = max - cutNote(max, text.length, windowed).length;
   if (kept < RESULT_LEAST_KEPT_CHARS) return { text: how.error ? errorRefusedNote(text, max) : refusedNote(text.length, max), truncated: true, bound: { kept: 0, whole: text.length, max } };

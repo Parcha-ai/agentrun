@@ -23,6 +23,7 @@ export type ToolDef = {
   readonly parameters: object;
   /** A call the kernel may run again after a crash (it changes nothing). */
   readonly replaySafe: boolean;
+  readonly lineOffset?: true;
   /** A shell tool: held to bash's setting; a watcher runs unasked under ask. */
   readonly shell?: { readonly family: "bash"; readonly watcher: boolean };
 };
@@ -152,7 +153,7 @@ const host = (name: string, toolkit: "fs" | "shell", description: string, parame
 export function hostToolDefs(options: { maxExecS: number; shell: ShellPlace; grep?: boolean }): readonly ToolDef[] {
   const { maxExecS, shell } = options;
   const defs: ToolDef[] = [
-    host("read", "fs", shell === "computer" ? `${READ_WORDS}${READ_IMAGE_SENTENCE}` : READ_WORDS, READ_PARAMETERS, true),
+    { ...host("read", "fs", shell === "computer" ? `${READ_WORDS}${READ_IMAGE_SENTENCE}` : READ_WORDS, READ_PARAMETERS, true), lineOffset: true },
     host("write", "fs", WRITE_WORDS, WRITE_PARAMETERS, false),
     host("edit", "fs", EDIT_WORDS, EDIT_PARAMETERS, false),
   ];
