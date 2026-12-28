@@ -2194,6 +2194,44 @@ test("the TUI's config puts Codex on its own screen: the person's [tui] table ke
   assert.match(quoted, /\[tui\]\ntheme = "dark"\nalternate_screen = "always"\n/);
 });
 
+for (const [format, eol, item, comment] of [
+  ["LF", "\n", '"agent-turn-complete"', ""],
+  ["CRLF", "\r\n", '"agent]#turn"', " # ignore ] ["],
+]) {
+  test(`Codex lists (${format}) keep the first item on the opening line`, async () => {
+    const { tuiConfig } = await import("../lib/codex.mjs");
+    const lines = ["[tui]", `notifications = [${item},${comment}`, '  "approval-requested"]', 'theme = "dark"'];
+    assert.ok(tuiConfig(lines.join(eol)).includes(lines.join("\n")));
+  });
+
+  test(`Codex lists (${format}) close on the last item before later settings`, async () => {
+    const { tuiConfig } = await import("../lib/codex.mjs");
+    const lines = ["[tui]", "notifications = [", `  ${item},${comment}`, '  "b"]', 'theme = "dark"', "[features]", "x = true"];
+    const result = tuiConfig(lines.join(eol));
+    assert.match(result, /theme = "dark"\nalternate_screen = "always"\n\n\[features\]\nx = true/);
+    assert.ok(result.includes(lines.slice(0, 4).join("\n")));
+  });
+
+  test(`Codex lists (${format}) allow model and effort after nested rows`, async () => {
+    const { ownModel, ownEffort } = await import("../lib/codex.mjs");
+    const own = ["x = [", `  [${item}, "b"],${comment}`, "]", 'model = "gpt-x"', 'model_reasoning_effort = "medium"'].join(eol);
+    assert.deepEqual([ownModel(own), ownEffort(own)], ["gpt-x", "medium"]);
+  });
+}
+
+test("Codex lists under excluded keys leave only the following settings", async () => {
+  const { tuiConfig } = await import("../lib/codex.mjs");
+  const next = "hide_agent_reasoning = true";
+  assert.equal(tuiConfig(`x = [\n  ["a", "b"]]\n${next}`), tuiConfig(next));
+});
+
+test("Codex lists without a closing bracket leave only the preceding settings", async () => {
+  const { tuiConfig, ownModel } = await import("../lib/codex.mjs");
+  const before = '[tui]\ntheme = "dark"';
+  assert.equal(tuiConfig(`${before}\nnotifications = ["a",\n  "b"`), tuiConfig(before));
+  assert.equal(ownModel('x = [\nmodel = "inside"'), undefined);
+});
+
 test("agentrun codex: --max-cost-usd on a run already started (--run) is said not applied, with the run's cap and how to raise it", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-cap-kept");
   const cwd = checkout(dir, "https://github.com/acme/widget", base0);
