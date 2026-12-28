@@ -398,6 +398,7 @@ function threadView() {
   let open = 0;
   const rolloutListeners: ((line: string) => void)[] = [];
   const answerListeners: ((exec?: string) => void)[] = [];
+  const wordsListeners: ((id: string) => void)[] = [];
   const answeredListeners: ((callIds: readonly string[]) => void)[] = [];
   let unclear: ((answer: string) => Promise<boolean>) | undefined;
   const announce: Announce = {
@@ -411,6 +412,9 @@ function threadView() {
       announced = open > 1 ? UNWATCHED : undefined;
       for (const listener of answerListeners) listener();
     },
+    words: (id) => {
+      for (const listener of wordsListeners) listener(id);
+    },
     exec: (callId, input) => {
       script = { callId, input: input ?? "" };
       announced = open > 1 || announced === UNWATCHED ? UNWATCHED : callId;
@@ -422,12 +426,13 @@ function threadView() {
       for (const listener of answeredListeners) listener(callIds);
     },
   };
-  const reads: Pick<SessionMachine, "announcedExec" | "announcedInput" | "onRolloutLine" | "onAnswer" | "onAnswered" | "onUnclear"> = {
+  const reads: Pick<SessionMachine, "announcedExec" | "announcedInput" | "onRolloutLine" | "onAnswer" | "onWords" | "onAnswered" | "onUnclear"> = {
     onUnclear: (ask) => void (unclear = ask),
     announcedExec: () => announced,
     announcedInput: (callId) => (script?.callId === callId ? script.input : undefined),
     onRolloutLine: (listener) => void rolloutListeners.push(listener),
     onAnswer: (listener) => void answerListeners.push(listener),
+    onWords: (listener) => void wordsListeners.push(listener),
     onAnswered: (listener) => void answeredListeners.push(listener),
   };
   return { announce, reads, line: (line: string) => rolloutListeners.forEach((listener) => listener(line)) };
