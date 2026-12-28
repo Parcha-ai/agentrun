@@ -7292,6 +7292,21 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   // An agent's own fields this server always sends (agents-store.ts agentView), on a read, a list and a write's answer.
   const agentSchema = schemas.Agent as Json & { required: string[] };
   agentSchema.required = [...agentSchema.required, ...AGENT_FIELDS_SENT];
+  // How its runs stand now, on a read of an agent and on the list, never on a write's answer (routes/agents.ts standing).
+  const agentRuns = (schemas.Agent as Json & { properties: Record<string, Json & { properties: Json }> }).properties.runs!;
+  const summary = (schemas.RunSummary as Json & { properties: Json }).properties;
+  const standing = (description: string, schema: Json = { type: "integer", minimum: 0 }): Json => ({ ...schema, description, readOnly: true, "x-agentrun-serve": "agentstanding/1" });
+  Object.assign(agentRuns.properties, {
+    asks: standing("Of the runs GET /runs lists for the agent: how many wait for a person's answer to a question (`pending.kind` question). This and the fields after it are as the runs list last showed each run, so one that moved a moment ago may count as before. They are on GET /agents and GET /agents/{agent_id}, not on a write's answer."),
+    waiting: standing("How many wait for something else of a person's: an approval, a higher cap, a hand on the browser or computer. A turn a person stopped waits for nobody and is not counted."),
+    working: standing("How many are working."),
+    queued: standing("How many are queued."),
+    last_at: standing("When its newest run started; null when it has none.", { type: ["string", "null"], format: "date-time" }),
+    top: standing("The one run to show for the agent, as the runs list shows it: the one that asked last, else the one that waits since last, else the newest working, else the newest queued. Null when none of them is there, and for a moment while its listing is being built.", {
+      oneOf: [{ type: "object", additionalProperties: false, required: ["run_id", "title", "status", "pending"], properties: Object.fromEntries(["run_id", "title", "status", "pending"].map((field) => [field, summary[field]])) }, { type: "null" }],
+    }),
+  });
+  fields.push(...["asks", "waiting", "working", "queued", "last_at", "top"].map((field) => `Agent.runs.${field}`));
   // The capabilities this server always sends (server.ts capabilitiesWith: models, places, tools, learning, switches and harnesses; place.ts placesOf:
   // places.default_place), required with the contract's, so a client may read them as there.
   const capabilities = schemas.Capabilities as Json & { required: string[]; properties: Record<string, Json & { required: string[] }> };

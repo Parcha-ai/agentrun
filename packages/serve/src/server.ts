@@ -4201,6 +4201,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     agentExtra, metaSeen, shellOfRevision, runBlockersOf,
     triggers, registry, harnesses, metaPackaged,
     packageNow: () => options.triggerClock?.now() ?? Date.now(),
+    standingOf: (agentIds, origin) => standingOf(agentIds, origin),
   });
   const runComputers = runComputerRoutes({
     store, ctx, sealKey, needRun, bodyOf, send, refuseHarness, bytesOf, watchProcess,
@@ -4238,7 +4239,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
     wakes: runWakes(env),
   });
-  const { listRuns, listAllRuns } = runListRoutes({
+  const { listRuns, listAllRuns, standingOf } = runListRoutes({
     store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, wakes: runWakes(env),
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
   });

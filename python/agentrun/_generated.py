@@ -22,6 +22,18 @@ __all__ = [
     "AgentOwnComputer",
     "AgentRunBlockers",
     "AgentRuns",
+    "AgentRunsTop",
+    "AgentRunsTopPending1",
+    "AgentRunsTopPending1QuestionsItem",
+    "AgentRunsTopPending1QuestionsItemOptionsItem",
+    "AgentRunsTopPending2",
+    "AgentRunsTopPending3",
+    "AgentRunsTopPending3Allowance",
+    "AgentRunsTopPending4",
+    "AgentRunsTopPending5",
+    "AgentRunsTopPending6",
+    "AgentRunsTopPending6PlanLimit",
+    "AgentRunsTopPending7",
     "AgentSourceSync",
     "AgentTemplate",
     "AgentToolsItem",
@@ -460,6 +472,18 @@ __all__ = [
     "GetAgentResponseOwnComputer",
     "GetAgentResponseRunBlockers",
     "GetAgentResponseRuns",
+    "GetAgentResponseRunsTop",
+    "GetAgentResponseRunsTopPending1",
+    "GetAgentResponseRunsTopPending1QuestionsItem",
+    "GetAgentResponseRunsTopPending1QuestionsItemOptionsItem",
+    "GetAgentResponseRunsTopPending2",
+    "GetAgentResponseRunsTopPending3",
+    "GetAgentResponseRunsTopPending3Allowance",
+    "GetAgentResponseRunsTopPending4",
+    "GetAgentResponseRunsTopPending5",
+    "GetAgentResponseRunsTopPending6",
+    "GetAgentResponseRunsTopPending6PlanLimit",
+    "GetAgentResponseRunsTopPending7",
     "GetAgentResponseSourceSync",
     "GetAgentResponseTemplate",
     "GetAgentResponseToolsItem",
@@ -2282,9 +2306,145 @@ class SecretMeta(TypedDict):
     changed_at: str | None
 
 
-class AgentRuns(TypedDict):
+class _AgentRunsRequired(TypedDict):
     count: int
     live: int
+
+
+class AgentRuns(_AgentRunsRequired, total=False):
+    asks: int
+    waiting: int
+    working: int
+    queued: int
+    last_at: str | None
+    top: AgentRunsTop | None
+
+
+class AgentRunsTop(TypedDict):
+    run_id: Id
+    title: str
+    status: RunStatus
+    pending: AgentRunsTopPending1 | AgentRunsTopPending2 | AgentRunsTopPending3 | AgentRunsTopPending4 | AgentRunsTopPending5 | AgentRunsTopPending6 | AgentRunsTopPending7 | None
+
+
+RunStatus: TypeAlias = "Literal[\"queued\", \"working\", \"paused\", \"input_required\", \"completed\", \"failed\", \"cancelled\"]"
+
+
+class _AgentRunsTopPending1Required(TypedDict):
+    kind: Literal["question"]
+    question: str
+    asked_at: str
+
+
+class AgentRunsTopPending1(_AgentRunsTopPending1Required, total=False):
+    questions: list[AgentRunsTopPending1QuestionsItem]
+    first_question: str
+    question_count: int
+    expires_at: str
+
+
+class _AgentRunsTopPending1QuestionsItemRequired(TypedDict):
+    question: str
+    multiSelect: bool
+
+
+class AgentRunsTopPending1QuestionsItem(_AgentRunsTopPending1QuestionsItemRequired, total=False):
+    header: str
+    options: list[AgentRunsTopPending1QuestionsItemOptionsItem]
+
+
+class _AgentRunsTopPending1QuestionsItemOptionsItemRequired(TypedDict):
+    label: str
+
+
+class AgentRunsTopPending1QuestionsItemOptionsItem(_AgentRunsTopPending1QuestionsItemOptionsItemRequired, total=False):
+    description: str
+    preview: str
+    left_out: list[Literal["description", "preview"]]
+
+
+class _AgentRunsTopPending2Required(TypedDict):
+    kind: Literal["approval"]
+    id: str
+    tool: str
+    call_id: str
+    args_preview: str
+    requested_at: str
+
+
+class AgentRunsTopPending2(_AgentRunsTopPending2Required, total=False):
+    summary: str
+    asks_because: str
+    child: str
+    price: float | Literal["not metered"] | Literal["priced by usage"]
+    destructive: Literal[True]
+
+
+class _AgentRunsTopPending3Required(TypedDict):
+    kind: Literal["budget"]
+    cap_usd: float
+    said: str
+    at: str
+
+
+class AgentRunsTopPending3(_AgentRunsTopPending3Required, total=False):
+    limit: Literal["user", "guard"]
+    spent_usd: float
+    held_usd: float
+    needs_usd: float
+    least_cap_usd: float
+    suggested_cap_usd: float
+    allowance: AgentRunsTopPending3Allowance
+    node: str | None
+
+
+class AgentRunsTopPending3Allowance(TypedDict):
+    provider: str | None
+    allowance_left_usd: float | None
+    pool_left_usd: float
+
+
+class AgentRunsTopPending4(TypedDict):
+    kind: Literal["browser"]
+    instruction: str
+    completion_condition: str
+    asked_at: str
+    expires_at: str
+
+
+class AgentRunsTopPending5(TypedDict):
+    kind: Literal["computer"]
+    computer: Literal["desktop", "phone"]
+    instruction: str
+    completion_condition: str
+    asked_at: str
+    expires_at: str
+
+
+class _AgentRunsTopPending6Required(TypedDict):
+    kind: Literal["stopped"]
+
+
+class AgentRunsTopPending6(_AgentRunsTopPending6Required, total=False):
+    reason: str
+    message: str
+    plan_limit: AgentRunsTopPending6PlanLimit
+
+
+class _AgentRunsTopPending6PlanLimitRequired(TypedDict):
+    status: Literal["allowed", "allowed_warning", "rejected"]
+
+
+class AgentRunsTopPending6PlanLimit(_AgentRunsTopPending6PlanLimitRequired, total=False):
+    limit: str
+    used_percent: float
+    resets_at: str
+
+
+class AgentRunsTopPending7(TypedDict):
+    kind: Literal["model_key_spent"]
+    said: str
+    at: str
 
 
 class AgentSourceSync(TypedDict):
@@ -2967,9 +3127,142 @@ class GetAgentResponse(_GetAgentResponseRequired, total=False):
     warnings: list[InputIssue]
 
 
-class GetAgentResponseRuns(TypedDict):
+class _GetAgentResponseRunsRequired(TypedDict):
     count: int
     live: int
+
+
+class GetAgentResponseRuns(_GetAgentResponseRunsRequired, total=False):
+    asks: int
+    waiting: int
+    working: int
+    queued: int
+    last_at: str | None
+    top: GetAgentResponseRunsTop | None
+
+
+class GetAgentResponseRunsTop(TypedDict):
+    run_id: Id
+    title: str
+    status: RunStatus
+    pending: GetAgentResponseRunsTopPending1 | GetAgentResponseRunsTopPending2 | GetAgentResponseRunsTopPending3 | GetAgentResponseRunsTopPending4 | GetAgentResponseRunsTopPending5 | GetAgentResponseRunsTopPending6 | GetAgentResponseRunsTopPending7 | None
+
+
+class _GetAgentResponseRunsTopPending1Required(TypedDict):
+    kind: Literal["question"]
+    question: str
+    asked_at: str
+
+
+class GetAgentResponseRunsTopPending1(_GetAgentResponseRunsTopPending1Required, total=False):
+    questions: list[GetAgentResponseRunsTopPending1QuestionsItem]
+    first_question: str
+    question_count: int
+    expires_at: str
+
+
+class _GetAgentResponseRunsTopPending1QuestionsItemRequired(TypedDict):
+    question: str
+    multiSelect: bool
+
+
+class GetAgentResponseRunsTopPending1QuestionsItem(_GetAgentResponseRunsTopPending1QuestionsItemRequired, total=False):
+    header: str
+    options: list[GetAgentResponseRunsTopPending1QuestionsItemOptionsItem]
+
+
+class _GetAgentResponseRunsTopPending1QuestionsItemOptionsItemRequired(TypedDict):
+    label: str
+
+
+class GetAgentResponseRunsTopPending1QuestionsItemOptionsItem(_GetAgentResponseRunsTopPending1QuestionsItemOptionsItemRequired, total=False):
+    description: str
+    preview: str
+    left_out: list[Literal["description", "preview"]]
+
+
+class _GetAgentResponseRunsTopPending2Required(TypedDict):
+    kind: Literal["approval"]
+    id: str
+    tool: str
+    call_id: str
+    args_preview: str
+    requested_at: str
+
+
+class GetAgentResponseRunsTopPending2(_GetAgentResponseRunsTopPending2Required, total=False):
+    summary: str
+    asks_because: str
+    child: str
+    price: float | Literal["not metered"] | Literal["priced by usage"]
+    destructive: Literal[True]
+
+
+class _GetAgentResponseRunsTopPending3Required(TypedDict):
+    kind: Literal["budget"]
+    cap_usd: float
+    said: str
+    at: str
+
+
+class GetAgentResponseRunsTopPending3(_GetAgentResponseRunsTopPending3Required, total=False):
+    limit: Literal["user", "guard"]
+    spent_usd: float
+    held_usd: float
+    needs_usd: float
+    least_cap_usd: float
+    suggested_cap_usd: float
+    allowance: GetAgentResponseRunsTopPending3Allowance
+    node: str | None
+
+
+class GetAgentResponseRunsTopPending3Allowance(TypedDict):
+    provider: str | None
+    allowance_left_usd: float | None
+    pool_left_usd: float
+
+
+class GetAgentResponseRunsTopPending4(TypedDict):
+    kind: Literal["browser"]
+    instruction: str
+    completion_condition: str
+    asked_at: str
+    expires_at: str
+
+
+class GetAgentResponseRunsTopPending5(TypedDict):
+    kind: Literal["computer"]
+    computer: Literal["desktop", "phone"]
+    instruction: str
+    completion_condition: str
+    asked_at: str
+    expires_at: str
+
+
+class _GetAgentResponseRunsTopPending6Required(TypedDict):
+    kind: Literal["stopped"]
+
+
+class GetAgentResponseRunsTopPending6(_GetAgentResponseRunsTopPending6Required, total=False):
+    reason: str
+    message: str
+    plan_limit: GetAgentResponseRunsTopPending6PlanLimit
+
+
+class _GetAgentResponseRunsTopPending6PlanLimitRequired(TypedDict):
+    status: Literal["allowed", "allowed_warning", "rejected"]
+
+
+class GetAgentResponseRunsTopPending6PlanLimit(_GetAgentResponseRunsTopPending6PlanLimitRequired, total=False):
+    limit: str
+    used_percent: float
+    resets_at: str
+
+
+class GetAgentResponseRunsTopPending7(TypedDict):
+    kind: Literal["model_key_spent"]
+    said: str
+    at: str
 
 
 class GetAgentResponseSourceSync(TypedDict):
@@ -4043,9 +4336,6 @@ class RunSummary(_RunSummaryRequired, total=False):
     workflow: RunSummaryWorkflow | None
     workflow_calls: list[RunSummaryWorkflowCallsItem] | None
     first_choice: Literal["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held", "withheld"] | None
-
-
-RunStatus: TypeAlias = "Literal[\"queued\", \"working\", \"paused\", \"input_required\", \"completed\", \"failed\", \"cancelled\"]"
 
 
 RunState: TypeAlias = "Literal[\"working\", \"waiting\", \"idle\"]"
