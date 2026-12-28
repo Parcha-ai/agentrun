@@ -50,6 +50,17 @@ function writeProbe(file) {
   }
 }
 
+test("a fixture can write its own SQLite file when no store holds it", async (t) => {
+  const file = join(await scratch(t), "store.sqlite");
+  writeProbe(file);
+  const db = new DatabaseSync(file);
+  try {
+    assert.equal(db.prepare("INSERT INTO guard_probe VALUES (1)").run().changes, 1);
+  } finally {
+    db.close();
+  }
+});
+
 const createLoop = () => assert.fail("no run is queued");
 
 test("startRunnerProcess guards its own store after the setup store closes", async (t) => {
