@@ -12,6 +12,7 @@
 // - the paid model requests: the runner's booking (modelPortFor), the one ledger, every request through it;
 // - the held state (pi.live) reported through deps.live; the commands (steer, approve, deny).
 import { held as heldSeam, setProcessHolds } from "./held.js";
+import { messageFileIds } from "./message-files.js";
 import { ProjectDrain } from "./project-drain.js";
 import type { ProjectCheckpoint } from "../source-sync/checkpoints.js";
 import type { Context } from "@earendil-works/chord/context";
@@ -23,6 +24,7 @@ import { type Conversation, type ConversationId, type ConversationRetryPolicy, t
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, chargersOf, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { heldForClients } from "../store-view.js";
+import { heldSince } from "./run-front-open.js";
 import type { FailureCause } from "./failure-cause.js";
 import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, loweringOf, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
@@ -175,6 +177,7 @@ import { type FeedbackData, feedbackOf, pendingFeedbackOf } from "./feedback-rou
 import { servedAnswerOf, servedAnswerText, WORKFLOW_FIRST, WORKFLOW_FIRST_CALL, type WorkflowFirst, type WorkflowFirstData, type WorkflowRevise } from "./workflow-first.js";
 import type { Withheld } from "./learning-served.js";
 import { unsentWhile } from "./unsent-models.js";
+import { NotDelivered } from "./message-files.js";
 
 /** The end of a harness's own call (Claude Code's WebSearch) the gate held and then let run: the host ran nothing of it,
  *  and the harness's next call runs it. */
@@ -340,6 +343,10 @@ export interface AdapterRunSpec {
   /** Handed the run's own Harness commit once it opens (and after each restart's re-open): what a mark of the run's
    *  commits through, so a commit after the claim is lost is refused by the fence like any other. */
   readonly harnessReady?: (commit: Harness["commit"]) => void;
+  /** Puts the files a person's message names (its row's `file_ids`) into the run's inputs/ and answers the row with its
+   *  words saying where they are (message-files.ts); throws, in words for the person, when one can't be put there. Absent
+   *  (a harness module's own spec), a message with files is refused, never sent without them. */
+  readonly messageFiles?: (command: Command, stopped: AbortSignal) => Promise<Command>;
   /** The run's computer when it speaks the protocol (a sandbox, a desktop or a phone): the loop answers the computer call
    *  channel's rows on it (runner/computer-channel.ts). On a desktop or a phone, with the person's hold on it
    *  (workspace/computer-hold.ts): the loop commits the hold's changes to the run's journal, which the server reads
@@ -1342,6 +1349,24 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (data.capUsd > 0 && data.keyUsd !== undefined) raisedKeyUsd = data.keyUsd;
   }
 
+  /** `command` with its files in the run's inputs/ and named after its words. Files that can't be put there refuse it, so
+   *  its sender reads why and the agent never gets half a message; a claim ending meanwhile leaves it for the next. A
+   *  person's stop or cancel ends the copy (the runner hands it on past this row) and refuses the message. What a refused
+   *  copy wrote is cleared only while the run goes on with its computer: after a stop nothing is asked of either. */
+  const withFiles = async (command: Command): Promise<{ command: Command } | CommandOutcome> => {
+    const ending = () => !gate || !session || gate.sealed || leftForNextClaim();
+    try {
+      const place = specNow!.messageFiles;
+      if (!place) return { refused: "this run cannot take files with a message" };
+      const placed = await place(command, stopAbort.signal);
+      return ending() ? { later: "the run is parking: the message waits for its resume" } : { command: placed };
+    } catch (error) {
+      if (ending()) return { later: "the run is parking: the message waits for its resume" };
+      if (error instanceof NotDelivered) error.clear(() => !ending() && !hostReleased && !stopAbort.signal.aborted && !deps.signal.aborted);
+      return { refused: deps.redact((error as Error).message) };
+    }
+  };
+
   const steer = async (command: Command): Promise<CommandOutcome> => {
     // Handed over before the session is open: placed once it is, its outcome the real one (never taken and then dropped).
     // Awaited even with a session there: until the claim is ready it has not said whether this message reopens the run.
@@ -1381,6 +1406,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // source originOf does not know is still a trigger's), or by answering nothing (answers: false, a trigger's message).
     const sent = command.body as { origin?: { kind?: unknown } | null; answers?: unknown } | null;
     if (specNow?.personOnly && (sent?.origin?.kind === "trigger" || sent?.answers === false)) return { refused: specNow.personOnly };
+    // Its files first, before it is queued or placed: the agent never reads of a file that is not there.
+    if (messageFileIds(command).length) {
+      const filed = await withFiles(command);
+      if (!("command" in filed)) return filed;
+      command = filed.command;
+    }
     // The session is still new and this is no reopen's message (the claim has yet to send the run's input), or the run's
     // learned workflow runs first, or a message before it still waits for either: it waits for the input, off the runner's
     // delivery, as a computer channel's call does (channelCommand). The runner hands the run's rows on one at a time, each
@@ -1451,6 +1482,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** Whether the run's record ends on a question to the person. */
   const endsOnAsk = async (): Promise<boolean> => root !== undefined && turnEndedOnAsk((await entriesOf(gate!.journal, root.id, context)) as never) !== undefined;
   const standsAtAsk = async () => (root === undefined ? undefined : turnStandsAtAsk((await entriesOf(gate!.journal, root.id, context)) as never));
+  /** This claim held the run for its clients before, after a turn. */
+  let heldBefore = false;
   /** The last hold found nothing to do for the idle bound: the claim parks (parkIdle), its end not written. */
   let holdIdle = false;
   /** A woken run's paused words are off its row. */
@@ -1462,7 +1495,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const attached = specNow?.attached;
     holdIdle = false;
     if (!attached) return false;
-    attached.used();
     // A stop, or the harness closed under the hold (a session with clients still attached): the hold is over, and no
     // message is sent on it. A close is said in heldClosed, for the caller to end as any close of its session ends.
     heldClosed = false;
@@ -1472,15 +1504,20 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const waiting = () => afterTurn.length === 0 && steeredIn.length === 0 && !loopStop.snapshot.reason && !deps.signal.aborted && !gate?.sealed;
     // The hold's start, once a client really holds the run after a turn (never before a client's first message): written on
     // the root (HOLD_TURN) so the run's view can serve that turn's answer while the run stays open for its client. Bookkeeping:
-    // a write that fails costs only that early answer, never the run.
+    // a write that fails costs only that early answer, never the run. `stands`: an earlier claim's hold goes on, row and clock,
+    // which only this claim's first hold can do: a later one follows an answer of its own.
+    let stands = false;
     let told: Promise<unknown> | undefined;
     const tell = (): void => {
-      if (told || !turnOver || !harness || !root) return;
+      if (told || !turnOver || stands || !harness || !root) return;
       const [journal, rootOf] = [harness, root];
       told = journal.commit((tx) => tx.appendEntry(rootOf.id, { kind: HOLD_TURN, data: { at: now() } as unknown as JsonValue }), context).catch(() => undefined);
     };
     try {
-      // Under `holding`: a message placed while this commits is the next turn's.
+      // Under `holding`: a message placed while this reads or commits is the next turn's.
+      stands = turnOver && !heldBefore && root !== undefined && heldSince(await entriesOf(gate!.journal, root.id, context)) !== undefined;
+      heldBefore ||= turnOver;
+      if (turnOver && !stands) attached.used();
       if (attached.woken && !resumed && harness && gate && !gate.sealed) {
         resumed = true;
         const summary = "Resumed";
@@ -5514,7 +5551,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // An answer names its approval: the asked call's id. One that names no call waiting for its answer (an old
         // approval, another run's) is refused, never applied to the call that waits now.
         const approval = approvalOf(command);
-        const waits = await waitsFor(approval);
+        let waits = await waitsFor(approval);
+        // A message that declines the call may bring files too: they go in first, then the call is looked at again.
+        if (waits === true && messageFileIds(command).length) {
+          const filed = await withFiles(command);
+          if (!("command" in filed)) return filed;
+          command = filed.command;
+          waits = await waitsFor(approval);
+        }
         if (waits === "later") return { later: "the run is parking or ending: the answer waits for its next claim" };
         if (!waits) {
           refusals += 1;

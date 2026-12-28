@@ -572,6 +572,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       // that joins between turns needs no drive.
       const hub = options.attach
         ? new ClaudeAttachHub({
+            model: modelFor(spec),
             history: async () => {
               const raw = (await readJournal<TranscriptLine>(drive, CLAUDE_STREAM)).map((record) => record.data).filter((line): line is TranscriptLine => line !== undefined);
               const state = drive.state();

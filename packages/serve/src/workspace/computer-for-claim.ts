@@ -3208,14 +3208,14 @@ export async function computerForClaim(
       // (its hook gave up at its deadline): the folder it would keep did not land, and a sync now would queue behind the
       // hung one (syncOf), so the park keeps nothing and lets the computer go, never waiting on it.
       if (finalTaken && finalTaken.answered !== "ok") return undefined;
-      // A synced folder's own sync at the keep (what was written since its final sync landed; `final` is a synced
-      // folder's alone) has the final sync's bound (FINAL_SYNC_MS): one that has not landed by then keeps nothing, and the
-      // computer goes as at the run's end, never holding the park. An Archil mount's (its modes and links recorded,
+      // A synced folder's own sync at the keep (what was written since its final sync landed) has the final sync's bound
+      // (FINAL_SYNC_MS): one that has not landed by then keeps nothing, and the computer goes as at the run's end, never
+      // holding the park. An Archil mount's (its modes and links recorded,
       // recordMeta) has its own bound (synced-folder.ts RECORD_MS) and is waited for as before.
       // One that did not land is logged here, whoever asked for the keep (a shutdown's park comes after its journal's
       // seal, where the run can be told nothing), and answered to the loop's park, which says it on the run
       // (finalSync.lostAtKeep).
-      if (started.final && started.sync) {
+      if (resolved.folder !== "archil" && started.final && started.sync) {
         lostAtKeep = await lostWithin(started.sync, FINAL_SYNC_MS);
         if (lostAtKeep) {
           (deps.log ?? stderrLog)(finalSyncFailedLine({ run: launch.runId, provider: resolved.provider ?? "none", code: lostAtKeep.code, deadlineMs: FINAL_SYNC_MS }));

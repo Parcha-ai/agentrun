@@ -113,6 +113,9 @@
  * - `FAKE_CODEX_FRAMES` appends every line it receives to a file, whole, as
  *   one JSON line with when it came and this process's pid
  *   (`{ at, pid, frame }`).
+ * - `FAKE_CODEX_TELL_MS` says everything on stdout that many ms late, in its
+ *   order, as on a busy machine; `FAKE_CODEX_WORDS=own` gives a message an id of
+ *   its own, not the provider's, and `=untold` never tells of the model's words;
  * - `die`: once the turn has started and its user message is in the rollout,
  *   app-server SIGKILLs itself, as a kill or the kernel's OOM kill ends it.
  */
@@ -140,7 +143,9 @@ if (!home || process.argv[2] !== 'app-server') {
 const typeMs = Number(process.env.FAKE_CODEX_TYPE_MS ?? 2);
 const thinkMs = Number(process.env.FAKE_CODEX_THINK_MS ?? 10);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const send = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
+const tellMs = Number(process.env.FAKE_CODEX_TELL_MS ?? 0);
+const put = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
+const send = (m) => void (tellMs ? setTimeout(put, tellMs, m) : put(m));
 // After `thread/unsubscribe` the connection hears nothing of the thread, as app-server's subscriber does.
 let unsubscribed = false;
 const notify = (method, params) => void (unsubscribed || send({ method, params }));
@@ -292,9 +297,12 @@ async function modelTurn(turnId) {
     let completed = false;
     let incomplete;
     // The answer's text, told as it comes (Codex's item/agentMessage/delta), its item started at the first piece.
-    const itemId = `msg_${randomUUID().slice(0, 8)}`;
+    // The provider's own id for it, as Codex keeps it, or one of the stand-in's (`FAKE_CODEX_WORDS=own`).
+    let itemId = `msg_${randomUUID().slice(0, 8)}`;
     let started = false;
-    const piece = (delta) => {
+    const piece = (delta, id) => {
+      if (process.env.FAKE_CODEX_WORDS === 'untold') return;
+      if (!started && id && process.env.FAKE_CODEX_WORDS !== 'own') itemId = id;
       if (!started) notify('item/started', { threadId: thread.id, turnId, item: { type: 'agentMessage', id: itemId, text: '' } });
       started = true;
       if (delta) notify('item/agentMessage/delta', { threadId: thread.id, turnId, itemId, delta });
@@ -312,7 +320,7 @@ async function modelTurn(turnId) {
         const event = JSON.parse(data);
         if (event.type === 'response.output_text.delta') {
           text += event.delta ?? '';
-          piece(event.delta ?? '');
+          piece(event.delta ?? '', event.item_id);
         } else if (event.type === 'response.output_item.done' && event.item?.type === 'function_call') calls.push(event.item);
         else if (event.type === 'response.output_item.done' && event.item?.type === 'custom_tool_call' && event.item.name === 'exec') execs.push(event.item);
         else if (event.type === 'response.completed') {
@@ -334,6 +342,8 @@ async function modelTurn(turnId) {
       continue;
     }
     if (!completed) throw new Error('the model stream was cut');
+    // As Codex does, the words an answer said before its calls are a message of their own, whole before a call runs.
+    if (started && (calls.length || execs.length)) notify('item/completed', { threadId: thread.id, turnId, item: { type: 'agentMessage', id: itemId, text } });
     if (calls.length) {
       // Every call the answer made is on the rollout as it streamed in; then each runs, in the model's order, its output
       // written as it ends (a later call that blocks leaves the earlier ones' outputs written).

@@ -11054,6 +11054,7 @@ class _MessageCreateRequired(TypedDict):
 
 
 class MessageCreate(_MessageCreateRequired, total=False):
+    file_ids: list[Id]
     max_cost_usd: float
     after_message_id: str | None
     question_asked_at: str
@@ -11096,6 +11097,7 @@ class _QuestionAnswerCreateRequired(TypedDict):
 
 
 class QuestionAnswerCreate(_QuestionAnswerCreateRequired, total=False):
+    file_ids: list[Id]
     max_cost_usd: float
     after_message_id: str | None
     follow_up_after: str
@@ -12136,6 +12138,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
+    files: bool
     durable_after_message: bool
     durable_answer: bool
     durable_follow_up: bool

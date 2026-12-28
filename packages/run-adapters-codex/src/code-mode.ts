@@ -81,6 +81,8 @@ export interface CodeModeDeps {
   /** The host's record of each `exec` (SessionIO.ownCalls): its row from its rollout lines, and each nested call it makes
    *  named under it before the call reaches the gate. */
   ownCalls?: OwnCalls;
+  /** `work` once every word of the thread's before it is on the live events. Absent: at once. */
+  inOrder?(work: () => void): void;
   /** The bridge's budget (CodexHarnessOptions.resultBudget): a result handed Codex from the log is held to it as the
    *  bridge holds one it runs. */
   budget?: ResultBudget;
@@ -331,9 +333,41 @@ export function codeMode(deps: CodeModeDeps) {
     const own = deps.ownCalls;
     if (!own) return Promise.resolve();
     let row = rows.get(exec);
-    if (!row) rows.set(exec, (row = own.opened(exec, "exec", input === undefined ? {} : { script: input })));
+    if (!row) {
+      const open = () => own.opened(exec, "exec", input === undefined ? {} : { script: input });
+      row = wordsBefore.get(exec)?.size ? new Promise<void>((resolve) => held.set(exec, () => resolve(open()))) : open();
+      rows.set(exec, row);
+    }
     return row;
   };
+  /** The words before a script and the script itself reach the host by two paths, the app-server's notifications and the model
+   *  proxy or the rollout, so either can come first. A script's row waits for every message the model said before it: those
+   *  the proxy read that Codex has not told of yet (`toCome`), as they were at the script (`wordsBefore`), and what opens the
+   *  rows waiting (`held`). So a later script's row waits for all an earlier one's does, and they open in their order. */
+  const toCome = new Set<string>();
+  const wordsBefore = new Map<string, Set<string>>();
+  const held = new Map<string, () => void>();
+  const release = (exec: string): void => {
+    wordsBefore.delete(exec);
+    const open = held.get(exec);
+    held.delete(exec);
+    if (open) (deps.inOrder ?? ((work: () => void) => work()))(open);
+  };
+  /** Words no longer to come: no row waits for them. */
+  const past = (ids: readonly string[]): void => {
+    for (const id of ids) toCome.delete(id);
+    for (const [exec, before] of [...wordsBefore]) {
+      for (const id of ids) before.delete(id);
+      if (!before.size) release(exec);
+    }
+  };
+  /** Words that were to come and never will. */
+  const lost = (ids: readonly string[]): void => {
+    const execs = [...held.keys()].filter((exec) => ids.some((id) => wordsBefore.get(exec)?.has(id)));
+    if (execs.length) deps.log("codex: an exec's row did not wait for the words before it", { execs });
+    past(ids);
+  };
+  const wordsOver = (): void => lost([...toCome]);
   // The lines read live open an `exec`'s row and end it. An `exec` of the log restored is on the host's record already; a
   // cut-off one ends here too, when its recovered output (recoverItems) reaches the rollout: after the rows of the calls the
   // recovery ran or found cut off, failed as the recovery recorded (RECOVERED_END_STREAM).
@@ -364,8 +398,11 @@ export function codeMode(deps: CodeModeDeps) {
   /** Each `exec` an answer of the model's carried (the proxy's announcement, before Codex has it), with its script, until
    *  Codex answers it. */
   const unanswered = new Map<string, string | undefined>();
+  machine.onWords?.((id) => void toCome.add(id));
   machine.onAnswer?.((exec) => {
-    if (exec !== undefined && deps.ownCalls) unanswered.set(exec, machine.announcedInput?.(exec));
+    if (exec === undefined || !deps.ownCalls) return;
+    unanswered.set(exec, machine.announcedInput?.(exec));
+    if (toCome.size) wordsBefore.set(exec, new Set(toCome));
   });
   // Codex answered an `exec` (the model's next request carries its output): its row is written now, when no line or
   // nested call of it wrote one yet, before the answer after it can say anything. A script that calls no host tool has no
@@ -460,6 +497,20 @@ export function codeMode(deps: CodeModeDeps) {
     arm,
     /** A line of the rollout written here, that no tail of it reads (a sub-agent's repair: children.ts). */
     readLine,
+    /** A notification of the thread's: an `exec`'s row waits for the words before it (openRow). Codex tells of its messages in
+     *  order, so once one starts, none before it is still to come (Codex dropped that answer and asked again); one the proxy
+     *  did not read, or the turn's end, says so of them all. */
+    note(n: { method: string; params?: Record<string, any> }): void {
+      if (n.method === "turn/completed") return wordsOver();
+      const item = n.params?.item;
+      if (item?.type !== "agentMessage") return;
+      if (n.method === "item/completed") return past([item.id]);
+      if (n.method !== "item/started") return;
+      const ids = [...toCome];
+      lost(toCome.has(item.id) ? ids.slice(0, ids.indexOf(item.id)) : ids);
+    },
+    /** The thread's turn is over, however it ended: no row waits for words any longer. */
+    wordsOver,
     /** Whether a script is out with the code-mode host now: an `exec` or `wait` waits on it, or a nested call of a script runs.
      *  The host's own silence bound (HOST_SILENCE_MS) times that wait; the harness's bound on Codex's silence does not. */
     withHost(): boolean {
@@ -512,6 +563,8 @@ export function codeMode(deps: CodeModeDeps) {
             // exec's line is not in the rollout yet), as a codemode script's calls sit under its call on every other harness.
             // A call tied to no known exec names none: no parent is made up.
             if (exec && exec !== UNWATCHED && deps.ownCalls) {
+              // Codex asks for the call where it tells of its words, in order: none before its script is still to come.
+              lost([...(wordsBefore.get(exec) ?? [])]);
               await openRow(exec, scripts.inputOf(exec) ?? machine.announcedInput?.(exec)).catch((error) => deps.log("codex: an exec's row was not written", { exec, error: String(error) }));
               deps.ownCalls.nestedIn(callId, exec);
             }

@@ -84,6 +84,7 @@ final class HostTests: XCTestCase {
 		let rest = try Files.listDir(FilesListParams(path: dir, depth: 3, offset: 2))
 		XCTAssertEqual(rest.entries.map(\.path), [dir + "/b/c", dir + "/b/c/f"])
 		XCTAssertEqual(kind { _ = try Files.listDir(FilesListParams(path: self.dir, depth: 17)) }, .invalid)
+		XCTAssertEqual(kind { _ = try Files.listDir(FilesListParams(path: self.dir, after: self.dir + "/a")) }, .invalid)
 		XCTAssertEqual(kind { _ = try Files.listDir(FilesListParams(path: self.dir + "/a")) }, .notDir)
 	}
 

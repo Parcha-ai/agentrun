@@ -219,7 +219,7 @@ test("a Claude client's turn goes through the run's door as the person its attac
   assert.equal(stops(), 1);
   const answers = Object.fromEntries(client.got.filter((f) => f.message?.type === "control_response").map((f) => [f.message.response.request_id, f.message.response]));
   assert.equal(answers.r1.subtype, "success");
-  assert.deepEqual([answers.r2.subtype, answers.r2.error], ["error", CLAUDE_ATTACH_NOT_OFFERED]);
+  assert.deepEqual([answers.r2.subtype, answers.r2.error], ["error", "agentrun: this run keeps the model it was started with. For another one, start another run"]);
   client.send({ event: { type: "control_response", response: {} }, ack: "a2" });
   await until(() => client.got.some((f) => f.ack === "a2"), "refused under its ack");
   assert.match(client.got.find((f) => f.ack === "a2").error.message, /^agentrun: a terminal can send this run its messages and a stop/);

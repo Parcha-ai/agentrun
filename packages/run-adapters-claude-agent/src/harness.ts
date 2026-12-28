@@ -1050,6 +1050,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         };
         const q = query({ prompt: input, options: queryOptions });
         const messages = q[Symbol.asyncIterator]();
+        // `summary` counts from the last answer's usage and local estimates: no request to a model.
+        const context = async () => q.getContextUsage({ detail: 'summary' });
+        if (options.attach) options.attach.context = context;
 
         const send = async (text: string, placed: Submission[], how: { synthetic?: string; priority?: 'next' | 'later'; covers?: string[] } = {}) => {
           // The drive's first message says, once, what the sandbox told it (a lost Drive).
@@ -1378,6 +1381,11 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             await send(s.text ?? '', [s]);
             await runTurn();
           }
+          // No program answers between turns: what it says now is kept for a client that asks then.
+          if (options.attach) {
+            const usage = await atMost(context().catch(() => undefined), 500);
+            options.attach.context = usage === undefined || usage === 'timeout' ? undefined : async () => usage;
+          }
           // Let the CLI exit (stdin closed) and the SDK deliver its last mirror frames.
           input.end();
           await drain(messages, 10_000);
@@ -1392,6 +1400,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // the kernel, which resolves them the same way.
           for (const { builtins } of [main, ...(children?.talks() ?? [])]) if (builtins.size) await builtins.interruptAll();
           if (!input.closed) input.end();
+          if (options.attach?.context === context) options.attach.context = undefined;
           q.close();
           const p = proc as SessionProcess | undefined;
           if (p?.alive()) await atMost(p.exited, 2000);

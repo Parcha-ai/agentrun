@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { test } from "node:test";
-import { SYNC_WINDOW_BYTES, TarReader } from "@parcha/agentrun-computer";
+import { SYNC_WINDOW_BYTES, syncBudget, TarReader } from "@parcha/agentrun-computer";
 import { archilDisk, archilWorkspace, runKey } from "../dist/workspace/index.js";
 import { holdSynced, storedFolder } from "../dist/workspace/synced-folder.js";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
@@ -28,27 +28,37 @@ async function* piecesOf(bytes, size) {
 }
 
 /**
- * A computer that takes one tar push into /workspace and lists what it held: each tar.push.write's bytes read as they
- * come (`meter.landed`), each file's hash kept.
+ * A computer that takes tar pushes into /workspace and lists what they held: each tar.push.write's bytes read as they
+ * come (`meter.landed`), each file's hash kept, each push's entries by name (`pushes`), those not ended yet (`open`).
  */
 function pushedInto(meter) {
-  const reader = new TarReader();
+  const readers = new Map();
+  const pushes = [];
   const listed = [];
   const hashes = {};
   return {
     hashes,
+    pushes,
+    open: readers,
     client: {
       async call(method, params) {
-        if (method === "tar.push.begin") return { ok: true, value: { id: "push-1" } };
+        if (method === "tar.push.begin") {
+          const id = `push-${pushes.push([])}`;
+          readers.set(id, { tar: new TarReader(), names: pushes.at(-1) });
+          return { ok: true, value: { id } };
+        }
         if (method === "tar.push.write") {
           const bytes = Buffer.from(params.data, "base64");
           meter.landed += bytes.length;
-          for (const entry of reader.push(bytes)) {
+          const { tar, names } = readers.get(params.id);
+          for (const entry of tar.push(bytes)) {
+            names.push(entry.name);
             if (entry.type === "file") hashes[entry.name] = sha256(entry.body);
             listed.push({ path: `/workspace/${entry.name}`, type: entry.type, size: entry.body?.length ?? 0, mode: entry.mode, mtimeMs: 946_684_800_000 });
           }
           return { ok: true, value: {} };
         }
+        if (method === "tar.push.end") readers.delete(params.id);
         if (method === "tar.push.end") return { ok: true, value: { entries: listed.length } };
         if (method === "files.list") return { ok: true, value: { entries: params.path === "/workspace" ? listed : [], truncated: false } };
         return { ok: false, error: { code: "unsupported", message: method } };
@@ -96,13 +106,152 @@ test("a push into a new computer reads a large file as one streamed read the tar
   assert.ok(meter.peak <= SYNC_WINDOW_BYTES, `held ${(meter.peak / MiB).toFixed(1)} MiB of the folder at once, more than the ${SYNC_WINDOW_BYTES / MiB} MiB window`);
 });
 
+/** `count` files of 17 MiB under "d/", each past the window, and one small one, on a disk; `reading` counts the large reads
+ *  under way, and each waits after its first chunk while `gate(path)` answers a promise. */
+async function largeFolder(count, { root = ROOT, gate = () => undefined, reading = { now: 0, peak: 0, bytes: 0 } } = {}) {
+  const disk = new FakeArchilDisk();
+  disk.pageSize = 1000;
+  const inner = archilWorkspace(disk, root).syncStore();
+  const files = { "small.txt": Buffer.from("small") };
+  for (let i = 0; i < count; i++) files[`d/${i}.bin`] = bytesOf(20 + i, 17 * MiB);
+  for (const [path, body] of Object.entries(files)) assert.deepEqual(await inner.put(path, body), { ok: true, value: undefined });
+  const store = {
+    ...inner,
+    async *read(path, size, signal) {
+      const large = size > SYNC_WINDOW_BYTES;
+      if (large) reading.peak = Math.max(reading.peak, ++reading.now);
+      let first = true;
+      try {
+        for await (const chunk of inner.read(path, size, signal)) {
+          reading.bytes += chunk.length;
+          yield chunk;
+          const wait = first && large ? gate(path) : undefined;
+          if (wait) await Promise.race([wait, new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason), { once: true }))]);
+          first = false;
+        }
+      } finally {
+        if (large) reading.now--;
+      }
+    },
+  };
+  return { disk, store, files, reading, hashes: Object.fromEntries(Object.entries(files).map(([path, body]) => [path, sha256(body)])) };
+}
+const until = async (done, what) => {
+  for (const end = Date.now() + 20_000; !done(); await new Promise((resolve) => setTimeout(resolve, 5))) if (Date.now() > end) assert.fail(`never: ${what}`);
+};
+const settled = () => new Promise((resolve) => setTimeout(resolve, 150));
+
+test("a folder's large files go in four at once, their directories before them and the rest after; each is read once and lands byte for byte", async () => {
+  let open;
+  const gated = new Promise((resolve) => (open = resolve));
+  const { store, reading, hashes, files } = await largeFolder(6, { gate: () => gated });
+  const computer = pushedInto({ landed: 0 });
+  const held = holdSynced(store, computer.client, await storedFolder(store));
+  await until(() => reading.now === 4, "four large files read at once");
+  await settled();
+  assert.equal(reading.now, 4, "the fifth waits");
+  assert.equal(computer.hashes["small.txt"], undefined, "the rest waits for them");
+  open();
+  await held;
+  assert.equal(reading.peak, 4);
+  assert.deepEqual(computer.hashes, hashes);
+  assert.equal(reading.bytes, Object.values(files).reduce((sum, body) => sum + body.length, 0), "no byte read twice");
+  assert.deepEqual(computer.pushes[0], ["d"]);
+  assert.deepEqual(computer.pushes.at(-1), ["d", "small.txt"]);
+  assert.equal(computer.open.size, 0);
+});
+
+/** Openings of `count` folders of `files` large files whose reads wait for `gated`, once `reads` of them are under way. */
+async function busy(count, files, gated, reads) {
+  const reading = { now: 0, peak: 0, bytes: 0 };
+  const folders = await Promise.all(Array.from({ length: count }, (_, n) => largeFolder(files, { gate: () => gated, reading, root: runKey("acme", `busy-${n}`) })));
+  const computers = folders.map(() => pushedInto({ landed: 0 }));
+  const held = folders.map(async ({ store }, i) => holdSynced(store, computers[i].client, await storedFolder(store)));
+  await until(() => reading.now === reads, `${reads} large files read at once`);
+  await settled();
+  assert.equal(reading.now, reads);
+  return { reading, folders, computers, held };
+}
+
+test("folders opened at once each read one large file and eight more between them, and a save of another run waits for none of them", async () => {
+  let open;
+  const { reading, folders, computers, held } = await busy(4, 5, new Promise((resolve) => (open = resolve)), 4 + 8);
+  assert.equal(syncBudget.held, 0, "what saves are granted from is untouched");
+  (await syncBudget.acquire(syncBudget.capacity))();
+  open();
+  await Promise.all(held);
+  assert.equal(reading.peak, 12);
+  for (const [i, computer] of computers.entries()) assert.deepEqual(computer.hashes, folders[i].hashes);
+});
+
+test("beside computers that take nothing more, another folder still goes in whole; one stopped, or failed, while its other files wait gives their places back", async () => {
+  let open;
+  const { held } = await busy(3, 4, new Promise((resolve) => (open = resolve)), 3 + 8);
+  const waited = { now: 0, peak: 0, bytes: 0 };
+  const folder = await largeFolder(4, { reading: waited, root: runKey("acme", "other") });
+  const stored = await storedFolder(folder.store);
+  const beside = pushedInto({ landed: 0 });
+  await holdSynced(folder.store, beside.client, stored);
+  assert.deepEqual(beside.hashes, folder.hashes);
+  assert.equal(waited.peak, 1, "one at a time while the others' turns are taken");
+  for (const end of ["stopped", "failed"]) {
+    const computer = pushedInto({ landed: 0 });
+    const stop = new AbortController();
+    let fail;
+    const never = new Promise((_, reject) => (fail = reject));
+    never.catch(() => undefined);
+    const read = [];
+    const store = { ...folder.store, async *read(path, size, signal) { read.push(path); yield new Uint8Array(1); await Promise.race([never, new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)))]); } };
+    const refused = assert.rejects(holdSynced(store, computer.client, stored, stop.signal), end === "failed" ? /the disk failed it/ : /aborted|stopped/);
+    await until(() => computer.open.size === 4 && read.length === 1, "one read, three waiting");
+    if (end === "failed") fail(new Error("the disk failed it"));
+    else stop.abort(new Error("stopped"));
+    await refused;
+    assert.equal(computer.open.size, 0);
+    assert.deepEqual(read, ["d/0.bin"], "nothing that waited was read");
+  }
+  open();
+  await Promise.all(held);
+  // Every turn was given back: two folders have six extra files on their way again.
+  let on;
+  const again = await busy(2, 4, new Promise((resolve) => (on = resolve)), 8);
+  on();
+  await Promise.all(again.held);
+});
+
+for (const [name, spoil] of [
+  ["one the disk fails", ({ store }) => ({ store: { ...store, async *read(path, size, signal) { if (path === "d/2.bin") throw new Error("the disk failed it"); yield* store.read(path, size, signal); } }, says: /the disk failed it/ })],
+  ["a stop", () => { const stop = new AbortController(); setTimeout(() => stop.abort(new Error("stopped")), 300); return { signal: stop.signal, says: /aborted|stopped/ }; }],
+  ["a computer that went", ({ computer }) => ({ client: { close() {}, call: async (method, params) => (computer.hashes.gone ||= method === "tar.push.write" && computer.open.size === 4) ? { ok: false, error: { code: "gone", message: "it went" } } : computer.client.call(method, params) }, says: /it went/ })],
+]) test(`${name} in the middle of the large files ends the opening once: no listing, no small file, every read and push over`, async () => {
+  const folder = await largeFolder(6, { gate: (path) => (path === "d/0.bin" ? undefined : new Promise(() => {})) });
+  const computer = pushedInto({ landed: 0 });
+  const { store = folder.store, client = computer.client, signal, says } = spoil({ store: folder.store, computer });
+  const calls = [];
+  const seen = { close() {}, call: (method, params, options) => (calls.push(method), client.call(method, params, options)) };
+  await assert.rejects(holdSynced(store, seen, await storedFolder(folder.store), signal), says);
+  const then = calls.length;
+  assert.ok(!calls.includes("files.list"), "never taken for a whole folder");
+  assert.equal(computer.hashes["small.txt"], undefined);
+  if (name !== "a computer that went") assert.equal(computer.open.size, 0, "each push ended");
+  await settled();
+  assert.equal(calls.length, then, "nothing goes to the computer after the answer");
+  assert.equal(folder.reading.now, 0, "no read left");
+  // Every turn it held is given back: three folders have all eight extra files on their way.
+  let open;
+  const next = await busy(3, 4, new Promise((resolve) => (open = resolve)), 3 + 8);
+  open();
+  await Promise.all(next.held);
+  for (const [i, other] of next.computers.entries()) assert.deepEqual(other.hashes, next.folders[i].hashes);
+});
+
 test("a push tells what it moved, and its waits for the disk and for the computer apart; one that failed tells nothing", async () => {
   const disk = new FakeArchilDisk();
   const store = archilWorkspace(disk, ROOT).syncStore();
   for (const [path, size] of [["a.bin", 17 * MiB], ["d/b.txt", 5], ["empty", 0]]) await store.put(path, bytesOf(9, size));
   const later = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const pushed = async (diskMs, computerMs, refuse, slowAt = "tar.push.end") => {
-    const slow = { ...store, async *read(path, size, signal) { await later(diskMs); yield* store.read(path, size, signal); } };
+    const slow = { ...store, async *read(path, size, signal) { if (size > SYNC_WINDOW_BYTES) await later(diskMs); yield* store.read(path, size, signal); } };
     const { client } = pushedInto({ landed: 0 });
     const call = async (method, params) => {
       if (method === slowAt) await later(computerMs);
