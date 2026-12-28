@@ -90,11 +90,21 @@ async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith
     seen.wakes.push(req.headers["agentrun-wake"] !== undefined);
     sockets.add(socket);
     socket.on("error", () => {}).on("data", () => {});
-    const answer = answers.shift();
-    const refusal = typeof answer === "number" ? { status: answer } : answer;
+    const answer = typeof answers === "function" ? answers(seen.upgrades.length, seen) : answers.shift();
+    const refusal = typeof answer === "number" ? { status: answer } : typeof answer === "object" ? answer : undefined;
     if (refusal) return socket.end(`HTTP/1.1 ${refusal.status} No\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(refusal.body ?? "")}\r\n\r\n${refusal.body ?? ""}`);
     const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    if (answer === "silent-drop") return void socket.destroy();
+    if (answer === "silent") return;
+    if (answer === "silent-echo") return void socket.on("data", (chunk) => chunk[0] === 0x88 && socket.end(frame(8, Buffer.from([0x03, 0xe8]))));
+    if (answer === "late") {
+      let sent = false;
+      const send = () => !sent && socket.writable && ((sent = true), socket.write(frame(1, JSON.stringify(HISTORY))));
+      socket.once("data", () => (send(), socket.end()));
+      setTimeout(send, 600).unref();
+      return;
+    }
     socket.write(frame(1, JSON.stringify(HISTORY)));
     if (closeWith && seen.upgrades.length > 1 && !(closeOnce && closes++)) setTimeout(() => socket.writable && socket.end(frame(8, Buffer.concat([Buffer.from([closeWith.code >> 8, closeWith.code & 0xff]), Buffer.from(closeWith.reason)]))), 300);
   });
@@ -107,12 +117,16 @@ async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith
 /** `agentrun pi ARGV` in this process, as main runs it, on a terminal of its own (a TTY) where the real TUI draws:
  *  `{ code, term, err }`, `code` its exit once it ends. Ended at the test's end whatever happened (Ctrl+D). `gitDir`: the
  *  checkout it runs in (none: no GitHub repo). */
-function pi(t, argv, { gitDir } = {}) {
+function pi(t, argv, { gitDir, readyMs } = {}) {
   const { dir, env } = scratch("pi");
   const term = terminal();
   const said = [];
   const io = { stdin: { isTTY: true }, stdout: { isTTY: true, write: () => true }, stderr: { write: (text) => said.push(String(text)) } };
-  const entry = { ...PI, loadTui: async () => ((tui) => ({ ...tui, runPiTui: (options) => tui.runPiTui({ ...options, terminal: term }) }))(await import("../lib/pi-tui.mjs")) };
+  const entry = {
+    ...PI,
+    ...(readyMs !== undefined ? { readyMs } : {}),
+    loadTui: async () => ((tui) => ({ ...tui, runPiTui: (options) => tui.runPiTui({ ...options, terminal: term }) }))(await import("../lib/pi-tui.mjs")),
+  };
   let over = false;
   const code = runLocal(entry, ["pi", ...argv], { ...env, AGENTRUN_API_KEY: TOKEN, GIT_DIR: gitDir ?? join(dir, "no-checkout") }, io).finally(() => (over = true));
   t.after(async () => (over || term.type("\x04"), await code));
@@ -342,4 +356,79 @@ test("a run just woken that still reads as paused at the first read keeps its hi
   const screen = await run.term.screen();
   assert.ok(screen.includes("hello from the history") && !screen.includes(PAUSED_FOOTER), screen);
   assert.equal(seen.upgrades.length, 2, "the wait's probe and the TUI's one dial");
+});
+
+test("an attach that opens, closes with no frame, and is then refused 503 for good ends within the first-frame bound in plain words: the command's own run is cancelled once, a --run one never", { timeout: 60_000 }, async (t) => {
+  const answers = (n) => (n === 1 ? undefined : n === 2 ? "silent-drop" : 503);
+  for (const argv of [["--agent", "box"], ["--run", "run-7"]]) {
+    const { seen, base } = await standIn(t, { agents: { box: SANDBOX }, answers });
+    const run = pi(t, [...argv, "--base-url", base], { readyMs: 1_000 });
+    assert.equal(await within(run.code, 5_000), 1, run.err());
+    assert.ok(seen.upgrades.length >= 3, `expected 503 dials after silent close, saw ${seen.upgrades.length}`);
+    assert.match(run.err(), /^agentrun pi: run run-7's pi session did not come up in time\.$/m);
+    assert.equal(seen.cancels, argv[0] === "--agent" ? 1 : 0, argv.join(" "));
+    if (argv[0] === "--run") assert.match(run.err(), /To attach again: agentrun pi --run run-7/);
+    else assert.doesNotMatch(run.err(), /To attach again/);
+  }
+});
+
+test("SIGTERM or SIGHUP after the terminal is drawn and before the first frame cancels the command's own run once (SIGHUP prints nothing); SIGTERM after the first frame cancels nothing", { timeout: 60_000 }, async (t) => {
+  const silent = (n) => (n === 1 ? undefined : "silent");
+  for (const signal of ["SIGTERM", "SIGHUP"]) {
+    const { seen, base } = await standIn(t, { agents: { box: SANDBOX }, answers: silent });
+    const run = pi(t, ["--agent", "box", "--base-url", base]);
+    await until(async () => run.over() || (seen.upgrades.length >= 2 && (await run.term.screen()).includes("pi on AgentRun, run run-7")), `the terminal drawn before ${signal}`);
+    const before = run.err();
+    process.emit(signal, signal);
+    assert.equal(await within(run.code, 5_000), 1, run.err());
+    assert.equal(seen.cancels, 1, signal);
+    if (signal === "SIGHUP") assert.equal(run.err(), before, "SIGHUP prints nothing");
+  }
+
+  const after = await standIn(t, { agents: { box: SANDBOX } });
+  const run = pi(t, ["--agent", "box", "--base-url", after.base]);
+  await drawn(run);
+  process.emit("SIGTERM", "SIGTERM");
+  assert.equal(await within(run.code, 5_000), 1, run.err());
+  assert.equal(after.seen.cancels, 0, "SIGTERM after the first frame cancels nothing");
+});
+
+test("paused runs and runs waiting for a person before the first frame are not bounded by the first-frame timeout", { timeout: 60_000 }, async (t) => {
+  const waiting = await standIn(t, { answers: (n) => (n === 1 ? undefined : 404), status: "input_required", pending: { kind: "approval", tool: "bash" } });
+  const asked = pi(t, ["--run", "run-7", "--base-url", waiting.base], { readyMs: 500 });
+  await until(async () => asked.over() || (await asked.term.screen()).includes("waits for your approval of bash"), "the approval said");
+  await sleep(800);
+  assert.equal(asked.over(), false, asked.err());
+  asked.term.type("\x04");
+  assert.equal(await within(asked.code, 5_000), 0, asked.err());
+
+  const asleep = await standIn(t, { answers: (n) => (n === 1 ? undefined : 404) });
+  asleep.run.idle_paused = true;
+  const paused = pi(t, ["--run", "run-7", "--base-url", asleep.base], { readyMs: 500 });
+  await saidPaused(paused);
+  await sleep(800);
+  assert.equal(paused.over(), false, paused.err());
+  paused.term.type("\x04");
+  assert.equal(await within(paused.code, 5_000), 0, paused.err());
+});
+
+test("an attach that opens and stays silent ends within the first-frame bound in plain words: the command's own run is cancelled once, a --run one never", { timeout: 60_000 }, async (t) => {
+  for (const [argv, silent] of [["--agent", "box"], ["--run", "run-7"]].flatMap((argv) => [[argv, "silent"], [argv, "silent-echo"]])) {
+    const { seen, base } = await standIn(t, { agents: { box: SANDBOX }, answers: (n) => (n === 1 ? undefined : silent) });
+    const run = pi(t, [...argv, "--base-url", base], { readyMs: 300 });
+    assert.equal(await within(run.code, 3_000), 1, run.err());
+    assert.match(run.err(), /^agentrun pi: run run-7's pi session did not come up in time\.$/m);
+    assert.equal(seen.cancels, argv[0] === "--agent" ? 1 : 0, argv.join(" "));
+    if (argv[0] === "--run") assert.match(run.err(), /To attach again: agentrun pi --run run-7/);
+    else assert.doesNotMatch(run.err(), /To attach again/);
+  }
+});
+
+test("a first frame arriving after the first-frame bound on an open connection still ends in plain words and cancels the command's own run once", { timeout: 60_000 }, async (t) => {
+  const { seen, base } = await standIn(t, { agents: { box: SANDBOX }, answers: (n) => (n === 1 ? undefined : "late") });
+  const run = pi(t, ["--agent", "box", "--base-url", base], { readyMs: 300 });
+  assert.equal(await within(run.code, 3_000), 1, run.err());
+  assert.match(run.err(), /^agentrun pi: run run-7's pi session did not come up in time\.$/m);
+  assert.equal(seen.cancels, 1);
+  assert.doesNotMatch(run.err(), /To attach again/);
 });
