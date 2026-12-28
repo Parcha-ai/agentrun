@@ -175,8 +175,9 @@ test("a firing whose next try has come and that another server has in hand is lo
   await hand.promise;
   await two.engine.start();
   for (let look = 1; look <= 3; look++) {
-    await pause(100);
-    assert.equal(two.clock.timer.at - two.clock.t, BACKOFF_MS[0], `after look ${look}`);
+    // Armed for the next look at large while it looks, and for this firing once it has left it.
+    const wait = () => two.clock.timer && two.clock.timer.at - two.clock.t;
+    await until(() => wait() === BACKOFF_MS[0], 10_000).then((come) => assert.ok(come, `after look ${look}: ${wait()} ms`));
     two.clock.to(at(two.clock.timer.at));
   }
   assert.deepEqual(two.did, [], "still in the first one's hand");
