@@ -552,8 +552,10 @@ describe("a synced folder against computerd in a user namespace", { skip }, () =
     assert.deepEqual(readdirSync(outside), []);
   });
 
-  it("a command that makes more than 20,000 files saves them all, and the next claim's new computer holds every one", async () => {
-    const FOLDERS = 210, FILES = 100;
+  it("a folder one entry under the cap is saved whole and held by the next claim's new computer; the call that takes it over the cap fails in the cap's words and lands nothing", async () => {
+    // 198 folders of 100 files in node_modules: 19,999 entries, one under SYNC_MAX_ENTRIES.
+    const FOLDERS = 198, FILES = 100;
+    assert.equal(FOLDERS * FILES + FOLDERS + 1, SYNC_MAX_ENTRIES - 1);
     const disk = new FakeArchilDisk();
     disk.pageSize = 1000;
     const { client, run } = await started(disk, computerd());
@@ -562,6 +564,15 @@ describe("a synced folder against computerd in a user namespace", { skip }, () =
     const next = computerd();
     const second = await started(disk, next);
     for (let d = 0; d < FOLDERS; d++) for (let f = 0; f < FILES; f++) assert.equal(readFileSync(join(next.root, `node_modules/p${d}/f${f}.js`), "utf8"), `${d}.${f}\n`);
+
+    const over = await second.client.call("exec.run", { argv: ["sh", "-c", "cd /workspace && echo a > a.txt && echo b > b.txt"], timeoutMs: 30_000 });
+    assert.equal(over.ok, false);
+    assert.equal(over.error.code, "limit");
+    assert.match(over.error.message, /^exec\.run ran, but the run's folder could not be made durable: the run's folder holds more than 20000 entries, the most a synced folder holds/);
+    assert.deepEqual(["a.txt", "b.txt"].filter((path) => disk.files.has(`${ROOT}/${path}`)), []);
+    // Under the cap again, the next call saves what the one before did not.
+    await sh(second.client, "rm b.txt");
+    assert.equal(text(disk.files.get(`${ROOT}/a.txt`)), "a\n");
     await second.run.release();
   });
 
