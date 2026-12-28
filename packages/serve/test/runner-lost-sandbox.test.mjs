@@ -133,7 +133,13 @@ async function opened(t, computer = { kind: "sandbox", provider: "docker" }, ext
     const store = await openSqliteStore({ dataDir: dir, role: "runner" });
     stores.push(store);
     const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
-    const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
+    const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: (claim, store, deps) => {
+      const { onLost } = deps;
+      return claimComputer(claim, store, { ...deps, onLost: (words) => {
+        docker.forwarded = typeof onLost === "function";
+        onLost?.(words);
+      } });
+    }, computerDeps };
     const onEvent = (event) => event.type === "released" && ends.push(event.end);
     runners.push(startRunner({ store, name: "runner-a", ...TIMING, onEvent, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) }));
   };
@@ -332,4 +338,12 @@ test("a desktop its provider deletes is not started again: the run's later calls
   assert.deepEqual(toolResults(requests).map((one) => one.error), [false, true, true], "the loss cut the first read, and the read after it fails too");
   assert.deepEqual(run.docker.made, ["c1"], "no new desktop");
   assert.ok(!(await run.summaries()).some((summary) => summary?.startsWith("Its computer was lost")), "nothing said lost");
+});
+
+test("the adapter supplies a listener for a confirmed sandbox loss", async (t) => {
+  const run = await opened(t);
+  run.docker.lose = (one, method) => one.ref.id === "c1" && method === "files.read";
+  await run.start(scriptedOrigin([WRITE, READ, { say: "done" }], []));
+  await run.settled(["ended"]);
+  assert.equal(run.docker.forwarded, true);
 });

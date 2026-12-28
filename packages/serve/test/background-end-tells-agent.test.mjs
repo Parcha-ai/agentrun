@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { Harness } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { armBackground, backgroundWatched, createRegistry, lookBackground } from "@parcha/agentrun-kernel/kernel";
+import { armBackground, backgroundLost, backgroundWatched, createRegistry, lookBackground } from "@parcha/agentrun-kernel/kernel";
 import { acpAdapter } from "@parcha/agentrun-harness-acp";
 import { codexAdapter } from "@parcha/agentrun-harness-codex";
 import { WebSocket } from "ws";
@@ -38,9 +38,14 @@ function computer() {
   const processes = {
     async list() {
       state.lists += 1;
+      if (state.failures > 0) {
+        state.failures--;
+        throw new Error("disconnected");
+      }
       return procs.map(({ log, ...info }) => info);
     },
     async read(handle, { offset, maxBytes }) {
+      state.reads = (state.reads ?? 0) + 1;
       const log = Buffer.from(procs.find((one) => one.handle === handle).log);
       return { data: new Uint8Array(log.subarray(offset, offset + maxBytes)), size: log.length, capped: false };
     },
@@ -139,7 +144,7 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
     // `nobody`: no terminal is attached, and only a background command still running (the front's `alive`) holds the run;
     // in a `later` claim, whose front no terminal has joined, only one whose end was promised.
     attached: { tasks: (list) => state.lists.push(list), held: () => (nobody ? state.held && (!later || state.promised === true) && backgroundWatched(box.hands) : state.held), used: () => {}, promised: () => (state.promised = true) },
-    hands: box.hands, backgroundLookMs: LOOK_MS, ...(steers === "landing in the hold" ? { stopSettleMs: 50 } : {}),
+    hands: box.hands, computerNote: box.replaced ? "The computer was replaced." : undefined, backgroundLookMs: LOOK_MS, ...(steers === "landing in the hold" ? { stopSettleMs: 50 } : {}),
     endPatch,
   }), { now: () => clock.now })({
     journal: () => journal, signal: lost.signal, delivered: Promise.resolve(),
@@ -1281,3 +1286,122 @@ for (const [name, given] of [
     assert.equal(aborted, true, "the call's signal says its caller was gone");
   });
 }
+
+function loseComputer(box) {
+  box.failures = Infinity;
+  backgroundLost(box.hands);
+}
+
+for (const [name, count, nobody] of [
+  ["an idle run gets one turn", 1, false],
+  ["two commands end in one text", 2, false],
+  ["without a terminal the run ends after the turn", 1, true],
+]) {
+  test(`computer lost while list fails: ${name}`, { timeout: 30_000 }, async (t) => {
+    const box = computer();
+    for (let i = 1; i <= count; i++) box.start(String(i), `bash suite${i}.sh`);
+    armBackground(box.hands);
+    const run = await scenario(t, { box, nobody });
+    try {
+      await until(() => run.lists.at(-1)?.length === count && run.sends.length === 1, "running commands");
+      loseComputer(box);
+      await until(() => run.sends.length === 2, "loss turn");
+      await quiet();
+      assert.equal(run.sends.length, 2);
+      const { text } = run.sends[1];
+      assert.equal(text.match(/its computer was lost\./g)?.length, count);
+      assert.match(text, /^Background process 1 ended: its computer was lost\.\nCommand: bash suite1\.sh\. It ran 1 min \d+ s\./);
+      if (count === 2) assert.match(text, /Background process 2 ended: its computer was lost\./);
+      assert.match(text, /output outside the run's folder is gone/);
+      assert.equal(box.reads ?? 0, 0);
+      assert.deepEqual(run.lists.at(-1), []);
+      assert.equal(backgroundWatched(box.hands, Date.now() + 30_000), false);
+      if (nobody) await run.ended;
+      assert.equal((await run.told()).length, 1);
+    } finally {
+      await run.release();
+    }
+  });
+}
+
+test("ten failed lists leave a live command alone", async (t) => {
+  const box = computer();
+  box.start("1", "long");
+  armBackground(box.hands);
+  const run = await scenario(t, { box });
+  await until(() => run.lists.at(-1)?.length === 1, "listed");
+  const before = run.lists.length;
+  const lists = box.lists;
+  box.failures = 10;
+  await until(() => box.lists >= lists + 11, "connection back");
+  assert.equal(run.lists.length, before);
+  await run.release();
+  assert.equal(run.sends.length, 1);
+});
+
+test("a tool read the end before the computer was lost", async (t) => {
+  const box = computer();
+  box.start("1", "long");
+  armBackground(box.hands);
+  const run = await scenario(t, { box });
+  await until(() => run.lists.at(-1)?.length === 1, "listed");
+  box.end("1", 0);
+  assert.match((await call(box, "bash_output", { id: "1" })).text, /exited with code 0/);
+  backgroundLost(box.hands);
+  await quiet();
+  await run.release();
+  assert.equal(run.sends.length, 1);
+});
+
+test("a replacement reports a recorded start once across claims", async (t) => {
+  const first = await scenario(t, { box: computer(), open: true });
+  await until(() => first.sends.length === 1, "job");
+  const start = first.io.hostTool({ name: "bash_background", description: "", inputSchema: {}, replay: "never", call: async () => ({ text: "Started background process 7 (process group 42)." }) });
+  await start.call({ command: "long job" }, { callId: "c1", signal: new AbortController().signal });
+  await first.finish();
+  const replace = async (run) => {
+    run.lost.abort();
+    await run.ended.catch(() => undefined);
+    run.clock.now += 120_000;
+    return scenario(t, { box: { ...computer(), replaced: true }, on: run });
+  };
+  const second = await replace(first);
+  try {
+    await until(() => second.sends.some(({ text }) => /Background process 7 ended: its computer was lost\.\nCommand: long job/.test(text)), "loss from record");
+    await until(async () => (await second.told()).length === 1, "recorded loss");
+  } finally {
+    await lose(second);
+  }
+  const third = await replace(second);
+  await until(() => third.lists.length, "third claim");
+  await quiet();
+  await third.release();
+  assert.equal((await third.told()).length, 1);
+});
+
+test("loss during the first look keeps a new start and discards the stale list", async () => {
+  const box = computer();
+  await call(box, "bash_background", { command: "long job" });
+  const stale = lookBackground(box.hands, new Set());
+  loseComputer(box);
+  await stale;
+  const ends = await lookBackground(box.hands, new Set());
+  assert.deepEqual(ends.map(({ id, command, how }) => ({ id, command, how })), [
+    { id: "1", command: "long job", how: "its computer was lost" },
+  ]);
+  assert.equal(backgroundWatched(box.hands, Date.now() + 30_000), false);
+});
+
+test("a replacement leaves out recorded ends told or read, even when a later start reuses an id", () => {
+  const start = (id, callId) => [
+    { kind: KINDS.callStart, data: { callId, tool: "bash_background", input: { command: callId } } },
+    { kind: KINDS.callEnd, data: { callId, status: "done", output: `Started background process ${id}.`, at: 10 } },
+  ];
+  const entries = [
+    ...start("1", "old"), ...start("2", "read"),
+    { kind: KINDS.input, data: { origin: { kind: "server", reason: "background_ended" }, requestId: backgroundRequest(["1@10"]) } },
+    { kind: KINDS.turnEnd, data: { endsRead: ["2@10"] } },
+  ];
+  assert.deepEqual(backgroundIn(entries, true).lost, []);
+  assert.deepEqual(backgroundIn([...entries, ...start("1", "new")], true).lost, [{ id: "1", command: "new", startedAt: 10 }]);
+});
