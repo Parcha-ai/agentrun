@@ -744,3 +744,12 @@ test("a line about a message the run did not take is drawn, and nothing is sent"
   await settle();
   assert.deepEqual(hub.got, []);
 });
+
+test("SIGTERM and SIGHUP end the TUI and name the signal that left it", async (t) => {
+  const hub = await hubOf(t);
+  for (const signal of ["SIGTERM", "SIGHUP"]) {
+    const { result } = await tuiOf(t, hub);
+    process.emit(signal, signal);
+    assert.deepEqual(await result, { left: "signal", signal });
+  }
+});
