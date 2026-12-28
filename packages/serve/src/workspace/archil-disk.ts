@@ -59,6 +59,7 @@
 //   somewhere below 14 MB, measured live) and the exit code. The SDK retries it only when the connection failed, so a
 //   line never runs twice. With no image, Archil's default exec image (measured live: git 2.34.1); serve's claim names
 //   DEFAULT_ARCHIL_EXEC_IMAGE unless the owner saved another (archil-settings.ts).
+import { AsyncLocalStorage } from "node:async_hooks";
 import { ARCHIL_TOOL_UID } from "@parcha/agentrun-computer";
 import type { Archil as ArchilClient, Disk as SdkDisk } from "disk";
 import { setTimeout as delay } from "node:timers/promises";
@@ -391,6 +392,24 @@ export function sessionRefused(error: unknown): boolean {
   }
   return false;
 }
+/** The tries of an object call that broke off with no answer, or were answered with a 429 or a 5xx, counted by the name of
+ *  why (a network code, or `http_<status>`), for whoever runs its calls under a map of its own. The SDK tries again, so
+ *  one that then landed is told nowhere else. */
+export const brokenTries = new AsyncLocalStorage<Map<string, number>>();
+const brokeOff = (why: string): void => {
+  const tries = brokenTries.getStore();
+  tries?.set(why, (tries.get(why) ?? 0) + 1);
+};
+/** The network code at the end of `error`'s causes, at most five deep. Its words are never read: they may name a key. */
+function brokenName(error: unknown): string {
+  let name = "no_code";
+  let at: unknown = error;
+  for (let depth = 0; depth < 5 && at !== null && typeof at === "object"; depth++, at = (at as { cause?: unknown }).cause) {
+    const { code } = at as { code?: unknown };
+    if (typeof code === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(code)) name = code;
+  }
+  return name;
+}
 /** The client the SDK's Disk sends its object calls through (Disk's `raw`, all it uses for them): on s3Session, with the
  *  key and the user agent the SDK sends. A call that failed on its session lets it go (renewS3Session) before it
  *  throws, so the SDK's own next try already goes on a new one. Nothing else of the client is called. */
@@ -403,8 +422,10 @@ function s3Client(apiKey: string, userAgent: string): S3Client {
       const session = s3Session();
       try {
         const response = await undiciFetch(url, { method, headers: { Authorization: `Bearer ${apiKey}`, "User-Agent": userAgent, ...init.headers }, body: init.body ?? null, dispatcher: session.agent });
+        if (transient(response.status)) brokeOff(`http_${response.status}`);
         return response as unknown as Response;
       } catch (error) {
+        brokeOff(brokenName(error));
         if (sessionRefused(error)) renewS3Session(session);
         throw error;
       }
