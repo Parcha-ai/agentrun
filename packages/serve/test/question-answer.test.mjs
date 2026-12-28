@@ -5,6 +5,7 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { openStore } from "../dist/store/index.js";
 import { agent, answered, asOwner, follow, serve, serverLog, withEnv } from "./support.mjs";
 import { servedTimelineRows } from "../dist/run-timeline-served.js";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { hookServer } from "./trigger-support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { journalSubmissions } from "../dist/runner/journal-reader.js";
@@ -27,6 +28,7 @@ async function checkedServer(t, judge, options) {
     res.end(JSON.stringify({ verdict: verdict ?? "allow" }));
   });
   const settings = { faux, messageCheck: true, launchHook: { url: hook.url, secret: mintSecret() } };
+  await serverStoreOnTarget();
   return { server: await serve(t, { ...settings, ...options }), settings, seen };
 }
 
@@ -272,6 +274,7 @@ test("10. a held label loses all picks, held words are cut on the message too", 
 });
 
 test("12. an Allow pick cannot answer or decline a separate approval", async t => {
+  await serverStoreOnTarget();
   const { api, store } = await serve(t, { faux, accounts: true, openSetup: true });
   await store.settings.put("approvers", { approvers: true });
   await answered(api("POST", "/agents", agent("both", { tools: ["ask_person", "read"], tool_settings: { read: { permission: "ask" } } })), 201);

@@ -490,6 +490,7 @@ for (const [asked, faux, of] of [["question", undefined, undefined], ["question 
     }
     return answerJson(res, 202, {});
   });
+  await serverStoreOnTarget();
   const served = await serve(t, { ...(faux ? { faux } : {}), launchHook: { url: hook.url, secret } });
   api = served.api;
   await made(api, "asks", { tools: ["ask_person"] });
