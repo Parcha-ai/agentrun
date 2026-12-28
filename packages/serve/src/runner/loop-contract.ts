@@ -420,6 +420,10 @@ export interface LoopDeps {
    *  runner stops the loop for a shutdown and aborts `signal`, as the drain's end does; else it does nothing. Absent:
    *  the request fails as it would. */
   handBack?: () => Promise<void>;
+  /** Hands the run back for a runner of another build, never failed: told when the server serves its dialing computer
+   *  another daemon than this runner's (ComputerForClaimDeps.passOn). A stop or cancel already sent ends the run first.
+   *  False, with nothing done, for a run a runner of this build passed on before: its computer's refusal then stands. */
+  passOn?: () => Promise<boolean>;
   /** Whether the run is handed back for its runner's close (runner.ts closesUnder): the runner closes, or begins to within
    *  RUN_GONE_CLOSE_WAIT_MS, and the claim is neither lost nor stopped by any stop but the shutdown's, before that wait or
    *  in it; if so it is marked stopped for the shutdown, so its release cuts it drain. Asked by a loop whose CLI ended

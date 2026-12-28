@@ -2408,6 +2408,10 @@ export const RUNNER_ROWS_KEPT_MS = 24 * 60 * 60_000;
  *  included. */
 export const RUNNER_STALE_MS = 30_000;
 
+/** A draining runner keeps its row for its relay and kept computers. This settings key, suffixed with the
+ *  row's incarnation, tells the drain hand-back rule alone that it no longer takes new runs. */
+export const RUNNER_DRAIN_PREFIX = "runner.draining.v1.";
+
 /** How long a run its runner handed back for its drain (run_attempts.cut 'drain') waits for a runner of another build,
  *  on the store's clock from the hand-back. In a roll the runners of the build being replaced drain one at a time, and one
  *  not yet told to drain would take the run and be drained in turn: while a runner of another build is there (its row
@@ -2802,8 +2806,9 @@ export interface Store {
    *  (run_attempts.fault), written in that same statement. `cut` "retry" with neither: its harness Session closed itself,
    *  which the next claim of the turn counts as such (Claim.selfCloses). `messagesWait`: the run waits for what no
    *  message answers (a raise of its cap, an approval its harness's turn holds): each one still untaken is marked
-   *  `wakes: false` in the same write, so it never wakes the run to park again. The next claim takes the mark off. */
-  release(claim: Claim, options?: { state?: ReleasedState; messagesWait?: true; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<void>;
+   *  `wakes: false` in the same write, so it never wakes the run to park again. The next claim takes the mark off.
+   *  `passOn`: the run waits for a runner of another daemon than this build's (new-runner-wait.ts passOnToNewRunner). */
+  release(claim: Claim, options?: { state?: ReleasedState; messagesWait?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<void>;
   /** The run's journal: pi-durable's Storage for this one run, every commit fenced by the claim (store/journal). Its commit
    *  holds the store's one connection while it runs, so it awaits nothing but its own statements, under a deadline. */
   journal(claim: Claim): Journal;

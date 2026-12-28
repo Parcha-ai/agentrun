@@ -61,7 +61,7 @@ export const ATTACH_MACHINE_REDIAL_MAX_MS = 10_000;
 /** The upgrade answer's header that tells a driver a longest wait between two dials shorter than ATTACH_REDIAL_MAX_MS, in whole seconds. */
 export const ATTACH_REDIAL_MAX_HEADER = "agentrun-redial-max";
 
-/** Why a socket closed, as its close code. A driver dials again after any code but the four that need a person. */
+/** Why a socket closed, as its close code. A driver dials again after any code but those that need a person (STOPS). */
 export const ATTACH_CLOSE = {
 	normal: 1000,
 	/** Serve is restarting or the driver is quitting. */
@@ -78,11 +78,19 @@ export const ATTACH_CLOSE = {
 	idle: 4408,
 	/** The same computer dialed again; the older socket is closed. */
 	replaced: 4409,
+	/** Sent by the driver: the person at the machine pressed Stop. The run that holds it is stopped as from its page. */
+	stopped: 4410,
 	/** The driver speaks a protocol the server does not take (helloProblem), or its hello lacks a group its kind needs (kindServed): update it. */
 	protocol: 4426,
 } as const;
 
-const STOPS: ReadonlySet<number> = new Set([ATTACH_CLOSE.mismatch, ATTACH_CLOSE.unauthorized, ATTACH_CLOSE.protocol]);
+const STOPS: ReadonlySet<number> = new Set([ATTACH_CLOSE.mismatch, ATTACH_CLOSE.unauthorized, ATTACH_CLOSE.stopped, ATTACH_CLOSE.protocol]);
+
+/** What a computer whose person pressed Stop at it is, to a run and to whoever starts one: no try again brings it back. */
+export const stoppedAtWords = (name: string): string => `the person at ${name} pressed Stop there: no run can use it until they allow it again on it`;
+
+/** How long a call to a computer its person stopped waits for its run's own stop, so the agent takes no step after it. */
+export const STOPPED_CALL_MS = 15_000;
 
 /** Whether a driver dials again after a close with this code; false means a person must act (pair, update). */
 export const redials = (code: number): boolean => !STOPS.has(code);
@@ -372,15 +380,20 @@ export class AttachHub {
 	readonly #changing = new Map<string, Promise<unknown>>();
 	/** The sockets still saying hello, by computer: a revoke closes them too, so none comes back after it. */
 	readonly #pending = new Map<string, Set<AttachSocket>>();
+	/** The computers whose person pressed Stop at them (ATTACH_CLOSE.stopped), until each attaches again. */
+	readonly #stopped = new Set<string>();
 	/** Each computer's connections given out, by the function that closes one. */
 	readonly #given = new Map<string, Set<() => void>>();
 	/** The dials taken so far, in order, across every computer: a dial's number is taken before its hello is awaited. */
 	#dials = 0;
 	/** How long a new socket's hello may take (ATTACH_HELLO_MS; shorter in tests). */
 	readonly #helloMs: number;
+	/** How long a call to a stopped computer waits for its run's stop (STOPPED_CALL_MS; shorter in tests). */
+	readonly #stoppedCallMs: number;
 
-	constructor({ helloMs = ATTACH_HELLO_MS }: { helloMs?: number } = {}) {
+	constructor({ helloMs = ATTACH_HELLO_MS, stoppedCallMs = STOPPED_CALL_MS }: { helloMs?: number; stoppedCallMs?: number } = {}) {
 		this.#helloMs = helloMs;
+		this.#stoppedCallMs = stoppedCallMs;
 	}
 
 	/**
@@ -398,9 +411,19 @@ export class AttachHub {
 		// #live, or takes it out once in.
 		let closed = false;
 		let mine: Live | undefined;
-		socket.onClose(() => {
+		socket.onClose((code) => {
 			closed = true;
-			if (mine !== undefined && this.#live.get(paired.id) === mine) this.#live.delete(paired.id);
+			// From the live socket, or from one that dialed only to say so (a Stop pressed while the line was down).
+			const live = this.#live.get(paired.id);
+			if (code === ATTACH_CLOSE.stopped && (live?.dial ?? 0) <= dial) {
+				this.#stopped.add(paired.id);
+				// An older socket still held here is the line that was down: its calls end now, not at its silence.
+				if (live !== undefined && live !== mine) {
+					this.#live.delete(paired.id);
+					live.socket.close(ATTACH_CLOSE.replaced, "the computer dialed again to say its person pressed Stop");
+				}
+			}
+			if (mine !== undefined && live === mine) this.#live.delete(paired.id);
 		});
 		// Bounded: a driver that answers pings but never hello would otherwise hold a socket open forever.
 		const hello = await client.call("hello", { client: "agentrun-serve" }, { signal: AbortSignal.timeout(this.#helloMs) });
@@ -440,6 +463,7 @@ export class AttachHub {
 		if (closed) return fail("gone", `${paired.name}'s socket closed while it said hello`);
 		mine = { socket, client, hello: hello.value, dial, since: new Date() };
 		this.#live.set(paired.id, mine);
+		this.#stopped.delete(paired.id);
 		older?.socket.close(ATTACH_CLOSE.replaced, "the computer dialed again");
 		return hello;
 	}
@@ -447,6 +471,27 @@ export class AttachHub {
 	/** Whether the computer is attached now. */
 	online(id: string): boolean {
 		return this.#live.has(id);
+	}
+
+	/** Whether the computer's person pressed Stop at it, and it has not attached since. */
+	stopped(id: string): boolean {
+		return this.#stopped.has(id);
+	}
+
+	/** The answer of a call to a computer its person stopped, given once the caller's own stop comes, or after
+	 *  #stoppedCallMs: the server stops the run meanwhile, so no model reads this and tries again. */
+	async #stoppedAnswer<T>(answer: Result<T>, signal: AbortSignal): Promise<Result<T>> {
+		if (signal.aborted) return answer;
+		await new Promise<void>((resolve) => {
+			const done = () => {
+				clearTimeout(timer);
+				signal.removeEventListener("abort", done);
+				resolve();
+			};
+			const timer = setTimeout(done, this.#stoppedCallMs);
+			signal.addEventListener("abort", done, { once: true });
+		});
+		return answer;
 	}
 
 	/** When the computer's live connection said hello and went live; undefined while it is not attached. */
@@ -464,7 +509,7 @@ export class AttachHub {
 	 * refuses its later ones, and the run's release closes every connection it was given, so a run done with the computer
 	 * cannot reach it once another run holds it. Undefined while it is not attached.
 	 */
-	connection(id: string): ComputerConnection | undefined {
+	connection(id: string, name = "the computer"): ComputerConnection | undefined {
 		const live = this.#live.get(id);
 		if (live === undefined) return undefined;
 		const stop = new AbortController();
@@ -482,15 +527,19 @@ export class AttachHub {
 		let using = live;
 		let stays = false;
 		const shared: ComputerClient = {
-			call: (method, params, options) => {
+			call: async (method, params, options) => {
 				if (stop.signal.aborted) return Promise.resolve(fail("gone", "this connection to the computer was closed: connect again"));
+				const signal = options?.signal === undefined ? stop.signal : AbortSignal.any([options.signal, stop.signal]);
 				const now = this.#live.get(id);
+				if (now === undefined && this.#stopped.has(id)) return this.#stoppedAnswer(fail("gone", `${stoppedAtWords(name)} (this call did not run)`), signal);
 				if (now === undefined) return Promise.resolve(notSent("the computer is not attached now: it dials back on its own, so try again shortly"));
 				if (now !== (stays ? live : using)) {
 					using = now;
 					return Promise.resolve(notSent("the computer dialed back since the last call: its refs, states and handles from before are void, so observe again (this call did not run)"));
 				}
-				return now.client.call(method, params, { ...options, signal: options?.signal === undefined ? stop.signal : AbortSignal.any([options.signal, stop.signal]) });
+				const answer = await now.client.call(method, params, { ...options, signal });
+				if (answer.ok || answer.error.code !== "gone" || !this.#stopped.has(id)) return answer;
+				return this.#stoppedAnswer(fail("gone", `${stoppedAtWords(name)}; this call was running, and may have done part of its work`), signal);
 			},
 			close: end,
 		};
@@ -589,6 +638,7 @@ export class AttachHub {
 		this.#closeGiven(id);
 		this.#live.get(id)?.socket.close(ATTACH_CLOSE.unauthorized, why);
 		this.#live.delete(id);
+		this.#stopped.delete(id);
 		clearTimeout(this.#claims.get(id)?.timer);
 		this.#claims.delete(id);
 	}
@@ -733,7 +783,7 @@ export function attachedProvider(paired: PairedComputer, hub: AttachHub): Comput
 	const startingBy = new Map<string, { readonly hold: string; readonly answer: Promise<Result<ComputerRef & { notes: string[] }>> }>();
 	const ended = () => fail("gone", `this run's hold on ${paired.name} has ended (released, or at its deadline): another run may hold it now`);
 	const unknown = (id: string) => fail("not_found", `no attached computer ${id}: this provider is ${paired.name}'s (${paired.id})`);
-	const offline = () => fail("gone", `${paired.name} is not attached now: open its driver, which dials this server`);
+	const offline = () => fail("gone", hub.stopped(paired.id) ? stoppedAtWords(paired.name) : `${paired.name} is not attached now: open its driver, which dials this server`);
 	const holds = (labels: Record<string, string>, wanted: Record<string, string>) => Object.entries(wanted).every(([key, value]) => labels[key] === value);
 	/** Why a network other than open is refused: a run never narrows a person's own machine's network. */
 	const networkRefusal = (asked: unknown) =>
@@ -751,7 +801,7 @@ export function attachedProvider(paired: PairedComputer, hub: AttachHub): Comput
 	 *  reaches, as into a hosted computer's new one. Each of those calls that changes the box is the hub's (changing)
 	 *  until it has ended, and the connection is closed only then, as a close would drop their answers. */
 	const folder = async (signal?: AbortSignal, fresh = false): Promise<Result<MountReadBack>> => {
-		const connection = hub.connection(paired.id);
+		const connection = hub.connection(paired.id, paired.name);
 		if (connection === undefined) return offline();
 		const changing = (answer: Promise<unknown>) => hub.changing(paired.id, answer);
 		try {
@@ -861,7 +911,7 @@ export function attachedProvider(paired: PairedComputer, hub: AttachHub): Comput
 			const which = named(asked);
 			if (which === undefined) return unknown(asked.id);
 			if (!which.current) return ended();
-			const connection = hub.connection(paired.id);
+			const connection = hub.connection(paired.id, paired.name);
 			return connection === undefined ? offline() : ok(connection);
 		},
 		async release(asked, how) {

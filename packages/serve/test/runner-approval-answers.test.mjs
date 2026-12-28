@@ -112,6 +112,20 @@ test("settings wait for delivery and a person's deny stands over either setting"
   }
 });
 
+test("once the run stops a call parks: no answer is taken, none is written and nobody is asked", async () => {
+  for (const by of ["allowedBySetting", "deniedBySetting", "answerOf"]) for (const entries of [[ask], []]) for (const row of [undefined, "approve", "deny"]) {
+    const c = claim(entries), delivery = Promise.withResolvers();
+    c.live.delivery = delivery.promise;
+    if (by === "answerOf") c.live.reason = { kind: "command", commandId: 9 };
+    const result = by === "deniedBySetting" ? c.deniedBySetting(call, "alias") : c[by](call, 1, "alias");
+    if (row) c.inbox.push(command(row));
+    c.live.reason = { kind: "command", commandId: 9 };
+    delivery.resolve();
+    assert.equal(await result, "park");
+    assert.deepEqual([c.log.filter(([what]) => !["root", "scan", "effect"].includes(what)), c.inbox.length], [[], row ? 1 : 0]);
+  }
+});
+
 test("a setting takes the matching allow with its answer on the live pass, retaining an overridden allow", async () => {
   for (const allow of [false, true]) for (const present of [false, true]) {
     const c = claim([ask]);
