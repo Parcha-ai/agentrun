@@ -99,17 +99,18 @@ export function sessionProvider(api: SessionPort["api"], proxy: { readonly url: 
 
 interface WireItem { readonly role?: string; readonly content?: string | readonly unknown[] }
 
-/** `items`, a request's messages as its wire has them, with several of the user's in a row as one, its parts in their
- *  order: a server's note and the person's words after it, or a call's results and what came meanwhile. A provider may
- *  refuse two in a row (Messages asks for roles in turn). `text`: the wire's own type for a text part. */
-function oneMessageATurn(items: readonly WireItem[], text: "text" | "input_text"): WireItem[] {
+/** `items`, a request's messages as its wire has them, with a server's note (computer-notes.ts) in one message with the
+ *  user's before and after it, the parts in their order: a call's results, the note, the person's words. A provider may
+ *  refuse two of the user's in a row (Messages asks for roles in turn). `text`: the wire's own type for a text part. */
+function notesInTheirTurn(items: readonly WireItem[], text: "text" | "input_text"): WireItem[] {
   const parts = ({ content = [] }: WireItem) => (typeof content === "string" ? [{ type: text, text: content }] : content);
+  const isNote = (item?: WireItem) => item?.role === "user" && (parts(item)[0] as { text?: string } | undefined)?.text?.startsWith("<system-reminder>") === true;
   const joined: WireItem[] = [];
-  for (const item of items) {
+  items.forEach((item, at) => {
     const last = joined.at(-1);
-    if (item.role === "user" && last?.role === "user") joined[joined.length - 1] = { ...last, content: [...parts(last), ...parts(item)] };
+    if (item.role === "user" && last?.role === "user" && (isNote(item) || isNote(items[at - 1]))) joined[joined.length - 1] = { ...last, content: [...parts(last), ...parts(item)] };
     else joined.push(item);
-  }
+  });
   return joined;
 }
 
@@ -128,7 +129,7 @@ function sessionApi(api: SessionPort["api"], like?: SessionLike, wait?: number, 
   type OnPayload = NonNullable<SimpleStreamOptions["onPayload"]>;
   const sentAs = (given?: OnPayload): OnPayload => async (payload, model) => {
     const body = ((await given?.(payload, model)) ?? payload) as { messages?: WireItem[]; input?: WireItem[] };
-    return api === "anthropic-messages" ? { ...body, messages: oneMessageATurn(body.messages ?? [], "text") } : { ...body, input: oneMessageATurn(body.input ?? [], "input_text") };
+    return api === "anthropic-messages" ? { ...body, messages: notesInTheirTurn(body.messages ?? [], "text") } : { ...body, input: notesInTheirTurn(body.input ?? [], "input_text") };
   };
   const withSession = <O extends { onPayload?: OnPayload; sessionId?: string; cacheRetention?: "none" | "short" | "long"; metadata?: Record<string, unknown>; headers?: Record<string, string | null>; fetch?: typeof fetch; timeoutMs?: number }>(options?: O) => {
     const conversation = conversationLabel(options?.sessionId);

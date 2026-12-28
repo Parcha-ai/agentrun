@@ -3,15 +3,14 @@
 // which reads it in the first message; `script`, the faux harness's (faux-table.mjs), in the agent's instructions. "Hold until <file>." after the list: its
 // first answer waits until the file exists; "Hold awake until <file>.": every later one does. Notes each request it is asked.
 import { existsSync } from "node:fs";
-import { personOf } from "./faux-model.mjs";
+import { personOf, personText } from "./faux-model.mjs";
 import { noteRequest } from "./faux-requests.mjs";
 
 const plan = (text) => ({ calls: JSON.parse(/^Calls (\[.*\])$/m.exec(text)?.[1] ?? "[]"), hold: /^Hold until (\S+)\.$/m.exec(text)?.[1], awake: /^Hold awake until (\S+)\.$/m.exec(text)?.[1] });
-const textOf = (message) => (typeof message?.content === "string" ? message.content : (message?.content ?? []).map((c) => (c.type === "text" ? c.text : "")).join(""));
 
 export default async function reply(context, faux) {
   noteRequest(context);
-  const { calls, hold, awake } = plan(textOf(personOf(context)[0]));
+  const { calls, hold, awake } = plan(personText(personOf(context)[0]));
   const users = personOf(context).length;
   const results = context.messages.filter((m) => m.role === "toolResult").length;
   const until = users > 1 ? awake : results < calls.length ? undefined : hold;

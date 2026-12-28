@@ -1,6 +1,6 @@
-// What a request of the session's client holds where the conversation has several user messages in a row (a server's note
-// and the person's words, a call's result and a message that came meanwhile): one message, its parts in their order, since
-// a provider may refuse two in a row. Real client, against a provider on loopback.
+// What a request of the session's client holds where the conversation has a server's note beside a user message (the
+// person's words, a call's result): one message, its parts in their order, since a provider may refuse two in a row. Real
+// client, against a provider on loopback.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
@@ -29,20 +29,21 @@ async function sent(t, api, messages) {
 
 const user = (...texts) => ({ role: "user", content: texts.map((text) => ({ type: "text", text })), timestamp: 1 });
 const assistant = (api, ...content) => ({ role: "assistant", api, provider: "p", model: "m-1", content, stopReason: "toolUse", timestamp: 1, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+const note = (n) => `<system-reminder>note ${n}</system-reminder>`;
 const conversation = (api) => [
-  user("note 1"), { role: "user", content: "words", timestamp: 1 },
+  user(note(1)), { role: "user", content: "words", timestamp: 1 },
   assistant(api, { type: "toolCall", id: "call_1", name: "read", arguments: {} }),
   { role: "toolResult", toolCallId: "call_1", toolName: "read", content: [{ type: "text", text: "result" }], isError: false, timestamp: 1 },
-  user("note 2"), user("more words"),
+  user(note(2)), user("more words"), user("words after them"),
 ];
 const told = (part) => part.text ?? part.type;
 
-test("on Messages: one user message each turn, a call's result first, the notes and the words behind it in their order", async (t) => {
+test("on Messages: a note is in one message with the words after it, and behind a call's result, in their order", async (t) => {
   const { messages } = await sent(t, "anthropic-messages", conversation("anthropic-messages"));
-  assert.deepEqual(messages.map(({ role, content }) => [role, content.map(told)]), [["user", ["note 1", "words"]], ["assistant", ["tool_use"]], ["user", ["tool_result", "note 2", "more words"]]]);
+  assert.deepEqual(messages.map(({ role, content }) => [role, content.map(told)]), [["user", [note(1), "words"]], ["assistant", ["tool_use"]], ["user", ["tool_result", note(2), "more words"]], ["user", ["words after them"]]]);
 });
 
 test("on Responses: the same, a call's result its own item as the wire has it", async (t) => {
   const { input } = await sent(t, "openai-responses", conversation("openai-responses"));
-  assert.deepEqual(input.map((item) => (item.role ? [item.role, item.content.map(told)] : item.type)), [["user", ["note 1", "words"]], "function_call", "function_call_output", ["user", ["note 2", "more words"]]]);
+  assert.deepEqual(input.map((item) => (item.role ? [item.role, item.content.map(told)] : item.type)), [["user", [note(1), "words"]], "function_call", "function_call_output", ["user", [note(2), "more words"]], ["user", ["words after them"]]]);
 });
