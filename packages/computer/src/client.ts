@@ -92,6 +92,7 @@ export class DaemonClient implements ComputerClient {
 	#chunks: Buffer[] = [];
 	#buffered = 0;
 	#gone: ComputerError | undefined;
+	#heard = 0;
 
 	constructor({ readable, writable }: DaemonStream) {
 		this.#readable = readable;
@@ -147,6 +148,16 @@ export class DaemonClient implements ComputerClient {
 		});
 	}
 
+	/** How many calls wait for an answer. */
+	get waiting(): number {
+		return this.#pending.size;
+	}
+
+	/** How many pieces have come from the daemon: one more says that it still answers. */
+	get heard(): number {
+		return this.#heard;
+	}
+
 	/** Ends the connection: pending and later calls fail with `gone`. */
 	close(): void {
 		this.#end("the connection was closed");
@@ -159,6 +170,7 @@ export class DaemonClient implements ComputerClient {
 	}
 
 	#read(chunk: Buffer): void {
+		this.#heard += 1;
 		let start = 0;
 		let at: number;
 		while (!this.#gone && (at = chunk.indexOf(0x0a, start)) >= 0) {

@@ -229,6 +229,12 @@ export class Scripts {
     for (const script of this.open) if (script.cell !== undefined) script.gone = true;
   }
 
+  /** The scripts that yielded under an earlier Codex and were never answered since: they went with it, and the thread still
+   *  says that each is running. */
+  cutOff(): { exec: string; cell: string }[] {
+    return this.open.flatMap(({ exec, cell, gone }) => (gone && cell !== undefined ? [{ exec, cell }] : []));
+  }
+
   /** The unfinished `exec` that yielded on cell `cell`, if any: the last one, as each Codex counts its cells from 1. */
   execOn(cell: string): string | undefined {
     return this.open.findLast((x) => x.cell === cell)?.exec;
@@ -319,7 +325,8 @@ export function settle(fact: NestedFact): Settled {
   if (fact.parked) return { kind: "parked" };
   const { store, rollout } = fact;
   const stored = store?.status === "completed" ? ({ kind: "completed", text: store.text ?? "" } as const) : store?.status === "failed" && !store.interrupted ? ({ kind: "failed", text: store.text ?? "" } as const) : undefined;
-  const rolled = rollout ? ({ kind: rollout.ok ? "completed" : "failed", text: rollout.text } as const) : undefined;
+  // Codex ends a call it no longer waits for as failed, with no words: that says nothing of what the call came to.
+  const rolled = rollout && (rollout.ok || rollout.text !== "") ? ({ kind: rollout.ok ? "completed" : "failed", text: rollout.text } as const) : undefined;
   if (stored && rolled) return stored.kind === rolled.kind && (rolled.text === stored.text || cutOf(rolled.text, stored.text, store?.bound) || rolled.text === boundResult(stored.text).text || (store?.sent !== undefined && rolled.text === store.sent)) ? stored : { kind: "interrupted" };
   return stored ?? rolled ?? { kind: "interrupted" };
 }
@@ -528,6 +535,20 @@ export function execRecovery(facts: readonly NestedFact[], loose: readonly Neste
     if (own.length === 0) return `The exec was cut short, and no call of its own was recorded; the calls below ran, though which script made them could not be told, so do not run it again to find out.${apart}${declinedTail(loose)}`;
     return `${facts.some((fact) => fact.resumed) ? EXEC_ANSWERED_OPENER : EXEC_CUT_OPENER}${own.map((t) => lineOf(t, cap)).join("\n")}${apart}${declinedTail([...facts, ...loose])}`;
   }, budget);
+}
+
+/** A told call's line without the result or the error it quotes. */
+const withoutText = ({ head, text, tail }: Told): Told => ({ head: text === undefined ? head : head.replace(/: $/, ""), tail });
+
+/** What the model is told, before its next turn, of the scripts it left running (Scripts.cutOff): each ended with its Codex, with
+ *  how every call it had made ended. A call it had not come to by then was never made, and nothing else says so. In the harness's own
+ *  words, as recoverySystemNote's: what a call answered, or its error, is data the agent asked for, not something the harness may speak for. */
+export function cutOffText(scripts: readonly { cell: string; facts: readonly NestedFact[] }[], budget?: ResultBudget): string {
+  const each = scripts.map(({ cell, facts }) => ({ cell, told: facts.map((fact, i) => withoutText(describeCall(fact, `${i + 1}. ${fact.tool}`))) }));
+  return fitted(each.flatMap((one) => one.told), (cap) => [
+    ...each.map(({ cell, told }) => `The script you left running in cell ${cell} is not running now, and wait cannot reach it. ${told.length ? `The tool calls it had made, in order:\n${told.map((t) => lineOf(t, cap)).join("\n")}\nNo later call of it was made.` : "No tool call it made is on record."}`),
+    "What those calls answered is not shown here. If something of the work is still to be done, send a new exec for that part alone, and never make a completed call again that changed something.",
+  ].join("\n\n"), budget).output;
 }
 
 /** The text of a tool's recorded output (a string, or `{ text }` with images). */

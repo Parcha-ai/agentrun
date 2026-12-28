@@ -442,11 +442,12 @@ async function loginRun(t, connection, tools = [], start = {}, kept = {}) {
   const runId = made.body.run_id;
   // The launch as a server that takes model_access writes it (this test's server runs every run as one user, so its
   // start refuses the field: model-access.test.mjs), before any runner is there to claim it.
-  const db = new DatabaseSync(join(data, "store.sqlite"), { timeout: 5_000 });
+  // The server is up in this process and commits from this thread, so the write is raw()'s (fixtures/sqlite-guard.mjs).
+  const db = await raw(join(data, "store.sqlite"), { timeout: 10_000 });
   try {
-    db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access', json(?)) WHERE run_id = ?").run(JSON.stringify({ kind: "host_login", provider: "claude", connection_id: connection, generation: 5, ...kept }), runId);
+    await db.run("UPDATE run_launch SET body = json_set(body, '$.model_access', json(?)) WHERE run_id = ?", JSON.stringify({ kind: "host_login", provider: "claude", connection_id: connection, generation: 5, ...kept }), runId);
   } finally {
-    db.close();
+    await db.close();
   }
   return { api, runId, data, runnerData, host, markers, rows, dir };
 }
@@ -917,9 +918,9 @@ for (const moves of [true, false]) test(`where the network of a login's CLI must
   await run.stopRunner();
   // As a server set `required` keeps it, before a runner with no jail to start a CLI in.
   withEnv(t, { AGENTRUN_LOGIN_EGRESS: "required", AGENTRUN_SCRIPT_JAIL_PATH: "/nonexistent/agentrun-jail" });
-  const db = new DatabaseSync(join(run.data, "store.sqlite"), { timeout: 5_000 });
+  const db = await raw(join(run.data, "store.sqlite"), { timeout: 10_000 });
   endsWith(t, () => db.close());
-  db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access.egress', 'required') WHERE run_id = ?").run(run.runId);
+  await db.run("UPDATE run_launch SET body = json_set(body, '$.model_access.egress', 'required') WHERE run_id = ?", run.runId);
   const key = `not-a-secret-key-${randomBytes(4).toString("hex")}`;
   const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", ...(moves ? { model_access: { kind: "model_key" }, model_key: key } : {}) });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
@@ -942,9 +943,9 @@ for (const [what, stop, code, generation] of [
   assert.deepEqual(reached, ["a"], "positive control: a CLI on the open network reaches the provider here");
   await run.stopRunner();
   // As a server set `required` keeps it; neither the server nor the runner is by now.
-  const db = new DatabaseSync(join(run.data, "store.sqlite"), { timeout: 5_000 });
+  const db = await raw(join(run.data, "store.sqlite"), { timeout: 10_000 });
   endsWith(t, () => db.close());
-  db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access.egress', 'required') WHERE run_id = ?").run(run.runId);
+  await db.run("UPDATE run_launch SET body = json_set(body, '$.model_access.egress', 'required') WHERE run_id = ?", run.runId);
   const access = generation && { model_access: { kind: "host_login", provider: "claude", connection_id: "conn-again", generation } };
   const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", ...access });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));

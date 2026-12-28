@@ -18,13 +18,14 @@ import { recensusMain } from "../dist/recensus-command.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { metricLine } from "../dist/runner/runner-metrics.js";
 import { sealRunLaunch } from "../dist/store/seal.js";
+import { writeRecensus } from "../dist/store/sqlite/run-launch.js";
 import { CENSUS_UNSCANNED } from "../dist/store/store.js";
 import { serverRunWorkspace } from "../dist/workspace/server-run-workspace.js";
 import { runKey } from "../dist/workspace/index.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { fauxLoops, STEADY_LEASE, sleep } from "./runner-support.mjs";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
-import { onPostgres } from "./store-target.mjs";
+import { onPostgres, raw } from "./store-target.mjs";
 
 const TOOL_KEY = "fake-recensus-tool-value-0123456789";
 const OTHER_KEY = "fake-recensus-other-value-9876543210";
@@ -152,7 +153,7 @@ test("an end whose census fails writes a recoverable marker, and the runner's on
   assert.ok(retried, JSON.stringify(events.filter((event) => event.type.startsWith("census"))));
   assert.deepEqual({ ...fields(metricLine("runner-a", retried)), ms: "N" }, { event: "runner_census", runner: "runner-a", run: "run-1", ms: "N", files: "1", bytes: String(Buffer.byteLength(NOTES)), capped: "0", retry: "1" });
 
-  const launch = await run.store.runs.launch("run-1");
+  const launch = await run.store.runs.launchWithCensus("run-1");
   assert.equal(launch.sealed, null, "its end erased what it was handed");
   const census = JSON.parse(launch.census);
   assert.ok(census.files[pathMac(run.sealKey, "notes.md")], `a real census in the marker's place: ${launch.census}`);
@@ -211,7 +212,7 @@ async function endedUnscanned(t) {
   run.gate.fail = 2;
   const events = await endRun(t, run, { completes: true, censusMs: 5_000, done: (events) => events.some((event) => event.type === "census-retry-failed") });
   assert.equal(events.find((event) => event.type === "census-retry-failed").cause, "UNAVAILABLE");
-  const launch = await run.store.runs.launch("run-1");
+  const launch = await run.store.runs.launchWithCensus("run-1");
   assert.equal(launch.sealed, null);
   assert.ok(isCensusMarker(launch.census), `the marker: ${launch.census}`);
   assert.equal(launch.census.includes(TOOL_KEY), false, "the marker holds no value");
@@ -222,10 +223,10 @@ async function endedUnscanned(t) {
 
 test("an operator's re-census with the values the run was handed writes its census in the marker's place; one short of them is refused", { timeout: 30_000 }, async (t) => {
   const run = await endedUnscanned(t);
-  const before = (await run.store.runs.launch("run-1")).census;
+  const before = (await run.store.runs.launchWithCensus("run-1")).census;
   const short = await recensusRun(run.store, "run-1", recensusValues(JSON.stringify({ keys: { OTHER_KEY } })), run.options);
   assert.equal(short.refused, "uncovered", JSON.stringify(short));
-  assert.equal((await run.store.runs.launch("run-1")).census, before, "nothing written");
+  assert.equal((await run.store.runs.launchWithCensus("run-1")).census, before, "nothing written");
   const none = await recensusRun(run.store, "run-1", [], run.options);
   assert.equal(none.refused, "uncovered");
   const wrongSeal = await recensusRun(run.store, "run-1", recensusValues(JSON.stringify({ keys: { TOOL_KEY } })), { ...run.options, sealKey: randomBytes(32) });
@@ -245,7 +246,7 @@ test("an operator's re-census refuses a run it can't count: not there, not ended
   assert.equal((await recensusRun(run.store, "run-9", values, run.options)).refused, "not_found");
   assert.equal((await recensusRun(run.store, "run-1", values, run.options)).refused, "not_ended", "queued: its own end counts it");
   const ended = await endedUnscanned(t);
-  const marker = (await ended.store.runs.launch("run-1")).census;
+  const marker = (await ended.store.runs.launchWithCensus("run-1")).census;
   // A message to it seals secrets again: its next end counts.
   await ended.store.runs.reopen("run-1", { kind: "steer", body: { text: "Go on." } }, { launchSealed: sealRunLaunch(ended.sealKey, "run-1", { keys: { TOOL_KEY } }) });
   assert.equal((await recensusRun(ended.store, "run-1", values, ended.options)).refused, "not_ended");
@@ -272,7 +273,7 @@ test("an operator's re-census whose write is slower than its time waits for the 
   const store = new Proxy(run.store, { get: (target, property) => (property === "runs" ? slow : Reflect.get(target, property, target)) });
   const done = await recensusRun(store, "run-1", recensusValues(JSON.stringify({ keys: { TOOL_KEY } })), { ...run.options, ms: 400 });
   assert.equal(done.written, true, JSON.stringify(done));
-  assert.ok(!isCensusMarker((await runs.launch("run-1")).census), "the census is in the marker's place");
+  assert.ok(!isCensusMarker((await runs.launchWithCensus("run-1")).census), "the census is in the marker's place");
 });
 
 test("a census's tally counts what it read: a read that fails adds no file and no bytes", { timeout: 30_000 }, async (t) => {
@@ -298,8 +299,39 @@ test("the store writes a census over a marker only while the launch holds that e
   assert.equal(await store.runs.recensus("run-1", census, { json: marker, sealed }), "waiting", "the end that writes the marker has not landed");
   assert.equal(await store.runs.recensus("run-1", census, { json: marker }), "moved");
   assert.equal(await store.runs.recensus("run-9", census, { json: marker, sealed }), "moved", "no such run");
-  assert.equal((await store.runs.launch("run-1")).census, null, "nothing written");
+  assert.equal((await store.runs.launchWithCensus("run-1")).census, null, "nothing written");
 });
+
+// On Postgres each of the store's two statements reads the newest commits, so an end can land between them. The write is
+// driven here over a connection that lands it exactly there, on either database.
+for (const [lands, first, then] of [
+  ["the marker", "waiting", "written"],
+  ["another census", "moved", "moved"],
+])
+  test(`an end that lands ${lands} between the store's two looks: the count's write is ${first}, and the next try ${then}`, async (t) => {
+    const { store, file } = await storeOn(t);
+    await agentWithRevision(store);
+    const sealKey = randomBytes(32);
+    const sealed = sealRunLaunch(sealKey, "run-1", { keys: { TOOL_KEY } });
+    await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: {}, sealed });
+    const marker = markerOver(null, [TOOL_KEY], sealKey);
+    const landed = lands === "the marker" ? marker : JSON.stringify({ v: 1, files: {}, partial: true });
+    const census = JSON.stringify({ v: 1, files: {} });
+    const db = await raw(file);
+    t.after(() => db.close());
+    let looks = 0;
+    const tx = {
+      get: async (sql, ...params) => {
+        const row = await db.get(sql, ...params);
+        if (++looks === 1) await db.run("UPDATE run_launch SET census = ?, sealed = NULL WHERE run_id = ?", landed, "run-1");
+        return row;
+      },
+    };
+    assert.equal(await writeRecensus(tx, "run-1", census, { json: marker, sealed }), first);
+    assert.equal(looks, 2, "the end landed between the two");
+    assert.equal(await store.runs.recensus("run-1", census, { json: marker, sealed }), then);
+    assert.equal((await store.runs.launchWithCensus("run-1")).census, then === "written" ? census : landed);
+  });
 
 test("markerOver keeps the last census and every value no census counted since; a bare marker keeps nothing to recover", () => {
   const sealKey = randomBytes(32);
@@ -326,7 +358,7 @@ test("a continued run whose earlier end left the marker takes a full census at i
   assert.ok(made, JSON.stringify(events.filter((event) => event.type.startsWith("census"))));
   await turnEnded(run);
   assert.equal(made.retry, undefined, "its end's own census");
-  const launch = await run.store.runs.launch("run-1");
+  const launch = await run.store.runs.launchWithCensus("run-1");
   assert.ok(JSON.parse(launch.census).files[pathMac(run.sealKey, "notes.md")], `a real census: ${launch.census}`);
   assert.deepEqual(await cutRead(run, "notes.md"), [200, "key [redacted] end\n"]);
 });
@@ -337,7 +369,7 @@ test("a continued run whose message hands other values than the marker held writ
   const events = await endRun(t, run, { completes: true, censusMs: 5_000, done: (events) => events.some((event) => event.type === "census" || event.type === "census-failed") });
   const failed = events.find((event) => event.type === "census-failed");
   assert.equal(failed?.cause, "uncovered", JSON.stringify(events.filter((event) => event.type.startsWith("census"))));
-  const launch = await run.store.runs.launch("run-1");
+  const launch = await run.store.runs.launchWithCensus("run-1");
   assert.deepEqual(JSON.parse(launch.census).held, [heldMac(run.sealKey, TOOL_KEY), heldMac(run.sealKey, OTHER_KEY)].sort());
   assert.equal(JSON.parse(launch.census).locked, 1, "a message whose values didn't cover the marker locks it");
   assert.deepEqual(await cutRead(run, "notes.md"), [403, "forbidden"]);
@@ -350,7 +382,7 @@ test("a continued run whose message hands other values than the marker held writ
   assert.equal(again.find((event) => event.type === "census-failed")?.cause, "locked", JSON.stringify(again.filter((event) => event.type.startsWith("census"))));
   assert.equal(again.some((event) => event.type === "census"), false, "no census, no retry");
   await turnEnded(run);
-  const relocked = JSON.parse((await run.store.runs.launch("run-1")).census);
+  const relocked = JSON.parse((await run.store.runs.launchWithCensus("run-1")).census);
   assert.equal(relocked.locked, 1, "still locked");
   assert.deepEqual(await cutRead(run, "notes.md"), [403, "forbidden"]);
   // An operator's re-census with both values counts it.

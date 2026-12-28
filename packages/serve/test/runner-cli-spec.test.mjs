@@ -6,9 +6,10 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { readdir, readFile, readlink } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
@@ -254,6 +255,22 @@ function noComputer() {
   };
 }
 
+/** For test `t`, the Claude CLI's `auth status` stays on this machine: its proxy is a loopback port where nothing
+ *  listens, so its answer comes from the login's file alone, whatever network the test runs on. Every other process
+ *  starts as it is. Returns how many status calls were held so. */
+function loginCheckStaysHere(t) {
+  const { spawn } = childProcess;
+  let held = 0;
+  const spy = t.mock.method(childProcess, "spawn", (command, args, options, ...rest) => {
+    if (!Array.isArray(args) || args[0] !== "auth" || args[1] !== "status") return spawn(command, args, options, ...rest);
+    held += 1;
+    return spawn(command, args, { ...options, env: { ...options.env, HTTPS_PROXY: "http://127.0.0.1:9" } }, ...rest);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { spy.mock.restore(); syncBuiltinESMExports(); });
+  return () => held;
+}
+
 /** Open one production claim spec just through its adapter, capture the child start, then close it without a turn. */
 async function captureStart(t, made, { row, pidOf, secrets = [], replacements = [] }) {
   const sessions = memorySessionStore();
@@ -385,6 +402,7 @@ test("the remaining production CLI process-start matrix is stable and secret-fre
     const fake = await fakeAnthropic({ reply: () => ({ text: "unused" }) });
     t.after(() => fake.close());
     const key = `not-a-secret-${"claude-login-matrix"}`;
+    const checksHeld = loginCheckStaysHere(t);
     const made = await specOn(t, "claude-agent", {
       model: { provider: "anthropic", modelId: "claude-haiku-5-5" },
       env: { ANTHROPIC_API_KEY: undefined, ANTHROPIC_BASE_URL: fake.url },
@@ -397,6 +415,7 @@ test("the remaining production CLI process-start matrix is stable and secret-fre
         writeFileSync(join(login, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: key, refreshToken: `${key}-refresh`, expiresAt: Date.now() + 3_600_000, scopes: ["user:inference"], subscriptionType: null, rateLimitTier: null } }), { mode: 0o600 });
       },
     });
+    assert.ok(checksHeld() > 0, "the login was checked before the run, and that check stayed on this machine");
     await captureStart(t, made, {
       row: "claude-agent/login-clock-zone",
       pidOf: () => descendantPid((argv) => argv.some((arg) => /claude-agent-sdk-[a-z0-9-]+\/claude$/.test(arg))),

@@ -63,6 +63,7 @@ import { learningEndOfRun, roomReadsOf, spentBesideOf } from "./learning-end.js"
 import { type LearnedAction, learnedAskShown, LEARNED_WORKFLOW_TOOL, learnedMcpCalls, learnedWorkflowTool } from "../learned-workflow.js";
 import { PORT_PROVIDER, tieredModels, tierProvider } from "../port-models.js";
 import { promptOf, readsSkills } from "../skills.js";
+import { refuseLinkedFolders } from "../workspace/folder-links.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { withFalVoice } from "../workspace/fal-voices.js";
 import { BROWSER_SKILL, withDeviceSkill, withoutKindSkill, withoutSkill } from "../workspace/kind-skills.js";
@@ -111,7 +112,7 @@ import type { KeyHeard } from "../key-refusals.js";
 import { archilClaim, archilWhereHeld, type ArchilClaimOptions, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDiskIdOf, claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { settingOfDefinition } from "../computer-setting.js";
-import { type claimComputer, type ComputerDeps, computerFilesNote, computerKeptWords, computerReachNote, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
+import { type claimComputer, type ComputerDeps, computerFilesNote, computerKeptWords, computerReachNote, computerReadyTells, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
 import type { RunComputer } from "../workspace/run-tools.js";
 import { computerTurnedOff, hadComputer, recordComputerOff, type RunComputerHold } from "./computer-journal.js";
 import { keptBefore, lettingKeptGo, mayRefuseWrites } from "./kept-folder.js";
@@ -124,11 +125,11 @@ import { heldSpecOf, startWithinCap } from "./held-run.js";
 import { loopComputerOf, type OpenPort } from "./computer-channel.js";
 import { githubAppAccess } from "./github-app.js";
 import { GITHUB_OPERATOR, runOperatorGithub } from "./operator-github.js";
-import { withRunToken } from "../onepassword/run-token.js";
+import { withDiskTokenNote, withRunToken } from "../onepassword/run-token.js";
 import { type Checkout, checkoutWhereNoExec, prCheckoutForClaim } from "./pr-checkout.js";
 import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
-import { runnerPolicy } from "../sandbox-policy.js";
+import { computerRuns, runnerPolicy } from "../sandbox-policy.js";
 import { commandGrantsAllowed } from "./run-env.js";
 import { bashPolicyOf } from "../bash-read-only.js";
 import { bindDirectWeb } from "../web-run.js";
@@ -1040,7 +1041,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // the run's recordings folder, beside its folder, said on its timeline. A sandbox starts at the run's first call of it,
     // unless the run's hold or its checkout (where Archil has no serverless exec) needs it at the claim (startNow); its
     // making is recorded in the run's journal (onMade).
-    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) } : {}), ...(run.sandbox ? { onSandbox: run.sandbox } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onConnected: (said) => run.phase?.(computerReadyWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
+    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.passOn ? { passOn: run.passOn } : {}), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) } : {}), ...(run.sandbox ? { onSandbox: run.sandbox } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said), undefined, "computer_starting"), onConnected: (said) => run.phase?.(computerReadyWords(said), undefined, computerReadyTells(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
   ));
 
   // The run's shell is its computer's (600 s) where one mounts its folder; with none, Archil's serverless exec in Mode 2
@@ -1063,7 +1064,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const onepassword = await onepasswordAtClaim;
   const commandEnv = commandGrants ? withRunToken(github?.commandEnv, onepassword) : undefined;
   const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, mark, ...(commandEnv ? { commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
-  run.sandbox?.(runnerPolicy(deps.childIsolation, tools.shell, bashPolicy, !!commandEnv, {
+  // A bash at the disk gets no 1Password token (workspace/run-tools.ts): a run with nothing else to hand hands nothing.
+  const tokenHanded = tools.shell !== "local" || computerRuns(tools.computer);
+  run.sandbox?.(runnerPolicy(deps.childIsolation, tools.shell, bashPolicy, commandEnv !== undefined && (github?.commandEnv !== undefined || tokenHanded), {
     granted: github?.commandEnv !== undefined || onepassword !== undefined, computer: tools.computer, computerImages: tools.computerImages,
   }));
   mark("child.tools", at);
@@ -1174,6 +1177,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     const { sweepAtStart, sweepScratch } = await import("./cli-run-spec.js");
     const recorded = () => deps.store.runs.get(claim.runId);
     const hold = scratchHold(deps.data, claim.runId, deps.scratchHoldWaitMs);
+    // Before the end sweep is held: a start refused for a link holds none.
+    await refuseLinkedFolders(deps.data, scratch);
     holds.hold({ scratch: { sweep: () => sweepScratch(harnesses, claim.epoch, [harnesses, scratch, dirname(scratch)], recorded, hold) } });
     await sweepAtStart(harnesses, claim.epoch, recorded, hold);
   }
@@ -1204,6 +1209,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     ...(route.local ? { local: true } : {}),
     redact: cut,
   }, {
+    runId: claim.runId,
     // Read when the session opens (pi.ts), so the browser's extension pushed by bindNonHandTools below is in it.
     extensions: native,
     tools: piTools,
@@ -1463,7 +1469,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const kindSkills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
   const skills = browsing ? kindSkills : withoutSkill(kindSkills, body.skills ?? {}, BROWSER_SKILL);
   const baseInstructions = promptOf(withDeviceSkill((body.instructions ?? "").trim(), computer.computer), skills, skillTexts, { onDemand: movedProject || readsSkills(granted) });
-  const instructions = withFalVoice(baseInstructions, written, sessionTools, keyed && gate.permissions.policy("fal") !== "deny");
+  const tokenKept = commandGrants && tools.shell === "local" && granted.includes("bash") ? onepassword : undefined;
+  // A bash at the disk gets no 1Password token (workspace/run-tools.ts): its agent, and each subagent (below), is told that 1Password needs a computer.
+  const instructions = withDiskTokenNote(withFalVoice(baseInstructions, written, sessionTools, keyed && gate.permissions.policy("fal") !== "deny"), tokenKept);
   // The run's clock: a template eval case's (EvalFakes.now), else the real one.
   const now = fakes?.now;
   // A run's own process reads no trigger's row: its runner answers the zone (held.ts runZone).
@@ -1501,7 +1509,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
         if (at.unpriced && !at.provider.plan && launch.maxCostUsd !== undefined) return { why: `${at.model} has no known price here, so this run's cost cap cannot hold its requests.` };
         return { ref: { provider: tierProvider(subagentRoute(tier)), modelId: at.model } };
       },
-      preamble: [launch.operatorSystem, environmentLine(now, zone, folder)].filter(Boolean).join("\n\n"),
+      preamble: withDiskTokenNote([launch.operatorSystem, environmentLine(now, zone, folder)].filter(Boolean).join("\n\n"), tokenKept),
     }));
   }
 

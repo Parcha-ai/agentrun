@@ -13,6 +13,7 @@ import { openStore } from "../dist/store/index.js";
 import { asOwner, client, follow, launchFor, scratch, serve, withEnv } from "./support.mjs";
 import { REQUESTS_ENV, notedRequests } from "./fixtures/faux-requests.mjs";
 import { fakeClock, hookServer, made, until } from "./trigger-support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 
 const { BEHIND_EARLIER } = await import("../dist/triggers.js");
 
@@ -187,6 +188,69 @@ test("a message the host took for a conversation's completed run is delivered to
   assert.equal(saying(after.rows, "And the rollback?").length, 1);
   const kept = (await api("GET", `/triggers/${id}/firings/${next.body.key}`)).body;
   assert.deepEqual([kept.status, kept.run_id], ["sent", runId], JSON.stringify(kept));
+});
+
+test("with wakes on, a conversation's next event still opens its completed run behind a launch hook", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { ...SEAL, AGENTRUN_RUN_WAKES: "1" });
+  await serverStoreOnTarget();
+  let api;
+  const hook = await hookServer(t, async (res, sent) => {
+    if (sent.kind !== undefined) return answerJson(res, 202, {});
+    const run = await api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, max_cost_usd: 0.5, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } });
+    return answerJson(res, run.status < 300 ? 202 : 500, {});
+  });
+  const served = await serve(t, { triggerClock: fakeClock(new Date().toISOString()), launchHook: { url: hook.url, secret: mintSecret() } });
+  api = served.api;
+  await made(api, "threads");
+  const { id, signing_secret: signing } = (await api("POST", "/triggers", conversational("threads"))).body;
+  const opened = await post(served.baseUrl, id, { conversation: THREAD, text: "What changed in the deploy?" }, signing);
+  const runId = (await firingOnce(api, id, opened.body.key, (f) => f.status === "started", "the opener started")).run_id;
+  await follow(api, runId, ["completed"]);
+  const next = await post(served.baseUrl, id, { conversation: THREAD, text: "And the rollback?" }, signing);
+  await firingOnce(api, id, next.body.key, (f) => f.status === "sent" && f.start_by, "the host took the message");
+  const delivered = await api("POST", `/runs/${runId}/messages`, { content: handOf(hook, next.body.key).sent.input.content, trigger_firing: { trigger_id: id, firing_id: next.body.key } });
+  assert.equal(delivered.status, 202, JSON.stringify(delivered.body));
+  const after = await follow(api, runId, ["completed"], { done: (rows) => saying(rows, "And the rollback?").length > 0 });
+  assert.equal(saying(after.rows, "And the rollback?").length, 1);
+});
+
+/** What a conversation's message becomes once its host took it and let its time to deliver it pass, its agent called "wake". */
+async function neverDelivered(t, wakes) {
+  withEnv(t, { ...SEAL, ...(wakes ? { AGENTRUN_RUN_WAKES: "1" } : {}) }, ["AGENTRUN_RUN_WAKES"]);
+  await serverStoreOnTarget();
+  const clock = fakeClock("2026-12-01T12:00:00Z");
+  let api;
+  const hook = await hookServer(t, async (res, sent) => {
+    if (sent.kind !== undefined) return answerJson(res, 202, {});
+    const run = await api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, max_cost_usd: 0.5, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } });
+    return answerJson(res, run.status < 300 ? 202 : 500, {});
+  });
+  const served = await serve(t, { triggerClock: clock, launchHook: { url: hook.url, secret: mintSecret() } });
+  api = served.api;
+  await made(api, "wake");
+  // A schedule a year off keeps the timer armed, so the server looks at what is due either way.
+  assert.equal((await api("POST", "/triggers", { name: "yearly", source: { kind: "schedule", at: "2027-12-01T12:00:00Z" }, target: { kind: "start_run", agent_id: "wake", input: { content: "Look." }, max_cost_usd: 0.5 } })).status, 201);
+  const { id, signing_secret: signing } = (await api("POST", "/triggers", conversational("wake"))).body;
+  const opened = await post(served.baseUrl, id, { conversation: THREAD, text: "What changed?" }, signing);
+  const runId = (await firingOnce(api, id, opened.body.key, (f) => f.status === "started", "the opener started")).run_id;
+  await follow(api, runId, ["completed"]);
+  const next = await post(served.baseUrl, id, { conversation: THREAD, text: "And the rollback?" }, signing);
+  await firingOnce(api, id, next.body.key, (f) => f.status === "sent" && f.start_by, "the host took the message");
+  for (const minutes of [11, 12, 13]) {
+    const end = Date.now() + 400;
+    await until(() => (clock.to(`2026-12-01T12:${minutes}:00Z`), Date.now() >= end), 10_000);
+  }
+  const { status, reason, error, run_id } = (await api("GET", `/triggers/${id}/firings/${next.body.key}`)).body;
+  await served.close();
+  return { hands: hook.got.map(({ sent }) => [sent.kind, sent.firing_id === next.body.key]), firing: { status, reason, error }, its: run_id === runId };
+}
+test("with wakes on, a message its host took and never delivered is not handed again when its agent is called \"wake\": only a run's own wake is asked about again", { timeout: 120_000 }, async (t) => {
+  // Each in a test of its own: its store is let go before the next one opens.
+  const came = {};
+  for (const wakes of [false, true]) await t.test(`wakes ${wakes ? "on" : "off"}`, async (one) => void (came[wakes] = await neverDelivered(one, wakes)));
+  const off = came[false];
+  assert.deepEqual([off.hands, off.firing.status, off.its], [[[undefined, false], ["message", true]], "sent", true], JSON.stringify(off));
+  assert.deepEqual(came[true], off);
 });
 
 test("purging a conversation's run leaves its pending host delivery unable to start a run", { timeout: 120_000 }, async (t) => {

@@ -93,7 +93,7 @@ async function locate(path: unknown, where: PdfWhere, scratch: string): Promise<
     if (found) return { base: "documents", rel: relative(await realpath(where.documents), found).split(sep).join("/"), name: basename(found), file: found };
   }
   const rel = pdfWorkPath(path);
-  const bytes = rel === undefined ? undefined : await where.work.read(rel).catch((error: unknown) => {
+  const bytes = rel === undefined ? undefined : await where.work.read(rel, where.signal ? { signal: where.signal } : undefined).catch((error: unknown) => {
     if (isWorkspaceError(error, "TOO_LARGE")) throw new Error(`pdf_pages: ${path} is over ${READ_MAX} bytes`);
     if (isWorkspaceError(error) && error.code !== "UNAVAILABLE" && error.code !== "TIMEOUT") return undefined;
     throw error;

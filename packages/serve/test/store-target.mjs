@@ -97,16 +97,20 @@ const scopeOf = (t) => (t ? tests.find((scope) => scope.t === t) : tests.at(-1))
 export async function serverStoreOnTarget() {
   if (!onPostgres) return;
   const schema = await freshSchema();
-  const before = [process.env.AGENTRUN_STORE_URL, process.env.AGENTRUN_STORE_SCHEMA];
+  const scope = scopeOf();
+  if (scope && !scope.storeEnvRestored) {
+    scope.storeEnvRestored = true;
+    const before = [process.env.AGENTRUN_STORE_URL, process.env.AGENTRUN_STORE_SCHEMA];
+    atTestEnd(() => {
+      for (const [name, value] of [["AGENTRUN_STORE_URL", before[0]], ["AGENTRUN_STORE_SCHEMA", before[1]]]) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    });
+  }
   process.env.AGENTRUN_STORE_URL = PG_URL;
   process.env.AGENTRUN_STORE_SCHEMA = schema;
-  atTestEnd(async () => {
-    for (const [name, value] of [["AGENTRUN_STORE_URL", before[0]], ["AGENTRUN_STORE_SCHEMA", before[1]]]) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
-    }
-    await dropSchema(schema);
-  });
+  atTestEnd(() => dropSchema(schema));
 }
 
 /** How long a closed connection's backend may take to leave pg_stat_activity (the client ends its socket, the backend's
@@ -165,7 +169,7 @@ async function endTest(scope) {
 // the end, after the rest of its hooks and the end have run. (beforeEach's context is the test's own.)
 if (onPostgres) {
   beforeEach((t) => {
-    const scope = { t, closers: [], schemas: [], hookErrors: [] };
+    const scope = { t, closers: [], schemas: [], hookErrors: [], storeEnvRestored: false };
     tests.push(scope);
     const after = t.after.bind(t);
     t.after = (fn, options) =>

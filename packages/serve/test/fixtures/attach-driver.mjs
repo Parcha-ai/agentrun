@@ -114,6 +114,24 @@ export function attachDriver({ address, token, hello = DRIVER_HELLO, scale = 1, 
       clearTimeout(timer);
       socket?.close(ATTACH_CLOSE.going, "the driver is quitting");
     },
+    /** The person presses Stop at the computer: the socket closed with 4410, and no dial after. */
+    pressStop() {
+      running = false;
+      clearTimeout(timer);
+      socket?.close(ATTACH_CLOSE.stopped, "the person pressed Stop");
+    },
+    /** A Stop pressed while the line was down, told at the next contact: one dial, closed with 4410 before it answers
+     *  anything. The socket before it is left as it is, as a line that went down leaves the server's end. */
+    tellStop() {
+      running = false;
+      clearTimeout(timer);
+      const ws = new WebSocket(url, ATTACH_SUBPROTOCOL, { headers: { authorization: `Bearer ${token}` } });
+      ws.once("open", () => ws.close(ATTACH_CLOSE.stopped, "the person pressed Stop"));
+      return new Promise((resolve, reject) => {
+        ws.once("close", (code) => resolve(code));
+        ws.once("error", reject);
+      });
+    },
     /** Whether a socket is open now. */
     get open() {
       return socket?.readyState === WebSocket.OPEN;

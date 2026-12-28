@@ -19,7 +19,8 @@ import { mkdirSync, statSync, utimesSync, writeFileSync, writeSync } from "node:
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { type HostedDial, PROVIDERS } from "@parcha/agentrun-computer";
+import { PROVIDERS } from "@parcha/agentrun-computer";
+import type { RunnerDial } from "../dial-handover.js";
 import { type RunnerRelay, startRunnerRelay } from "../dial-relay.js";
 import type { PairedRelay } from "../workspace/attached-computers.js";
 import { freeModelRequestsOf } from "@parcha/agentrun-kernel/kernel/cap";
@@ -226,7 +227,7 @@ export function besideRunEnv(env: NodeJS.ProcessEnv, switches: NodeJS.ProcessEnv
  *  its launch (harness-loops.ts resolveRunnerLoop), with the data directory, the run environment (runEnv), the store's
  *  journal, the seal key and the model route. `booted`: the seal key startRunnerProcess booted against the store (else
  *  this process's, as it was handed or booted). Refused in words with no seal key. */
-export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv = process.env, booted?: Buffer, isolation?: RunIsolation, dial?: HostedDial, paired?: PairedRelay): RunnerParts {
+export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv = process.env, booted?: Buffer, isolation?: RunIsolation, dial?: RunnerDial, paired?: PairedRelay): RunnerParts {
   const sealKey = booted ?? sealKeyIn(secret(SEAL_KEY_ENV) ?? env[SEAL_KEY_ENV], "a runner's secrets", { Refused: RunnerRefused, none: "start the runner through the server's launcher, which hands it over" });
   const runs = runEnv(env);
   // The run's computer at its claim, composed once (runnerComputers): none for the runner's place, a box's computer by the
@@ -507,10 +508,11 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
 export const FLOOR_HINT_GAP_MS = 1_000;
 
 /** Reads `store`'s runner floor every `everyMs` (Store.schemaState), and again soon after each hint that the store
- *  changed under another process (Store.watchSchema: SQLite's file; at most once per FLOOR_HINT_GAP_MS): `outdated`
- *  settles, once, with the words of why, when it is above `known`, the version this runner's build knows, and the reads
- *  stop. A read that fails (a busy store, a connection down) is tried at the next one: a renew's own failure says so, and
- *  only a floor read says to stop. */
+ *  changed under another process (Store.watchSchema: SQLite's file; at most once per FLOOR_HINT_GAP_MS), then once more
+ *  a gap later: a commit is in SQLite's log, which hints, a moment before other connections can see it, which does not,
+ *  so the first read may come too early. `outdated` settles, once, with the words of why, when it is above `known`, the
+ *  version this runner's build knows, and the reads stop. A read that fails (a busy store, a connection down) is tried
+ *  at the next one: a renew's own failure says so, and only a floor read says to stop. */
 export function watchFloor(
   store: Store, known: number, everyMs: number,
   { warn = runnerWarn, schemaName = "main" }: { warn?: (line: string) => void; schemaName?: string } = {},
@@ -520,15 +522,15 @@ export function watchFloor(
   if (!store.schemaState) return { outdated, stop: () => {} };
   let reading = false;
   let done = false;
-  // When the last read began, and whether a hint came while one was going: that read may have begun before the change.
+  // When the last read began, and how many reads the last hint still asks for (hinted).
   let readAt = 0;
-  let hintedSince = false;
+  let owed = 0;
   let hintTimer: NodeJS.Timeout | undefined;
   const read = async () => {
     if (reading || done) return;
     reading = true;
     readAt = Date.now();
-    hintedSince = false;
+    owed = Math.max(0, owed - 1);
     try {
       const state = await store.schemaState!();
       if (done || state.runnerFloor === null || state.runnerFloor <= known) return;
@@ -539,13 +541,16 @@ export function watchFloor(
       // Tried again at the next read.
     } finally {
       reading = false;
-      if (hintedSince) hinted();
+      readOwed();
     }
   };
   const hinted = () => {
-    if (done) return;
-    if (reading) return void (hintedSince = true);
-    if (hintTimer) return;
+    owed = 2;
+    readOwed();
+  };
+  /** The next read a hint asks for, FLOOR_HINT_GAP_MS after the last one began; one that is going asks again at its end. */
+  const readOwed = () => {
+    if (done || reading || hintTimer || owed === 0) return;
     hintTimer = setTimeout(() => {
       hintTimer = undefined;
       void read();
@@ -567,9 +572,9 @@ export function watchFloor(
 const storeFactories = new WeakSet<object>();
 /** A function of the store: startRunnerProcess gives it the store it opens, and its relay's dial and paired computers'
  *  relay where it has a relay. */
-type StoreFactory = (store: Store, sealKey: Buffer, dial?: HostedDial, paired?: PairedRelay) => LoopFactory | RunnerParts;
+type StoreFactory = (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay) => LoopFactory | RunnerParts;
 /** Marks `make` as a function of the store (StoreFactory). */
-export function ofStore<Made extends LoopFactory | RunnerParts>(make: (store: Store, sealKey: Buffer, dial?: HostedDial, paired?: PairedRelay) => Made): (store: Store, sealKey: Buffer, dial?: HostedDial, paired?: PairedRelay) => Made {
+export function ofStore<Made extends LoopFactory | RunnerParts>(make: (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay) => Made): (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay) => Made {
   storeFactories.add(make);
   return make;
 }

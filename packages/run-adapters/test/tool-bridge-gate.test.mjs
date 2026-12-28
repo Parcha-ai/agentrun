@@ -67,6 +67,19 @@ test("a park holds the call, writing and running nothing, until the session's si
   assert.deepEqual(log, [], 'never ran');
 });
 
+test("a call whose session's signal, or its own, is aborted before it is asked about never reaches the gate, and writes and runs nothing", async () => {
+  for (const own of [false, true]) {
+    const controller = new AbortController();
+    const { drive, records } = await driveOf(`gate-aborted-${own}`, own ? undefined : controller.signal);
+    const log = [];
+    const bridge = toolBridge(drive, [payTool(log)], { gate: async () => { log.push(['gate']); return 'allow'; }, beforeNever: async () => { log.push(['flush']); } });
+    controller.abort();
+    await assert.rejects(bridge.call('pay', {}, 'c4', ...(own ? [controller.signal] : [])), /its turn was stopped/);
+    assert.deepEqual(log, [], 'neither asked about nor run');
+    assert.deepEqual(await starts(records), [], 'no intent');
+  }
+});
+
 test('a call the log already finished is not asked about again', async () => {
   const { drive } = await driveOf('gate-memo');
   const log = [];

@@ -907,6 +907,9 @@ run. One that stops or dies leaves the others serving.
   before it, go down to one server first: of two that each want the store alone, the second exits after its wait.
 - **A server that dies during a request** holds that request's `Idempotency-Key` for up to 30 s: a retry meanwhile is
   answered 409 `idempotency_in_progress`, and after that does the work.
+- **Triggers.** The servers tell each other nothing: each looks at the store at least every 30 s, so a schedule saved on a
+  server that then died is fired by another within 30 s of its time, once. A server drives at most 50 firings at once. The
+  rest stay `due`, no try counted, and go oldest first as others end, on whichever server has room.
 - **Paired computers.** Each is connected to one server, and the store says which, so the others show it online and start
   runs on it. When that server dies, the others show it offline within 15 s, unless it has connected to one of them.
 - **Connections.** Each server opens its own pools: count `AGENTRUN_STORE_POOL_SIZE` and a few more for each against the
@@ -948,7 +951,8 @@ longest its event loop was held that minute), a log record too where logs are se
 Each run's way from its create to its first model answer is said step by step, one line per awaited step as it ends:
 `event=step run=<run id> step=<dotted name> ms=<its length>`, so the step began `ms` before `at` (a point is `ms=0`). The
 server says `run.create` and `run.queued` (and, before them, for a Mode 2 start with files, `run.files.disk`,
-`run.files.ready` and `run.files.copy`, its `count` of files and the longest one `waited` for a copy slot, in ms); the
+`run.files.ready` and `run.files.copy`, its `count` of files, their `bytes` and the longest one `waited` for a copy slot,
+in ms; a refused one ends on `run.files.refused`, with `why`, the step it was `in` and how many files were `copied`); the
 runner `runner.*`, `claim.*` and `child.spawn`; the run's process `child.*` (its imports, `child.import`, and its spec's reads); its computer `computer.*`, the vendor's own create steps as
 `computer.vendor.<step>`; and its loop `loop.*`, through `loop.model.first_token` and `loop.model.response`. A line
 carries only run ids, step names, vendor labels, counts and ms, and is said with `AGENTRUN_TELEMETRY=0` too.
@@ -1869,7 +1873,9 @@ other: the disk's, a refusal, or the sandbox's set-up after the push.
 **A lost sandbox.** A run's sandbox can be lost mid-run: its vendor deleted it (from its own console or API), or no
 longer has it. The tool call in flight when the loss is confirmed fails with code `gone`: `The computer was lost while
 this call ran. The call may have run in part, and it was not run again. The next call gets a new computer. Check what was
-done before you run it again.` Why it was lost is in the runner's log or on the Timeline. The call is
+done before you run it again. Check your files. What lay outside your folder or ran in the background is gone.` A call
+that had nothing sent to the lost sandbox says instead that it did not run. Why it was lost is in the runner's log or on
+the Timeline. The cut call is
 never sent again, to the new sandbox or anywhere, so a command that is not safe to repeat runs at most once. Whatever it
 wrote to the run's folder before the loss stays there. The run's next tool call starts a new
 sandbox under the same claim and runs there, also when the lost one was kept through a park. A start that fails is
@@ -1899,14 +1905,19 @@ the run's folder may lose what was written since the last copy, and the words of
 is charged once, as before, when it comes back, and only up to its last answer when it does not. That time still counts
 against the run's spending limit. At the run's end a dead connection is tried again within the last copy's own time, so the
 files are copied before the sandbox is deleted. Each try is one line on the runner's log (`computer_reconnect`), which for a phone says which end broke
-(`ended`): `connection`, the way to the phone, or `program`, the driver on a phone still there. This holds while
+(`ended`): `connection`, the way to the phone, or `program`, the driver on a phone still there, and what turned the try away
+(`refusal`): the `connection`, an adb server that never listed the phone as a `device`, or its `locked` unlock code. This holds while
 the same runner has the run: a run that another runner takes over starts a new sandbox, as before.
 A desktop that runs commands is waited for the same way. A click or a key press that was on its way when the connection
 was cut is not sent again, and its answer says that it is not known whether it happened; one made during the wait is not
 sent either: the answer says that the desktop is back and to look at the screen first. A desktop that does not come back is deleted
 and no new one starts: each later call of it says so, and the run goes on.
 A phone is waited for as a desktop is: the same phone, its apps as they were, or none. A phone's time ends at its last
-answer when it does not come back. While a phone held for its owner is waited for, its owner's calls answer `timeout`, and
+answer when it does not come back. When its adb address refuses three tries in a row while its provider has it ready, its
+adb access is turned off and on once, inside the same 90 s (`computer_line_renewed` on the log says how that ended: `on`,
+`none` or `failed`), and nothing runs on it before it reads as the same phone, not started again. A phone that owes an
+answer and sends nothing for 15 s is asked once for a sign of life; one that gives none within 15 s is connected to
+again the same way. While a phone held for its owner is waited for, its owner's calls answer `timeout`, and
 `gone` only once it is lost, so nobody lets go of a phone that may come back.
 
 **A one-phone plan.** Set `PHONE_HARNESS_SESSION_LIMIT=1` on the server if the account can run one phone at a time.
@@ -2773,6 +2784,10 @@ on pi, claude-agent, codex, opencode and the ACP harnesses that run on a model k
 program, a backend SDK run and cursor fail as before. Such a run spends only its caller's keys, a completed one too: a
 message that opens a turn without `model_key` is 422 `model_key_required`, nothing written. A run that took the option reads `on_model_key_spent: "wait"`, in
 its start's answer too; absent, it does not wait. `capabilities.features.model_key_spent_wait` says the server takes it.
+While a runner of an earlier build is there, a message that brings a new `model_key` to such a run as it waits, stands
+stopped or has completed is 503 `unavailable`, retryable, as a start that asks to wait is: nothing is written, the key
+is not kept, and the run stays as it is. Stop and cancel check `last_message_id` against the message the run read names as
+`after_message_id`.
 
 **Lowering a cap with a message.** A message to a run that is stopped, or waits on a spent key, may carry
 `max_cost_usd`: a new, lower cap for the whole run, written with the message and in force before the next turn's first
@@ -4235,23 +4250,28 @@ picks which one a run gets, never the model.
   way, its end kept. That mark is the SHA-256 of each pointer the run was handed (a list, one per pointer; never a
   pointer), and what a run was handed is read back by it alone: each hash matched to the agent's live pointer or a
   forgotten one (below). A run with no mark was never handed one. When any of its hashes matches no pointer that opens
-  (one under another seal key or none, one forgotten and since dropped out of the newest 32 kept, the agent's sign-ins
-  file gone), the run is hidden or withheld as above, and shown again, cut, once every one does: nothing keeps that
-  verdict, each server reads it anew. Forgetting the agent's other sign-ins never withholds it. A mark of any other
-  shape (one an older build wrote, `true` or a single hash, or a damaged one) is read as handed some sign-in no one
-  can name: the run is hidden or withheld, never served uncut, and forget waits for it while it goes. A run list's row
-  for an ended run the server has not read (from its row and `serve.json` alone) serves its error (its details too)
-  and review cut the same way, or withholds them in the same words, and withholds them when its `serve.json` is
-  damaged. Its `held_by` still names a run that holds its lease, as a held one does.
-  Never the pointer. `DELETE /v2/agents/{id}/sign-ins/{key}` forgets one: the vendor's context or profile is deleted,
-  then the pointer. A delete the vendor does not answer is said in the answer (`at_vendor: "not_deleted"`), and the
-  pointer goes all the same. It is `409 sign_in_held` while a run that was handed it is running, and for the vendor's
-  settle window after such a run ends or parks (10 seconds on Browserbase, none on Kernel), since the vendor may still
-  be saving it; `details.handed_to` names the run in both. A run parked longer than that does not hold it. The message
-  names the run, never the pointer. A forgotten pointer is still kept, sealed as it was, in the agent's sign-ins file
-  (`forgotten`), the newest 32 per agent: never listed in `sign_ins`, never served, never handed to a run, never a
-  sign-in a forget finds. It is kept only so a later server still cuts it from what a run that was handed it said: one
-  that ended before the forget, or one opened again since on a new sign-in. Archiving an agent keeps its sign-ins; this server has no route that deletes an agent.
+  (one under another seal key or none, one the server's store no longer holds), the run is hidden or withheld as above,
+  and shown again, cut, once every one does: nothing keeps that verdict, each server reads it anew. Forgetting the
+  agent's other sign-ins never withholds it. A mark of any other shape (one an older build wrote, `true` or a single
+  hash, or a damaged one) is read as handed some sign-in no one can name: the run is hidden or withheld, never served
+  uncut, and forget waits for it while it goes. A run list's row for an ended run the server has not read (from its
+  row and `serve.json` alone) serves its error (its details too) and review cut the same way, or withholds them in the
+  same words, and withholds them when its `serve.json` is damaged. Its `held_by` still names a run that holds its
+  lease, as a held one does.
+  Never the pointer. `DELETE /v2/agents/{id}/sign-ins/{key}` forgets one: the pointer leaves the agent's sign-ins
+  first, then the vendor's context or profile is deleted. A delete the vendor does not answer is said in the answer
+  (`at_vendor: "not_deleted"`), and the pointer is forgotten all the same. It is `409 sign_in_held` while a run that
+  was handed it is running, and for the vendor's settle window after such a run ends or parks (10 seconds on
+  Browserbase, none on Kernel), since the vendor may still be saving it; `details.handed_to` names the run in both. A
+  run parked longer than that does not hold it. The message names the run, never the pointer. A forgotten pointer is
+  still kept, sealed as it was, in the server's store, every one with no limit, until the agent itself is purged or
+  deleted: never listed in `sign_ins`, never served, never handed to a run, never a sign-in a forget finds. It is kept
+  only so a later server still cuts it from what a run that was handed it said: one that ended before the forget, or
+  one opened again since on a new sign-in. Archiving an agent keeps its sign-ins; `DELETE /v2/agents/{id}` ([a
+  purge](#purging-a-run-or-an-agent-made-here) of an archived agent made here, [a whole
+  delete](#deleting-an-agent-another-system-owns) of one another system owns) forgets each, deletes at its vendor the
+  object of every one whose pointer opens, those forgotten before included, then drops the pointers, and is `503
+  unavailable`, for the next `DELETE` to finish, while a settle window still holds one or a vendor's delete fails.
 
 <a id="monid"></a>
 An agent is granted [monid](https://monid.ai)'s data endpoints on one key, `MONID_API_KEY`, by name:
@@ -4543,7 +4563,8 @@ command of the run (bash, a background command, a computer's shell, a pane's com
 `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, and the box image's `op` (the 1Password CLI's shim) signs
 in with it: `op read op://Vault/Item/field` and `op run -- cmd` work as they do on a laptop. Nothing writes it to a file,
 the image or the run's folder. A bash policy or [strict command grants](#strict-command-grants) withholds the token
-from commands. The runner uses the run's token for 1Password references such as MCP headers and pane grants.
+from commands. A command that runs at the disk (bash in a run with no computer) gets no 1Password key either, and the
+agent is told that 1Password needs a computer. The runner uses the run's token for 1Password references such as MCP headers and pane grants.
 If a run supplies its own token, it takes precedence over the server's `OP_SERVICE_ACCOUNT_TOKEN`.
 An API-only server (`AGENTRUN_API_ONLY=1`), which hosts many workspaces, never reads with its own token: a run there
 that brings none reads no 1Password, and its commands get no `OP_SERVICE_ACCOUNT_TOKEN`. Its runners learn it from the
@@ -5040,8 +5061,9 @@ service](https://docs.expo.dev/push-notifications/sending-notifications/), and n
 The server needs to reach `exp.host` over HTTPS. A question answered before its message goes out is not sent; a 429 or a
 5xx is tried again after 1 s, 5 s, 30 s, 5 min, 30 min and 2 h; a device the service reports as `DeviceNotRegistered` is removed. Only the
 credential that registered a device changes or removes it. A device gets nothing more once its key is revoked, or its
-server token (`AGENTRUN_TOKEN`, or an entry of `AGENTRUN_TOKENS`) is removed or given another value. A server keeps at most
-100 devices, each token sealed under its seal key.
+server token (`AGENTRUN_TOKEN`, or an entry of `AGENTRUN_TOKENS`) is removed or given another value. A push token belongs to
+its last registration: when another person signs in on the same phone, the earlier registration of that phone is removed, and
+their other devices stay. A server keeps at most 100 devices, each token sealed under its seal key.
 
 Each device hears of every run on the server, whoever started it. It hears only of questions asked after it was
 registered, so a phone signed in today is not told of all that already waits; a new push token of the same device changes
@@ -5396,12 +5418,70 @@ A trigger's target may also be `{kind: "message_run", run_id, input: {content}}`
 each firing sends its input to that run as a message, under the run's own cap. A firing to a run that has already
 ended when it is read is `failed` (`not_continuable`, for a completed run "This run is finished. Start a new run of the agent."): this server's
 own firing doesn't open it again. The run must have a cap (`422` on `target.run_id` otherwise, and a firing to a run
-that has none fails), and a firing never answers a run that waits on its person (a question, an approval, its cap): it
+that has none fails; a run's own wake needs none), and a firing never answers a run that waits on its person (a question, an approval, its cap): it
 is `skipped`, "The run is waiting on a person.", and the run still waits. The firing's key is the message's id in the
 run's store, which takes one message per id; a firing driven again after a restart first looks for it there, so it
 sends the message once. A firing to a run that is working waits for it (tried every
 5 s), and a trigger holds at most 20 firings due: past them a webhook event and a run now answer `429 rate_limited`
 with `Retry-After: 30`, recording nothing, and a schedule's time is `skipped`.
+
+#### Runs that wake themselves: `AGENTRUN_RUN_WAKES=1`
+
+Off by default. A run that has to wait sets a wake and ends its turn. When the wake comes, the same run goes on. Give the
+agent the tool `wake`; the run then calls it itself, on every harness:
+
+```json
+{ "action": "set", "reason": "Look whether the export is done.", "in_s": 3600 }
+```
+
+While it sleeps, the run reads `completed`, with `wake: {trigger_id, why, at}` beside it, and makes no model call. The
+console shows it as Sleeping, with why and until when, and a person can remove the wake there. Each wake is a turn of
+the run: a spend cap a person set on it holds over all of them, and pauses the run when it is reached. A run with no cap
+can wake itself too.
+
+A wake that came due and opened no turn stands on the run as `wake_missed: {at, reason}`, until the run goes on. `reason`
+is a sentence, or the code the launch hook's host refused it with. One a person removed or turned off is not missed.
+
+**Other wakes.** `at` for a date-time, `every_s` or `cron` for again and again, `pull_request` for a review, a failed
+check, the merge or the close of a pull request. A wake is 60 s away or more. One that repeats goes on until `until`, when
+the run names it, or until the run or a person removes it. A run has at most 10 wakes at once, since those due together
+are one message of 20,000 characters at most.
+
+**What ends a wake.** Stopping, cancelling, archiving or deleting the run. After a person removes one, the run sets none
+like it until a person writes to it again.
+
+For whoever runs the server:
+
+- **Turning it on and off.** Turn it on once every server and runner of the store runs this version, and off before you
+  go back to an older one. Off, the wakes stay in the store, and what came due meanwhile comes once when it is on again.
+- **Triggers.** A wake is a row of `GET /v2/triggers`. While the switch is on, any `message_run` trigger also opens a
+  completed run again, once per firing. It never opens a run a person stopped: that firing is `skipped`. With a launch
+  hook, only a run's own wake opens a completed run: any other trigger's message to it fails, as with the switch off.
+- **Pull requests** need a GitHub App connected here and a run in no workspace. A run can name any repository the App is
+  installed on; it hears names and links only. An App connected before the switch was on needs Checks: read and the
+  events "Pull request review" and "Check run" added on GitHub. The run hears nothing of a new conflict, of all checks
+  having passed, or of a check of a fork's, so it sets a time too when it waits for one of them.
+- **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
+  untrusted, so they never pass for a person's words.
+
+#### A computer that dials in outlives its runner's stop: `AGENTRUN_DIAL_HANDOVER=1`
+
+Off by default, and for runners in processes of their own (`agentrun-serve runner`). Some providers' computers can't be
+reached from outside: they dial this server, which passes their connection to the one runner that made them. When that
+runner stops (a deploy, a restart), such a computer is ended and its run goes on on a new one, with its own folder but
+without the programs and files that were only on the old one.
+
+With the switch on, the runner that stops lets the computer go instead, and the run's next runner takes it over: the same
+computer, with what runs on it. The computer dials the same address with the same token; the server only changes which
+runner that token is for, in one step with the run's own record, so two runners never hold one computer.
+
+- **When it is not taken over.** If no runner takes the run within 2 minutes, any runner ends the computer. If the
+  computer doesn't dial back in time, or was started again meanwhile, the next runner ends it and the run goes on on a new
+  one, and the agent is told so.
+- **What it doesn't cover.** A runner that is killed or crashes hands nothing over, and a command that was running when
+  the runner stopped is cut as before; a program the agent started in the background goes on.
+- **Turning it on and off.** Set it on every runner once all of them and every server run this version. A runner without
+  it, or of an earlier version, never uses a computer that was let go for it: the run gets a new one.
 
 #### Conversations: one run per sender thread
 
@@ -6679,6 +6759,18 @@ sends `trigger.failed`. A host whose start lands while its firing waits on a ret
 made the firing's, `started`, while its trigger has room for it. A start that lands just as the server records the
 hook's answer keeps the firing `started` with its run: the answer doesn't set it back to `sent`, fail it or count it.
 
+A host that took a firing and will start no run for it releases it, so the trigger's room is free at once and not at
+`start_by`: `POST /v2/triggers/{trigger_id}/firings/{firing_id}/release` with `error`, its words (1 to 500 characters),
+and optionally `reason`, what ended its job.
+
+- `failed`, or no `reason`: the firing is `failed` with the code `host_released`, counts toward the trigger's failure
+  streak and sends `trigger.failed`, as any failed firing does.
+- `cancelled`, when the job was cancelled and nothing failed: the firing is `skipped` with the code `cancelled`. No
+  `trigger.failed` goes out, and the streak is neither added to nor reset.
+
+Any other `reason` is refused with 422. The first release stands: another one, with either reason, answers the firing as
+it is. A firing whose run started is refused with 422 `not_due`, which names the run.
+
 A firing the server's stop cuts short stays due and is handed again at the next start, under the same `webhook-id`.
 
 A trigger message goes to the host too, and this server delivers none itself: a `message_run` target's firing, and
@@ -6710,6 +6802,30 @@ opened that names no person (no `AgentRun-Caller`). A key made in the console, a
 token sent with `AgentRun-Caller` is refused with 403 `forbidden` at `trigger_firing`, and nothing is written. (A host's
 RunCreate with `trigger_firing` may still name the person it starts the run for.) A firing handed as `kind: "message"`
 starts no run: RunCreate given it is 422 `not_due`.
+
+A run's own wake (`AGENTRUN_RUN_WAKES=1`) is handed the same way, with `made_by_run: true`, which the server writes from
+its own row and no request can set. All of a run's wakes that are due are one message, under the first one's firing. A
+`firing_id` stands for one message for good: until it is delivered, the host is asked about it again with the same body,
+less a wake a person removed or whose own time is over, and a wake that comes due since goes with the next one. A host
+that delivers what it was first handed tells of such a wake too. The host may answer about the wake itself, read before the status:
+
+- 2xx: taken. Not delivered 10 minutes later, the same `firing_id` is handed again. With `"open": true`, the host's turn
+  for it is still open, and it is asked again after `retry_after_s`.
+- 2xx with `"maybe_missed": true`: the run heard it, or nobody can say. The firing is `skipped` in those words.
+- `{"code": "...", "wake": "keep", "retry_after_s": 900}`: not taken now. The same firing is handed again after that time,
+  no try and no failure counted.
+- `"wake": "unrun"`: the turn the host made for it is over and never ran. That `firing_id` is refused from then on (422
+  `not_due`), and the wake is fired again under a new one, `retry_after_s` later, 10 seconds when none is named.
+- `"wake": "rest"` or `"wake": "end"`: no more tries. The triggers this message tells of are off and show the `code`; no
+  failure is counted. A wake that came due since is handed next.
+
+`retry_after_s` counts as 10 seconds at least and an hour at most, 5 minutes when `keep` or `open` names none. A wake can
+be delivered all this time, also while the host is asked again. Whatever the host says, it is dropped seven days after it
+came due, or a day after its own last time when that is sooner. An answer without any of these is read as for any
+trigger's message, and they mean nothing in the answer to any other trigger's firing. A new `firing_id` names the newest
+three before it in `earlier_firing_ids`, oldest first. A wake never lands in a turn under way: its delivery is refused
+with 409 `not_continuable`, `details.reason` `run_working`, no failure is counted, and it is fired again under a new
+`firing_id` once that turn is over.
 
 A conversation's events reach the host in order: its next event is handed only once the one before it was answered,
 2xx or final. While an earlier event waits on its retry (the host answered 429 or 5xx), the next one waits behind it,
@@ -7261,11 +7377,13 @@ in the background, that names every file the index doesn't (those of an older se
 first; until it ends, a list reads its own files' records and those of the files the pass found unnamed, so after a
 restart on a disk whose files are all named it reads only its own. Later lists use the index. When a run is started with `file_ids`, the server copies each file into the run's folder on its disk, at
 `work/inputs/<path>` (the launch's `archil_disk`, else its agent's, made first when the agent has none), before the run
-is queued, for at most 45 s. The server copies 2 files at a time across all the runs it is starting, because Archil
+is queued, for at most 65 s. The server copies 2 files at a time across all the runs it is starting, because Archil
 resets a connection carrying more large writes at once; 20 files of 10 MiB took 11 to 14 s. A copy that fails or takes
-longer refuses the start with
-`424 upstream_failed` ("The run's files could not be copied into its folder on Archil, so it was not started: ..."). No
-run is made and what was copied is removed. The run's claim then finds its files in place and reads no upload. Files
+longer refuses the start with `424 upstream_failed`; one that took too long says how many files and how much it was. No
+run is made and what was copied is removed. While the copy runs, a cancel of the run's id (one the create named in
+`run_id`) stops it: the create is refused with `409 agent_not_runnable`, and the cancel is `404`, since there is no run.
+It stops too when the API key that sent the create is revoked (`401`), and when a caller that sent no `Idempotency-Key`
+hangs up; one that sent a key finds its run by sending the create again under it. The run's claim then finds its files in place and reads no upload. Files
 uploaded while Archil was off stay in `DIR/files/` and are not seen while it is on, and the other way round.
 
 In Mode 2, an uploaded file that no run names is deleted once it is older than `AGENTRUN_UPLOAD_RETENTION` (default
@@ -7799,7 +7917,9 @@ stays in every total.
   person's edit, a run's merge) is computed again on what the purge left, so none writes the purged text back. A run of
   the agent that read its learning before the purge (its seed) has its learning dropped at its end, nothing written
   (`learning.reason` `purged_since_seed`): the purge changed what it started from, so a file it gives back unchanged
-  can't be told apart from the purged run's. A promotion, audit row or grade written after the purge for what it took
+  can't be told apart from the purged run's. When the purge is there as the run ends, its compile turn is not asked and
+  costs nothing; a round with an owner's correction still asks its turn, and the merge decides, as it does for a purge
+  that lands during the turn. A promotion, audit row or grade written after the purge for what it took
   (a check of the run's workflow version still replaying, a grade of the purged run) writes nothing. So the log and a
   workflow's revisions leave it out, and `GET /runs/{id}/learning/diff` is `404`. A workflow it revised goes back to the
   version before it, so another run's champion keeps serving; one it wrote new is gone, its file reads `404`. A read at
@@ -8729,7 +8849,9 @@ were reached. Nothing is priced here, and nothing is rounded to a billing increm
   `kind`, what it was made with (`gpu` with its `type` and `count`, `cpus`, `memory_mb`, `disk_gb`: the provider's own
   figures where its answer gave them, as Daytona's, E2B's and Fly's do, else what its create asked for; null where neither
   says, and none is guessed), how much of its time a claim held and booked (`booked_seconds`), when the create answered
-  (`started_at`), and when the provider's delete of it answered ok (`ended_at`). `ended_at` is written only on that ok:
+  (`started_at`), when this server's connection to it first stood (`connected_at`, `runusage/14`: null while none has,
+  so no call could reach it; never moved by a reconnection; absent on a computer made by an earlier build, which did
+  not keep it), and when the provider's delete of it answered ok (`ended_at`). `ended_at` is written only on that ok:
   null means no delete was proven (the computer may still be running, or its delete failed or never answered), never a
   guessed end. `kept` is true once the run's park kept the computer past its claim, for the person's answer. A computer
   is ended wherever this server deletes it: the claim's release, a later claim letting an earlier one's go, the run's
@@ -8983,9 +9105,9 @@ typical step + the least answer for the conversation waiting on it, never more t
 that stays held at its hold: a browser session's open reserve, and a pending paid step, such as a queued job whose call
 has returned and whose quoted hold is close to what it bills), leaves less than that, the run's tool gate
 refuses every call a model makes, in every conversation of the run, on every harness, before any setting or approval
-is read, with one fixed text: "Budget nearly spent: stop calling tools and answer now from what you have. Don't decline the task
-because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the
-run's budget would add." A call that
+is read, with one fixed text: "Budget nearly spent: stop calling tools and answer now from what you have. This call was
+not done. Don't decline the task because of the budget: give the most useful short answer you can, and if the full task
+needs more, say what raising the run's budget would add." A call that
 would open a child conversation is refused the same way, so no new one starts. Nothing in flight is cut: a child still
 working gets the same refusal on its next call and answers, a call a running tool makes is that tool's and runs, and
 model requests are judged by the cap as before, so the run's final answer still lands. The cap stays the last line: a

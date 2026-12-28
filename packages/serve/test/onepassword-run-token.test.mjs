@@ -1,10 +1,10 @@
 // A run's own 1Password service account token (onepassword_token, runonepassword/1, src/onepassword/run-token.ts): the
 // start's intake (taken off the body, sealed with the launch, refused by field without its value, outside the
 // Idempotency-Key's fingerprint); each shell command's environment (OP_SERVICE_ACCOUNT_TOKEN, set last, none under a bash
-// policy, a pane's commands too, cut from what the pane is shown); the claim's 1Password lease, which reads with the
+// policy and none at the disk, a pane's commands too, cut from what the pane is shown); the claim's 1Password lease, which reads with the
 // run's token over the runner's own; and end to end in Mode 2 with a runner apart, in its process and in a run's own:
-// the command gets the run's token while the runner's environment sets another, and nothing the run kept (its timeline,
-// every store row, the disk) holds the token, its base64 or its hex. Every token here is made at random.
+// a command at the disk gets neither the run's token nor the runner's, and no request to the disk nor anything the run
+// kept (its timeline, every store row, the disk) holds the token, its base64 or its hex. Every token here is made at random.
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -66,7 +66,24 @@ function filesUnder(root) {
   return out;
 }
 const bash = async (hands, command) => answerText(await hands.executors.bash({ command }, {}));
+/** No row of any table of the store in `data` holds `value`, raw or encoded. */
+function noRowHolds(data, value) {
+  const db = new DatabaseSync(join(data, "store.sqlite"), { readOnly: true, timeout: 5_000 });
+  try {
+    for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()) {
+      for (const row of db.prepare(`SELECT * FROM "${name}"`).all()) {
+        const text = Object.values(row).map((one) => (one instanceof Uint8Array ? Buffer.from(one).toString("latin1") : String(one))).join("\n");
+        for (const form of forms(value)) assert.ok(!text.includes(form), `a row of ${name} holds the token`);
+      }
+    }
+  } finally {
+    db.close();
+  }
+}
 const PRINT = 'echo "op=$(printf %s "$OP_SERVICE_ACCOUNT_TOKEN" | sha256sum | cut -c1-64) gh=${GH_TOKEN:-none}"';
+
+/** PRINT, then the token raw, in base64 and in hex. */
+const PRINT_ALL = `${PRINT}; echo "raw=$OP_SERVICE_ACCOUNT_TOKEN"; echo "b64=$(printf %s "$OP_SERVICE_ACCOUNT_TOKEN" | base64 -w0)"; echo "hex=$(printf %s "$OP_SERVICE_ACCOUNT_TOKEN" | od -An -tx1 | tr -d ' \\n')"`;
 
 test("the start takes onepassword_token off the body: sealed with the launch, in no read, refused by field without its value, and outside the key's fingerprint", { timeout: 120_000 }, async (t) => {
   const sealKey = randomBytes(32);
@@ -116,22 +133,22 @@ test("withRunToken: each command gets the run's token last, over GitHub's variab
   assert.equal(withRunToken(undefined, undefined), undefined);
 });
 
-test("the bash tool and a computer's process get the token in each command's environment, the disk holds none of it, and a bash policy hands it to none", async () => {
+test("a computer's commands get the token in each command's environment, a command at the disk gets GitHub's alone, the folder holds none of it, and a bash policy hands it to none", async () => {
   const run = token();
   const redact = heldRedactor(secretRedactor([]));
   redact.carry("run_1", [run]);
   const root = join(scratchDir(), "work");
   mkdirSync(root);
-  const local = await runHands(localWorkspace(root), undefined, { mode: 2, noExec: undefined, context: ctx, commandEnv: withRunToken(undefined, run) });
+  const github = operatorGithubTokens({ ask: async () => ({ token: "not-a-secret-github-token-0001", expiresAt: Date.now() + 3_600_000 }), hold: () => {} });
+  const local = await runHands(localWorkspace(root), undefined, { mode: 2, noExec: undefined, context: ctx, commandEnv: withRunToken(github.commandEnv, run) });
+  assert.match(await bash(local, `${PRINT}; echo "set=[\${OP_SERVICE_ACCOUNT_TOKEN+yes}]"`), new RegExp(`op=${sha("")} gh=not-a-secret-github-token-0001\\s+set=\\[\\]`), "a command at the disk");
+  const computer = { kind: "sandbox", computer: realProcesses(fakeComputer(root), root), check: { readBackOf } };
+  const boxed = await runHands(localWorkspace(root), computer, { mode: 1, noExec: undefined, context: ctx, commandEnv: withRunToken(undefined, run) });
   // A command uses the token as the 1Password CLI does (read from the environment), and prints it raw and encoded.
-  const out = await bash(local, `${PRINT}; printf %s "$OP_SERVICE_ACCOUNT_TOKEN"; echo; printf %s "$OP_SERVICE_ACCOUNT_TOKEN" | base64 -w0; echo; printf %s "$OP_SERVICE_ACCOUNT_TOKEN" | od -An -tx1 | tr -d ' \\n'`);
+  const out = await bash(boxed, `${PRINT}; printf %s "$OP_SERVICE_ACCOUNT_TOKEN"; echo; printf %s "$OP_SERVICE_ACCOUNT_TOKEN" | base64 -w0; echo; printf %s "$OP_SERVICE_ACCOUNT_TOKEN" | od -An -tx1 | tr -d ' \\n'`);
   assert.match(out, new RegExp(`op=${sha(run)} gh=none`), out);
   const cut = redact.carried("run_1")(out);
   for (const form of forms(run)) assert.ok(!cut.includes(form), `the run's cut leaves a form of the token: ${cut}`);
-  for (const [path, text] of filesUnder(root)) for (const form of forms(run)) assert.ok(!text.includes(form), `${path} holds the token`);
-  const computer = { kind: "sandbox", computer: realProcesses(fakeComputer(root), root), check: { readBackOf } };
-  const boxed = await runHands(localWorkspace(root), computer, { mode: 1, noExec: undefined, context: ctx, commandEnv: withRunToken(undefined, run) });
-  assert.match(await bash(boxed, PRINT), new RegExp(`op=${sha(run)}`));
   const policed = await runHands(localWorkspace(root), computer, { mode: 1, noExec: undefined, context: ctx, commandEnv: withRunToken(undefined, run), bashPolicy: "read-only" });
   assert.match(await bash(policed, PRINT), new RegExp(`op=${sha("")}`), "a read-only shell is handed no token");
   for (const [path, text] of filesUnder(root)) for (const form of forms(run)) assert.ok(!text.includes(form), `${path} holds the token`);
@@ -562,7 +579,7 @@ test("a message that replaces the run's token while its claim's computer is set 
   const requests = [];
   const route = {
     model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => `not-a-secret-${"r"}` },
-    fetch: scriptedOrigin([{ call: "bash", args: { command: PRINT } }, { say: "done" }], requests), price: () => 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 1_000,
+    fetch: scriptedOrigin([{ call: "bash", args: { command: PRINT_ALL } }, { say: "done" }], requests), price: () => 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 1_000,
   };
   // A message lands while the claim's computer is being set up: the launch holds the replacement from here on.
   const computerForClaim = async () => {
@@ -579,6 +596,12 @@ test("a message that replaces the run's token while its claim's computer is set 
   assert.equal(held, replacement, "the replacement landed during the claim's setup");
   assert.ok(!result.includes(`op=${sha(replacement)}`), "SETUP: this claim's command never carries the replacement");
   assert.match(result, new RegExp(`op=${sha(first)}`), "SETUP: this claim's command carries the token its claim started with");
+  // The command printed the token raw and encoded: the model was handed none of it, and nothing the run kept holds it.
+  assert.match(result, /raw=\S/, result);
+  for (const form of forms(first)) assert.ok(!result.includes(form), "the model was never handed the token, raw or encoded");
+  for (const end = Date.now() + 20_000; (await server.runs.get("run-1")).state !== "ended"; await sleep(20)) assert.ok(Date.now() < end, "the run ends");
+  noRowHolds(dir, first);
+  for (const [path, text] of filesUnder(dir)) for (const form of forms(first)) assert.ok(!text.includes(form), `${path} holds the token`);
 });
 
 test("a claim's lease never serves another run, an earlier epoch gets a dropped lease, a failed open is not kept, and an ask in flight when the claim ends is refused", async () => {
@@ -885,7 +908,7 @@ const UNSET = ["AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARC
 const FAUX_CALLS = new URL("./fixtures/faux-email-each.mjs", import.meta.url).pathname;
 
 for (const [name, childRuns] of [["in the runner's process", undefined], ["in a run's own process", {}]]) {
-  test(`Mode 2, runner apart, ${name}: the bash command gets the run's token while the runner sets another; the timeline, every store row and the disk hold none of it, raw or encoded`, { timeout: 180_000 }, async (t) => {
+  test(`Mode 2, runner apart, ${name}: a bash command at the disk gets neither the run's token nor the runner's; no request to the disk, no timeline, store row or file holds either, raw or encoded`, { timeout: 180_000 }, async (t) => {
     const install = token();
     withEnv(t, { ARCHIL_API_KEY: "fake-test-key", AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), OP_SERVICE_ACCOUNT_TOKEN: install }, ["ARCHIL_API_KEY", ...UNSET]);
     const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-op-split-"));
@@ -915,7 +938,7 @@ for (const [name, childRuns] of [["in the runner's process", undefined], ["in a 
     assert.equal((await api("PUT", "/settings/tools", { bash: { permission: "allow" } })).status, 200);
     assert.equal((await whenFree(() => api("POST", "/agents", agent("builder", { harness: "pi", tools: ["bash"] })))).status, 201);
     const run = token();
-    const command = `${PRINT}; echo "raw=$OP_SERVICE_ACCOUNT_TOKEN"; echo "b64=$(printf %s "$OP_SERVICE_ACCOUNT_TOKEN" | base64 -w0)"; echo "hex=$(printf %s "$OP_SERVICE_ACCOUNT_TOKEN" | od -An -tx1 | tr -d ' \\n')"`;
+    const command = PRINT_ALL;
     const calls = [["bash", { command }]];
     const started = await whenFree(() => api("POST", "/agents/builder/runs", { input: { content: `Email calls: ${JSON.stringify(calls)}` }, onepassword_token: run }));
     assert.equal(started.status, 202, JSON.stringify(started.body));
@@ -924,37 +947,31 @@ for (const [name, childRuns] of [["in the runner's process", undefined], ["in a 
     const view = (await api("GET", `/runs/${runId}`)).body;
     assert.equal(view.status, "completed", JSON.stringify(view));
     const final = view.result?.final_answer ?? "";
-    assert.match(final, new RegExp(`op=${sha(run)}`), `the command ran with the run's token: ${final}`);
-    assert.ok(!final.includes(sha(install)), "never the runner's");
-    assert.match(final, /raw=\S/, final);
+    assert.match(final, new RegExp(`op=${sha("")}`), `the command ran, with no token: ${final}`);
+    // Each request to the disk, whole: its command line carries the command's environment.
+    const sent = [...disks.values()].flatMap((disk) => disk.calls).filter((call) => call.op === "exec");
+    assert.ok(sent.some((call) => call.command.includes("raw=")), "the command went to the disk");
+    for (const call of sent) for (const value of [run, install]) for (const form of forms(value)) assert.ok(!JSON.stringify(call).includes(form), "a request to the disk holds a token");
     for (const form of forms(run)) {
       assert.ok(!final.includes(form), "the model was never handed the token, raw or encoded");
       assert.ok(!JSON.stringify(rows).includes(form), "the timeline");
     }
-    const db = new DatabaseSync(join(data, "store.sqlite"), { readOnly: true, timeout: 5_000 });
-    try {
-      for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()) {
-        for (const row of db.prepare(`SELECT * FROM "${name}"`).all()) {
-          const text = Object.values(row).map((value) => (value instanceof Uint8Array ? Buffer.from(value).toString("latin1") : String(value))).join("\n");
-          for (const form of forms(run)) assert.ok(!text.includes(form), `a row of ${name} holds the token`);
-        }
-      }
-    } finally {
-      db.close();
-    }
+    noRowHolds(data, run);
     for (const disk of disks.values()) for (const [key, bytes] of disk.files) for (const form of forms(run)) assert.ok(!Buffer.from(bytes).toString("latin1").includes(form), `${key} holds the token`);
     for (const [path, text] of [...filesUnder(data), ...filesUnder(runnerData)]) for (const form of forms(run)) assert.ok(!text.includes(form), `${path} holds the token`);
     // Its end erased the launch's secrets: nothing opens the token any more.
     assert.equal((await store.runs.launch(runId)).sealed, null);
-    // A follow-up message that opens the ended run again hands it a token afresh: the reopened turn's command gets it,
-    // the runner's own still never, and its end erases it again.
+    // A follow-up message that opens the ended run again hands it a token afresh: the reopened turn's command at the
+    // disk gets neither it nor the runner's own, and its end erases it again.
     const again = token();
-    const reopenCalls = [["bash", { command: PRINT }]];
+    const reopenCalls = [["bash", { command: `${PRINT}; echo reopened-$((40 + 2))` }]];
     const continued = await whenFree(() => api("POST", `/runs/${runId}/messages`, { content: `Email calls: ${JSON.stringify(reopenCalls)}`, onepassword_token: again }));
     assert.ok(continued.status < 300, JSON.stringify(continued.body));
-    const reopened = await follow(api, runId, ["completed", "failed"], { deadlineMs: 120_000, done: (seen) => JSON.stringify(seen).includes(`op=${sha(again)}`) });
+    const reopened = await follow(api, runId, ["completed", "failed"], { deadlineMs: 120_000, done: (seen) => JSON.stringify(seen).includes("reopened-42") });
+    assert.ok(!JSON.stringify(reopened.rows).includes(`op=${sha(again)}`), "nor the run's");
     assert.ok(!JSON.stringify(reopened.rows).includes(`op=${sha(install)}`), "never the runner's");
     for (const form of forms(again)) assert.ok(!JSON.stringify(reopened.rows).includes(form), "the reopened turn's timeline");
+    for (const disk of disks.values()) for (const call of disk.calls) for (const form of forms(again)) assert.ok(!JSON.stringify(call).includes(form), "a request to the disk holds the token");
     assert.equal((await store.runs.launch(runId)).sealed, null);
   });
 }

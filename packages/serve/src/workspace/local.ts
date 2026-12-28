@@ -724,14 +724,25 @@ export function narrowing(outer: Workspace, inner: Workspace): Workspace {
  *  files no local path reaches. */
 export const localFolderOf = (work: Workspace): string | undefined => LocalWorkspace.folderOf(narrowed.get(work) ?? work);
 
+/** How many times removeFolderHeld starts at most, while something in the folder goes away under it. */
+const REMOVE_STARTS = 5;
+
 /** Folder `folder` of this machine and everything in it removed through its parent's LocalWorkspace (remove, recursive):
  *  no link in it is followed, one a computer sharing a folder in it swaps in while the removal runs included. A folder
  *  that is not there is already gone. One a swap changed under the removal (a folder in it moved, a link in its place)
  *  is not: the removal throws (never `force`, which would take that for a folder already gone), and the next one
- *  finishes it. */
+ *  finishes it. Where something was not there any more, the next one is this call's own, from the look on, up to
+ *  REMOVE_STARTS in all. */
 export async function removeFolderHeld(folder: string): Promise<void> {
-  if (!(await lstat(folder).then(() => true, (error: unknown) => (errno(error) === "ENOENT" ? false : Promise.reject(error))))) return;
-  await new LocalWorkspace(dirname(folder), {}).remove(basename(folder), { recursive: true });
+  for (let start = 1; ; start++) {
+    if (!(await lstat(folder).then(() => true, (error: unknown) => (errno(error) === "ENOENT" ? false : Promise.reject(error))))) return;
+    try {
+      return await new LocalWorkspace(dirname(folder), {}).remove(basename(folder), { recursive: true });
+    } catch (error) {
+      // What another process removed meanwhile (a run that has just ended clears its own files) is what was asked for.
+      if (!(error instanceof WorkspaceError && error.code === "NOT_FOUND") || start === REMOVE_STARTS) throw error;
+    }
+  }
 }
 
 /** `work`'s write with LocalWorkspace's `executable` option, where `work` is a LocalWorkspace; undefined for any other. */

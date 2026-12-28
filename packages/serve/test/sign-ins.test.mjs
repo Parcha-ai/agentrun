@@ -10,7 +10,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { UNREADABLE_SIGN_IN, WITHHELD_SIGN_IN } from "../dist/run-view.js";
+import { UNREADABLE_SIGN_IN, WITHHELD_SIGN_IN, WITHHELD_TITLE } from "../dist/run-view.js";
 import { vendorsOver } from "../dist/sign-ins.js";
 import { savedOnRelease } from "../dist/tools.js";
 import { openapiDocument } from "../dist/openapi.js";
@@ -447,8 +447,15 @@ test("a run whose runner is killed while its browser sign-in can't be read is no
   assert.ok((await store.runs.get(runId)).epoch > epoch, "a later claim than the killed runner's ended it");
   const view = await api("GET", `/runs/${runId}`);
   assert.equal(view.body.error.message, WITHHELD_SIGN_IN);
+  // Both run lists serve its row as its read does: withheld title, no input, and the reason alone.
+  const lists = await Promise.all(["/runs", "/agents/alpha/runs"].map(async (path) => [path, (await api("GET", path)).body.runs.find((run) => run.run_id === runId)]));
+  assert.deepEqual(
+    [["its read", view.body], ...lists].map(([where, run]) => [where, run?.status, run?.title, run?.input ?? null, run?.error?.message]),
+    ["its read", "/runs", "/agents/alpha/runs"].map((where) => [where, "failed", WITHHELD_TITLE, null, WITHHELD_SIGN_IN]),
+  );
+  assert.deepEqual((await api("GET", `/runs/${runId}/timeline`)).body.rows, [], "no row of its timeline is served");
   const timeline = await servedCut(api, runId, pointer);
-  for (const shown of [timeline, JSON.stringify(last), JSON.stringify(view.body)]) assert.ok(!shown.includes("I kept"), shown);
+  for (const shown of [timeline, JSON.stringify(last), JSON.stringify(view.body), JSON.stringify(lists)]) assert.ok(!shown.includes("I kept") && !shown.includes(pointer), shown);
   for (const path of ["files", "files?cut=run", `files/${kept}`, `files/${kept}?cut=run`]) {
     const read = await api("GET", `/runs/${runId}/${path}`);
     const shown = JSON.stringify(read.body);

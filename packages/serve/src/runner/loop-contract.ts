@@ -398,6 +398,9 @@ export interface LoopDeps {
    *  answered: for a row the loop said it took for now and refused later (the dispatch's buffered rows, replayed once its
    *  inner loop is chosen). Throws as the store does (a fenced claim). Absent: such a refusal is not written. */
   refuse?: (commandId: number, reason: string) => Promise<void>;
+  /** Writes command row `commandId` taken, under this claim, as `refuse` does: for a message a turn before this claim
+   *  has had, which this claim sends nothing of, so no commit of its loop's takes the row. */
+  take?: (commandId: number) => Promise<void>;
   /** Where the loop reports what its run shows before it is stored (a running tool, a partial answer), as it changes: a
    *  reader of the newest held state (`undefined` once there is nothing held), called once per tick by the runner's live
    *  ticker (runner/live-ticker.ts), never on every change, so a change costs the same however long the answer has grown.
@@ -417,6 +420,10 @@ export interface LoopDeps {
    *  runner stops the loop for a shutdown and aborts `signal`, as the drain's end does; else it does nothing. Absent:
    *  the request fails as it would. */
   handBack?: () => Promise<void>;
+  /** Hands the run back for a runner of another build, never failed: told when the server serves its dialing computer
+   *  another daemon than this runner's (ComputerForClaimDeps.passOn). A stop or cancel already sent ends the run first.
+   *  False, with nothing done, for a run a runner of this build passed on before: its computer's refusal then stands. */
+  passOn?: () => Promise<boolean>;
   /** Whether the run is handed back for its runner's close (runner.ts closesUnder): the runner closes, or begins to within
    *  RUN_GONE_CLOSE_WAIT_MS, and the claim is neither lost nor stopped by any stop but the shutdown's, before that wait or
    *  in it; if so it is marked stopped for the shutdown, so its release cuts it drain. Asked by a loop whose CLI ended

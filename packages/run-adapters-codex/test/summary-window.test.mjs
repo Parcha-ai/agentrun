@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
+import { modelPortFor } from '@parcha/agentrun-kernel';
 import { answerReserve, resultsEnd } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { findCodex } from '../dist/binary.js';
@@ -47,7 +48,7 @@ const script = (files) => [{ type: 'custom_tool_call', name: 'exec', input: `for
 /** A session on a window of 128,000 whose model is `answer(request)`: the items it says, or a Response of its own.
  *  Each request: its size in tokens as the provider reports it (`perToken` characters each), whether it asks for the
  *  summary, whose it is (a sub-agent's path), and how many results in it are withheld. */
-function world(t, { model = 'gpt-5.5', chars = 20_000, perToken = 4, window = 128_000, subagents, answer, reading }) {
+function world(t, { model = 'gpt-5.5', chars = 20_000, perToken = 4, window = 128_000, subagents, answer, reading, booking }) {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-summary-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const requests = [];
@@ -89,9 +90,10 @@ function world(t, { model = 'gpt-5.5', chars = 20_000, perToken = 4, window = 12
   } };
   const store = memorySessionStore();
   const open = async () => {
+    const writer = await store.open('s1');
     const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [read], context: 'fresh', contextWindow: window }, {
-      writer: await store.open('s1'), signal: new AbortController().signal,
-      models: { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} },
+      writer, signal: new AbortController().signal,
+      models: booking ? await booking(writer) : { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} },
       onEvent: () => {}, gate: async () => 'allow',
     });
     t.after(() => session.close());
@@ -136,6 +138,23 @@ test("a code-mode model, whose scripts' reads no turn budget holds: every reques
   assert.ok(Math.max(...requests.map((one) => one.size)) < 128_000, sizes(requests));
   assert.equal(requests.filter((one) => one.withheld).length, 0, sizes(requests));
 });
+
+for (const perToken of [4, 1.5]) {
+  test(`across summaries, what a request is counted at from the records is never under what it bills or the bound it is admitted by (${perToken} characters a token)`, { skip, timeout: 90_000 }, async (t) => {
+    const counted = [];
+    const bounds = [];
+    const booking = async (writer) => (await modelPortFor(writer, { key: 's1', beforeRequest: (request) => { counted.push(request.inputTokensCounted); bounds.push(request.inputTokensMax); return { holdUsd: 0 }; } })).models;
+    let asked = 0;
+    const w = world(t, { booking, perToken, window: 128_000, chars: 8_000, answer: ({ summary }) => (summary ? [words('THE-SUMMARY')] : asked >= 60 ? [words('All read.')] : lookup([++asked])) });
+    const session = await w.open();
+    await session.send('Read the files.');
+    assert.deepEqual(await session.turnEnd(), { status: 'completed' }, sizes(w.requests));
+    const first = w.requests.findIndex((one) => one.summary);
+    assert.ok(first > 0 && first < w.requests.length - 2, `a summary, and requests after it: ${sizes(w.requests)}`);
+    assert.ok(counted[first + 1] !== undefined, `the request after the summary has a figure: ${JSON.stringify(counted)}`);
+    assert.deepEqual(w.requests.flatMap((one, i) => (counted[i] !== undefined && counted[i] < Math.min(one.size, bounds[i]) ? [{ i, counted: counted[i], billed: one.size, bound: bounds[i] }] : [])), [], `${sizes(w.requests)} / ${JSON.stringify(counted)}`);
+  });
+}
 
 test("a sub-agent's own long turn is summarised as the main one's", { skip, timeout: 90_000 }, async (t) => {
   let asked = 0, spawned = false;

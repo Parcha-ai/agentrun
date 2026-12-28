@@ -319,3 +319,44 @@ row('a stop while a message waits: no request after it, and the next message\'s 
   assert.deepEqual([s.told('NOTE-TWO'), s.requests.at(-1).input.split('NOTE-TWO').length - 1], [1, 1]);
   await s.a.close();
 });
+
+// What the session says once a turn ended (AdapterSession.owedTurn): the turn its records still hold, if any.
+row('a session with every message answered owes no turn', async (t) => {
+  const s = await session(t, () => ({}), [], { attach: {} });
+  await s.a.send('go');
+  await s.a.turnEnd();
+  assert.equal(s.a.owedTurn(), undefined);
+  await s.a.close();
+  assert.equal(s.a.owedTurn(), undefined);
+});
+
+row('a turn the session began for a waiting message is the one it owes, and asking sends nothing', async (t) => {
+  const s = await session(t, (k) => ({ open: k === 2 }), [], { attach: {} });
+  const [text, id, how] = NOTE[0];
+  s.gate.atEnd = () => void s.a.steer(text, id, 'steer', how);
+  await s.a.send('go');
+  await until(() => s.requests[1]?.finish, 'the message\'s answer streaming');
+  const owed = s.a.owedTurn();
+  assert.ok(owed, 'a turn is owed');
+  let over = false;
+  void owed.then(() => { over = true; });
+  await sleep(LOOKED);
+  assert.deepEqual([over, s.requests.length], [false, 2]);
+  s.requests[1].finish();
+  assert.equal((await owed).status, 'completed');
+  await until(() => s.a.owedTurn() === undefined, 'no turn left');
+  assert.deepEqual([s.requests.length, s.booked.length, s.taken()], [2, 2, [id]]);
+  await s.a.close();
+});
+
+row('a turn a stop left open is owed as interrupted, and it is still the next message\'s', async (t) => {
+  const s = await session(t, (k) => ({ open: k === 1 }), [], { attach: {} });
+  await s.a.send('go');
+  await until(() => s.requests[0]?.finish, 'the answer streaming');
+  await s.a.interrupt();
+  assert.deepEqual(await s.a.owedTurn(), { status: 'interrupted' });
+  assert.deepEqual([s.a.state, s.requests.length], ['open_turn', 1]);
+  await s.a.send('go on');
+  assert.equal((await s.a.turnEnd()).status, 'completed');
+  await s.a.close();
+});

@@ -219,7 +219,8 @@ test("the server's close of the TUI's socket is said with its reason made inert,
   const closed = await standIn(t, { agents: { box: SANDBOX }, closeWith: { code: 4403, reason: "nope\u001b[2J\u0007\u200b!" } });
   const run = pi(t, ["--agent", "box", "--base-url", closed.base]);
   assert.equal(await within(run.code), 1, run.err());
-  assert.ok(run.err().includes("agentrun pi: nope[2J!\n  To attach again: agentrun pi --run run-7"), JSON.stringify(run.err()));
+  assert.ok(run.err().includes("agentrun pi: nope[2J!\n"), JSON.stringify(run.err()));
+  assert.doesNotMatch(run.err(), /To attach again/);
   assert.equal(closed.seen.cancels, 0, "the run had drawn its history: never cancelled");
 
   const over = await standIn(t, { agents: { box: SANDBOX }, closeWith: { code: 1000, reason: "the run ended" }, status: "completed" });

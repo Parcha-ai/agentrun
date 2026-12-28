@@ -46,6 +46,7 @@ import { archilWhereHeld, archilMount, MOUNT_TTL_MS } from "../workspace/archil-
 import { scratchFolder } from "../workspace/paths.js";
 import { instructionLayersRead, paneDiskOf, paneDiskRefusal, panePlacementRefusal, paneTakeOver } from "../workspace/pane-folder.js";
 import { deskWriter } from "../workspace/desk-write.js";
+import { refuseLinkedFolders } from "../workspace/folder-links.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { archilWorkspace } from "../workspace/archil.js";
 import { keepMirrors, mirrorKey } from "./repo-mirror.js";
@@ -254,11 +255,17 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
     let wake: (() => void) | undefined;
     const idleMs = host.paneTimes?.idleMs ?? PANE_IDLE_MS;
     const mirrorMs = host.paneTimes?.mirrorMs ?? MIRROR_MS;
-    // A raise of the run's cap, taken by the claim once it has read the run's records (raiseOn); before that, left for it.
+    // A raise of the run's cap, taken by the claim once it has read the run's records (raiseOn): one delivered before waits
+    // for that (`read`), for a row answered "later" is not handed on again in this claim. A claim that ends first leaves it.
     let raiseOn: ((command: Command) => Promise<CommandOutcome>) | undefined;
+    let readNow: () => void = () => {};
+    const read = new Promise<void>((resolve) => (readNow = resolve));
     return {
       command: async (command) => {
-        if (command.kind === "raise") return raiseOn ? raiseOn(command) : { later: "the pane is starting: its claim takes the raise once it has read the run" };
+        if (command.kind === "raise") {
+          await read;
+          return raiseOn ? raiseOn(command) : { later: "the pane ended before it read the run: its next claim takes the raise" };
+        }
         return { refused: paneMessageRefusal(launch.pane) };
       },
       stop: async (reason) => {
@@ -375,6 +382,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             }
             return { taken: true };
           };
+          readNow();
+          // The raises that waited for this claim count from its first request.
+          await deps.delivered;
 
           // What the claim holds for the sandbox (the run's Archil keys, the sandbox's own requests) outlives it: a runner's
           // stop lets the sandbox go first (recording the folder's modes and links with those keys), then drops them. A lost
@@ -509,8 +519,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               if (!paneSlot) return { state: "interrupted", unstarted: true } as const;
               home = paneSlot.root;
             } else {
-              scratchHome = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
-              home = scratchHome;
+              home = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
+              // Asked before the first removal; the home is noted for the end's removal only once it passed.
+              await refuseLinkedFolders(host.data, home);
+              scratchHome = home;
               await rm(home, { recursive: true, force: true });
             }
             const sessionHome = join(home, driver.home);
@@ -618,7 +630,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               const computer = await host.computerForClaim(
                 { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
                 host.store,
-                { ...host.computerDeps, mode, noExec, settings: withArchilRegion(host.computerDeps?.settings, archil, claimArchilEnv(host.env)), workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, compute: { ledger: boxPaid.ledger, env: host.env }, ...(archil ? archilMount(archil) : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}), releaseCopy: { ...host.computerDeps?.releaseCopy, held: (ms: number) => deps.releaseHeld?.(ms), last: () => !interrupted() }, onCopyLost: sayCopyLost } as never,
+                { ...host.computerDeps, mode, noExec, settings: withArchilRegion(host.computerDeps?.settings, archil, claimArchilEnv(host.env)), workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, ...(deps.passOn ? { passOn: deps.passOn } : {}), signal: held.signal, compute: { ledger: boxPaid.ledger, env: host.env }, ...(archil ? archilMount(archil) : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}), releaseCopy: { ...host.computerDeps?.releaseCopy, held: (ms: number) => deps.releaseHeld?.(ms), last: () => !interrupted() }, onCopyLost: sayCopyLost } as never,
               );
               boxClaims.push(computer);
               const box = computer.computer;
@@ -704,6 +716,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const repoNote = await cloneAgentRepo({
               ...repoAccess,
               ...(borrowFrom !== undefined ? { mirror: borrowFrom } : {}),
+              say: (line) => host.log?.(`pane ${claim.runId}: ${line}`),
               signal: held.signal,
               ...(mode === 2 && noExec
                 ? {
@@ -1409,7 +1422,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             if (scratchHome) await rm(scratchHome, { recursive: true, force: true }).catch(() => undefined);
           }
         };
-        const running = work();
+        const running = work().finally(readNow);
         stop.move({ type: "attach", settled: running });
         return running;
       },

@@ -8,8 +8,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
-import { startRunner } from "../dist/runner/runner.js";
-import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+import { startRefusedSweep } from "../dist/jobs/refused-sweep.js";
+import { keepPresence, runnersRefused } from "../dist/runner/presence.js";
+import { runnerCloseBoundMs, startRunner } from "../dist/runner/runner.js";
+import { queue, STEADY_LEASE, stores, until, within } from "./runner-support.mjs";
 
 const OLD = "0.1.0-beta.838";
 const NEW = "0.1.0-beta.860";
@@ -135,4 +137,104 @@ test("a roll of one build (a restart, a scale-down): a drained run is taken at o
   await ended(server, "run-1");
   assert.deepEqual(claimersOf(loops, "run-1"), ["old-1", second, third, "old-4"]);
   assert.deepEqual((await attemptsOf(server, "run-1")).map(([, cut]) => cut), ["drain", "drain", "drain", null], "every drain handed it back, and it ended");
+});
+
+/** Hold the runner in its drain until the test lets its turn go. */
+async function duringDrain(store, runId, check, presence) {
+  const started = Promise.withResolvers();
+  const turn = Promise.withResolvers();
+  const finish = () => turn.resolve({ state: "interrupted" });
+  const runner = startRunner({
+    store, name: "old", presence, live: false, loops: 1, ...TIMING, drainMs: 30_000,
+    createLoop: () => ({
+      async start(claim) {
+        started.resolve(claim.runId);
+        return turn.promise;
+      },
+      async command() { return { taken: true }; },
+      async stop() { finish(); },
+    }),
+  });
+  let closing;
+  try {
+    assert.equal(await within(started.promise, "the old runner takes its turn"), runId);
+    closing = runner.close();
+    await check();
+  } finally {
+    finish();
+    await (closing ?? runner.close());
+    await presence?.close();
+  }
+}
+
+test("a new runner takes its build's hand-back while the old runner is still draining", async (t) => {
+  const { server, runners: [old, first, next] } = await stores({ runners: 3 });
+  const loops = rollLoops((name) => name === "new-2");
+  await queue(server, "busy");
+  const presence = keepPresence({
+    ...old.runners,
+    put: (row, options) => old.runners.put({ ...row, version: OLD }, options),
+  }, "old", null, { settings: old.settings });
+  await duringDrain(old, "busy", async () => {
+    await queue(server, "run-1");
+    const hander = await runnerOf(t, first, loops, "new-1", NEW, 1);
+    await heldBy(loops, "run-1", "new-1");
+    await hander.stop();
+    await runnerOf(t, next, loops, "new-2", NEW, 1);
+    await heldBy(loops, "run-1", "new-2");
+    await ended(server, "run-1");
+    assert.deepEqual(await attemptsOf(server, "run-1"), [["new-1", "drain"], ["new-2", null]]);
+    assert.equal((await server.runs.get("busy")).runner, "old");
+    assert.ok((await server.runners.list()).some(row => row.runner === "old" && row.version === OLD));
+  }, presence);
+});
+
+test("a lone draining runner leaves starts open and queued runs queued", async (t) => {
+  const { agent, serve } = await import("./support.mjs");
+  const { api, store } = await serve(t, { runner: false });
+  assert.equal((await api("POST", "/agents", agent("waits"))).status, 201);
+  const start = async () => {
+    const reply = await api("POST", "/agents/waits/runs", { input: { content: "Answer." } });
+    assert.equal(reply.status, 202);
+    return reply.body.run_id;
+  };
+  const busy = await start();
+  const queued = await start();
+  await duringDrain(store, busy, async () => {
+    const another = await start();
+    const before = (await store.runners.list())[0];
+    assert.equal(before.refused, null);
+    const sweep = startRefusedSweep(store, () => runnersRefused(store.runners), 10);
+    try {
+      const first = sweep.current;
+      await until(() => sweep.current !== first, "the server checks for refused runs");
+      await sweep.current;
+      for (const id of [queued, another]) assert.equal((await store.runs.get(id)).state, "queued");
+    } finally {
+      sweep.cancel();
+      await sweep.current;
+    }
+  });
+});
+
+test("a failed drain mark is retried on renewal and close stays within its bound", async () => {
+  const { server, runners: [store] } = await stores();
+  await queue(server, "busy");
+  let writes = 0;
+  const settings = {
+    ...store.settings,
+    async put(key, value) {
+      if (key.startsWith("runner.draining.v1.") && ++writes === 1) throw new Error("drain write failed");
+      await store.settings.put(key, value);
+    },
+  };
+  const presence = keepPresence(store.runners, "old", null, { settings, renewMs: 25 });
+  const key = "runner.draining.v1." + presence.incarnation;
+  await within(duringDrain(store, "busy", async () => {
+    await until(async () => await server.settings.get(key) === "old", "a renewal retries the drain mark");
+    const [marked] = await server.runners.list();
+    await until(async () => (await server.runners.list())[0].seenAt > marked.seenAt, "presence renewed during drain");
+    assert.equal(writes, 2, "no more writes after the retry succeeds");
+  }, presence), "the runner closes", runnerCloseBoundMs(30_000));
+  assert.equal(await server.settings.get(key), undefined);
 });

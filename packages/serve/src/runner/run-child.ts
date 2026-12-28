@@ -59,8 +59,8 @@ surviveClosedPipes();
  *  process on it, not only the runner. The runner's stop drains: a turn in flight finishes within its drain, and the
  *  runner ends this process itself after (its channel closed, then SIGKILL), or the channel's close ends it if the
  *  runner is gone. Node's default end on these would cut the turn at once, a model request in flight with it, and hand
- *  it back to be paid for again. Only this process holds on: a tool it started, or a harness's CLI, ends as the signal
- *  says. Each is said once. */
+ *  it back to be paid for again. A script's host holds on as this process does (script-host.ts); a tool it started, or a
+ *  harness's CLI, ends as the signal says. Each is said once. */
 const ignoredStops = ["SIGTERM", "SIGINT", "SIGHUP"] as const;
 const saidStops = new Set<string>();
 for (const name of ignoredStops) {
@@ -171,6 +171,7 @@ const loopCall = async (method: string, args: unknown[]): Promise<unknown> => {
         deliverNow: () => channel.call("runner", "deliverNow", []) as Promise<void>,
         // A row this process's dispatch took for now and its loop then refused: written refused by the runner, under its claim.
         refuse: (commandId, reason) => channel.call("runner", "refuse", [commandId, carried()?.(reason) ?? reason]) as Promise<void>,
+        take: (commandId) => channel.call("runner", "take", [commandId]) as Promise<void>,
         // The runner's fence on the claim, asked at the run's end: a channel that no longer answers is no answer (SpecHolds
         // sweeps nothing then).
         stillHolds: async () => (await channel.call("runner", "stillHolds", [])) === true,
@@ -198,7 +199,7 @@ const loopCall = async (method: string, args: unknown[]): Promise<unknown> => {
         return read && runId === init.claim.runId ? { body: read.launchBody } : await store.runs.launch(runId);
       };
       // Its runner counted the harness's key rows before it made this process (staysInRunner): never again here.
-      loop = createDispatchLoop({ launchOf, resolve: resolveRunnerLoop(deps, { keysCounted: true }) })(loopDeps);
+      loop = createDispatchLoop({ launchOf, resolve: resolveRunnerLoop(deps, { keysCounted: true, ...(init.notUser === undefined ? {} : { notUser: init.notUser }) }) })(loopDeps);
       made(loop);
       // The loop's held state and whether a plain stop keeps its computer, posted when either moved.
       const poll = setInterval(

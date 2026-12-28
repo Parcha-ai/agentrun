@@ -1,9 +1,10 @@
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
-import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
+import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
 import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
-import { BESIDE_SUFFIX, isPersonShellRow, NOTE_SUFFIX, originMatcher, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
+import { BESIDE_SUFFIX, isMessageRow, isPersonShellRow, NOTE_SUFFIX, originMatcher, SERVER_REASONS, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
+import { type FailureCause, isFailureCause } from "../runner/failure-cause.js";
 import { webHeld, webShownOf, webWithin } from "./web-calls.js";
 import { moveRequestUsage, usageRead, type Clamp, type RequestCostEvent, type RequestPrice, type RequestUsageState, type Tokens, type UsageRead } from "./request-usage.js";
 
@@ -19,7 +20,11 @@ export type TimelineKind =
   | "tool_approval_requested";
 
 /** What a `phase` row says it is (`TimelineEvent.phase`). */
-export const PHASES = ["runner_claimed", "model_note"] as const;
+/** The ones a host's own step says itself, kept beside its words (HOST_PHASE's `tells`). */
+const HOST_STEPS = ["computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held"] as const;
+export type HostStep = (typeof HOST_STEPS)[number];
+const isHostStep = (tells: unknown): tells is HostStep => (HOST_STEPS as readonly unknown[]).includes(tells);
+export const PHASES = ["runner_claimed", "model_note", ...HOST_STEPS, "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", ...SERVER_REASONS, "approval_declined"] as const;
 
 /** The public `TimelineEvent` (its 13 base fields) plus the open additions, all optional. */
 export type TimelineEvent = {
@@ -62,11 +67,22 @@ export type TimelineEvent = {
    *  server and its id ending NOTE_SUFFIX: the request was not sent and the run paused for a raise; a pause, never a
    *  failure, whether the run waits on its cap now or was raised since. */
   paused?: true;
+  /** On the `error` row of the turn a CLI harness's run failed in, the class of its failure, as the run's own error says it. */
+  reason?: FailureCause;
   /** `true` on a `phase` row that is a turn's error: what a harness reported as one, on a run or sub-agent that went on. */
   turn_error?: true;
   /** On a `phase` row, what it tells, for the ones a client needs to know without reading the summary: `runner_claimed`,
    *  a runner took the run up, never which runner; `model_note`, the server told the run's model where its computer
-   *  reaches or where the run's files are, which asks nothing of a person. */
+   *  reaches or where the run's files are, which asks nothing of a person; `computer_starting`, the run's computer is
+   *  being made or connected to; `computer_ready`, it is there, and nothing was lost with one before it; `computer_kept`,
+   *  it is there, the one kept while the run waited; `computer_replaced`, it is there in place of an earlier one, whose
+   *  contents are not on it (`computer_replaced_folder_kept`: the run's folder is); `computer_held`, the run pauses and
+   *  its computer is kept for it. The server's notes (`origin` `server`): `computer_replaced_note`, the model was told of
+   *  the replacement its computer's own row says; `cap_near` and `free_limit_near`, it was told to finish near the run's
+   *  spend cap or its free-request limit; `browsers_released`, browsers a create left running were let go, and
+   *  `browsers_unreleased`, not all of them: one could not be, or its create still runs;
+   *  `folder_sync_failed`, the last copy of the run's files did not land. The server's messages: why it wrote one
+   *  (origin.ts ServerReason, and `approval_declined`). */
   phase?: (typeof PHASES)[number];
   /** `true` on the `tool_result` row of a call refused before it ran (its host's mark, CALL_REFUSED: a gate's deny, a
    *  person's, a call held for an approval the run ended or stopped without): it never ran, so it never failed, though
@@ -75,7 +91,10 @@ export type TimelineEvent = {
   refused?: true;
   /** `true` on the `tool_result` row of a call that was cut off before it ended: by a stop or a cancel of the run, or
    *  because the process running it ended. It may have done none or part of its work, and it did not fail by itself, though
-   *  `tool_status` stays `failed` (null on one the run's end closed). Never on a call that ended with an error of its own. */
+   *  `tool_status` stays `failed` (null on one the run's end closed). Never on a call that ended with an error of its own.
+   *  Also `true` on a `final_answer` row whose turn ended `interrupted` (stopped while the model was writing, read from
+   *  `agentrun.turn.end` or `adapter.turn_end`, never from text appearance), never on a completed turn, a host refusal
+   *  (`stop`), or a turn cut at the model's output limit (`result.cut`). */
   interrupted?: true;
   /** On the usage row, the run's cost. On a paid tool's charge row (a `phase` naming the tool), that charge alone. On a
    *  browser call's `tool_use` row, every browser charge booked under that call (BROWSER_CHARGE): its session's time
@@ -284,8 +303,8 @@ export const TOOL_STARTED = "agentrun.tool_started";
  *  first call's end). It shows as that answer's, and is no request: no count, no cost, no tokens. */
 export const REQUEST_CONTINUED = "agentrun.request_continued";
 /** A host's own step, in its words (`summary`), such as a box waiting for its image: one `phase` row with that summary,
- *  cut at CAPS.summary, at `at` (ms) when the host gave the time it happened, else at the time of the log before it. No
- *  request, no cost; one without a summary shows nothing. */
+ *  cut at CAPS.summary, at `at` (ms) when the host gave the time it happened, else at the time of the log before it. Its
+ *  `tells` (HostStep), when it has one, is the row's `phase`. No request, no cost; one without a summary shows nothing. */
 export const HOST_PHASE = "agentrun.phase";
 /** The tool a stretch of the run's computer time is booked under (cap.ts COMPUTE_TOOL), one charge for each priced
  *  resource: in the run's cost, and no tool call of the run's. */
@@ -335,6 +354,11 @@ export const RUN_RESUMED = "agentrun.run_resumed";
  *  `{ key, status, ... }`. No row. The turn is over, so the next message is the person's next one, never a steer, even
  *  when the turn's last entry was a tool's result (a stop that came after it, before the next model request). */
 export const TURN_END = "adapter.turn_end";
+/** The end of a turn on a loop-recorded harness (codex, claude-agent, ACP harnesses, opencode, and module harnesses;
+ *  runner/journal-kinds.ts KINDS.turnEnd): `{ status, stop, cut?, ... }`. No row of its own; marks the open turn's
+ *  partial `final_answer` row `interrupted: true` when `status === "interrupted"` with no host refusal (`stop`) and no
+ *  output-limit cut (`cut: "length"`). */
+export const LOOP_TURN_END = "agentrun.turn.end";
 
 /** Requests a run's booking holds beside its entries (a pi run's side requests, which no answer of pi's carries: a learned
  *  workflow's nodes, a request on another model): how many, and their cost's parts as the kernel's CostParts counts them
@@ -955,6 +979,20 @@ const waitedFirst = (tool: string, result: ToolResultView | undefined, said: str
   return `Waited for you ${long}, then ${said.charAt(0).toLowerCase()}${said.slice(1)}`;
 };
 
+/** What a server's note is, by its entry's kind and the marks its writer left (runner/adapter-loop.ts). Where the computer
+ *  reaches, where its files are, and a cap told before anything has a price are words for the model alone. A replaced
+ *  computer's note has no mark. */
+function notePhase(kind: string, data: Obj | undefined): (typeof PHASES)[number] | undefined {
+  if (kind === FOLDER_SYNC_FAILED) return "folder_sync_failed";
+  if (kind === BROWSERS_UNHELD) {
+    const some = (left: unknown) => Array.isArray(left) && left.length > 0;
+    return some(data?.failed) || some(data?.creating) ? "browsers_unreleased" : "browsers_released";
+  }
+  if (kind === COMPUTER_NOTE) return data?.reach === true || data?.files === true ? "model_note" : "computer_replaced_note";
+  if (data?.nonePriced === true) return "model_note";
+  return data?.capUsd !== undefined ? "cap_near" : data?.freeLimit !== undefined ? "free_limit_near" : undefined;
+}
+
 /** One place turns entries into rows, whether they come from a released store or from live events. */
 function createProjector(options: TimelineOptions) {
   const redactedWhy = redactOf(options);
@@ -1004,6 +1042,10 @@ function createProjector(options: TimelineOptions) {
   // its own, which its host never sees as a call); a person's message settles it. A later answer of the same turn, an
   // empty one too, takes its place, so the earlier one is a text_block then.
   const provisional = new Map<number, TimelineEvent>();
+  // Per conversation, the open turn's latest final_answer row and whether the model's output limit cut it: cleared when
+  // the turn continues, ends (LOOP_TURN_END / TURN_END), or the next user/origin input starts, so only a partial answer
+  // kept on an interrupted turn is marked `interrupted: true`.
+  const turnAnswer = new Map<number, { row: TimelineEvent; cut: boolean }>();
   /** Which user entries the server wrote (origin.ts): each shows as the server's, never as the person's. */
   const origins = originMatcher();
 
@@ -1105,11 +1147,11 @@ function createProjector(options: TimelineOptions) {
     script.use.tool_input_preview = cut(called.map((tool) => `tools.${tool}`).join(", "), caps.preview);
     return script.use;
   };
-  /** The `tool_use` row of a call: its summary and preview from `args`, as its rows show them (argsOf), and a `calls`
+  /** The `tool_use` row of a call, its result not in yet: its summary (as a call at work reads) and preview from `args`, as its rows show them (argsOf), and a `calls`
    *  read's `tool_input` from `raw`, the arguments as the call came; `fields` is what differs between a stored call and
    *  a nested one. */
   const useRow = (conv: number, rowId: string, callId: string, name: string, args: Obj, raw: Obj, fields: Partial<TimelineEvent>) =>
-    make("tool_use", conv, rowId, { summary: label(name, args), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...inputOf(args, raw), ...fields });
+    make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), shown(args), options.labels), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...inputOf(args, raw), ...fields });
   /** A call's input preview from `args`, as its rows show them (argsOf): "[redacted]" for arguments argsOf withholds whole;
    *  else the value of the first key a preview reads (inputPreview); else, for a catalog tool's call (an MCP server's,
    *  monid's), whose arguments are its own, the arguments as compact JSON, `{}` for none, read as a `calls` read's
@@ -1245,10 +1287,8 @@ function createProjector(options: TimelineOptions) {
       const data = obj(entry.data);
       const told = str(data?.words);
       const words = told && entry.kind === CAP_WRAPUP && data?.capUsd !== undefined && options.costWords === false ? CAP_WRAPUP_UNPRICED : told;
-      // Where the computer reaches and where its files are (the marks runner/adapter-loop.ts writes): words for the model
-      // alone. A replaced computer's note has neither mark: what was on the old one is gone, which a person should see.
-      const forModel = entry.kind === COMPUTER_NOTE && (data?.reach === true || data?.files === true);
-      if (words) add(make("phase", conv, `${base}${NOTE_SUFFIX}`, { summary: `AgentRun: ${words}`, text: words, origin: "server", ...(forModel ? { phase: "model_note" as const } : {}) }));
+      const phase = notePhase(entry.kind, data);
+      if (words) add(make("phase", conv, `${base}${NOTE_SUFFIX}`, { summary: `AgentRun: ${words}`, text: words, origin: "server", ...(phase ? { phase } : {}) }));
       return out;
     }
     const metered = meter.push(entry);
@@ -1303,7 +1343,8 @@ function createProjector(options: TimelineOptions) {
         const priced = Number.isFinite(obj(obj(message.usage)?.cost)?.total);
         // The note is ours, so it stays whole: only the provider's words give way when the summary's cap (make) would cut it.
         const [head, note] = ["Model request failed: ", priced ? "" : UNPRICED_FAILURE];
-        add(make("error", conv, base, { summary: `${head}${cut(firstLine(why), Math.max(0, caps.summary - head.length - note.length))}${note}`, text: why }));
+        add(make("error", conv, base, { summary: `${head}${cut(firstLine(why), Math.max(0, caps.summary - head.length - note.length))}${note}`, text: why,
+          ...(isFailureCause(message.agentrunFailureCause) ? { reason: message.agentrunFailureCause } : {}) }));
       } else if (message.stopReason !== "aborted") {
         const blocks = blocksOf(message);
         const settled = provisional.get(conv);
@@ -1311,6 +1352,7 @@ function createProjector(options: TimelineOptions) {
           settled.kind = "text_block";
           touch(settled);
           provisional.delete(conv);
+          turnAnswer.delete(conv);
         }
         const first = (type: string) => blocks.findIndex((block) => block.type === type);
         const thinking = scrubUrls(redactText(textOf(message, "thinking", "thinking")));
@@ -1332,6 +1374,7 @@ function createProjector(options: TimelineOptions) {
               touch(earlier);
             }
             provisional.set(conv, row);
+            turnAnswer.set(conv, { row, cut: message.stopReason === "length" });
           }
         }
         // A reply that stopped at the output its request's cap limited it to says so, with the numbers.
@@ -1438,7 +1481,8 @@ function createProjector(options: TimelineOptions) {
       const sandbox = sandboxEvent(obj(entry.data)?.sandbox);
       // Only the row naming a claim's runner keeps a `runner` beside its words (runner/adapter-loop.ts claimedByEntry).
       const claimed = typeof obj(entry.data)?.runner === "string";
-      if (summary) add(make("phase", conv, base, { summary: firstLine(redactText(summary)), ...(obj(entry.data)?.turnError === true ? { turn_error: true as const } : {}), ...(claimed ? { phase: "runner_claimed" as const } : {}), ...(sandbox ? { sandbox } : {}) }));
+      const tells = obj(entry.data)?.tells;
+      if (summary) add(make("phase", conv, base, { summary: firstLine(redactText(summary)), ...(obj(entry.data)?.turnError === true ? { turn_error: true as const } : {}), ...(claimed ? { phase: "runner_claimed" as const } : isHostStep(tells) ? { phase: tells } : {}), ...(sandbox ? { sandbox } : {}) }));
     } else if (entry.kind === USER_SHELL) {
       // A person's command and its output, as the model's record has them: redacted by the host once more before any cut,
       // as a person's message is. Its rows are a call's pair, the person's, so a client shows it as a command that ran.
@@ -1511,9 +1555,9 @@ function createProjector(options: TimelineOptions) {
       if (origin.kind === "trigger") add(make("phase", conv, base, { summary: `${TRIGGER_LABELS[origin.source]} ${origin.trigger_id}: ${firstLine(text)}`, text, origin: "trigger", trigger: { id: origin.trigger_id, source: origin.source, owner: origin.owner } }));
       else if (origin.reason === "approval_declined") {
         const said = redactText(origin.said.trim());
-        add(make("phase", conv, `${base}${BESIDE_SUFFIX}`, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server" }));
+        add(make("phase", conv, `${base}${BESIDE_SUFFIX}`, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server", phase: origin.reason }));
         add(make("user_message", conv, base, { summary: `You: ${firstLine(said)}`, text: shownMessage(said, caps.text) }));
-      } else add(make("phase", conv, base, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server" }));
+      } else add(make("phase", conv, base, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server", phase: origin.reason }));
       // A CLI may have recovered several times internally. Once its last
       // fragment moves into a continuation, earlier texts are provisional.
       const earlier = provisional.get(conv);
@@ -1522,6 +1566,7 @@ function createProjector(options: TimelineOptions) {
         touch(earlier);
       }
       provisional.delete(conv);
+      turnAnswer.delete(conv);
     } else if (message?.role === "user" && (entry.kind === "pi.user" || !entry.kind.startsWith("pi."))) {
       const author = str(obj(entry.data)?.author);
       const steer = previous.get(conv) === "pi.tool-result" && !ended.get(conv) && !cutTurns.has(conv);
@@ -1530,12 +1575,23 @@ function createProjector(options: TimelineOptions) {
       const text = redactText(textOf(message));
       add(make("user_message", conv, base, { summary: `${author ?? "You"}${steer ? " (steer)" : ""}: ${firstLine(text)}`, text: shownMessage(text, caps.text) }));
       provisional.delete(conv);
+      turnAnswer.delete(conv);
     }
     if (entry.spawns === undefined && ["pi.user", "pi.assistant", "pi.tool-result"].includes(entry.kind)) previous.set(conv, entry.kind);
     // A model request an abort cut after the round: its end mark is written only for an aborted request (not a withdrawn
     // one, nor a compaction's). The turn it would have gone on with is over.
     else if (entry.kind === REQUEST_ENDED && !unsent(entry) && !isCompaction(entry)) cutTurns.add(conv);
-    else if (entry.kind === TURN_END) ended.set(conv, true);
+    else if (entry.kind === LOOP_TURN_END || entry.kind === TURN_END) {
+      const data = obj(entry.data);
+      const answer = turnAnswer.get(conv);
+      if (answer && !answer.cut && data?.status === "interrupted" && !data.stop && data.cut !== "length") {
+        answer.row.interrupted = true;
+        touch(answer.row);
+        provisional.delete(conv);
+      }
+      turnAnswer.delete(conv);
+      if (entry.kind === TURN_END) ended.set(conv, true);
+    }
     return out;
   }
 
@@ -1570,15 +1626,18 @@ function createProjector(options: TimelineOptions) {
   /** A call with no result that will never get one. Its row takes the call's place, right after it, whenever the
    *  interruption is found: at this turn's end, or at a later process's (a call a stop or a crash cut off, which the next
    *  process resumes past) or a settled read. What came after the call, such as that process's answer, stays after it. */
-  function interrupt(call: OpenCall, id: string): TimelineEvent {
+  function interrupt(call: OpenCall, id: string): TimelineEvent[] {
     call.done = true;
+    // Nothing is at work any more: the call's row says what it was, as one with a result does.
+    const named = label(call.name, call.args);
+    call.use.summary = clean(named, caps.summary);
     const row = make("tool_result", call.conv, `${call.conv}:interrupted:${id}`, {
-      summary: `${label(call.name, call.args)} interrupted`, tool_name: call.name, tool_use_id: id, tool_status: "failed", interrupted: true, round: call.round,
+      summary: `${named} interrupted`, tool_name: call.name, tool_use_id: id, tool_status: "failed", interrupted: true, round: call.round,
       parent_tool_use_id: call.use.parent_tool_use_id, seq: call.use.seq,
     });
     const at = rows.indexOf(call.use);
     rows.splice(at < 0 ? rows.length : at + 1, 0, row);
-    return row;
+    return [call.use, row];
   }
 
   function open(conv?: number): Array<[string, OpenCall]> {
@@ -1679,34 +1738,76 @@ export async function timelineOfYielding(entries: readonly EntryLike[], options:
 export const sameRound = (a: Pick<TimelineEvent, "round" | "conversation_id">, b: Pick<TimelineEvent, "round" | "conversation_id">): boolean =>
   a.round !== undefined && a.round === b.round && a.conversation_id === b.conversation_id;
 
-/** Where the round of `result` (a call's result row) ends in `rows`: its last row, once each of its calls has a result;
- *  undefined while one has none. A row the timeline adds to a call's result (its sub-agent's start and end, a sign-in it
- *  waits for: the result's id with a suffix, or the call's own) is that call's, never something that came after it. */
-export function roundEnd(rows: readonly TimelineEvent[], result: TimelineEvent): number | undefined {
-  const calls = rows.filter((row) => row === result || ((row.kind === "tool_use" || row.kind === "tool_result") && sameRound(row, result)));
-  const results = calls.filter((row) => row.kind === "tool_result");
-  const answered = new Set(results.map((row) => row.tool_use_id));
-  if (calls.some((row) => row.kind === "tool_use" && row.tool_use_id && !answered.has(row.tool_use_id))) return undefined;
-  const added = (row: TimelineEvent) => row.kind !== "tool_use" && row.conversation_id === result.conversation_id
-    && ((row.tool_use_id !== null && answered.has(row.tool_use_id)) || results.some((one) => row.id.startsWith(`${one.id}:`)));
-  return rows.findLastIndex((row) => calls.includes(row) || added(row));
+/** The round of `result` (a turn-ending call's result row) in `rows`: `end`, its last row, once each of its calls has a
+ *  result, undefined while one has none (`open`, those); `script`, whether the call `result` was made in (a program's
+ *  script) has none yet.
+ *  A question asked from a script: the program may ask its model again while that script's calls still run (the script given
+ *  back unfinished), so what it calls before the last of them ends is of the round too. The script itself holds nothing up.
+ *  A person's message ends the round: it is the answer. A row the timeline adds to a call's result (its sub-agent's start
+ *  and end, a sign-in it waits for: the result's id with a suffix, or the call's own) is that call's, never something that
+ *  came after. */
+function roundOf(rows: readonly TimelineEvent[], result: TimelineEvent): { end: number | undefined; open: readonly string[]; script: boolean } {
+  const ours = (row: TimelineEvent) => row.conversation_id === result.conversation_id;
+  const asked = rows.indexOf(result);
+  const from = rows.findLastIndex((row, at) => at < asked && ours(row) && isMessageRow(row));
+  const said = rows.findIndex((row, at) => at > asked && ours(row) && row.kind === "user_message" && isMessageRow(row));
+  const uses = rows.flatMap((row, at) => (row.kind === "tool_use" && row.tool_use_id && ours(row) && (at > from || sameRound(row, result)) ? [{ row, at, id: row.tool_use_id }] : []));
+  const results = new Map(rows.flatMap((row, at) => (row.kind === "tool_result" && row.tool_use_id && ours(row) ? [[row.tool_use_id, at] as const] : [])));
+  const scripts = new Set<string>();
+  for (let parent = result.parent_tool_use_id; parent && !scripts.has(parent); parent = uses.find((use) => use.id === parent)?.row.parent_tool_use_id) scripts.add(parent);
+  // On a record that names its requests, a script and what it calls are one round; on an older one, never.
+  const scripted = uses.some((use) => scripts.has(use.id) && sameRound(use.row, result));
+  const calls = new Set<string>(result.tool_use_id ? [result.tool_use_id] : []);
+  const script = uses.some((use) => scripts.has(use.id) && !results.has(use.id));
+  // The calls beside the question and, in turn, those begun before the last of these ended.
+  let last = script ? rows.length : asked;
+  const open: string[] = [];
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const { row, at, id } of uses) {
+      const done = results.get(id);
+      if (calls.has(id) || !(sameRound(row, result) || (scripted && at < last && (done === undefined || done > asked)))) continue;
+      calls.add(id);
+      grew = true;
+      if (done === undefined) {
+        if (!scripts.has(id)) open.push(id);
+      } else last = Math.max(last, done);
+    }
+  }
+  if (open.length > 0 && said < 0) return { end: undefined, open, script };
+  const ends = rows.filter((row) => row === result || (row.kind === "tool_result" && row.tool_use_id !== null && ours(row) && calls.has(row.tool_use_id)));
+  const added = (row: TimelineEvent) => row.kind !== "tool_use" && ours(row) && ((row.tool_use_id !== null && calls.has(row.tool_use_id)) || ends.some((one) => row.id.startsWith(`${one.id}:`)));
+  const end = rows.findLastIndex((row) => ends.includes(row) || added(row));
+  return { end: said < 0 ? end : Math.min(end, said - 1), open, script };
 }
 
-/** The id of the call a run's turn ended waiting on a person by, or undefined: the last successful call of a tool that
- *  ends its turn (registerTurnEnding — ask_person is serve's), once every call of its round has its result, with nothing
- *  the model or a person said or did after that round (roundEnd). This is the one rule the view reads a
+/** Where the round of `result` ends in `rows` (roundOf): undefined while one of its calls has no result. */
+export const roundEnd = (rows: readonly TimelineEvent[], result: TimelineEvent): number | undefined => roundOf(rows, result).end;
+
+/** The question a turn stands at: the last successful call of a tool that ends its turn (registerTurnEnding, ask_person is
+ *  serve's), with nothing the model or a person said or did after its round (roundOf); `open`, what of that round has no
+ *  result yet: other calls of it (`calls`), or only the script the question was asked from. */
+export function questionAsked(entries: readonly EntryLike[]): { callId: string; open?: "call" | "script"; calls?: readonly string[] } | undefined {
+  // Not settled: a call of the round with no result yet is one the turn still waits for.
+  const rows = timelineOf(entries, { settled: false });
+  const asked = rows.findLast((row) => row.kind === "tool_result" && row.tool_name !== null && row.tool_status === "success" && endsTurn(row.tool_name));
+  if (!asked?.tool_use_id) return undefined;
+  const { end, open, script } = roundOf(rows, asked);
+  if (end === undefined) return { callId: asked.tool_use_id, open: "call", calls: open };
+  // A person's own command (isPersonShellRow) is no step of the turn's: one run after the turn ended on a person's
+  // question leaves it ended there, its question still the person's to answer.
+  if (rows.slice(end + 1).some((row) => row.kind !== "usage" && row.kind !== "phase" && !isPersonShellRow(row))) return undefined;
+  return { callId: asked.tool_use_id, ...(script ? { open: "script" as const } : {}) };
+}
+
+/** The id of the call a run's turn ended waiting on a person by, or undefined: the question it stands at (questionAsked),
+ *  once every call of its round has its result. This is the one rule the view reads a
  *  run `input_required` on a question by (the waiting rows withAsks adds sit right after that round), so the
  *  runner's loop parks on exactly the turn ends the view would call waiting, and the two can never disagree; the id is the
  *  call the park entry names. Truthy when it waits, undefined when it does not. */
 export function endedOnTurnEndingTool(entries: readonly EntryLike[]): string | undefined {
-  // Not settled: a call of the round with no result yet is one the turn still waits for.
-  const rows = timelineOf(entries, { settled: false });
-  // A person's own command (isPersonShellRow) is no step of the turn's: one run after the turn ended on a person's
-  // question leaves it ended there, its question still the person's to answer.
-  const asked = rows.findLast((row) => row.kind === "tool_result" && row.tool_name !== null && row.tool_status === "success" && endsTurn(row.tool_name));
-  const end = asked && roundEnd(rows, asked);
-  if (end === undefined || rows.slice(end + 1).some((row) => row.kind !== "usage" && row.kind !== "phase" && !isPersonShellRow(row))) return undefined;
-  return asked?.tool_use_id ?? undefined;
+  const question = questionAsked(entries);
+  return question?.open === "call" ? undefined : question?.callId;
 }
 
 /** A workflow's decision receipt as its run's store keeps it (workflow/decisions.ts's DecisionRow): the fields
@@ -1938,7 +2039,7 @@ export function timelineReducer(options: TimelineOptions = {}) {
           else if (obj(event.result)) for (const row of projector.nestedEnd(conv(), id, str(event.parentToolCallId), obj(event.result)!)) put(row);
           else {
             const call = projector.call(conv(), id);
-            if (call && !call.done) put(projector.interrupt(call, id));
+            if (call && !call.done) for (const row of projector.interrupt(call, id)) put(row);
           }
           break;
         }
@@ -1946,7 +2047,7 @@ export function timelineReducer(options: TimelineOptions = {}) {
           live("phase", `${conv()}:run:start`, "Run started");
           break;
         case "run_end":
-          for (const [id, call] of projector.open(conv())) put(projector.interrupt(call, id));
+          for (const [id, call] of projector.open(conv())) for (const row of projector.interrupt(call, id)) put(row);
           wait("poll", undefined);
           wait("retry", undefined);
           live("phase", `${conv()}:run:end`, "Run finished");

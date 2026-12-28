@@ -125,6 +125,8 @@ export function piExecutor(tool: ToolRegistration, env: ExecutionEnv, context: C
     const notes: PiAnswer["diagnostics"] & object[] = [];
     const api = {
       env, callId: randomUUID(),
+      // As host-tools.ts gives it: no long output is read back from its file.
+      caller: "model" as const,
       commit: () => { throw new Error("a host tool commits nothing to a run's pi store"); },
       output: (chunk: string | Uint8Array) => {
         out.push(chunk);

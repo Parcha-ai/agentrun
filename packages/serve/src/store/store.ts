@@ -38,9 +38,19 @@ export function endedReason(state: FinalRunState): string {
   return `the run ${how} before this command was taken`;
 }
 
+/** Whether a person's stop is a run's newest word, of its commands oldest first: a stop refused by the stop, with no
+ *  message after it that still stands. The one test of it, the read's (store-view.ts) and the store's. */
+export function stopHolds(commands: readonly { readonly kind: string; readonly refused?: string | null }[]): boolean {
+  return commands.findLast((command) => command.kind === "stop" || (command.kind === "steer" && !command.refused))?.refused === endedReason("stopped");
+}
+
 /** Why a person's message is withdrawn by a stop given before its turn began (run-patch.ts refuseLeftovers): it did not run,
  *  and the person may send it again. */
 export const WITHDRAWN_BY_STOP = "the run was stopped before this message was taken, so it did not run: send it again";
+
+/** How the server's message for a run's own wake opens: the first sentence of run-wakes.ts WAKE_WORDS, which a run's process
+ *  can't import here. */
+export const WAKE_OPENS = "You are awake again because of a wake you set yourself. ";
 
 /** Why a person's message is refused by a stop that came as the message was being sent (its intent mark is on the root, its
  *  row still untaken): the tool may already have it, so it is never run a second time. */
@@ -515,14 +525,25 @@ export interface RunLaunchInput {
 export const CENSUS_UNSCANNED = JSON.stringify("unscanned");
 
 /** A run's launch as the store holds it: the body the runner reads at its claim, and its sealed bytes, which the store never
- *  opens. `census`: null until an end erased its sealed bytes (none handed, none erased yet, or a run ended before the census
- *  was kept); then the JSON text the last end that erased them wrote (RunPatch.census, run-census.ts), or CENSUS_UNSCANNED when that end had none made under them. */
+ *  opens. It names no census: the reads that take one say so (RunLaunchCensusRow, RunLaunchCensusDigestRow). */
 export interface RunLaunchRow {
   readonly runId: string;
   readonly body: unknown;
   readonly sealed: Uint8Array | null;
-  readonly census: string | null;
   readonly createdAt: number;
+}
+
+/** A launch row with its census's text (Runs.launchWithCensus), up to 512 KiB. `census`: null until an end erased its sealed bytes (none handed, none erased yet, or a run ended before the census
+ *  was kept); then the JSON text the last end that erased them wrote (RunPatch.census, run-census.ts), or CENSUS_UNSCANNED when that end had none made under them. */
+export interface RunLaunchCensusRow extends RunLaunchRow {
+  readonly census: string | null;
+}
+
+/** A launch row with its census's digest in place of the text (Runs.launchWithCensusDigest). `censusDigest`: null when the
+ *  launch has no census (RunLaunchCensusRow.census null), else the hex SHA-256 of its text (run-census.ts censusDigest),
+ *  CENSUS_UNSCANNED's among them. */
+export interface RunLaunchCensusDigestRow extends RunLaunchRow {
+  readonly censusDigest: string | null;
 }
 
 /** A message's new launch secrets (runs.command, runs.reopen): `launchSealed` replaces the run's launch `sealed` in the
@@ -657,6 +678,9 @@ export interface Learning {
   /** The id of the agent's newest save of any kind (a purge's host save included), undefined before its first: in one
    *  read, none of its items, so a read keyed on the newest save (learning-routes.ts statusesOf) is checked cheaply. */
   newestSave(agentId: string): Promise<string | undefined>;
+  /** The first of the saves `readAt` (version ids) a run's purge came after, undefined when none: what `save` answers
+   *  `purged` for a write read at them, asked with nothing written. A save the learning does not hold is none. */
+  purgedSince(agentId: string, readAt: readonly string[]): Promise<string | undefined>;
   /** The agent's learning as save `id` (a version id) left it, read now: a purged run's rows are gone from every
    *  version. Undefined when the agent's learning holds no such save (a reset removed it, or it never was). */
   itemsAt(agentId: string, id: string): Promise<LearningAt | undefined>;
@@ -1086,6 +1110,12 @@ export interface MessageFiring {
   readonly triggerId: string;
   readonly key: string;
   readonly conversation?: string;
+  /** The message opens only a run that completed (state 'ended'), never one a person stopped: that is RunFinal, nothing
+   *  written (Runs.reopen). */
+  readonly completedOnly?: true;
+  /** The message tells of these firings too (a run's other wakes, run-wakes.ts), of this trigger or another: each still
+   *  due is skipped in the same write, in `reason`'s words, so no second message tells of it (Runs.reopen). */
+  readonly told?: readonly { readonly triggerId: string; readonly key: string; readonly reason: string }[];
   /** The server clock at the host's delivery check. Without prior admission, use the store's clock. */
   readonly admittedAt?: number;
 }
@@ -1164,12 +1194,13 @@ export type FiringChange =
   | { readonly status?: undefined; readonly retryAt?: number | null; readonly waitsOn?: string | null; readonly reason?: string | null; readonly attempts?: number; readonly error?: { code: string; message: string } }
   | { readonly status?: undefined; readonly notified: true }
   | ({ readonly status: "sent"; readonly reason?: string | null } & (
-    | { readonly runId: string; readonly startBy?: number; readonly startByWas?: undefined; readonly holdsAt?: undefined }
+    | { readonly runId: string; readonly startBy?: number; /** Its payload stays too, for a wake its host may never deliver. */ readonly keepsPayload?: true; readonly startByWas?: undefined; readonly holdsAt?: undefined }
     | { readonly runId?: undefined; readonly startBy: number; readonly startByWas?: undefined; readonly holdsAt?: undefined }
     | { readonly runId?: undefined; readonly startBy: number; readonly startByWas: number; readonly holdsAt?: number }
   ))
   | { readonly status: "started"; readonly runId: string; readonly from?: "due" | "awaiting_host_start" | "skipped" }
-  | { readonly status: "skipped"; readonly reason: string; readonly receipt?: Extract<HostFiringReceipt, { kind: "awaiting_host_delivery" }> }
+  | { readonly status: "skipped"; readonly reason: string; readonly receipt?: Extract<HostFiringReceipt, { kind: "awaiting_host_delivery" }>; readonly error?: undefined }
+  | { readonly status: "skipped"; readonly reason: string; readonly receipt: Extract<HostFiringReceipt, { kind: "awaiting_host_start" }>; readonly error: { code: string; message: string } }
   | { readonly status: "failed"; readonly error: { code: string; message: string }; readonly runId?: string; readonly reason?: string; readonly receipt?: HostFiringReceipt };
 /** What a settle does to the firing's trigger besides: `reset` its failure streak (a run started, a message sent), or
  *  count a `failure` toward it, turning it off at `pauseAt` in a row (auto-pause, the firing marked paused). */
@@ -1320,8 +1351,12 @@ export interface Templates {
 export interface Triggers {
   get(id: string): Promise<TriggerRow | undefined>;
   list(agentId: string): Promise<TriggerRow[]>;
-  /** Every trigger, oldest first. */
-  all(): Promise<TriggerRow[]>;
+  /** Every trigger, oldest first; with `about`, those whose target may hold that text: a run's id, or a word of the
+   *  server's own, never a person's text. An id's `_` is any one letter to LIKE, so it reads a row too many at most,
+   *  never one too few: the caller reads each one's target itself. */
+  all(about?: string): Promise<TriggerRow[]>;
+  /** The enabled triggers whose next time is at or before `until`, soonest first, at most `most`, after `after`. */
+  due(until: number, most: number, after?: Pick<TriggerRow, "id" | "nextAt">): Promise<TriggerRow[]>;
   /** The trigger and, while it is enabled, its scope rows (`scopes`), in one transaction: a scope another enabled trigger
    *  holds is refused (StoreConstraint on trigger_scopes), nothing written; one made on for an archived agent too
    *  (AgentArchived), and one made at all, off too, for an agent being deleted (AgentDeleting). `receipt`: as
@@ -1373,8 +1408,19 @@ export interface Triggers {
    *  undefined when the firing is gone (its trigger deleted), or is no longer the change's `from`. `paused`: this failure
    *  turned the trigger off. */
   settle(triggerId: string, key: string, change: FiringChange, streak?: FiringStreak): Promise<{ firing: FiringRow; paused: boolean } | undefined>;
-  /** Every due firing, and every failed one whose trigger.failed is not marked queued, oldest first. */
-  pending(): Promise<FiringRow[]>;
+  /** Every due firing, and every failed one whose trigger.failed is not marked queued, oldest first; with `triggerId`,
+   *  that trigger's. */
+  pending(triggerId?: string): Promise<FiringRow[]>;
+  /** The firings of runs' own wakes (of run `runId`, when given) a launch hook's host took and has not delivered, its window
+   *  open or past, the soonest to close first. */
+  wakesAtHost(runId?: string): Promise<FiringRow[]>;
+  /** Those whose window ended before `now`, due again under their own key, in one write: their host is asked again, and may
+   *  still deliver them. */
+  wakesBack(now: number): Promise<void>;
+  /** Firing `key` of a wake, due or at its host, ended in `reason`'s words, and fired again as `next.key` in the same write,
+   *  for the same time and with what it carried, tried from `next.retryAt` on. False, nothing written, once it was delivered
+   *  or is over. */
+  fireAgain(triggerId: string, key: string, reason: string, next: { readonly key: string; readonly retryAt: number }): Promise<boolean>;
   /** A message_run firing's message queued for run `runId` as a command row (its body's origin names the trigger), with
    *  the firing marked sent and the trigger's streak reset, in one transaction; unless the run already holds `bound.max`
    *  untaken command rows from this trigger, read in that same transaction: then the firing is skipped with
@@ -1385,11 +1431,13 @@ export interface Triggers {
    *  as command() writes a message's. */
   message(firing: MessageFiring, runId: string, command: { kind: string; body: unknown }, bound: { max: number; reason: string }, launchSealed?: LaunchSealed): Promise<{ sent: true; commandId: number } | { skipped: string } | undefined>;
   /** Every due firing that waits (waits_on), oldest first, each with whether it may be driven again at `now` (the
-   *  triggers' clock), `free`: never while an earlier event of its conversation is due (ahead); one waiting behind such an
+   *  triggers' clock), `free`: one that waits for a run's turn to be over (waits_on `turn:<run>`, a wake's) once that run is
+   *  final or gone; any other never while an earlier event of its conversation is due (ahead); one waiting behind such an
    *  event (waits_on names a firing that holds no room) once none is; any other, waiting for its trigger's room, once
    *  fewer of what holds that room (roomTaken) than its max_active_runs, or no max_active_runs (cleared while the firing
-   *  waited: the engine's own check decides). One read for all of them. */
-  waiting(now: number): Promise<(FiringRow & { readonly free: boolean })[]>;
+   *  waited: the engine's own check decides). `parked`: it waits for the turn of a run that no runner works on now, one
+   *  that waits for a person. One read for all of them. */
+  waiting(now: number): Promise<(FiringRow & { readonly free: boolean; readonly parked: boolean })[]>;
   /** The newest due firing of the trigger recorded before firing `key` that is an event of the same conversation (its
    *  attrs' `conversation`): an earlier event not answered yet, which `key`'s is handed after (triggers.ts drive). One
    *  read; undefined when there is none, or `key` names no conversation. */
@@ -1493,8 +1541,15 @@ export interface Runs {
    *  runner reads it at each claim. */
   fetchScope(id: string): Promise<RunFetchScope | null | undefined>;
   /** The run's launch row (the runner reads it at its claim; the server for views). StoreLaunchMissing when the run has
-   *  none (it was not started with one), never a default. */
+   *  none (it was not started with one), never a default. Its census is not read: a reader that needs its text, or whether
+   *  there is one, asks launchWithCensus or launchWithCensusDigest. */
   launch(runId: string): Promise<RunLaunchRow>;
+  /** Runs.launch with the text of the launch's census, up to 512 KiB, in the same read: for a reader that cuts or counts by
+   *  it (run-census.ts, the cut read of a file), never one that only reads the launch. */
+  launchWithCensus(runId: string): Promise<RunLaunchCensusRow>;
+  /** Runs.launch with whether the launch has a census and which, by its digest, in the same read: the database makes the
+   *  digest, so the text never leaves it. */
+  launchWithCensusDigest(runId: string): Promise<RunLaunchCensusDigestRow>;
   /** EXPERIMENTAL: the id of agent `agentId`'s newest pane that has not ended and has no stop or cancel asked of it
    *  (create's `pane`: the one a start that names no pane joins), else undefined. Read under no lock: the pane may end, or
    *  be asked to, before its reader acts on it, and create's own check (PaneLive, PaneStopping, PaneLimit) decides a start
@@ -1512,8 +1567,8 @@ export interface Runs {
   /** Writes `census` as run `runId`'s launch census in the place of a marker an end wrote (run-census.ts CensusMarker),
    *  in one statement: only while the launch's census is still exactly `over.json` and it holds no sealed secrets.
    *  "written"; "waiting" when nothing was written and the launch still holds `over.sealed` (the end that writes the
-   *  marker has not landed yet); "moved" otherwise (a message sealed secrets again, a later end or another count wrote
-   *  the census, the run is gone): a count made for one marker never replaces another census. */
+   *  marker has not landed yet), or that end landed as this looked, so another try writes; "moved" otherwise (a message
+   *  sealed secrets again, a later end or another count wrote the census, the run is gone): a count made for one marker never replaces another census. */
   recensus(runId: string, census: string, over: { readonly json: string; readonly sealed?: Uint8Array }): Promise<"written" | "waiting" | "moved">;
   /** The learning deadlines (ms) of those of `runIds` that are learning children (a check's replay run, an audit's shadow
    *  run): its launch's replay or audit `deadline_at` (run-launch.ts Replay.deadlineAt). One read for every id, projecting
@@ -1691,6 +1746,13 @@ export interface Runs {
    *  cancelled from then on and takes no message. Its cost and journal stay the stop's. True when this call ended it;
    *  false for any other run, nothing written. */
   cancelStopped(runId: string): Promise<boolean>;
+  /** A person's stop of a run that waits on its spent key. Its row is final, as a stopped run's is, so no stop command
+   *  reaches it: one is written here already refused by the stop, which the read takes as stopped (store-view.ts), so no
+   *  host hands it a key on its own. `body`: the command's. Whether the run waits on its key is judged here, on the run as it stands.
+   *  True when such a stop is on it, this call's or an earlier one's (nothing written again); false where the run is over
+   *  and waits on no key; undefined where it is under way again or has a message newer than `after` (its newest steer as
+   *  the caller read it), nothing written. */
+  stopKeyWait(runId: string, body: unknown, after: number): Promise<boolean | undefined>;
   /** Wakes a parked run: its wake_at set to now on the deadlines' clock, so a runner claims it at its next poll (the
    *  claimable rule's wake branch) and its loop reads what it waits on again. True when the run was parked; a run in any
    *  other state (or none) is left as it is, false. Its claim, if one holds it while it parks, is let go as before: the
@@ -2106,6 +2168,8 @@ export interface ComputerIntervalRow {
   readonly endedAt: number | null;
   /** How much of its time a claim of its run booked on the run's ledger (compute-cost.ts), in ms; 0 for none. */
   readonly bookedMs: number;
+  /** When a claim's connection to it first stood; null while none has. Absent on a row of a build that did not keep it. */
+  readonly connectedAt?: number | null;
 }
 
 /** Each computer a run made, from its create to its proven delete: how long it lived for its run, and one left running
@@ -2115,7 +2179,10 @@ export interface ComputerIntervals {
   custody?(claim: Claim, provider: string, providerId: string, from: number, to?: number, prices?: readonly OwedPrice[]): Promise<boolean | void>;
   /** The computer's row, made: a second call for the same provider and id changes nothing (a retried create answers the
    *  computer it made). */
-  opened(row: Omit<ComputerIntervalRow, "kept" | "endedAt" | "bookedMs">): Promise<void>;
+  opened(row: Omit<ComputerIntervalRow, "kept" | "endedAt" | "bookedMs" | "connectedAt">): Promise<void>;
+  /** A claim's connection to the computer stood at `at`: written only while none is, so a later one never moves it. A
+   *  computer with no row, or with one of a build that did not keep it, is left as it is. */
+  connected?(provider: string, providerId: string, at: number): Promise<void>;
   /** The computer was kept past its claim (the run's park). */
   kept(provider: string, providerId: string): Promise<void>;
   /** The provider's delete of the computer answered ok: its end, `at` (a lost one's last answer where that is what its
@@ -2281,6 +2348,17 @@ export interface MintedTokens {
   /** Keeps `words` as why the dial of the token with this SHA-256 was refused (its row's `refused`); a mint again for
    *  its machine clears it. Nothing when no row has that token. */
   refuse(tokenSha256: string, words: string): Promise<void>;
+  /** Hands `machine`'s token from the runner that let it go (`from`) to the claiming runner (`to`), and the run's kept row
+   *  (`key`) from `was` to `value`, in one transaction under `claim`'s fence: both, or neither. False, and nothing
+   *  written, when the row no longer reads `was`, or the token is not good, not for the claim's run, or no longer
+   *  `from`'s. From then on every listener that asks the token's row takes the machine for `to` alone. */
+  move(move: { readonly key: string; readonly was: unknown; readonly value: unknown; readonly machine: string; readonly from: MintedTokenHolder; readonly to: MintedTokenHolder }, claim: Claim): Promise<boolean>;
+}
+
+/** The runner whose attach listener takes a minted machine, and its process (MintedTokenRow runner, incarnation). */
+export interface MintedTokenHolder {
+  readonly runner: string;
+  readonly incarnation: string;
 }
 
 /** A runner's word that it is there (store schema `runners`, runner/presence.ts): its name, its incarnation (its process
@@ -2329,6 +2407,10 @@ export const RUNNER_ROWS_KEPT_MS = 24 * 60 * 60_000;
  *  (runner/presence.ts PRESENCE_RENEW_MS). Every reader of who is there uses it, the claim rule's kept computer pin
  *  included. */
 export const RUNNER_STALE_MS = 30_000;
+
+/** A draining runner keeps its row for its relay and kept computers. This settings key, suffixed with the
+ *  row's incarnation, tells the drain hand-back rule alone that it no longer takes new runs. */
+export const RUNNER_DRAIN_PREFIX = "runner.draining.v1.";
 
 /** How long a run its runner handed back for its drain (run_attempts.cut 'drain') waits for a runner of another build,
  *  on the store's clock from the hand-back. In a roll the runners of the build being replaced drain one at a time, and one
@@ -2724,8 +2806,9 @@ export interface Store {
    *  (run_attempts.fault), written in that same statement. `cut` "retry" with neither: its harness Session closed itself,
    *  which the next claim of the turn counts as such (Claim.selfCloses). `messagesWait`: the run waits for what no
    *  message answers (a raise of its cap, an approval its harness's turn holds): each one still untaken is marked
-   *  `wakes: false` in the same write, so it never wakes the run to park again. The next claim takes the mark off. */
-  release(claim: Claim, options?: { state?: ReleasedState; messagesWait?: true; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<void>;
+   *  `wakes: false` in the same write, so it never wakes the run to park again. The next claim takes the mark off.
+   *  `passOn`: the run waits for a runner of another daemon than this build's (new-runner-wait.ts passOnToNewRunner). */
+  release(claim: Claim, options?: { state?: ReleasedState; messagesWait?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<void>;
   /** The run's journal: pi-durable's Storage for this one run, every commit fenced by the claim (store/journal). Its commit
    *  holds the store's one connection while it runs, so it awaits nothing but its own statements, under a deadline. */
   journal(claim: Claim): Journal;
@@ -2970,9 +3053,10 @@ export class RunKeyNeeded extends Error {
 }
 
 /** The run's `after_message_id`: the id of its newest message (its newest row that names one, a steer or the deny a
- *  message declined an approval with, and was not refused), and null while the start alone has opened its turns. */
+ *  message declined an approval with), and null while the start alone has opened its turns. A refused message does not
+ *  count, save one that lowered the run's cap (`cap_fence`): that cap stays, so what was written before it is still old. */
 export function lastMessageId(commands: readonly { readonly kind: string; readonly body: unknown; readonly refused?: string | null }[]): string | null {
-  const row = commands.findLast((command) => (command.kind === "steer" || command.kind === "deny") && !command.refused && typeof (command.body as { message_id?: unknown } | null)?.message_id === "string");
+  const row = commands.findLast((command) => (command.kind === "steer" || command.kind === "deny") && (!command.refused || (command.body as { cap_fence?: unknown } | null)?.cap_fence === true) && typeof (command.body as { message_id?: unknown } | null)?.message_id === "string");
   return (row?.body as { message_id: string } | undefined)?.message_id ?? null;
 }
 

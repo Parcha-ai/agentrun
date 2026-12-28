@@ -156,6 +156,8 @@ export class ScriptChild {
   private stderr = "";
   private handler: ((line: Line) => void) | undefined;
   private endWhy: string | undefined;
+  private own: { readonly signal: NodeJS.Signals | null } | undefined;
+  private whole = false;
   private signalled = false;
   private readonly ends: ((why: string) => void)[] = [];
 
@@ -176,6 +178,7 @@ export class ScriptChild {
     this.proc.on("close", (code, signal) => {
       // Its first line and its last: a refusal is one line, and a crash's words lead a traceback that runs past what is kept.
       const lines = this.stderr.trim().split("\n").filter(Boolean);
+      if (this.endWhy === undefined) this.own = { signal };
       const said = lines.length > 1 ? `${lines[0].slice(0, 200)} … ${lines.at(-1)!.slice(0, 200)}` : lines[0]?.slice(0, 400);
       this.end(said ?? `the script's sandbox ended (${code !== null ? `exit code ${code}` : `signal ${signal}`})`);
     });
@@ -200,6 +203,21 @@ export class ScriptChild {
   /** Why the child is gone or was stopped; undefined while it runs. */
   get gone(): string | undefined {
     return this.endWhy;
+  }
+
+  /** Its script's end was read: what it does after cuts nothing. */
+  scriptEnded(): void {
+    this.whole = true;
+  }
+
+  /** Whether it ended by itself or by another's signal, before its script did: never stopped by this process. */
+  get died(): boolean {
+    return this.own !== undefined && !this.whole;
+  }
+
+  /** Whether a signal a machine's stop sends ended it. */
+  get stopSignalled(): boolean {
+    return this.own?.signal === "SIGTERM" || this.own?.signal === "SIGINT" || this.own?.signal === "SIGHUP";
   }
 
   onLine(handler: (line: Line) => void): void {
@@ -310,22 +328,27 @@ export const SCRIPT_READY_MS = 30_000;
 
 /** A jailed host for one `language` script, ready: the idle one if it is that language's and jail's and alive, else a new one. It
  *  rejects, in the jail's or the system's words, when the child ends before it is ready; with `signal`'s reason when the
- *  call is stopped first; and in words when it isn't ready in `readyMs`. Each time the child is killed. */
+ *  call is stopped first; and in words when it isn't ready in `readyMs`. Each time the child is killed. A child ended
+ *  before it was ready by a signal a machine's stop sends was handed no script: one more is started, once, in the same time. */
 export async function scriptChild(binary: string, language: Engine, cpuSeconds: number, signal: AbortSignal, readyMs = SCRIPT_READY_MS): Promise<ScriptChild> {
   // A call stopped already starts no child, and leaves the idle one for the next.
   signal.throwIfAborted();
   let child = warm?.language === language && warm.binary === binary && warm.gone === undefined ? warm : undefined;
   if (warm && warm !== child) warm.kill("an idle child of another language or jail");
   warm = undefined;
-  child ??= new ScriptChild(binary, language, readsFor(language), cpuSeconds);
-  child.keepsAlive(true);
-  try {
-    await readyOrNot(child, signal, readyMs);
-  } catch (error) {
-    child.kill(error instanceof Error ? error.message : String(error));
-    throw error;
+  const started = performance.now();
+  for (let again = false; ; again = true) {
+    child ??= new ScriptChild(binary, language, readsFor(language), cpuSeconds);
+    child.keepsAlive(true);
+    try {
+      await readyOrNot(child, signal, again ? Math.max(0, Math.ceil(readyMs - (performance.now() - started))) : readyMs);
+      return child;
+    } catch (error) {
+      child.kill(error instanceof Error ? error.message : String(error));
+      if (again || signal.aborted || !child.stopSignalled) throw error;
+      child = undefined;
+    }
   }
-  return child;
 }
 
 /** `child.ready`, or `signal`'s stop (its reason), or `ms` gone by (in words): whichever comes first. */
@@ -429,7 +452,7 @@ function serveIn(child: ScriptChild, request: CodemodeRemoteRequest, exchange: C
     const check = jsChecks();
     child.onEnd((why) => reject(new Error(why)));
     child.onLine((line) => {
-      if (line.t === "end") return resolve();
+      if (line.t === "end") return child.scriptEnded(), resolve();
       if (line.t !== "x" || !Number.isSafeInteger(line.k) || !Array.isArray(line.m)) return child.kill(PROTOCOL("a line of no kind it has"));
       const bad = check(line.m as unknown[]);
       if (bad) return child.kill(PROTOCOL(bad));

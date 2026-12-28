@@ -16,7 +16,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
-import { childSignals, endChild, endedFirst, keptTerminal, QUIET, signalled, startingSignals, textMessages } from "./codex.mjs";
+import { childSignals, endedFirst, keptTerminal, QUIET, signalled, startingSignals, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
 import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, cancelUnattached, CLOSE_MS, endOf, goOn, ID, paneUp, probe, recordPace, REFUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, WATCH_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
@@ -129,12 +129,17 @@ export function attachOf(target, path, { tries = ATTACH_TRIES, backoffMs = ATTAC
   };
 }
 
+/** Whether a close of the run's socket refused the terminal: attaching again would be refused too. A failed redial
+ *  (`error`) is not one. */
+export const refusedClose = ({ code, error }) => !error && [1008, 4401, 4403].includes(code);
+
 /** What the server closes the run's socket with, said once the TUI is gone: the close frame's code and reason, or the
  *  shim's error when its redial failed. The run's end (1000) is said apart. */
-export function closedWords({ code, reason, error }) {
+export function closedWords(closed) {
+  const { code, reason, error } = closed;
   if (error) return printable(error.message).replace(/^agentrun: /, "");
   if (code === 1009) return "a message was too large for the run's connection, so the server closed it. The run goes on.";
-  if ([1008, 4401, 4403].includes(code)) return printable(reason).slice(0, 300) || "Attaching a terminal to this run was refused.";
+  if (refusedClose(closed)) return printable(reason).slice(0, 300) || "Attaching a terminal to this run was refused.";
   return `the server closed the run's connection (${code}${reason ? `: ${printable(reason).slice(0, 300)}` : ""}).`;
 }
 
@@ -245,7 +250,8 @@ export const CLAUDE = {
     let closed;
     let left = false;
     let exited = false;
-    const close = () => endChild(tui);
+    // A SIGKILL: at any end it can handle, Claude Code prints `claude --cloud <session>`, which cannot reach the run.
+    const close = () => tui.kill("SIGKILL");
     shim.closed.then((how) => !exited && !ended && (how.left ? (left = true) : (closed = how), close()));
     // Each watching read has WATCH_MS, and any still out when the TUI exits is dropped: a server gone quiet never holds
     // the shell.
@@ -288,18 +294,26 @@ export const CLAUDE = {
       if (signal && signals.by !== "SIGHUP") terminal?.restore();
       return signalled(signals.by);
     }
-    if (signal) terminal?.restore();
+    // A row of our own: a killed TUI leaves the cursor where it was, in its input box.
+    if (signal && terminal) {
+      // The cursor kept: leaving the other screen, when none is open, returns to the last one kept.
+      io.stdout.write("\x1b7");
+      terminal.restore();
+      // Claude Code's own modes off and its title cleared, then the new row.
+      io.stdout.write("\x1b[>4m\x1b[?2031l\x1b[?1016l\x1b[?7h\x1b]0;\x07\r\n\x1b[J");
+    }
     if (capLine) io.stderr.write(`${capLine}\n`);
     const back = againCommand(say, values, runId, agent);
+    // A person who left with a message typed here gets one read too: the run may have refused it since the last one.
     // A session closed for good: a run that waits at its cap when its read says so (read for its words alone,
     // END_READ_MS), whose session the server may close as a run's end; else the run's end, by its read or that close.
     const endRead = async () => (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer;
     const runEnded = closed?.code === 1000 && closed.reason === "the run ended";
-    let read = closed && (await endRead());
+    let read = (closed || (!ended && shim.typedHere)) && (await endRead());
     for (const until = Date.now() + END_WRITTEN_MS; runEnded && !endOf(read) && !atCap(read, runId, "") && Date.now() < until; read = (await endRead()) ?? read) await sleep(250);
     const waits = atCap(read, runId, targetFlags(values));
     for (const line of shim.refusedHere(ended?.refused ?? read?.refused_messages)) io.stderr.write(`${say}: ${line}\n`);
-    if (closed && !waits) {
+    if (!waits) {
       const status = endOf(read);
       if (status || runEnded) ended = { status };
     }
@@ -308,7 +322,7 @@ export const CLAUDE = {
       return 0;
     }
     if (closed) {
-      io.stderr.write(`${say}: ${waits ? `run ${runId} ${waits}` : closedWords(closed)}\n  To attach again: ${back}\n`);
+      io.stderr.write(`${say}: ${waits ? `run ${runId} ${waits}` : closedWords(closed)}\n${!waits && refusedClose(closed) ? "" : `  To attach again: ${back}\n`}`);
       return 1;
     }
     io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId}${targetFlags(values)} --content TEXT, or the console\n  ${backgroundLine(runId, values)}\n`);

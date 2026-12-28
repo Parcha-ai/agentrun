@@ -52,6 +52,12 @@ export interface ComputerError {
 	 */
 	readonly standing?: "failed" | "stopped" | "paused" | "starting" | "other";
 	/**
+	 * How the way to a computer its vendor says runs turned a connect away. connection: nothing took the connection.
+	 * device: it was taken, and no device showed on it. locked: the device did not open. For a log line, and for a caller
+	 * that may ask for a new way (ComputerProvider.renewLine).
+	 */
+	readonly refusal?: "connection" | "device" | "locked";
+	/**
 	 * With code refused: the provider's machines dial in to this server, and it can't take their dial, so no machine was
 	 * made or billed. `relay`: the runner runs in a process of its own and relays no machine's socket; `public_url`: the
 	 * server has no public https address. The server's setup, not the vendor's failure nor the run's: its fix is the
@@ -124,6 +130,7 @@ export const failAs = (error: ComputerError, message: string, code: ComputerErro
 		...(error.left === true ? { left: true as const } : {}),
 		...(error.parking === true ? { parking: true as const } : {}),
 		...(error.standing !== undefined ? { standing: error.standing } : {}),
+		...(error.refusal !== undefined ? { refusal: error.refusal } : {}),
 	},
 });
 

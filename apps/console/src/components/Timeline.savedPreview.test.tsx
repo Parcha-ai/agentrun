@@ -97,3 +97,22 @@ describe("Timeline, a saved path in another spelling", () => {
     }
   });
 });
+
+describe("Timeline, an answer opened", () => {
+  const answer = "![chart](sandbox:/workspace/chart.png)";
+  const opened = (props: { fileUrl?: typeof url; shared?: boolean }) => {
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(Timeline, { rows: [row(1, "final_answer", "A chart", { text: answer })], live: false, files: [file("chart.png")], onOpen: () => {}, ...props })));
+    if (!host.querySelector("article")) act(() => host.querySelector<HTMLButtonElement>("li button")!.click());
+    return host.querySelector("article")!;
+  };
+  it("draws the run's image from its route, as the Report does", () => {
+    expect(opened({ fileUrl: url }).querySelector("img")?.getAttribute("src")).toBe("/v2/runs/r1/files/chart.png");
+  });
+  it("loads nothing on a shared run's page", () => {
+    const article = opened({ fileUrl: url, shared: true });
+    expect(article.querySelector("img, button")).toBeNull();
+    expect(article.textContent?.trim()).toBe("chart");
+  });
+});

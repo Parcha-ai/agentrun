@@ -7,14 +7,15 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { WebSocket } from "ws";
 import { GROK_PROGRAMS, GROK_VERSION, pinnedGrok, requirementsAllow } from "../lib/grok.mjs";
 import { NEW_RUN, NO_SHELL, startGrokLeader, TEXT_ONLY } from "../lib/grok-leader.mjs";
 import { RUN_PAUSED } from "../lib/pane.mjs";
 import { unseen } from "../lib/run-line.mjs";
 import { BIN, dialed, gone, quiet, said, saysRefused, saysRefusedAtClose, standIn, TOKEN, until, user } from "./run-tui-support.mjs";
-import { cli, scratch } from "./support.mjs";
+import { cli, longCache, scratch } from "./support.mjs";
 
 const OWN = "the person's";
 
@@ -281,9 +282,10 @@ else {
 
 /** A scratch HOME whose cache holds the stand-in Grok in the pinned one's place. Its `#!` names the script, never the link
  *  the guard starts it by, which is gone by the time a script would be read. */
-function setUp(mode) {
+function setUp(mode, cacheIn = (dir) => join(dir, ".cache")) {
   const { dir, env } = scratch("grok");
-  const root = join(dir, ".cache", "agentrun", "grok");
+  env.XDG_CACHE_HOME = cacheIn(dir);
+  const root = join(env.XDG_CACHE_HOME, "agentrun", "grok");
   const cache = join(root, `${GROK_VERSION}-${process.platform}-${process.arch}`);
   mkdirSync(cache, { recursive: true, mode: 0o700 });
   mkdirSync(join(dir, "tmp"));
@@ -334,6 +336,42 @@ test("the command killed outright, before Grok connects, as it does, or in the r
   }));
 });
 
+/** The socket Grok was given, in a short folder of its own; its home and its temp folder in the long cache still. */
+function shortSocket({ args, env }, cache) {
+  const sock = args[args.indexOf("--leader-socket") + 1];
+  assert.ok(Buffer.byteLength(sock) <= 103, sock);
+  for (const path of [env.HOME, env.TMPDIR]) assert.ok(path.startsWith(join(cache, "agentrun", "grok-")), path);
+  return dirname(sock);
+}
+
+test("a cache folder too long for a Unix socket: Grok connects through one in a short folder, its home and temp folder stay in the cache, and neither folder is left", { timeout: 60_000 }, async (t) => {
+  const { dir, env, saw, clean } = setUp("ask", longCache);
+  const { seen, base } = await standIn(t, "grok");
+  const out = await cli(env, ["grok", "--agent", "grok", "--base-url", base], { cwd: dir });
+  assert.equal(out.code, 0, out.err);
+  const short = shortSocket(saw(), env.XDG_CACHE_HOME);
+  assert.deepEqual(seen.messages.map(({ message }) => message), ["hello"], "the socket answers: Grok's message reached the run");
+  assert.match(out.err, /run-7 holds a short while for a client/);
+  assert.equal(seen.cancels, 0);
+  assert.deepEqual([existsSync(short), readdirSync(join(env.XDG_CACHE_HOME, "agentrun"))], [false, ["grok"]], "neither folder left");
+  clean();
+});
+
+test("the command killed outright with a cache folder too long for a Unix socket: the short folder goes with Grok too", { timeout: 60_000 }, async (t) => {
+  const { dir, env, saw, clean } = setUp("stay", longCache);
+  const { base } = await standIn(t, "grok");
+  const command = spawn(process.execPath, [BIN, "grok", "--agent", "grok", "--base-url", base], { env, cwd: dir, stdio: "ignore" });
+  t.after(() => command.kill("SIGKILL"));
+  const tui = await until(() => saw() || command.exitCode !== null, "Grok");
+  assert.equal(command.exitCode, null, "the command ended before Grok was up");
+  const short = shortSocket(tui, env.XDG_CACHE_HOME);
+  assert.equal(existsSync(short), true);
+  command.kill("SIGKILL");
+  await until(() => gone(tui.pid) && gone(tui.guard), "Grok's end", 5_000);
+  assert.deepEqual([existsSync(short), readdirSync(join(env.XDG_CACHE_HOME, "agentrun"))], [false, ["grok"]], "neither folder left");
+  clean();
+});
+
 test("the guard killed alone, or the run ended: the command ends Grok, says how it went, and leaves nothing", { timeout: 60_000 }, async (t) => {
   await Promise.all(["guard", "run"].map(async (which) => {
     const { seen, base } = await standIn(t, "grok");
@@ -360,4 +398,21 @@ test("a run whose session closes before its end is written is read until it is: 
   const { seen, base } = await standIn(t, "grok");
   const { dir, env, saw } = setUp("stay");
   await saysRefusedAtClose({ seen, up: saw, start: () => cli(env, ["grok", "--agent", "grok", "--base-url", base], { cwd: dir }) });
+});
+
+test("a close that refuses the terminal (4403) is said by its reason alone, never with the command to attach again, exit 1", { timeout: 60_000 }, async (t) => {
+  const { seen, base } = await standIn(t, "grok");
+  const { dir, env, saw } = setUp("stay");
+  const running = cli(env, ["grok", "--agent", "grok", "--base-url", base], { cwd: dir });
+  await until(() => seen.reads > 0 && saw(), "the first read, and Grok on its run");
+  // The stand-in's one close (seen.end) is a run's end: here it sends a refusal instead.
+  const { close } = WebSocket.prototype;
+  t.mock.method(WebSocket.prototype, "close", function () {
+    close.call(this, 4403, "this terminal may not attach");
+  });
+  seen.end(0);
+  const out = await running;
+  assert.equal(out.code, 1, out.err);
+  assert.ok(out.err.endsWith("agentrun grok: this terminal may not attach\n"), out.err);
+  assert.doesNotMatch(out.err, /To attach again/);
 });

@@ -265,6 +265,9 @@ export type DefinitionInput = {
     calendar_events?: {
       permission?: "allow" | "ask" | "deny";
     };
+    wake?: {
+      permission?: "allow" | "ask" | "deny";
+    };
     browser?: {
       provider?: "auto" | "browserbase" | "kernel" | "chrome";
       permission?: "allow" | "deny";
@@ -436,6 +439,15 @@ export type RunSummary = {
   ended_at: Timestamp | null;
   cost: Cost;
   idle_paused?: true;
+  wake?: {
+    trigger_id: string;
+    why: string;
+    at: string | null;
+  };
+  wake_missed?: {
+    at: string;
+    reason: string;
+  };
   computer?: {
     kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider: string;
@@ -972,6 +984,15 @@ export type Run = {
   on_model_key_spent?: "wait";
   raises?: "never";
   idle_paused?: true;
+  wake?: {
+    trigger_id: string;
+    why: string;
+    at: string | null;
+  };
+  wake_missed?: {
+    at: string;
+    reason: string;
+  };
   waiting?: {
     for: "runner";
     ahead: number;
@@ -1616,8 +1637,9 @@ export type TimelineRow = {
   paused?: true;
   refused?: true;
   interrupted?: true;
+  reason?: "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "model_not_answering" | "workflow_failed" | "internal";
   turn_error?: true;
-  phase?: "runner_claimed" | "model_note";
+  phase?: "runner_claimed" | "model_note" | "computer_starting" | "computer_ready" | "computer_kept" | "computer_replaced" | "computer_replaced_folder_kept" | "computer_held" | "computer_replaced_note" | "cap_near" | "free_limit_near" | "browsers_released" | "browsers_unreleased" | "folder_sync_failed" | "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue" | "background_ended" | "approval_declined";
   origin?: "server" | "trigger";
   source?: "user_shell";
   trigger?: {
@@ -7485,6 +7507,7 @@ export type GetRunUsageResponse = {
     ended_at: string | null;
     kept: boolean;
     booked_seconds: number;
+    connected_at?: string | null;
     attempt: number | null;
     billable: boolean;
   }> | null;
@@ -8460,6 +8483,9 @@ export type PutToolSettingsBody = {
   calendar_events?: {
     permission?: "allow" | "ask" | "deny";
   };
+  wake?: {
+    permission?: "allow" | "ask" | "deny";
+  };
   browser?: {
     provider?: "auto" | "browserbase" | "kernel" | "chrome";
     permission?: "allow" | "deny";
@@ -8808,11 +8834,23 @@ export type CreateTriggerResponse = {
     input: {
       content: string;
     };
+    wake?: {
+      by: "run";
+      reason: string;
+      until?: string;
+    };
   };
   catchup_window_s: number;
   max_active_runs: number | null;
   failures_in_a_row: number;
   disabled: {
+    at: string;
+    reason: "wake_rests";
+    detail: string;
+  } | {
+    at: string;
+    reason: "turned_off_by_person";
+  } | {
     at: string;
     reason: "auto_paused";
   } | {
@@ -9070,11 +9108,23 @@ export type GetTriggerResponse = {
     input: {
       content: string;
     };
+    wake?: {
+      by: "run";
+      reason: string;
+      until?: string;
+    };
   };
   catchup_window_s: number;
   max_active_runs: number | null;
   failures_in_a_row: number;
   disabled: {
+    at: string;
+    reason: "wake_rests";
+    detail: string;
+  } | {
+    at: string;
+    reason: "turned_off_by_person";
+  } | {
     at: string;
     reason: "auto_paused";
   } | {
@@ -9275,11 +9325,23 @@ export type ListTriggersResponse = {
       input: {
         content: string;
       };
+      wake?: {
+        by: "run";
+        reason: string;
+        until?: string;
+      };
     };
     catchup_window_s: number;
     max_active_runs: number | null;
     failures_in_a_row: number;
     disabled: {
+      at: string;
+      reason: "wake_rests";
+      detail: string;
+    } | {
+      at: string;
+      reason: "turned_off_by_person";
+    } | {
       at: string;
       reason: "auto_paused";
     } | {
@@ -9336,6 +9398,7 @@ export type ListTriggersResponse = {
 /** The launch hook's host releases a firing it took and will start no run for (POST /triggers/{trigger_id}/firings/{firing_id}/release). */
 export type ReleaseTriggerFiringBody = {
   error: string;
+  reason?: "failed" | "cancelled";
 };
 export type ReleaseTriggerFiringResponse = {
   key: string;
@@ -9667,11 +9730,23 @@ export type UpdateTriggerResponse = {
     input: {
       content: string;
     };
+    wake?: {
+      by: "run";
+      reason: string;
+      until?: string;
+    };
   };
   catchup_window_s: number;
   max_active_runs: number | null;
   failures_in_a_row: number;
   disabled: {
+    at: string;
+    reason: "wake_rests";
+    detail: string;
+  } | {
+    at: string;
+    reason: "turned_off_by_person";
+  } | {
     at: string;
     reason: "auto_paused";
   } | {

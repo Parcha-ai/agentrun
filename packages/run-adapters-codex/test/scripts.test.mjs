@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { boundResult, boundTo, resultMaxChars } from '@parcha/agentrun-kernel/process';
-import { callKey, completedNested, execRecoveryOutput, heldScript, NESTED_CALL, recoveryFacts, Scripts, settle, UNWATCHED } from '../dist/scripts.js';
+import { callKey, completedNested, cutOffText, EXEC_RECOVERY_MAX_CHARS, execRecoveryOutput, heldScript, NESTED_CALL, recoveryFacts, Scripts, settle, UNWATCHED } from '../dist/scripts.js';
 
 const line = (payload) => JSON.stringify({ timestamp: '2026-10-29T23:00:00Z', type: 'response_item', payload });
 const exec = (callId) => line({ type: 'custom_tool_call', name: 'exec', call_id: callId, input: 'await tools.slow({})' });
@@ -291,4 +291,24 @@ test("a parked nested call (it waited for a person's approval) is never told as 
   assert.match(text, /1\. mcp__fake__add was waiting for a person's approval and did not run; it was not run again\./);
   assert.ok(!/1\. mcp__fake__add completed/.test(text) && !/waits for a person's approval/.test(text), text);
   assert.match(text, /2\. record completed: "recorded"/);
+});
+
+test('a call Codex stopped waiting for (failed, with no words) is told as the session recorded it, or as not known', () => {
+  const gaveUp = { tool: 'lookup', ok: false, text: '' };
+  const fact = { callId: 'exec-1', tool: 'lookup', rollout: gaveUp };
+  assert.deepEqual(settle({ ...fact, store: { status: 'completed', text: 'found' } }), { kind: 'completed', text: 'found' });
+  assert.deepEqual(settle({ ...fact, store: { status: 'failed', text: 'no such thing' } }), { kind: 'failed', text: 'no such thing' });
+  assert.deepEqual(settle({ ...fact, store: { status: 'started' } }), { kind: 'interrupted' });
+  assert.deepEqual(settle(fact), { kind: 'interrupted' });
+});
+
+test('scripts left running are told in one message, each with its calls, and held to the window\'s bound', () => {
+  const call = (n, text, status = 'completed') => ({ callId: `exec-${n}`, tool: 'lookup', store: { status, text } });
+  const facts = [call(1, 'one'), { callId: 'exec-2', tool: 'send', parked: true }, call(3, 'no such page', 'failed'), call(4, undefined, 'started')];
+  const text = cutOffText([{ cell: '1', facts }, { cell: '2', facts: [] }]);
+  assert.match(text, /cell 1 is not running now.*\n1\. lookup completed\. Its effect is done; it was not run again\.\n2\. send was waiting for a person's approval and did not run.*\n3\. lookup failed\. It was not run again\.\n4\. lookup was started and did not report a result, so it may have taken effect/);
+  assert.doesNotMatch(text, /one"|no such page/, 'neither a result nor an error is quoted');
+  assert.match(text, /cell 2 is not running now, and wait cannot reach it\. No tool call it made is on record\./);
+  assert.equal(text.match(/send a new exec for that part alone/g).length, 1);
+  assert.ok(cutOffText([{ cell: '1', facts: Array.from({ length: 5_000 }, (_, n) => call(n, 'x')) }]).length <= EXEC_RECOVERY_MAX_CHARS);
 });

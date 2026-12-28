@@ -202,7 +202,7 @@ export class GitHubConnect {
   readonly installStates: ManifestStates;
   constructor(
     private readonly connection: GitHubConnection,
-    private readonly options: { publicUrl?: string; api: string; say: (fields: Record<string, string>) => void; now?: () => number },
+    private readonly options: { publicUrl?: string; api: string; say: (fields: Record<string, string>) => void; now?: () => number; wakes?: boolean },
   ) {
     this.states = new ManifestStates(options.now);
     this.installStates = new ManifestStates(options.now);
@@ -234,10 +234,11 @@ export class GitHubConnect {
       setup_on_update: true,
       public: false,
       // Contents write only when the owner asked for it (suggested agents' pull requests add files): never by default.
-      default_permissions: { ...APP_PERMISSIONS, ...(body.contents === "write" ? { contents: "write" } : {}) },
+      default_permissions: { ...APP_PERMISSIONS, ...(this.options.wakes ? { checks: "read" } : {}), ...(body.contents === "write" ? { contents: "write" } : {}) },
       // The events the templates' github triggers take: code-review's pull requests and comments, release-notes'
-      // published releases. A trigger takes only what the App is subscribed to.
-      default_events: ["pull_request", "issue_comment", "release"],
+      // published releases. A trigger takes only what the App is subscribed to. Where runs are woken, also what a run
+      // that waits for its pull request hears of it: its reviews and its checks.
+      default_events: ["pull_request", "issue_comment", "release", ...(this.options.wakes ? ["pull_request_review", "check_run"] : [])],
     };
     // GitHub reads the state from the form's URL; the form posts only the manifest.
     return { action: `${page}?state=${encodeURIComponent(state)}`, manifest, state };

@@ -12,7 +12,8 @@ import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { queued, storeOn } from "./store-helpers.mjs";
 
 const { endedReason } = await import("../dist/store/index.js");
-const { STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, WITHDRAWN_BY_STOP } = await import("../dist/store/store.js");
+const { WAKE_WORDS } = await import("../dist/run-wakes.js");
+const { STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, WAKE_OPENS, WITHDRAWN_BY_STOP } = await import("../dist/store/store.js");
 const { refusedMessagesOf } = await import("../dist/store-view.js");
 const { Gate, writesEntry } = await import("../dist/runner/loop.js");
 const { HOLD_TURN, KINDS } = await import("../dist/runner/journal-kinds.js");
@@ -58,6 +59,14 @@ async function play(t, steps) {
     // The send's intent mark, committed before the send (cli-record.ts sending); the row stays untaken.
     if (step.sending) await held.harness.commit((tx) => tx.appendEntry(held.root.id, { kind: KINDS.messageSending, data: { commandId: named.get(step.sending).id } }), ctx);
     if (step.steer) named.set(step.steer, await store.command(RUN, { kind: "steer", body: { text: step.steer, message_id: step.steer, ...step.body } }));
+    if (step.wake) {
+      // A wake of the run's own that came due (with `plain`, a trigger someone made that aims at the run): its row, and its
+      // message as the server writes one. `gone`: the row was deleted since, as the run's own removal of a wake does.
+      await store.triggers.create({ id: `trg-${step.wake}`, agentId: (await store.runs.get(RUN)).agentId, name: step.wake, enabled: true, source: { kind: "schedule" }, target: { kind: "message_run", run_id: RUN, input: {}, ...(step.plain ? {} : { wake: { by: "run", reason: "See.", until: "2099-01-01T00:00:00.000Z" } }) }, nextAt: null, catchupWindowS: 0 });
+      const body = { text: step.plain ? step.wake : `${WAKE_WORDS}\n\n${step.wake}`, message_id: step.wake, origin: { kind: "trigger", trigger_id: `trg-${step.wake}`, source: "schedule", owner: true } };
+      named.set(step.wake, await (step.opens ? store.runs.reopen(RUN, { kind: "steer", body }) : store.command(RUN, { kind: "steer", body })));
+      if (step.gone) assert.equal(await store.triggers.remove(`trg-${step.wake}`), true);
+    }
     if (step.stop) named.set(step.stop, await store.command(RUN, { kind: "stop", body: {} }));
     if (step.cancel) named.set(step.cancel, await store.command(RUN, { kind: "cancel", body: {} }));
     if (step.reopen) named.set(step.reopen, await store.runs.reopen(RUN, { kind: "steer", body: { text: step.reopen, message_id: step.reopen } }));
@@ -169,6 +178,46 @@ const CASES = [
     run: "running", fates: { m1: "withdrawn", t1: "waiting", f1: "waiting", n1: "waiting" },
   },
   {
+    name: "a stop before the turn a run's own wake opened has begun: the wake is refused, and the run stays stopped",
+    steps: [...FIRST_TURN, { wake: "w1", opens: true }, { claim: true }, { entries: [HOST_PHASE] }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }],
+    run: "stopped", fates: { w1: "refused" },
+  },
+  {
+    name: "the same with a stop that ends with no loop",
+    steps: [...FIRST_TURN, { wake: "w1", opens: true }, { claim: true }, { stop: "s1" }, { update: STOPPED }],
+    run: "stopped", fates: { w1: "refused" },
+  },
+  {
+    name: "a stop in a working turn refuses the wakes that wait behind it, one that came just after the stop too",
+    steps: [{ claim: true }, { entries: [KINDS.turnStart, KINDS.message] }, { wake: "w1" }, { stop: "s1" }, { wake: "w2" }, { end: STOPPED, take: ["s1"] }],
+    run: "stopped", fates: { w1: "refused", w2: "refused" },
+  },
+  {
+    name: "a person's message after the stop opens the run, and the wake that waited does not run with it",
+    steps: [...FIRST_TURN, { wake: "w1", opens: true }, { claim: true }, { stop: "s1" }, { steer: "m1" }, { end: STOPPED, take: ["s1"] }],
+    run: "running", fates: { w1: "refused", m1: "waiting" },
+  },
+  {
+    name: "a wake whose row was deleted while its message waited is refused at the stop too",
+    steps: [...FIRST_TURN, { wake: "w1", gone: true, opens: true }, { claim: true }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }],
+    run: "stopped", fates: { w1: "refused" },
+  },
+  {
+    name: "a trigger someone made and deleted since is no wake either: its message opens the run as before",
+    steps: [...FIRST_TURN, { wake: "t1", plain: true, gone: true, opens: true }, { claim: true }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }],
+    run: "running", fates: { t1: "waiting" },
+  },
+  {
+    name: "a trigger someone made is no wake of the run's: its message waiting at the stop opens the run as before",
+    steps: [...FIRST_TURN, { wake: "t1", plain: true, opens: true }, { claim: true }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }],
+    run: "running", fates: { t1: "waiting" },
+  },
+  {
+    name: "a stop that is the harness's own leaves a wake to run",
+    steps: [...FIRST_TURN, { wake: "w1", opens: true }, { claim: true }, { end: STOPPED }],
+    run: "running", fates: { w1: "waiting" },
+  },
+  {
     name: "only a message that never reopens is refused as before when no other message opens the run",
     steps: [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { steer: "n1", body: { reopens: false } }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }],
     run: "stopped", fates: { m1: "withdrawn", n1: "refused" },
@@ -185,6 +234,10 @@ for (const { name, steps, run, outcome, fates } of CASES) {
     assert.deepEqual(Object.fromEntries(Object.keys(fates).map((message) => [message, fate(rows[message])])), fates);
   });
 }
+
+test("the store knows a wake's message by the words the server opens it with", () => {
+  assert.ok(WAKE_OPENS.length > 40 && WAKE_WORDS.startsWith(WAKE_OPENS));
+});
 
 test("a withdrawn message is refused with a reason of its own and is read back by its id, so its host can say it did not run", async (t) => {
   const played = await play(t, [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }]);

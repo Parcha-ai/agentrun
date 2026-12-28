@@ -3,7 +3,7 @@
 // FAKE_CODEX_INSTRUCTIONS=history), so corrections the launch hook's host kept at the first claim and refused at the second
 // would reach the model again on the same thread. A learned workflow is the same: a resumed thread keeps the dynamic tools
 // it started with, so the learned_workflow tool's description would go on naming one the host refused. The harness starts a
-// new thread then, and the run's log says so. Text the host adds at the second claim keeps the thread: Codex not hearing it
+// new thread then, given the conversation so far as a note, and the run's log says so. Text the host adds at the second claim keeps the thread: Codex not hearing it
 // withholds it, which is no gap. The model is a loopback gateway that records each Responses request; the stand-in sends the
 // thread's history and its tools in each.
 import assert from "node:assert/strict";
@@ -107,7 +107,7 @@ test("codex, one session claimed twice, the host keeps the corrections and then 
   assert.equal(asks, 2, "one ask a claim");
   assert.ok(all(claims[0], "Answer in tables"), "setup: the first claim's thread carries the kept corrections");
   assert.ok(none(claims[1], "Answer in tables"), `the refused corrections are in no request of the second claim: ${claims[1][0]?.slice(0, 600)}`);
-  assert.ok(none(claims[1], FIRST), "a new thread: the first claim's turn is not in it");
+  assert.ok(all(claims[1], `- user: ${FIRST}`), "a new thread, given the first claim's turn as a note");
   assert.ok(restarted(rows), "the run's log says the conversation restarted");
 });
 
@@ -137,7 +137,7 @@ test("codex, the host keeps a learned workflow and then refuses it: a new thread
   assert.ok(all(claims[0], "Writes the weekly brief") && all(claims[0], "Chases an overdue invoice"), "setup: the first claim's tool describes both");
   assert.ok(none(claims[1], "Writes the weekly brief") && none(claims[1], '"brief"'), `the refused workflow is in no request of the second claim: ${claims[1][0]?.slice(0, 1200)}`);
   assert.ok(all(claims[1], "Chases an overdue invoice"), "the kept one is still on the tool");
-  assert.ok(none(claims[1], FIRST), "a new thread: the first claim's turn is not in it");
+  assert.ok(all(claims[1], `- user: ${FIRST}`), "a new thread, given the first claim's turn as a note");
   assert.ok(restarted(rows), "the run's log says the conversation restarted");
 });
 
@@ -156,6 +156,6 @@ test("codex, learned workflows and no corrections, both purged with the runs tha
   assert.ok(all(claims[0], "Writes the weekly brief") && all(claims[0], "Chases an overdue invoice"), "setup: the first claim's tool describes both");
   assert.ok(none(claims[1], "Writes the weekly brief") && none(claims[1], "Chases an overdue invoice"), `no request of the second claim describes either: ${claims[1][0]?.slice(0, 1200)}`);
   assert.ok(none(claims[1], "learned_workflow"), `no request of the second claim names the learned_workflow tool, which it does not offer: ${claims[1][0]?.slice(-1200)}`);
-  assert.ok(none(claims[1], FIRST), "a new thread: the first claim's turn is not in it");
+  assert.ok(all(claims[1], `- user: ${FIRST}`), "a new thread, given the first claim's turn as a note");
   assert.ok(restarted(rows), "the run's log says the conversation restarted");
 });

@@ -45,6 +45,24 @@ function door({ refuse } = {}) {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const hubOn = (source = {}) => new ClaudeAttachHub({ history: async () => ({ lines: TRANSCRIPT, submissionOf: () => undefined }), open: () => false, used: () => false, ...source });
 
+test('every joined client gets harness words at notice level and runner messages at info', async () => {
+  const hub = hubOn();
+  const live = client();
+  const joining = client();
+  hub.join(live, door());
+  await tick();
+  hub.join(joining, door());
+  hub.message({ type: 'user', message: { role: 'user', content: 'Continue.' }, uuid: 'u1', session_id: 's' }, 'agentrun:continue');
+  hub.said('Conversation summarised.');
+  await tick();
+  for (const { frames } of [live, joining]) {
+    assert.deepEqual(frames.slice(1).map(({ message: m }) => [m.type, m.subtype, m.level, m.content]), [
+      ['system', 'informational', 'info', 'Continue.'],
+      ['system', 'informational', 'notice', 'Conversation summarised.'],
+    ]);
+  }
+});
+
 test('a client that joins is sent the turn as the SDK\'s messages, read from the transcript: no attachment, queue or cost line', async () => {
   const hub = hubOn();
   const one = client();
@@ -263,6 +281,123 @@ test('the history\'s cap counts bytes: a history of wide characters stays under 
   assert.equal(frame.truncated, true);
   assert.ok(frame.history.length > 0 && frame.history.length < 8);
   assert.ok(Buffer.byteLength(JSON.stringify(frame)) <= CLAUDE_ATTACH_HISTORY_MAX + 100, `${Buffer.byteLength(JSON.stringify(frame))} bytes`);
+});
+
+test('a single message over the history limit has its long strings replaced as their size instead of dropping history', async (t) => {
+  const user = (uuid, text) => ({ type: 'user', uuid, sessionId: 's', message: { role: 'user', content: text } });
+  const assistant = (uuid, content) => ({ type: 'assistant', uuid, sessionId: 's', message: { role: 'assistant', content } });
+  const toolResult = (uuid, toolUseId, content) => ({ type: 'user', uuid, sessionId: 's', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content }] } });
+  const marker = 'large-body-line\n';
+  const huge = marker.repeat(Math.ceil((CLAUDE_ATTACH_HISTORY_MAX + 16_000) / marker.length));
+  const medium = marker.repeat(Math.floor(100_000 / marker.length));
+  const wide = '漢'.repeat(50_000); // 50,000 chars (< 128 KB), 150,000 UTF-8 bytes (> 128 KB)
+  const omitted = (text) => `[${text.length} characters, not shown again here: read them in the console]`;
+
+  const fetchHistory = async (lines) => {
+    const one = client();
+    hubOn({ history: async () => ({ lines, submissionOf: () => undefined }) }).join(one, door());
+    await tick();
+    return one.frames[0];
+  };
+
+  await t.test('large call as the latest message', async () => {
+    const lines = [
+      user('u1', 'write the file'),
+      assistant('a1', [{ type: 'text', text: 'writing it now' }]),
+      assistant('a2', [{ type: 'tool_use', id: 'toolu_1', name: 'write', input: { path: 'out.txt', content: huge } }]),
+    ];
+    const frame = await fetchHistory(lines);
+    assert.deepEqual(frame.history.map((m) => m.uuid), ['u1', 'a1', 'a2']);
+    assert.equal(frame.truncated, undefined);
+    assert.ok(!JSON.stringify(frame).includes(marker));
+    const call = frame.history[2].message.content[0];
+    assert.deepEqual([call.type, call.id, call.name, call.input.path, call.input.content], ['tool_use', 'toolu_1', 'write', 'out.txt', omitted(huge)]);
+    assert.ok(Buffer.byteLength(JSON.stringify(frame)) <= CLAUDE_ATTACH_HISTORY_MAX);
+    assert.equal(lines[2].message.content[0].input.content, huge, 'transcript line is unchanged');
+  });
+
+  await t.test('large call, then its result and an answer', async () => {
+    const lines = [
+      user('u1', 'write the file'),
+      assistant('a1', [{ type: 'tool_use', id: 'toolu_2', name: 'write', input: { path: 'src/app.ts', content: huge } }]),
+      toolResult('r1', 'toolu_2', 'ok'),
+      assistant('a2', [{ type: 'text', text: 'done' }]),
+    ];
+    const frame = await fetchHistory(lines);
+    assert.deepEqual(frame.history.map((m) => m.uuid), ['u1', 'a1', 'r1', 'a2']);
+    assert.equal(frame.truncated, undefined);
+    assert.ok(!JSON.stringify(frame).includes(marker));
+    const call = frame.history[1].message.content[0];
+    assert.deepEqual([call.id, call.name, call.input.path, call.input.content], ['toolu_2', 'write', 'src/app.ts', omitted(huge)]);
+    assert.equal(frame.history[2].message.content[0].tool_use_id, 'toolu_2');
+    assert.ok(Buffer.byteLength(JSON.stringify(frame)) <= CLAUDE_ATTACH_HISTORY_MAX);
+  });
+
+  await t.test('large answer as the latest message', async () => {
+    const thought = 'thinking-line\n'.repeat(400);
+    const lines = [
+      user('u1', 'explain'),
+      assistant('a1', [{ type: 'thinking', thinking: thought }, { type: 'text', text: huge }]),
+    ];
+    const frame = await fetchHistory(lines);
+    assert.deepEqual(frame.history.map((m) => m.uuid), ['u1', 'a1']);
+    assert.equal(frame.truncated, undefined);
+    assert.ok(!JSON.stringify(frame).includes(marker));
+    assert.ok(!JSON.stringify(frame).includes('thinking-line'));
+    assert.deepEqual(frame.history[1].message.content, [
+      { type: 'thinking', thinking: omitted(thought) },
+      { type: 'text', text: omitted(huge) },
+    ]);
+    assert.ok(Buffer.byteLength(JSON.stringify(frame)) <= CLAUDE_ATTACH_HISTORY_MAX);
+  });
+
+  await t.test('large call with its long text inside a list inside its input', async () => {
+    const lines = [
+      user('u1', 'edit the file'),
+      assistant('a1', [{ type: 'tool_use', id: 'toolu_3', name: 'edit', input: { path: 'src/index.ts', edits: [{ oldText: 'old', newText: huge }], tags: ['keep', huge] } }]),
+    ];
+    const frame = await fetchHistory(lines);
+    assert.deepEqual(frame.history.map((m) => m.uuid), ['u1', 'a1']);
+    assert.equal(frame.truncated, undefined);
+    assert.ok(!JSON.stringify(frame).includes(marker));
+    const call = frame.history[1].message.content[0];
+    assert.deepEqual([call.id, call.name, call.input.path], ['toolu_3', 'edit', 'src/index.ts']);
+    assert.deepEqual(call.input.edits, [{ oldText: 'old', newText: omitted(huge) }]);
+    assert.deepEqual(call.input.tags, ['keep', omitted(huge)]);
+    assert.ok(Buffer.byteLength(JSON.stringify(frame)) <= CLAUDE_ATTACH_HISTORY_MAX);
+  });
+
+  await t.test('large first message, a plain text', async () => {
+    const frame = await fetchHistory([user('u1', huge), assistant('a1', [{ type: 'text', text: 'read' }])]);
+    assert.deepEqual(frame.history.map((m) => m.message.content), [omitted(huge), [{ type: 'text', text: 'read' }]]);
+    assert.equal(frame.truncated, undefined);
+  });
+
+  await t.test('a call of 100 KB, alone under the limit, comes whole', async () => {
+    const lines = [
+      user('u1', 'write medium file'),
+      assistant('a1', [{ type: 'tool_use', id: 'toolu_4', name: 'write', input: { path: 'med.txt', content: medium } }]),
+    ];
+    const frame = await fetchHistory(lines);
+    assert.deepEqual(frame.history.map((m) => m.uuid), ['u1', 'a1']);
+    assert.equal(frame.truncated, undefined);
+    assert.equal(frame.history[1].message.content[0].input.content, medium);
+    assert.ok(Buffer.byteLength(JSON.stringify(frame)) <= CLAUDE_ATTACH_HISTORY_MAX);
+  });
+
+  await t.test('wide characters: under the limit in characters, over it in UTF-8 bytes', async () => {
+    assert.ok(wide.length < CLAUDE_ATTACH_HISTORY_MAX && Buffer.byteLength(wide) > CLAUDE_ATTACH_HISTORY_MAX);
+    const lines = [
+      user('u1', 'translate'),
+      assistant('a1', [{ type: 'text', text: wide }]),
+    ];
+    const frame = await fetchHistory(lines);
+    assert.deepEqual(frame.history.map((m) => m.uuid), ['u1', 'a1']);
+    assert.equal(frame.truncated, undefined);
+    assert.ok(!JSON.stringify(frame).includes('漢'));
+    assert.equal(frame.history[1].message.content[0].text, omitted(wide));
+    assert.ok(Buffer.byteLength(JSON.stringify(frame)) <= CLAUDE_ATTACH_HISTORY_MAX);
+  });
 });
 
 test('a client\'s turn under an id already sent, or already in the session, goes under a new one', async () => {

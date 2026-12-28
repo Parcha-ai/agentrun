@@ -411,6 +411,10 @@ export interface ModelPort {
    *  session's model proxy adds it to that request's body (ModelProxyHooks.note). `request`: that request as its client
    *  sent it, measured before the note is placed (NoteRequest), so the host prices it as its admission will. */
   note?(model: string, request?: NoteRequest): string | undefined;
+  /** The most output one of the session's own answers was billed, as earlier processes recorded them, on this model,
+   *  conversation and thread; none where they recorded none. The session's model proxy takes the least output a request
+   *  can be limited to from it until it has read an answer itself. */
+  outputMost?(model: string, of: { conversation?: string; thread?: string }): number | undefined;
   /** The note `note` gave back: the request that took it left before its admission (its client gone, a refusal or an
    *  error before `beforeRequest`), so it was never sent, and the host may give it to the next request at once. */
   noteReturned?(note: string): void;
@@ -425,8 +429,10 @@ export interface ModelPort {
 
 /** A request about to take its host's note, as its client sent it: its input bound (the provider's count or the local
  *  count where the proxy took one, else its bytes) and the output it asks for and needs at least, as the model proxy reads
- *  them: ModelRequest's figures without the note (its `inputTokensMaxWithoutNote`), the same ones the cap admits it by. */
-export type NoteRequest = { inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number };
+ *  them: ModelRequest's figures without the note (its `inputTokensMaxWithoutNote`), the same ones the cap admits it by.
+ *  `inputSize`, `conversation` and `thread` as its record would keep them; `inputTokensCounted` as BeforeRequest's, which
+ *  the booking adds. */
+export type NoteRequest = { inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number; inputSize?: import("./booking.js").InputSize; conversation?: string; thread?: string; inputTokensCounted?: number };
 
 /** What a cut answer says when the run's cap limited its output: the cap, and the least cap that sends its request with
  *  all the output it asked (its whole input uncached and that output, beside what the run had spent and held), in USD. */
@@ -447,6 +453,9 @@ export interface ModelTicket {
   /** Admitted only without its host's note (ModelRequest.noted): its bytes did not fit what is left of the cap. The
    *  request goes as its client sent it, and the note waits for another request. */
   noteDropped?: true;
+  /** The input the last billed answer says this request is (BeforeRequest.inputTokensCounted): what the run keeps back
+   *  is counted from it. Admission and its hold read the bound. */
+  inputTokensCounted?: number;
   /** Limited below the output it asked (`outputTokensMax`) by what is left of its host's spend cap: an answer the provider
    *  cuts at that limit is the cap's cut, said with these figures (turn_end's capCut), never a normal answer. `again`:
    *  what its figure grows by when the step is asked again with more input (CapCutAgain). */
@@ -625,6 +634,9 @@ export type TurnStatus = "completed" | "interrupted" | "failed";
 /** A session as `open` found it: new, cut off inside a turn (the adapter owes a recovery turn), or between turns. */
 export type SessionState = "new" | "open_turn" | "idle";
 
+/** How a turn no process answers any more ends (AdapterSession.owedTurn), as the run's person reads it. */
+export const TURN_UNANSWERED = "The last message may not have been answered.";
+
 export interface AdapterSession {
   readonly state: SessionState;
   /** Place the input, then send it: a new turn. `id`: the input's own request id (a follow-up's, such as a raised run's
@@ -641,8 +653,19 @@ export interface AdapterSession {
    *  written, its sub-agents' too, and the next turn runs none of them. An adapter whose next turn never runs a call an
    *  ended turn left has nothing to do for it. */
   settleOpenTurn(options?: { opening?: string; stopped?: boolean }): Promise<void>;
+  /** Answer as stopped each call the open turn left with no answer, its sub-agents' too, and leave the turn open: a person
+   *  stopped the turn and the session goes on, so what comes next runs none of them. A call whose end is recorded keeps it.
+   *  Only when `state` is `open_turn`. Absent: the harness's next turn never runs a call an earlier turn left. */
+  stopCalls?(): Promise<void>;
+  /** Whether the turn last sent was told to stop here (interrupt), so a host that parks on one of its calls can tell that
+   *  the call goes with the turn. Absent: the harness's calls never park beside others that still run. */
+  readonly stopped?: boolean;
   /** Resolves when the turn in flight ends. */
   turnEnd(): Promise<{ status: TurnStatus; error?: string }>;
+  /** Asked once a turn ended: the end of a turn the session's records still hold open, or whose input they hold with no
+   *  turn for it yet; undefined when they hold none. It sends nothing: a turn already running is waited for, and one that
+   *  nothing runs ends failed (TURN_UNANSWERED). Absent: the harness cannot tell, and the host ends as the last turn did. */
+  owedTurn?(): Promise<{ status: TurnStatus; error?: string }> | undefined;
   /** Stop the turn in flight; calls it left open end interrupted. With `drainMs`, a pause: no new turn is sent, and the
    *  calls in flight run on until their outcomes are recorded, for at most `drainMs`, before the turn stops; the host
    *  refuses new calls and paid requests meanwhile (the runner's `stop` does). An adapter that cannot drain stops at
