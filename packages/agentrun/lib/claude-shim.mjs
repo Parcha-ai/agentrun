@@ -418,6 +418,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
 
   const dial = async () => {
     let asked = false;
+    let tries = 0; // for a turn that waits for the wake, since the last session
     while (!shut) {
       let ws;
       try {
@@ -427,14 +428,20 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         if (shut) return;
         const why = now.over || now.asks !== undefined || now.ended || now.waits;
         if (paused && !why) {
-          // Not up yet (a woken run still waiting for a runner), or woken straight to its cap: paused still, and tried again
-          // when asked.
+          // Not up yet (a woken run still waiting for a runner), or woken straight to its cap: paused still.
           const waits = now.cap;
-          if (!waits) note(error.message);
-          else if (waits !== atCap) note(`agentrun: the run ${waits}`);
+          if (waits && waits !== atCap) note(`agentrun: the run ${waits}`);
           atCap = waits;
           // A turn that waits for the wake is answered now: no session comes before the cap is raised.
           if (atCap) for (const resolve of live.splice(0)) resolve();
+          // Tried again by itself while a turn typed here waits for it, a longer pause each time and at once for the next
+          // turn typed; else when asked.
+          if (live.length) {
+            await Promise.race([untilWoken(), new Promise((resolve) => setTimeout(resolve, Math.min(awayMs * 2 ** tries++, 60_000)).unref())]);
+            asked = true;
+            continue;
+          }
+          if (!waits) note(error.message);
           asked = await untilWoken();
           continue;
         }
@@ -454,6 +461,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       // Closed here while it dialed: the new socket goes too, and nothing holds the CLI open.
       if (shut) return void ws.close(1000);
       socket = ws;
+      tries = 0;
       // A line that dies without a word sends no close for many minutes. Once this socket has pinged, silence for `silentMs`
       // (the clock jumping in a sleep counts) is a lost line: the socket is left, and nothing it says after is heard.
       let heard = Date.now();
