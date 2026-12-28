@@ -743,7 +743,7 @@ test("every package this server ships applies on a server with nothing saved: no
     const keyed = keyedWarnings(applied.body);
     assert.deepEqual(keyed, [], `${name} grants a tool that needs a key, so its runs would be refused here`);
     const agent = (await api("GET", `/agents/${applied.body.agent_id}`)).body;
-    assert.deepEqual(agent.definition.tool_settings, name === "code-review" ? NO_WEB : undefined, `${name}: no grant was given, so no setting is written but the package's own denies`);
+    assert.deepEqual(agent.definition.tool_settings, ["code-review", "code-review-composio"].includes(name) ? NO_WEB : undefined, `${name}: no grant was given, so no setting is written but the package's own denies`);
     // KYB's OpenSanctions source is off unless the owner turns it on, its licence said where they choose.
     if (name === "kyb") assert.match(agent.definition.instructions, /OpenSanctions index: false\./);
   }
