@@ -3892,3 +3892,155 @@ for (const [route, stale] of [["operator_gateway", false], ["run_gateway", false
     await assert.rejects(webPay(tools, false)({ by: "jev", usd: 0.01 }, async () => assert.fail("sent")), { code: "operator_jev_unavailable", unsent: true });
   }
 });
+
+test("a pane that needs a second sandbox in the same claim creates it under a request id of its own, so a provider enforcing create-after-release serves it", { timeout: 60_000 }, async (t) => {
+  const { WebSocket } = await import("ws");
+  const { readBackOf } = await import("@parcha/agentrun-computer");
+  const { claimComputer } = await import("../dist/workspace/computer-deps.js");
+  const { fakeComputer } = await import("./workspace-fake-computer.mjs");
+  const { KINDS } = await import("./workspace-kinds-fixture.mjs");
+  const { agentWorkspaceFolder } = await import("../dist/workspace/paths.js");
+
+  const requests = [];
+  const labels = [];
+  const live = new Map();
+  const byId = new Map();
+  const released = new Set();
+  const lostCallbacks = [];
+  const started = [];
+  const procs = new Map();
+  let boxSeq = 0;
+  let procSeq = 0;
+  let workspaceRoot;
+
+  const makeClient = (root) => {
+    const fs = fakeComputer(root);
+    return {
+      readBack: () => fs.readBack(),
+      client: {
+        async call(method, params) {
+          if (method === "process.start") {
+            const id = `p${++procSeq}`;
+            started.push(params.argv.slice(1).join(" "));
+            const child = spawn(process.execPath, [EXEC_SERVER], { stdio: ["pipe", "pipe", "ignore"] });
+            const p = { child, out: Buffer.alloc(0), exited: false, waiters: [] };
+            const wakeAll = () => p.waiters.splice(0).forEach((w) => w());
+            child.stdout.on("data", (d) => ((p.out = Buffer.concat([p.out, d])), wakeAll()));
+            child.on("exit", () => ((p.exited = true), wakeAll()));
+            procs.set(id, p);
+            return { ok: true, value: { id } };
+          }
+          if (method.startsWith("process.")) {
+            const p = procs.get(params?.id);
+            if (method === "process.write") return p.child.stdin.write(Buffer.from(params.data, "base64")), { ok: true, value: {} };
+            if (method === "process.signal") return p?.child.kill("SIGKILL"), { ok: true, value: {} };
+            if (method === "process.read") {
+              if (p.out.length <= params.offset && !p.exited) await new Promise((resolve) => { p.waiters.push(resolve); setTimeout(resolve, Math.min(params.waitMs ?? 1000, 1000)); });
+              const data = p.out.subarray(params.offset);
+              return { ok: true, value: { data: data.toString("base64"), nextOffset: params.offset + data.length, exited: p.exited && p.out.length <= params.offset + data.length } };
+            }
+          }
+          return fs.client.call(method, params);
+        },
+      },
+    };
+  };
+
+  t.after(() => { for (const p of procs.values()) p.child.kill("SIGKILL"); });
+
+  // A provider enforcing the create-after-release conformance rule: reusing a released requestId is refused with "exists".
+  const provider = () => {
+    const computer = makeClient(workspaceRoot);
+    return {
+      id: "docker",
+      version: "0",
+      capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }),
+      check: () => [],
+      prepareImage: async () => ({ ok: true, value: "agentrun/computer:prepared" }),
+      async list(filter) {
+        const matched = [...live.values()].filter((one) => Object.entries(filter).every(([k, v]) => one.labels[k] === v));
+        return { ok: true, value: matched.map((one) => ({ ref: one.ref, labels: one.labels, state: "running", network: "none" })) };
+      },
+      async create(spec, context) {
+        const requestId = context?.requestId;
+        requests.push(requestId);
+        labels.push(spec.labels);
+        if (requestId && released.has(requestId)) {
+          return { ok: false, error: { code: "exists", message: `computer for ${requestId} was made for this request and has ended: create with a new request id` } };
+        }
+        if (requestId && live.has(requestId)) return { ok: true, value: live.get(requestId).ref };
+        const id = `box-${++boxSeq}`;
+        const ref = { id, name: id };
+        if (requestId) {
+          live.set(requestId, { ref, labels: spec.labels });
+          byId.set(id, requestId);
+        }
+        return { ok: true, value: ref };
+      },
+      async connect() {
+        return { ok: true, value: { client: computer.client, hello: { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] }, close: async () => {} } };
+      },
+      async attach(ref) {
+        const read = await computer.readBack();
+        return { ok: true, value: { id: ref.id ?? "box-1", name: ref.name ?? "box-1", spec: { image: "agentrun/computer:prepared", user: "1000:1000", network: "none", ...(read.ok ? { mount: read.value } : {}) } } };
+      },
+      async release(ref) {
+        const requestId = byId.get(ref.id);
+        if (requestId) {
+          live.delete(requestId);
+          released.add(requestId);
+        }
+        for (const p of procs.values()) p.child.kill("SIGKILL");
+        return { ok: true, value: undefined };
+      },
+    };
+  };
+
+  const { server, dir, logged } = await paneRun(t, {
+    revised: () => ({ body: { computer: { kind: "sandbox", provider: "docker" } } }),
+    setup: (_server, dataDir) => { workspaceRoot = agentWorkspaceFolder(dataDir, "agent-1"); },
+    hosted: {
+      computerForClaim: (launch, store, deps) => {
+        if (deps.onLost) lostCallbacks.push(deps.onLost);
+        return claimComputer(launch, store, deps);
+      },
+      computerDeps: {
+        kinds: KINDS,
+        providers: { docker: provider },
+        spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
+        check: { readBackOf },
+      },
+    },
+  });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `a live session: ${said()}`);
+  await until(() => started.length === 1, `the first sandbox started its exec-server: ${said()}`);
+  assert.equal(requests.length, 1);
+
+  const epoch = await server.runs.heldAt(RUN);
+  const file = join(scratchFolder(dir, "agent-1", RUN), "pane", String(epoch), "codex-home", "environments.toml");
+  const [{ url, auth_bearer_token: token }] = parseToml(readFileSync(file, "utf8")).environments;
+
+  // Release the first sandbox as lost within the same claim.
+  assert.equal(typeof lostCallbacks[0], "function");
+  lostCallbacks[0]("gone");
+  await until(() => released.size === 1, `the first sandbox released: ${said()}`);
+
+  // A fresh bridge connection asks for a second sandbox in the same claim.
+  const ws = new WebSocket(url, { headers: { authorization: `Bearer ${token}` } });
+  t.after(() => ws.terminate());
+  await once(ws, "open");
+  ws.send(JSON.stringify({ id: 1, method: "initialize", params: { clientName: "codex-environment" } }));
+  const answer = await Promise.race([
+    once(ws, "message").then(([raw]) => ({ kind: "message", body: JSON.parse(raw) })),
+    once(ws, "close").then(([code, reason]) => ({ kind: "close", code, reason: String(reason) })),
+  ]);
+  assert.equal(answer.kind, "message", `second sandbox should be created, not refused: ${JSON.stringify(answer)}\nrequests=${JSON.stringify(requests)}\n${said()}`);
+  assert.equal(answer.body.result.method, "initialize");
+  assert.equal(requests.length, 2, "two create requests made");
+  assert.notEqual(requests[0], requests[1], "the second sandbox uses a distinct requestId");
+  assert.deepEqual(labels[0], labels[1], "labels stay unchanged");
+
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the session stopped: ${said()}`);
+});
