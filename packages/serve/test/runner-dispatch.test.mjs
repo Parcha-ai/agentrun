@@ -193,6 +193,56 @@ test("a row held while the session opens and then refused by its loop is refused
   await run;
 });
 
+test("messages behind one whose delivery threw wait for it, one that comes while it is tried again among them; a row that is no message goes on", { timeout: 10_000 }, async () => {
+  const late = defer();
+  const tried = [];
+  let failing = 1;
+  const slow = startingLoop((command) => {
+    tried.push(command.id);
+    if (command.id === 3 && failing-- > 0) {
+      late.resolve();
+      throw new Error("the store was busy for a moment");
+    }
+    return { taken: true };
+  });
+  const dispatch = createDispatchLoop({ launchOf: async () => ({ body: piBody }), resolve: () => slow.factory })(deps);
+  const run = dispatch.start(CLAIM);
+  await slow.whenStarted;
+  for (const id of [3, 4]) await dispatch.command(steer(id));
+  slow.open();
+  await late.promise;
+  await turnOver();
+  let delivered = false;
+  void slow.depsOf().delivered.then(() => (delivered = true));
+  assert.deepEqual(await dispatch.command(steer(5)), { taken: true });
+  assert.deepEqual(await dispatch.command({ id: 6, kind: "approve", body: { approval: "call-1" } }), { taken: true });
+  assert.deepEqual([tried, delivered], [[3, 6], false], "the approval went on; the messages wait, and `delivered` with them");
+  await slow.depsOf().delivered;
+  assert.deepEqual(tried, [3, 6, 3, 4, 5]);
+  slow.finish();
+  await run;
+});
+
+test("a message given up on this claim holds the later ones with it: none is handed on, each left for the run's next claim", { timeout: 30_000 }, async (t) => {
+  const given = defer();
+  t.mock.method(console, "warn", (line) => void (/ times and not delivered/.test(line) && given.resolve()));
+  const inner = startingLoop((command) => {
+    if (command.id === 3) throw new Error("this row can never be delivered");
+    return { taken: true };
+  });
+  const dispatch = createDispatchLoop({ launchOf: async () => ({ body: piBody }), resolve: () => inner.factory })(deps);
+  const run = dispatch.start(CLAIM);
+  await inner.whenStarted;
+  for (const id of [3, 4]) await dispatch.command(steer(id));
+  inner.open();
+  await given.promise;
+  await inner.depsOf().delivered;
+  assert.ok("later" in (await dispatch.command(steer(5))), "a message after it is not handed on");
+  assert.deepEqual(inner.log.filter(([, id]) => id === 4 || id === 5), []);
+  inner.finish();
+  await run;
+});
+
 test("a launch naming a harness this runner does not run fails the run in words", async () => {
   const dispatch = createDispatchLoop({
     launchOf: async () => ({ body: { place: { mode: "runner" }, harness: "codex" } }),

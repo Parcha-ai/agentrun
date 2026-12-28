@@ -60,6 +60,8 @@ export const REPLAY_RETRY_MAX_MS = 5_000;
 /** How many times in all a buffered row's delivery is tried before the dispatch stops trying it on this claim: a row that
  *  fails for a lasting reason is said once and left untaken for the run's next claim, never tried for the whole run. */
 export const REPLAY_TRIES = 5;
+/** A person's or a trigger's message: the rows whose order among themselves the model reads. */
+const isMessage = (command: Command): boolean => command.kind === "steer";
 
 /** The loop factory the runner holds for every run: `createDispatchLoop(deps)` picks each run's harness loop at its
  *  claim. The inner loop gets the same LoopDeps the dispatch does, so the runner's fence, flush, live and end-of-run
@@ -77,6 +79,10 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
   const early: Command[] = [];
   /** The replay's pass over `early` under way, if any: until it is done, a command waits its turn behind it. */
   let passing: Promise<void> | undefined;
+  /** The rows being tried again while a message is among them: a later message joins them, never passing it. */
+  let behind: Command[] | undefined;
+  /** A message was not delivered on this claim: the later ones are left untaken with it, for the next claim. */
+  let stuck = false;
   /** Starts a pass over `early`, unless one is under way or nothing is held; set once the inner loop is chosen. */
   let handOn: () => void = () => {};
   /** A stop handed over before the inner loop was chosen: applied to it once it is. */
@@ -128,6 +134,7 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
     const loop = (inner = factory(innerDeps));
     const end = loop.start(claim);
     // Replay the buffered commands through the inner loop in order, each awaited, then let its `delivered` resolve. A
+    // message that throws holds the messages after it until it has gone through (replay). A
     // command whose delivery throws is never thrown out of here, where nothing would catch it and the runner's process
     // would go down. The runner already moved past its row (the dispatch said it holds it), so the dispatch tries it again
     // itself while the inner loop runs, as the runner tries again a row whose delivery threw (a store that failed for a
@@ -150,15 +157,19 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
     return end;
   }
 
-  /** Hands each of `early` to `loop` once, in order, those buffered meanwhile too, then calls `passed`; the ones whose delivery
+  /** Hands each of `early` to `loop` in order, those buffered meanwhile too, then calls `passed`; the ones whose delivery
    *  threw are tried again, in order, until each goes through, the loop has ended, or a row has been tried REPLAY_TRIES
-   *  times (said once; it and the failed rows after it are left untaken for the run's next claim). Never rejects. */
+   *  times (said once; it and the rows still waiting after it are left untaken for the run's next claim). A message is
+   *  never handed on before an earlier one that threw: it waits its turn untried, and `passed` waits for it. Never
+   *  rejects. */
   async function replay(runId: string, loop: Loop, end: Promise<LoopEnd>, passed: () => void, tries = REPLAY_TRIES): Promise<void> {
     let ended = false;
     const loopEnded = end.then(() => undefined, () => undefined).then(() => void (ended = true));
     let lastError: unknown;
+    const tried = new Map<Command, number>();
     const delivers = async (command: Command): Promise<boolean> => {
       let outcome: Awaited<ReturnType<Loop["command"]>>;
+      tried.set(command, (tried.get(command) ?? 0) + 1);
       try {
         outcome = await loop.command(command);
       } catch (error) {
@@ -182,35 +193,45 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
       return loopDeps.redact(text);
     };
     const failed: Command[] = [];
-    try {
-      // Every row is tried once before the inner loop's `delivered` resolves, a later one even when an earlier one threw:
-      // a loop that waits on `delivered` (a run reopened by a follow-up) never goes on with a row still held here.
-      for (let command = early.shift(); command; command = early.shift()) if (!(await delivers(command))) failed.push(command);
-    } finally {
-      // In the step that found nothing more held: a command buffered after it starts a pass of its own.
+    const release = () => {
       passing = undefined;
       passed();
+    };
+    try {
+      // Every row is tried once before the inner loop's `delivered` resolves, a later one even when an earlier one threw:
+      // a loop that waits on `delivered` (a run reopened by a follow-up) never goes on with a row still held here. But a
+      // message behind a failed one is not tried yet, and `delivered` waits for both.
+      for (let command = early.shift(); command; command = early.shift()) {
+        if ((isMessage(command) && failed.some(isMessage)) || !(await delivers(command))) failed.push(command);
+      }
+    } finally {
+      // In the step that found nothing more held: a command buffered after it starts a pass of its own.
+      if (failed.some(isMessage)) behind = failed;
+      else release();
     }
     if (failed.length === 0) return;
     console.warn(`[runner] ${runId}: a ${failed[0]!.kind} row held before its loop was open was not delivered (${why()}); it is tried again while the loop runs, up to ${tries} times in all`);
-    // How many times the first row still to deliver has been tried: once, in the pass above.
-    let tried = 1;
-    for (let wait = REPLAY_RETRY_FIRST_MS; failed.length > 0 && !ended; wait = Math.min(wait * 2, REPLAY_RETRY_MAX_MS)) {
-      if (tried >= tries) {
-        console.warn(`[runner] ${runId}: a ${failed[0]!.kind} row held before its loop was open was tried ${tried} times and not delivered (${why()}); it and the ${failed.length - 1} after it are left untaken, for the run's next claim`);
-        return;
+    try {
+      for (let wait = REPLAY_RETRY_FIRST_MS; failed.length > 0 && !ended; wait = Math.min(wait * 2, REPLAY_RETRY_MAX_MS)) {
+        const count = tried.get(failed[0]!)!;
+        if (count >= tries) {
+          console.warn(`[runner] ${runId}: a ${failed[0]!.kind} row held before its loop was open was tried ${count} times and not delivered (${why()}); it and the ${failed.length - 1} after it are left untaken, for the run's next claim`);
+          return;
+        }
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([loopEnded, new Promise<void>((resolve) => (timer = setTimeout(resolve, wait)))]);
+        clearTimeout(timer);
+        if (ended) break;
+        // The first row again; once it goes through, the rows after it at once, in order, until one throws.
+        while (failed.length > 0 && !ended && (await delivers(failed[0]!))) failed.shift();
       }
-      let timer: NodeJS.Timeout | undefined;
-      await Promise.race([loopEnded, new Promise<void>((resolve) => (timer = setTimeout(resolve, wait)))]);
-      clearTimeout(timer);
-      if (ended) break;
-      // The first row again; once it goes through, the rows after it at once, in order, until one throws.
-      while (failed.length > 0 && !ended) {
-        tried += 1;
-        if (!(await delivers(failed[0]!))) break;
-        failed.shift();
-        // Every row left was tried once in the first pass.
-        tried = 1;
+    } finally {
+      if (behind === failed) {
+        stuck = failed.some(isMessage);
+        behind = undefined;
+        release();
+        // The other rows that came meanwhile to a loop not yet open.
+        handOn();
       }
     }
   }
@@ -220,7 +241,14 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
       return (started = begin(claim));
     },
     async command(command): Promise<CommandOutcome> {
-      if (inner && !passing && inner.opened?.() !== false) return inner.command(command);
+      if (isMessage(command)) {
+        if (stuck) return { later: "a message before this one was not delivered: this one is the next claim's, after it" };
+        if (behind) {
+          behind.push(command);
+          return { taken: true };
+        }
+      }
+      if (inner && (!passing || behind) && inner.opened?.() !== false) return inner.command(command);
       // Before the inner loop is chosen or its session is open: buffer it, as loop.ts buffers an early steer, taken now and
       // replayed (its own journal commit takes the row; a refusal is written through the runner's refuse), so the runner
       // goes on to the rows after it, a stop among them.
