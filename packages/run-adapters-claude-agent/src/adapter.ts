@@ -23,7 +23,7 @@ import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
 import { facts } from "./facts.js";
 import { findClaudeExecutable, platformSuffix } from "./binary.js";
 import { CLAUDE_AGENT_PACKAGE, ClaudeAgentNotInstalled, ClaudeAgentPinMismatch, ClaudeAgentThinkingOff } from "./errors.js";
-import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, LoginRestart, lostPrompts } from "./harness.js";
+import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, DATE_EFFECT, LoginRestart, lostPrompts } from "./harness.js";
 import { CLAUDE_STREAM, JournalSessionStore, type BarrierTimers, type TranscriptLine } from "./store.js";
 import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, ClaudeAttachHub, RUNNER_ID, submissionsByUuid } from "./attach.js";
 import { type ConfineChild, localMachine } from "./host/machine.js";
@@ -432,6 +432,29 @@ function claudeTool(tool: HostTool, io: SessionIO, maxImageBytes: number, calls:
 
 const turnsIn = (drive: Drive) => transcriptOf(drive.state()).filter((r) => r.data?.type === "turn");
 
+const stripPrefix = (value: unknown, prefix: string): unknown =>
+  typeof value === "string"
+    ? (value.startsWith(prefix) ? value.slice(prefix.length) : value)
+    : Array.isArray(value) && (value[0] as { type?: unknown; text?: unknown } | undefined)?.type === "text" && typeof value[0].text === "string" && value[0].text.startsWith(prefix)
+      ? [{ ...value[0], text: value[0].text.slice(prefix.length) }, ...value.slice(1)]
+      : value;
+
+const withoutDateLine = (line: TranscriptLine, dated: ReadonlyMap<string, string>): TranscriptLine => {
+  const prefix = line.type === "user" && typeof line.uuid === "string" ? dated.get(line.uuid) : undefined;
+  if (prefix && line.message) {
+    const message = line.message as { content?: unknown };
+    const content = stripPrefix(message.content, prefix);
+    return content !== message.content ? { ...line, message: { ...message, content } } : line;
+  }
+  const att = line.type === "attachment" ? (line.attachment as { type?: unknown; source_uuid?: unknown; prompt?: unknown } | undefined) : undefined;
+  const attPrefix = att?.type === "queued_command" && typeof att.source_uuid === "string" ? dated.get(att.source_uuid) : undefined;
+  if (attPrefix) {
+    const prompt = stripPrefix(att!.prompt, attPrefix);
+    return prompt !== att!.prompt ? { ...line, attachment: { ...att, prompt } } : line;
+  }
+  return line;
+};
+
 /** Root keywords the pinned CLI (2.1.355) drops a tool for, with no word to the model or the host: measured, a root
  *  `{ "type": "object", "anyOf": [...] }` (or allOf, oneOf) never reaches the model while the session's other tools do. */
 const CLI_DROPS_ROOT = ["anyOf", "allOf", "oneOf"] as const;
@@ -550,8 +573,14 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const hub = options.attach
         ? new ClaudeAttachHub({
             history: async () => {
-              const lines = (await readJournal<TranscriptLine>(drive, CLAUDE_STREAM)).map((record) => record.data).filter((line): line is TranscriptLine => line !== undefined);
-              const ids = submissionsByUuid(drive.state().submissions.map((one) => one.id));
+              const raw = (await readJournal<TranscriptLine>(drive, CLAUDE_STREAM)).map((record) => record.data).filter((line): line is TranscriptLine => line !== undefined);
+              const state = drive.state();
+              const dated = new Map(state.effectOrder.flatMap((e) => {
+                const input = e.name === DATE_EFFECT ? (e.input as { day?: unknown; prompt?: unknown } | undefined) : undefined;
+                return typeof input?.day === "string" && input.prompt !== true ? [[e.key.slice(DATE_EFFECT.length + 1), `Today is ${input.day}.\n\n`] as const] : [];
+              }));
+              const lines = dated.size ? raw.map((line) => withoutDateLine(line, dated)) : raw;
+              const ids = submissionsByUuid(state.submissions.map((one) => one.id));
               return { lines, submissionOf: (uuid) => ids.get(uuid) };
             },
             // A turn runs now; a turn left open by a stop (waiting for the host to recover or settle it) does not.
