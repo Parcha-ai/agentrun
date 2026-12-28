@@ -134,7 +134,12 @@ async function runPi(t, {
       session: { key: "root", label: "root", system: [system], tools: park ? [asked, tool] : [tool], context: "fresh", contextWindow },
       input: "Follow the script.".padEnd(held * CHARS_PER_TOKEN - extra, "p"),
       hooks: { beforeIntent: async () => {}, beforeResult: async () => {} },
-      gate: (call) => call.tool === asked.name ? "ask" : "allow",
+      // The approval is asked for once the other calls ran: asked first, it parks the run and they do not begin.
+      gate: async (call) => {
+        if (call.tool !== asked.name) return "allow";
+        await until(() => ran.length === calls - 1, "the other calls to run");
+        return "ask";
+      },
       runCap: { capUsd: () => undefined, modelOf: () => undefined },
     };
   });
