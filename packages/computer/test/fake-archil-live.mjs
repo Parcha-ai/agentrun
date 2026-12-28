@@ -128,10 +128,12 @@ export function localMachine(box) {
 	let local = new Set();
 	// The CPU test's four seconds of work are a tenth of one here.
 	// And the app is open to this machine alone, never to the network it is on.
-	const instead = [["--ms 4000", "--ms 100"], ["made-up-app.js --port", "made-up-app.js --host 127.0.0.1 --port"]];
+	const instead = [["--ms 4000", "--ms 100"], ["--local-port", "--host 127.0.0.1 --local-port"]];
 	const here = (text) => {
 		let out = text.replaceAll(GUEST, root).replaceAll("/proc/sys/kernel/random/boot_id", join(root, ".boot_id")).replaceAll("/proc/uptime", join(root, ".uptime")).replaceAll("/proc/meminfo", join(root, ".meminfo")).replaceAll("/dev/shm", join(root, ".shm"));
 		for (const [theirs, ours] of instead) out = out.replaceAll(theirs, ours);
+		// A sandbox sees its own processes alone, so a look through them here is through this one's groups (0: its own).
+		out = out.replaceAll("pgrep -f", `pgrep -g ${[0, ...[...children].map(({ pid }) => pid)].join(",")} -f`);
 		for (const [port, mine] of ports) out = out.replaceAll(`port ${port}`, `port ${mine}`);
 		return out;
 	};
@@ -242,8 +244,9 @@ export function localMachine(box) {
 		},
 		pause: async () => signal("SIGSTOP"),
 		async resume() {
-			if (faults.losesProcess) signal("SIGKILL");
-			else signal("SIGCONT");
+			signal(faults.losesProcess ? "SIGKILL" : "SIGCONT");
+			// Lost before the wake is over, as a process that did not outlive a pause is.
+			for (let i = 0; faults.losesProcess && children.size > 0 && i < 300; i++) await sleep(10);
 			if (faults.losesFile) rmSync(join(root, "files"), { recursive: true, force: true });
 		},
 		async stop() {

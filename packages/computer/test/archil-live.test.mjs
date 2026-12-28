@@ -384,6 +384,8 @@ test("the facts say when a fork loses its rule, and are unproven when one cannot
 	assert.match(facts["longest-time"], /^24 h accepted; 36 h refused/);
 	assert.match(facts["time-up-pause"], /^it pauses after .* and wakes with its programs running$/);
 	assert.match(facts["time-up-delete"], /^it is gone after /);
+	const died = await live(["--only", "facts"], { faults: { losesProcess: true } });
+	assert.match(died.check("facts").data.facts.find(({ id }) => id === "time-up-pause").saw, /^it pauses after .*, but its programs are gone$/);
 	const untold = await live(["--only", "facts"], { loadArchil: async () => { throw new Error("no SDK here"); } });
 	assert.equal(untold.check("facts").status, "unproven");
 	assert.match(untold.check("facts").summary, /not lost-answer$/);
