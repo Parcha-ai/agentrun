@@ -5,7 +5,7 @@ import { BODY_FIELDS, MESSAGE_FIELDS } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "../errors.js";
 import { cutHanded, handedSecretValues } from "../handed-values.js";
 import { furtherCut, messageRefusal, UNCHECKED_TEXT } from "../message-check.js";
-import { answerText, answerWords, readAnswers, validateAnswers } from "../question-answers.js";
+import { answerText, answerWords, lateAnswerText, lateWords, readAnswers, validateAnswers } from "../question-answers.js";
 import { DEFAULT_HARNESS } from "../harness.js";
 import { RUN_EGRESS_OPEN } from "../run-egress.js";
 import type { createIdempotency } from "../idempotency.js";
@@ -27,6 +27,10 @@ import { ID, isObject, type Json, unknownFields } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
 
 export const MAX_MESSAGE = 20_000;
+/** In front of words that came after their question was answered (`if_answered: "pass_on"`). */
+const PASSED_ON = "This came after the question was answered. It is not the answer.";
+/** How often a message with `if_answered` reads the run again when it moved between the check and the write. */
+const PASS_ON_WRITES = 10;
 /** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
 /** Why an approval's answer with a note is refused on a run whose computer has open egress (answerApproval). */
 const OPEN_RUN_NOTE = "Notes aren't passed to the agent of a run whose computer has open egress, so nothing was answered. Answer again without a note: a Deny then tells the agent only that you declined.";
@@ -220,6 +224,15 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     // message shape first, leaving turn eligibility and launch secrets to a fresh write.
     const extra = [...unknownFields(body, [...MESSAGE_FIELDS, "trigger_firing", ...(byHost(req) ? ["expected_turn_id"] : [])]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
     if (extra.length) throw invalid(extra);
+    // `if_answered: "pass_on"`: the answer to the question it names, and once that was answered, a plain message.
+    const passOn = body.if_answered !== undefined;
+    if (passOn) {
+      const refused = (reason: string, message: string) => invalid([{ field: "if_answered", reason, message }]);
+      if (body.if_answered !== "pass_on") throw refused("not_an_option", "if_answered is pass_on when sent");
+      if (body.question_asked_at === undefined) throw refused("not_allowed", "if_answered goes with question_asked_at, the question the message answers.");
+      const beside = (["trigger_firing", "follow_up_after", "max_cost_usd", "model_access"] as const).find((field) => body[field] !== undefined);
+      if (beside || body.expect_mode === "steer" || body.expect_mode === "follow_up") throw refused("not_allowed", `if_answered goes with an answer: send it without ${beside ?? "expect_mode, or with expect_mode answer"}.`);
+    }
     // `model_access`: the run leaves its host's model login for the key this message hands, or goes on at a newer sign-in
     // of it, the host's decision alone, as the login was at its start (routes/run-create.ts).
     const moves = body[MODEL_ACCESS_FIELD] !== undefined;
@@ -285,7 +298,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       // Before anything is read, sent or written for it. A repeat of a message taken while the setting was on is answered above.
       if (fileIds?.length && !messageFilesOn) throw unsupported("messages.files", `Files on a message are off on this server: its operator turns them on by starting it with ${MESSAGE_FILES_ENV}=1.`);
       if (fileIds?.length && filesUnchecked(req)) throw unsupported("messages.files", "This server checks each message's text before it is sent, and takes files only from its own backend: send the message without file_ids.");
-      if (structured) validateAnswers(run, asked, answers);
+      // A late answer (`if_answered`) has no question left to be checked against.
+      if (structured && !(passOn && run.questionAskedAt !== asked)) validateAnswers(run, asked, answers);
       // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
       const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
       const move = signIn ? await signInMove(run, signIn) : moves ? await keyMove(run, secrets.model!, Object.keys(secrets.keys ?? {})) : undefined;
@@ -313,10 +327,12 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       // nothing the host's text did not (furtherCut).
       const heldNow = async () => [...(structured ? serverSecrets() : []), ...(await heldValues(run.id))];
       let cutFor = [...handedSecretValues(secrets), ...(await heldNow())];
+      // With `if_answered` no label may be looked up at the write, so the host is shown the picks too.
+      const typed = passOn ? lateWords : answerWords;
       let hostText: string | undefined;
       const checked = await checkMessage(req, run, async () => {
         cutFor = [...cutFor, ...(await heldNow())];
-        const text = structured ? answerWords(cutHanded(answers, cutFor)) : given;
+        const text = structured ? typed(cutHanded(answers, cutFor)) : given;
         return (hostText = cutHanded(text, cutFor));
       });
       // Its mcp_auth and model_key replace the run's in the steer's own write, so the turn it starts uses them.
@@ -341,10 +357,12 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         // The run as it is now when the host was asked: it may have moved on (ended, its agent archived, waiting on an
         // approval) while it answered, and the message goes to the run it finds, answered as what it became.
         const now = question === undefined && expected === undefined && !checked ? run : await needRun(run.id);
-        const questions = structured ? validateAnswers(now, asked, answers) : undefined;
+        // `if_answered`: the question was answered and the run waits on nothing, so the words go in as a plain message.
+        const late = passOn && mark !== undefined && !now.waitsForPerson;
+        const questions = structured && !late ? validateAnswers(now, asked, answers) : undefined;
         if (target && now.terminalKind !== "completed" && !now.loginStopped) throw turn ? staleTurn() : modeNotExpected(modeOf(now));
-        if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
-        if (question !== undefined && (mark === undefined || now.questionAskedAt !== question || now.ambiguousQuestion)) {
+        if (!late && expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
+        if (!late && question !== undefined && (mark === undefined || now.questionAskedAt !== question || now.ambiguousQuestion)) {
           const why = now.ambiguousQuestion ? "the question timestamp is ambiguous" : now.questionAskedAt === undefined ? "the run waits on no question now (answered meanwhile, or it went on)" : `the run waits on another question, asked at ${now.questionAskedAt}`;
           throw new ApiError("precondition_failed", `Not sent: ${why}. Read the run again.`, { details: { reason: "question_not_pending", question_asked_at: now.questionAskedAt ?? null } });
         }
@@ -352,12 +370,24 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         let said: string | undefined;
         let forget = learn === false;
         let kept: typeof answers;
-        if (structured && questions) {
+        if (late) {
+          const values = [...cutFor, ...(await heldNow())];
+          const cut = structured ? cutHanded(answers, values) : undefined;
+          const shown = cut ? lateWords(cut) : await cutHeld(run.id, given, cutFor);
+          if ((cut && cutHanded(shown, values) !== shown) || (hostText !== undefined && !furtherCut(shown, hostText))) throw messageRefusal(UNCHECKED_TEXT)!;
+          content = `${PASSED_ON}\n\n${cut ? cutHanded(lateAnswerText(cut), values) : shown}`;
+          if (cut && content.length > MAX_MESSAGE) throw invalid([{ field: "answers", reason: "too_long", message: `answers written out as a message are at most ${MAX_MESSAGE} characters` }]);
+          // Learning keeps the person's own words, never the server's sentence.
+          const own = cut ? answerWords(cut) : typeof words === "string" ? await cutHeld(run.id, words, cutFor) : shown;
+          if (cut && (!own || [...own].length > SAID_MAX)) forget = true;
+          if (!forget) said = own;
+        } else if (structured && questions) {
           const values = [...cutFor, ...(await heldNow())];
           kept = cutHanded(answers, values);
           validateAnswers(now, asked, kept);
           const own = answerWords(kept);
-          if (cutHanded(own, values) !== own || (hostText !== undefined && !furtherCut(own, hostText))) throw messageRefusal(UNCHECKED_TEXT)!;
+          const all = typed(kept);
+          if (cutHanded(all, values) !== all || (hostText !== undefined && !furtherCut(all, hostText))) throw messageRefusal(UNCHECKED_TEXT)!;
           if (!own || [...own].length > SAID_MAX) forget = true;
           if (!forget) said = own;
           content = cutHanded(answerText(questions, kept), values);
@@ -373,8 +403,17 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           const row = (await store.runs.get(run.id))!;
           lower = await lowerCapOf(store, row, await readView(req, run.id) as Record<string, any>, lowerTo as number);
         }
-        return message(store, now, content, {
+        // The words are never an answer: the reply says they were passed on, and what they became.
+        const view = late ? await runStatusState(run.id) : undefined;
+        const passedOn = (mode: MessageMode, messageId: string) => {
+          const reply = acknowledge(mode, messageId, mode === "follow_up" ? { status: "queued", state: "working" } : view!);
+          return { ...reply, body: { ...reply.body, passed_on: true } };
+        };
+        const ended = late && now.terminal ? await store.runs.get(run.id) : undefined;
+        const sent = await message(store, now, content, {
           env,
+          ...(late ? { passOn: { mark: mark!, ...(ended?.state === "ended" && ended.endedAt !== null ? { endedAt: ended.endedAt } : {}) } } : {}),
+          ...(key && late ? { anyMode: true, receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: passedOn(mode, messageId) }) } : {}),
           ...(lower ? { lower, beside } : {}),
           ...(files ? { files, beside } : {}),
           ...(secrets.model !== undefined ? { newKey: { beside } } : {}),
@@ -382,18 +421,25 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
           ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),
           ...(move ? { relaunch: move.relaunch } : {}),
-          ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
-          ...(key && before ? { anyMode: true, receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, mode === "follow_up" ? { status: "queued", state: "working" } : before) }) } : {}),
+          ...(key && snapshot && !late ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
+          ...(key && before && !late ? { anyMode: true, receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, mode === "follow_up" ? { status: "queued", state: "working" } : before) }) } : {}),
           ...(kept !== undefined ? { questionAnswers: kept, answers: "question" as const } : {}),
-          ...(said !== undefined ? { said } : {}), ...(forget ? { learn: false as const } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(!structured && (expected === "steer" || expected === "answer") ? { steerOnly: true } : {}) });
+          ...(said !== undefined ? { said } : {}), ...(forget ? { learn: false as const } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(!late && !structured && (expected === "steer" || expected === "answer") ? { steerOnly: true } : {}) });
+        return late ? { ...sent, acknowledgement: passedOn(sent.mode, sent.messageId) } : sent;
       }).catch(async (error: unknown) => {
         if (!(error instanceof CommandRaced)) throw error;
+        const changed = () => new ApiError("unavailable", "The run changed while answering. Retry the same answer with its original key.");
+        // With `if_answered` every outcome is judged anew: its question, another wait, or nothing waited on.
+        if (passOn) {
+          if (attempt < PASS_ON_WRITES) return write(attempt + 1);
+          throw changed();
+        }
         const current = await needRun(run.id);
         if (current.questionAskedAt && !current.ambiguousQuestion && current.questionAskedAt === (asked ?? run.questionAskedAt)) {
           // Releasing the runner's claim can move the mark without changing the question.
           // CommandRaced rolled back the write. Recheck the run and text under a fresh mark.
           if (attempt < 3) return write(attempt + 1);
-          throw new ApiError("unavailable", "The run changed while answering. Retry the same answer with its original key.");
+          throw changed();
         }
         throw new ApiError("precondition_failed", "The question is no longer pending.", { details: { reason: "question_not_pending", question_asked_at: current.questionAskedAt ?? null } });
       });

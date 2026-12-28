@@ -72,9 +72,30 @@ export function validateAnswers(run: RunMoment, asked: unknown, answers: Answer[
   return run.questions;
 }
 
+const inOrder = (answers: Answer[]) => [...answers].sort((a, b) => a.question - b.question);
+
+/** All a person put in answers that came after their question was answered (`if_answered`), picks too: no label is looked
+ *  up then, so the host's message check is shown each. */
+export const lateWords = (answers: Answer[]) => inOrder(answers).flatMap(a => [...picks(a), ...words(a)]).join("\n");
+
 // Each field occupies a quoted string on one line. Escape line separators and direction controls too.
 const quote = (text: string) => JSON.stringify(text).replace(/[\p{Zl}\p{Zp}\p{Cf}\p{Cc}]/gu,
   c => c.split("").map(unit => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0")).join(""));
+
+/** One answer's lines: what was picked, the text and the note. */
+const answerLines = (a: Answer, labels: readonly string[]) => [
+  ...(labels.length ? ["Picked: " + labels.map(quote).join(", ")] : []),
+  ...(a.text?.trim() ? ["Text: " + quote(a.text)] : []),
+  ...(a.note?.trim() ? ["Note: " + quote(a.note)] : []),
+];
+
+/** Answers that came after their question was answered, whose wording may be gone: each by its number alone, its picks as
+ *  sent (never checked as options). */
+export function lateAnswerText(answers: Answer[]): string {
+  for (const [i, a] of answers.entries()) if (a.question < 0) refuse(`answers[${i}].question`, "not_an_option");
+  return inOrder(answers).filter(a => picks(a).length || words(a).length)
+    .flatMap(a => [`Question ${a.question + 1}:`, ...answerLines(a, picks(a))]).join("\n");
+}
 
 export function answerText(questions: Question[], answers: Answer[]): string {
   const byPlace = new Map(answers.map(a => [a.question, a]));
@@ -86,10 +107,7 @@ export function answerText(questions: Question[], answers: Answer[]): string {
       lines.push("not answered");
       continue;
     }
-    const labels = picks(a).map(label => q.options!.find(o => o.label === label)!.label);
-    if (labels.length) lines.push("Picked: " + labels.map(quote).join(", "));
-    if (a.text?.trim()) lines.push("Text: " + quote(a.text));
-    if (a.note?.trim()) lines.push("Note: " + quote(a.note));
+    lines.push(...answerLines(a, picks(a).map(label => q.options!.find(o => o.label === label)!.label)));
   }
   return lines.join("\n");
 }

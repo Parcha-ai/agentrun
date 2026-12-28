@@ -126,10 +126,17 @@ test("two answers at once with if_answered: one is the answer, the other is pass
 
 /** A run of `harness` with no runner: its journal written by hand, so a test says when it asks. */
 async function unrun(t, harness = "pi", options = {}) {
+  // No runner and so no model is called: claude-agent and codex only need to read as set up.
+  for (const name of ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]) {
+    const was = process.env[name];
+    process.env[name] = "fake-test-key";
+    t.after(() => { was === undefined ? delete process.env[name] : (process.env[name] = was); });
+  }
   let db;
-  const server = await serve(t, { runner: false, openStore: async (given) => (db = await openStore(given)), ...options });
+  // The faux model is pi's and claude-agent's; codex runs an OpenAI model, so it starts without the faux.
+  const server = await serve(t, { runner: false, openStore: async (given) => (db = await openStore(given)), ...(harness === "codex" ? { faux: undefined } : {}), ...options });
   const { api, store } = server;
-  assert.equal((await api("POST", "/agents", { definition: { id: "asker", name: "asker", harness, instructions: "Answer.", tools: ["ask_person"] } })).status, 201);
+  assert.equal((await api("POST", "/agents", { definition: { id: "asker", name: "asker", harness, instructions: "Answer.", tools: ["ask_person"], ...(harness === "codex" ? { model: "openai/gpt-6.1-sol" } : {}) } })).status, 201);
   const start = await api("POST", "/agents/asker/runs", { input: { content: "Choose." } });
   assert.equal(start.status, 202, JSON.stringify(start.body));
   const id = start.body.run_id;
@@ -148,7 +155,8 @@ async function unrun(t, harness = "pi", options = {}) {
       ["pi.tool-result", { role: "tool", toolCallId: call, content: [{ type: "text", text: "ok" }] }],
     ]) writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind, model: [{ ...message, timestamp: at }] } });
     await commitWrites(journal, writes, BACKGROUND_CONTEXT);
-    await store.release(held, { state: "parked", wakeAt: Date.now() + 3_600_000 });
+    // Due at once, so the next ask may claim it again: nothing else claims here.
+    await store.release(held, { state: "parked", wakeAt: Date.now() - 1 });
     return new Date(at).toISOString();
   };
   return { server, api, store, db, id, ask, read: async () => (await api("GET", `/runs/${id}`)).body };
@@ -311,5 +319,5 @@ test("a completed run takes late words as its next turn; a person's stop is not 
   await until(api, other, (read) => read.pending?.kind === "stopped", "stopped");
   const refused = await passing(api, other, "us", second);
   assert.deepEqual([refused.status, refused.body.error.details.reason], [412, "question_not_pending"], JSON.stringify(refused.body));
-  assert.deepEqual(await textsOf(store, other), []);
+  assert.deepEqual((await store.commands(other, 0)).filter((command) => command.kind === "steer"), []);
 });

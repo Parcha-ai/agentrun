@@ -356,7 +356,7 @@ export async function message(
   store: RunsStore & Pick<Store, "agents" | "runners" | "settings">,
   moment: RunMoment,
   content: string,
-  { requestId, answers = true, questionAnswers, origin, said, learn, files, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, lower, questionMark, beside, newKey, afterMessageId, relaunch, env }: { /** The message hands a new model key (and the runner beside this server, if any). */ newKey?: NewKey; /** The run moves with this message from the model login it is on (model-access-move.ts): its launch as the message leaves it. */ relaunch?: AccessMove["relaunch"]; /** What the message names as `after_message_id`, checked in its write. */ afterMessageId?: string | null; /** A lower cap (lowerCapOf), written with the steer as the run opens again from the stop it was read at. */ lower?: LowerCap; beside?: BesideRunner; questionMark?: number; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; questionAnswers?: import("./questions.js").Answer[]; origin?: unknown; said?: string; learn?: false; /** Its uploads, checked ready (`file_ids`): their ids go on its row, and the runner puts them in the run's inputs/ before it delivers it (runner/message-files.ts). `keep` keeps them from retention, asked once nothing but the write itself can refuse the message. */ files?: MessageUploads; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean; /** The server's: whose harness table says what a run weighs (refuseNeverFits). */ env?: NodeJS.ProcessEnv } = {},
+  { requestId, answers = true, questionAnswers, origin, said, learn, files, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, lower, questionMark, passOn, beside, newKey, afterMessageId, relaunch, env }: { /** A late answer passed on (`if_answered`). */ passOn?: PassOn; /** The message hands a new model key (and the runner beside this server, if any). */ newKey?: NewKey; /** The run moves with this message from the model login it is on (model-access-move.ts): its launch as the message leaves it. */ relaunch?: AccessMove["relaunch"]; /** What the message names as `after_message_id`, checked in its write. */ afterMessageId?: string | null; /** A lower cap (lowerCapOf), written with the steer as the run opens again from the stop it was read at. */ lower?: LowerCap; beside?: BesideRunner; questionMark?: number; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; questionAnswers?: import("./questions.js").Answer[]; origin?: unknown; said?: string; learn?: false; /** Its uploads, checked ready (`file_ids`): their ids go on its row, and the runner puts them in the run's inputs/ before it delivers it (runner/message-files.ts). `keep` keeps them from retention, asked once nothing but the write itself can refuse the message. */ files?: MessageUploads; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean; /** The server's: whose harness table says what a run weighs (refuseNeverFits). */ env?: NodeJS.ProcessEnv } = {},
 ): Promise<{ mode: MessageMode; messageId: string; skipped?: string; acknowledgement?: CommandReceipt["answer"] }> {
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
@@ -511,9 +511,13 @@ export async function message(
     return { mode, messageId, ...(queued ? { skipped: queued.skipped } : {}) };
   }
   // Answered as what happened: a steer whose run had ended since `moment` was read opened it again, a follow-up.
-  const { skipped, reopened } = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue, steerOnly, receipt && ((as) => receipt(as ?? mode, messageId)), questionMark, anyMode, afterMessageId, env, refuseReopen);
+  const { skipped, reopened } = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue, steerOnly, receipt && ((as) => receipt(as ?? mode, messageId)), questionMark, anyMode, afterMessageId, env, refuseReopen, passOn);
   return { mode: reopened ? "follow_up" : mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
 }
+
+/** A plain message written only while the run is as it was read to wait on nothing (`mark`, its list_mark; CommandRaced
+ *  otherwise), so it never answers a question asked since. `endedAt`: the completed end read, the only one it opens again. */
+export type PassOn = { readonly mark: number; readonly endedAt?: number };
 
 /** A message's uploads, checked ready, and what keeps them for its run from retention. */
 export type MessageUploads = { readonly ids: readonly string[]; readonly keep: () => Promise<void> };
@@ -579,13 +583,14 @@ export type SteerCommand = { kind: "steer"; body: Record<string, unknown> };
  *  ended, in sendCommand's place (a conversation's: store.triggers.message, which may skip it, in words: answered).
  *  `receipt`: a keyed message's receipt, for the mode it is written as (none: the moment's; follow_up where the reopen
  *  took it). Answers whether the reopen took it (`reopened`). */
-async function steerOrReopen(store: RunsStore, moment: RunMoment, command: SteerCommand, launchSealed?: LaunchSealed, firing?: MessageFiring, queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>, steerOnly = false, receipt?: (mode?: MessageMode) => CommandReceipt, questionMark?: number, anyMode = false, afterMessageId?: string | null, env?: NodeJS.ProcessEnv, refuseReopen?: () => Promise<void>): Promise<{ skipped?: string; reopened?: true }> {
+async function steerOrReopen(store: RunsStore, moment: RunMoment, command: SteerCommand, launchSealed?: LaunchSealed, firing?: MessageFiring, queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>, steerOnly = false, receipt?: (mode?: MessageMode) => CommandReceipt, questionMark?: number, anyMode = false, afterMessageId?: string | null, env?: NodeJS.ProcessEnv, refuseReopen?: () => Promise<void>, passOn?: PassOn): Promise<{ skipped?: string; reopened?: true }> {
   // The message's launch secrets (its mcp_auth and model_key, sealed) ride in the same write as its steer, whichever door takes it.
   const named = afterMessageId === undefined ? {} : { afterMessageId };
   const sealedAs = (mode?: MessageMode) => (receipt ? { receipt: receipt(mode), ...(launchSealed ? { launchSealed } : {}), ...named } : launchSealed || afterMessageId !== undefined ? { ...(launchSealed ? { launchSealed } : {}), ...named } : undefined);
   const sealed = receipt && anyMode ? { ...sealedAs(), wakesParked: true as const } : sealedAs();
   const sent = async (): Promise<{ skipped?: string }> => {
-    const skipped = queue ? (await queue(command))?.skipped : void (await sendCommand(store, moment.id, command, questionMark === undefined ? sealed : { ...sealed, questionMark }));
+    const mark = passOn?.mark ?? questionMark;
+    const skipped = queue ? (await queue(command))?.skipped : void (await sendCommand(store, moment.id, command, mark === undefined ? sealed : { ...sealed, questionMark: mark }));
     return skipped === undefined ? {} : { skipped };
   };
   try {
@@ -598,7 +603,7 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
     await refuseNeverFits(store, moment, env);
     await refuseReopen?.();
     try {
-      await store.runs.reopen(moment.id, command, { ...sealedAs("follow_up"), ...(firing ? { firing } : {}) });
+      await store.runs.reopen(moment.id, command, { ...sealedAs("follow_up"), ...(firing ? { firing } : {}), ...(passOn?.endedAt !== undefined ? { endedAt: passOn.endedAt } : {}) });
       return { reopened: true };
     } catch (again) {
       if (again instanceof TurnConflict) throw staleTurn();

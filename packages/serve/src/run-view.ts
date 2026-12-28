@@ -762,6 +762,9 @@ export interface RunMoment {
   readonly questionAskedAt?: string;
   readonly questions?: Question[];
   readonly ambiguousQuestion?: true;
+  /** The run waits for a person (a question, an approval, its cap, a hand-over or sign-in, a stopped turn), also while a
+   *  message it has not taken reads it working: an answer that came too late is never passed on to it (`if_answered`). */
+  readonly waitsForPerson?: true;
   /** The run's harness takes a message mid-turn (pi and every workflow run): else a message to a working run follows the
    *  turn as a new one (follow_up), never a steer it cannot do. */
   readonly steers: boolean;
@@ -842,6 +845,8 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
     ...(question?.kind === "question" && run.rows.filter((event) => event.kind === "waiting" && event.timestamp === question.asked_at
       && (!lastAsk || event === lastAsk || !sameRound(event, lastAsk))).length > 1
       ? { ambiguousQuestion: true as const } : {}),
+    ...(!terminal && (status === "input_required" || waiting !== undefined || pausedWords !== undefined || pausedAt(run, { inFlight: false }) !== undefined
+      || facts.browserAsk() !== undefined || facts.computerAsk?.() !== undefined) ? { waitsForPerson: true as const } : {}),
     // Whether its harness takes a message mid-turn (runs.ts steers): every workflow run, and an agentic run whose harness
     // steers (pi).
     steers: run.kind !== "agentic" || (builtinHarness(run.harness)?.steer ?? false),
