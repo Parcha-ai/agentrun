@@ -992,7 +992,13 @@ export interface components {
     free_model_requests?: number;
   };
   MessageCreate: {
-    content: string;
+    content?: string;
+    answers?: {
+      question: number;
+      picked?: string[];
+      text?: string;
+      note?: string;
+    }[];
     max_cost_usd?: number;
     after_message_id?: string | null;
     question_asked_at?: string;
@@ -1258,6 +1264,10 @@ export interface components {
       trigger_id: string;
       why: string;
       at: string | null;
+      pull_requests?: {
+        repository: string;
+        number: number;
+      }[];
     };
     wake_missed?: {
       at: string;
@@ -1352,6 +1362,17 @@ export interface components {
     pending?: {
       kind: "question";
       question: string;
+      questions?: {
+        question: string;
+        multiSelect: boolean;
+        header?: string;
+        options?: {
+          label: string;
+          description?: string;
+          preview?: string;
+          left_out?: ("description" | "preview")[];
+        }[];
+      }[];
       asked_at: string;
       expires_at?: string;
     } | {
@@ -1869,6 +1890,10 @@ export interface components {
       trigger_id: string;
       why: string;
       at: string | null;
+      pull_requests?: {
+        repository: string;
+        number: number;
+      }[];
     };
     wake_missed?: {
       at: string;
@@ -2031,6 +2056,19 @@ export interface components {
     pending?: {
       kind: "question";
       question: string;
+      questions?: {
+        question: string;
+        multiSelect: boolean;
+        header?: string;
+        options?: {
+          label: string;
+          description?: string;
+          preview?: string;
+          left_out?: ("description" | "preview")[];
+        }[];
+      }[];
+      first_question?: string;
+      question_count?: number;
       asked_at: string;
       expires_at?: string;
     } | {
@@ -2192,6 +2230,25 @@ export interface components {
     session?: string;
     path?: string;
     usage?: components["TimelineUsage"];
+    answers?: {
+      question: number;
+      picked?: string[];
+      text?: string;
+      note?: string;
+    }[];
+    questions?: {
+      question: string;
+      multiSelect: boolean;
+      header?: string;
+      options?: {
+        label: string;
+        description?: string;
+        preview?: string;
+        left_out?: ("description" | "preview")[];
+      }[];
+    }[];
+    first?: number;
+    of?: number;
     sandbox?: {
       policy_version: "sandbox/1";
       surface: "runner" | "computer" | "tool";
@@ -5906,6 +5963,46 @@ export interface operations {
     answer: {
       hold: "agent" | "pending" | "person";
       outcome?: "done" | "cancelled" | "expired";
+    };
+  };
+  handPullRequestEvent: {
+    body: {
+      key: string;
+      pull_request: {
+        repository: string;
+        number: number;
+      };
+      event: "pull_request_review" | "check_runs" | "pull_request";
+      body: {
+        action: "submitted" | "completed" | "closed" | "synchronize";
+        repository: {
+          full_name: string;
+        };
+        pull_request: {
+          number: number;
+          html_url?: string;
+          merged?: boolean;
+          head?: {
+            sha: string;
+          };
+        };
+        review?: {
+          state: string;
+          user: {
+            login: string;
+            type?: string;
+          };
+          html_url?: string;
+        };
+        check_runs?: {
+          name: string;
+          conclusion: "failure" | "timed_out" | "startup_failure" | "action_required";
+          html_url?: string;
+        }[];
+      };
+    };
+    answer: {
+      taken: boolean;
     };
   };
   importRemoteHistory: {

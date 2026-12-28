@@ -1057,7 +1057,9 @@ and the server at most 50 lines in those 5 s whatever the lanes; `refused` count
 this one included, and a `read_shed_suppressed` line says how many lines a window held back.
 
 Every read of a run (a request, the run lister, a webhook's follower) serves its words with held values cut out, and
-the server keeps what it cut so each text is cut once, not on every read. A timeline's long texts are cut in a worker
+the server keeps what it cut so each text is cut once, not on every read. A held value saved, changed or removed has
+every text cut again. A GitHub App's installation token made or gone since does not, for a text that nothing was cut of and that was read
+before the token was made: it can't hold the token. A timeline's long texts are cut in a worker
 thread, the longest in a process of its own sized to the memory left; a cut not made in two minutes answers 503. `AGENTRUN_CUT_CACHE_MB` (default 128, read at
 start) bounds what it keeps, in MiB: past it the runs read longest ago are cut again when next read. It is bounded by
 bytes, not by a count of runs, so runs read in turn stay kept however many there are while they fit. A run of 60 web
@@ -2784,6 +2786,10 @@ on pi, claude-agent, codex, opencode and the ACP harnesses that run on a model k
 program, a backend SDK run and cursor fail as before. Such a run spends only its caller's keys, a completed one too: a
 message that opens a turn without `model_key` is 422 `model_key_required`, nothing written. A run that took the option reads `on_model_key_spent: "wait"`, in
 its start's answer too; absent, it does not wait. `capabilities.features.model_key_spent_wait` says the server takes it.
+While a runner of an earlier build is there, a message that brings a new `model_key` to such a run as it waits, stands
+stopped or has completed is 503 `unavailable`, retryable, as a start that asks to wait is: nothing is written, the key
+is not kept, and the run stays as it is. Stop and cancel check `last_message_id` against the message the run read names as
+`after_message_id`.
 
 **Lowering a cap with a message.** A message to a run that is stopped, or waits on a spent key, may carry
 `max_cost_usd`: a new, lower cap for the whole run, written with the message and in force before the next turn's first
@@ -3315,6 +3321,51 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 
 `bash` and the background tools run only in a box: a runner agent, and a workflow, get no shell on this machine (see [Safety](#safety)). In a
 sandbox place `read`, `write` and `edit` run in the box too.
+
+**Questions with choices.** An agent can call `ask_person` with a single `question` as before, or with
+one to four `questions`. If it sends both, the single question comes first. For example,
+
+```json
+{
+  "questions": [
+    {"question": "Where should the files go?", "header": "Files", "options": [
+      {"label": "Move", "description": "Put them in the archive."},
+      {"label": "Stay", "description": "Leave them in the current folder."}
+    ]},
+    {"question": "What should the folder be called?"}
+  ]
+}
+```
+
+Each question can offer two to four distinct, single-line labels. Use `multiSelect: true` to allow several picks.
+An option can include a `description` and, for a single choice, a `preview` for comparison. A person can always
+write an answer, so leave “Other” out. A question with unusable choices stays open for a written answer.
+An option lists omitted descriptions or previews in `left_out`.
+
+Calls in one model reply share a wait. Only the first four places can offer choices. The wait holds 48,000
+characters, dropping previews from the end first, then choices. The run shows the whole list in `pending.questions`
+and a text version in `pending.question`. A waiting row shows its call’s questions, their zero-based starting
+place `first` and the total `of`. Run lists show the choices for one complete single-choice question without
+previews. Otherwise they give `question_count` for a structured wait. In both cases `first_question` gives the first
+question’s words without numbering or labels.
+
+When `pending.questions` is present, send `answers` to `POST /runs/{id}/messages` with the run’s
+`pending.asked_at` as `question_asked_at`. For example,
+
+```json
+{
+  "question_asked_at": "2026-01-01T12:00:00.000Z",
+  "answers": [
+    {"question": 0, "picked": ["Move"], "note": "Keep the originals."},
+    {"question": 1, "text": "Archive"}
+  ]
+}
+```
+
+Use the zero-based place and exact labels shown. A note goes with a pick. Only a multiple-choice question
+accepts both picks and free text. Omitted questions remain unanswered in the agent’s reply. The message row
+keeps the answer fields. A stale answer gets `412 question_not_pending`. An answer grants no tool approval.
+To answer in one message as before, send `content` alone or with `question_asked_at`.
 
 **Reading an attachment in a workflow.** Add `"tools": ["read"]` to the model node that needs the file.
 Attach it with `file_ids` when starting the run and pass its path in the node's state. For example, the model
@@ -5430,7 +5481,7 @@ agent the tool `wake`; the run then calls it itself, on every harness:
 { "action": "set", "reason": "Look whether the export is done.", "in_s": 3600 }
 ```
 
-While it sleeps, the run reads `completed`, with `wake: {trigger_id, why, at}` beside it, and makes no model call. The
+While it sleeps, the run reads `completed`, with `wake: {trigger_id, why, at}` beside it (and `pull_requests`, those it waits for), and makes no model call. The
 console shows it as Sleeping, with why and until when, and a person can remove the wake there. Each wake is a turn of
 the run: a spend cap a person set on it holds over all of them, and pauses the run when it is reached. A run with no cap
 can wake itself too.
@@ -5453,10 +5504,16 @@ For whoever runs the server:
 - **Triggers.** A wake is a row of `GET /v2/triggers`. While the switch is on, any `message_run` trigger also opens a
   completed run again, once per firing. It never opens a run a person stopped: that firing is `skipped`. With a launch
   hook, only a run's own wake opens a completed run: any other trigger's message to it fails, as with the switch off.
-- **Pull requests** need a GitHub App connected here and a run in no workspace. A run can name any repository the App is
+- **Pull requests** need a GitHub App connected here, for a run in no workspace. A run can name any repository the App is
   installed on; it hears names and links only. An App connected before the switch was on needs Checks: read and the
   events "Pull request review" and "Check run" added on GitHub. The run hears nothing of a new conflict, of all checks
   having passed, or of a check of a fork's, so it sets a time too when it waits for one of them.
+- **Pull requests in a workspace** need a launch hook, whose host has the GitHub App. When a run sets such a wake, the
+  server asks the host whether the pull request is the run's own (kind `pull_request`); no other answer than
+  `{"claimed": true}` sets it. The host tells it by the branch: its name holds the `branch_code` that the ask carries and
+  the tool's `list` shows. The host then sends what happens to `POST /v2/runs/{run_id}/pull-request-events`, and it alone
+  judges whose review counts. It may send no failed checks, so the tool tells such a run to set a time as well and to
+  look. `GET /v2/openapi.json` has both shapes.
 - **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
   untrusted, so they never pass for a person's words.
 

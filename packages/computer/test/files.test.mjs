@@ -1,8 +1,11 @@
 // The files helpers against a fake daemon on in-memory streams: no Go, no Docker.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { getEventListeners } from "node:events";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { DaemonClient, MAX_CHUNK_BYTES, pullTar, pullTarStream, pushTar, readFile, writeFile } from "../dist/index.js";
 
 /**
@@ -539,4 +542,50 @@ test("a push whose begin is refused never reads its source, and lets it go", asy
 	assert.equal(read, false, "the source was read for a push that never began");
 	assert.equal(released, true, "the source was not let go");
 	client.close();
+});
+
+/** A daemon that takes every write of a push. */
+const takesAll = () => fake((request, daemon) => daemon.reply(request, request.method === "tar.push.begin" ? { id: "p" } : request.method === "tar.push.end" ? { bytes: 0 } : {}));
+
+test("a push that can be stopped keeps no piece it has sent, and leaves nothing listening on its signal", async () => {
+	setFlagsFromString("--expose-gc");
+	const gc = runInNewContext("gc");
+	const { client } = takesAll();
+	const { signal } = new AbortController();
+	const pieces = [];
+	let kept;
+	let listening = 0;
+	const source = async function* () {
+		for (let i = 0; i < 40; i++) {
+			const piece = new Uint8Array(MAX_CHUNK_BYTES);
+			pieces.push(new WeakRef(piece));
+			yield piece;
+			listening = Math.max(listening, getEventListeners(signal, "abort").length);
+		}
+		// Still open: what is alive now, the push holds.
+		await tick();
+		gc();
+		kept = pieces.filter((piece) => piece.deref() !== undefined).length;
+	};
+	const pushed = await pushTar(client, "/dst", source(), { signal });
+	assert.equal(pushed.ok, true);
+	assert.ok(kept <= 3, `${kept} of 40 pieces were still held at the push's end`);
+	assert.ok(listening <= 1, `${listening} listeners at once: only the piece waited for may have one`);
+	assert.equal(getEventListeners(signal, "abort").length, 0, "none once it ended");
+});
+
+test("a stop while the source gives nothing ends the push at once, in the daemon too, and leaves nothing listening", async () => {
+	const { client, seen } = takesAll();
+	const stop = new AbortController();
+	const source = async function* () {
+		yield new Uint8Array(MAX_CHUNK_BYTES);
+		yield new Uint8Array(MAX_CHUNK_BYTES);
+		setImmediate(() => stop.abort());
+		await new Promise(() => {});
+	};
+	const pushed = await within(pushTar(client, "/dst", source(), { signal: stop.signal }), 10_000, "the stopped push");
+	assert.equal(pushed.ok, false);
+	assert.equal(pushed.error.code, "aborted");
+	assert.deepEqual(seen.map(({ method }) => method), ["tar.push.begin", "tar.push.write", "tar.push.write", "tar.push.end"]);
+	assert.equal(getEventListeners(stop.signal, "abort").length, 0);
 });

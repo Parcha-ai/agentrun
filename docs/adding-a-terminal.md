@@ -70,7 +70,7 @@ Look in three places each time: the terminal, `agentrun runs get RUN_ID`, and th
 | Attach again within 30 seconds. | The same conversation, with what happened while you were away. |
 | Stay away longer. Then send the run a message and attach. | The run had ended. The message continues it, with the history kept. |
 | Cut the network for 20 seconds with text half typed. | The terminal says it is reconnecting, comes back by itself and keeps the text. What was sent meanwhile is shown once. |
-| Cut it for 2 minutes while the run is idle. | The run has ended: the server drops a silent terminal after about a minute, then holds the run 30 seconds. The terminal says so and how to continue it. |
+| Cut it for 2 minutes while the run is idle. | The run has ended: the server drops a silent terminal after about a minute, then holds the run 30 seconds. The terminal says so and how to continue it (Codex's stays open: the next message goes on with the run). |
 | Attach to a wrong id, an ended run, and a run of another harness. | Each is refused in words. |
 | Take the caller's key away while attached. | The terminal closes within seconds. |
 
@@ -90,7 +90,7 @@ Look in three places each time: the terminal, `agentrun runs get RUN_ID`, and th
 | Press Esc in the middle of a turn. | The turn stops. The run does not. The next message is its next turn. |
 | Send a message, then press Esc before it is read. | The message runs as the next turn. |
 | Press Esc while idle. | Nothing happens. |
-| Stop the run from the API or the console. | The terminal closes, says the run was stopped and prints how to continue it. |
+| Stop the run from the API or the console. | The terminal says the run was stopped. It stays, and the next message goes on with the run, as in `agentrun claude`; or it closes and prints how to continue it. |
 
 ### Approvals
 

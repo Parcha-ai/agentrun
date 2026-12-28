@@ -220,6 +220,10 @@ If the run's session goes away while the TUI is open (its runner handing the run
 says it is reconnecting and comes back by itself, your draft kept. A message sent meanwhile goes back into the box: press
 Enter again once it is back.
 
+The terminal also stays open when the run asks you a question or finishes. It shows the question, and your next message is
+the answer; after the end, your next message goes on with the run. When the run waits for an approval, the terminal says
+so, and the approval is given in the console.
+
 A pane is an earlier kind of Codex run, a live session of its own. `agentrun panes ls` lists the agent's panes (name,
 run, CLI, state, folder), and `agentrun panes rm NAME` removes an ended pane and its folder. The server refuses that
 while the pane is live, for `main`, and for a name it doesn't have. Both commands take `--agent AGENT_ID` to name

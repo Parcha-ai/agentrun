@@ -341,6 +341,7 @@ import { ownedFor, personOf } from "./workspace/owned-computers.js";
 import { namesPaired, pairedRefusal, scopedPairedWords, withPaired } from "./workspace/attached-computers.js";
 import { PairedPresence } from "./workspace/paired-presence.js";
 import { readRoute } from "./workspace/paired-route.js";
+import { type MadeAt, tokenMadeAt } from "./token-made.js";
 import { computerToolDefs, hostToolDefs } from "@parcha/agentrun-kernel/kernel";
 import { freeModelRequestsOf } from "@parcha/agentrun-kernel/kernel/cap";
 import { type ArchilRoutesOptions, createArchilRoutes, liveRunsOnDisk } from "./archil-routes.js";
@@ -1502,6 +1503,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** Those of serverSecrets made while this server runs and soon gone (its GitHub tokens): cut like the rest, but one made
    *  or gone leaves every run's kept listing current (store-view.ts listingDigest). */
   const passingSecrets = () => secretStores?.passingValues() ?? [];
+  /** When one of them was made: a run's texts read before then are not cut again for it (token-made.ts). */
+  const madeAt: MadeAt = (value) => secretStores?.madeAt(value);
   let triggerSettings: Map<string, SealedSettingsOverStore> = new Map();
   // Reads again what another server on the store saved (settings-follow.ts), once this one serves; stopped before the
   // store it reads closes, by the close and by a start that fails.
@@ -2811,7 +2814,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const keyEnv = () => withSavedGateway(own(withSecrets(process.env, "all", storedKeys)), savedGateway);
   // What a run's answers are read from beside the store: the server's own, or, for an answer that may be kept, the same
   // noted as they are read (kept-answers.ts).
-  const viewDepsFor = (origin: string, from: ReadSources = readSources): ViewDeps => ({ origin, serverSecrets: from.serverSecrets, passingSecrets, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses });
+  const viewDepsFor = (origin: string, from: ReadSources = readSources): ViewDeps => ({ origin, serverSecrets: from.serverSecrets, passingSecrets, madeAt, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses });
   // A run's recordings folder on its Archil disk (Mode 2), read-only, where its runner puts each finished file
   // (recordings-disk.ts); null in Mode 1.
   const recordingsOnDisk = (runId: string) => serverRecordingsWorkspace(store, runId, { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl?.makeDisk ? { makeDisk: options.archilControl.makeDisk } : {}) });
@@ -2872,7 +2875,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     liveViewer: (runId: string) => liveViewerLink(store, sealKey, runId, answers(runId)),
     ...(options.cutMs !== undefined ? { cutMs: options.cutMs } : {}),
   };
-  const timelineDepsFor = (from: ReadSources): ServedTimelineDeps => ({ serverSecrets: from.serverSecrets, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses, ...(options.noCostWords ? { costWords: false } : {}) });
+  const timelineDepsFor = (from: ReadSources): ServedTimelineDeps => ({ serverSecrets: from.serverSecrets, madeAt, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses, ...(options.noCostWords ? { costWords: false } : {}) });
   const servedTimelineDeps = timelineDepsFor(readSources);
   const timeline = runTimelineRoute({
     store, servedTimelineDeps, keptAnswers,
@@ -3149,13 +3152,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // with metadata read (tokenForListing); a run's own is minted in the runner (runner/github-app.ts). Every token minted
   // is a server secret while it may be in use.
   mcpServers.appToken = (signal) => githubConnect.tokenForListing(signal);
-  secretStores.add("github-tokens", () => githubConnect.liveTokens(), { passing: true });
+  secretStores.add("github-tokens", () => githubConnect.liveTokens(), { passing: true, madeAt: (token) => githubConnect.tokenMadeAt(token) });
   // The tokens the launch hook's host gave runs (operatorTokens), each until ten minutes past its expiry.
   secretStores.add("operator-github-tokens", () => {
     const now = Date.now();
     for (const [token, expires] of operatorTokens) if (expires + 10 * 60_000 < now) operatorTokens.delete(token);
     return [...operatorTokens.keys()];
-  }, { passing: true });
+  }, { passing: true, madeAt: (token) => (operatorTokens.has(token) ? tokenMadeAt(token, operatorTokens.get(token)!, Date.now()) : undefined) });
   /** The providers a run's allowance may name (a run create's, a trigger target's, a raise's): read from this process's
    *  settings at each check, as GET /settings/prices reads them. */
   const knownProviders: KnownProviders = () => budgetProviders(process.env);
@@ -4309,7 +4312,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await refuseLoginEgressUnkept(store.runners, store.settings, env);
       return signInMoveOf((await store.runs.launch(run.id)).body, heldAccess(access, env));
     },
-    triggers, targets, runWrite, cutHeld,
+    triggers, targets, runWrite, cutHeld, serverSecrets,
     heldValues: (runId) => heldValuesOver(store, sealKey, runId),
     // A console key's or session's message, never a server token's (message-check.ts): put to the launch hook's host first.
     checkMessage: async (req, run, text) => {
@@ -4348,7 +4351,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     scopedOffApiOnlyOrigins, mayHoldSecrets, bodyOf,
   });
   const triggerApi = triggerRoutes({
-    triggers, agents: store.agents, embeddedBackend, bodyOf, send, keyedMake, mayHoldSecrets, withSecretOf,
+    triggers, agents: store.agents, embeddedBackend, byHost, bodyOf, send, keyedMake, mayHoldSecrets, withSecretOf,
     apiOnly: () => options.apiOnly, hasLaunchHook: () => options.launchHook !== undefined,
     givenFor: (source) => adapters.find((a) => a.id === source.kind)?.givenSecret?.(source),
     push: {
@@ -4836,6 +4839,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await timeline(req, res, url, id, ended);
       case "sendMessage":
         return await runCommands.sendMessage(req, res, id);
+      case "handPullRequestEvent":
+        return await triggerApi.handPullRequestEvent(req, res, () => needRun(id));
       case "raiseRunCap": {
         // The run is read once its body is in, right before the raise row is written: the pause the answer names
         // (raiseFollowUpId) is the one the run stands at when its runner takes that row, never one an earlier raise ended
@@ -5724,7 +5729,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const costHeal = startCostHeal(store, log);
   const notices = createRunNotices({
     store, webhooks, slack, push, log,
-    summary: (id) => summaryOverStore(store, id, viewDepsFor(ownOriginOf())),
+    summary: (id) => summaryOverStore(store, id, viewDepsFor(ownOriginOf()), true),
     // A wait is told once, by the card and the row these show: a refused cut is read again, never told from a withheld view.
     view: (id) => viewOverStore(store, id, viewDepsFor(ownOriginOf()), true),
     timeline: (id) => timelineOverStore(store, id, viewDepsFor(ownOriginOf()), true),

@@ -4,7 +4,8 @@
 // The front is a WebSocket server of this file's own speaking the attach frames: the recorded history, then for each
 // turn the TUI sends its ack, the turn back under the TUI's uuid, and the recorded live messages under fresh ids. A
 // turn holding "refuse" is refused; an interrupt is answered; one holding "cut short" stays at its call, with no result, until
-// an interrupt ends it. A step ["pause", ms] ends the attach as a paused run does,
+// an interrupt ends it; one holding "hold at its call" stays there until the next turn is typed, which it takes: the hub
+// then names that one on its next answer. A step ["pause", ms] ends the attach as a paused run does,
 // and the next one takes `ms` to come; ["withdraw", text] has the run's read name that typed message as refused; ["rested"] has it say idle. Prints
 // one JSON line: each capture of the pane, the frames the front got, the shim's request log, and why the shim said it
 // was over, if it did.
@@ -58,6 +59,7 @@ function fresh() {
 }
 
 let cut; // ends the turn that stays at its call
+let held; // goes on with the turn that holds at its call, once it has taken the next one typed
 let pause; // ends the attach as a run's idle pause does
 let wakes = 0; // how long the next attach takes
 const front = createServer((req, res) => res.writeHead(404).end());
@@ -84,15 +86,26 @@ front.on("upgrade", (req, sock) => {
     if (event?.type !== "user") return;
     if (JSON.stringify(event.message?.content).includes("refuse")) return send({ ack: frame.ack, error: { message: "agentrun: the run refused this turn (stand-in)" } });
     send({ ack: frame.ack });
-    hub.message({ type: "user", message: event.message, uuid: event.uuid, session_id: "s", parent_tool_use_id: null });
+    hub.message({ type: "user", message: event.message, uuid: event.uuid, session_id: "s", parent_tool_use_id: null }, event.uuid, [event.uuid]);
     if (event.message.content === "hello from the tui") hub.said("Conversation summarised.");
+    // Taken by the turn at work, as the CLI says it: no turn of its own.
+    if (held) return hub.message({ type: "command_lifecycle", state: "started", command_uuid: event.uuid }), held();
     const messages = fresh();
+    const holds = JSON.stringify(event.message?.content).includes("hold at its call");
     const stays = JSON.stringify(event.message?.content).includes("cut short");
     if (stays) cut = () => ((cut = undefined), send({ message: { ...messages.at(-1), subtype: "error_during_execution", is_error: true, result: undefined } }));
-    for (const message of stays ? messages.slice(0, 2) : messages) {
+    for (const message of stays || holds ? messages.slice(0, 2) : messages) {
       await sleep(150);
       send({ message });
     }
+    // The rest goes through the hub, which names on the answer what the turn took.
+    if (holds) held = async () => {
+      held = undefined;
+      for (const message of messages.slice(2)) {
+        await sleep(150);
+        hub.message(message);
+      }
+    };
   };
   let buf = Buffer.alloc(0);
   sock.on("error", () => {});

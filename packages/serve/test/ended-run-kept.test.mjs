@@ -217,6 +217,50 @@ test("an answer is not kept when its build wrote, read what is never asked again
   assert.equal(await read("run-0", "setting", 10), true, "a setting it was built from moved");
 });
 
+test("plain and calls=whole pages kept from a shared view both follow its mark", { timeout: 30_000 }, async (t) => {
+  const { runTimelines } = await import("../dist/run-reads-over-store.js");
+  const id = "run-shared";
+  const { store, kept } = await bounded(t, [id], 400_000);
+  const release = Promise.withResolvers();
+  let views = 0;
+  const rows = [];
+  const timelines = runTimelines({
+    context: BACKGROUND_CONTEXT,
+    async runView(from) {
+      if (++views === 1) await release.promise;
+      const state = await from.settings.get("view.mark");
+      return { status: state, state, poll_after_ms: 0 };
+    },
+    async timelineRows(_store, _id, _context, calls) {
+      rows.push(calls);
+      return [];
+    },
+  });
+  await store.settings.put("view.mark", "completed");
+  // Hold the first view so both readers take the next one, each with its own rows.
+  const first = timelines.page(store, id, 0, 0, 10);
+  const read = async (calls, started) => JSON.parse(await kept.read(id, `timeline ${calls}`, async (from) => {
+    started?.resolve();
+    const body = await timelines.page(from.store, id, 0, 0, 10, calls);
+    return { body, final: body.final };
+  }));
+  const plain = Promise.withResolvers();
+  const whole = Promise.withResolvers();
+  const one = read(false, plain);
+  await plain.promise;
+  const two = read(true, whole);
+  await whole.promise;
+  release.resolve();
+  await first;
+  assert.deepEqual([(await one).state, (await two).state], ["completed", "completed"]);
+  assert.equal((await read(true)).state, "completed");
+  assert.equal(views, 2);
+  assert.deepEqual(rows, [false, false, true]);
+  await store.settings.put("view.mark", "failed");
+  assert.equal((await read(true)).state, "failed");
+  assert.equal((await read(false)).state, "failed");
+});
+
 test("a live timeline reads its journal once for the view and once for the rows, including outstanding requests", async (t) => {
   const { api, store } = await served(t, { runner: false, listerIdleMs: Infinity });
   for (const id of ["no-such-run", "invalid%20id"]) {

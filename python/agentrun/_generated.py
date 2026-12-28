@@ -1201,6 +1201,12 @@ __all__ = [
     "PutWorkspaceArchilBodyKeys",
     "PutWorkspaceArchilResponse",
     "PutWorkspaceArchilResponseSecret",
+    "QuestionAnswerCreate",
+    "QuestionAnswerCreateAnswersItem",
+    "QuestionAnswerCreateMcpAuthValue",
+    "QuestionAnswerCreateModelAccess1",
+    "QuestionAnswerCreateModelAccess2",
+    "QuestionAnswerCreateTriggerFiring",
     "RaiseRunCapBody",
     "RaiseRunCapBodyLimits",
     "RaiseRunCapBodyLimitsAllowancesItem",
@@ -1374,6 +1380,8 @@ __all__ = [
     "RunNativeUsageTask",
     "RunPaidCallsRefusedItem",
     "RunPending1",
+    "RunPending1QuestionsItem",
+    "RunPending1QuestionsItemOptionsItem",
     "RunPending2",
     "RunPending3",
     "RunPending3Allowance",
@@ -1420,6 +1428,8 @@ __all__ = [
     "RunSummaryNativeUsageReflectionItem",
     "RunSummaryNativeUsageTask",
     "RunSummaryPending1",
+    "RunSummaryPending1QuestionsItem",
+    "RunSummaryPending1QuestionsItemOptionsItem",
     "RunSummaryPending2",
     "RunSummaryPending3",
     "RunSummaryPending3Allowance",
@@ -1436,6 +1446,7 @@ __all__ = [
     "RunSummaryTrigger",
     "RunSummaryWake",
     "RunSummaryWakeMissed",
+    "RunSummaryWakePullRequestsItem",
     "RunSummaryWorkflow",
     "RunSummaryWorkflowCallsItem",
     "RunToolQuotasItem",
@@ -1444,6 +1455,7 @@ __all__ = [
     "RunWaiting",
     "RunWake",
     "RunWakeMissed",
+    "RunWakePullRequestsItem",
     "RunWebRanking",
     "RunWorkflow",
     "RunWorkflowCallsItem",
@@ -1645,12 +1657,15 @@ __all__ = [
     "TimelinePage",
     "TimelinePageInFlightItem",
     "TimelineRow",
+    "TimelineRowAnswersItem",
     "TimelineRowComputerCallsItem",
     "TimelineRowComputerCallsItemStepsItem",
     "TimelineRowComputerCallsItemStepsItemOn",
     "TimelineRowLearnedNodesItem",
     "TimelineRowLearning",
     "TimelineRowMediaJob",
+    "TimelineRowQuestionsItem",
+    "TimelineRowQuestionsItemOptionsItem",
     "TimelineRowSandbox",
     "TimelineRowTrigger",
     "TimelineUsage",
@@ -4116,10 +4131,19 @@ class CostPlan(TypedDict):
     on: Literal["chatgpt", "claude_code"]
 
 
-class RunSummaryWake(TypedDict):
+class _RunSummaryWakeRequired(TypedDict):
     trigger_id: str
     why: str
     at: str | None
+
+
+class RunSummaryWake(_RunSummaryWakeRequired, total=False):
+    pull_requests: list[RunSummaryWakePullRequestsItem]
+
+
+class RunSummaryWakePullRequestsItem(TypedDict):
+    repository: str
+    number: int
 
 
 class RunSummaryWakeMissed(TypedDict):
@@ -4384,7 +4408,30 @@ class _RunSummaryPending1Required(TypedDict):
 
 
 class RunSummaryPending1(_RunSummaryPending1Required, total=False):
+    questions: list[RunSummaryPending1QuestionsItem]
+    first_question: str
+    question_count: int
     expires_at: str
+
+
+class _RunSummaryPending1QuestionsItemRequired(TypedDict):
+    question: str
+    multiSelect: bool
+
+
+class RunSummaryPending1QuestionsItem(_RunSummaryPending1QuestionsItemRequired, total=False):
+    header: str
+    options: list[RunSummaryPending1QuestionsItemOptionsItem]
+
+
+class _RunSummaryPending1QuestionsItemOptionsItemRequired(TypedDict):
+    label: str
+
+
+class RunSummaryPending1QuestionsItemOptionsItem(_RunSummaryPending1QuestionsItemOptionsItemRequired, total=False):
+    description: str
+    preview: str
+    left_out: list[Literal["description", "preview"]]
 
 
 class _RunSummaryPending2Required(TypedDict):
@@ -8262,10 +8309,19 @@ class RunPlanLimit(_RunPlanLimitRequired, total=False):
     resets_at: str
 
 
-class RunWake(TypedDict):
+class _RunWakeRequired(TypedDict):
     trigger_id: str
     why: str
     at: str | None
+
+
+class RunWake(_RunWakeRequired, total=False):
+    pull_requests: list[RunWakePullRequestsItem]
+
+
+class RunWakePullRequestsItem(TypedDict):
+    repository: str
+    number: int
 
 
 class RunWakeMissed(TypedDict):
@@ -8391,7 +8447,28 @@ class _RunPending1Required(TypedDict):
 
 
 class RunPending1(_RunPending1Required, total=False):
+    questions: list[RunPending1QuestionsItem]
     expires_at: str
+
+
+class _RunPending1QuestionsItemRequired(TypedDict):
+    question: str
+    multiSelect: bool
+
+
+class RunPending1QuestionsItem(_RunPending1QuestionsItemRequired, total=False):
+    header: str
+    options: list[RunPending1QuestionsItemOptionsItem]
+
+
+class _RunPending1QuestionsItemOptionsItemRequired(TypedDict):
+    label: str
+
+
+class RunPending1QuestionsItemOptionsItem(_RunPending1QuestionsItemOptionsItemRequired, total=False):
+    description: str
+    preview: str
+    left_out: list[Literal["description", "preview"]]
 
 
 class _RunPending2Required(TypedDict):
@@ -10969,7 +11046,7 @@ class GetRunLearningDiffResponseFilesItem(_GetRunLearningDiffResponseFilesItemRe
 ListAllRunsResponse: TypeAlias = "RunList"
 
 
-SendMessageBody: TypeAlias = "MessageCreate"
+SendMessageBody: TypeAlias = "MessageCreate | QuestionAnswerCreate"
 
 
 class _MessageCreateRequired(TypedDict):
@@ -11009,6 +11086,56 @@ class MessageCreateMcpAuthValue(TypedDict):
 
 
 class MessageCreateTriggerFiring(TypedDict):
+    trigger_id: str
+    firing_id: str
+
+
+class _QuestionAnswerCreateRequired(TypedDict):
+    answers: list[QuestionAnswerCreateAnswersItem]
+    question_asked_at: str
+
+
+class QuestionAnswerCreate(_QuestionAnswerCreateRequired, total=False):
+    max_cost_usd: float
+    after_message_id: str | None
+    follow_up_after: str
+    resolve_only: Literal[True]
+    expect_mode: Literal["answer"]
+    learn: bool
+    model_key: str
+    model_access: QuestionAnswerCreateModelAccess1 | QuestionAnswerCreateModelAccess2
+    mcp_auth: dict[str, QuestionAnswerCreateMcpAuthValue | ComposioRunBinding]
+    trigger_firing: QuestionAnswerCreateTriggerFiring
+    onepassword_token: str
+    keys: dict[str, str]
+
+
+class _QuestionAnswerCreateAnswersItemRequired(TypedDict):
+    question: int
+
+
+class QuestionAnswerCreateAnswersItem(_QuestionAnswerCreateAnswersItemRequired, total=False):
+    picked: list[str]
+    text: str
+    note: str
+
+
+class QuestionAnswerCreateModelAccess1(TypedDict):
+    kind: Literal["model_key"]
+
+
+class QuestionAnswerCreateModelAccess2(TypedDict):
+    kind: Literal["host_login"]
+    provider: Literal["claude"]
+    connection_id: str
+    generation: int
+
+
+class QuestionAnswerCreateMcpAuthValue(TypedDict):
+    headers: dict[str, str]
+
+
+class QuestionAnswerCreateTriggerFiring(TypedDict):
     trigger_id: str
     firing_id: str
 
@@ -11329,6 +11456,10 @@ class TimelineRow(_TimelineRowRequired, total=False):
     session: str
     path: str
     usage: TimelineUsage
+    answers: list[TimelineRowAnswersItem]
+    questions: list[TimelineRowQuestionsItem]
+    first: int
+    of: int
     sandbox: TimelineRowSandbox
     paused: Literal[True]
     refused: Literal[True]
@@ -11362,6 +11493,36 @@ class TimelineUsage(_TimelineUsageRequired, total=False):
     unpriced: int
     upper_bound: Literal[True]
     not_metered: int
+
+
+class _TimelineRowAnswersItemRequired(TypedDict):
+    question: int
+
+
+class TimelineRowAnswersItem(_TimelineRowAnswersItemRequired, total=False):
+    picked: list[str]
+    text: str
+    note: str
+
+
+class _TimelineRowQuestionsItemRequired(TypedDict):
+    question: str
+    multiSelect: bool
+
+
+class TimelineRowQuestionsItem(_TimelineRowQuestionsItemRequired, total=False):
+    header: str
+    options: list[TimelineRowQuestionsItemOptionsItem]
+
+
+class _TimelineRowQuestionsItemOptionsItemRequired(TypedDict):
+    label: str
+
+
+class TimelineRowQuestionsItemOptionsItem(_TimelineRowQuestionsItemOptionsItemRequired, total=False):
+    description: str
+    preview: str
+    left_out: list[Literal["description", "preview"]]
 
 
 class _TimelineRowSandboxRequired(TypedDict):

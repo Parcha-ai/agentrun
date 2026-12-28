@@ -92,27 +92,41 @@ export function recoveryNote(state: SessionState, options: RecoveryOptions = {})
  * turn before, in the harness's own words only. It names each call and says how it ended, and never quotes what a tool was
  * given or answered with (that is data the agent read, not something the harness may speak for), a prompt, or a pending message.
  * `shown`: the calls whose result or error the conversation already carries, in the recovered output of the script that made
- * them (Codex's code mode): for a completed or failed one the note says it is there, never that it is not shown. With none
- * (every other harness), each call's output is not shown here, as it says.
+ * them (Codex's code mode): for a completed or failed one the note says it is there, never that it is not shown.
+ * `above`: the other calls whose output the conversation holds, their own or that of the script that made them. The completed
+ * ones are counted, not listed: the note stays in the conversation, so each line of it is paid for on every request after.
+ * With neither, each call's output is not shown here, as it says.
  * `undefined` when no turn is open.
  */
-export function recoverySystemNote(state: SessionState, shown: ReadonlySet<string> = new Set()): string | undefined {
+export function recoverySystemNote(state: SessionState, shown: ReadonlySet<string> = new Set(), above: ReadonlyMap<string, 'own' | 'script'> = new Map()): string | undefined {
   const turn = openTurn(state);
   if (!turn) return undefined;
   const calls = turn.calls.map((e) => recoveryCall(e, 0));
-  const carried = (c: RecoveryCall) => shown.has(c.callId) && (c.status === 'completed' || c.status === 'failed');
+  const words = (c: RecoveryCall): string | undefined => {
+    if (c.status !== 'completed' && c.status !== 'failed') return undefined;
+    if (shown.has(c.callId)) return endedShown(c);
+    const where = above.get(c.callId);
+    return where && (where === 'own' ? 'failed. Its error is in the conversation above.' : 'failed in a script whose output is in the conversation above.');
+  };
+  const counted = calls.filter((c) => c.status === 'completed' && !shown.has(c.callId) && above.has(c.callId));
+  const listed = calls.filter((c) => !counted.includes(c));
   const lines: string[] = [
     'The harness, not the user, adds this about the turn before this one:',
     '[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log.',
     '',
   ];
   if (calls.length === 0) lines.push('No tool call had started in that turn.');
-  else {
-    lines.push('What the log records about the tool calls since that turn began (none was run again):');
-    for (const c of calls) lines.push(`- ${c.name}, call ${c.callId}: ${carried(c) ? endedShown(c) : ended(c)}`);
-    const unshown = calls.filter((c) => !carried(c)).length;
+  if (counted.length > 0) {
+    const inScript = counted.some((c) => above.get(c.callId) === 'script') ? ' (the output of a script may not include what each of its calls answered)' : '';
+    lines.push(`${counted.length === 1 ? '1 tool call' : `${counted.length} tool calls`} of that turn completed, with the output in the conversation above${inScript}. What was done there is done: do not run it again.`);
+    if (listed.length > 0) lines.push('');
+  }
+  if (listed.length > 0) {
+    lines.push(`What the log records about ${counted.length > 0 ? 'the other' : 'the'} tool calls since that turn began (none was run again):`);
+    for (const c of listed) lines.push(`- ${c.name}, call ${c.callId}: ${words(c) ?? ended(c)}`);
+    const unshown = listed.filter((c) => words(c) === undefined).length;
     if (unshown === calls.length) lines.push('', 'The output of those calls is not shown here. Check the actual state before relying on it.');
-    else if (unshown > 0) lines.push('', 'The output of the other calls is not shown here. Check the actual state before relying on it.');
+    else if (unshown > 0) lines.push('', `The output of the ${unshown === listed.length ? 'listed' : 'other'} calls is not shown here. Check the actual state before relying on it.`);
   }
   lines.push('', 'Check the actual state before repeating anything that may have taken effect, then carry on with the task.');
   return lines.join('\n');

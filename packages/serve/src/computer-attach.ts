@@ -1102,10 +1102,12 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
             return log(`${event}_refused`, { [field]: computer.id, why: "its route left this runner while it attached" });
           }
           await dialer.seen(said.value);
-          if (routed !== undefined) void told(computer.id, presence?.attached(computer.id, false, () => home.get(computer.id) === ws));
+          if (routed !== undefined) await told(computer.id, presence?.attached(computer.id, false, () => home.get(computer.id) === ws));
           // The note a refused or dropped route left (routed.route.refused) goes, now that the box is here; a route of the
           // runner beside this server stays, and the run a dropped route still names, the note alone gone.
-          if (routed !== undefined && routed.route.refused !== null) await replaceRoute(settings!, computer.id, routed.seen, clearedRoute(routed.route, now())).catch(() => undefined);
+          // Read again: the note of a Stop before this dial may have landed since.
+          const noted = routed === undefined ? undefined : await seeRoute(settings!, computer.id).catch(() => undefined);
+          if (noted !== undefined && noted.route.refused !== null && home.get(computer.id) === ws) await replaceRoute(settings!, computer.id, noted.seen, clearedRoute(noted.route, now())).catch(() => undefined);
           log(`${event}_attached`, { [field]: computer.id, driver: said.value.version });
           // Let virtual boards and thermometer bridges wait for admission. Unlike a WebSocket ping this reaches the driver across a relay.
           if (said.value.kind === "embedded" && hub.hello(computer.id) === said.value &&
@@ -1151,7 +1153,15 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
       log("computer_stopped_by_person", { computer: row.id, ...(run !== undefined ? { run } : {}) });
       if (run === undefined || settings === undefined) return;
       const { seen, route } = await seeRoute(settings, row.id);
-      if (route.run === run) await replaceRoute(settings, row.id, seen, { ...(route.runner === null ? EMPTY_ROUTE : route), refused: stoppedAtWords(row.name) });
+      if (route.run !== run) return;
+      await replaceRoute(settings, row.id, seen, { ...(route.runner === null ? EMPTY_ROUTE : route), refused: stoppedAtWords(row.name) });
+      // Let in again since the press, here or on another server: any socket but the pressed one is a later dial, and the
+      // driver dials again only once its person allows it. Then the note goes. Looked at once the note is written, as a
+      // dial reads the note once it is attached: whichever comes second finds the other.
+      const back = relayedPaired.has(row.id) || (hub.online(row.id) && !hub.stopped(row.id)) || (await elsewhere(row.id)) !== undefined;
+      if (!back) return;
+      const noted = await seeRoute(settings, row.id);
+      if (noted.route.refused === stoppedAtWords(row.name)) await replaceRoute(settings, row.id, noted.seen, clearedRoute(noted.route, now()));
     })().catch((error: unknown) => log("computer_stop_unkept", { computer: row.id, error: error instanceof Error ? error.message : String(error), level: "warn" }));
     stopping.add(work);
     void work.finally(() => stopping.delete(work));

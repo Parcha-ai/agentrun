@@ -633,6 +633,31 @@ for (const end of ["stop", "cancel"]) {
   });
 }
 
+for (const [name, first, counted] of [["a withdrawn message that lowered the cap", { max_cost_usd: 2 }, true], ["a withdrawn message that lowered nothing", {}, false]]) {
+  test(`stop and cancel name the newest message as the run read does, after ${name}`, { timeout: 200_000 }, async (t) => {
+    const at = await behindGateway(t);
+    const { runId } = await at.waiting();
+    const old = (await at.read(runId)).after_message_id ?? "none";
+    await at.closeRunner();
+    const sent = await at.send(runId, first);
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    const claim = await at.store.claim(runId, "runner-gone", { leaseMs: 30_000 });
+    assert.ok(claim, "the message opened the run");
+    assert.ok((await at.api("POST", `/runs/${runId}/stop`, {})).status < 300);
+    await at.store.runs.update(claim, { state: "stopped", summary: "stopped by a person", outcome: "stopped" });
+    const id = sent.body.message_id;
+    const [newest, stale] = counted ? [id, old] : [old, id];
+    assert.equal((await at.read(runId)).after_message_id ?? "none", newest);
+    for (const end of ["stop", "cancel"]) {
+      const refused = await at.api("POST", `/runs/${runId}/${end}?last_message_id=${stale}`, {});
+      assert.deepEqual([refused.status, refused.body.error?.details], [412, { reason: "newer_message", last_message_id: newest }], `${end}: ${JSON.stringify(refused.body)}`);
+      const taken = await at.api("POST", `/runs/${runId}/${end}?last_message_id=${newest}`, {});
+      assert.ok(taken.status < 300, `${end}: ${JSON.stringify(taken.body)}`);
+    }
+    assert.equal((await at.read(runId)).status, "cancelled");
+  });
+}
+
 /** A gateway whose first answer calls a tool with a long text, so the run's rows hold one the server's thread never cuts. */
 const LONG_CALL = (posts) => ({ call: () => (posts.n++ === 0 ? { name: "nothing_here", input: { text: "The widget order shipped on time. ".repeat(6000) } } : undefined) });
 
