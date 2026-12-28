@@ -65,7 +65,9 @@ def _proxy_host(entry):
             return None
     except ValueError:
         pass  # DNS name
-    return re.compile(r"(?<![\w.-])" + re.escape(host) + r"(?!\w|[.-]\w)", re.I)
+    if ":" in host:
+        return re.compile(r"(?<![\w.:])" + re.escape(host) + r"(?![\w:]|\.\w)", re.I)
+    return re.compile(r"(?<![\w.-])" + re.escape(host) + r"(?![\w-]|\.[\w-])", re.I)
 
 
 def private_values(pass_env, secrets=()):
@@ -90,7 +92,7 @@ def private_values(pass_env, secrets=()):
             proxy = urlsplit(value if "://" in value else "//" + value)
             if proxy.hostname:
                 hosts.add(proxy.hostname)
-            if proxy.username or proxy.password or proxy.path or proxy.query:
+            if proxy.username or proxy.password or proxy.path.strip("/") or proxy.query:
                 values.add(value)
             values.update(part for part in (proxy.username, proxy.password) if part)
         except ValueError:

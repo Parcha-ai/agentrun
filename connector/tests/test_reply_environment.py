@@ -9,6 +9,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 from agentrun_connector import cli, daemon, replies, session_details
 from agentrun_connector.harnesses import ALL_HARNESSES
@@ -21,8 +23,14 @@ CONFIG = {
 }
 
 
+def proxy_fixture(endpoint, username, password):
+    url = urlsplit(endpoint)
+    return url._replace(netloc=f"{username}:{password}@{url.netloc}").geturl()
+
+
 class RemoteEnvironmentTest(TestCase):
     def setUp(self):
+        self.provider_marker = uuid4().hex
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.binary = self.root / "cli"
         self.enterContext(patch.object(replies, "resolve_binary", return_value=str(self.binary)))
@@ -30,7 +38,7 @@ class RemoteEnvironmentTest(TestCase):
             "HOME": str(self.root), "PATH": os.defpath, "LANG": "C", "TZ": "UTC",
             "XDG_DATA_HOME": str(self.root), "SSL_CERT_FILE": "bundle",
             "HTTPS_PROXY": "https://proxy.example:8443", "no_proxy": "skip.example,local.example",
-            "OPENAI_API_KEY": "sample-provider", "AGENTRUN_TOKEN": "sample-enrollment",
+            "OPENAI_API_KEY": self.provider_marker, "AGENTRUN_TOKEN": uuid4().hex,
             "CUSTOM": "sample-local", "SSH_AUTH_SOCK": "socket", "LC_OTHER_KEY": "extra",
             "AWS_PROFILE": "demo", "NODE_OPTIONS": "extra", "GOOSE_MODE": "auto",
             "COPILOT_ALLOW_ALL": "true", "OPENCODE_CONFIG_CONTENT": "extra",
@@ -99,7 +107,8 @@ class RemoteEnvironmentTest(TestCase):
                     "AWS_PROFILE": "default", "SERVICE_TOKEN": "p4ss"}
         text = ("1 of 20 sessions on us-east-1 took 0.5 seconds with the defaults. "
                 "See http://localhost:3000, 127.0.0.1:5432, [::1], api.internal and proxy.example.org")
-        private = "sample-local p4ss https://u:p@proxy.example:8443 PROXY.example api."
+        proxy = proxy_fixture("https://proxy.example:8443", "u", uuid4().hex)
+        private = f"sample-local p4ss {proxy} PROXY.example api."
         row = {"type": "result", "model": "foundation-1.0", "session_id": "session-102",
                "usage": {"input_tokens": 21}, "result": f"{text} {private}"}
         self.script(f"echo '{json.dumps(row)}'")
@@ -110,7 +119,7 @@ class RemoteEnvironmentTest(TestCase):
                                     "message": {"role": "assistant", "content": row["result"]}}) + "\n")
         candidate = SimpleNamespace(harness="claude", id="example", native_id=row["session_id"],
                                     project_path=str(self.root), usage_path=str(path))
-        with patch.dict(os.environ, {**settings, "HTTPS_PROXY": "https://u:p@proxy.example:8443",
+        with patch.dict(os.environ, {**settings, "HTTPS_PROXY": proxy,
                                      "NO_PROXY": "localhost,127.0.0.1,::1,.internal,api"}):
             result = self.turn("claude", own_permissions=True, pass_env=list(settings))
             secrets = session_details.secret_values(None, list(settings))
@@ -122,11 +131,21 @@ class RemoteEnvironmentTest(TestCase):
         self.assertEqual([entry["text"] for _, entry in entries], [result["reply_text"]])
 
     def test_local_proxy_credentials_stay_private(self):
-        with patch.dict(os.environ, {"HTTP_PROXY": "http://sample-user:sample-pass@localhost:3000",
+        username, password = uuid4().hex, uuid4().hex
+        with patch.dict(os.environ, {"HTTP_PROXY": proxy_fixture("http://localhost:3000", username, password),
                                      "NO_PROXY": "localhost,127.0.0.1,.internal"}):
             secrets = session_details.secret_values(None, ["NO_PROXY"])
-        text = "localhost,127.0.0.1,.internal sample-user sample-pass"
+        text = f"localhost,127.0.0.1,.internal {username} {password}"
         self.assertEqual(session_details.clean(text, secrets), "localhost,127.0.0.1,.internal [redacted] [redacted]")
+
+    def test_proxy_hosts_match_only_complete_names_and_addresses(self):
+        with patch.dict(os.environ, {"HTTP_PROXY": "http://localhost:8080/",
+                                     "NO_PROXY": "cache.example:80,[2001:db8::1]:8080"}):
+            secrets = session_details.secret_values(None)
+        text = "http://localhost:8080/docs cache.example--preview.org [2001:db8::1:2]"
+        self.assertEqual(session_details.clean(text, secrets), text)
+        self.assertEqual(session_details.clean("cache.example:80 [2001:db8::1]", secrets),
+                         "[redacted]:80 [[redacted]]")
 
     def test_failure_hint_and_redaction(self):
         self.script("""echo "Not logged in $CUSTOM $HTTPS_PROXY skip.example" >&2
@@ -135,12 +154,12 @@ class RemoteEnvironmentTest(TestCase):
         result = self.turn("pi", pass_env=["CUSTOM"])
         self.assertIn("append --pass-env OPENAI_API_KEY to your usual connect command", result["error"])
         self.assertNotIn("agentrun connect --allow-remote-commands", result["error"])
-        for value in ("sample-local", "proxy.example", "skip.example", "sample-provider"):
+        for value in ("sample-local", "proxy.example", "skip.example", self.provider_marker):
             self.assertNotIn(value, json.dumps(result))
         self.script('echo "$OPENAI_API_KEY: Not logged in" >&2; exit 1')
         explicit = self.turn("pi", pass_env=["OPENAI_API_KEY"])
         self.assertNotIn("--pass-env", explicit["error"])
-        self.assertNotIn("sample-provider", explicit["error"])
+        self.assertNotIn(self.provider_marker, explicit["error"])
         self.script('echo "Disk full while writing login.log" >&2; exit 1')
         self.assertNotIn("--pass-env", self.turn("pi")["error"])
         self.script("""echo '{"type":"result","model":"proxy.example","result":"ready","usage":{"detail":"sample-local"}}'""")
@@ -156,11 +175,11 @@ class RemoteEnvironmentTest(TestCase):
             "opencode": "OPENCODE_API_KEY", "goose": "OPENROUTER_API_KEY", "cursor": "CURSOR_API_KEY",
             "antigravity": "GOOGLE_API_KEY", "copilot": "GH_TOKEN",
         }.items():
-            with self.subTest(cli=harness), patch.dict(os.environ, {name: "sample-provider"}):
+            with self.subTest(cli=harness), patch.dict(os.environ, {name: self.provider_marker}):
                 result = self.turn(harness, own_permissions=True)
                 self.assertIn(f"append --pass-env {name} to your usual connect command", result["error"])
                 self.assertIn("origin, selections, tool mode and existing --pass-env", result["error"])
-                self.assertNotIn("sample-provider", json.dumps(result))
+                self.assertNotIn(self.provider_marker, json.dumps(result))
 
     def test_connect_local_names_only_and_unknown_login(self):
         args = ["connect", "--state-dir", str(self.root), "--origin", "https://server.example",
