@@ -109,19 +109,24 @@ Read-only turns fail closed if an installed CLI lacks a required isolation flag 
 
 ### Remote turn environment
 
-Remote turns start with a small, documented environment. After upgrading, reconnect with the updated
-connector to restart the daemon. If you use a saved CLI login, keep using it. If a CLI needs a provider
-key or another variable, export it in the environment that starts the daemon and add `--pass-env NAME`
-to your usual connection command. For example, choose one of these equivalent commands:
+Remote turns start with a small, documented environment. After upgrading, reconnect to restart the
+daemon. Saved CLI logins still work. For each extra variable a CLI needs, export it where the daemon
+starts and append `--pass-env NAME` to your usual connect command. Keep your origin, workspace,
+selections, tool mode and existing opt-ins, including all other `--pass-env` flags.
+
+For example, these commands connect Codex to an OSS workspace using an exported provider key.
+Replace the example origin with your server's URL and choose the command for your installation.
 
 ```sh
-agentrun connect --allow-remote-commands --pass-env OPENAI_API_KEY
-npx @parcha/agentrun connect --allow-remote-commands --pass-env OPENAI_API_KEY
-agentrun-connector connect --allow-remote-commands --pass-env OPENAI_API_KEY
+agentrun connect --origin https://your-console.example --workspace-id local \
+  --subscribe-harness codex --allow-remote-commands --pass-env OPENAI_API_KEY
+npx @parcha/agentrun connect --origin https://your-console.example --workspace-id local \
+  --subscribe-harness codex --allow-remote-commands --pass-env OPENAI_API_KEY
+agentrun-connector connect --origin https://your-console.example --workspace-id local \
+  --subscribe-harness codex --allow-remote-commands --pass-env OPENAI_API_KEY
 ```
 
-Keep your usual destination, selections and tool mode. Repeat the flag for each additional variable.
-For example, with Claude Code on Bedrock add `--pass-env CLAUDE_CODE_USE_BEDROCK --pass-env AWS_PROFILE --pass-env AWS_REGION`.
+With Claude Code on Bedrock add `--pass-env CLAUDE_CODE_USE_BEDROCK --pass-env AWS_PROFILE --pass-env AWS_REGION`.
 For Vertex AI add `--pass-env CLAUDE_CODE_USE_VERTEX --pass-env ANTHROPIC_VERTEX_PROJECT_ID --pass-env CLOUD_ML_REGION`
 and, if needed, `--pass-env GOOGLE_APPLICATION_CREDENTIALS`.
 
@@ -131,7 +136,7 @@ so omit the flags to clear it. Each variable is available to **all selected CLIs
 preflight checks and child tools. Only share variables those tools should have. A service must supply
 the variables in its own environment. The connector cannot determine saved login status from session
 discovery. If a turn reports a sign-in failure and a known key is set locally but omitted, the error
-names the variable and shows the reconnect command.
+names the variable and shows the flag to append.
 
 Both tool modes use these defaults for CLI checks and turns:
 
@@ -144,7 +149,7 @@ Both tool modes use these defaults for CLI checks and turns:
 - Certificates and proxies: `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`,
   `CURL_CA_BUNDLE`, plus `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase forms.
 - Only the selected CLI's locations: Claude Code (`CLAUDE_CONFIG_DIR`), Codex (`CODEX_HOME`),
-  pi (`PI_CODING_AGENT_DIR`), OpenCode (`OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR`, `OPENCODE_DATA_DIR`),
+  pi (`PI_CODING_AGENT_DIR`), OpenCode (`OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR`, `OPENCODE_DATA_DIR`, `OPENCODE_DB`),
   Goose (`GOOSE_PATH_ROOT`), Cursor (`CURSOR_CONFIG_DIR`), Antigravity (`AGY_DATA_DIR`),
   Copilot (`COPILOT_HOME`, `GH_CONFIG_DIR`).
 

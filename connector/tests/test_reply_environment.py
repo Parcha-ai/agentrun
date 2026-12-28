@@ -6,10 +6,11 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from agentrun_connector import cli, daemon, replies
+from agentrun_connector import cli, daemon, replies, session_details
 from agentrun_connector.harnesses import ALL_HARNESSES
 
 
@@ -33,6 +34,7 @@ class RemoteEnvironmentTest(TestCase):
             "CUSTOM": "sample-local", "SSH_AUTH_SOCK": "socket", "LC_OTHER_KEY": "extra",
             "AWS_PROFILE": "demo", "NODE_OPTIONS": "extra", "GOOSE_MODE": "auto",
             "COPILOT_ALLOW_ALL": "true", "OPENCODE_CONFIG_CONTENT": "extra",
+            "OPENCODE_DB": str(self.root / "custom.db"),
             **{name: str(self.root / h) for h, name in CONFIG.items()},
         }, clear=True))
 
@@ -74,6 +76,9 @@ class RemoteEnvironmentTest(TestCase):
                                 "HTTPS_PROXY", "no_proxy", CONFIG[harness]}
                     if own:
                         expected.add("SSH_AUTH_SOCK")
+                    if harness == "opencode":
+                        expected.add("OPENCODE_DB")
+                        self.assertEqual(spawn.call_args.kwargs["env"]["OPENCODE_DB"], str(self.root / "custom.db"))
                     for call in spawn.call_args_list:
                         env = call.kwargs["env"]
                         self.assertEqual(set(env), expected | set(replies.unattended_env(harness, own_permissions=own)))
@@ -88,12 +93,39 @@ class RemoteEnvironmentTest(TestCase):
         self.script('if [ "$2" = --help ]; then echo --no-profile; else echo "$GOOSE_MODE:$SSH_AUTH_SOCK"; fi')
         self.assertEqual(self.turn("goose", pass_env=names)["reply_text"], "chat:")
 
+    def test_settings_preserve_text_and_identifiers_while_private_values_stay_redacted(self):
+        settings = {"CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_USE_VERTEX": "0",
+                    "FORMAT": "on", "RETRIES": "2", "TIMEOUT": "0.5", "AWS_REGION": "us-east-1", "CUSTOM": "sample-local",
+                    "SERVICE_TOKEN": "p4ss"}
+        text = "1 of 20 sessions on us-east-1 took 0.5 seconds"
+        private = "sample-local p4ss https://u:p@proxy.example:8443 proxy.example api."
+        row = {"type": "result", "model": "foundation-1.0", "session_id": "session-102",
+               "usage": {"input_tokens": 21}, "result": f"{text} {private}"}
+        self.script(f"echo '{json.dumps(row)}'")
+        path = self.root / "claude" / "projects" / "example" / "session-102.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"type": "assistant", "timestamp": "2026-01-01T00:00:00Z",
+                                    "sessionId": row["session_id"], "cwd": str(self.root),
+                                    "message": {"role": "assistant", "content": row["result"]}}) + "\n")
+        candidate = SimpleNamespace(harness="claude", id="example", native_id=row["session_id"],
+                                    project_path=str(self.root), usage_path=str(path))
+        with patch.dict(os.environ, {**settings, "HTTPS_PROXY": "https://u:p@proxy.example:8443", "NO_PROXY": "api"}):
+            result = self.turn("claude", own_permissions=True, pass_env=list(settings))
+            secrets = session_details.secret_values(None, list(settings))
+            entries, _ = session_details.read_page(candidate, {}, secrets)
+        self.assertEqual(result["model"], row["model"])
+        self.assertEqual(result["native_session_id"], row["session_id"])
+        self.assertEqual(result["usage"], row["usage"])
+        self.assertEqual(result["reply_text"], text + " [redacted]" * 5 + ".")
+        self.assertEqual([entry["text"] for _, entry in entries], [result["reply_text"]])
+
     def test_failure_hint_and_redaction(self):
         self.script("""echo "Not logged in $CUSTOM $HTTPS_PROXY skip.example" >&2
             echo '{"type":"result","model":"proxy.example","result":"sample-local","usage":{"detail":"sample-local"}}'
             exit 1""")
         result = self.turn("pi", pass_env=["CUSTOM"])
-        self.assertIn("agentrun connect --allow-remote-commands --pass-env OPENAI_API_KEY", result["error"])
+        self.assertIn("append --pass-env OPENAI_API_KEY to your usual connect command", result["error"])
+        self.assertNotIn("agentrun connect --allow-remote-commands", result["error"])
         for value in ("sample-local", "proxy.example", "skip.example", "sample-provider"):
             self.assertNotIn(value, json.dumps(result))
         self.script('echo "$OPENAI_API_KEY: Not logged in" >&2; exit 1')
@@ -108,7 +140,7 @@ class RemoteEnvironmentTest(TestCase):
         self.assertNotIn("sample-local", json.dumps(success))
         self.assertNotIn("proxy.example", json.dumps(success))
 
-    def test_sign_in_hints_match_the_cli_and_mode(self):
+    def test_sign_in_hints_preserve_connection_options(self):
         self.script('echo "Warning" >&2; echo "Authentication required"; exit 1')
         for harness, name in {
             "claude": "ANTHROPIC_API_KEY", "codex": "OPENAI_API_KEY", "pi": "GEMINI_API_KEY",
@@ -117,8 +149,8 @@ class RemoteEnvironmentTest(TestCase):
         }.items():
             with self.subTest(cli=harness), patch.dict(os.environ, {name: "sample-provider"}):
                 result = self.turn(harness, own_permissions=True)
-                self.assertIn(f"agentrun connect --allow-remote-commands --pass-env {name} --remote-tools own-config",
-                              result["error"])
+                self.assertIn(f"append --pass-env {name} to your usual connect command", result["error"])
+                self.assertIn("origin, selections, tool mode and existing --pass-env", result["error"])
                 self.assertNotIn("sample-provider", json.dumps(result))
 
     def test_connect_local_names_only_and_unknown_login(self):

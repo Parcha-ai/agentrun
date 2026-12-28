@@ -1016,7 +1016,7 @@ def execute_reply(
     model = _clean_metadata(parsed["model"], secrets)
     if process.returncode != 0:
         err_raw = (stderr or stdout or f"{canonical} exited with status {process.returncode}").strip()
-        hint = sign_in_hint(canonical, stderr + "\n" + stdout, env, own_permissions=own_permissions)
+        hint = sign_in_hint(canonical, stderr + "\n" + stdout, env)
         err_clean, _ = clipped(clean(err_raw, secrets)[:2000 - len(hint)])
         return {
             "status": "failed",

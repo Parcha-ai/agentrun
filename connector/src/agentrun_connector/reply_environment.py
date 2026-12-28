@@ -20,7 +20,7 @@ CONFIG = {
     "claude": {"CLAUDE_CONFIG_DIR"},
     "codex": {"CODEX_HOME"},
     "pi": {"PI_CODING_AGENT_DIR"},
-    "opencode": {"OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_DATA_DIR"},
+    "opencode": {"OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_DATA_DIR", "OPENCODE_DB"},
     "goose": {"GOOSE_PATH_ROOT"},
     "cursor": {"CURSOR_CONFIG_DIR"},
     "antigravity": {"AGY_DATA_DIR"},
@@ -41,9 +41,21 @@ def reply_environment(harness, pass_env, *, own_permissions):
     return {name: os.environ[name] for name in names if name in os.environ}
 
 
+SECRET_NAME = re.compile(r"token|password|passwd|secret|api.?key|access.?key|private.?key|authorization", re.I)
+_CLOUD_SETTINGS = {"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "AWS_REGION", "AWS_DEFAULT_REGION", "CLOUD_ML_REGION"}
+_SCALAR = re.compile(r"[+-]?(?:\d+|\d*\.\d+)|true|false|on|off|yes|no", re.I)
+
+
 def private_values(pass_env):
     """A CLI diagnostic can print just the proxy host, or a single bypass entry."""
-    values = {os.environ[name] for name in pass_env if valid_name(name) and os.environ.get(name)}
+    values = set()
+    for name in pass_env:
+        if not valid_name(name) or name in _CLOUD_SETTINGS:
+            continue
+        value = os.environ.get(name)
+        # Keep arbitrary opt-ins private, but a short switch like 1 or on is normal output too.
+        if value and (SECRET_NAME.search(name) or len(value) >= 6 or not _SCALAR.fullmatch(value)):
+            values.add(value)
     for name in PROXIES:
         value = os.environ.get(name)
         if not value or value == "*":
@@ -81,14 +93,13 @@ _SIGN_IN_ERROR = re.compile(
 )
 
 
-def sign_in_hint(harness, diagnostic, env, *, own_permissions):
+def sign_in_hint(harness, diagnostic, env):
     # Discovery only knows about sessions. A saved login may live in an OS credential store.
     omitted = [name for name in _SIGN_IN_KEYS[harness] if name not in env and os.environ.get(name)]
     if not omitted or not _SIGN_IN_ERROR.search(diagnostic):
         return ""
-    mode = " --remote-tools own-config" if own_permissions else ""
-    return "".join(
-        f"\n{name} is set locally. To share it with remote turns, reconnect with "
-        f"agentrun connect --allow-remote-commands --pass-env {name}{mode}"
+    options = "".join(
+        f"\n{name} is set locally. To share it, append --pass-env {name} to your usual connect command."
         for name in omitted
     )
+    return options + " Keep your origin, selections, tool mode and existing --pass-env flags."
