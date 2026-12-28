@@ -97,15 +97,36 @@ test("the run to show is cut of a secret saved since its listing was built", { t
   assert.ok(!JSON.stringify(body.runs).includes("stale words"), JSON.stringify(body.runs));
 });
 
-test("a run that moved since it was listed stands as it was listed, until it is listed again", { timeout: 60_000 }, async (t) => {
+test("a run that moved since it was listed stands by what it still waits on, else by its row", { timeout: 60_000 }, async (t) => {
   const { store } = await quiet(t);
-  await agent(store, "mine");
-  await store.runs.create({ id: "asking", agentId: "mine", revisionId: "rev-mine", startedAt: 1 }, { body: { input: { content: "Go." }, title: "asking", place: { mode: "runner" } } });
-  const claim = await store.claim("asking", "test-runner", { leaseMs: 600_000 });
-  await store.runs.putListing("asking", await store.runs.listMark("asking"), { item: { run_id: "asking", title: "asking", status: "input_required", pending: question(3) }, cut: "none", status: "input_required", live: false, until: null, flags: 0 });
-  // Listed as asking while its runner held it, which then let go: its question still stands.
-  await store.release(claim, { state: "parked" });
-  assert.deepEqual((await store.runs.standing(["mine"])).get("mine"), { asks: 1, waiting: 0, working: 0, queued: 0, lastAt: 1, top: "asking" });
+  const pending = { question: question(3), approval: { kind: "approval", requested_at: asked(3) }, stopped: { kind: "stopped" } };
+  const none = { asks: 0, waiting: 0, working: 0, queued: 0 };
+  // Listed as each of these while its runner held it, then moved: still at work, let go of, stopped by a person, and
+  // opened again by a message after that.
+  for (const [name, status, held, letGo, stopped, reopened] of [
+    ["question", "input_required", "asks", "asks", null, "asks"],
+    ["approval", "input_required", "waiting", "waiting", null, "waiting"],
+    ["stopped", "input_required", "working", null, null, "working"],
+    ["answered", "input_required", "working", null, null, "working"],
+    ["working", "working", "working", "working", null, "working"],
+    ["queued", "queued", "working", "queued", null, "working"],
+    ["completed", "completed", "working", null, null, "working"],
+  ]) {
+    for (const [move, expected] of Object.entries({ held, letGo, stopped, reopened })) {
+      const id = `${name}-${move.toLowerCase()}`;
+      await agent(store, id);
+      await store.runs.create({ id, agentId: id, revisionId: `rev-${id}`, startedAt: 1 }, { body: { input: { content: "Go." }, title: id, place: { mode: "runner" } } });
+      const claim = await store.claim(id, "test-runner", { leaseMs: 600_000 });
+      if (move === "reopened") await store.runs.update(claim, { state: "stopped", outcome: "stopped" });
+      await store.runs.putListing(id, await store.runs.listMark(id), { item: { run_id: id, title: id, status, pending: pending[name] ?? null }, cut: "none", status, live: false, until: null, flags: 0 });
+      if (move === "held") await store.runs.update(claim, { summary: "On it." });
+      if (move === "letGo") await store.release(claim, { state: "parked" });
+      if (move === "stopped") await store.runs.update(claim, { state: "stopped", outcome: "stopped" });
+      if (move === "reopened") await store.runs.reopen(id, { kind: "steer", body: { text: "Go on." } }, {});
+      const { lastAt: _, top, ...counts } = (await store.runs.standing([id])).get(id);
+      assert.deepEqual([counts, top], [expected ? { ...none, [expected]: 1 } : none, expected ? id : undefined], id);
+    }
+  }
 });
 
 test("a question answered since is not shown, and the next one that still asks is", { timeout: 60_000 }, async (t) => {

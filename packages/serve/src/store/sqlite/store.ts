@@ -2509,10 +2509,11 @@ class SqliteStore implements Store, LeaseStore {
         // Each pending kind says when under a name of its own (run-view.ts Pending).
         const since = `COALESCE(${pending("asked_at")}, ${pending("requested_at")}, ${pending("at")})`;
         // Its listing's status. A run that moved since it was listed has none on its row (runs_list_moved) until it is listed
-        // again: it stands as it was listed, else as its row says. One a person stopped since waits for nobody.
+        // again. What it last waited on still stands, unless a person stopped it; what else it was listed as does not count
+        // against its row: one a message reopened works, whatever its last turn ended as.
         const listed = d.jsonText(listing, ["item", "status"]);
-        const status = `COALESCE(runs.list_status, CASE WHEN runs.state = 'stopped' THEN NULL WHEN ${listed} IN ('input_required', 'working', 'queued') THEN ${listed}
-              WHEN runs.state = 'running' THEN 'working' WHEN runs.state = 'queued' THEN 'queued' END)`;
+        const status = `COALESCE(runs.list_status, CASE WHEN runs.state = 'stopped' THEN NULL WHEN ${listed} = 'input_required' AND ${pending("kind")} <> 'stopped' THEN 'input_required'
+              WHEN runs.state = 'running' THEN 'working' WHEN runs.state = 'queued' THEN 'queued' WHEN ${listed} IN ('working', 'queued') THEN ${listed} END)`;
         // 1 asks, 2 waits for something else, 3 works, 4 is queued. A turn a person stopped waits for nobody.
         const place = `CASE status WHEN 'input_required' THEN CASE kind WHEN 'question' THEN 1 WHEN 'stopped' THEN NULL ELSE CASE WHEN kind IS NOT NULL THEN 2 END END
               WHEN 'working' THEN 3 WHEN 'queued' THEN 4 END`;
