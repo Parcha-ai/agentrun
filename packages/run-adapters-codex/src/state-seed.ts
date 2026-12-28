@@ -184,7 +184,8 @@ const versionOf = (command: string, env: Record<string, string>, signal?: AbortS
     execFile(command, ['--version'], { env, timeout: MAKE_MS, ...(signal ? { signal } : {}) }, (error, stdout) => resolve(error ? undefined : String(stdout).trim()));
   });
 
-export const STATE_SEED_ARGS = ['app-server', '--stdio'] as const;
+// The empty seed home has no session config to disable plugin catalog downloads.
+export const STATE_SEED_ARGS = ['-c', 'features.plugins=false', 'app-server', '--stdio'] as const;
 
 /** app-server started in `env`'s CODEX_HOME until it answers `initialize`, then its input ended and its exit waited on
  *  (killed after EXIT_MS, or at once when `signal` aborts). Resolves with why it failed, or undefined. */
