@@ -1361,6 +1361,12 @@ Route: `POST /runs/{run_id}/cancel`.
 - `--last-message-id STRING` (string): The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen.
 - `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
 
+### `agentrun runs changes RUN_ID`
+
+What a run changed in files, step by step.
+
+Route: `GET /runs/{run_id}/changes`.
+
 ### `agentrun runs computer-call RUN_ID`
 
 Send a run's computer one protocol call.

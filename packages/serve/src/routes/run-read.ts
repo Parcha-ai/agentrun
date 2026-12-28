@@ -14,6 +14,7 @@ import { purgedRun } from "../purged-workflow.js";
 import { ExportFailed, restoreIdsOf } from "../run-export.js";
 import { runRecordings } from "../run-recordings-read.js";
 import { rateOfLimits, runLimitsOf } from "../run-limits.js";
+import type { RunChanges } from "../run-changes.js";
 import type { RunTrace } from "../run-trace.js";
 import type { CostWords } from "../runner/metrics.js";
 import type { RunUsage } from "../run-usage.js";
@@ -45,6 +46,7 @@ interface RunReadDeps {
   scopedRollouts(url: URL): Promise<Record<string, unknown>>;
   rolloutsOf(id: string, url: URL): Promise<Record<string, unknown>>;
   traceOf(id: string, from?: ReadSources, unread?: () => void): Promise<RunTrace>;
+  changesOf(id: string): Promise<RunChanges>;
   readonly log: ((line: string) => void) | undefined;
   /** A run's cut (run-cut.ts runCutValues), which its wake's reason is cut by. */
   runCut(runId: string): Promise<RunCut>;
@@ -54,7 +56,7 @@ interface RunReadDeps {
 
 export function runReadRoutes({
   readSources, keptAnswers, ctx, learning, learningShown, runReadDepsFor, needRun, graphOf,
-  usageOf, exportView, exportBundle, scopedRollouts, rolloutsOf, traceOf, log, runCut, wakes = false,
+  usageOf, exportView, exportBundle, scopedRollouts, rolloutsOf, traceOf, changesOf, log, runCut, wakes = false,
 }: RunReadDeps) {
   /** The run read's costs (A8, store-reads/learning.ts runAllInOverStore): `cost.usd` its own spend, the
    *  job's (its compile turn is learning's), null while unknown; what learning spent for it
@@ -277,5 +279,11 @@ export function runReadRoutes({
     }));
   }
 
-  return { runRead, getRun, getRunGraph, getRunUsage, getRunExport, listRollouts, listRunRollouts, listRunRecordings, getRunTrace };
+  async function getRunChanges(res: ServerResponse, id: string) {
+    await needRun(id);
+    // Over the run's served Timeline rows (run-changes.ts), so cut by its one cut; a run withheld is refused (403).
+    return send(res, 200, await changesOf(id));
+  }
+
+  return { runRead, getRun, getRunGraph, getRunUsage, getRunExport, listRollouts, listRunRollouts, listRunRecordings, getRunTrace, getRunChanges };
 }
