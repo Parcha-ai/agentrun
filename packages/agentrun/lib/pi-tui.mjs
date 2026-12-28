@@ -357,9 +357,9 @@ export class PiScreen {
 
   /** A line of the TUI's own in the chat. An error said while no history is drawn (a message the lost connection may
    *  have taken) is said again once one is: the history clears the chat. */
-  say(said, kind = "info") {
+  say(said, kind = "info", cut = inertPlain) {
     // Cut as a name or refusal is: the words may be the dial's (an error it threw, a phase), not this file's own.
-    const text = inertPlain(said);
+    const text = cut(String(said));
     if (kind === "error" && !this.synced) this.held.push(text);
     this.chat.addChild(new T.Spacer(1));
     this.chat.addChild(new T.Text(kind === "error" ? RED(text) : kind === "warning" ? YELLOW(text) : DIM(text), 1, 0));
@@ -452,7 +452,8 @@ export class PiScreen {
     this.queued = undefined;
     this.background = 0;
     this.detached(mode === "paused" ? PAUSED_LINK : mode === "completed" ? "ended, send a message to continue" : "waiting for your answer");
-    if (!same && notice) this.say(notice);
+    // A question is the run's own words: its joiners stay, as in a message.
+    if (!same && notice) this.say(notice, "info", inert);
     this.drawStatus();
   }
 

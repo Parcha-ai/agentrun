@@ -16,7 +16,7 @@ import xterm from "@xterm/headless";
 import { WebSocketServer } from "ws";
 import { panePrintable, spoken } from "../lib/pane.mjs";
 import { PI } from "../lib/pi.mjs";
-import { commandFor, footerLine, inert, NEW_RUN, NOT_OFFERED, PiScreen, runPiTui } from "../lib/pi-tui.mjs";
+import { commandFor, footerLine, inert, NEW_RUN, NOT_OFFERED, parkOf, PiScreen, runPiTui } from "../lib/pi-tui.mjs";
 import { runTui } from "../lib/run-tui.mjs";
 
 const TOKEN = "pi-tui-test-token-0123456789";
@@ -1008,4 +1008,14 @@ test("a joiner in a refusal, an agent's name or a waiting tool's name is still c
   );
   assert.ok(runTuiState?.waits?.includes("bash"), JSON.stringify(runTuiState));
   assert.doesNotMatch(runTuiState.waits, JOINER, JSON.stringify(runTuiState));
+});
+
+test("a question the run waits on keeps U+200C and U+200D, as a message does, and is still cut of its controls", () => {
+  const question = "می\u200cروم 👩\u200d💻?";
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-1" });
+  screen.frame({ history: [], open: false });
+  const parked = parkOf({ status: "awaiting_input", pending: { kind: "question", question: `${question}\u200b\x07`, asked_at: "t" } });
+  screen.pause(parked.park, parked);
+  const line = screen.ui.render(110).find((drawn) => drawn.includes("the run asks you:"));
+  assert.ok(line?.includes(`the run asks you: ${question} Your next`), JSON.stringify(line));
 });
