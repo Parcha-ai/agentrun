@@ -83,8 +83,9 @@ export type TimelineEvent = {
   turn_error?: true;
   /** On a `phase` row, what it tells, for the ones a client needs to know without reading the summary: `runner_claimed`,
    *  a runner took the run up, never which runner; `model_note`, the server told the run's model where its computer
-   *  reaches or where the run's files are, which asks nothing of a person; `computer_starting`, the run's computer is
-   *  being made or connected to; `computer_ready`, it is there, and nothing was lost with one before it; `computer_kept`,
+   *  reaches or where the run's files are, or that a person stopped a background command there, which asks nothing of a
+   *  person; `computer_starting`, the run's computer is being made or connected to; `computer_ready`, it is there, and
+   *  nothing was lost with one before it; `computer_kept`,
    *  it is there, the one kept while the run waited; `computer_replaced`, it is there in place of an earlier one, whose
    *  contents are not on it (`computer_replaced_folder_kept`: the run's folder is); `computer_held`, the run pauses and
    *  its computer is kept for it. The server's notes (`origin` `server`): `computer_replaced_note`, the model was told of
@@ -996,7 +997,7 @@ const waitedFirst = (tool: string, result: ToolResultView | undefined, said: str
 };
 
 /** What a server's note is, by its entry's kind and the marks its writer left (runner/adapter-loop.ts). Where the computer
- *  reaches, where its files are, and a cap told before anything has a price are words for the model alone. A replaced
+ *  reaches, where its files are, a command a person stopped, and a cap told before anything has a price are words for the model alone. A replaced
  *  computer's note has no mark. */
 function notePhase(kind: string, data: Obj | undefined): (typeof PHASES)[number] | undefined {
   if (kind === FOLDER_SYNC_FAILED) return "folder_sync_failed";
@@ -1004,7 +1005,7 @@ function notePhase(kind: string, data: Obj | undefined): (typeof PHASES)[number]
     const some = (left: unknown) => Array.isArray(left) && left.length > 0;
     return some(data?.failed) || some(data?.creating) ? "browsers_unreleased" : "browsers_released";
   }
-  if (kind === COMPUTER_NOTE) return data?.reach === true || data?.files === true ? "model_note" : "computer_replaced_note";
+  if (kind === COMPUTER_NOTE) return data?.reach === true || data?.files === true || data?.stopped !== undefined ? "model_note" : "computer_replaced_note";
   if (data?.nonePriced === true) return "model_note";
   return data?.capUsd !== undefined ? "cap_near" : data?.freeLimit !== undefined ? "free_limit_near" : undefined;
 }

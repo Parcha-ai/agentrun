@@ -55,10 +55,12 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
 - **Stopping a background command.** `x` on a command in the terminal's list (`/bashes`) is a `stop_task` with the run's
   own number for it, taken through the door's `stopTask`: whoever may stop the turn may, and a person who may not attach
   cannot. It ends that one command as the run's end ends each (TERM, then KILL 3 s later), and a turn in flight goes on.
-  The model is told once: `stopped by the person at the terminal`, or, when the command ended by itself first (or ended
-  with a code of its own after the signal), that end, and the terminal reads that it had ended already. A sub-agent in
-  the same list, and any id the run has no command under, is refused in one sentence. With a door that has no
-  `stopTask`, the terminal is told to ask the agent.
+  A stop asks the model for no turn: it is told once, beside the person's next message, that they stopped the command, or
+  reads it in the answer of its own background tools before that. The stop is on the run's record, so a later claim says
+  the same. When the command ended by itself first (or ended with a code of its own after the signal), the model is told
+  that end as any other, and the terminal reads that it had ended already. A sub-agent in the same list, and any id the
+  run has no command under, is refused in one sentence. With a door that has no `stopTask`, the terminal is told to ask
+  the agent.
 - **Other control requests.** `get_context_usage` with no `detail` is answered with what the run's CLI says of its
   context (a summary that asks no model), or between turns with what it last said: how full it is, by kind; no names of
   files, tools or servers. Before the first turn, after a stopped one and on a new runner it says to ask again after the

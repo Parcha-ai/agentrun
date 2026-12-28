@@ -53,7 +53,8 @@ const textOf = (message: Obj | undefined): string => {
 };
 
 /** The run's model was told of its computer by the server: that this claim's stands in place of an earlier one, gone with
- *  what was on it; how far it reaches (`reach`); where the run's files are (`files`). `words`: what it was told after the
+ *  what was on it; how far it reaches (`reach`); where the run's files are (`files`); that a person stopped a background
+ *  command there (`stopped`, its key). `words`: what it was told after the
  *  label, as the wrap-up's. `placed`: the conversation holds it from there on (on pi this entry is that message). A row
  *  of its own, the server's, as the wrap-up's, never a person's message; no request, no cost. */
 export const COMPUTER_NOTE = "agentrun.computer_note";

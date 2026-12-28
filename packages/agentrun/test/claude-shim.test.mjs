@@ -1181,6 +1181,12 @@ test("a notice from the run (a system informational message) is drawn as a notic
   assert.equal(shown[0].payload.content, "Background process 1 ended: exited with code 1.");
 });
 
+/** What the TUI's request to stop a background command (`x` in its list) is refused with. */
+const refusalOf = async ({ post, events }) => {
+  await post({ type: "control_request", request_id: "r-x", request: { subtype: "stop_task", task_id: "1" } });
+  return (await events("limit=500&sort_order=asc")).data.find(({ payload }) => payload.response?.request_id === "r-x")?.payload.response.error;
+};
+
 test("a run paused with nothing to do: the TUI stays, nothing dials by itself, and a turn typed or a message's wake dials again, the typed one asking to wake", async (t) => {
   const hub = standIn();
   const asked = [];
@@ -1193,6 +1199,7 @@ test("a run paused with nothing to do: the TUI stays, nothing dials by itself, a
   assert.deepEqual(asked, [false], "no dial while paused");
   assert.equal(shim.paused, true);
   assert.match(JSON.stringify(await events()), /paused after 10 minutes/);
+  assert.match(await refusalOf({ post, events }), /^agentrun: this works once the run goes on: the run is paused after 10 minutes/);
   // A message woke it (the watch's read).
   shim.woken();
   await until(() => !shim.paused);
@@ -1469,12 +1476,13 @@ const STOPPED = "agentrun: the run was stopped from outside this terminal. Its c
 test("a run that waits on its question: the TUI stays, the question is said once however often it is dialed, and the next message is its answer, sent once and drawn once", async (t) => {
   // The run's copy of the answer comes under another uuid; the first message of a new day with a line above it, in the server's own zone.
   for (const copy of ["green", "Today is Monday 28 December 2026 (UTC).\n\ngreen", "Today is Sunday 27 December 2026 (America/Los_Angeles).\n\ngreen"]) {
-    const { run, hub, notices, shown, drawn, type, dialed, isOver, shim } = await sessionLost(t, ASKS);
+    const { run, hub, notices, shown, drawn, type, dialed, isOver, shim, post, events } = await sessionLost(t, ASKS);
     run.leave();
     await dialed();
     assert.deepEqual(await notices(), [ASKED]);
     assert.equal((await shown()).at(-1).type, "result", "the TUI waits for no reply");
     assert.equal(isOver(), false);
+    assert.equal(await refusalOf({ post, events }), `agentrun: this works once the run goes on: ${ASKED.replace(/^agentrun: /, "")}`);
     assert.equal((await type("typed-1", "green")).status, 200);
     // A read from before the answer names the question once more.
     await dialed();
