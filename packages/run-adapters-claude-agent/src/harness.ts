@@ -363,6 +363,11 @@ export const NO_TOOLS_NOTE = 'You have no tools in this session: no shell, file,
 /** What follows the tools note when the session has sub-agents, for the same reason as the skills' one. */
 export const SUBAGENTS_NOTE = 'You also have Agent, SendMessage and TaskStop, for sub-agents of your own. Each has the same app tools as you.';
 
+/** What Claude Code is asked for beside its own nine sections when it summarises the conversation. Those list what the
+ *  user said, not what the user was told, so a summary may leave the answers out, and the model no longer has them. A
+ *  section of its own keeps them apart from the user's words. */
+export const SUMMARY_NOTE = 'After section 9 add one more, "10. Answers given": for each message of the user, in short, the answer the user got to it, with the names, numbers and values in it.';
+
 /** Instructions for enabled built-ins about the session workspace at `/workspace`. */
 export const DRIVE_NOTE =
   'Your working directory, /workspace, is this session\'s own disk: files there are durable (they stay for later turns, on any machine) but not transactional: a command that a crash interrupted may have half-run, so check before you repeat one. Commands end with this turn: nothing keeps running in the background.';
@@ -901,6 +906,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               ],
             },
           ],
+          // The pinned CLI adds this callback's message to its request for the summary, as "Additional Instructions".
+          PreCompact: [{ hooks: [async () => ({ systemMessage: SUMMARY_NOTE })] }],
         };
 
         // A login handed as a token: its token as the host reads it now, for this start of the CLI (a token the host
