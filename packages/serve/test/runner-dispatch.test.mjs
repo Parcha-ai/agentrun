@@ -254,6 +254,35 @@ test("a message no longer tried is tried again ahead of the next one: none passe
   await run;
 });
 
+// An answer or a raise that keeps throwing holds no message back, held ahead of the first message or between two.
+for (const [name, rows] of [
+  ["a raise between two messages", [steer(3), { id: 4, kind: "raise", body: { capUsd: 1 } }, steer(5)]],
+  ["an approval ahead of them", [{ id: 2, kind: "approve", body: { approval: "call-1" } }, steer(3), steer(5)]],
+]) test(`${name} that keeps throwing keeps no message from being handed on, in order, each once`, { timeout: 30_000 }, async (t) => {
+  const given = defer();
+  t.mock.method(console, "warn", (line) => void (/ times and not delivered/.test(line) && given.resolve()));
+  let throws = 1;
+  const through = [];
+  const inner = startingLoop((command) => {
+    if (command.kind !== "steer" || (command.id === 3 && throws-- > 0)) throw new Error("the store is away");
+    through.push(command.id);
+    return { taken: true };
+  });
+  const dispatch = createDispatchLoop({ launchOf: async () => ({ body: piBody }), resolve: () => inner.factory })(deps);
+  const run = dispatch.start(CLAIM);
+  await inner.whenStarted;
+  for (const row of rows) await dispatch.command(row);
+  inner.open();
+  await given.promise;
+  await turnOver();
+  assert.deepEqual(through, [3, 5]);
+  assert.deepEqual(await dispatch.command(steer(6)), { taken: true });
+  await turnOver();
+  assert.deepEqual(through, [3, 5, 6]);
+  inner.finish();
+  await run;
+});
+
 test("a launch naming a harness this runner does not run fails the run in words", async () => {
   const dispatch = createDispatchLoop({
     launchOf: async () => ({ body: { place: { mode: "runner" }, harness: "codex" } }),

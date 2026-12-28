@@ -79,7 +79,7 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
   const early: Command[] = [];
   /** The replay's pass over `early` under way, if any: until it is done, a command waits its turn behind it. */
   let passing: Promise<void> | undefined;
-  /** The rows being tried again while a message is among them: a later message joins them, never passing it. */
+  /** The messages being tried again: a later message joins them, never passing it. */
   let behind: Command[] | undefined;
   /** The messages not delivered though tried REPLAY_TRIES times, in order: the next message tries them again, ahead of
    *  itself. With none they stay untaken for the run's next claim, which a run held for its clients may be long in
@@ -160,14 +160,15 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
   }
 
   /** Hands each of `early` to `loop` in order, those buffered meanwhile too, then calls `passed`; the ones whose delivery
-   *  threw are tried again, in order, until each goes through, the loop has ended, or a row has been tried REPLAY_TRIES
-   *  times (said once; it and the rows still waiting after it are left untaken for the run's next claim, but the run's
-   *  next message tries the messages among them again: `left`). A message is never handed on before an earlier one that
-   *  threw: it waits its turn untried, and `passed` waits for it. Never rejects. */
+   *  threw are tried again, the messages and the other rows each in their own order, so a failing approval or raise holds
+   *  no message back. Each goes on until its rows have gone through, the loop has ended, or a row has been tried
+   *  REPLAY_TRIES times (said once; it and the rows still waiting after it are left untaken for the run's next claim,
+   *  but the run's next message tries the messages again: `left`). A message is never handed on before an earlier one
+   *  that threw: it waits its turn untried, and `passed` waits for it. Never rejects. */
   async function replay(runId: string, loop: Loop, end: Promise<LoopEnd>, passed: () => void, tries = REPLAY_TRIES): Promise<void> {
     let ended = false;
     const loopEnded = end.then(() => undefined, () => undefined).then(() => void (ended = true));
-    let lastError: unknown;
+    const errors = new Map<Command, unknown>();
     const tried = new Map<Command, number>();
     const delivers = async (command: Command): Promise<boolean> => {
       let outcome: Awaited<ReturnType<Loop["command"]>>;
@@ -175,7 +176,7 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
       try {
         outcome = await loop.command(command);
       } catch (error) {
-        lastError = error;
+        errors.set(command, error);
         return false;
       }
       // The runner moved past the row on the dispatch's word (taken), so a refusal is the dispatch's to write: left
@@ -190,11 +191,13 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
       return true;
     };
     // What went wrong, cut of the values the run holds (LoopDeps.redact), as the log may not show them.
-    const why = () => {
-      const text = (lastError as Error)?.message ?? String(lastError);
+    const why = (command: Command) => {
+      const error = errors.get(command);
+      const text = (error as Error)?.message ?? String(error);
       return loopDeps.redact(text);
     };
-    const failed: Command[] = [];
+    const messages: Command[] = [];
+    const others: Command[] = [];
     const release = () => {
       passing = undefined;
       passed();
@@ -204,20 +207,21 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
       // a loop that waits on `delivered` (a run reopened by a follow-up) never goes on with a row still held here. But a
       // message behind a failed one is not tried yet, and `delivered` waits for both.
       for (let command = early.shift(); command; command = early.shift()) {
-        if ((isMessage(command) && failed.some(isMessage)) || !(await delivers(command))) failed.push(command);
+        const failed = isMessage(command) ? messages : others;
+        if ((isMessage(command) && messages.length > 0) || !(await delivers(command))) failed.push(command);
       }
     } finally {
       // In the step that found nothing more held: a command buffered after it starts a pass of its own.
-      if (failed.some(isMessage)) behind = failed;
+      if (messages.length > 0) behind = messages;
       else release();
     }
-    if (failed.length === 0) return;
-    console.warn(`[runner] ${runId}: a ${failed[0]!.kind} row held before its loop was open was not delivered (${why()}); it is tried again while the loop runs, up to ${tries} times in all`);
-    try {
+    const again = async (failed: Command[]): Promise<void> => {
+      if (failed.length === 0) return;
+      console.warn(`[runner] ${runId}: a ${failed[0]!.kind} row held before its loop was open was not delivered (${why(failed[0]!)}); it is tried again while the loop runs, up to ${tries} times in all`);
       for (let wait = REPLAY_RETRY_FIRST_MS; failed.length > 0 && !ended; wait = Math.min(wait * 2, REPLAY_RETRY_MAX_MS)) {
         const count = tried.get(failed[0]!)!;
         if (count >= tries) {
-          console.warn(`[runner] ${runId}: a ${failed[0]!.kind} row held before its loop was open was tried ${count} times and not delivered (${why()}); it and the ${failed.length - 1} after it are left untaken, for the run's next claim`);
+          console.warn(`[runner] ${runId}: a ${failed[0]!.kind} row held before its loop was open was tried ${count} times and not delivered (${why(failed[0]!)}); it and the ${failed.length - 1} after it are left untaken, for the run's next claim`);
           return;
         }
         let timer: NodeJS.Timeout | undefined;
@@ -227,15 +231,18 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
         // The first row again; once it goes through, the rows after it at once, in order, until one throws.
         while (failed.length > 0 && !ended && (await delivers(failed[0]!))) failed.shift();
       }
-    } finally {
-      if (behind === failed) {
-        left = ended ? [] : failed.filter(isMessage);
+    };
+    await Promise.all([
+      again(others),
+      again(messages).finally(() => {
+        if (behind !== messages) return;
+        left = ended ? [] : messages;
         behind = undefined;
         release();
         // The other rows that came meanwhile to a loop not yet open.
         handOn();
-      }
-    }
+      }),
+    ]);
   }
 
   return {
