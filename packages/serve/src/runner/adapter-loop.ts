@@ -3713,8 +3713,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (usagePaused) reopen = {};
           }
         }
-        // A turn read from the record (below) is over: a message handed over from here on is the next turn's, never a steer.
-        holding = spec.record === "loop" && !reopen && recordedTurnEnd(foundEntries, isUsagePause as never) !== undefined;
+        // A CLI's turn that ended before this claim, its runner lost before the run's end: that end is the run's, also where
+        // the session still reads the turn open (its adapter halted it, or a client stopped it), so it is not recovered and
+        // its model is not asked again. One that completed and still reads open holds a message no turn placed: recovered.
+        const endOnRecord = () => {
+          const found = spec.record === "loop" ? recordedTurnEnd(foundEntries, isUsagePause as never) : undefined;
+          return found && (session!.state === "idle" || (session!.state === "open_turn" && found.status !== "completed")) ? found : undefined;
+        };
+        // That turn is over: a message handed over from here on is the next turn's, never a steer.
+        holding = !reopen && endOnRecord() !== undefined;
         opened();
         // A channel call a fault's restart cut off from its pass: its record is written through this one.
         settleCalls();
@@ -4026,11 +4033,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             followedUp = true;
           }
         }
-        // A CLI's turn that ended before this claim, its runner lost before the run's end: that end is the run's, also where
-        // the session still reads the turn open (its adapter halted it, or a client stopped it), so it is not recovered and
-        // its model is not asked again. One that completed and still reads open holds a message no turn placed: recovered.
-        const found = spec.record === "loop" && !served && !followedUp && !firstUnplaced && !pendingLookBack ? recordedTurnEnd(foundEntries, isUsagePause as never) : undefined;
-        const recorded = found && (session!.state === "idle" || (session!.state === "open_turn" && found.status !== "completed")) ? found : undefined;
+        const recorded = !served && !followedUp && !firstUnplaced && !pendingLookBack ? endOnRecord() : undefined;
         if (recorded?.keySpent) spentKey = recorded.keySpent;
         if (recorded?.usageStale) staleReads = 1;
         const fromRecord = recorded ? Promise.resolve(recorded) : undefined;
