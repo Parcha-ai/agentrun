@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-harness-acp, @parcha/agentrun-serve
-kind: fix
----
-An agy pane keeps its conversation across parks and redeploys however long the run lives. The runner keeps agy's conversation stores in the run's journal and writes them back at the next claim. The 8 MiB budget on those records used to count the run's whole journal, every earlier claim's included. A pane that ran a few tool-heavy prompts passed it, and from then on every later claim started agy on an empty home: `agentrun agy --run` after a redeploy opened a blank conversation. Each claim now starts its budget anew (harness-acp `STATE_BASE`). A claim that passes it stops keeping state until the next claim, which gets the files back as of the last take before the stop (`stateFiles`/`restoreState` `lastGood`), never nothing. The run's records have a 64 MiB ceiling of their own (`StateMirror`'s `runBudget`, serve `PANE_STATE_CEILING`). Past it the pane stops keeping state for the run's life, and says so once in the run's timeline and log, naming the bytes. An ACP session's mirror (no base) is unchanged.
