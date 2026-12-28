@@ -1150,6 +1150,24 @@ test("an ended run that a message from elsewhere woke is dialed again, and all o
   assert.deepEqual(await drawn(), [["user", "one more"], ["assistant", "Done too."]]);
 });
 
+test("a line cut and back: each answer names the message the terminal missed, none it had, and the first history of all goes out unchanged", async (t) => {
+  const first = [userSaid("u-1", "one"), modelSaid("a-1", "first"), userSaid("u-had", "typed before the cut")];
+  const hub = standIn({ history: first, open: true });
+  const { events } = await shimOf(t, hub);
+  const call = { type: "assistant", uuid: "a-call", message: { id: "msg-call", role: "assistant", content: [{ type: "tool_use", id: "t-1", name: "mcp__hands__bash", input: { command: "ls" } }] } };
+  const result = userSaid("u-result", [{ type: "tool_result", tool_use_id: "t-1", content: "a.ts" }]);
+  hub.history = { history: [...first, modelSaid("a-had", "to the one before the cut"), userSaid("u-2", "two"), call, result, modelSaid("a-2", "second"), userSaid("u-3", "three"), modelSaid("a-3", "third")], open: false };
+  hub.drop(1006);
+  const messages = async () => (await events("limit=500&sort_order=asc")).data.map((event) => event.payload).filter((payload) => payload.type === "user" || payload.type === "assistant");
+  for (const end = Date.now() + 3_000; (await messages()).length < 10 && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual((await messages()).map((payload) => [payload.uuid, payload.user_message_uuid, payload.user_message_uuids]), [
+    ...["u-1", "a-1", "u-had", "a-had", "u-2"].map((uuid) => [uuid, undefined, undefined]),
+    ["a-call", "u-2", ["u-2"]],
+    ...["u-result", "a-2", "u-3"].map((uuid) => [uuid, undefined, undefined]),
+    ["a-3", "u-3", ["u-3"]],
+  ]);
+});
+
 test("a paused run that went on without this terminal: its end or its question is said; what was typed for the wake goes on with the ended run, and never answers a question it was not typed for", async (t) => {
   const { run, shim, notices, drawn, type } = await sessionLost(t, { ended: "completed", answer: "Done elsewhere." });
   run.leave(1000, "the run is paused");
