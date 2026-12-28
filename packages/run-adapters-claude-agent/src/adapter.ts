@@ -13,7 +13,7 @@ import { accessSync, constants, mkdirSync, rmSync, statSync, writeFileSync } fro
 import { dirname, join } from "node:path";
 import { parseDocument } from "yaml";
 import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type ChildEvent, type GateCall, type HostSkill, type HostTool, type ModelPort, type PlanLimit, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
-import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
+import { abortedOutcome, createSessionController, holdsSubmission, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
 import { bridgeTool, capCutOf, ChildTurns, eachResultBudget, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, summarisedTurnShare, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
@@ -842,6 +842,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
             sentWaiters.delete(submissionId);
           }
         },
+        holds: (id) => holdsSubmission(drive.state(), id),
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no turn to recover");
           const stops = session.haltEpoch;

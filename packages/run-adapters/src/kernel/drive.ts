@@ -125,6 +125,9 @@ export function pendingSubmissions(state: SessionState): Submission[] {
   return state.submissions.filter((s) => s.kind !== "withdraw" && !state.placed.has(s.id) && !state.withdrawn.has(s.id));
 }
 
+/** Whether the session holds the submission of this id, placed or still to be placed, and not withdrawn before it was. */
+export const holdsSubmission = (state: SessionState, id: string): boolean => !state.withdrawn.has(id) && state.submissions.some((s) => s.id === id);
+
 export function hostToolIO(io: EffectIO, ctx: DriveContext, overrides: { signal?: AbortSignal; progress?: (chunk: unknown) => void } = {}): HostToolIO {
   return { signal: overrides.signal ?? io.signal, progress: overrides.progress ?? io.progress, ctx, stepId: io.stepId };
 }
