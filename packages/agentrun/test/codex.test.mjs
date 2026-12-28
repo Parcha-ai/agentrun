@@ -2230,11 +2230,21 @@ test("the terminal kept for a Codex a signal ends: its tty mode read before, put
   for (const mode of ["\x1b[?1049l", "\x1b[?25h", "\x1b[?2004l", "\x1b[?1000l", "\x1b[?1006l", "\x1b[0m"]) assert.ok(written.includes(mode), JSON.stringify(mode));
 });
 
+test("the TUI's config has Codex ask no outside address which features to switch on: the person's [features] table kept, their statsig_gates replaced", async () => {
+  const { tuiConfig } = await import("../lib/codex.mjs");
+  assert.match(tuiConfig(undefined), /\n\[features\]\nstatsig_gates = false\n/);
+  for (const key of ["statsig_gates", '"statsig_gates"']) {
+    const own = tuiConfig(`[features] # mine\n${key} = true\nx = true\n\n[tui]\ntheme = "dark"\n`);
+    assert.match(own, /\n\[features\] # mine\nx = true\nstatsig_gates = false\n\n\[tui\]\n/);
+    assert.deepEqual([own.match(/^\[features\]/gm).length, own.match(/statsig_gates/g).length], [1, 1], "a second table or key would be a config Codex refuses");
+  }
+});
+
 test("the TUI's config puts Codex on its own screen: the person's [tui] table kept, their alternate_screen replaced", async () => {
   const { tuiConfig } = await import("../lib/codex.mjs");
   assert.match(tuiConfig(undefined), /\n\[tui\]\nalternate_screen = "always"\n$/);
   const own = tuiConfig('[tui]\ntheme = "dark"\nalternate_screen = "never"\n\n[features]\nx = true\n');
-  assert.match(own, /\[tui\]\ntheme = "dark"\nalternate_screen = "always"\n\n\[features\]\nx = true\n$/);
+  assert.match(own, /\[tui\]\ntheme = "dark"\nalternate_screen = "always"\n\n\[features\]\nx = true\nstatsig_gates = false\n$/);
   assert.equal(own.match(/alternate_screen/g).length, 1, "one key: a second would be a config Codex refuses");
   assert.equal(tuiConfig('[tui.notifications]\nx = 1\n').match(/^\[tui\]$/gm).length, 1);
   assert.equal(tuiConfig('[tui] # mine\ntheme = "dark"\n').match(/^\[tui\]/gm).length, 1, "a header with a comment is the same table");

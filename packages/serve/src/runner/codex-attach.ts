@@ -429,7 +429,9 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
         imageNames = await boxImageNames(made.client, stopped.signal, log);
       });
       await guarded(async () => {
-        const proc = await call<{ id: string }>(made.client, "process.start", { argv: [made.codex, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, ...(made.env ? { env: made.env } : {}), stdin: true });
+        // It reads none of the session's config, and by default (since 0.180) it asks an outside address which features to
+        // switch on, signed in or not.
+        const proc = await call<{ id: string }>(made.client, "process.start", { argv: [made.codex, "exec-server", "-c", "features.statsig_gates=false", "--listen", "stdio"], cwd: BOX_CWD, ...(made.env ? { env: made.env } : {}), stdin: true });
         if (stopped.signal.aborted) {
           await call(made.client, "process.signal", { id: proc.id, signal: "KILL" }).catch(() => undefined);
           return;

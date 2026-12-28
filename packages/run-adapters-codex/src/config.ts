@@ -59,7 +59,7 @@ export const BUILTINS_OFF: Record<string, boolean> = {
   undo: false,
   // On by default since 0.176: the skills list Codex shows its model would lose every description.
   omit_skill_descriptions: false,
-  // On by default since 0.180: Codex would ask chatgpt.com which of its features to switch on, once it is signed in.
+  // On by default since 0.180: Codex would ask an outside address which of its features to switch on (app-server once it is signed in, its other commands without a sign-in too).
   statsig_gates: false,
 };
 

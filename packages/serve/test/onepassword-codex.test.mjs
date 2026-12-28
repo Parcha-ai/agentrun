@@ -279,6 +279,31 @@ test("a Codex pane on a runner with no keys: a command that asks is refused, say
   assert.equal((await codex.run("cat plain.txt")).output, "nothing to cut here\n");
 });
 
+/** A proxy on loopback that takes no request on: `asked` is each host a program sent through it wanted, `env` names it. */
+async function shutProxy(t) {
+  const asked = [];
+  const server = createHttpServer((request, response) => (asked.push(new URL(request.url, "http://proxy.test").host), response.writeHead(502).end()));
+  server.on("connect", (request, socket) => (asked.push(request.url), socket.on("error", () => {}), socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n")));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => (server.closeAllConnections(), server.close()));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  return { asked, env: { HTTPS_PROXY: url, HTTP_PROXY: url, https_proxy: url, http_proxy: url } };
+}
+
+test("the exec-server a session's sandbox runs asks no outside address which features to switch on", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const mine = await shutProxy(t);
+  const codex = await relayed(t, undefined, undefined, mine.env);
+  assert.equal((await codex.run("echo ran")).output, "ran\n");
+  // The control, started after it: the same program with its defaults does ask, so the check below can fail.
+  const plain = await shutProxy(t);
+  const home = scratch(t);
+  const child = spawn(await codexBinary(), ["exec-server", "--listen", "stdio"], { cwd: home, env: { PATH: process.env.PATH, HOME: home, ...plain.env }, stdio: ["pipe", "ignore", "ignore"] });
+  t.after(() => child.kill("SIGKILL"));
+  for (const end = Date.now() + 20_000; plain.asked.length === 0 && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.notDeepEqual(plain.asked, [], "Codex's defaults ask");
+  assert.deepEqual(mine.asked, []);
+});
+
 // app-server holds the model proxy's key and the pane MCP server's token in its environment. Codex builds a command's
 // environment from that one by the session config's shell_environment_policy, and exec-server applies the same policy
 // to its own: here the pinned exec-server holds both names, as app-server does, and applies the policy the pane writes.
