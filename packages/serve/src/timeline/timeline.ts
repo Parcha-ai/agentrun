@@ -448,8 +448,9 @@ export type TimelineOptions = {
    *  `redact` stops at the head a row shows, so without `input`, `tool_input` reads the arguments as the rows show them,
    *  each string no longer than that head. Arguments `holds` withholds whole have no `tool_input` either way: it reads
    *  them as the call came. `held`: whether a number in the arguments shows a held value (a key that is all digits);
-   *  such a number is shown as "[redacted]". */
-  calls?: { result: number; redact?: (text: string) => string; input?: (text: string, shown: number) => string; held?: (value: number | bigint) => boolean };
+   *  such a number is shown as "[redacted]". `noOutput`: the arguments alone, for a reader of what the calls were asked:
+   *  no `tool_result_text`, whose cut is most of what such a read costs. */
+  calls?: { result: number; noOutput?: true; redact?: (text: string) => string; input?: (text: string, shown: number) => string; held?: (value: number | bigint) => boolean };
 };
 
 /** A tool's calls in a run, and how many failed. */
@@ -1239,7 +1240,7 @@ function createProjector(options: TimelineOptions) {
       tool_result_size_bytes: typeof bytes === "number" ? bytes : utf8Bytes(view.text), round: tool.round, parent_tool_use_id: parent, ...(refused(view) ? { refused: true as const } : {}),
       ...(interrupted ? { interrupted: true as const } : {}),
       ...(lengths ? { tool_result_cut: lengths } : {}),
-      ...(options.calls ? { tool_result_text: resultText(tool.name, view.text) } : {}),
+      ...(options.calls && !options.calls.noOutput ? { tool_result_text: resultText(tool.name, view.text) } : {}),
     });
   };
 
@@ -1542,7 +1543,7 @@ function createProjector(options: TimelineOptions) {
           summary: exit === 0 ? ran : `${ran}: ${exit === null ? "ended by a signal" : exit === undefined ? "its end is not known" : `exit ${exit}`}`,
           tool_name: "bash", tool_use_id: callId, tool_status: exit === 0 ? "success" : "failed",
           tool_result_preview: output || null, tool_result_size_bytes: utf8Bytes(output), source: "user_shell",
-          ...(options.calls ? { tool_result_text: resultText("bash", output) } : {}),
+          ...(options.calls && !options.calls.noOutput ? { tool_result_text: resultText("bash", output) } : {}),
         }));
       }
     } else if (entry.kind === SECRET_AUDIT) {

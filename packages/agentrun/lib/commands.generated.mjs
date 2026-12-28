@@ -3993,6 +3993,28 @@ export const COMMANDS = [
   {
     "command": [
       "runs",
+      "changes"
+    ],
+    "operationId": "getRunChanges",
+    "method": "GET",
+    "path": "/runs/{run_id}/changes",
+    "pathParams": [
+      "run_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "What a run changed in files, step by step"
+  },
+  {
+    "command": [
+      "runs",
       "computer-call"
     ],
     "operationId": "callRunComputer",

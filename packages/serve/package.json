@@ -97,6 +97,7 @@
     "@xterm/addon-serialize": "0.14.0",
     "@xterm/headless": "6.0.0",
     "croner": "11.0.0",
+    "diff": "8.0.4",
     "disk": "1.15.1",
     "fast-xml-parser": "5.12.1",
     "ical.js": "2.2.1",
