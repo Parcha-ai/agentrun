@@ -843,7 +843,7 @@ def execute_reply(
     cwd = project_path
     env = reply_environment(canonical, pass_env, own_permissions=own_permissions)
     env.update(unattended_env(canonical, own_permissions=own_permissions))
-    secrets = sorted(set(secrets) | private_values(pass_env), key=len, reverse=True)
+    secrets = private_values(pass_env, secrets)
     run_timeout = float(timeout or os.environ.get("AGENTRUN_REPLY_TIMEOUT_SECONDS", DEFAULT_REPLY_TIMEOUT))
     started = time.monotonic()
     deadline = started + run_timeout

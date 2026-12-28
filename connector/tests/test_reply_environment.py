@@ -97,8 +97,9 @@ class RemoteEnvironmentTest(TestCase):
         settings = {"CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_USE_VERTEX": "0",
                     "FORMAT": "on", "RETRIES": "2", "TIMEOUT": "0.5", "AWS_REGION": "us-east-1", "CUSTOM": "sample-local",
                     "AWS_PROFILE": "default", "SERVICE_TOKEN": "p4ss"}
-        text = "1 of 20 sessions on us-east-1 took 0.5 seconds with the defaults"
-        private = "sample-local p4ss https://u:p@proxy.example:8443 proxy.example api."
+        text = ("1 of 20 sessions on us-east-1 took 0.5 seconds with the defaults. "
+                "See http://localhost:3000, 127.0.0.1:5432, [::1], api.internal and proxy.example.org")
+        private = "sample-local p4ss https://u:p@proxy.example:8443 PROXY.example api."
         row = {"type": "result", "model": "foundation-1.0", "session_id": "session-102",
                "usage": {"input_tokens": 21}, "result": f"{text} {private}"}
         self.script(f"echo '{json.dumps(row)}'")
@@ -109,7 +110,8 @@ class RemoteEnvironmentTest(TestCase):
                                     "message": {"role": "assistant", "content": row["result"]}}) + "\n")
         candidate = SimpleNamespace(harness="claude", id="example", native_id=row["session_id"],
                                     project_path=str(self.root), usage_path=str(path))
-        with patch.dict(os.environ, {**settings, "HTTPS_PROXY": "https://u:p@proxy.example:8443", "NO_PROXY": "api"}):
+        with patch.dict(os.environ, {**settings, "HTTPS_PROXY": "https://u:p@proxy.example:8443",
+                                     "NO_PROXY": "localhost,127.0.0.1,::1,.internal,api"}):
             result = self.turn("claude", own_permissions=True, pass_env=list(settings))
             secrets = session_details.secret_values(None, list(settings))
             entries, _ = session_details.read_page(candidate, {}, secrets)
@@ -118,6 +120,13 @@ class RemoteEnvironmentTest(TestCase):
         self.assertEqual(result["usage"], row["usage"])
         self.assertEqual(result["reply_text"], text + " [redacted]" * 5 + ".")
         self.assertEqual([entry["text"] for _, entry in entries], [result["reply_text"]])
+
+    def test_local_proxy_credentials_stay_private(self):
+        with patch.dict(os.environ, {"HTTP_PROXY": "http://sample-user:sample-pass@localhost:3000",
+                                     "NO_PROXY": "localhost,127.0.0.1,.internal"}):
+            secrets = session_details.secret_values(None, ["NO_PROXY"])
+        text = "localhost,127.0.0.1,.internal sample-user sample-pass"
+        self.assertEqual(session_details.clean(text, secrets), "localhost,127.0.0.1,.internal [redacted] [redacted]")
 
     def test_failure_hint_and_redaction(self):
         self.script("""echo "Not logged in $CUSTOM $HTTPS_PROXY skip.example" >&2

@@ -1,5 +1,6 @@
 """Local environment policy shared by remote CLI probes and turns."""
 
+from ipaddress import ip_address
 import os
 import re
 from urllib.parse import urlsplit
@@ -49,11 +50,30 @@ _CLOUD_SETTINGS = {
 _SCALAR = re.compile(r"[+-]?(?:\d+|\d*\.\d+)|true|false|on|off|yes|no", re.I)
 
 
-def private_values(pass_env):
-    """A CLI diagnostic can print just the proxy host, or a single bypass entry."""
-    values = set()
+def _proxy_host(entry):
+    host = entry.strip()
+    if not host or host.startswith((".", "*")) or "/" in host:
+        return None
+    # NO_PROXY may include a port, a bracketed IPv6 address or a bare IPv6 literal.
+    if host.startswith("[") or host.count(":") == 1:
+        host = host.split("]", 1)[0][1:] if host.startswith("[") else host.split(":", 1)[0]
+    host = host.rstrip(".")
+    if not host or host.lower() == "localhost":
+        return None
+    try:
+        if ip_address(host).is_loopback:
+            return None
+    except ValueError:
+        pass  # DNS name
+    return re.compile(r"(?<![\w.-])" + re.escape(host) + r"(?!\w|[.-]\w)", re.I)
+
+
+def private_values(pass_env, secrets=()):
+    """Redact complete values before matching individual proxy hosts."""
+    values = set(secrets)
+    hosts = set()
     for name in pass_env:
-        if not valid_name(name) or name in _CLOUD_SETTINGS:
+        if not valid_name(name) or name in _CLOUD_SETTINGS or name in PROXIES:
             continue
         value = os.environ.get(name)
         # Keep arbitrary opt-ins private, but a short switch like 1 or on is normal output too.
@@ -63,16 +83,20 @@ def private_values(pass_env):
         value = os.environ.get(name)
         if not value or value == "*":
             continue
-        values.add(value)
         if name.lower() == "no_proxy":
-            values.update(part.strip() for part in value.split(",") if part.strip() not in ("", "*"))
+            hosts.update(value.split(","))
             continue
         try:
             proxy = urlsplit(value if "://" in value else "//" + value)
-            values.update(part for part in (proxy.hostname, proxy.username, proxy.password) if part)
+            if proxy.hostname:
+                hosts.add(proxy.hostname)
+            if proxy.username or proxy.password or proxy.path or proxy.query:
+                values.add(value)
+            values.update(part for part in (proxy.username, proxy.password) if part)
         except ValueError:
-            continue
-    return values
+            values.add(value)
+    values.update(pattern for host in hosts if (pattern := _proxy_host(host)))
+    return tuple(sorted(values, key=lambda value: 0 if isinstance(value, re.Pattern) else len(value), reverse=True))
 
 
 _MULTI_PROVIDER = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",

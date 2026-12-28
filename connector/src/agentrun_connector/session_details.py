@@ -38,14 +38,16 @@ def secret_values(credential, pass_env=()):
     values = {v for k, v in os.environ.items() if SECRET_NAME.search(k) and len(v) >= 6}
     if credential:
         values.add(credential)
-    return tuple(sorted(values | private_values(pass_env), key=len, reverse=True))
+    return private_values(pass_env, values)
 
 
 def clean(text, secrets):
     text = text.replace('\0', '\uFFFD').encode('utf-8', errors='replace').decode('utf-8')
     for value in secrets:
         # Short proxy components can be a single letter inside a model or session identifier.
-        if len(value) < 6:
+        if isinstance(value, re.Pattern):
+            text = value.sub("[redacted]", text)
+        elif len(value) < 6:
             text = re.sub(r"(?<![\w.-])" + re.escape(value) + r"(?!\w|[.-]\w)", "[redacted]", text)
         else:
             text = text.replace(value, '[redacted]')
