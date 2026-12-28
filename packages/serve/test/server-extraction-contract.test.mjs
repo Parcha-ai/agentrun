@@ -130,12 +130,12 @@ async function checkRuns(server) {
   assert.equal(working.ended_at, null);
   assert.equal(working.kind, "workflow");
 
-  const first = await page(server, "/runs?limit=1", "16850ffca5d98a8a8ded6ee06abd1fe00cf623c76963a59638d09f9064f8962b");
+  const first = await page(server, "/runs?limit=1", "f3b2954b4db2f8fa67df3213af8f48f790d43396344c96394107e3750ef59a67");
   assert.deepEqual(first.runs.map((row) => row.run_id), ["run-2"]);
   assert.equal(first.next_cursor, "MQ");
 
   // All three routes below should return the same last page, byte for byte.
-  const lastPage = "dcc78a1d26a3f461217851f82fd607f22be208dff9a4c88349319b60f3cb8ec3";
+  const lastPage = "765369f0c3364be64294024551f1041ca679b13d1a7be1e9c743af96b23ab73c";
   for (const path of [
     "/runs?limit=1&cursor=MQ",
     "/runs?agent=agent-1&revision=rev-1",

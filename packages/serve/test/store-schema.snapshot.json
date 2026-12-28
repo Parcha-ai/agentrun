@@ -3878,6 +3878,254 @@
     "indexes": {},
     "triggers": []
   },
+  "task_computer_events": {
+    "columns": {
+      "at": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "cause": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "computer_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "detail": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "kind": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "revision": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      }
+    },
+    "primaryKey": [
+      "computer_id",
+      "revision"
+    ],
+    "unique": [],
+    "foreignKeys": [],
+    "checks": [],
+    "indexes": {},
+    "triggers": []
+  },
+  "task_computers": {
+    "columns": {
+      "agent_seen_at": {
+        "type": "int64",
+        "nullable": true,
+        "default": null,
+        "collation": null
+      },
+      "base_commit": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "branch": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "change_holder": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "change_id": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "change_kind": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "change_until": {
+        "type": "int64",
+        "nullable": true,
+        "default": null,
+        "collation": null
+      },
+      "closing_at": {
+        "type": "int64",
+        "nullable": true,
+        "default": null,
+        "collation": null
+      },
+      "computer_count": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "created_at": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "error": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "label": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "limit_at": {
+        "type": "int64",
+        "nullable": true,
+        "default": null,
+        "collation": null
+      },
+      "limit_ms": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "machine_id": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "machine_name": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "ran_ms": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "repo": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "revision": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "run_id": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "runner_count": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "running_since": {
+        "type": "int64",
+        "nullable": true,
+        "default": null,
+        "collation": null
+      },
+      "state": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "task_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "task_key": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "template": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "updated_at": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "visitor_seen_at": {
+        "type": "int64",
+        "nullable": true,
+        "default": null,
+        "collation": null
+      },
+      "workspace": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      }
+    },
+    "primaryKey": [
+      "id"
+    ],
+    "unique": [
+      [
+        "label"
+      ],
+      [
+        "task_key"
+      ]
+    ],
+    "foreignKeys": [],
+    "checks": [],
+    "indexes": {},
+    "triggers": []
+  },
   "tool_decisions": {
     "columns": {
       "candidate": {

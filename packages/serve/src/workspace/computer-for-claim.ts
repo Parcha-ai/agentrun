@@ -1908,6 +1908,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     },
     async release() {
       const held = state.current;
+      const starting = held === undefined ? state.pending : undefined;
       const waiting = held && cutOf(held);
       record({ type: "released" });
       askNoMore();
@@ -1915,6 +1916,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       waiting?.stop.abort();
       if (held && !waiting && !lost.has(held) && (await silentFor(held)) === 0) letGoAlive.add(held);
       await waiting?.done;
+      // A first start still under way lets its computer go and ends its interval before release returns.
+      await starting?.catch(() => undefined);
       // Its own ask of each, never a wait for one under way that may hang, as for the current one below.
       const others = [...unfreed].filter((one) => one !== held).map((one) => one.release().catch(() => undefined));
       await (held === undefined || foreign.has(held) || (state.loss && state.loss.ended === held) ? undefined : held.release());
@@ -2578,6 +2581,9 @@ export async function computerForClaim(
       await meter?.stop(entry.id, held.ref.id);
     },
   });
+  /** Cuts a lazy sandbox's start still under way at the claim's release, as the claim's own signal cuts it at a stop: a
+   *  stopped command leaves its start going on, and a create or a set-up that never answers would hold the release. */
+  const startCut = new AbortController();
   /** A start that failed, at the claim or at a lazy sandbox's first call: a computer made before it failed is the claim's
    *  no more (its time booked up to now), the run's mount credential (Mode 2) is removed, and a create refused for
    *  capacity, whose provider was not reached, or that its provider would not start for another reason, is said on the
@@ -2588,7 +2594,7 @@ export async function computerForClaim(
     await Promise.resolve(deps.revokeMount?.()).catch(() => undefined);
     const message = (error as Error | null)?.message;
     const said = capacityEndMessage(message) ?? unreachedEndMessage(message) ?? startRefusedEndMessage(message);
-    if (said !== undefined && !deps.signal?.aborted) deps.onComputerNote?.(said);
+    if (said !== undefined && !deps.signal?.aborted && !startCut.signal.aborted) deps.onComputerNote?.(said);
   };
   /** Whether the run's journal says an earlier claim made it a computer of its own (deps.hadComputer), read once a claim.
    *  The journal is serve's own store: a read that fails is said in its words, never as the provider's. */
@@ -2632,6 +2638,8 @@ export async function computerForClaim(
     const sandbox: ProviderComputer = lostAware(undefined, {
       ...renewal,
       hop: (askedAt) => stepMarks(launch.runId, tell.log)("computer.hop", stepFrom(askedAt)),
+      // A start the release cut ends no run: the claim is over, or goes on with a computer of its next pass.
+      stop: (words) => (startCut.signal.aborted ? Promise.resolve() : renewal.stop(words)),
       async first(own, setUp, may) {
         const start = async (request?: string): Promise<ProviderComputer> => {
           const mount = await lazy.mount();
@@ -3109,7 +3117,7 @@ export async function computerForClaim(
   try {
     // The mount check carries the claim's epoch (a disk read-back under another epoch is refused) unless it names one.
     const disk = diskOf();
-    started = await resolved.start({ workspace: deps.workspace, check: { ...deps.check, epoch: deps.check.epoch ?? launch.epoch }, ...(disk ? { store: disk } : {}), held: folderHeld, tell, ...(lazy ? { lazy: true as const } : {}), ...(deps.mode === 2 && deps.noExec === undefined ? { metaOnDisk: true as const } : {}), ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.releaseCopy ? { copyBounds: deps.releaseCopy } : {}), ...(deps.onCopyLost ? { copyLost: deps.onCopyLost } : {}) });
+    started = await resolved.start({ workspace: deps.workspace, check: { ...deps.check, epoch: deps.check.epoch ?? launch.epoch }, ...(disk ? { store: disk } : {}), held: folderHeld, tell, ...(lazy ? { lazy: true as const } : {}), ...(deps.mode === 2 && deps.noExec === undefined ? { metaOnDisk: true as const } : {}), ...(lazy ? { signal: deps.signal ? AbortSignal.any([deps.signal, startCut.signal]) : startCut.signal } : deps.signal ? { signal: deps.signal } : {}), ...(deps.releaseCopy ? { copyBounds: deps.releaseCopy } : {}), ...(deps.onCopyLost ? { copyLost: deps.onCopyLost } : {}) });
   } catch (error) {
     await startFailed(error);
     throw error;
@@ -3185,6 +3193,7 @@ export async function computerForClaim(
       await Promise.all(recordings.map((one) => one.stop(typeof why === "object" ? "parked" : why)));
       await Promise.resolve(view?.close(why)).catch(() => undefined);
       endHold();
+      if (made === undefined) startCut.abort(new Error("the claim let its computer go"));
       try {
         await started.release();
       } finally {

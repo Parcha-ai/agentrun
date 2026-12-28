@@ -17,8 +17,12 @@ _RUN = {"alnum": "[A-Za-z0-9]", "word": "[A-Za-z0-9_]", "part": "[A-Za-z0-9_-]",
 # A secret starts where no letter or digit precedes it, or right after a JSON escape, as a tool argument serialized with
 # json.dumps holds it ("\\nhf_...", "\\u2028hf_...").
 _AFTER_ESCAPE = r"(?<=\\[bfnrt])|(?<=\\u[0-9A-Fa-f]{4})"
-_NOT_ALNUM_BEFORE = rf"(?:(?<![A-Za-z0-9])|{_AFTER_ESCAPE})"
-_NOT_WORD_BEFORE = rf"(?:(?<![A-Za-z0-9_])|{_AFTER_ESCAPE})"
+# Or right after a terminal's colour code ("ESC[1;32m", the "ESC[K" of grep), its ESC as it is or as json.dumps writes
+# it. A look back has a fixed length, so the code is read with the secret, and _cut puts it back.
+_COLOUR = r"(?P<colour>(?:\x1b|\\u001[bB])\[[0-9;]{0,40}[mK])"
+_NOT_ALNUM_BEFORE = rf"(?:(?<![A-Za-z0-9])|{_AFTER_ESCAPE}|{_COLOUR})"
+_NOT_WORD_BEFORE = rf"(?:(?<![A-Za-z0-9_])|{_AFTER_ESCAPE}|{_COLOUR})"
+_WORD_EDGE = rf"(?:\b|{_AFTER_ESCAPE}|{_COLOUR})"
 _CREDENTIAL_NAMES = (
     "api[_-]?key|access[_-]?token|auth[_-]?token|id[_-]?token|refresh[_-]?token|client[_-]?secret|"
     "x-amz-signature|x-amz-security-token|x-goog-signature|token|secret|password|passwd|signature|sig"
@@ -31,9 +35,9 @@ _KEEP = {
         re.compile(
             # Bounded repeats: an unbounded scheme, user or password part scans the rest of the text from every letter
             # or "://", which is quadratic on a long reply with no space in it. A scheme is at most 32 characters.
-            r"""\b([A-Za-z][A-Za-z0-9+.-]{0,31}://[^\s"'`<>/:@]{0,256}:)(?!\d{1,5}/)(?:[^\s"'`<>@]{0,512}@){1,16}(?=[A-Za-z0-9\[])"""
+            _WORD_EDGE + r"""(?P<kept>[A-Za-z][A-Za-z0-9+.-]{0,31}://[^\s"'`<>/:@]{0,256}:)(?!\d{1,5}/)(?:[^\s"'`<>@]{0,512}@){1,16}(?=[A-Za-z0-9\[])"""
         ),
-        r"\1" + REDACTED + "@",
+        r"\g<colour>\g<kept>" + REDACTED + "@",
     ),
     "url-credential": (
         re.compile(r"""([?&](?:""" + _CREDENTIAL_NAMES + r""")=)[^\s&#"'`<>\\\[\]]{16,}""", re.IGNORECASE),
@@ -57,7 +61,7 @@ def _pattern(row):
     if ident in _KEEP:
         return None
     if scan == "release":
-        return re.compile(row["pattern"], re.IGNORECASE if "i" in row.get("flags", "") else 0)
+        return re.compile(re.sub(r"^\\b", lambda _: _WORD_EDGE, row["pattern"]), re.IGNORECASE if "i" in row.get("flags", "") else 0)
     if scan == "fixed":
         return re.compile(f"(?:{prefixes}){_FIXED[row['chars']]}{{{row['count']}}}", flags)
     if scan == "run":
@@ -80,10 +84,15 @@ def _patterns():
 _PATTERNS = _patterns()
 
 
+def _cut(match):
+    """What a secret's match shows: ``[redacted]``, after the colour code read with it."""
+    return (match.groupdict().get("colour") or "") + REDACTED
+
+
 def redact_shapes(text):
     """``text`` with every secret the shipped shapes match replaced by ``[redacted]``."""
     for pattern, replacement in _KEEP.values():
         text = pattern.sub(replacement, text)
     for pattern in _PATTERNS:
-        text = pattern.sub(REDACTED, text)
+        text = pattern.sub(_cut, text)
     return text

@@ -8,12 +8,12 @@ import { createHash, createHmac, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { connect as tcp } from "node:net";
 import { constants as osConstants } from "node:os";
-import { connect as tls } from "node:tls";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { retryAfterMs } from "./device.mjs";
 import { capPause, fundsLine, printable } from "./follow.mjs";
+import { tlsTo } from "./https-proxy.mjs";
 import { refusalExit } from "./login.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
 import { cacheOf } from "./pin.mjs";
@@ -1106,14 +1106,30 @@ export async function cancelUnattached({ cli, target, io, say, runId, ownMessage
   }
 }
 
-/** The server's socket for `base` (http or https). */
-export function dial(base, connectors = { tcp, tls }) {
+/** How long a server has to take a connection. */
+const DIAL_MS = 15_000;
+
+/** A socket to the server at `base` (http or https), connected: to an https one through this machine's proxy, if any
+ *  (https-proxy.mjs). Rejects when there is none within DIAL_MS, and once `signal` aborts. */
+export function dial(base, signal, connectors = { tcp, tls: tlsTo }) {
   const secure = base.protocol === "https:";
-  const port = Number(base.port || (secure ? 443 : 80));
-  const socket = secure ? connectors.tls({ host: base.hostname, port, servername: base.hostname }) : connectors.tcp({ host: base.hostname, port });
-  // Nagle off: a keystroke or a frame is a few bytes, and one held for the last one's ACK is a round trip of lag.
-  socket.setNoDelay(true);
-  return { socket, ready: secure ? "secureConnect" : "connect" };
+  const to = { host: base.hostname, port: Number(base.port || (secure ? 443 : 80)) };
+  const left = AbortSignal.any([AbortSignal.timeout(DIAL_MS), ...(signal ? [signal] : [])]);
+  return new Promise((resolve, reject) => {
+    const off = () => opened(left.reason);
+    const opened = (error, socket = first) => {
+      left.removeEventListener("abort", off);
+      if (error) return void (first.destroy(), reject(error));
+      // The socket inside a tunnel is another than `first`, and has nobody to hear it yet.
+      if (socket !== first) socket.on("error", () => {});
+      // Nagle off: a keystroke or a frame is a few bytes, and one held for the last one's ACK is a round trip of lag.
+      resolve(socket.setNoDelay(true));
+    };
+    const first = secure ? connectors.tls({ ...to, servername: to.host }, opened) : connectors.tcp(to, () => opened());
+    first.on("error", opened);
+    if (left.aborted) off();
+    else left.addEventListener("abort", off, { once: true });
+  });
 }
 
 /** The most of a refused handshake's answer read for its words. */
@@ -1187,9 +1203,10 @@ export function attachRefusal(status, message) {
  *  for none (unreachable, or `signal` aborted). A refusal (`refusal(status)`: 401 and 403) is read on for its words
  *  (`message`, refusalMessage): its body, until it ends, REFUSAL_MAX or REFUSAL_READ_MS. `keep`: a 101's socket is kept
  *  open and handed back once its head is whole, `{ status, socket, rest }`, `rest` the bytes that came after the head. */
-export function probe(base, path, token, signal, { refusal = (status) => status === 401 || status === 403, keep = false, wake = false } = {}) {
+export async function probe(base, path, token, signal, { refusal = (status) => status === 401 || status === 403, keep = false, wake = false } = {}) {
+  const socket = await dial(base, signal).catch(() => undefined);
+  if (!socket || socket.destroyed || signal?.aborted) return socket?.destroy(), { status: 0 };
   return new Promise((resolve) => {
-    const { socket, ready } = dial(base);
     let settled = false;
     let refusedAt;
     // A session's handshake answered is closed as a WebSocket closes (a masked close, 1000), so the session reads a close
@@ -1218,9 +1235,7 @@ export function probe(base, path, token, signal, { refusal = (status) => status 
     // A connection closed before any answer is none (0), at once: never left for the 15 s timeout.
     const closed = () => (refused ? words() : done(0));
     socket.once("close", closed);
-    socket.once(ready, () => {
-      socket.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, `User-Agent: ${CLI_USER_AGENT}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64")}`, "Sec-WebSocket-Version: 13", ...(wake ? ["AgentRun-Wake: 1"] : []), "", ""].join("\r\n"));
-    });
+    socket.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, `User-Agent: ${CLI_USER_AGENT}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64")}`, "Sec-WebSocket-Version: 13", ...(wake ? ["AgentRun-Wake: 1"] : []), "", ""].join("\r\n"));
     let head = "";
     /** A refusal's status once its head is in (401, 403); 0 before. */
     let refused = 0;

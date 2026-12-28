@@ -5,6 +5,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { PAUSED_WORDS, RUN_PAUSED, silentMsOf } from "./pane.mjs";
 
+/** Said to a TUI that sends a picture or a file: a run takes a terminal's words alone. */
+export const TEXT_ONLY = "agentrun: the run takes text alone from a terminal: no image or file is sent";
+
 /** C0 and C1 control characters but newline and tab (ESC, BEL, CR, CSI, DEL and the rest of Unicode's Cc), and the
  *  invisible ones that change how a line reads: bidi marks (U+061C, U+200E-200F), embeddings, overrides and isolates
  *  (U+202A-202E, U+2066-2069), zero-width space (U+200B) and the byte-order mark (U+FEFF). The joiners U+200C and

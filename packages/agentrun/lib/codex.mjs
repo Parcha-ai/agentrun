@@ -418,12 +418,12 @@ export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS })
       for (let n = 1; ; n++) {
         const { answer, refused } = await send();
         if (answer) return undefined;
-        // For now only, at the first try under this key: not taken, and given back at once, since Codex draws nothing and
-        // reads no key until its turn/start is answered.
-        const later = n === 1 && !unconfirmed.has(key) && refused?.code !== "idempotency_in_progress" ? notYet(refused) : undefined;
+        // A temporary refusal cannot settle an earlier send. Give the terminal back at once for a named wait.
+        const again = unconfirmed.has(key);
+        const later = (n === 1 || again) && refused?.code !== "idempotency_in_progress" ? notYet(refused) : undefined;
+        if (later && again) return { words: `${UNSURE} The server can't take it yet: wait about ${later.about} first.`, unsure: true };
         if (later) return { words: `Not sent: ${printable(refused.message).slice(0, 300)} Send it again in about ${later.about}.` };
-        // Turned away for its rate after a try with no answer: that says nothing of the first.
-        if (refused && !unsaid(refused) && !(refused.status === 429 && n > 1)) return { words: `Not sent: ${printable(refused.message).slice(0, 300)}` };
+        if (refused && !unsaid(refused) && !(refused.status === 429 && (n > 1 || again))) return { words: `Not sent: ${printable(refused.message).slice(0, 300)}` };
         if (n < POSTS) await sleep(againMs, undefined, { signal: left }).catch(() => {});
         if (n === POSTS || left?.aborted) return unconfirmed.add(key), { words: UNSURE, unsure: true };
       }
@@ -467,8 +467,16 @@ function relay(sock, base, path, token, onEnd, onRefused, onHeard, onPaused, gap
       const [, ...lines] = head.subarray(0, end).toString("latin1").split("\r\n");
       const rest = head.subarray(end + 4);
       const kept = lines.filter((line) => !/^(host|authorization|origin|cookie|user-agent):/i.test(line));
-      const { socket: remote, ready } = dial(base);
-      remote.once(ready, () => {
+      // The TUI gone first: no connection is made for it.
+      const gone = new AbortController();
+      local.on("error", () => local.destroy());
+      local.once("close", () => gone.abort());
+      dial(base, gone.signal).then((remote) => {
+        if (local.destroyed) return void remote.destroy();
+        const link = gaps.link(local, remote);
+        remote.on("error", () => remote.destroy());
+        remote.on("close", () => link.dropped());
+        local.on("close", () => link.gone());
         remote.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, `User-Agent: ${CLI_USER_AGENT}`, ...kept, "", ""].join("\r\n"));
         if (rest.length) remote.write(rest);
         // Bytes from the server alone (our own writes say nothing of the line). Once it has pinged, silence for `silentMs` (a
@@ -483,12 +491,7 @@ function relay(sock, base, path, token, onEnd, onRefused, onHeard, onPaused, gap
         remote.on("data", link.fromServer);
         local.on("data", link.fromClient);
         local.resume();
-      });
-      const link = gaps.link(local, remote);
-      remote.on("error", () => remote.destroy());
-      local.on("error", () => local.destroy());
-      remote.on("close", () => link.dropped());
-      local.on("close", () => link.gone());
+      }, () => local.destroy());
     };
     local.on("data", onData);
   });

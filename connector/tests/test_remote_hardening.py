@@ -76,6 +76,21 @@ class CleanRedactsShippedShapesTest(TestCase):
                 cleaned = json.loads(clean(serialized, ()))["command"]
                 self.assertEqual(cleaned, f"export X=1{separator}[redacted]{separator}echo done")
 
+    def test_a_token_after_a_terminals_colour_code_is_redacted_in_plain_and_serialized_text(self):
+        token = "hf_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+        for code in ("\x1b[32m", "\x1b[m", "\x1b[1;38;2;255;100;0;48;2;10;20;30m", "\x1b[01;31m\x1b[K"):
+            for before in ("", "Bear" + "er "):
+                text = f"found {code}{before}{token} here"
+                wanted = f"found {code}[redacted] here"
+                self.assertEqual(clean(text, ()), wanted)
+                self.assertEqual(json.loads(clean(json.dumps(text), ())), wanted)
+            assigned = "pass" + 'word="' + "A1b2C3d4" * 4 + '"'
+            self.assertEqual(secret_redact.redact_shapes(f"found {code}{assigned} here"), f"found {code}[redacted] here")
+            address = f"{code}postgres://app:"
+            self.assertEqual(clean(address + token + "@db/x", ()), address + "[redacted]@db/x")
+        for word in ("[32m", "5m", "1K"):
+            self.assertEqual(clean(word + token, ()), word + token)
+
     def test_a_quoted_bearer_token_in_serialized_tool_arguments_leaves_them_json(self):
         header = "X-Upstream: Bear" + "er abcdef0123456789abcdef"
         serialized = json.dumps({"command": f'curl -H "{header}" https://api.example/v1'})
@@ -278,7 +293,8 @@ class CodexMcpListingTest(TestCase):
             paths = {key: os.path.join(root, key.lower()) for key in ("LIST_ARGS", "LIST_CWD", "TURN_ARGS")}
             with patch.dict(os.environ, {**paths, "LIST_MODE": mode, "SECRET": self.SECRET, **env}), \
                     patch.object(replies, "resolve_binary", return_value=fake):
-                result = replies.execute_reply("codex", "hi", project_path=project, **(reply or {}))
+                result = replies.execute_reply("codex", "hi", project_path=project,
+                                               pass_env=[*paths, "LIST_MODE", "SECRET"], **(reply or {}))
             read = {}
             for key, path in paths.items():
                 read[key] = None
@@ -421,7 +437,8 @@ class ClaudeIsolationProbeTest(TestCase):
             turn_args = os.path.join(root, "turn_args")
             with patch.dict(os.environ, {"TURN_ARGS": turn_args, "CLAUDE_HELP_MODE": mode, "SECRET": self.SECRET}), \
                     patch.object(replies, "resolve_binary", return_value=fake):
-                result = replies.execute_reply("claude", "hi", project_path=project, **(reply or {}))
+                result = replies.execute_reply("claude", "hi", project_path=project,
+                                               pass_env=["TURN_ARGS", "CLAUDE_HELP_MODE", "SECRET"], **(reply or {}))
             seen = Path(turn_args).read_text().splitlines() if os.path.exists(turn_args) else None
             return result, seen
 
@@ -538,7 +555,8 @@ class CopilotIsolationTest(TestCase):
             with patch.dict(os.environ, env), patch.object(replies, "resolve_binary", return_value=str(fake)):
                 if extra_env and "COPILOT_HOME" in extra_env and extra_env["COPILOT_HOME"] == "":
                     os.environ.pop("COPILOT_HOME", None)
-                result = replies.execute_reply("copilot", "hi", project_path=str(run_cwd), **(reply or {}))
+                result = replies.execute_reply("copilot", "hi", project_path=str(run_cwd),
+                                               pass_env=list(env), **(reply or {}))
             seen_args = turn_args.read_text().splitlines() if turn_args.exists() else None
             seen_env = turn_env.read_text().splitlines() if turn_env.exists() else None
             return result, seen_args, seen_env
@@ -682,7 +700,9 @@ class GooseIsolationProbeTest(TestCase):
             with patch.dict(os.environ, {"TURN_ARGS": turn_args, "TURN_ENV": turn_env, "GOOSE_HELP_MODE": mode, "SECRET": self.SECRET}), \
                     patch.object(replies, "resolve_binary", return_value=fake):
                 os.environ.pop("GOOSE_MODE", None)
-                result = replies.execute_reply("goose", "hi", project_path=project, **(reply or {}))
+                result = replies.execute_reply("goose", "hi", project_path=project,
+                                               pass_env=["TURN_ARGS", "TURN_ENV", "GOOSE_HELP_MODE", "SECRET"],
+                                               **(reply or {}))
             seen_args = Path(turn_args).read_text().splitlines() if os.path.exists(turn_args) else None
             seen_env = Path(turn_env).read_text().strip() if os.path.exists(turn_env) else None
             return result, seen_args, seen_env

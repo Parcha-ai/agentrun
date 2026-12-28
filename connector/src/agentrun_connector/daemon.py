@@ -297,7 +297,7 @@ def deliver_details(state, queue, epoch, sessions, stopping):
     # conversation from starving a newly attached session or blocking heartbeat refresh.
     cursor = getattr(queue, 'detail_cursor', 0) % len(sessions)
     pending = sessions[cursor:] + sessions[:cursor]
-    secrets = secret_values(epoch['credential'])
+    secrets = secret_values(epoch['credential'], epoch.get("pass_env") or ())
     deadline = time.monotonic() + 10
     for _ in range(20):
         if not pending or time.monotonic() >= deadline or stopping and stopping():
@@ -525,7 +525,7 @@ def process_commands(state, queue, epoch, stopping=None):
         return False
 
     selections = epoch.get("selections") or []
-    secrets = secret_values(epoch["credential"])
+    secrets = secret_values(epoch["credential"], epoch.get("pass_env") or ())
     connection = tuple(epoch.get(key) for key in ("origin", "workspace_id", "connector_id", "credential"))
     active_ids = getattr(queue, "active_command_ids", None)
     if active_ids is None:
@@ -730,7 +730,8 @@ def process_commands(state, queue, epoch, stopping=None):
                     secrets=secrets,
                     stopping=stopping,
                     on_tick=renew_lease,
-                    own_permissions=state.data.get("remote_tools") == "own-config",
+                    own_permissions=epoch.get("remote_tools") == "own-config",
+                    pass_env=epoch.get("pass_env") or (),
                 )
             finally:
                 active_ids.discard(cmd_id)

@@ -169,3 +169,34 @@ test("who may read an agent here may read its runs, so what `runs` says of them 
   }
   assert.equal(audienceOf("listAgents"), audienceOf("listAllRuns"));
 });
+
+test("a run's row names its agent, however the list is asked for, and an archived agent's too", { timeout: 60_000 }, async (t) => {
+  const { api, store, listingSettled } = await quiet(t);
+  await store.agents.create({ id: "mine", name: "Lamp shop" }, { id: "rev-mine", kind: "agentic", body: { instructions: "Answer.", tools: [] } });
+  await run(store, "mine", "run-1", 1_000, { state: "queued" });
+  await listingSettled();
+  const names = async (query) => (await api("GET", `/runs${query}`)).body.runs.map((row) => [row.run_id, row.agent_name]);
+  for (const query of ["", "?status=queued", "?agent=mine", "?scope=active"]) assert.deepEqual(await names(query), [["run-1", "Lamp shop"]], query);
+  assert.equal((await api("POST", "/agents/mine/archive")).status, 200);
+  assert.deepEqual(await names("?archived=true"), [["run-1", "Lamp shop"]]);
+  const { body: document } = await api("GET", "/openapi.json");
+  assert.deepEqual(schemaProblems(document, { $ref: "#/components/schemas/RunSummary" }, (await api("GET", "/runs?archived=true")).body.runs[0]), []);
+});
+
+test("a run's row leaves out the name of an agent of another workspace, and cuts a secret held in one", { timeout: 60_000 }, async (t) => {
+  // Made here, so no credential-shaped literal is in the source; the server holds it as one of its keys.
+  const held = ["not", "a", "real", "key", "agent", "name", randomBytes(6).toString("hex")].join("-");
+  withEnv(t, { AGENTRUN_TEST_AGENT_NAME_API_KEY: held });
+  const { api, store, listingSettled } = await quiet(t);
+  await agent(store, "theirs", "org:two");
+  await store.agents.create({ id: "leaky", name: `Uses ${held} daily` }, { id: "rev-leaky", kind: "agentic", body: { instructions: "Answer.", tools: [] } });
+  await run(store, "leaky", "run-leaky", 1_000, { state: "queued" });
+  await run(store, "theirs", "run-theirs", 2_000, { state: "queued" });
+  await store.runs.create({ id: "run-lent", agentId: "theirs", revisionId: "rev-theirs", startedAt: 3_000, workspace: "org:one" }, { body: { input: { content: "Go." }, title: "run-lent", place: { mode: "runner" } } });
+  await listingSettled();
+  for (const query of ["", "?status=queued", "?scope=active"]) {
+    const { body } = await api("GET", `/runs${query}`);
+    assert.deepEqual(body.runs.map((row) => [row.run_id, row.agent_name]), [["run-lent", undefined], ["run-theirs", "theirs"], ["run-leaky", "Uses [redacted] daily"]], query);
+    assert.equal(JSON.stringify(body).includes(held), false);
+  }
+});

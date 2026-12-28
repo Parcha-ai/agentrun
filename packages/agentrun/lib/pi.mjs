@@ -43,6 +43,16 @@ export const PI = {
   loadTui: () => import("./pi-tui.mjs"),
   /** How long the run has to send its first frame (pane.mjs READY_MS; shortened in tests). */
   readyMs: READY_MS,
+  /** How long between two dials of a run with no session (AWAY_MS; shortened in tests). */
+  awayMs: AWAY_MS,
+  /** How long a message to a run with no session waits for the server's answer (POST_MS; shortened in tests). */
+  postMs: POST_MS,
+  /** How long between two reads of an attached run (pane.mjs WATCH_MS; shortened in tests). */
+  watchMs: WATCH_MS,
+  /** How long between two reads of a paused run (pane.mjs PAUSED_POLL_MS; shortened in tests). */
+  pausedPollMs: PAUSED_POLL_MS,
+  /** First backoff between passing dial failures in attachOf (undefined: claude.mjs default; shortened in tests). */
+  attachBackoffMs: undefined,
   async run({ values, env, io, cli }) {
     const say = "agentrun pi";
     if (values.agent !== undefined && values.run !== undefined) throw cli.fail(REFUSED, `${say} takes --agent AGENT_ID (a new run) or --run RUN_ID (one already started), not both.`);
@@ -107,6 +117,11 @@ export const PI = {
     const refused = refusedMessages();
     // What the run did not take, read as it ended: the TUI goes with it, so it is said after.
     const unsaid = [];
+    const awayMs = this.awayMs ?? AWAY_MS;
+    const postMs = this.postMs ?? POST_MS;
+    const watchMs = this.watchMs ?? WATCH_MS;
+    const pausedPollMs = this.pausedPollMs ?? PAUSED_POLL_MS;
+    const attachBackoffMs = this.attachBackoffMs;
     const look = async (first) => {
       const saw = pausing?.looking();
       const answer = (await readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)])))?.answer;
@@ -118,7 +133,7 @@ export const PI = {
       // A run just woken may still read as paused in the first; a completed run on an open socket closes on its own frame.
       else if (first !== true || (answer?.idle_paused !== true && answer?.status !== "completed")) saw?.(answer);
       if (pausing?.asleep()) holdUnheard();
-      watch = setTimeout(look, pausing?.asleep() ? PAUSED_POLL_MS : WATCH_MS);
+      watch = setTimeout(look, pausing?.asleep() ? pausedPollMs : watchMs);
     };
     // The first read, at once, is what later ones are compared with.
     watch = setTimeout(look, 0, true);
@@ -154,7 +169,7 @@ export const PI = {
     // same one sent again after a lost answer is still one message.
     const sendOnce = async (send, signal, again) => {
       const body = { content: send.text, ...(send.asked ? { question_asked_at: send.asked } : {}) };
-      const said = await call(cli, target, QUIET, "POST", `/runs/${encodeURIComponent(runId)}/messages`, body, { headers: { "Idempotency-Key": send.key }, signal: AbortSignal.any([signal, AbortSignal.timeout(POST_MS)]) }).catch(() => undefined);
+      const said = await call(cli, target, QUIET, "POST", `/runs/${encodeURIComponent(runId)}/messages`, body, { headers: { "Idempotency-Key": send.key }, signal: AbortSignal.any([signal, AbortSignal.timeout(postMs)]) }).catch(() => undefined);
       if (said?.answer) return;
       const { status, code, message } = said?.refused ?? {};
       const later = notYet(said?.refused);
@@ -191,7 +206,7 @@ export const PI = {
         if (unheard.signal.aborted) throw new Error(unheardWords);
         if (!waiting) armUnheard();
         try {
-          const ws = await (dial ??= attachOf(target, path, { signal: on }))({ wake });
+          const ws = await (dial ??= attachOf(target, path, { signal: on, ...(attachBackoffMs !== undefined ? { backoffMs: attachBackoffMs } : {}) }))({ wake });
           ws.addEventListener("message", () => {
             if (unheard.signal.aborted) return;
             heard = true;
@@ -221,7 +236,7 @@ export const PI = {
             return parked;
           }
           stale -= 1;
-          await sleep(AWAY_MS, undefined, { signal: on }).catch(() => {});
+          await sleep(awayMs, undefined, { signal: on }).catch(() => {});
           continue;
         }
         stale = 0;
@@ -235,7 +250,7 @@ export const PI = {
           else armUnheard();
           link(waiting ?? "reconnecting", { blocked: Boolean(waiting) });
         }
-        await sleep(AWAY_MS, undefined, { signal: on }).catch(() => {});
+        await sleep(awayMs, undefined, { signal: on }).catch(() => {});
       }
     };
     const running = runPiTui({ runId, attach, post, ended, pausing: (tui) => (pausing = tui) });

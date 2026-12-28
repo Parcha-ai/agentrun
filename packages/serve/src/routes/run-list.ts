@@ -125,7 +125,7 @@ export function runListRoutes({
         const factory = listing && keptFactory(listing, secrets, passing);
         if (!listing || !factory) continue;
         const observation = await observationOf(store, factory.observed, liveOf(row, now()), ticks.get(row.id), now);
-        const summary = { ...listedItem(listing, origin, row.archivedAt ?? read.agentArchivedAt, secrets, passing), factory: { ...factory.activity, observation } };
+        const summary = { ...listedItem(listing, origin, row.archivedAt ?? read.agentArchivedAt, secrets, passing, read.agentName), factory: { ...factory.activity, observation } };
         runs.push({ ...summary, ...(await runComputerRead(store, row.id, summary, { context: ctx })) });
       }
       return runs;
@@ -172,7 +172,7 @@ export function runListRoutes({
         // A full page with a row past it has a next page. That row may be a run whose fresh build says another status, so
         // the next page can come back short, never one that leaves out a match.
         const full = () => ({ runs, next_cursor: nextCursor(offset + limit, Infinity) });
-        for (const { row, agentArchivedAt, listing, listMark, listStatus, behind } of read.rows) {
+        for (const { row, agentArchivedAt, agentName, listing, listMark, listStatus, behind } of read.rows) {
           if (runs.length === limit) return full();
           // A row the offset skips is built only when its row may not say its status: an ended or failed run's does.
           if (skipped < offset && listStatus === status && (row.state === "ended" || row.state === "failed")) { skipped++; continue; }
@@ -186,7 +186,7 @@ export function runListRoutes({
           }
           if (!kept || kept.item.status !== status) continue;
           if (skipped < offset) { skipped++; continue; }
-          runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, secrets, passing));
+          runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, secrets, passing, agentName));
         }
         const last = read.rows.at(-1)?.row;
         if (!read.more || !last) return { runs, next_cursor: null };
@@ -195,7 +195,7 @@ export function runListRoutes({
       }
     }
     const page = await store.runs.listed({ ...where, limit, offset });
-    for (const [i, { row, agentArchivedAt, listing, listMark, behind }] of page.rows.entries()) {
+    for (const [i, { row, agentArchivedAt, agentName, listing, listMark, behind }] of page.rows.entries()) {
       // One cut of other secrets (a secret saved since, or the server's own keys at another start) is built again too: at most the page's `limit` builds, and each writes
       // its listing back, so the next list finds it current.
       let kept: typeof listing | undefined = listing;
@@ -206,7 +206,7 @@ export function runListRoutes({
         began ??= clock();
         kept = await listNow(row, listMark);
       }
-      if (kept) runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, secrets, passing));
+      if (kept) runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, secrets, passing, agentName));
     }
     return { runs, next_cursor: nextCursor(offset + limit, offset + limit + (page.more ? 1 : 0)) };
   }
