@@ -206,7 +206,7 @@ const REDIAL = new Set([1001, 1005, 1006, 1011, 1012, 1013, 1014]);
 const ACK_ID = () => randomBytes(12).toString("base64url");
 const LATE = Symbol("late");
 /** What the run puts above a new day's first message. */
-const DAY_LINE = /^Today is [^\n]+ \(UTC\)\.\n\n/;
+const DAY_LINE = /^Today is [^\n]+ \([^()\n]+\)\.\n\n/;
 /** Left (two Ctrl-C, or the left arrow twice), the TUI closes its stream, says so at /client/presence (`clear`), and with
  *  `--cloud` always goes on to its agents screen, whose new sessions no run would have. A leave with no stream open this
  *  long after is final: `closed` says `left`, and the TUI is to be ended. */
@@ -228,12 +228,13 @@ const RENAME_MS = 50;
  * `state()` reads why the run has no session: asked when a dial after the first history finds none (the throw's `status`
  * 404; any other refusal, as access taken away, is final), and at the close that says the run ended. It answers
  * `{ paused: true }` (nothing to do: a turn typed here wakes it), `{ cap }` (what is said of a run at its cap),
- * `{ asks, id }` (its question, and what tells it from the next one), `{ waits }` (what else it waits for a person for),
+ * `{ asks, id, at }` (its question, what tells it from the next one, and when it was asked, which `post` sends along), `{ waits }` (what else it waits for a person for),
  * `{ ended, answer }` (an end a message goes on from, "completed" or "stopped", and the run's last answer), `{ over: true }`
  * (nothing more comes: final) or `{}` (its session is not up yet). The TUI stays through all but `over`, and through `cap`
- * only where the run was paused before it. `post(text, key)` sends the run a message without a session, as an answer or to go on after an end: `{ id }`,
- * or `{ refused }` in words, `unsure` with it when no answer came and the run may have the message. The same key twice is
- * one message.
+ * only where the run was paused before it. `post(text, key, was)` sends the run a message without a session, as the answer
+ * to the question `was` (`state`'s answer) names, or to go on after its end: `{ id }`, `{ moved: true }` when the run
+ * no longer waits on that question, or `{ refused }` in words, with `unsure` when no answer came and the run may have the
+ * message. The same key twice is one message.
  */
 export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, folderMs = 1_000, firstMs = 60_000, holdMs = 20_000, silentMs = silentMsOf(), awayMs = 2_000, state = async () => ({}), post }) {
   const sessionId = sessionIdOf(runId);
@@ -372,7 +373,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (frame.open === false && last !== "result") idle();
       started = true;
       paused = false;
-      atCap = away = undefined;
+      atCap = away = unsure = undefined;
       for (const resolve of live.splice(0)) resolve();
       return settleFirst.resolve();
     }
@@ -538,14 +539,20 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (blocksOf(payload, "image").length) return "agentrun: your message was not sent: a picture can't go in now. Send the words alone";
     away = {};
     answered = was.id;
-    const key = unsure?.text === text ? unsure.key : payload.uuid;
-    const { id, refused, unsure: lostAnswer } = await post(text, key);
-    unsure = lostAnswer ? { text, key } : undefined;
-    if (refused) {
-      // The question or the end stands as before, unless a session came meanwhile.
-      if (away) away = was;
+    // One whose answer was lost goes again under its key, to the same question or end alone.
+    const again = unsure?.text === text && unsure.to === was.id;
+    const key = again ? unsure.key : payload.uuid;
+    // The server refuses an answer to a question the run is past, but takes a message after an end whatever the run does
+    // by now, its next question's answer too. So the run is read once more first.
+    const now = was.at ? was : await state().catch(() => ({}));
+    const { id, refused, moved, unsure: lostAnswer } = now.id === was.id && now.ended === was.ended ? await post(text, key, was) : { moved: true };
+    if (!moved) unsure = lostAnswer ? { text, key, to: was.id } : undefined;
+    if (moved || refused) {
+      // The question or the end stands as before, unless a session came meanwhile, or the run is past it: read again then.
+      if (moved) wake?.(false);
+      else if (away) away = was;
       answered = undefined;
-      return `agentrun: ${refused}`;
+      return `agentrun: ${refused ?? `your message was not sent${again ? " a second time: the run has gone on meanwhile, maybe with it" : ": the run has gone on meanwhile, or could not be read"}. See where it is now, then send it again`}`;
     }
     if (id) typed.set(id, firstWords(payload.message?.content));
     here.push({ type: "user", text: text.trim() });

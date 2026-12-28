@@ -237,13 +237,15 @@ export const CLAUDE = {
         if (cap) return { cap };
         if (run?.idle_paused === true) return { paused: true };
         const status = endOf(run);
-        if (status) return GOES_ON.has(status) ? { ended: status, answer: run.result?.final_answer } : { over: true };
-        if (run?.pending?.kind === "question") return { asks: printable(run.pending.question).slice(0, 500), id: run.pending.asked_at ?? run.pending.question };
+        if (status) return GOES_ON.has(status) ? { ended: status, answer: typeof run.result?.final_answer === "string" ? run.result.final_answer : undefined } : { over: true };
+        if (run?.pending?.kind === "question") return { asks: printable(run.pending.question).slice(0, 500), id: run.pending.asked_at ?? run.pending.question, at: run.pending.asked_at };
         return { waits: waitingOn(run?.pending, (tool) => printable(String(tool ?? "")).slice(0, 100)) };
       };
-      const post = async (content, key) => {
-        const said = await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content }, { headers: { "idempotency-key": key }, signal: AbortSignal.timeout(POST_MS) }).catch(() => undefined);
+      const post = async (content, key, was) => {
+        const said = await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(was.at ? { question_asked_at: was.at } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.timeout(POST_MS) }).catch(() => undefined);
         if (said?.answer) return { id: said.answer.message_id };
+        // The run is past the question the person saw: these words never answer another.
+        if (said?.refused?.status === 412) return { moved: true };
         if (said?.refused?.status < 500) return { refused: printable(said.refused.message) };
         return { refused: "the server did not answer, and may have your message: send the same words again, and it is still one message", unsure: true };
       };

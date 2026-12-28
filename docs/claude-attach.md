@@ -97,7 +97,9 @@ Client to hub: `{"event": <payload as the TUI posted it>, "ack"?: A}`, where the
 A run that waits for a person, was stopped or has ended has no session, so a dial finds none (404). `agentrun claude`
 then reads the run once for why, says it in the TUI and stays open. At a question, and after a run that completed or was
 stopped, the next message typed goes in as `POST /v2/runs/{run_id}/messages` with the message's own id as its
-Idempotency-Key, and the terminal dials until the run's session is up. At an approval a message is refused in words. A run
+Idempotency-Key, and the terminal dials until the run's session is up. An answer names its question
+(`question_asked_at`), and after an end the run is read once more before the message is sent: when the run has gone on
+meanwhile, nothing is sent and the terminal says so. At an approval a message is refused in words. A run
 that failed, was cancelled or expired, or that waits at its cap, closes the terminal.
 
 ## Next steps

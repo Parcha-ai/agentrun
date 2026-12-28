@@ -466,7 +466,7 @@ test("a message typed here that a stop withdrew: said in the TUI, once, while th
 
 test("a run that asks, or has ended, while its session is gone: the TUI stays and says so, and what is typed goes to the run under its own id; a refusal is said in the server's words", { timeout: 90_000 }, async (t) => {
   const asks = { status: "input_required", pending: { kind: "question", question: "Which\u001b color?", asked_at: "2026-01-01T00:00:00.000Z" } };
-  const said = async (name, endsWith, words, messageAnswers) => {
+  const said = async (name, endsWith, words, as, messageAnswers = []) => {
     const { dir, claude, env } = setUp(`claude-away-${name}`);
     const { base, seen } = await standIn(t, { first: "running", closeWith: { code: 1012, reason: "restarting", afterMs: 0, once: env.SAW }, endsWith, messageAnswers });
     const reads = join(dir, "reads.txt");
@@ -475,16 +475,18 @@ test("a run that asks, or has ended, while its session is gone: the TUI stays an
     t.after(() => job.kill("SIGKILL"));
     await until(() => existsSync(join(dir, "said")), 45_000);
     assert.ok(readFileSync(reads, "utf8").includes(words), readFileSync(reads, "utf8"));
-    assert.deepEqual([seen.messages, job.exitCode], [[{ key: "typed-1", content: "fix the tests" }], null]);
+    assert.deepEqual([seen.messages, job.exitCode], [[{ key: "typed-1", content: "fix the tests", ...as }], null]);
     job.kill("SIGTERM");
     await closed;
     return readFileSync(join(dir, "said"), "utf8");
   };
-  const [question, ended] = await Promise.all([
-    said("asks", asks, "agentrun: the run asks you: Which color? Your next message here is the answer.", []),
-    said("ended", { status: "completed", result: { final_answer: "All 12 pass." } }, "All 12 pass.", [{ status: 402, message: "this run's budget is spent" }]),
+  const [question, moved, ended] = await Promise.all([
+    said("asks", asks, "agentrun: the run asks you: Which color? Your next message here is the answer.", { question_asked_at: "2026-01-01T00:00:00.000Z" }),
+    said("moved", asks, "agentrun: the run asks you: Which color?", { question_asked_at: "2026-01-01T00:00:00.000Z" }, [{ status: 412, message: "Not sent: the run waits on another question" }]),
+    said("ended", { status: "completed", result: { final_answer: "All 12 pass." } }, "All 12 pass.", {}, [{ status: 402, message: "this run's budget is spent" }]),
   ]);
   assert.match(question, /^HTTP\/1\.1 200/);
+  assert.match(moved, /your message was not sent: the run has gone on meanwhile/);
   assert.match(ended, /this run's budget is spent/);
 });
 

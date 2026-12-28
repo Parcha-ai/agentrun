@@ -958,19 +958,21 @@ test("a run that paused while the connection was lost: the refused dial is told 
  *  run without a session, answered by `run.answers` in turn, else taken. */
 async function sessionLost(t, now, options = {}) {
   const hub = standIn();
-  const run = { now, gone: false, dials: 0, posts: [], answers: [] };
+  const run = { now, gone: false, dials: 0, posts: [], to: [], answers: [] };
   const attach = hub.attach;
   hub.attach = async () => {
     run.dials += 1;
     if (run.gone) throw Object.assign(new Error("Attaching a terminal to this run was refused (404)."), { status: 404 });
     return attach();
   };
-  const post = async (content, key) => {
+  const post = async (content, key, was) => {
     run.posts.push({ content, key });
-    const refused = run.answers.shift();
+    run.to.push(was.id ?? was.ended); // what it was written for: that question, or that end
+    const { now: reads, ...refused } = run.answers.shift() ?? {};
+    if (reads) run.now = reads;
     // An ended run goes on with the message at once.
-    if (!refused && run.now.ended) run.now = {};
-    return refused ?? { id: `message-${run.posts.length}` };
+    if (!refused.refused && !refused.moved && run.now.ended) run.now = {};
+    return refused.refused || refused.moved ? refused : { id: `message-${run.posts.length}` };
   };
   const made = await shimOf(t, hub, { awayMs: 10, state: async () => run.now, post, ...options });
   run.leave = (code = 1006, reason = "") => ((run.gone = true), hub.sockets.at(-1).close(code, reason));
@@ -987,14 +989,14 @@ async function sessionLost(t, now, options = {}) {
 }
 const userSaid = (uuid, content) => ({ type: "user", uuid, message: { role: "user", content } });
 const modelSaid = (uuid, text) => ({ type: "assistant", uuid, message: { id: `msg-${uuid}`, role: "assistant", content: [{ type: "text", text }] } });
-const ASKS = { asks: "Which color?", id: "2026-01-01T00:00:00.000Z" };
+const ASKS = { asks: "Which color?", id: "2026-01-01T00:00:00.000Z", at: "2026-01-01T00:00:00.000Z" };
 const ASKED = "agentrun: the run asks you: Which color? Your next message here is the answer.";
 const ENDED = "agentrun: the run ended while this terminal was away. Its conversation is kept, and your next message here goes on with it.";
 const STOPPED = "agentrun: the run was stopped from outside this terminal. Its conversation is kept, and your next message here goes on with it.";
 
 test("a run that waits on its question: the TUI stays, the question is said once however often it is dialed, and the next message is its answer, sent once and drawn once", async (t) => {
-  // The run's copy of the answer comes under another uuid; the first message of a new day with a line above it.
-  for (const copy of ["green", "Today is Monday 28 December 2026 (UTC).\n\ngreen"]) {
+  // The run's copy of the answer comes under another uuid; the first message of a new day with a line above it, in the server's own zone.
+  for (const copy of ["green", "Today is Monday 28 December 2026 (UTC).\n\ngreen", "Today is Sunday 27 December 2026 (America/Los_Angeles).\n\ngreen"]) {
     const { run, notices, shown, drawn, type, dialed, isOver, shim } = await sessionLost(t, ASKS);
     run.leave();
     await dialed();
@@ -1107,6 +1109,46 @@ test("a message sent without a session and refused is said in the run's words, a
   assert.deepEqual(await notices(), [ASKED], "said once, and it stands");
   assert.equal((await type("typed-4", "green")).status, 200);
   assert.deepEqual(run.posts.map((one) => one.key), ["typed-1", "typed-2", "typed-3", "typed-3"]);
+});
+
+test("a message is written for what the terminal said alone: a run past it takes nothing, the terminal reads it again at once, and a key goes again to the same question only", async (t) => {
+  const next = { ...ASKS, id: "2026-01-01T00:01:00.000Z", at: "2026-01-01T00:01:00.000Z" };
+  const asks = await sessionLost(t, ASKS);
+  asks.run.leave();
+  await asks.dialed();
+  // Answered elsewhere, and asked the next question, before this terminal read it.
+  asks.run.answers.push({ moved: true, now: next });
+  const refused = await asks.type("typed-1", "green");
+  assert.notEqual(refused.status, 200);
+  assert.match(refused.body, /your message was not sent: the run has gone on meanwhile/);
+  await asks.dialed();
+  assert.deepEqual(await asks.notices(), [ASKED, ASKED], "the next question is said");
+  asks.run.answers.push({ refused: "the server did not answer", unsure: true });
+  await asks.type("typed-2", "green");
+  // The answer had arrived all the same, and the run asks once more: the same words are a new message.
+  asks.run.now = ASKS;
+  await asks.dialed();
+  assert.equal((await asks.type("typed-3", "green")).status, 200);
+  assert.deepEqual([asks.run.posts.map((one) => one.key), asks.run.to], [["typed-1", "typed-2", "typed-3"], [ASKS.id, next.id, ASKS.id]]);
+
+  const over = await sessionLost(t, { ended: "completed" });
+  over.run.leave();
+  await until(() => over.shim.paused);
+  over.run.answers.push({ refused: "the server did not answer", unsure: true });
+  await over.type("typed-1", "go on");
+  await until(() => over.shim.paused);
+  // At a question by now, with that message or without: the server would take the words for its answer, so they are not sent.
+  over.run.now = ASKS;
+  assert.match((await over.type("typed-2", "go on")).body, /your message was not sent a second time: the run has gone on meanwhile/);
+  await over.dialed(1);
+  for (const end = Date.now() + 3_000; (await over.notices()).length < 2 && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual([await over.notices(), over.run.to], [[ENDED, ASKED], ["completed"]]);
+  const elsewhere = await sessionLost(t, { ended: "completed" });
+  elsewhere.run.leave();
+  await until(() => elsewhere.shim.paused);
+  elsewhere.run.now = ASKS;
+  assert.match((await elsewhere.type("typed-1", "go on")).body, /your message was not sent: the run has gone on meanwhile/);
+  assert.deepEqual(elsewhere.run.to, []);
 });
 
 test("the run refuses later a message sent without a session: it is named by its words", async (t) => {
