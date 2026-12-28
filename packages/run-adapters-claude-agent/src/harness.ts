@@ -45,7 +45,7 @@ import { AGENT_TOOLS, AGENT_TOOLS_WERE, Children, type HarnessSubagents } from '
 import { answerCutAgents, answeredCalls, releasedSearches, resumeDanglingCalls, danglingSearches, resumeDanglingSearches, searchKey, WEB_SEARCH } from './resume.js';
 import { JournalSessionStore, toolUseIds, type BarrierTimers } from './store.js';
 import { MCP_SERVER, SYNTHETIC_MODEL, TranscriptBuilder, type TurnEnd } from './transcript.js';
-import { NOTE, RUNNER_ID, type AttachTap } from './attach.js';
+import { EDIT_HUNKS_META, NOTE, RUNNER_ID, type AttachTap } from './attach.js';
 import { CLI_OOM_KILLED, cgroupOomKills, oomKilledCli } from './oom.js';
 import { CLAUDE_AGENT_CLI_SKILL_NAMES } from './cli-names.js';
 import { assertAgentSdkVersion, CLAUDE_VM_EXECUTABLE } from './versions.js';
@@ -752,7 +752,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             const images = (result.images ?? []).map((image) => ({ type: 'image' as const, data: image.data, mimeType: image.mimeType }));
             // The tool's structured content is not passed on: the pinned CLI replaces an MCP answer's content with
             // JSON.stringify(structuredContent), so sending both would hide the tool's text from the model.
-            return { content: [{ type: 'text' as const, text: result.text }, ...images], ...(result.isError ? { isError: true } : {}) };
+            // An edit's hunks go in `_meta`, which the CLI never shows the model and hands its readers (attach.ts).
+            return { content: [{ type: 'text' as const, text: result.text }, ...images], ...(result.isError ? { isError: true } : {}), ...(result.hunks ? { _meta: { [EDIT_HUNKS_META]: result.hunks } } : {}) };
           } catch (err) {
             // The barrier timed out (nothing ran), or the drive stopped (the bridge halted it).
             return errorResult(`${t.name} was not run: ${(err as Error)?.message ?? String(err)}`);

@@ -1338,7 +1338,7 @@ test('a history takes an edit\'s hunks from a line\'s mcpMeta, and nothing else 
   assert.equal(other.mcpMeta, undefined);
   // A line written for a call settled from the record carries them the same way.
   const settled = await pastResult(resultLine(ASKED, CALL, { text: 'edited', isError: false, hunks: HUNKS }));
-  assert.deepEqual(settled.tool_use_result, { _meta: { 'agentrun/editHunks': HUNKS } });
+  assert.deepEqual(JSON.parse(JSON.stringify(settled.tool_use_result)), { _meta: { 'agentrun/editHunks': HUNKS } });
 });
 
 test('a history\'s bound on a result is its content\'s: hunks within their own bound stay, and go with a result too long to show', async () => {
