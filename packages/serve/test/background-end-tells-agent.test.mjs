@@ -1004,8 +1004,9 @@ test("a person's stop of one command starts no turn: it leaves the terminal's li
   assert.equal(run.sends[1].text, "go on");
   assert.equal(run.notes.length, 1);
   assert.match(run.notes[0], STOPPED_NOTE);
-  const row = timelineOf(await run.entries()).find((one) => one.text?.startsWith("Background process 1 was stopped"));
-  assert.equal(row?.phase, "model_note", "words for the model alone");
+  const noteRow = async () => timelineOf(await run.entries()).find((one) => one.text?.startsWith("Background process 1 was stopped"));
+  await until(noteRow, "the note's row");
+  assert.equal((await noteRow()).phase, "model_note", "words for the model alone");
   // The command exits as the stop's signal reaches the box.
   box.hands.processes.signal = async () => (box.end("2", 4), {});
   await assert.rejects(stopBackground(box.hands, "2"), { message: "agentrun: that background command had ended already" });
