@@ -256,6 +256,8 @@ export interface ComputeMeter {
    *  for its `stop` to book in one stretch (owed, so no cap refuses it). A refusal of a next stretch would pause the run,
    *  and a run that is ending is never paused (the end's settle comes after its project capture: runner/final-sync.ts). */
   ending(): void;
+  /** `ms` of the time each computer it holds ran since its last booking is not the run's to pay: never booked, nor owed. */
+  unpaid(ms: number): void;
 }
 
 export type ComputeMeterOptions = {
@@ -323,7 +325,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
 
   /** A computer the claim holds: its priced resources, where its next booking starts (`from`), its hold for the next
    *  stretch, its timer, the tick under way (`ticking`), whether a refusal paused the run, and its stop once asked. */
-  type Held = { custody?: boolean; custodyPrices: OwedPrice[]; provider: string; providerId: string; priced: Priced[]; since: number; from: number; hold: Hold | undefined; cancel: () => void; ticking: Promise<void>; paused: boolean; stopped?: Promise<void> };
+  type Held = { custody?: boolean; custodyPrices: OwedPrice[]; provider: string; providerId: string; priced: Priced[]; since: number; from: number; free: number; hold: Hold | undefined; cancel: () => void; ticking: Promise<void>; paused: boolean; stopped?: Promise<void> };
   const held = new Map<string, Held>();
   const key = (provider: string, providerId: string) => `${provider}\u0000${providerId}`;
   /** Set once the run is ending (`ending`): a tick under way books what ran and holds nothing next. */
@@ -395,7 +397,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       // cancel money already owed or prevent release of the advance hold.
       if (one.custody) {
         try {
-          await options.custody?.(provider, providerId, one.since, to, one.custodyPrices);
+          await options.custody?.(provider, providerId, one.since, to - one.free, one.custodyPrices);
         } catch (error) {
           log(`Could not close custody for ${provider} ${providerId}: ${String(error)}`);
         }
@@ -437,7 +439,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
         const rate = computeRate(provider, "disk", null, env);
         if (rate !== null) custodyPrices.push({ resource: "disk", gpuType: null, perSecond: 0, rate });
       }
-      const one: Held = { provider, providerId, priced, custodyPrices, since, from: since, hold: undefined, cancel: () => {}, ticking: Promise.resolve(), paused: false };
+      const one: Held = { provider, providerId, priced, custodyPrices, since, from: since, free: 0, hold: undefined, cancel: () => {}, ticking: Promise.resolve(), paused: false };
       held.set(k, one);
       // Its first stretch held at what it was made with (owed: it is made, so never refused), then the hold taken before
       // its create let go. The stretch's ticks wait for it, so a tick never drops a hold this has not set yet. Made
@@ -470,6 +472,13 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     ending() {
       endingNow = true;
       for (const one of held.values()) one.cancel();
+    },
+    unpaid(ms) {
+      for (const one of held.values()) {
+        const free = Math.max(0, Math.min(ms, now() - one.from));
+        one.from += free;
+        one.free += free;
+      }
     },
   };
 }
@@ -537,6 +546,10 @@ export function teeMeter(own: ComputeMeter, run: ComputeMeter): ComputeMeter {
     ending: () => {
       own.ending();
       run.ending();
+    },
+    unpaid: (ms) => {
+      own.unpaid(ms);
+      run.unpaid(ms);
     },
   };
 }

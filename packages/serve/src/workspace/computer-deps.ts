@@ -392,6 +392,10 @@ export const computerReplacedNote = ({ kind, folderKept }: Replaced): string => 
   return `${gone} files and processes. ${folderKept ? "The run folder is kept; anything outside it is gone." : "Check its files again before relying on them."}`;
 };
 
+/** What the run's model is told, once, on its next request after its claim took back a computer whose programs were ended
+ *  at the park (ClaimComputer.quiet), labelled as the server's (SERVER_NOTE_LABEL). */
+export const computerQuietNote = `${SERVER_NOTE_LABEL}the programs you had left running on your computer were ended while the run waited. Its files are there. Start again any program you still need.`;
+
 /** What the run's model is told, once in its run, when its desktop or phone holds none of the run's files (no folder of
  *  the run's is mounted in it: RunTools.apart), labelled as the server's (SERVER_NOTE_LABEL): what it saves on the
  *  computer never reaches the user and goes with the computer, so it keeps what the user should get in the run's files;

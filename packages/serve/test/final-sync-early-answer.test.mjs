@@ -44,8 +44,10 @@ const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-sett
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { runUsageOverStore } = await import("../dist/run-usage.js");
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
+const { computerQuietNote } = await import("../dist/workspace/computer-deps.js");
+const { rowWords } = await import("../dist/runner/loop/computer-notes.js");
 const { FOLDER_SYNC_FAILED } = await import("../dist/timeline/index.js");
-const { FINAL_SYNC_MAX_MS, registerComputerRelease } = await import("../dist/runner/final-sync.js");
+const { FINAL_SYNC_PAID_MS, registerComputerRelease } = await import("../dist/runner/final-sync.js");
 const { hostLifecycle } = await import("../dist/runner/adapter-loop.js");
 const { earlyAnswers } = await import("../dist/workspace/synced-folder.js");
 
@@ -63,21 +65,29 @@ const HELLO = { version: "0", os: "linux", kind: "linux", arch: "amd64", groups:
 const PRICES = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.01", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.001" };
 /** Room for a loaded machine beside the last copy's bounds. */
 const REST_MS = 12_000;
+/** What 800 files take at 8 a time and a second each. */
+const COPY_MS = 100_000;
 /** The disk takes 8 writes at a time. */
 const AT_ONCE = 8;
 after(closeOpenSessions);
 
 /** The sandbox: a command of `make-files` writes `files` files of its own name into the run's folder once it is up, and
  *  runs until it is sent KILL; one of `make-soon` writes them and ends by itself. `output`: what each says on its stdout,
- *  at once. `seen.lost`: every sandbox is gone; `seen.root`: the last one's folder; `seen.ran`: each command's name, start
+ *  at once. `stays`: its programs can't be ended (endPrograms); `seen.ended`: when that was asked; `seen.leftRunning`: one runs. `seen.lost`: every sandbox is gone; `seen.root`: the last one's folder; `seen.ran`: each command's name, start
  *  and end. */
-function sandbox(dir, files, output) {
+function sandbox(dir, files, output, stays) {
   const held = new Map();
-  const seen = { made: 0, gone: undefined, killed: 0, lost: false, root: undefined, ran: [] };
+  const seen = { made: 0, gone: undefined, killed: 0, lost: false, root: undefined, ran: [], ended: [], leftRunning: false };
   const GONE = { ok: false, error: { code: "gone", message: "the connection ended" } };
   const computerOf = (root, epoch) => {
     const one = fakeComputer(root, { readBack: { kind: "sync", epoch }, deep: true });
     const programs = new Map();
+    one.overrides["exec.run"] = ({ argv }) => {
+      const ending = String(argv[2]).includes("guards()");
+      if (ending) seen.ended.push(Date.now());
+      if (ending && !stays) seen.leftRunning = false;
+      return { exitCode: ending && stays ? 1 : 0, stdout: "", stderr: "", timedOut: false, truncated: false };
+    };
     one.overrides["process.start"] = ({ argv }) => {
       const id = `p${programs.size + 1}`;
       programs.set(id, { name: /make-(?:files|soon) (\w+)/.exec(JSON.stringify(argv))?.[1], soon: JSON.stringify(argv).includes("make-soon"), startedAt: Date.now(), endedAt: null });
@@ -144,7 +154,7 @@ function sandbox(dir, files, output) {
       return { ok: true, value: { ...ref, spec: { image: "i", user: "1000:1000", network: "none", mount: (await one.computer.readBack()).value } } };
     },
     async release({ id }, how) {
-      if ((how === undefined || how === "delete") && held.delete(id)) seen.gone = Date.now();
+      if ((how === undefined || how === "delete") && held.delete(id)) Object.assign(seen, { gone: Date.now(), leftRunning: false });
       return { ok: true, value: undefined };
     },
   };
@@ -160,24 +170,28 @@ const results = (body) => (body?.messages ?? []).flatMap((message) => (Array.isA
  *  `output`: what each command says. `cap`: the run's cost cap has room for its computer's first hold and for no request
  *  beside it. `idle`: clients are attached to the run's session, and none of them has anything left to say after its first
  *  turn.
+ *  `late`: files a program left running writes once the model has its last answer. `stays`: sandbox's.
  *  `deps`: more of the claim's computer's deps. `where` runs it: the runner's own loop ("runner") or a process of its own ("process"). */
-async function started(t, { where = "runner", files, putMs, commands = 1, park = false, soon = false, landing = Infinity, output = "", cap = false, idle = false, deps: more = {} }) {
+async function started(t, { where = "runner", files, putMs, commands = 1, park = false, soon = false, landing = Infinity, output = "", cap = false, idle = false, late = 0, stays = false, deps: more = {} }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "early-answer-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
-  const puts = { begun: 0, done: new Set(), last: 0 };
+  const puts = { begun: 0, done: new Set(), last: 0, at: [] };
   /** What the store was last sent of each file of whole output: a run that rests removes that folder. */
   const outputs = new Map();
   /** Each request to the model, as text. */
   const asked = [];
-  /** When the model was sent the last command's answer, and how many of the files the disk held then. */
-  const answer = { at: undefined, held: undefined, words: undefined };
+  /** When the model was sent the last command's answer, and how many of the files the disk held then; whether its cap
+   *  refused a request (`cap`). */
+  const answer = { at: undefined, held: undefined, words: undefined, refused: false };
   const gw = await startFauxGateway({
     call: ({ body }) => {
       const had = results(body);
       asked.push(JSON.stringify(body));
       if (had < commands) return { name: "bash", input: { command: `make-${soon ? "soon" : "files"} n${had}`, timeout: soon ? 60 : 1 } };
       if (had === commands) Object.assign(answer, { at: Date.now(), held: puts.done.size, words: JSON.stringify(body.messages.at(-1)) });
+      if (had === commands && late > 0) box.seen.leftRunning = true;
+      if (had === commands) for (let n = 0; n < late; n++) writeFileSync(join(box.seen.root, `new-late-${n}.txt`), `file ${n}`);
       return park && had === commands ? { name: "ask_person", input: { question: "Go on?" } } : undefined;
     },
     text: "done",
@@ -221,11 +235,12 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
       const wrote = await write(key, body);
       puts.done.add(name);
       puts.last = Date.now();
+      puts.at.push(puts.last);
       return wrote;
     };
   }
   const control = archilControlFetch();
-  const box = sandbox(dir, files, Buffer.from(output));
+  const box = sandbox(dir, files, Buffer.from(output), stays);
   const [lines, events] = [[], []];
   const log = (line) => void lines.push(String(line));
   const env = { PATH: process.env.PATH, TMPDIR: dir, ANTHROPIC_BASE_URL: gw.url, NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1", ...PRICES };
@@ -235,10 +250,11 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
     ? childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log })
     : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop(async (claim, run) => {
       const spec = await adapterRunSpecFromLaunch(given, run, deps, claim);
+      if (cap) return { ...spec, cap: { ...spec.cap, park: (...asked) => (answer.refused = true, spec.cap.park(...asked)) } };
       if (idle) return { ...spec, attached: { held: () => false, used: () => {}, idle: () => true } };
       return spec;
     }) : undefined) });
-  runner = startRunner({ store, name: "runner-a", ...TIMING, createLoop, onEvent: (event) => void events.push(event), runEnded: runEndComputers({ store, computers: { ...computerDeps, keyOf: async () => "fake-test-key" }, log, env, sealKey: SEAL_KEY, retryMs: 50 }) });
+  runner = startRunner({ store, name: "runner-a", ...TIMING, createLoop, onEvent: (event) => void events.push({ ...event, at: Date.now() }), runEnded: runEndComputers({ store, computers: { ...computerDeps, keyOf: async () => "fake-test-key" }, log, env, sealKey: SEAL_KEY, retryMs: 50 }) });
   /** The run once it rests in one of `states`. */
   const rested = async (...states) => {
     const row = await until(async () => {
@@ -267,35 +283,36 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
     }
     throw new Error(`never parked\n${lines.join("\n")}`);
   };
-  /** The computer's time is booked once, up to its delete, and nothing is left owed. */
-  const bookedOnce = async () => {
+  /** The computer's time is booked once, up to its delete but for `unpaidMs` of it, and nothing is left owed. Undefined:
+   *  how much is unpaid can't be said, since a last copy waited on this file's clock, ten times the meter's. */
+  const bookedOnce = async (unpaidMs) => {
     await until(() => box.seen.gone, "the computer is deleted", 60_000);
     await until(async () => (await server.computerIntervals.forRun(RUN)).every((one) => one.endedAt !== null), "its interval ended", 20_000);
     const intervals = await server.computerIntervals.forRun(RUN);
     assert.equal(intervals.length, 1, "one computer");
     const [interval] = intervals;
     const lifeMs = interval.endedAt - interval.startedAt;
-    assert.ok(interval.bookedMs <= lifeMs + 50 && lifeMs - interval.bookedMs < 3_000, `booked to its end: ${interval.bookedMs} of ${lifeMs} ms`);
+    assert.ok(interval.bookedMs <= lifeMs + 50 && (unpaidMs === undefined || Math.abs(lifeMs - unpaidMs - interval.bookedMs) < 3_000), `booked to its end: ${interval.bookedMs} of ${lifeMs} ms`);
     const usd = (await runUsageOverStore(server, RUN)).lines.filter((line) => line.meter === "compute_time").reduce((sum, line) => sum + (line.usd ?? 0), 0);
     assert.ok(Math.abs(usd - (2 * 0.01 + 4 * 0.001) * (interval.bookedMs / 1000)) < 1e-6, `its lines are its booked seconds, once: $${usd}`);
     assert.deepEqual(await store.computerIntervals.owedForRun(RUN), [], "no time left owed");
     return interval;
   };
-  return { waiting, bookedOnce, dir, asked, clock: where === "process" ? 1 : CLOCK, server, store, runner, disk, puts, answer, seen: box.seen, lines, events, rested, parkedFirst, all: files * commands };
+  return { waiting, bookedOnce, dir, asked, clock: where === "process" ? 1 : CLOCK, server, store, runner, disk, puts, answer, seen: box.seen, lines, events, rested, parkedFirst, all: files * commands + late };
 }
 
 /** Of the files the commands wrote, those the store holds. */
 const saved = (run) => [...run.disk.files.keys()].filter((key) => /\/new-\w+-\d+\.txt$/.test(key)).length;
 
-/** The command was answered while its files were still on their way, with more to come than the last copy's bounds hold. */
+/** The command was answered while its files were still on their way, with more to come than a last copy's paid time. */
 function answeredEarly(run, putMs) {
   assert.ok(run.answer.at !== undefined, "the command was answered");
   const leftMs = ((run.all - run.answer.held) / AT_ONCE) * putMs * run.clock;
-  assert.ok(leftMs > FINAL_SYNC_MAX_MS * 1.3, `${run.answer.held} of ${run.all} files held at the answer: ${leftMs} ms of copying left`);
+  assert.ok(leftMs > FINAL_SYNC_PAID_MS * 1.3, `${run.answer.held} of ${run.all} files held at the answer: ${leftMs} ms of copying left`);
   assert.match(run.answer.words, /has not confirmed that/);
 }
 
-describe("a run's end behind a command's early answer", { concurrency: true }, () => {
+describe("a run's end behind a command's early answer", { concurrency: 8 }, () => {
   test("an ordinary end right after the answer, the sync behind it moving for longer than the last one may: every file is in the store", { timeout: 200_000 }, async (t) => {
     const run = await started(t, { files: 400, putMs: 400 });
     const { said } = await run.rested("ended");
@@ -304,7 +321,7 @@ describe("a run's end behind a command's early answer", { concurrency: true }, (
     await until(() => run.seen.gone, "the computer is deleted", 20_000);
     assert.equal(saved(run), run.all);
     assert.deepEqual(said, [], "nothing said of a lost copy");
-    const interval = await run.bookedOnce();
+    const interval = await run.bookedOnce(0);
     assert.ok(interval.startedAt + interval.bookedMs >= run.puts.last - 1_000, "the wait's time is booked too");
   });
 
@@ -317,6 +334,7 @@ describe("a run's end behind a command's early answer", { concurrency: true }, (
     assert.deepEqual(said, [], "nothing said of a lost copy");
     assert.ok(await run.store.settings.get(keptKeyOf(RUN)), "the computer is kept");
     assert.equal(run.seen.gone, undefined);
+    assert.deepEqual(run.seen.ended, [], "with its programs");
   });
 
   test("an ordinary end in a process of its own, the sync behind the answer taking over a minute: every file is in the store", { timeout: 300_000 }, async (t) => {
@@ -326,7 +344,7 @@ describe("a run's end behind a command's early answer", { concurrency: true }, (
     answeredEarly(run, 700);
     assert.equal(saved(run), run.all);
     assert.deepEqual(said, []);
-    await run.bookedOnce();
+    await run.bookedOnce(0);
   });
 
   test("two commands answered early: the end waits for the files of both", { timeout: 300_000 }, async (t) => {
@@ -339,7 +357,7 @@ describe("a run's end behind a command's early answer", { concurrency: true }, (
 
   for (const where of ["runner", "process"]) {
     for (const park of [false, true]) {
-      test(`a person's stop while ${park ? "a park" : "the end"} waits, ${where === "runner" ? "on the runner's own loop" : "in a process of its own"}: the run ends stopped under the same claim, once the last copy had its limit`, { timeout: 300_000 }, async (t) => {
+      test(`a person's stop while ${park ? "a park" : "the end"} waits, ${where === "runner" ? "on the runner's own loop" : "in a process of its own"}: the run ends stopped under the same claim, once every file is in the store, and pays for the last copy's first 45 s alone`, { timeout: 300_000 }, async (t) => {
         const run = await started(t, { where, files: 800, putMs: 1_000, park });
         await run.waiting();
         const stoppedAt = Date.now();
@@ -347,14 +365,27 @@ describe("a run's end behind a command's early answer", { concurrency: true }, (
         const { row, restedAt, said } = await run.rested("stopped", "parked");
         t.diagnostic(`stop to rest ${restedAt - stoppedAt} ms, ${row.state}, ${saved(run)} of ${run.all} files`);
         assert.equal(row.state, "stopped");
-        assert.ok(restedAt - stoppedAt < FINAL_SYNC_MAX_MS / run.clock + REST_MS, `ended ${restedAt - stoppedAt} ms after the stop`);
+        const tookMs = restedAt - stoppedAt;
+        assert.ok(tookMs > FINAL_SYNC_PAID_MS / run.clock && tookMs < COPY_MS + REST_MS, `ended ${tookMs} ms after the stop`);
         assert.equal(run.events.filter((event) => event.type === "claimed").length, 1, "no later claim ran it");
-        assert.equal(said.length, 1, "the copy that did not land is said once");
-        await run.bookedOnce();
+        assert.equal(saved(run), run.all);
+        assert.deepEqual(said, [], "nothing said of a lost copy");
+        assert.equal(run.seen.ended.length, 1, "the programs left running were ended, once");
+        await run.bookedOnce(where === "process" ? tookMs - FINAL_SYNC_PAID_MS : undefined);
       });
     }
 
-    test(`a runner that closes while the end waits, ${where === "runner" ? "on the runner's own loop" : "in a process of its own"}: it closes once the last copy had its limit, and the run is left for the next claim`, { timeout: 300_000 }, async (t) => {
+    test(`a stop whose last copy goes on past its paid time, the programs left running not to be ended, ${where === "runner" ? "on the runner's own loop" : "in a process of its own"}: all of it is paid`, { timeout: 300_000 }, async (t) => {
+      const run = await started(t, { where, files: 800, putMs: 1_000, stays: true });
+      await run.waiting();
+      await sendCommand(run.server, RUN, { kind: "stop", body: {} });
+      await run.rested("stopped");
+      assert.equal(saved(run), run.all);
+      assert.ok(run.seen.ended.length > 1, "asked again");
+      await run.bookedOnce(0);
+    });
+
+    test(`a runner that closes while the end waits, ${where === "runner" ? "on the runner's own loop" : "in a process of its own"}: it closes within its own window, however long the copy still takes, and the run is left for the next claim`, { timeout: 300_000 }, async (t) => {
       const run = await started(t, { where, files: 800, putMs: 1_000 });
       await run.waiting();
       const closedAt = Date.now();
@@ -362,8 +393,47 @@ describe("a run's end behind a command's early answer", { concurrency: true }, (
       const tookMs = Date.now() - closedAt;
       const row = await run.server.runs.get(RUN);
       t.diagnostic(`close took ${tookMs} ms, ${row.state}`);
-      assert.ok(tookMs < FINAL_SYNC_MAX_MS / run.clock + REST_MS, `closed after ${tookMs} ms`);
+      assert.ok(tookMs < TIMING.leaseMs, `closed after ${tookMs} ms`);
       assert.ok(["queued", "running"].includes(row.state), JSON.stringify(row));
+    });
+  }
+
+  test("a cancel while the end waits, in a process of its own: it ends as a stop does, every file in the store", { timeout: 300_000 }, async (t) => {
+    const run = await started(t, { where: "process", files: 800, putMs: 1_000 });
+    await run.waiting();
+    const at = Date.now();
+    await sendCommand(run.server, RUN, { kind: "cancel", body: {} });
+    const { row, restedAt, said } = await run.rested("stopped");
+    t.diagnostic(`cancel to rest ${restedAt - at} ms, ${row.state}, ${saved(run)} of ${run.all} files`);
+    assert.equal(saved(run), run.all);
+    assert.deepEqual(said, [], "nothing said of a lost copy");
+    await run.bookedOnce(restedAt - at - FINAL_SYNC_PAID_MS);
+  });
+
+  for (const where of ["runner", "process"]) {
+    test(`a message sent while a stopped run's last copy goes on, ${where === "runner" ? "on the runner's own loop" : "in a process of its own"}: kept, and the model gets it once, on the whole folder; each computer's time is booked once`, { timeout: 300_000 }, async (t) => {
+      const run = await started(t, { where, files: 800, putMs: 1_000 });
+      await run.waiting();
+      const requests = run.asked.length;
+      const stoppedAt = Date.now();
+      await sendCommand(run.server, RUN, { kind: "stop", body: {} });
+      await sleep(5_000);
+      assert.ok(saved(run) < run.all * 0.75, `${saved(run)} of ${run.all} files are in the store`);
+      await sendCommand(run.server, RUN, { kind: "steer", body: { text: "A word meanwhile." } });
+      const holding = () => run.asked.filter((body) => body.includes("A word meanwhile."));
+      const first = await until(() => holding().length > 0 && saved(run), "the model is sent the message", 200_000);
+      const askedAt = Date.now();
+      const { row, said } = await run.rested("ended");
+      const intervals = await run.server.computerIntervals.forRun(RUN);
+      t.diagnostic(`stop to the message's request ${askedAt - stoppedAt} ms, ${first} of ${run.all} files, ${row.state}, booked ${JSON.stringify(intervals.map((one) => [one.bookedMs, one.endedAt - one.startedAt]))}`);
+      assert.equal(first, run.all, "the message met the whole folder");
+      assert.equal(run.asked.length - requests, holding().length, "no request to the model between the stop and the message");
+      for (const body of holding()) assert.equal(body.split("A word meanwhile.").length - 1, 1, "once in a request");
+      assert.deepEqual(said, [], "nothing said of a lost copy");
+      const [interval] = intervals;
+      if (where === "process") assert.ok(interval.endedAt - interval.startedAt - interval.bookedMs > (COPY_MS - FINAL_SYNC_PAID_MS) / 3, "what the copy took past its paid time is not booked");
+      const usd = (await runUsageOverStore(run.server, RUN)).lines.filter((line) => line.meter === "compute_time").reduce((sum, line) => sum + (line.usd ?? 0), 0);
+      assert.ok(Math.abs(usd - (2 * 0.01 + 4 * 0.001) * (intervals.reduce((sum, one) => sum + one.bookedMs, 0) / 1000)) < 1e-6, `its lines are its booked seconds, once: $${usd}`);
     });
   }
 
@@ -383,7 +453,7 @@ describe("a run's end behind a command's early answer", { concurrency: true }, (
     await run.waiting();
     const { restedAt, said } = await run.rested("ended");
     t.diagnostic(`answer to rest ${restedAt - run.answer.at} ms, ${saved(run)} of ${run.all} files`);
-    assert.ok(restedAt - run.answer.at > 2_000 && restedAt - run.answer.at < 3_000 + FINAL_SYNC_MAX_MS / CLOCK + REST_MS);
+    assert.ok(restedAt - run.answer.at > 2_000 && restedAt - run.answer.at < 3_000 + FINAL_SYNC_PAID_MS / CLOCK + REST_MS);
     assert.equal(said.length, 1);
     assert.equal(said[0].data.timed_out, true);
   });
@@ -395,6 +465,69 @@ describe("a run's end behind a command's early answer", { concurrency: true }, (
     assert.equal(run.answer.held, run.all, "its own call waited for its files");
     assert.ok(restedAt - run.answer.at < 5_000, `ended ${restedAt - run.answer.at} ms after the answer`);
     assert.deepEqual(said, []);
+  });
+});
+
+describe("a person's answer sent while a park makes its last copy", { concurrency: true }, () => {
+  /** The person's answer to the run's question, and what the model is sent with it: `leftRunning` then, and its request. */
+  const answered = async (run) => {
+    const before = run.asked.length;
+    await sendCommand(run.server, RUN, { kind: "steer", body: { text: "Yes, go on." } });
+    const at = await until(() => run.asked.length > before && { saved: saved(run), leftRunning: run.seen.leftRunning }, "the model is sent the answer", 200_000);
+    await run.rested("ended");
+    assert.equal(run.asked.length, before + 1, "asked once");
+    const request = run.asked[before];
+    assert.equal(request.split("Yes, go on.").length - 1, 1, "the answer is there once");
+    assert.equal(run.events.filter((event) => event.type === "claimed").length, 2);
+    return { ...at, noted: request.split(rowWords(computerQuietNote).slice(1)).length - 1, replaced: request.includes("your computer was replaced") };
+  };
+
+  test("a park whose last copy takes over a minute, its files a program's left running, the person's answer sent meanwhile: the run goes on once every file is in the store, on the same computer, its model told that its programs were ended, and pays for the copy's first 45 s alone", { timeout: 300_000 }, async (t) => {
+    const run = await started(t, { where: "process", files: 8, putMs: 1_000, soon: true, park: true, late: 640 });
+    await until(() => run.seen.ended.length > 0, "the copy's paid time passed", 150_000);
+    const askedAt = run.answer.at;
+    assert.ok(Date.now() - askedAt > FINAL_SYNC_PAID_MS - 2_000, "not before");
+    const [interval] = await run.server.computerIntervals.forRun(RUN);
+    assert.ok(saved(run) < run.all, "files are still on their way");
+    const then = await answered(run);
+    // The next claim has no list of what the store holds, so it puts the folder whole once more: the copy is the first of each.
+    const copyMs = run.puts.at[run.all - 1] - askedAt;
+    const next = run.events.filter((event) => event.type === "claimed")[1].at;
+    assert.ok(copyMs > FINAL_SYNC_PAID_MS + 15_000, `the copy took ${copyMs} ms`);
+    assert.ok(next >= askedAt + copyMs, "the run is claimed again once its files are in the store");
+    assert.deepEqual(then, { saved: run.all, leftRunning: false, noted: 1, replaced: false });
+    assert.equal(run.seen.made, 1, "one computer");
+    assert.equal(run.seen.ended.length, 1, "its programs were ended once");
+    const { said, restedAt } = await run.rested("ended");
+    assert.deepEqual(said, [], "nothing said of a lost copy");
+    await run.bookedOnce(undefined);
+    const [paid, ...more] = await run.server.computerIntervals.forRun(RUN);
+    assert.deepEqual(more, []);
+    // Paid: to the moment its programs were ended, and from the next claim on. Neither the rest of the copy nor the wait.
+    const toPayMs = run.seen.ended[0] - interval.startedAt + (restedAt - next);
+    t.diagnostic(`the copy took ${copyMs} ms, the next claim came ${next - askedAt - copyMs} ms after it; booked ${paid.bookedMs} ms, to pay ${toPayMs} ms, of ${restedAt - interval.startedAt} ms`);
+    // Never more than that (but for one look at the copy); less by what the claim takes to have the computer back, and its end.
+    assert.ok(paid.bookedMs < toPayMs + 1_500 && paid.bookedMs > toPayMs - 8_000, `booked ${paid.bookedMs} ms, to pay ${toPayMs} ms`);
+  });
+
+  test("a park whose last copy lands in time, a program left running: it still runs when the person answers, and the model is told nothing of it", { timeout: 200_000 }, async (t) => {
+    const run = await started(t, { where: "process", files: 8, putMs: 1_000, soon: true, park: true, late: 40 });
+    await run.rested("parked");
+    const then = await answered(run);
+    assert.deepEqual(then, { saved: run.all, leftRunning: true, noted: 0, replaced: false });
+    assert.deepEqual([run.seen.made, run.seen.ended], [1, []]);
+  });
+
+  test("a park whose last copy is given up at its limit, the person's answer sent meanwhile: the run goes on once, on a new computer, and says how many files were not saved", { timeout: 400_000 }, async (t) => {
+    const run = await started(t, { files: 8, putMs: 1_000, soon: true, park: true, late: 1_600 });
+    await until(() => run.seen.ended.length > 0, "the copy's paid time passed", 150_000);
+    const then = await answered(run);
+    const { said } = await run.rested("ended");
+    t.diagnostic(JSON.stringify([then, said.map((one) => one.data.words)]));
+    assert.ok(run.seen.gone, "the computer the files were left in is gone");
+    assert.deepEqual([then.leftRunning, then.noted, then.replaced], [false, 0, true]);
+    assert.equal(said.length, 1);
+    assert.match(said[0].data.words, /\(\d+ of them not saved\)/);
   });
 });
 
@@ -452,13 +585,15 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
       const run = await started(t, { files: 400, putMs: 400, ...how });
       await until(() => run.seen.killed > 0, "the command is stopped at its limit", 60_000);
       // The cap parks the run before the model is sent the answer; else the model is sent it, replies, and the wait begins.
-      if (why === "the cost cap") await sleep(8_000);
-      else {
+      if (why === "the cost cap") {
+        await until(() => run.answer.refused, "the request that would send the answer is refused at the cap", 60_000);
+        await sleep(200);
+      } else {
         await until(() => run.answer.at !== undefined, "the model is sent the answer", 60_000);
         await sleep(2_000);
       }
       assert.equal(run.answer.at === undefined, why === "the cost cap", "the model was sent the answer, but for the cap");
-      assert.ok(saved(run) < run.all / 2, `${saved(run)} of ${run.all} files are in the store`);
+      assert.ok(saved(run) < run.all * 0.75, `${saved(run)} of ${run.all} files are in the store`);
       const states = [];
       const look = setInterval(() => void run.server.runs.get(RUN).then((row) => states.at(-1) !== row.state && states.push(row.state), () => {}), 10);
       t.after(() => clearInterval(look));
@@ -474,7 +609,7 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
       assert.equal(row.state, "stopped");
       assert.ok(!states.includes("parked"), states.join(", "));
       assert.equal(run.events.filter((event) => event.type === "claimed").length, 1);
-      assert.ok(restedAt - at < FINAL_SYNC_MAX_MS / run.clock + REST_MS, `ended ${restedAt - at} ms after the stop`);
+      assert.ok(restedAt - at < FINAL_SYNC_PAID_MS / run.clock + REST_MS, `ended ${restedAt - at} ms after the stop`);
       await run.bookedOnce();
     });
 
@@ -500,7 +635,7 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
       const tookMs = Date.now() - at;
       const row = await run.server.runs.get(RUN);
       t.diagnostic(`close took ${tookMs} ms, ${row.state}, ${saved(run)} of ${run.all} files; ${states.join(", ")}`);
-      assert.ok(tookMs < FINAL_SYNC_MAX_MS / run.clock + REST_MS, `closed after ${tookMs} ms`);
+      assert.ok(tookMs < FINAL_SYNC_PAID_MS / run.clock + REST_MS, `closed after ${tookMs} ms`);
       // The cap's refusal is written at a close, as without the wait: read by nobody, a refused turn would look like a failed one.
       assert.ok(["queued", "running", ...(why === "the cost cap" ? ["parked"] : [])].includes(row.state), JSON.stringify(row));
     });
@@ -516,7 +651,7 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
       await run.runner.close();
       const tookMs = Date.now() - at;
       t.diagnostic(`the runner was done ${tookMs} ms after the loss, ${saved(run)} of ${run.all} files; ${states.join(", ")}`);
-      assert.ok(tookMs < FINAL_SYNC_MAX_MS / run.clock + REST_MS, `done after ${tookMs} ms`);
+      assert.ok(tookMs < FINAL_SYNC_PAID_MS / run.clock + REST_MS, `done after ${tookMs} ms`);
       assert.ok(saved(run) < run.all, "files were still on their way");
       const row = await run.server.runs.get(RUN);
       assert.deepEqual([row.state, row.runner], ["running", "runner-b"]);

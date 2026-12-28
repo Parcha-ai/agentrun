@@ -28,7 +28,7 @@
 import { NO_SHELL_WORDS } from "../archil-settings.js";
 import { missingSettings, missingSettingsWords, type ProviderSettings } from "../computer-keys.js";
 import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
-import { archilSync, asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, callerImageKey, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SizeAsk, type SizeFit, type SyncAsked, startingImage, syncingClient, withConfiguredImage } from "@parcha/agentrun-computer";
+import { archilSync, asksSize, endPrograms, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, callerImageKey, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SizeAsk, type SizeFit, type SyncAsked, startingImage, syncingClient, withConfiguredImage } from "@parcha/agentrun-computer";
 
 /** A sandbox's or a desktop's size as its create takes it (ComputerSpec.cpus, ComputerSpec.memoryMb). */
 export type ComputerSize = { readonly cpus?: number; readonly memoryMb?: number };
@@ -41,7 +41,7 @@ import type { Recording, RecordWatch } from "../computer-record.js";
 import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
 import { within } from "./computer-reconnect.js";
-import { COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncWords, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, holdSynced, notingStore, type PushFigures, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncWords, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, holdSynced, movesOf, notingStore, type PushFigures, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { stderrLog } from "./computer-intervals.js";
@@ -427,6 +427,11 @@ export type StartedComputer = {
   readonly open?: () => Promise<void>;
   /** How often the folder's syncs got further so far (HeldFolder.moves), for a caller that waits on `copy` or `final`. */
   readonly moves?: () => number;
+  /** How many new or changed files the sync under way has not put yet (FolderSync.unsent), for a copy given up. */
+  readonly unsent?: () => number | undefined;
+  /** Every program in the computer ended, whether that was done: asked before a last copy goes on unpaid, so nobody's
+   *  program runs on for free, nor keeps the copy moving. Done once; one that could not be is tried when next asked. */
+  readonly quiet?: () => Promise<boolean>;
 };
 
 /** A setting resolved: its kind and provider, the run's folder in it where it mounts one, the ports, and how to start it. */
@@ -877,6 +882,14 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       const guarded = sync ? finalGuarded(sync) : undefined;
       const early = guarded && folder === "sync" ? earlyAnswers(guarded.sync, held, copyBounds?.openStillMs) : undefined;
       sync = early?.sync ?? guarded?.sync;
+      let quieted: Promise<boolean> | undefined;
+      const quiet = (): Promise<boolean> => (quieted ??= (async () => {
+        const client = launched.own ?? launched.client;
+        return client !== undefined && ((await unmade()) || (await endPrograms(client)).ok);
+      })().catch(() => false).then((done) => {
+        if (!done) quieted = undefined;
+        return done;
+      }));
       const checked = mounts ? { ...check, ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;
       const computer = runComputerOf(kind, launched, checked, { ...(setting.surface ? { surface: setting.surface } : {}), ...(noPrograms(setting) ? { exec: false as const } : {}) }, sync, signal, early);
       if (typeof computer === "string") {
@@ -906,6 +919,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           final: async (how) => (how?.last ? (last ??= saved().then((first) => (first.ok || left ? first : saved()))) : last ?? { ok: true, value: undefined }),
           copyLeft: () => void (left = true),
           moves: () => (looks += 1),
+          quiet,
           async release() {
             if (metaOnDisk) {
               const made = !(await unmade());
@@ -933,12 +947,14 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         copy: guarded.copy,
         copyLeft: guarded.left,
         ...(early ? { open: early.open } : {}),
-        moves: () => held.moves ?? 0,
+        moves: () => movesOf(held),
+        unsent: () => held.folder?.unsent,
+        quiet,
         async release() {
           if (guarded.made()) return launched.release();
           // Waited for as the hook's copy is (releaseCopy): one that stands still, or never ends, is given up. The tries
           // it makes of files not saved (ReleaseCopyBounds.last) have one such stand-still in all.
-          const { synced, lateMs } = await releaseCopy(guarded.final(copyBounds?.last?.() ? { last: true, quiet: true } : undefined), () => held.moves ?? 0, () => launched.cut?.() === true, copyBounds);
+          const { synced, lateMs } = await releaseCopy(guarded.final(copyBounds?.last?.() ? { last: true, quiet: true } : undefined), () => movesOf(held), () => launched.cut?.() === true, copyBounds);
           // Said on the runner's log as an alert before the computer goes, so a delete that fails too still leaves it: the
           // run's end may be written before this release, so the run reads as ended while writes since its last sync may be
           // lost. Ids and a code alone. Said on the run too, where the caller can (copyLost); the delete never waits on it.

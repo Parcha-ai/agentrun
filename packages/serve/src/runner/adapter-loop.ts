@@ -371,6 +371,9 @@ export interface AdapterRunSpec {
    *  new message (loop/computer-notes.ts), with the server's row (COMPUTER_NOTE). Absent: the computer is the run's first,
    *  or the same one. */
   readonly computerNote?: string;
+  /** computerNote says that its programs were ended at the park (computer-deps.ts computerQuietNote), its row marked
+   *  `quiet`: the computer is the same one. */
+  readonly computerQuiet?: true;
   /** What the model is told once in its run when its desktop or phone holds none of the run's files (computer-deps.ts
    *  computerFilesNote), as the replaced computer's note is, its row marked `files`. Absent: the run's folder is mounted in
    *  its computer, or it has no desktop or phone. */

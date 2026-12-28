@@ -11,30 +11,34 @@ import { FOLDER_SYNC_FAILED } from "../timeline/index.js";
 import type { CopyLostNote } from "../store/journal/storage.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import type { ReleaseRoom, SettleHook } from "./loop/release.js";
-import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncFailedLine, LATE, type LostCopy, MOVED_EVERY_MS } from "../workspace/synced-folder.js";
+import { within } from "../workspace/computer-reconnect.js";
+import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, FINAL_SYNC_PAID_MS, finalSyncFailedLine, LATE, type LostCopy, MOVED_EVERY_MS } from "../workspace/synced-folder.js";
 
 /** How long the final sync may stand still, and the most it waits while it moves (workspace/synced-folder.ts, where a
  *  park's keep reads the first too). */
-export { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS };
+export { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, FINAL_SYNC_PAID_MS };
 
+/** How long a copy given up is asked how many files it had not put. */
+const UNSENT_MS = 500;
 /** What a claim's last copies have past their own deadlines while they move, in all. */
 const SPARE_MS = FINAL_SYNC_MAX_MS - FINAL_SYNC_MS;
 type FinalSync = NonNullable<ClaimComputer["finalSync"]>;
 type Told = { readonly runId: string; readonly log: (line: string) => void; readonly deadlineMs?: number };
 type ReleaseHook = (harness: Pick<Harness, "commit">, room?: ReleaseRoom) => Promise<void>;
-/** What a claim's last copies may still wait past their own deadline while they move, in all: one a claim, both copies'. */
-type Spare = { ms: number };
+/** What a claim's last copies may still wait past their own deadline while they move, in all: one a claim, both copies'.
+ *  `paidMs`: how much of it is the run's to pay; `unpaid` is told each stretch past that, as it is waited. */
+type Spare = { ms: number; paidMs?: number; readonly unpaid?: (ms: number) => void };
 
 /** What the run's root says of a final sync that did not land: never the provider's words. */
-const finalSyncFailedWords = (timedOutAfterMs: number | undefined): string =>
+const finalSyncFailedWords = (timedOutAfterMs: number | undefined, unsent = 0): string =>
   timedOutAfterMs === undefined
     ? "The run's final sync failed, so files written in its computer since the last sync may be missing from the run's folder."
-    : `The run's final sync did not finish within ${Math.round(timedOutAfterMs / 1000)} s, so files written in its computer since the last sync may be missing from the run's folder.`;
+    : `The run's final sync did not finish within ${Math.round(timedOutAfterMs / 1000)} s, so files written in its computer since the last sync may be missing from the run's folder${unsent > 0 ? ` (${unsent} of them not saved)` : ""}.`;
 
 /** What `lost` says on the run's root (FOLDER_SYNC_FAILED). */
 export function lostNote(lost: LostCopy, provider: string, deadlineMs: number): CopyLostNote {
   const timedOut = lost.late === true;
-  return { words: finalSyncFailedWords(timedOut ? deadlineMs : undefined), code: lost.code, timed_out: timedOut, deadline_ms: deadlineMs, provider, at: Date.now() };
+  return { words: finalSyncFailedWords(timedOut ? deadlineMs : undefined, lost.unsent), code: lost.code, timed_out: timedOut, deadline_ms: deadlineMs, provider, at: Date.now() };
 }
 
 /** `lost` said on the run's root, in one commit under the claim (FOLDER_SYNC_FAILED). */
@@ -73,7 +77,16 @@ async function lostStill(copy: () => Promise<Result<void>>, deadlineMs: number, 
     }
   };
   let seen: number | undefined;
-  let [movedAt, held] = [0, 0];
+  let [movedAt, held, counted] = [0, 0, 0];
+  /** What was waited past `deadlineMs` since this was last asked, taken from what the run pays, the rest told as unpaid. */
+  const count = (): void => {
+    const past = Math.max(0, elapsed() - deadlineMs) - counted;
+    if (past <= 0 || spare.paidMs === undefined) return;
+    counted += past;
+    const paid = Math.min(past, spare.paidMs);
+    spare.paidMs -= paid;
+    if (past > paid) spare.unpaid?.(past - paid);
+  };
   let reading: Promise<void> | undefined;
   /** `moves` read once, one read at a time: another number than the last is a movement, as of when it was asked. */
   const read = (): Promise<void> => {
@@ -84,13 +97,17 @@ async function lostStill(copy: () => Promise<Result<void>>, deadlineMs: number, 
       seen = now;
     }, () => undefined).finally(() => void (reading = undefined)));
   };
-  const done = (lost: LostCopy | undefined) => lost && { ...lost, waitedMs: Math.round(elapsed()) };
+  const done = (lost: LostCopy | undefined) => {
+    count();
+    return lost && { ...lost, waitedMs: Math.round(elapsed()) };
+  };
   for (;;) {
     if (moves) {
       const looked = await orTick(Math.min(MOVED_EVERY_MS, deadlineMs + held + spare.ms - elapsed()), read());
       if (looked !== "tick") return done(looked);
     }
     const waited = elapsed();
+    count();
     if (room?.leaving?.()) return "left";
     if (waited >= deadlineMs) {
       const timeout = { ...LATE, waitedMs: Math.round(waited) };
@@ -111,17 +128,20 @@ async function lostStill(copy: () => Promise<Result<void>>, deadlineMs: number, 
  *  cut said on the runner's log as one alertable line (`final_sync_failed`: the run, the provider and a code), then on the
  *  run's root in one commit under the claim. A claim lost by then has that commit refused by its fence, as any write, and it is not tried again (the
  *  loop's release says the refusal). A copy that finds its computer gone already says nothing. */
-function copyHook(copy: () => Promise<Result<void> | undefined>, final: Pick<FinalSync, "provider" | "moves">, told: Told, spare: Spare = { ms: SPARE_MS }, givenUp?: () => void, say?: (lost: LostCopy, deadlineMs: number) => Promise<void>): ReleaseHook {
+function copyHook(copy: () => Promise<Result<void> | undefined>, final: Pick<FinalSync, "provider" | "moves" | "unsent">, told: Told, spare: Spare = { ms: SPARE_MS }, givenUp?: () => void, say?: (lost: LostCopy, deadlineMs: number) => Promise<void>): ReleaseHook {
   const { provider } = final;
   return async (harness, room) => {
     const stillMs = told.deadlineMs ?? FINAL_SYNC_MS;
     const lost = await lostStill(async () => (await copy()) ?? { ok: true, value: undefined }, stillMs, spare, final.moves && (() => final.moves!()), room);
     if (!lost) return;
+    // Asked before it is given up, and not waited for long: a run in a process of its own asks over its channel.
+    const unsent = lost !== "left" && lost.late ? await within(Promise.resolve().then(() => final.unsent?.()).catch(() => undefined), [], UNSENT_MS) : undefined;
     if (lost === "left" || lost.late) givenUp?.();
     if (lost === "left") return;
     // What it was waited for where that is more than its own deadline: the note and the line say the time it had.
     const deadlineMs = lost.late && lost.waitedMs > stillMs + MOVED_EVERY_MS ? lost.waitedMs : stillMs;
-    await (say ? say(lost, deadlineMs) : tellLost(lost, provider, deadlineMs, told, harness));
+    const what = typeof unsent === "number" ? { ...lost, unsent } : lost;
+    await (say ? say(what, deadlineMs) : tellLost(what, provider, deadlineMs, told, harness));
   };
 }
 
@@ -130,14 +150,14 @@ function copyHook(copy: () => Promise<Result<void> | undefined>, final: Pick<Fin
 const leftOf = (final: Pick<FinalSync, "copyLeft">) => (): void => void Promise.resolve().then(() => final.copyLeft?.()).catch(() => undefined);
 
 /** The beforeRelease hook of a claim's final sync. */
-export const finalSyncRelease = (final: Pick<FinalSync, "provider" | "sync" | "moves" | "copyLeft">, told: Told, spare?: Spare): ReleaseHook => copyHook(() => final.sync(), final, told, spare, leftOf(final));
+export const finalSyncRelease = (final: Pick<FinalSync, "provider" | "sync" | "moves" | "unsent" | "copyLeft">, told: Told, spare?: Spare): ReleaseHook => copyHook(() => final.sync(), final, told, spare, leftOf(final));
 
 /** The final sync's hook, and what the release does at its cut (HostLifecycle.releaseCut). A release cut while the copy is
  *  still waited for (a close's window ends before the copy's own limit) leaves the hook before it said anything, so the
  *  cut says it, as a copy given up at the time it had: once, under the claim, before the journal seals. What the copy
  *  answers after that is not said, and its wait ends. One that landed, or was said, before the cut is not said again; a
  *  note being written at the cut is waited for, within the cut's margin. */
-function finalSyncHooks(final: Pick<FinalSync, "provider" | "sync" | "moves" | "copyLeft">, told: Told, spare: Spare): { release: ReleaseHook; cut(harness: Pick<Harness, "commit">): Promise<void> } {
+function finalSyncHooks(final: Pick<FinalSync, "provider" | "sync" | "moves" | "unsent" | "copyLeft">, told: Told, spare: Spare): { release: ReleaseHook; cut(harness: Pick<Harness, "commit">): Promise<void> } {
   let waiting: { readonly began: number; cut: boolean; saying?: Promise<void> } | undefined;
   return {
     async release(harness, room) {
@@ -185,11 +205,11 @@ export function keepOf(computer: Pick<ClaimComputer, "keeps" | "keepRow" | "fina
  *  so the booking holds the sync's time. At the run's end the settle comes after the project capture, still before the
  *  end's cost is read, so the capture's time is the run's too; the meter's stretches stop when the end begins
  *  (`ending`), so a refused stretch never pauses a run that is ending (adapter-loop.ts HostLifecycle.settle). */
-export function registerComputerRelease(register: { beforeEnd?(wait: () => Promise<void>): void; beforeRelease(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; beforeJobEnd(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; releaseCut(hook: (harness: Harness) => void | Promise<void>): void; settle(hook: SettleHook): void }, computer: Pick<ClaimComputer, "finalSync" | "settle" | "ending">, told: Told): void {
-  const { finalSync, settle, ending } = computer;
+export function registerComputerRelease(register: { beforeEnd?(wait: () => Promise<void>): void; beforeRelease(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; beforeJobEnd(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; releaseCut(hook: (harness: Harness) => void | Promise<void>): void; settle(hook: SettleHook): void }, computer: Pick<ClaimComputer, "finalSync" | "settle" | "ending" | "unpaid">, told: Told): void {
+  const { finalSync, settle, ending, unpaid } = computer;
   if (finalSync) {
     if (finalSync.open) register.beforeEnd?.(() => finalSync.open!());
-    const spare: Spare = { ms: SPARE_MS };
+    const spare: Spare = { ms: SPARE_MS, paidMs: FINAL_SYNC_PAID_MS - FINAL_SYNC_MS, unpaid: (ms) => void Promise.resolve(unpaid?.(ms)).catch(() => undefined) };
     // A copy that left only files refused until they change says nothing: the final sync comes after it, and tries them.
     const copy = async () => {
       const copied = await finalSync.copy();

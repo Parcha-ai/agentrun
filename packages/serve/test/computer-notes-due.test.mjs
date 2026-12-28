@@ -29,6 +29,13 @@ describe("dueComputerNotes: unanswered pi.assistant stops", () => {
     });
   }
 
+  test("a note that the computer's programs were ended: its row is marked, so it is not read as a new computer", () => {
+    const [note, ...more] = dueComputerNotes({ computerNote: REPLACED, computerQuiet: true }, []);
+    assert.deepEqual([note, more], [{ words: REPLACED, quiet: true }, []]);
+    assert.equal(computerNoteRow(note).data.quiet, true);
+    assert.equal(computerNoteRow(NOTE).data.quiet, undefined);
+  });
+
   test("the note (placed), then only a CLI error row, then a new computer: not said again", () => {
     const entries = [computerNoteRow(NOTE), cliErrorRow()];
     assert.deepEqual(dueComputerNotes(SPEC, entries), []);

@@ -38,7 +38,7 @@ const { putSealedKey } = await import("../dist/server-keys.js");
 const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
 const { FOLDER_SYNC_FAILED } = await import("../dist/timeline/index.js");
-const { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS } = await import("../dist/runner/final-sync.js");
+const { FINAL_SYNC_PAID_MS, FINAL_SYNC_MS } = await import("../dist/runner/final-sync.js");
 
 const RUN = "run-1";
 const SEAL_KEY = Buffer.alloc(32, 7);
@@ -239,28 +239,28 @@ function endedOnce(run) {
   assert.deepEqual(run.events.filter((event) => event.type === "released").map((event) => event.end), ["stopped"]);
 }
 
-/** The computer's time is booked once: its one interval's seconds and no more, up to the run's end, nothing left owed. */
-async function bookedOnce(run) {
+/** The computer's time is booked once: its one interval's seconds and no more, up to the run's end but for `unpaidMs` of it, nothing left owed. */
+async function bookedOnce(run, unpaidMs = 0) {
   assert.equal(run.intervals.length, 1, "one computer");
   const [interval] = run.intervals;
   const lifeMs = interval.endedAt - interval.startedAt;
   assert.ok(interval.bookedMs <= lifeMs + 50, `never more than it ran: ${interval.bookedMs} of ${lifeMs} ms`);
-  assert.ok(lifeMs - interval.bookedMs < 3_000, `booked to its end: ${interval.bookedMs} of ${lifeMs} ms`);
+  assert.ok(Math.abs(lifeMs - unpaidMs - interval.bookedMs) < 3_000, `booked to its end: ${interval.bookedMs} of ${lifeMs} ms`);
   assert.ok(Math.abs(run.computeUsd - (2 * 0.01 + 4 * 0.001) * (interval.bookedMs / 1000)) < 1e-6, `its lines are its booked seconds, once: $${run.computeUsd}`);
   assert.deepEqual(await run.store.computerIntervals.owedForRun(RUN), [], "no time left owed");
 }
 
 describe("a stop while a copy is slow", { concurrency: true }, () => {
-  test("in a process of its own, a copy of 100 s begun by the stop: the run's own process writes its end once the last copy had its limit, says it once, and the computer goes, its time booked to there", { timeout: 200_000 }, async (t) => {
+  test("in a process of its own, a copy of 100 s begun by the stop: the run's own process writes its end once every file is in the store, and the computer goes, its first 45 s of that wait booked and no more", { timeout: 200_000 }, async (t) => {
     // 8 writes at a time, a second each.
     const run = await stoppedRun(t, { where: "process", files: 800, putMs: 1_000 });
     t.diagnostic(`stop to rest ${run.tookMs} ms, ${run.puts.done} of 800 files, ${run.row.state}`);
     assert.equal(run.killed, false, run.lines.join("\n"));
     endedOnce(run);
-    assert.ok(run.tookMs < FINAL_SYNC_MAX_MS + REST_MS, `ended ${run.tookMs} ms after the stop`);
-    assert.equal(run.said.length, 1, "the copy that did not land is said once");
-    assert.equal(run.said[0].data.timed_out, true);
-    await bookedOnce(run);
+    assert.ok(run.tookMs > FINAL_SYNC_PAID_MS * 1.5 && run.tookMs < 100_000 + REST_MS, `ended ${run.tookMs} ms after the stop`);
+    assert.equal(run.puts.done, 800, "every file is in the store");
+    assert.deepEqual(run.said, [], "nothing said of a lost copy");
+    await bookedOnce(run, run.tookMs - FINAL_SYNC_PAID_MS);
   });
 
   for (const where of ["runner", "process"]) {
