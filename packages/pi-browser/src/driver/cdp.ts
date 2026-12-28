@@ -108,6 +108,7 @@ export function cdpDriver(): DriverFactory<CdpPageDriver> {
       throw error;
     }
     const ax = new AxHelpers(() => page, () => cdp);
+    const addressOf = async (targetId: string) => (await cdp.send<{ targetInfo: { url: string } }>("Target.getTargetInfo", { targetId })).targetInfo.url;
 
     /**
      * Drives the tab the driven tab opened (a popup, or a link that opens a new tab), or, when the driven tab has closed,
@@ -131,10 +132,11 @@ export function cdpDriver(): DriverFactory<CdpPageDriver> {
       if (opened) openers.set(next, { targetId: old.targetId, url: tabs.find((t) => t.targetId === old.targetId)?.url });
       ax.forget();
       await cdp.send("Target.detachFromTarget", { sessionId: old.sessionId }).catch(() => undefined);
+      // A new tab has no address, and shows nothing, until its server answers: waited for, at most 3 s.
+      for (const end = performance.now() + 3000; opened && !(await addressOf(next)) && performance.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 50));
       await ax.settle({ capMs: 3000 }).catch(() => undefined);
-      const { targetInfo } = await cdp.send<{ targetInfo: { url: string } }>("Target.getTargetInfo", { targetId: next });
       const now = opened ? "the page opened a new tab; now driving it" : "the tab closed; now driving another";
-      return `[tab] ${now}: ${targetInfo.url}.`;
+      return `[tab] ${now}: ${(await addressOf(next)) || "its page has not loaded yet"}.`;
     };
 
     /** The address of the tab that opened the driven one: as it is now, or as it was when the driver left it. */
@@ -261,10 +263,7 @@ export function cdpDriver(): DriverFactory<CdpPageDriver> {
 
       checkActions: (actions) => check(actions),
 
-      url: async () => {
-        const { targetInfo } = await cdp.send<{ targetInfo: { url: string } }>("Target.getTargetInfo", { targetId: page.targetId });
-        return targetInfo.url;
-      },
+      url: () => addressOf(page.targetId),
 
       forgetSnapshots: () => ax.forget(),
 

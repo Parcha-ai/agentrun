@@ -20,7 +20,9 @@ const OPTIONS = { skip: NO_CHROME, timeout: 90_000 };
 const doc = (title, body, style = "body{margin:0}") => `<!doctype html><title>${title}</title><style>${style}</style>${body}`;
 const SHELL = "html,body{margin:0;height:100%;overflow:hidden}";
 const PAGES = {
-  "/one": doc("One", `<h1>One</h1><a href="/two">Two</a> <a href="/two" target="_blank">New tab</a>`),
+  "/one": doc("One", `<h1>One</h1><a href="/two">Two</a> <a href="/two" target="_blank">New tab</a> <a href="/late" target="_blank">Late tab</a>`),
+  // A page its server answers after a second.
+  "/late": doc("Late", `<h1>Late</h1>`),
   "/two": doc("Two", `<h1>Two</h1><button>Here</button>`),
   "/long": doc("Long", `<button>Top</button><div style="height:5000px"></div>`, "html{scroll-behavior:smooth}body{margin:0}"),
   "/short": doc("Short", `<p>All of it.</p>`),
@@ -52,6 +54,7 @@ async function site(t) {
       if (pathname === "/sent-unkept") res.setHeader("cache-control", "no-store");
       return res.end(doc("Sent", `<h1>Sent once</h1><a href="/two">Two</a>`));
     }
+    if (pathname === "/late") return void setTimeout(() => res.end(PAGES[pathname]), 1_000);
     return res.end(PAGES[pathname] ?? "");
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -193,6 +196,14 @@ test("a real Chrome: back in a tab a link opened is refused with the opener's ad
   assert.match(await clickOn(own, "link", "New tab"), /the page opened a new tab; now driving it/);
   await assert.rejects(run({ op: "back" }), (error) => error.failure.code === "refused" && error.message.includes(`Another tab opened this one, from ${base}/one: to return to that page, open it with a goto action.`));
   assert.equal(await driver.url(), `${base}/two`);
+});
+
+test("a real Chrome: a tab a link opened is told with its address and shown with its page, its server slow to answer", OPTIONS, async (t) => {
+  const own = await open(t);
+  const { driver, base, goto } = own;
+  await goto("/one");
+  assert.match(await clickOn(own, "link", "Late tab"), new RegExp(`now driving it: ${base}/late\\.`));
+  assert.match((await driver.page()).text, /Late/);
 });
 
 test("a real Chrome: back to a form's result shows the browser's copy, or says it has none; the form is never sent again", OPTIONS, async (t) => {
