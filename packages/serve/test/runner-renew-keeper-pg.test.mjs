@@ -5,7 +5,8 @@
 // go, as before: a runner whose loop never comes back does not keep its runs.
 //
 // The hold is this test's own thread held (Atomics.wait), the runner's loop with it. The other runner is a thread of its
-// own that tries to claim the run every 100 ms through the hold, as a free runner polls.
+// own that tries to claim the run every 100 ms through the hold, as a free runner polls. Where that runner is to get the
+// run, the hold lasts until it has it: a held runner back before then renews a lapsed claim nobody took.
 // Runs only on Postgres (AGENTRUN_TEST_PG_URL; `npm run test:pg`).
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -22,14 +23,18 @@ const MARGIN_MS = 1_000;
 const TIMING = { leaseMs: LEASE_MS, renewEveryMs: RENEW_EVERY_MS, stopMarginMs: MARGIN_MS, pollMs: 50, commandPollMs: 50 };
 /** Longer than a lease: without a keeper, the run's lease runs out during it. */
 const HOLD_MS = 10_000;
+/** The longest a hold waits for the other runner to claim the run: only a fault reaches it. */
+const CLAIM_BOUND_MS = 60_000;
 const WAIT_MS = 15_000;
 
 /** Holds this thread's event loop for `ms`, as a long synchronous step does. */
 const holdLoop = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 const STORE = new URL("../dist/store/index.js", import.meta.url).href;
-/** Runner B, in a thread of its own: tries to claim `runId` every 100 ms for `ms`. Answers the epoch it claimed, or null. */
+/** Runner B, in a thread of its own: tries to claim `runId` every 100 ms for `ms`. `answer` is the epoch it claimed, or null.
+ *  `claimed[0]` turns 1, and is notified, as soon as it has the run, for a held thread to wait on. */
 function otherRunner(schema, runId, ms) {
+  const claimed = new Int32Array(new SharedArrayBuffer(4));
   const worker = new Worker(`
     const { parentPort, workerData } = require("node:worker_threads");
     (async () => {
@@ -40,20 +45,24 @@ function otherRunner(schema, runId, ms) {
       let epoch = null;
       while (Date.now() < end && epoch === null) {
         const claim = await store.claim(workerData.runId, "runner-b", { leaseMs: 60_000 }).catch(() => null);
-        if (claim) epoch = claim.epoch;
+        if (claim) {
+          epoch = claim.epoch;
+          Atomics.store(workerData.claimed, 0, 1);
+          Atomics.notify(workerData.claimed, 0);
+        }
         else await new Promise((resolve) => setTimeout(resolve, 100));
       }
       await store.close();
       parentPort.postMessage({ epoch });
     })().catch((error) => parentPort.postMessage({ error: String(error) }));
-  `, { eval: true, workerData: { STORE, url: PG_URL, schema, runId, ms } });
+  `, { eval: true, workerData: { STORE, url: PG_URL, schema, runId, ms, claimed } });
   let ready;
   const started = new Promise((resolve) => (ready = resolve));
   const answer = new Promise((resolve, reject) => {
     worker.on("message", (said) => (said === "ready" ? ready() : said.error ? reject(new Error(said.error)) : resolve(said.epoch)));
     worker.on("error", reject);
   });
-  return { started, answer };
+  return { started, answer, claimed };
 }
 
 /** Runner A holding run-1, its loop committing; its keeper started (unless `keeper: false`) and ready. */
@@ -107,12 +116,29 @@ test("with a keeper, a hold longer than the lease keeps the run: no other runner
   assert.equal(run.runner, "runner-a");
 });
 
-test("a hold longer than the keeper covers lets the run go: the keeper stops, the lease runs out, and another runner claims it", PG, async (t) => {
+for (let n = 1; n <= 20; n++) // temporary
+test(`a hold longer than the keeper covers lets the run go: the keeper stops, the lease runs out, and another runner claims it (${n})`, PG, async (t) => { // temporary
   const { opened, events, lines } = await held(t, { maxHoldMs: 3_000 });
-  const other = otherRunner(opened.schema, "run-1", HOLD_MS + 2_000);
+  const other = otherRunner(opened.schema, "run-1", CLAIM_BOUND_MS + 2_000);
   await other.started;
-  holdLoop(HOLD_MS);
-  assert.equal(await other.answer, 2, "runner B claimed the run");
+  const hold = Atomics.wait(other.claimed, 0, 0, CLAIM_BOUND_MS);
+  assert.notEqual(hold, "timed-out", `runner B never got the run: runner A's loop was held ${CLAIM_BOUND_MS} ms for it`);
+  assert.equal(await other.answer, 2, "runner B claimed the run at the next epoch");
   await until(() => lost(events).length > 0, "runner A loses its claim", WAIT_MS);
   assert.ok(lines.filter((line) => line.kind === "kept").every((line) => line.heldMs <= 3_000), "the keeper renewed only within its bound");
+});
+
+// temporary
+test("temporary: a hold that ends before the lease does leaves the run with the held runner", PG, async (t) => {
+  const { opened, record, events } = await held(t, { maxHoldMs: 3_000 });
+  const other = otherRunner(opened.schema, "run-1", 12_000);
+  await other.started;
+  // The hold starts just after a renew of runner A's, so its lease ends about 8.5 s into the hold whatever the machine.
+  const renews = () => record.calls.filter((call) => call.op === "renew").length;
+  const before = renews();
+  await until(() => renews() > before, "runner A renews", WAIT_MS);
+  holdLoop(7_000);
+  assert.equal(await other.answer, null, "runner B never claimed the run");
+  assert.ok(events.some((event) => event.type === "claim-revived"), "runner A's late deadline renewed its claim");
+  assert.deepEqual(lost(events), [], "runner A lost nothing");
 });
