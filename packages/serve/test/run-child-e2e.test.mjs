@@ -346,18 +346,21 @@ test("a run in a process of its own takes its runner's release margin: a cut who
     assert.ok(waited < 30_000, `the snapshot's call was charged; ${lines.join("\n")}`);
     await sleep(50);
   }
+  const stopSent = performance.now();
   assert.equal((await api("POST", `/runs/${runId}/stop`)).body.stopped, true);
   let cuts = [];
   for (let waited = 0; (cuts = await cutsOf(runId)).length === 0; waited += 25) {
     assert.ok(waited < 20_000, `the run says its release was cut; ${lines.join("\n")}`);
     await sleep(25);
   }
-  const seen = Date.now();
+  const elapsed = performance.now() - stopSent;
   assert.ok(existsSync(`${listHold}.asked`), "the cut's booking was under way, held on the vendor's list");
-  const booking = seen - statSync(`${listHold}.asked`).mtimeMs;
   assert.equal(cuts.length, 1, JSON.stringify(cuts));
   assert.equal(cuts[0].bound_ms, timing.cleanupMs + timing.releaseMarginMs, `the release was bound at the cleanup bound and the runner's margin: ${JSON.stringify(cuts[0])}`);
-  assert.ok(booking >= timing.releaseMarginMs - 100 && booking < timing.releaseMarginMs + 2_000, `the cut was written the runner's margin (${timing.releaseMarginMs} ms) after its booking began, not RELEASE_MARGIN_MS (${RELEASE_MARGIN_MS} ms): ${booking} ms`);
+  // after_ms covers release up to the start of booking. The remaining time includes stop delivery and journal
+  // polling, but a late list marker cannot shorten it. Even with that overhead the cut must beat the default margin.
+  const booking = elapsed - cuts[0].after_ms;
+  assert.ok(booking >= timing.releaseMarginMs - 100 && booking < timing.releaseMarginMs + 2_000, `time from stop to cut less release was ${booking} ms (runner margin ${timing.releaseMarginMs} ms, default ${RELEASE_MARGIN_MS} ms)`);
 });
 
 test("a run's process: a raise its loop refuses (not above the cap) on a run parked at its cap is written refused, and the run stays parked, claimed once for it and never again on each poll", { timeout: 180_000 }, async (t) => {
