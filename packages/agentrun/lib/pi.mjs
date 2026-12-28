@@ -81,8 +81,10 @@ export const PI = {
       // (SIGHUP) is told nothing.
       starting = ownRun ? startingSignals((signal) => ownRun("its terminal never attached", signal === "SIGHUP" ? QUIET : io)) : undefined;
       // The wait for the run's session stops at a refusal of the attach route as the TUI's own dial does (a 4xx but 408 and
-      // 429), but for its 404: a session not up yet.
-      await paneUp({ cli, target, io, runId, path, name: "pi", label: "pi session", flags: targetFlags(values), refusal: (status) => status !== 404 && refusal(status), ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
+      // 429), but for its 404: a session not up yet. A --run already waiting on a pending question skips paneUp so the TUI
+      // can show and answer it even if the session was released (404).
+      const initial = values.run !== undefined ? (await call(cli, target, QUIET, "GET", `/runs/${encodeURIComponent(runId)}`).catch(() => undefined))?.answer : undefined;
+      if (parkOf(initial)?.park !== "question") await paneUp({ cli, target, io, runId, path, name: "pi", label: "pi session", flags: targetFlags(values), refusal: (status) => status !== 404 && refusal(status), ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
     } catch (error) {
       await ownRun?.("its terminal never attached");
       starting?.off();

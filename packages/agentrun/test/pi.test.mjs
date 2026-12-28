@@ -580,7 +580,7 @@ test("a turn that ends before the terminal rejoins shows its final answer", { ti
 
 test("a pending question says its words once, sends the typed line as one POST with a key, and rejoins with the answer once", { timeout: 60_000 }, async (t) => {
   const stand = await standIn(t, {
-    answers: (n) => (n === 1 ? undefined : stand.seen.messages.length >= 1 ? undefined : 404),
+    answers: () => (stand.seen.messages.length >= 1 ? undefined : 404),
     status: "input_required",
     pending: { kind: "question", question: "Which port?", asked_at: "2026-12-28T00:00:00Z" },
     onMessage: (_entry, { json, run }) => {
@@ -613,7 +613,7 @@ test("a pending question says its words once, sends the typed line as one POST w
 
 test("a question answered elsewhere while text stands in the editor rejoins with nothing sent and the text kept", { timeout: 60_000 }, async (t) => {
   const stand = await standIn(t, {
-    answers: (n) => (n === 1 ? undefined : stand.run.pending ? 404 : undefined),
+    answers: () => (stand.run.pending ? 404 : undefined),
     status: "input_required",
     pending: { kind: "question", question: "Which port?", asked_at: "2026-12-28T00:00:00Z" },
   });
