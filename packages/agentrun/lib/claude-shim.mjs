@@ -786,11 +786,18 @@ const DUMMY_TOKEN = "sk-ant-oat01-agentrun-local-shim";
 const STRIPPED = /^(ANTHROPIC_|CLAUDE)|^(AGENTRUN_API_KEY|AGENTRUN_TOKEN|NODE_EXTRA_CA_CERTS|NODE_OPTIONS|BUN_OPTIONS|DISABLE_TELEMETRY|(HTTPS?|ALL|NO)_PROXY)$/i;
 
 /** Each file in `from` copied into the folder `to`, never over one there: a taken name is tried as `name-2.ext`, then -3.
- *  `{ saved, left }`: the names given in `to`, and the paths of those no copy was made of. */
+ *  `{ saved, left }`: the names given in `to`, and the paths of those no copy was made of (`from` itself when it can't be
+ *  read, nothing when it is gone). */
 function keepFiles(from, to) {
   const saved = [];
   const left = [];
-  for (const file of readdirSync(from, { withFileTypes: true }).filter((entry) => entry.isFile())) {
+  let files;
+  try {
+    files = readdirSync(from, { withFileTypes: true }).filter((entry) => entry.isFile());
+  } catch (error) {
+    return { saved, left: error.code === "ENOENT" ? [] : [from] };
+  }
+  for (const file of files) {
     const { name, ext } = parse(file.name);
     for (let n = 1, as = file.name; ; as = `${name}-${++n}${ext}`) {
       try {

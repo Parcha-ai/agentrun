@@ -670,6 +670,11 @@ test("the launch keeps what was written in its working folder: each file copied 
   // A folder that takes no copy (here, none at all): each file is left, by its path.
   const none = launch.keep(join(to, "gone"));
   assert.deepEqual([none.saved, none.left.sort()], [[], [".env", "notes", "talk.txt"].map((name) => join(launch.cwd, name)).sort()]);
+  // The program's folder gone or not to be read as the program ends: said, never thrown.
+  rmSync(launch.cwd, { recursive: true });
+  assert.deepEqual(launch.keep(to), { saved: [], left: [] });
+  writeFileSync(launch.cwd, "no folder");
+  assert.deepEqual(launch.keep(to), { saved: [], left: [launch.cwd] });
 });
 
 test("the launch: a throwaway config with onboarding done and its folder trusted, the dummy login in the env (no credentials file), the proxy and CA, nothing inherited of Claude's or Anthropic's", async (t) => {
