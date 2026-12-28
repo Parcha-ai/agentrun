@@ -708,3 +708,106 @@ test("leaving while a line waits during reconnect reports unsent on stderr", { t
   assert.equal(await within(run.code), 0, run.err());
   assert.match(run.err(), /^agentrun pi: your last message was not sent/m);
 });
+
+const onOneLine = async (run) => (await run.term.screen()).replace(/\s+/g, " ");
+const withMessages = (_n, seen) => ({ ...HISTORY, history: [...HISTORY.history, ...seen.messages.map((m, i) => ({ role: "user", content: m.body.content, timestamp: i + 2 }))] });
+const say = (run, words) => (run.term.type(words), run.term.type("\r"));
+const shows = (run, words, ms) => until(async () => run.over() || (await onOneLine(run)).includes(words), words, ms);
+const joined = (t, stand) => pi(t, ["--run", "run-7", "--base-url", stand.base]);
+const PORT = { kind: "question", question: "Which port?", asked_at: "2026-12-28T00:00:00Z" };
+
+test("a connection that stays open with nothing on it once the run completed is let go: the ended notice, and the next message is a POST", { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t);
+  const run = joined(t, stand);
+  await drawn(run);
+  stand.run.status = "completed";
+  await shows(run, ENDED_NOTICE, 20_000);
+  say(run, "go on");
+  await until(() => run.over() || stand.seen.messages.length === 1, "the POST");
+  assert.equal(stand.seen.ws.length, 0, "nothing sent on the dead connection");
+});
+
+test("a lost answer, back on the run with the message not in its history: Enter sends it again by POST under the same key", { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, {
+    answers: () => (stand.run.status === "completed" ? 404 : undefined),
+    onMessage: (_entry, { req, json, run, seen }) => {
+      run.status = "running";
+      return seen.messages.length === 1 ? void req.socket.destroy() : json(202, { message_id: "m-1", status: "queued" });
+    },
+  });
+  const run = joined(t, stand);
+  await drawn(run);
+  stand.run.status = "completed";
+  await shows(run, ENDED_NOTICE);
+  say(run, "go on");
+  await until(async () => stand.seen.messages.length === 1 && !(await onOneLine(run)).includes(ENDED_NOTICE), "back on the run");
+  await sleep(300);
+  run.term.type("\r");
+  await until(() => stand.seen.messages.length === 2, "sent again");
+  assert.deepEqual(stand.seen.messages[1], stand.seen.messages[0], "the same words and key");
+  assert.equal(stand.seen.ws.length, 0, "nothing on the socket");
+});
+
+test("a message never answered is given back after a bound; left while it is sent again, stderr says the run may have taken it", { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, { answers: (n) => (n === 1 ? undefined : 404), status: "completed", onMessage: () => {} });
+  const run = joined(t, stand);
+  await shows(run, ENDED_NOTICE);
+  say(run, "go on");
+  await shows(run, "the server did not answer", 25_000);
+  run.term.type("\r");
+  await until(() => stand.seen.messages.length === 2, "sent again");
+  assert.equal(stand.seen.messages[1].key, stand.seen.messages[0].key);
+  run.term.type("\x04");
+  assert.equal(await within(run.code), 0, run.err());
+  assert.match(run.err(), /^agentrun pi: the run may still have taken your last message: read it before you send it again\.$/m);
+  assert.doesNotMatch(run.err(), /was not sent/);
+});
+
+test("a turn over before the terminal is back: the message and its answer are drawn, an answer that reads as the last one too", { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, { answers: (n) => (n === 1 ? undefined : 404), status: "completed" });
+  stand.run.result = { final_answer: "All done." };
+  const run = joined(t, stand);
+  await shows(run, ENDED_NOTICE);
+  say(run, "my words here");
+  await until(async () => /my words here .*All done\./.test(await onOneLine(run)), "the message, then its answer", 25_000);
+  assert.equal((await onOneLine(run)).split("my words here").length - 1, 1);
+});
+
+test("a question read while the connection is still open: the foot waits for the answer, and one Enter sends it", { timeout: 60_000 }, async (t) => {
+  let asked = false;
+  const stand = await standIn(t, {
+    answers: () => (asked ? 404 : undefined),
+    history: withMessages,
+    onMessage: (_entry, { json, run }) => {
+      run.status = "running";
+      delete run.pending;
+      asked = false;
+      return json(202, { message_id: "m-1", status: "queued" });
+    },
+  });
+  const run = joined(t, stand);
+  await drawn(run);
+  asked = true;
+  Object.assign(stand.run, { status: "input_required", pending: PORT });
+  await shows(run, "Which port?", 20_000);
+  await sleep(300);
+  assert.match(await run.term.screen(), /waiting for your answer/);
+  say(run, "8080");
+  await until(() => stand.seen.messages.length === 1, "the answer");
+  assert.deepEqual(stand.seen.messages[0].body, { content: "8080", question_asked_at: PORT.asked_at });
+});
+
+test("left on a question or on an ended run: stderr says which", { timeout: 60_000 }, async (t) => {
+  for (const [status, pending, words, said] of [
+    ["input_required", PORT, "Which port?", /run run-7 waits for you in the console, and goes on once it has your answer/],
+    ["completed", undefined, ENDED_NOTICE, /run run-7 ended \(completed\): its pi session with it\n {2}To continue it: agentrun runs message run-7/],
+  ]) {
+    const stand = await standIn(t, { answers: (n) => (n === 1 ? undefined : 404), status, pending });
+    const run = joined(t, stand);
+    await shows(run, words);
+    run.term.type("\x04");
+    assert.equal(await within(run.code), 0, run.err());
+    assert.match(run.err(), said);
+    assert.doesNotMatch(run.err(), /holds a short while/);
+  }
+});

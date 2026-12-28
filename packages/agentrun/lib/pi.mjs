@@ -23,6 +23,8 @@ import { AGENT_ID, againCommand, atCap, attachPath, call, cancelUnattached, endO
 export const PI_MODEL = "agent-model/particle-1";
 /** How long between two dials of a run that has no session now. */
 const AWAY_MS = 2_000;
+/** How long a message to a run with no session waits for the server's answer. */
+const POST_MS = 15_000;
 
 export const PI = {
   command: ["pi"],
@@ -83,7 +85,7 @@ export const PI = {
       // The wait for the run's session stops at a refusal of the attach route as the TUI's own dial does (a 4xx but 408 and
       // 429), but for its 404: a session not up yet. A --run already waiting on a pending question skips paneUp so the TUI
       // can show and answer it even if the session was released (404).
-      const initial = values.run !== undefined ? (await call(cli, target, QUIET, "GET", `/runs/${encodeURIComponent(runId)}`).catch(() => undefined))?.answer : undefined;
+      const initial = values.run !== undefined ? (await call(cli, target, QUIET, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, { signal: AbortSignal.timeout(WATCH_MS) }).catch(() => undefined))?.answer : undefined;
       if (parkOf(initial)?.park !== "question") await paneUp({ cli, target, io, runId, path, name: "pi", label: "pi session", flags: targetFlags(values), refusal: (status) => status !== 404 && refusal(status), ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
     } catch (error) {
       await ownRun?.("its terminal never attached");
@@ -153,24 +155,25 @@ export const PI = {
     let dial;
     // What the run waits for while it has no session (waitingOn), said on a leave meanwhile.
     let waiting;
-    // The last POST whose answer was lost: repeating the same text reuses its Idempotency-Key.
-    let retry;
     // The last final_answer shown from a completed run, so a new turn ending before rejoin is distinguished from it.
     let lastAnswer;
+    // A message of the TUI's to the run without its session: undefined once taken, else why not. `send` keeps its key, so the
+    // same one sent again after a lost answer is still one message.
+    const post = async (send, signal) => {
+      send.key ??= randomUUID();
+      const body = { content: send.text, ...(send.asked ? { question_asked_at: send.asked } : {}) };
+      const said = await call(cli, target, QUIET, "POST", `/runs/${encodeURIComponent(runId)}/messages`, body, { headers: { "Idempotency-Key": send.key }, signal: AbortSignal.any([signal, AbortSignal.timeout(POST_MS)]) }).catch(() => undefined);
+      if (said?.answer) return;
+      const { status, code, message } = said?.refused ?? {};
+      if (!(status < 500) || status === 408 || (status === 409 && code === "idempotency_in_progress")) return { lost: true, say: "agentrun: the server did not answer, and may have your message: send the same words again, and it is still one message" };
+      return { say: `agentrun: ${shown(message)}` };
+    };
     const attach = async ({ signal, say: link, wake, send }) => {
       const on = AbortSignal.any([signal, unheard.signal]);
       if (send) {
-        const key = retry?.text === send.text ? retry.key : randomUUID();
-        const body = { content: send.text, ...(send.at ? { question_asked_at: send.at } : {}) };
-        const said = await call(cli, target, QUIET, "POST", `/runs/${encodeURIComponent(runId)}/messages`, body, { headers: { "Idempotency-Key": key }, signal: on }).catch(() => undefined);
+        const why = await post(send, on);
         if (signal.aborted) return;
-        if (!said?.answer) {
-          const lost = !said?.refused || said.refused.status >= 500 || said.refused.status === 408 || (said.refused.status === 409 && said.refused.code === "idempotency_in_progress");
-          retry = lost ? { text: send.text, key } : undefined;
-          const words = lost ? "agentrun: the server did not answer, and may have your message: send the same words again, and it is still one message" : `agentrun: ${shown(said.refused.message)}`;
-          return { park: send.park, id: send.id, at: send.at, restore: send.raw, ...(lost ? { lost: true } : {}), say: words, kind: "error" };
-        }
-        retry = undefined;
+        if (why) return { park: send.park, id: send.id, at: send.at, restore: send.raw, kind: "error", ...why };
         link("reconnecting", { sent: true });
       }
       const beforeAnswer = send ? lastAnswer : undefined;
@@ -188,7 +191,6 @@ export const PI = {
           // Open and silent past the bound: closed. Answered (1000) or not (1006, dialed again), it ends in the same words.
           unheard.signal.addEventListener("abort", () => ws.close(), { once: true });
           waiting = undefined;
-          retry = undefined;
           return ws;
         } catch (error) {
           if (unheard.signal.aborted) throw new Error(unheardWords);
@@ -227,7 +229,7 @@ export const PI = {
         await sleep(AWAY_MS, undefined, { signal: on }).catch(() => {});
       }
     };
-    const running = runPiTui({ runId, attach, ended, pausing: (tui) => (pausing = tui) });
+    const running = runPiTui({ runId, attach, post, ended, pausing: (tui) => (pausing = tui) });
     // The TUI's own handlers are in place (SIGTERM and SIGHUP leave it): the start's are off.
     starting?.off();
     const how = await running;
@@ -243,7 +245,7 @@ export const PI = {
     if (capLine) io.stderr.write(`${capLine}\n`);
     // A socket the server closed with 1000: the run's end when its read says so (read for its words alone, END_READ_MS),
     // or the server's close said it.
-    let finished = how.ended !== undefined ? { status: how.ended } : undefined;
+    let finished = how.ended !== undefined ? { status: how.ended } : how.parked === "completed" ? { status: "completed" } : undefined;
     if (how.closed?.code === 1000) {
       const runEnded = how.closed.reason === "the run ended";
       const answer = await endRead(async (signal) => (await readRun(signal))?.answer, runEnded);
@@ -253,6 +255,7 @@ export const PI = {
     }
     for (const line of unsaid) io.stderr.write(`${line}\n`);
     if (how.unsent) io.stderr.write(`${say}: your last message was not sent: the run was not ready.\n`);
+    if (how.unsure) io.stderr.write(`${say}: the run may still have taken your last message: read it before you send it again.\n`);
     if (finished) {
       io.stderr.write(`${say}: run ${runId} ended${finished.status ? ` (${finished.status})` : ""}: its pi session with it${goOn(finished.status, runId, targetFlags(values))}\n`);
       return 0;
@@ -272,8 +275,8 @@ export const PI = {
       io.stderr.write(`${say}: ${words}\n${cancelled || refused ? "" : `  To attach again: ${back}\n`}`);
       return 1;
     }
-    if (waiting) {
-      io.stderr.write(`${say}: run ${runId} ${waiting}, and goes on once it has your answer. To attach again then: ${back}\n`);
+    if (waiting || how.parked === "question") {
+      io.stderr.write(`${say}: run ${runId} ${waiting ?? "waits for you in the console"}, and goes on once it has your answer. To attach again then: ${back}\n`);
       return 0;
     }
     io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId} --content TEXT${targetFlags(values)}, or the console\n`);
