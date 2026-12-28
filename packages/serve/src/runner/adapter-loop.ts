@@ -956,12 +956,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     get stopping() { return stopping; },
   });
   const { parking, ready, opened, readyOrOver, over } = claimPhase;
+  /** The claim's first delivery is done (deps.delivered), or a stop was told: a stop never waits behind a row the loop
+   *  still has. */
+  const deliveredOrStopped = (): Promise<void> => Promise.race([deps.delivered ?? Promise.resolve(), stopping]);
   const { approvedOf, askStands, waitsFor, inboxAnswer } = createApprovalReads({
     inbox, readyOrOver,
     get gate() { return gate; },
     get harness() { return harness; },
     get context() { return context; },
-    get delivered() { return deps.delivered; },
+    get delivery() { return deliveredOrStopped(); },
+    get reason() { return loopStop.snapshot.reason; },
     get parkPending() { return claimPhase.parkPending; },
   });
   let held: { detach(): void } | undefined;
@@ -1226,7 +1230,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     get gate() { return gate; },
     get context() { return context; },
     get mcp() { return mcp.current; },
-    get delivery() { return deps.delivered; },
+    get delivery() { return deliveredOrStopped(); },
     get delivered() { return delivered; },
     get refusals() { return refusals; },
     get reason() { return loopStop.snapshot.reason; },
@@ -1600,8 +1604,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // A turn an earlier claim left open had the message, and ended before its row came here: pi places nothing twice under
     // one id, so a send of it would start no turn and its row would never be taken. The run's end waits for the row, and is
     // that turn's end.
-    const hadAs = clientIdOf(command) ?? requestId;
-    if (!cliRecord && harness && root && (await turnHad(harness, root, hadAs))) {
+    const given = clientIdOf(command);
+    const clientId = given !== undefined && !cliRecord && harness && root ? await placeableId(harness, root, given) : given;
+    // Under a client's own id where it started a turn, under its request's where it joined one.
+    for (const hadAs of !cliRecord ? [requestId, ...(clientId === undefined ? [] : [clientId])] : []) {
+      if (!harness || !root || !(await turnHad(harness, root, hadAs))) continue;
       await placed((deps.take?.(command.id) ?? Promise.resolve()).then(() => void steeredIn.push(hadAs)));
       return { taken: true };
     }
@@ -1676,7 +1683,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       // carrying the original input and then the person's message, under the first input's id. The original input is
       // never sent, or answered, as a turn of its own.
       const first = theSession.state === "new" ? specNow : undefined;
-      const sendId = first ? INPUT_REQUEST : (clientIdOf(command) ?? requestId);
+      const sendId = first ? INPUT_REQUEST : (clientId ?? requestId);
       // A run its learned workflow answered alone: the job, what the workflow answered (cut of the runner's secrets, as a
       // handback is), then the message.
       const answered = first && servedAnswer ? servedAnswerText(servedAnswer.workflow, deps.redact(servedAnswer.answer)) : undefined;
@@ -1730,11 +1737,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // their turn (takeWithdrawn): it runs after them, in the order they were sent.
     if (!session.steer || holding || afterTurn.some((one) => one.heldBack) || (followUp && session.state === "open_turn") || (cliRecord && (followUp || askedLast))) {
       if (turnsOver) return deferUntilRunEnd();
-      const clientId = clientIdOf(command);
       afterTurn.push({ commandId: command.id, text, requestId, ...(clientId ? { sendId: clientId } : {}), ...(origin ? { origin } : {}), ...(followUp ? { answersNothing: true } : {}) });
       return { taken: true };
     }
-    if (cliRecord) return placed(steerCli(session, cliRecord, gate, command.id, text, requestId, origin, clientIdOf(command), askOpen));
+    if (cliRecord) return placed(steerCli(session, cliRecord, gate, command.id, text, requestId, origin, clientId, askOpen));
     // The claim's last turn has ended and nothing more is sent (turnsOver): a steer placed now would start a turn the run's
     // end then cuts, so it waits for the run's end, as a CLI's message does.
     if (turnsOver && !askedLast) return deferUntilRunEnd();
@@ -3664,7 +3670,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // together: one raise entry, and the run resumes once, at the latest cap, with one follow-up in the server's
           // words (the kernel cap's takeRaises and followUpOf). Parked at its cap with no raise that resumes it, it parks
           // again on the same budget; its next refusal (a raise short of the need) parks it anew through the cap's rule.
-          await deps.delivered;
+          await deliveredOrStopped();
           raising.resuming = false;
           // A person's stop or cancel that woke the parked run is its end, before any park again: given back parked on
           // the same budget, its stop untaken, the run would be claimed again at every poll and never end (#2204). It
@@ -3715,7 +3721,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         if (reopen) {
           // Every row the runner read for this claim has reached its command() (deps.delivered): the follow-up's steer, sent
           // by steer() as a turn, is the turn this claim runs. With none (a claim after that turn's answer), it ends again.
-          await deps.delivered;
+          await deliveredOrStopped();
           // A steer handed over waits on the session's readiness (resolved above) before it sends: one turn of the event loop
           // lets it get there.
           await new Promise<void>((resolve) => setImmediate(resolve));
