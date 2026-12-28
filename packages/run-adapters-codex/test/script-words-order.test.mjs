@@ -16,6 +16,9 @@ const UNWAITED = "codex: an exec's row did not wait for the words before it";
 
 const say = (id, text) => ({ type: 'message', id, role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] });
 const exec = (id, calls = []) => ({ type: 'custom_tool_call', id: `ctc_${id}`, call_id: id, name: 'exec', input: JSON.stringify(calls), status: 'completed' });
+const call = (id) => ({ type: 'function_call', id: `fc_${id}`, call_id: id, name: 'lookup', arguments: '{}', status: 'completed' });
+/** An answer the provider ends early: Codex drops it and asks again. */
+const early = (...items) => Object.assign(items, { early: true });
 /** An answer of the model's, as the provider streams it. */
 const sse = (items) =>
   [
@@ -23,6 +26,7 @@ const sse = (items) =>
       ...(item.type === 'message' ? [{ type: 'response.output_text.delta', item_id: item.id, output_index: i, content_index: 0, delta: item.content[0].text }] : []),
       { type: 'response.output_item.done', output_index: i, item },
     ]),
+    items.early ? { type: 'response.incomplete', response: { id: 'r', object: 'response', status: 'incomplete', incomplete_details: { reason: 'other' }, output: [], usage: { input_tokens: 10, output_tokens: 10 } } } :
     { type: 'response.completed', response: { id: 'r', object: 'response', status: 'completed', output: [], usage: { input_tokens: 10, output_tokens: 10 } } },
   ].map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join('');
 
@@ -62,7 +66,8 @@ async function turn(answers, env = {}, stopped = false) {
   return { end, logs, seen: seen.map((x) => (typeof x === 'object' ? x.text : x)).filter((x) => !x.startsWith('ended ')), ended: seen.filter((x) => typeof x === 'string' && x.startsWith('ended ')) };
 }
 
-for (const late of [0, 300]) {
+// Late: past the model's next answers too, so a later script is there while the words before the first are still to come.
+for (const late of [0, 1500]) {
   const env = late ? { FAKE_CODEX_TELL_MS: String(late) } : {};
   const when = late ? 'told late' : 'told in time';
   const rows = {
@@ -70,6 +75,8 @@ for (const late of [0, 300]) {
     'nothing after the script': [[[say('m1', 'Let me run it.'), exec('a')], []], ['Let me run it.', 'row a']],
     'two scripts, each after its own words': [[[say('m1', 'One.'), exec('a')], [say('m2', 'Two.'), exec('b')], []], ['One.', 'row a', 'Two.', 'row b']],
     'a script with no words before it': [[[exec('a')], [say('m2', 'It ran.')]], ['row a', 'It ran.']],
+    'a second script with no words of its own': [[[say('m1', 'One.'), exec('a')], [exec('b')], [say('m3', 'Both ran.')]], ['One.', 'row a', 'row b', 'Both ran.']],
+    'words before another call, then a script': [[[say('m1', 'One.'), call('c')], [say('m2', 'Two.'), exec('a')], []], ['One.Two.', 'row a']],
     'a script that calls a tool': [[[say('m1', 'Let me look.'), exec('a', [{ tool: 'lookup', args: {} }])], []], ['Let me look.', 'row a']],
   };
   for (const [name, [answers, want]] of Object.entries(rows))
@@ -90,7 +97,7 @@ test('words Codex never tells of hold nothing: the turn ends, with its script on
 });
 
 test("words told under another id hold nothing: the script's call opens at the next message, before the answer", { timeout: 30_000 }, async () => {
-  const { end, seen, ended } = await turn([[say('m1', 'Let me run it.'), exec('a')], [say('m2', 'It ran.')]], { FAKE_CODEX_WORDS: 'own', FAKE_CODEX_TELL_MS: '300' });
+  const { end, seen, ended } = await turn([[say('m1', 'Let me run it.'), exec('a')], [say('m2', 'It ran.')]], { FAKE_CODEX_WORDS: 'own', FAKE_CODEX_TELL_MS: '1500' });
   assert.equal(end.status, 'completed');
   assert.ok(seen.indexOf('row a') >= 0 && seen.join(' ').indexOf('row a') < seen.join(' ').indexOf('It ran.'), JSON.stringify(seen));
   assert.deepEqual(ended, ['ended a']);
@@ -101,3 +108,11 @@ test('a Stop while the words are still to come: the script is on the record', { 
   assert.notEqual(end.status, 'completed');
   assert.deepEqual(seen, ['row a']);
 });
+
+for (const late of [0, 1500])
+  test(`an answer Codex dropped holds nothing past the next message, ${late ? 'told late' : 'told in time'}`, { timeout: 30_000 }, async () => {
+    const { end, seen } = await turn([early(say('m0', 'Let')), [say('m1', 'Let me run it.'), exec('a')], [say('m2', 'It ran.')]], late ? { FAKE_CODEX_TELL_MS: String(late) } : {});
+    assert.equal(end.status, 'completed');
+    assert.deepEqual(seen.slice(-2), ['row a', 'It ran.']);
+    assert.ok(seen[0].endsWith('Let me run it.'), JSON.stringify(seen));
+  });
