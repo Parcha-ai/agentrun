@@ -8,11 +8,12 @@ author: { name: Parcha Labs }
 repository: https://github.com/Parcha-ai/agentrun
 category: engineering
 tags: [code-review, github, pull-requests]
-harness: [pi, claude-agent, codex]
-# The server's fast model by default, so it installs on any model key or the ChatGPT sign-in; particle-1, a
-# low-cost model, is the owner's pick where an OpenRouter key is saved.
+harness: [claude-agent, pi, codex]
+# Sonnet 5.6 on Claude Code, the pair this reviewer was measured on. An Anthropic or an OpenRouter key runs it, and so
+# does a gateway that lists it. Any other model is the owner's pick at install.
 model:
-  tier: fast
+  tier: balanced
+  prefer: anthropic/claude-sonnet-5-6
   choices:
     - id: particle
       label: Particle 1 (OpenRouter)
@@ -20,6 +21,17 @@ model:
       harness: pi
       secrets: [OPENROUTER_API_KEY]
       note: "A low-cost model. It runs on pi, with a saved OpenRouter key."
+    - id: openai
+      label: GPT-6.1 Terra (OpenAI)
+      model: openai/gpt-6.1-terra
+      harness: codex
+      secrets: [OPENAI_API_KEY]
+      note: "It runs on Codex, with a saved OpenAI key. This reviewer was not measured on it."
+    - id: chatgpt
+      label: GPT-6.1 Terra (ChatGPT)
+      model: chatgpt/gpt-6.1-terra
+      harness: codex
+      note: "It runs on Codex, on your ChatGPT sign-in. This reviewer was not measured on it."
 effort: medium
 # A computer with a shell first, else none: then it has no bash and reads the change through the GitHub tools. With a
 # shell, AgentRun checks the pull request out in repo/ before the first turn.

@@ -76,8 +76,8 @@ const OWN_TRIGGERS = /triggers:\n  - name: pull-requests[\s\S]*?(?=\n---\n)/;
 
 test("the code-review package reads whole: its two skills, its findings schema and its eval cases", () => {
   const review = readPackages().find((p) => p.name === "code-review");
-  assert.deepEqual([review.name, review.version, review.model, review.effort, review.budget, review.learning], ["code-review", "0.5.0", { tier: "fast", choices: [{ id: "particle", label: "Particle 1 (OpenRouter)", model: "openrouter/particle-ai/particle-1", harness: "pi", secrets: ["OPENROUTER_API_KEY"], note: "A low-cost model. It runs on pi, with a saved OpenRouter key." }] }, "medium", { per_run_usd: 5 }, false]);
-  assert.deepEqual(review.harness, ["pi", "claude-agent", "codex"]);
+  assert.deepEqual([review.name, review.version, review.model, review.effort, review.budget, review.learning], ["code-review", "0.5.0", { tier: "balanced", prefer: "anthropic/claude-sonnet-5-6", choices: [{ id: "particle", label: "Particle 1 (OpenRouter)", model: "openrouter/particle-ai/particle-1", harness: "pi", secrets: ["OPENROUTER_API_KEY"], note: "A low-cost model. It runs on pi, with a saved OpenRouter key." }, { id: "openai", label: "GPT-6.1 Terra (OpenAI)", model: "openai/gpt-6.1-terra", harness: "codex", secrets: ["OPENAI_API_KEY"], note: "It runs on Codex, with a saved OpenAI key. This reviewer was not measured on it." }, { id: "chatgpt", label: "GPT-6.1 Terra (ChatGPT)", model: "chatgpt/gpt-6.1-terra", harness: "codex", secrets: [], note: "It runs on Codex, on your ChatGPT sign-in. This reviewer was not measured on it." }] }, "medium", { per_run_usd: 5 }, false]);
+  assert.deepEqual(review.harness, ["claude-agent", "pi", "codex"], "Claude Code first");
   assert.deepEqual([review.tools, review.toolPolicy, review.computer, review.checkout], [["read", "bash"], { bash: "read-only" }, ["shell", "none"], "pull_request"], "a shell where there is one, else none; bash read-only on the checkout the platform makes; read for the skills' own files");
   assert.deepEqual(Object.keys(review.skills).sort(), ["review-again/SKILL.md", "review/SKILL.md", "review/findings.schema.json"]);
   assert.equal(review.skills["review/findings.schema.json"], file("skills/review/findings.schema.json"), "the answer's schema lives in the skill's folder");
@@ -126,8 +126,8 @@ test("the validator refuses a malformed package, naming each problem", async (t)
   await refused(({ edit }) => edit("${parameters.repo}. ", "${parameters.repository}. "), /\$\{parameters\.repository\} names no parameter/);
   await refused(({ edit }) => edit("effort: medium", "effort: off"), /effort is one of/);
   await refused(({ edit }) => edit("computer: [shell, none]", "computer: my-laptop"), /computer is default .*or a preference list of shell, none/);
-  await refused(({ edit }) => edit("tier: fast", "tier: cheap"), /model is \{tier: fast \| balanced \| strong/);
-  await refused(({ edit }) => edit("tier: fast", "tier: constructor"), /model is \{tier: fast \| balanced \| strong/);
+  await refused(({ edit }) => edit("tier: balanced", "tier: cheap"), /model is \{tier: fast \| balanced \| strong/);
+  await refused(({ edit }) => edit("tier: balanced", "tier: constructor"), /model is \{tier: fast \| balanced \| strong/);
   await refused(({ edit }) => edit("author: { name: Parcha Labs }", "author: { name: Parcha Labs, emali: team@example.com }"), /author is \{name, email\?, url\?\}/);
   await refused(({ dir }) => rmSync(join(dir, "evals", "null-name", "graders"), { recursive: true }), /evals\/null-name: has no graders/);
   await refused(({ dir }) => writeFileSync(join(dir, "evals", "null-name", "graders", "schema.md"), "---\ntype: vibes\n---\nLooks right.\n"), /graders\/schema\.md: type is one of llm, regex/);
@@ -220,16 +220,16 @@ test("a package's model: its preferred one where this server runs it on the harn
   assert.deepEqual(await pick({ OPENROUTER_API_KEY: "fake-test-key" }, undefined), {}, "a package that names none");
 });
 
-test("the bundled code-review installs on a server with an OpenRouter key alone and on one with the ChatGPT sign-in alone: its model line refuses neither", async () => {
+test("the bundled code-review runs Sonnet 5.6 on Claude Code by itself, with an Anthropic or an OpenRouter key alone; an OpenAI key or the ChatGPT sign-in alone installs it by its choice", async () => {
   const { withPlan } = await import("../dist/chatgpt-plan.js");
+  const { choiceUnrunnable } = await import("../dist/templates.js");
   const review = readPackages().find((p) => p.name === "code-review");
-  const harness = review.harness[0];
-  const openrouter = await packageModel({ OPENROUTER_API_KEY: "fake-test-key" }, review.model, harness);
-  assert.equal(openrouter.refused, undefined, JSON.stringify(openrouter));
-  assert.ok(openrouter.model, "a model of the OpenRouter key's");
-  const signedIn = await packageModel(withPlan({}, { state: "signed_in", models: ["gpt-6.1-sol"] }), review.model, harness);
-  assert.equal(signedIn.refused, undefined, JSON.stringify(signedIn));
-  assert.ok(signedIn.model, "the plan's model");
+  for (const key of ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"]) assert.deepEqual(await packageModel({ [key]: "fake-test-key" }, review.model, review.harness[0]), { model: "anthropic/claude-sonnet-5-6" }, key);
+  const plan = withPlan({}, { state: "signed_in", models: ["gpt-6.1-sol", "gpt-6.1-terra"] });
+  for (const [id, env] of [["particle", { OPENROUTER_API_KEY: "fake-test-key" }], ["openai", { OPENAI_API_KEY: "fake-test-key" }], ["chatgpt", plan]]) {
+    assert.equal(await choiceUnrunnable(env, review.model.choices.find((x) => x.id === id), { available: true }), undefined, id);
+    if (id !== "particle") assert.match((await packageModel(env, review.model, review.harness[0])).refused?.fix ?? "", /overrides\.choice/, `${id}: the default is refused, naming the choices, never swapped for another model`);
+  }
 });
 
 test("a preferred model no catalog here lists is refused, saying so; a free one serve lists is used", async () => {
@@ -297,12 +297,12 @@ test("code-review through the API: listed, applied with a repo it makes the agen
   const agent = (await api("GET", `/agents/${applied.body.agent_id}`)).body;
   meets("/agents/{agent_id}", "get", "200", agent);
   const { definition } = agent;
-  assert.deepEqual([definition.name, definition.version, definition.harness, definition.thinking, definition.max_cost_usd, definition.learning, definition.skills], ["Code review: Parcha-ai/agentrun", 1, "pi", "medium", 5, false, ["review", "review-again"]], "definition.version is the revision number, never the package's");
+  assert.deepEqual([definition.name, definition.version, definition.harness, definition.thinking, definition.max_cost_usd, definition.learning, definition.skills], ["Code review: Parcha-ai/agentrun", 1, "pi", "medium", 5, false, ["review", "review-again"]], "definition.version is the revision number, never the package's; no Claude Code on this server, so the next of its harnesses");
   assert.equal(definition.checkout, "pull_request", "the checkout the platform makes before the first turn");
   // No shell here (no box): [shell, none] takes none, so the agent is made without bash, and the apply says so.
   assert.deepEqual([definition.computer, definition.tools, definition.tool_settings], [{ kind: "none" }, ["read"], undefined], "no shell and no GitHub MCP server here: read for the skills' files");
   assert.equal(applied.body.warnings.filter((w) => w.field === "computer").length, 1, JSON.stringify(applied.body.warnings));
-  assert.notEqual(definition.model, "openrouter/particle-ai/particle-1", "the server's fast model: particle-1 is a choice the owner picks");
+  assert.equal(definition.model, "anthropic/claude-sonnet-5-6", "the template's own model: every other is a choice the owner picks");
   assert.match(definition.instructions, /Parcha-ai\/agentrun/, "the repository it was applied to, filled in");
   const files = Object.fromEntries(agent.skills.map((s) => [s.path, s.sha256]));
   assert.deepEqual(files, Object.fromEntries(["review-again/SKILL.md", "review/SKILL.md", "review/findings.schema.json"].map((path) => [path, sha256(file(`skills/${path}`))])), "both skills and the answer schema reach the agent");
