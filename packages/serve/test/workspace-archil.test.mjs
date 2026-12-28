@@ -277,6 +277,15 @@ test("archil: a command that ran but whose writes the disk did not commit is no 
   assert.equal(lines.length, 2);
   assert.match(lines[0], /^run run-1 exec: other: exit 1 after the line ended: archil: command output may not have been durably committed/);
   for (const line of lines) assert.ok(!line.includes(key.slice(0, 10)), "no part of a key is in the log line");
+  // An answer without the line's own word: its text is in the error, and no part of a key is.
+  for (const answer of [{ stdout: "", stderr: said }, { stdout: said, stderr: "" }]) {
+    disk.exec = async () => ({ exitCode: 1, ...answer });
+    await assert.rejects(workspace.exec(["true"], { env: ENV, timeoutMs: 10_000 }), (error) => {
+      assert.match(error.message, /does not hold its line's \(exit 1\): archil: command output/);
+      assert.ok(!error.message.includes(key.slice(0, 10)), "no part of a key is in the error");
+      return true;
+    });
+  }
   // The program's own exit code is never the call's: it stays a result.
   disk.exec = async (request) => { const answer = await exec(request); assert.equal(answer.exitCode, 0); return answer; };
   assert.equal((await workspace.exec(["bash", "-c", "exit 3"], { env: ENV, timeoutMs: 10_000 })).code, 3);

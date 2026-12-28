@@ -266,17 +266,17 @@ export async function archilExec(disk: ArchilDisk, job: ExecJob): Promise<ExecRe
   // deadline is believed only if the call lasted that long.
   const lasted = Date.now() - started;
   const parsed = parseExec(answer.stdout, mark);
+  // Archil's text, cut of every secret before it is shortened: a key across the border would stay in part.
+  const inBrief = (text: string): string => describe(redactedProviderText(text, job.tell.secrets));
   if (parsed === undefined) {
-    throw new WorkspaceError("UNAVAILABLE", `the Archil exec's answer does not hold its line's (exit ${answer.exitCode}): ${describe(answer.stderr || answer.stdout)}`, { path });
+    throw new WorkspaceError("UNAVAILABLE", `the Archil exec's answer does not hold its line's (exit ${answer.exitCode}): ${inBrief(answer.stderr || answer.stdout)}`, { path });
   }
   switch (parsed.status) {
     case "ran": {
       // The line itself ends with 0. Archil answers another code when it could not commit what the line wrote, the
       // output files among them: the program ran, and its work may not be on the disk.
       if (answer.exitCode !== 0) {
-        // Cut of every secret before it is shortened: a key across the border would stay in part.
-        const said = describe(redactedProviderText(answer.stderr, job.tell.secrets));
-        job.tell.log(providerErrorLine(job.tell.runId, "exec", "other", new Error(`exit ${answer.exitCode} after the line ended: ${said}`), job.tell.secrets));
+        job.tell.log(providerErrorLine(job.tell.runId, "exec", "other", new Error(`exit ${answer.exitCode} after the line ended: ${inBrief(answer.stderr)}`), job.tell.secrets));
         throw asOwnWords(new WorkspaceError("UNAVAILABLE", "the command ran, but the disk did not confirm that what it wrote was saved. Check its files before running it again.", { path }));
       }
       const keys = spillKeys(job.spill, job.name);
