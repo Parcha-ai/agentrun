@@ -61,4 +61,4 @@ export function environmentLine(now: Date = new Date(), zone: string = serverZon
  * no environment line, and names the run's folder only by its path on the runner (`alias`).
  */
 export const subagentFolderNote = (folder: string, alias: string): string =>
-  `${SERVER_NOTE_LABEL}you work in ${folder}, the workspace of the agent that started you. ${alias}, the working directory your environment names, is the same folder. Begin the paths you give, in commands too, with ${folder}: only files under it are the run's files.`;
+  `${SERVER_NOTE_LABEL}you work in ${folder}, the workspace of the agent that started you. Your environment names it by another path, ${alias}, which a command may not find. Begin the paths you give, in commands too, with ${folder}: only files under it are the run's files.`;

@@ -572,7 +572,7 @@ for (const replaced of [undefined, { kind: "sandbox", folderKept: true }]) test(
   const { startNote, resumeNote, ...limits } = JSON.parse(failed.slice("handed ".length));
   assert.deepEqual(limits, { maxThreads: 4, maxDepth: 1 });
   const alias = scratchFolder(data, "agent-1", RUN);
-  assert.equal(startNote, `AgentRun server note: you work in /workspace, the workspace of the agent that started you. ${alias}, the working directory your environment names, is the same folder. Begin the paths you give, in commands too, with /workspace: only files under it are the run's files.`);
+  assert.equal(startNote, `AgentRun server note: you work in /workspace, the workspace of the agent that started you. Your environment names it by another path, ${alias}, which a command may not find. Begin the paths you give, in commands too, with /workspace: only files under it are the run's files.`);
   assert.equal(resumeNote, replaced && "AgentRun server note: your computer was replaced. The earlier one is gone, with its files and processes. The run folder is kept; anything outside it is gone.");
 });
 

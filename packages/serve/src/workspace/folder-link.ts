@@ -7,7 +7,9 @@ import { COMPUTER_ROOT } from "./paths.js";
 export const shellWord = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
 
 /** The text a command runs after on the computer: a link at `path` to the run's folder, made only when nothing is there
- *  (its parent made first), so a file, a folder or a link that stands there is left as it is; quiet, whatever it finds. */
+ *  (its parent made first), so a file, a folder or a link that stands there is left as it is; quiet, whatever it finds. A
+ *  path the computer's user can't make (/data, as a plain user) stays absent: a command that takes it fails in its own
+ *  words, and nothing is written beside the run's folder. */
 export function linkScript(path: string): string {
   if (path === COMPUTER_ROOT) return "";
   return `{ [ -e ${shellWord(path)} ] || { mkdir -p ${shellWord(dirname(path))} && ln -s ${COMPUTER_ROOT} ${shellWord(path)}; }; } >/dev/null 2>&1; `;
