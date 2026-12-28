@@ -51,6 +51,8 @@ async function resultOf(t, harness, text, { takeover, contextWindow } = {}) {
   });
   if (takeover) {
     await until(() => held, "first turn finished", 30_000);
+    // The turn's end is known before its answer is on the record: a runner lost between the two has the model asked again.
+    await until(async () => (await runTimeline(server, "run-1", BACKGROUND_CONTEXT)).some((row) => /done/.test(row.text ?? row.summary ?? "")), "the answer is on the record", 30_000);
     runner.kill();
     clock.skewMs += STEADY_LEASE.leaseMs * 2;
     runner = start(1);
