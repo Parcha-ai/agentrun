@@ -59,6 +59,10 @@ const runNode = createHarnessRunner(
   it never holds the provider key. The proxy forwards `POST /v1/responses` only, fixes the model, stores nothing at the
   provider, drops any tool that is not the session's, and asks the runner before every paid request, so the turn cap and
   the host's budget hold. Each response's usage comes back to the runner.
+- **A held network, when asked.** With `provider.egress: { jail }` (the path of `agentrun-jail`; Linux 6.7 or newer),
+  Codex and everything it starts can connect to that proxy and to nothing else: no other host or port, no UDP or DNS,
+  nothing listening. The session's tools still work, as the host's process runs them. A jail that can't hold this ends the
+  turn with `model_login_egress`, and Codex never starts without it. Without `egress`, Codex is on the host's network.
 - **Web search, when asked.** The one exception to the above: `webSearch: "live"` sets `web_search = "live"` in Codex's
   config; the proxy then passes exactly the hosted tool Codex sends for it (`{ type: "web_search", external_web_access:
   true }`, recorded in `test/fixtures/responses-request-web-search-live.json`) and refuses any other web search tool.

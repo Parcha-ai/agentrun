@@ -161,7 +161,7 @@ import { runnerSendDay } from "../browser-sends.js";
 import { launchOnItsDisk, personStarted, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { claimRefusal, MODEL_ACCESS_CODES, MODEL_LOGIN_FAILURES } from "../model-access.js";
 import { HostModelLoginRefused, runnerModelLogin } from "./host-model-login.js";
-import { loginEgressProblem } from "./login-egress.js";
+import { codexStartsFree, loginEgressProblem } from "./login-egress.js";
 import { routedSubagentTiers, SUBAGENT_TOOL } from "./subagent.js";
 import type { AlsoRow, JournalReads, RunRow, Store } from "../store/store.js";
 import type { MonidPinBody } from "../store/index.js";
@@ -1450,7 +1450,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   // claim, with what the process walks again by stat (harness-look.ts).
   const harnessLook = async (): Promise<HarnessLook> => {
     const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
-    return runnerHarnessLook(harness === undefined ? undefined : harnessOf(deps.env, harness), claim, process.env, reads.slotUid);
+    return runnerHarnessLook(harness === undefined ? undefined : harnessOf(deps.env, harness), claim, process.env, reads.slotUid, { start: codexStartsFree(deps.env ?? {}, launch.modelAccess) });
   };
   // The same look, begun as the run's process starts (lookAhead) and handed to its first ask alone.
   let ahead: Promise<HarnessLook> | undefined;

@@ -124,9 +124,9 @@ export interface PlanReader {
   watch(listener: (tokens: string[]) => void): void;
   /** On a login the run's host supplies (model-access.ts, runner/host-model-login.ts hostPlanOf), never this server's own
    *  sign-in: the run's requests all go on it, or nowhere (provider.ts providerFor). `planRefused`: OpenAI refused a
-   *  request for the plan or the model, not for the token: the typed words the run's turn ends in. `testBaseUrl`: a
-   *  test's OpenAI. */
-  readonly hostLogin?: { planRefused(refusal: PlanRefusal): string; readonly testBaseUrl?: string };
+   *  request for the plan or the model, not for the token: the typed words the run's turn ends in. `egress`: the
+   *  jail that holds its CLI's network to the run's model proxy (runner/login-egress.ts). `testBaseUrl`: a test's OpenAI. */
+  readonly hostLogin?: { planRefused(refusal: PlanRefusal): string; readonly egress?: { readonly jail: string }; readonly testBaseUrl?: string };
 }
 
 /** Where an environment object carries the plan's reader: a symbol, so no spawn, spread into an env list or JSON of it
