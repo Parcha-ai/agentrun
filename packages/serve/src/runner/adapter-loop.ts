@@ -1764,9 +1764,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // first. It is an await, so a wait may start meanwhile: every path below is chosen after it, with nothing awaited
     // between that choice and the message's placing.
     const reopenedBefore = reopen;
-    // Whether a call of a CLI's open turn still waits for its approval (steerCli).
+    // Whether a call of a CLI's turn still waits for its approval (steerCli). Read from the record alone: a message before
+    // this one may have started that turn again, and its session then reads idle.
     const record = cliRecord;
-    const askOpen = record !== undefined && session.state === "open_turn" && root !== undefined && openAsk(await entriesOf(gate.journal, root.id, context), (callId) => record.endOf(callId) !== undefined);
+    const askOpen = record !== undefined && root !== undefined && openAsk(await entriesOf(gate.journal, root.id, context), (callId) => record.endOf(callId) !== undefined);
     if (!gate || !session || gate.sealed) return { later: "the run is parking: the steer waits for its resume" };
     const endedOnAsk = (session.state === "idle" || askCut.cutting) && (await endsOnAsk());
     // An earlier claim's turn, resumed with this very message in it, waits at its question (askCut): the message is that

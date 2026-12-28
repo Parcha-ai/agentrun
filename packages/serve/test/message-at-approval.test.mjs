@@ -24,7 +24,7 @@ after(closeOpenSessions);
 
 /** The run parks (`rest`: a call that needs an approval, a question, its cap, no fresh usage) with a person's message its
  *  program could not use yet, sent while the turn worked ("before"), as the run went to rest ("park") or once it rested ("after"). `lost`: the runner
- *  the message woke is lost. `atOnce`: the answer comes right behind the message. `second`: another message waits behind it. Then what the rest waits
+ *  the message woke is lost. `atOnce`: the answer comes right behind the message. `second`: another message waits behind it, sent at once or, `second: "rested"`, when the run has parked again. Then what the rest waits
  *  for comes: an `answer` (approve, deny), a cancel or a stop, a raise, the next message. */
 async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, second = lost, answer = "approve" }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-at-approval-"));
@@ -119,6 +119,10 @@ async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, 
   const parked = await rests(["parked", "ended", "failed"], "the run rests");
   const first = claims;
   if (when === "after") await send(WORDS, "m-waiting");
+  if (second === "rested") {
+    await until(() => claims > first, "the first message wakes the run");
+    await rests(["parked", "ended", "failed"], "the run rests with the first message");
+  }
   if (second) await send(SECOND, "m-second");
   if (atOnce) await decide();
   if (!atOnce) {
@@ -177,7 +181,7 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
     assert.deepEqual([then.end, then.ran, then.words, then.second, then.booked, then.held, then.rows], ["ended", 1, 1, 1, then.sent, 0, ["taken", "taken"]]);
   });
   test("approval, two messages wait: the call runs once, both are asked once, in order", { timeout: 120_000 }, async (t) => {
-    const { still, then } = await restPlay(t, harness, { rest: "approval", when: "after", second: true });
+    const { still, then } = await restPlay(t, harness, { rest: "approval", when: "after", second: "rested" });
     assert.deepEqual(waits(still), ["parked", 1, 1, 0, 0, ["waiting", "waiting"]]);
     assert.ok(still.wakes <= 2, `each message wakes once at most: ${JSON.stringify(still)}`);
     assert.deepEqual([then.end, then.ran, then.words, then.second, then.order, then.booked, then.held], ["ended", 1, 1, 1, true, then.sent, 0]);
