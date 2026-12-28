@@ -216,6 +216,24 @@ test("when the first summary fails for good while the round waits, pi makes its 
   assert.ok(JSON.stringify(bills.at(-1).input).includes("THE-SUMMARY"), "the next request carries the blocking summary");
 });
 
+test("until reports what it saw once on timeout and keeps the original error if reporting fails", async () => {
+  const message = "not within 0 ms: ready";
+  const wait = (...args) => until(() => false, "ready", 0, ...args);
+  await assert.rejects(wait(), { message });
+  await assert.rejects(wait(() => { throw new Error("unavailable"); }), { message });
+
+  let calls = 0;
+  const report = () => {
+    calls += 1;
+    return { state: "waiting" };
+  };
+  assert.equal(await until(() => "done", "ready", 0, report), "done");
+  assert.equal(calls, 0);
+  await assert.rejects(wait(report), { message: `${message} {"state":"waiting"}` });
+  assert.equal(calls, 1);
+  await assert.rejects(wait(() => "x".repeat(1_000)), { message: `${message} "${"x".repeat(999)}` });
+});
+
 test("a person's stop while the round waits for the summary ends the turn at once, and the next message is answered", { timeout: 90_000 }, async (t) => {
   let reads = 0;
   let roundThreeDone;
