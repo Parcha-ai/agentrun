@@ -26,6 +26,8 @@ export interface SystemParts {
    *  plane), which no # Web section names. It still gets # Running code. */
   reachesWeb?: boolean | undefined;
   outputSchema?: unknown;
+  /** The run went on with another version of its agent (run-launch.ts conversationOf): what came before was under other words. */
+  changed?: boolean | undefined;
   learned?: { section: string | undefined } | undefined;
 }
 
@@ -56,6 +58,10 @@ export function webSection(web: readonly string[], browser = false): string | un
 export const CODE_STAYS =
   "# Running code\nRun code only with this run's own tools. Never paste the run's code or data into a website, online compiler or code runner to run it there. If no tool here runs the language you need, say so instead.";
 
+/** For a run whose agent was changed between two of its turns. */
+export const AGENT_CHANGED =
+  "# Your agent was changed\nYour instructions or tools were changed since this conversation began. What stands here now holds, also where an earlier turn says otherwise, and a tool named earlier may be gone. Your task, your folder and your wakes are still there: read your notes in your folder before you go on.";
+
 /** The run's system prompt, one entry per section, in order (see the file's head). */
 export const systemPrompt = (parts: SystemParts): string[] =>
-  [parts.operatorSystem, parts.environment, parts.note, parts.instructions, parts.web && webSection(parts.web, parts.browser !== undefined), parts.browser?.section && `# Browser\n${parts.browser.section}`, (parts.web?.length || parts.browser || parts.reachesWeb) && CODE_STAYS, outputContract(parts.outputSchema), parts.learned && learnedBlock(parts.learned.section)].filter((line): line is string => Boolean(line));
+  [parts.operatorSystem, parts.environment, parts.note, parts.instructions, parts.changed && AGENT_CHANGED, parts.web && webSection(parts.web, parts.browser !== undefined), parts.browser?.section && `# Browser\n${parts.browser.section}`, (parts.web?.length || parts.browser || parts.reachesWeb) && CODE_STAYS, outputContract(parts.outputSchema), parts.learned && learnedBlock(parts.learned.section)].filter((line): line is string => Boolean(line));

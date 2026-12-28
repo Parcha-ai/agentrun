@@ -32,14 +32,14 @@ export type HarnessLook = {
 
 /** The runner's look for `claim`, of `entry`'s install (the harness its run's launch or revision names): the image's
  *  install checked against its seal now (bakedCheck, the image's root as `env` and the image name it), and its binary's
- *  pass where the entry vouches for one. */
-export async function runnerHarnessLook(entry: Pick<HarnessEntry, "installs" | "pins" | "vouch" | "ownedLook"> | undefined, claim: Pick<Claim, "runId" | "epoch">, env: NodeJS.ProcessEnv = process.env, slotUid?: number): Promise<HarnessLook> {
+ *  pass where the entry vouches for one, by a check that goes as `how` says. */
+export async function runnerHarnessLook(entry: Pick<HarnessEntry, "installs" | "pins" | "vouch" | "ownedLook"> | undefined, claim: Pick<Claim, "runId" | "epoch">, env: NodeJS.ProcessEnv = process.env, slotUid?: number, how?: { readonly start: boolean }): Promise<HarnessLook> {
   const look = { claim: { runId: claim.runId, epoch: claim.epoch }, ...(slotUid !== undefined ? { slotUid } : {}) };
   // An npm install's look (bakedCheck), else an owner-installed harness's (agy's: archiveBakeLook), else none.
   const found = entry?.installs && entry.pins ? await bakedCheck(entry.installs, await entry.pins(), env) : entry?.ownedLook ? await entry.ownedLook(env) : undefined;
   if (!found) return look;
   if ("why" in found) return { ...look, baked: { why: found.why } };
-  const vouch = await entry?.vouch?.(found.at).catch(() => undefined);
+  const vouch = await entry?.vouch?.(found.at, how).catch(() => undefined);
   const rootAlone = found.rootAlone === true && found.seal !== undefined && found.entries !== undefined ? { rootAlone: true as const, seal: found.seal, entries: found.entries } : {};
   return { ...look, baked: { at: found.at, tree: found.tree, stat: found.stat, rootId: found.rootId, ...rootAlone }, ...(vouch ? { vouch } : {}) };
 }

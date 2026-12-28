@@ -112,7 +112,9 @@ app-server.
   message, and ends stopped if none comes.
 - **`agentrun codex`.** Each start creates a new regular run of the agent (its input `--task`, else none) and attaches
   the TUI through the route; a task run that ends before the TUI attaches is said with its answer and link.
-  `--run RUN_ID` attaches to a run still going. There is no pane and no joining.
+  `--run RUN_ID` attaches to a run already started, and `--continue` to the one last open in the folder; one that ended
+  takes its next message first, typed in the shell or given as `--task`, since its session is gone until a message
+  opens it again. There is no pane and no joining.
 
 ## Carry-over from the pane path (later steps, same shape)
 

@@ -44,6 +44,11 @@ export interface ComputerError {
 	 */
 	readonly goneReason?: "provider_deleted" | "not_connected";
 	/**
+	 * With code gone: the connection was ended here because the computer sent lines nobody asked for, past UNASKED_LINES or
+	 * UNASKED_BYTES (client.ts). A caller connects to it again once at most, and makes no computer in its place.
+	 */
+	readonly unasked?: true;
+	/**
 	 * What a connect or an attach that failed read of the machine, for a caller that decides whether to wait for it, give
 	 * it up, or leave it alone (never read from the words). failed: its vendor says it failed. stopped: it is there and
 	 * does not run, and nothing here starts it again. paused: it is there with its memory, and an attach runs it again.
@@ -122,6 +127,7 @@ export const failAs = (error: ComputerError, message: string, code: ComputerErro
 		...(code === "vendor" && error.vendor !== undefined ? { vendor: error.vendor } : {}),
 		message,
 		...(code === "gone" && error.code === "gone" && error.goneReason !== undefined ? { goneReason: error.goneReason } : {}),
+		...(code === "gone" && error.code === "gone" && error.unasked === true ? { unasked: true as const } : {}),
 		...(error.status !== undefined ? { status: error.status } : {}),
 		...(code === "limit" && error.rateLimited === true ? { rateLimited: true as const } : {}),
 		...(code === "limit" && error.sessionLimit !== undefined ? { sessionLimit: error.sessionLimit } : {}),

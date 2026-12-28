@@ -4,7 +4,7 @@ import type { ConversationId, EntryId, Harness } from "@earendil-works/pi-durabl
 import type { PlanLimit } from "@parcha/agentrun-kernel";
 import { HOST_PHASE, type MessageOrigin } from "../../timeline/index.js";
 import type { PiSessionIO } from "../adapters/pi.js";
-import { type CallEndData, type CallStartData, type CallStatus, type ChildData, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type TurnStop } from "../journal-kinds.js";
+import { type CallEndData, type CallStartData, type CallStatus, type ChildData, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type TurnRecordData, type TurnStop } from "../journal-kinds.js";
 import type { EndOfRunKept } from "../loop-contract.js";
 import { entriesOf, type Gate } from "../loop.js";
 import { replayCliAsk } from "./look-back.js";
@@ -39,8 +39,9 @@ export interface CliRecord {
    *  an input a stopped run's follow-up carries into its one request, which is the follow-up's turn. */
   input(text: string, origin: MessageOrigin, opens?: boolean): Promise<void>;
   /** The turn in flight is over (KINDS.turnEnd): written once its last text is on the record. `unread`: it may have ended
-   *  before its model was sent an answer, so no background read of its is kept. */
-  turnEnded(status: "completed" | "failed" | "interrupted", error?: string, unread?: boolean): Promise<readonly string[]>;
+   *  before its model was sent an answer, so no background read of its is kept. `held`: what the run's end goes by beside
+   *  the status and the error. */
+  turnEnded(status: "completed" | "failed" | "interrupted", error?: string, unread?: boolean, held?: Pick<TurnRecordData, "keySpent" | "usageStale">): Promise<readonly string[]>;
   /** SessionIO.answerLost. */
   answerLost(callId?: string): void;
   /** The host refused the model's request (the loop's beforeRequest), before the harness hears of it: what the model said
@@ -449,7 +450,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
         if (origin) await startsTurn({ entry: { kind: KINDS.input, data: { origin, ...(requestId ? { requestId } : {}) } as unknown as JsonValue, model: [{ role: "user", content: input, timestamp: now() }] } });
         else await startsTurn({ kind: KINDS.message, data: { role: "person", text: input, commandId, ...(requestId ? { requestId } : {}) } as MessageData });
       }),
-    turnEnded: (status, error, unread) => {
+    turnEnded: (status, error, unread, held) => {
       // Taken now, as the turn ends: a request admitted after this is the next turn's.
       const stop = stopped;
       stopped = undefined;
@@ -470,7 +471,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       return inTurn(async () => {
         if (turnsOpen === 0) return;
         const why = stop ? { stop } : { stop: null, ...(error === undefined ? {} : { error }) };
-        await harness.commit((tx) => tx.appendEntry(root.id, { kind: KINDS.turnEnd, data: { status, ...why, ...(cut ? { cut: "length", ...cutSaid } : {}), ...(planLimit ? { planLimit } : {}), ...(endsRead.length ? { endsRead } : {}) } as unknown as JsonValue }), context);
+        await harness.commit((tx) => tx.appendEntry(root.id, { kind: KINDS.turnEnd, data: { status, ...why, ...(cut ? { cut: "length", ...cutSaid } : {}), ...(planLimit ? { planLimit } : {}), ...(endsRead.length ? { endsRead } : {}), ...held } as unknown as JsonValue }), context);
         turnsOpen -= 1;
         written = endsRead;
       }).then(() => written);

@@ -109,6 +109,8 @@ export function fakeComputer(root, options = {}) {
       return { entries: untar(tar).length };
     },
     ping: () => ({}),
+    // A picture of one byte: what a phone's start asks for before the phone is handed over.
+    "screen.shot": () => ({ data: "AA==", size: 1, eof: true }),
     "exec.run": (params) => {
       // The claim's own question after a dead connection: when the machine's first program and one now started, in ticks.
       if (params.argv?.[2]?.includes("/proc/1/stat")) return { exitCode: 0, stdout: b64(Buffer.from(`100 ${100 + Math.round(computer.upMs / 10)}\n`)), stderr: "", timedOut: false, truncated: false };

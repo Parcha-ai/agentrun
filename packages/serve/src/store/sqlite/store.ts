@@ -22,7 +22,7 @@ import { channelsOver } from "../channel-outbox.js";
 import { watchCommandsAt, wakeCommands } from "../command-wake.js";
 import { randomUUID } from "node:crypto";
 import { advanceUsageControl, consumeUsageEndCut, readUsageCut, readUsageHead } from "../usage-snapshots.js";
-import { JournalPositionChanged, TurnConflict } from "../store.js";
+import { JournalPositionChanged, RevisionMovedOn, TurnConflict } from "../store.js";
 import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { CLOSING, isClosing, messageWaits, neverReopens } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
@@ -2767,7 +2767,7 @@ class SqliteStore implements Store, LeaseStore {
           await tx.run("DELETE FROM runs WHERE id = ?", runId);
         });
       },
-      reopen: async (runId, { kind, body = null }, { launchSealed, relaunch, endedAt, epoch, receipt, firing, feedbackEpoch, turn, afterMessageId } = {}) => {
+      reopen: async (runId, { kind, body = null }, { launchSealed, relaunch, revision, endedAt, epoch, receipt, firing, feedbackEpoch, turn, afterMessageId } = {}) => {
         const command = await db.transaction(async (tx) => {
           // Never a run of an agent being deleted opened again (its mark, read in this transaction).
           const of = await tx.get<{ agent_id: string }>("SELECT agent_id FROM runs WHERE id = ?", runId);
@@ -2787,6 +2787,11 @@ class SqliteStore implements Store, LeaseStore {
           await d.lockRow(tx, "runs", "id", runId, "update");
           // Read under the run's lock: a person's stop that landed since the caller read the run stands.
           if (firing?.completedOnly && !await tx.get("SELECT 1 FROM runs WHERE id = ? AND state = 'ended'", runId)) throw new RunFinal(runId);
+          if (revision) {
+            const now = await tx.get<{ revision_id: string; agent_id: string }>("SELECT revision_id, agent_id FROM runs WHERE id = ? AND state = 'ended'", runId);
+            if (!now) throw new RunFinal(runId);
+            if (now.revision_id !== revision.from || !await tx.get("SELECT 1 FROM revisions WHERE id = ? AND agent_id = ?", revision.to, now.agent_id)) throw new RevisionMovedOn(`run ${runId} is on another version now`);
+          }
           const head = await readUsageHead(tx, runId);
           await refuseMovedOn(tx, runId, afterMessageId);
           // The one door every reopen goes through, a grade's, a trigger's and an attached client's with a message's.
@@ -2818,6 +2823,7 @@ class SqliteStore implements Store, LeaseStore {
           const end = relaunch && await tx.get<{ epoch: number; ended_at: number | null }>("SELECT epoch, ended_at FROM runs WHERE id = ?", runId);
           const reopened = await transitionRunIn(tx, { kind: "reopen", runId, endedAt, epoch });
           if (reopened === 0) throw new RunFinal(runId);
+          if (revision && revision.to !== revision.from) await tx.run("UPDATE runs SET revision_id = ? WHERE id = ?", revision.to, runId);
           if (relaunch && end) await rewriteLaunch(tx, runId, (launch) => relaunch(launch, { epoch: Number(end.epoch), endedAt: Number(end.ended_at), now: now() }));
           // The message's launch secrets, with it: the claim that runs its turn reads them.
           if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);

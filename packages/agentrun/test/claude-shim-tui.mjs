@@ -28,7 +28,10 @@ history.splice(-1, 0, ...history.slice(-3, -1).map((recorded) => {
   message.uuid = randomUUID();
   const [block] = message.message.content;
   if (block.type === "tool_use") Object.assign(block, { id: "toolu_edit1", name: "mcp__hands__edit", input: { path: "/workspace/a.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] } }), (message.message.id = "msg_edit1");
-  else Object.assign(block, { tool_use_id: "toolu_edit1" });
+  else {
+    Object.assign(block, { tool_use_id: "toolu_edit1" });
+    message.tool_use_result = { content: block.content, _meta: { "agentrun/editHunks": [{ oldStart: 1, oldLines: 3, newStart: 1, newLines: 3, lines: ["-a", "+b", " kept", "-c", "+d"] }] } };
+  }
   return message;
 }));
 const got = [];

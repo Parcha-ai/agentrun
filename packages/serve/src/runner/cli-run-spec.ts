@@ -54,7 +54,7 @@ import { catalogPrices, gatewayBaseCeiling, MODEL_PROVIDER, type ModelRef, type 
 import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
 import { OLLAMA_PROVIDER } from "../ollama-provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
-import { learningStartOf, personStarted, seedFailed, type RunLaunch } from "../run-launch.js";
+import { conversationOf, learningStartOf, personStarted, seedFailed, type RunLaunch } from "../run-launch.js";
 import { launchAllowancesOf } from "../run-limits.js";
 import { offKeyProviders } from "../prices.js";
 import { readsSkills, systemOf } from "../skills.js";
@@ -96,8 +96,8 @@ import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { hostModelLogin, type HostModelLogin, hostPlanOf } from "./host-model-login.js";
-import { CODEX_UNHELD, loginEgressOf, missetEgress } from "./login-egress.js";
-import { endedOnLoginEgress, endedOnModelLogin, LOGIN_CLI_WORDS, withHostModelLogin } from "../model-access.js";
+import { loginEgressOf, missetEgress } from "./login-egress.js";
+import { endedOnLoginEgress, endedOnModelLogin, withHostModelLogin } from "../model-access.js";
 import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
@@ -597,7 +597,6 @@ function hostLoginOf(deps: Pick<CliSpecDeps, "sealKey" | "env" | "testModelLogin
   // Read again here, where the CLI starts: a value the claim's check never saw starts none.
   const egress = loginEgressOf(deps.env ?? {}, access.egress);
   if (egress.mode === "misset") throw new ClaimRefused(`This run is on a model login its host supplies, and ${missetEgress(egress.value)}.`, { failure: "refused" });
-  if (egress.mode === "required" && access.provider === "chatgpt") throw new ClaimRefused(`This run is on a model login its host supplies, and it runs ${LOGIN_CLI_WORDS.chatgpt}: ${CODEX_UNHELD}.`, { failure: "refused" });
   const login = hostModelLogin({ ask: (ask) => seam.modelLogin(ask), claim, access, hold });
   return { ...login, ...(egress.mode === "required" ? { egress: { jail: egress.jail } } : {}), ...(deps.testModelLoginBaseUrl ? { testBaseUrl: deps.testModelLoginBaseUrl } : {}) };
 }
@@ -1422,15 +1421,17 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const session: SessionSpec = {
     key: `run:${claim.runId}`,
     label: runRow.agentId,
-    system: systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined), note: checkout?.note, instructions, web: webOn.filter((tool) => webGranted.includes(tool)), reachesWeb: webOn.length > 0, ...(browserSection ? { browser: { section: browserSection } } : {}), outputSchema: body.outputSchema, learned: seeded(served) }),
+    system: systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined), note: checkout?.note, instructions, web: webOn.filter((tool) => webGranted.includes(tool)), reachesWeb: webOn.length > 0, ...(browserSection ? { browser: { section: browserSection } } : {}), outputSchema: body.outputSchema, changed: conversationOf(launch) !== undefined, learned: seeded(served) }),
     tools: sessionTools,
     context: "fresh",
     // A run whose start holds learned text: the host's verdict on that text, and so this prompt, may change at each claim.
     // A resume sends this claim's prompt, never a copy saved at an earlier claim, which may hold text since refused.
-    ...(seeded(undefined)?.section ? { systemEachClaim: true } : {}),
+    ...(seeded(undefined)?.section || conversationOf(launch) !== undefined ? { systemEachClaim: true } : {}),
     // A harness whose thread keeps the instructions and tools it started with (Codex, an ACP agent with no system prompt)
     // starts a new thread when an item it started with is missing from this claim's (`withdrawable`).
     ...(given ? { withdrawable: given } : {}),
+    // The run went on with another version of its agent: such a thread keeps the instructions and tools it started with.
+    ...(conversationOf(launch) !== undefined ? { conversation: conversationOf(launch)! } : {}),
     ...(thinking ? { thinking } : {}),
     // The run's model's window, from its catalog: the CLI adapter holds each tool result to its share (and Codex and
     // OpenCode are told it in place of their 272,000 guess).

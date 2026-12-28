@@ -968,9 +968,7 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a turn a pers
         run.here.now = false;
       }
       const after = await run.look("after the next message");
-      // OpenCode's next runner goes on with the turn held open before it reads the message: one request more.
-      const words = harness === "opencode" && how.includes("lost") ? [0, 0, 1] : [0, 1];
-      assert.deepEqual([after.state, after.words, run.ran, after.calls], ["ended", words, ["write-1.md"], [how === "the run's stop" ? "write:failed" : WROTE]]);
+      assert.deepEqual([after.state, after.words, run.ran, after.calls], ["ended", [0, 1], ["write-1.md"], [how === "the run's stop" ? "write:failed" : WROTE]]);
       if (says) assert.equal(told(run, NOT_RUN), round.length - 1);
     });
   }

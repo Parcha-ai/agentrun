@@ -163,10 +163,20 @@ const firstWords = (content) => {
 const blocksOf = (message, type) => (Array.isArray(message.message?.content) ? message.message.content.filter((block) => block?.type === type) : []);
 const toolOutput = (message) => blocksOf(message, "tool_result").length > 0;
 
+/** The `_meta` key under which a run sends an edit's hunks beside its result (@parcha/agentrun-harness-claude). */
+const EDIT_HUNKS = "agentrun/editHunks";
+const isHunk = (hunk) => isObject(hunk) && ["oldStart", "oldLines", "newStart", "newLines"].every((key) => Number.isSafeInteger(hunk[key])) && Array.isArray(hunk.lines) && hunk.lines.every((line) => typeof line === "string" && /^[ +-]/.test(line));
+/** A result's hunks, each whole, or undefined: none sent, or one that is no hunk (a line the server withheld). */
+const hunksOf = (result) => {
+  const hunks = result?._meta?.[EDIT_HUNKS];
+  return Array.isArray(hunks) && hunks.length > 0 && hunks.every(isHunk) ? hunks : undefined;
+};
+
 /** `message` as the TUI draws it. A host tool call (`mcp__hands__<tool>`) becomes its native call (NATIVE_TOOLS); one
  *  with no native tool becomes a line of text, `tool(key: value, ...)`, the one way the TUI shows it at all (its result
- *  then matches no call, and the TUI passes over it). `tools` remembers each native call's name by id: a Bash call's
- *  result gets Bash's own `tool_use_result` ({stdout, stderr, interrupted}), which the TUI's result line reads. */
+ *  then matches no call, and the TUI passes over it). `tools` remembers each native call by id: a Bash call's result
+ *  gets Bash's own `tool_use_result` ({stdout, stderr, interrupted}), which the TUI's result line reads, and an edit's
+ *  result that came with the run's hunks gets Edit's own, from which the TUI draws the changed lines. */
 export function shownAs(message, tools) {
   if (message.type === "assistant" && Array.isArray(message.message?.content)) {
     const content = message.message.content.map((block) => {
@@ -175,13 +185,21 @@ export function shownAs(message, tools) {
       const input = isObject(block.input) ? block.input : {};
       const native = Object.hasOwn(NATIVE_TOOLS, host[1]) ? NATIVE_TOOLS[host[1]] : undefined;
       if (!native) return { type: "text", text: `${host[1]}(${Object.entries(input).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join(", ").slice(0, 200)})` };
-      tools.set(block.id, native[0]);
-      return { ...block, name: native[0], input: native[1] ? native[1](input) : input };
+      const call = { ...block, name: native[0], input: native[1] ? native[1](input) : input };
+      tools.set(block.id, call);
+      return call;
     });
     return { ...message, message: { ...message.message, content } };
   }
   if (message.type === "user" && toolOutput(message)) {
-    const bash = message.message.content.find((block) => block?.type === "tool_result" && tools.get(block.tool_use_id) === "Bash");
+    const resultOf = (name) => message.message.content.find((block) => block?.type === "tool_result" && tools.get(block.tool_use_id)?.name === name);
+    const bash = resultOf("Bash");
+    const edit = resultOf("Edit");
+    const hunks = edit && !edit.is_error ? hunksOf(message.tool_use_result) : undefined;
+    if (hunks) {
+      const { input } = tools.get(edit.tool_use_id);
+      return { ...message, tool_use_result: { filePath: input.file_path, oldString: input.old_string, newString: input.new_string, originalFile: null, structuredPatch: hunks, userModified: false, replaceAll: false } };
+    }
     if (bash) return { ...message, tool_use_result: { stdout: bash.is_error ? "" : textOf(bash.content), stderr: bash.is_error ? textOf(bash.content) : "", interrupted: false } };
   }
   return message;

@@ -3,7 +3,7 @@
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { dirname } from 'node:path';
-import { type CapCut, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, type OwnCalls, withdrawnSince } from '@parcha/agentrun-kernel';
+import { type CapCut, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, type OwnCalls, startsOver, withdrawnSince } from '@parcha/agentrun-kernel';
 import { type DriveContext, EffectFailure, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP } from './host/kernel.js';
 import {
   type AcquireMachine,
@@ -42,6 +42,7 @@ import {
   toolKey,
   transcriptOf,
   type TranscriptEntry,
+  withoutHunks,
 } from './host/process.js';
 import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SANDBOX_DOC } from './host/sandbox.js';
 import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest, within } from './app-server.js';
@@ -108,6 +109,9 @@ import { PAYER_STREAM, payerAt, type PayerRecord, type SessionPayer } from './pa
 /** The run's log line when a resume starts a new Codex thread because instructions its thread started with were withdrawn. */
 export const CONVERSATION_RESTARTED = 'This turn starts a new Codex conversation, given the conversation so far as a note: part of the instructions the earlier conversation started with was withdrawn since, and Codex would have gone on sending it.';
 
+/** The same line when the session's agent was changed since the thread started (SessionSpec.conversation). */
+export const CONVERSATION_CHANGED = 'This turn starts a new Codex conversation, given the conversation so far as a note: the agent\'s instructions or tools were changed since the earlier one started, and Codex would have gone on with the old ones.';
+
 export interface CodexHarnessOptions {
   /** What the host has to say to the model with the session's next message (SessionIO.hostNotes). */
   hostNotes?: HostNotes;
@@ -151,6 +155,8 @@ export interface CodexHarnessOptions {
    *  on every resume, so a thread started with a digest missing here is not resumed: a new thread starts, and the run is
    *  told so (a `notice`). */
   withdrawable?: readonly string[];
+  /** What this launch's agent is told, by name (SessionSpec.conversation): a thread started under another is not resumed. */
+  conversation?: string;
   /** Replace Codex's own base instructions (they describe its built-in tools). */
   baseInstructions?: string;
   /** Reasoning effort per turn. Default Codex's. */
@@ -238,6 +244,8 @@ const SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-acce
 
 /** Codex's command actions that only read: a command made of these alone is `safe` (the note says "safe to repeat"). */
 const READ_ACTIONS = new Set(['read', 'listFiles', 'search']);
+/** The run's step for a summary, in the words a Pi run's timeline has. */
+const SUMMARISED_STEP = 'Summarized older context';
 
 /** The native journal stream that keeps each provider search Codex reported (`{ id, input }`), before its call and row. */
 const WEB_SEARCH_STREAM = 'codex.web_search';
@@ -901,8 +909,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // developer instructions), so a new thread starts, given the earlier turns as a note, and the run's log says so.
       const paid = options.payer && payerAt(options.payer, journal.records<PayerRecord>(PAYER_STREAM).map((r) => r.data), thread?.threadId, restored);
       if (paid) journal.append(PAYER_STREAM, paid);
-      const restart = resumable !== undefined && withdrawnSince(resumable.withdrawable, options.withdrawable);
-      if (restart) ctx.live({ type: 'notice', text: CONVERSATION_RESTARTED });
+      const restart = resumable !== undefined && startsOver(resumable, options);
+      if (restart) ctx.live({ type: 'notice', text: withdrawnSince(resumable.withdrawable, options.withdrawable) ? CONVERSATION_RESTARTED : CONVERSATION_CHANGED });
       const resume = restart ? undefined : resumable;
       // Settled before Codex starts (below): a host call the rollout left with no output gets one.
       let lines = resume ? restored : [];
@@ -1784,6 +1792,11 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       const handlers: AppServerOptions = {
         onNotification: (n) => {
           const child = children?.of(n.params);
+          // A summary Codex finished, the main thread's or a sub-agent's: a step on that conversation, after any search
+          // still on its way into the log. One refused, cut off or stopped never completes its item.
+          if (n.method === 'item/completed' && n.params?.item?.type === 'contextCompaction') {
+            afterSearches(() => ctx.live({ type: 'notice', text: SUMMARISED_STEP, ...(child === undefined ? {} : { conversation: child }) }));
+          }
           if (children && child !== undefined) {
             heard(n.method);
             children.note(child, n);
@@ -1871,7 +1884,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         threadId = id;
         children?.setRoot(id);
         context = contextNote(ctx.state());
-        journal.append(THREAD_STREAM, { threadId, path, ...(context ? { note: true as const } : {}), ...(options.withdrawable ? { withdrawable: [...options.withdrawable] } : {}) } satisfies ThreadRecord, { id: `thread:${threadId}` });
+        journal.append(THREAD_STREAM, { threadId, path, ...(context ? { note: true as const } : {}), ...(options.withdrawable ? { withdrawable: [...options.withdrawable] } : {}), ...(options.conversation !== undefined ? { conversation: options.conversation } : {}) } satisfies ThreadRecord, { id: `thread:${threadId}` });
         tail = await machine.tail('codex-home', path, { offset: 0 });
       }
       stream = rolloutStream(threadId);
@@ -2435,7 +2448,10 @@ export function repairOutput(state: SessionState, call: RolloutCall): string {
   // Codex's own sub-agent tools leave no record here: what one did stands on Codex's side.
   if (!e && call.namespace === 'collaboration') return 'Interrupted: the session stopped while this call ran. It may have taken effect: check list_agents before repeating it.';
   if (!e) return 'Not executed: the session stopped before this call started. Call it again if it is still needed.';
-  if (e.status === 'completed') return typeof e.output === 'string' ? e.output : JSON.stringify(e.output);
+  if (e.status === 'completed') {
+    const told = withoutHunks(e.output);
+    return typeof told === 'string' ? told : JSON.stringify(told);
+  }
   if (recoveryNote(state)?.calls.find((c) => c.callId === call.callId)?.status === 'retryable') return 'Interrupted before it reported a result. It is safe to repeat.';
   if (e.status === 'failed' && e.error) {
     if (e.error.interrupted && e.replay === 'safe') return 'Interrupted before it reported a result. It is safe to repeat.';

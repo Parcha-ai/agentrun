@@ -212,7 +212,7 @@ test("agentrun claude --agent: a regular run, its socket opened on the CLI's tok
   assert.ok(tui.env.TMPDIR.startsWith(join(dir, "tmp", "agentrun-claude-")), "the TUI's own files in the launch folder");
   assert.deepEqual(readdirSync(join(dir, "tmp")), [], "the launch folder removed, the TUI's files with it");
   assert.match(out.err, /^agentrun claude: run run-7$/m);
-  assert.ok(out.err.includes(`agentrun claude: run run-7 holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: agentrun claude --run run-7 --base-url ${base}\n  To continue it later: agentrun runs message run-7 --base-url ${base} --content TEXT, or the console\n`), out.err);
+  assert.ok(out.err.includes(`agentrun claude: run run-7 holds a short while for a client, then ends; its conversation is kept. To go on with it, now or later: agentrun claude --run run-7 --base-url ${base}\n`), out.err);
   assert.ok(out.err.includes("\n  A command still running in the background goes on for up to 60 minutes, then stops. To stop it now: agentrun runs stop run-7 --base-url " + base + "\n"), out.err);
   assert.ok(!`${out.out}${out.err}`.includes(TOKEN));
   assert.doesNotMatch(out.err, /saved in this folder/i, "nothing saved, nothing said of it");
@@ -239,6 +239,16 @@ test("the TUI is launched on the run's effort, for a new run and for --run, by o
     assert.deepEqual(await start({ first: low, runAnswers: [403] }, ...flags), [undefined, 1], `${flags[0]}, the read refused`);
   }
   assert.equal((await start({ first: low, stall: true }, "--run", "run-7"))[0], undefined, "a read never answered");
+});
+
+test("--task with --run is the run's next message, sent once before the TUI opens on the run's effort; a blank one is none", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env, saw } = setUp("claude-task-run");
+  for (const [task, sent] of [["Fix it", ["Fix it"]], ["  ", []]]) {
+    const { seen, base } = await standIn(t, { first: { status: "queued", effort: "low" } });
+    const out = await cli(env, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude, "--task", task], { cwd: dir });
+    assert.equal(out.code, 0, out.err);
+    assert.deepEqual([seen.creates, seen.messages.map(({ content }) => content), saw().env.CLAUDE_CODE_EFFORT_LEVEL], [[], sent, "low"]);
+  }
 });
 
 test("a plain start on AgentRun cloud is on the model a plain claude would start on: ANTHROPIC_MODEL, else the user settings' model, its [1m] mark off", { timeout: 60_000 }, async (t) => {
@@ -326,7 +336,7 @@ test("left while its program goes on (Claude Code's own agents screen, whose ses
   assert.equal(out.code, 0, out.err);
   assert.ok(Date.now() - at < 30_000, "not waited out");
   assert.throws(() => process.kill(saw().pid, 0), "the program is gone");
-  assert.match(out.err, /holds a short while for a client, then ends; its conversation is kept\. To attach again meanwhile: agentrun claude --run run-7/);
+  assert.match(out.err, /holds a short while for a client, then ends; its conversation is kept\. To go on with it, now or later: agentrun claude --run run-7/);
   assert.doesNotMatch(out.out + out.err, /claude --cloud/, "no way back that cannot reach the run");
 });
 
@@ -762,7 +772,7 @@ test("left right after a message the run refused, before any watching read: it i
   const goesOn = async () => {
     const { out, base } = await leaves(t, "refused", { first: { status: "running", refused_messages: LEFT_REFUSED } });
     assert.equal(out.err.split("your message").length, 2, out.err);
-    assert.ok(out.err.includes(`${named}agentrun claude: run run-7 holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: agentrun claude --run run-7 --base-url ${base}\n`), out.err);
+    assert.ok(out.err.includes(`${named}agentrun claude: run run-7 holds a short while for a client, then ends; its conversation is kept. To go on with it, now or later: agentrun claude --run run-7 --base-url ${base}\n`), out.err);
   };
   const endedMeanwhile = async () => {
     const { out } = await leaves(t, "ended", { first: { status: "input_required", pending: { kind: "stopped" }, refused_messages: LEFT_REFUSED } });
