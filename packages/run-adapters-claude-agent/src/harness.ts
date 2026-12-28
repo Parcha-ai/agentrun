@@ -339,7 +339,7 @@ const dayOf = (now: Date, zone = 'UTC') =>
 const STOPPED_FIRST = 'Not run: the sub-agent that made this call was stopped before it could run. Nothing happened.';
 
 /** The effect a user message that told its model the day is recorded under (`date:<message uuid>`, input `{ day }`). */
-const DATE_EFFECT = 'date';
+export const DATE_EFFECT = 'date';
 
 /** The default model. */
 export const DEFAULT_MODEL = 'claude-sonnet-5-5';
@@ -1079,9 +1079,11 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // day aside. Recorded under the message's uuid: the day counts as told once the transcript holds the message.
           const at = now();
           const day = dayOf(at, options.zone);
+          let cliText = text;
           if (!told(day)) {
-            if (day !== recordedDay) text = `${dateLine(at, options.zone)}\n\n${text}`;
-            await ctx.effect(`${DATE_EFFECT}:${uuid}`, { name: DATE_EFFECT, replay: 'safe', input: { day } }, async () => day);
+            const prefixed = day !== recordedDay;
+            if (prefixed) cliText = `${dateLine(at, options.zone)}\n\n${text}`;
+            await ctx.effect(`${DATE_EFFECT}:${uuid}`, { name: DATE_EFFECT, replay: 'safe', input: prefixed ? { day } : { day, prompt: true } }, async () => day);
           }
           // Once the transcript holds the message (its own user entry, or the `queued_command` attachment a steer becomes
           // when the CLI takes it at its next step), the host hears which submissions reached the model: a steer's record is
@@ -1093,8 +1095,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           await booking?.sending();
           outstanding.add(uuid);
           machine.message?.();
-          input.push(cliUserMessage(text, uuid, how.priority));
-          // Its clients see the turn's user message as the CLI got it, whoever sent it (the CLI does not echo it).
+          input.push(cliUserMessage(cliText, uuid, how.priority));
+          // Its clients see the turn's user message as written (without the day line), whoever sent it (the CLI does not echo it).
           options.attach?.message({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, session_id: sessionId }, first ?? (how.synthetic ? NOTE : undefined), carried);
           // The CLI has the message now: a steer() waiting on it returns (the session keeps this to itself).
           if (placed.length) ctx.live({ type: 'message_sent', ids: placed.map((p) => p.id) });
