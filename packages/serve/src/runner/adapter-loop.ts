@@ -769,6 +769,131 @@ const piRefused = (entries: readonly unknown[]): boolean => {
   return answer?.stopReason === "error" && answer.rawStopReason === "refusal";
 };
 
+const PLAIN_ERROR_TOKEN = /^[A-Za-z0-9._-]{1,64}$/;
+const REQUEST_ID_TOKEN = /^[A-Za-z0-9._:-]{1,128}$/;
+const LOG_FIELD_MAX = 128;
+
+type PiDiagnostic = {
+  error?: { code?: unknown };
+  details?: Record<string, unknown>;
+};
+
+type PiErrorAnswer = {
+  stopReason?: unknown;
+  rawStopReason?: unknown;
+  errorMessage?: unknown;
+  model?: unknown;
+  responseModel?: unknown;
+  responseId?: unknown;
+  diagnostics?: readonly PiDiagnostic[];
+};
+
+const parseProviderErrorJson = (text: string): Record<string, unknown> | undefined => {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(text.slice(start, end + 1));
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const lastTurnRequestId = (records: readonly SessionRecord[]): string | undefined => {
+  let lastTurn: number | undefined;
+  for (let i = records.length - 1; i >= 0; i--) {
+    const record = records[i];
+    const turn = (record.data as { turn?: unknown } | undefined)?.turn;
+    if (record.kind === RUNNER_RECORDS.request && typeof turn === "number") {
+      lastTurn = turn;
+      break;
+    }
+  }
+  if (lastTurn === undefined) return undefined;
+  for (let i = records.length - 1; i >= 0; i--) {
+    const record = records[i];
+    if (record.kind !== RUNNER_RECORDS.turn && record.kind !== RUNNER_RECORDS.response) continue;
+    const data = record.data as { turn?: unknown; providerIds?: Record<string, unknown> } | undefined;
+    if (data?.turn !== lastTurn || !data.providerIds) continue;
+    const ids = data.providerIds;
+    for (const key of ["request-id", "x-request-id", "anthropic-request-id", "openai-request-id"]) {
+      const value = ids[key];
+      if (typeof value === "string" && REQUEST_ID_TOKEN.test(value)) return value;
+    }
+    for (const value of Object.values(ids)) {
+      if (typeof value === "string" && REQUEST_ID_TOKEN.test(value)) return value;
+    }
+  }
+  return undefined;
+};
+
+/** Structured turn-failure detail for a pi model provider error, naming only allowlisted fields (HTTP status, plain
+ *  token error type or code, model name, request id), each redacted and truncated. Never copies provider free text. */
+const piProviderFailureLog = (
+  entries: readonly unknown[],
+  records: readonly SessionRecord[],
+  redact: (text: string) => string,
+): string => {
+  const answer = (entries as readonly { kind?: string; model?: readonly unknown[] }[])
+    .filter((entry) => entry.kind === PI_ASSISTANT)
+    .map((entry) => entry.model?.[0] as PiErrorAnswer | undefined)
+    .at(-1);
+  if (answer?.stopReason !== "error") return "";
+
+  const diagnostics = Array.isArray(answer.diagnostics) ? answer.diagnostics : [];
+  const rawMessage = typeof answer.errorMessage === "string" ? answer.errorMessage.trim() : "";
+  const body = rawMessage ? parseProviderErrorJson(rawMessage) : undefined;
+  const nested = body?.error && typeof body.error === "object" && !Array.isArray(body.error)
+    ? body.error as Record<string, unknown>
+    : undefined;
+
+  const diagnosticStatus = diagnostics
+    .map((d) => d.details?.status)
+    .find((s): s is number => typeof s === "number" && Number.isInteger(s) && s >= 100 && s <= 599);
+  const parsedStatus = rawMessage ? providerStatus(rawMessage) : undefined;
+  const status = diagnosticStatus ?? (parsedStatus !== undefined && parsedStatus >= 100 && parsedStatus <= 599 ? parsedStatus : undefined);
+
+  const code = [
+    ...diagnostics.flatMap((d) => [d.details?.errorCode, d.details?.code, d.details?.type, d.error?.code]),
+    nested?.code,
+    nested?.type,
+    body?.code,
+    body?.type !== "error" ? body?.type : undefined,
+  ].find((value): value is string => typeof value === "string" && PLAIN_ERROR_TOKEN.test(value));
+
+  const rawModel = typeof answer.responseModel === "string" && answer.responseModel.trim()
+    ? answer.responseModel.trim()
+    : typeof answer.model === "string" && answer.model.trim()
+      ? answer.model.trim()
+      : undefined;
+
+  const requestId = [
+    lastTurnRequestId(records),
+    answer.responseId,
+    ...diagnostics.map((d) => d.details?.requestId),
+    nested?.request_id,
+    nested?.requestId,
+    body?.request_id,
+    body?.requestId,
+  ].find((value): value is string => typeof value === "string" && REQUEST_ID_TOKEN.test(value));
+
+  const field = (value: string): string => cutWhole(redact(value), LOG_FIELD_MAX);
+
+  if (status === undefined && code === undefined && requestId === undefined) {
+    if (!rawMessage && answer.rawStopReason !== "refusal") return "";
+    const own = "the model's provider refused the request and gave no code";
+    return rawModel ? `${own} (model=${field(rawModel)})` : own;
+  }
+
+  const parts: string[] = [];
+  if (status !== undefined) parts.push(`status=${field(String(status))}`);
+  if (code !== undefined) parts.push(`code=${field(code)}`);
+  if (rawModel !== undefined) parts.push(`model=${field(rawModel)}`);
+  if (requestId !== undefined) parts.push(`request_id=${field(requestId)}`);
+  return parts.join(" ");
+};
+
 /** A CLI turn's error as pi's own error answer: the harness for provider and model, the error's words, $0, so the timeline
  *  shows its error row in those words, with the class of the run's end it is (`cause`), where the run ends on it. */
 const cliErrorAnswer = (harness: string, error: string, at: number, cause?: FailureCause) => ({
@@ -4380,7 +4505,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // the run in those words, bounded; serve redacts a run's summary as it serves it, as every summary. With none,
             // the loop's own words.
             const said = outcome.error?.trim();
-            turnFailedLine(spec.adapter.id, said ?? "", "the run ends failed");
+            const logged = said
+              ?? (spec.record !== "loop" && options.log && !refusedForItsWindow(settledEntries as never)
+                ? piProviderFailureLog(settledEntries, await sessions.read(spec.session.key).catch(() => []), deps.redact)
+                : "");
+            turnFailedLine(spec.adapter.id, logged, "the run ends failed");
             // Its class: a CLI's turn ended on a limit of its own where its harness reads those words as its refusal of an
             // input over its window (its facts' refusedForItsWindow); on a model service that did not answer where its harness
             // reads them so (its facts' modelNotAnswering); on its model's provider's error where the words start
