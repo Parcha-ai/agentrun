@@ -453,6 +453,7 @@
         "Run.first_choice",
         "InputIssue.code",
         "InputIssue.example",
+        "RunSummary.agent_name",
         "RunSummary.idle_paused",
         "RunSummary.wake",
         "RunSummary.wake_missed",
@@ -75159,6 +75160,11 @@
           },
           "cost": {
             "$ref": "#/components/schemas/Cost"
+          },
+          "agent_name": {
+            "type": "string",
+            "description": "The name of the run's agent, an archived one's too. Absent on an earlier server, and where the run is another workspace's than its agent.",
+            "x-agentrun-serve": "runagentname/1"
           },
           "idle_paused": {
             "type": "boolean",

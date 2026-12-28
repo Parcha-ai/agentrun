@@ -525,6 +525,7 @@ export type RunSummary = {
   created_at: Timestamp;
   ended_at: Timestamp | null;
   cost: Cost;
+  agent_name?: string;
   idle_paused?: true;
   wake?: {
     trigger_id: string;
