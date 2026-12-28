@@ -1,5 +1,5 @@
 // Pi's compaction summary requests end with the summary-copy note explaining that `[... N more characters truncated]`
-// shortens only the summary copy and the assistant read the full tool results. Normal requests before and after a
+// shortens only the summary copy and the assistant read on past every such note. Normal requests before and after a
 // summary do not carry it; a second summary carries it once; a second tier's summary carries it while an older tier
 // model still falls back to the tier's current model; an existing Additional focus stays ahead of ours and Pi's input
 // object is not mutated. Scripted provider, no credentials, no network.
@@ -20,7 +20,9 @@ after(closeOpenSessions);
 const MODEL = "unlisted-model";
 const FAST_MODEL = "unlisted-fast-model";
 const SUMMARY_COPY_NOTE =
-  'Additional focus: Long tool results are shortened in this copy only, at each note "[... N more characters truncated]". The assistant read every one of them in full. Record what it reported from them as it reported it, and never describe those results as truncated or those values as unverified because of such a note.';
+  'Additional focus: Long tool results are shortened in this copy only, at each note "[... N more characters truncated]". The assistant read on past every such note. Record what it said about a result as it said it: the values it reported, and also where it said that a result was cut or incomplete. Never describe a result as truncated, or a value as unverified or not seen, because of such a note.';
+const SUMMARY_COPY_PHRASE = "The assistant read on past every such note.";
+const PI_TRUNCATION_NOTE = /\[\.\.\. \d+ more characters truncated\]/;
 
 /** Text pi counts as `count` tokens (3.5 characters a token). */
 const tokens = (count) => "word ".repeat(Math.round((count * 3.5) / 5));
@@ -153,8 +155,8 @@ test("a session with a 10,000-character tool result that summarises: the summary
   assert.equal(summaries.length, 1, `expected 1 summary, got ${summaries.length}`);
 
   const summary = summaries[0];
-  // Row 5: Pi still writes the truncation note our sentence quotes.
-  assert.ok(summary.text.includes("more characters truncated"), "summary request still holds Pi's truncation note");
+  // Row 5: Pi still writes the truncation note with its character count.
+  assert.match(summary.text, PI_TRUNCATION_NOTE, "summary request still holds Pi's truncation note");
   // Row 1: summary request ends with the sentence, once.
   assert.ok(summary.text.endsWith(SUMMARY_COPY_NOTE), "summary request ends with the summary-copy note");
   assert.equal(countOf(summary.text, SUMMARY_COPY_NOTE), 1, "summary-copy note appears once");
@@ -166,7 +168,7 @@ test("a session with a 10,000-character tool result that summarises: the summary
   assert.ok(afterSummary.length >= 1, "at least one request after the summary");
   assert.ok(JSON.stringify(afterSummary.at(-1).body.input).includes("THE-SUMMARY-1"), "post-summary request carries the summary");
   for (const req of [...before, ...afterSummary]) {
-    assert.equal(countOf(JSON.stringify(req.body), SUMMARY_COPY_NOTE), 0, "non-summary request must not hold the summary-copy note");
+    assert.equal(countOf(JSON.stringify(req.body), SUMMARY_COPY_PHRASE), 0, "non-summary request must not hold the summary-copy note");
   }
 });
 
@@ -235,11 +237,11 @@ test("a session with a second tier: its summary holds the summary-copy note too,
   // Second tier's summary has the note, once, and normal requests on the tier do not.
   const fastSummaries = fast.requests.filter((req) => req.summary);
   assert.equal(fastSummaries.length, 1, `expected 1 summary on fast tier, got ${fastSummaries.length}`);
-  assert.ok(fastSummaries[0].text.includes("more characters truncated"), "fast tier summary holds Pi's truncation note");
+  assert.match(fastSummaries[0].text, PI_TRUNCATION_NOTE, "fast tier summary holds Pi's truncation note");
   assert.ok(fastSummaries[0].text.endsWith(SUMMARY_COPY_NOTE), "fast tier summary ends with the summary-copy note");
   assert.equal(countOf(fastSummaries[0].text, SUMMARY_COPY_NOTE), 1, "fast tier summary holds the note once");
   for (const req of fast.requests.filter((r) => !r.summary)) {
-    assert.equal(countOf(JSON.stringify(req.body), SUMMARY_COPY_NOTE), 0, "fast tier non-summary request must not hold the note");
+    assert.equal(countOf(JSON.stringify(req.body), SUMMARY_COPY_PHRASE), 0, "fast tier non-summary request must not hold the note");
   }
 
   // A child on an older tier model still finds the tier's current model, never across providers.
