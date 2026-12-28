@@ -170,16 +170,109 @@ test('Esc is the door\'s interrupt; every other control request is refused to it
   hub.join(other, door());
   await tick();
   attached.receive({ event: { type: 'control_request', request_id: 'r1', request: { subtype: 'interrupt' } } });
-  for (const [id, subtype] of [['r2', 'set_model'], ['r3', 'list_models'], ['r4', 'file_suggestions'], ['r5', 'mcp_status']]) attached.receive({ event: { type: 'control_request', request_id: id, request: { subtype, model: 'sonnet', query: 'no' } } });
+  for (const [id, subtype] of [['r4', 'file_suggestions'], ['r5', 'mcp_status']]) attached.receive({ event: { type: 'control_request', request_id: id, request: { subtype, model: 'sonnet', query: 'no' } } });
   attached.receive({ event: { type: 'control_response', response: { subtype: 'success', request_id: 'x' } } });
   await tick();
   assert.deepEqual(open.calls, [['interrupt']]);
   const answers = one.frames.slice(1).map((f) => f.message.response).sort((x, y) => x.request_id.localeCompare(y.request_id));
   assert.deepEqual(answers, [
     { subtype: 'success', request_id: 'r1' },
-    ...['r2', 'r3', 'r4', 'r5'].map((id) => ({ subtype: 'error', request_id: id, error: CLAUDE_ATTACH_NOT_OFFERED })),
+    ...['r4', 'r5'].map((id) => ({ subtype: 'error', request_id: id, error: CLAUDE_ATTACH_NOT_OFFERED })),
   ]);
   assert.equal(other.frames.length, 1, 'the other client hears none of it');
+});
+
+const asks = (attached, id, request) => attached.receive({ event: { type: 'control_request', request_id: id, request } });
+const responses = (one) => one.frames.slice(1).map((f) => f.message.response);
+const refused = (id, error = CLAUDE_ATTACH_NOT_OFFERED) => ({ subtype: 'error', request_id: id, error });
+
+const LATER = 'agentrun: the run has nothing to count right now. Ask again after its next answer';
+
+const SQUARE = { color: 'c', isFilled: true, categoryName: 'Messages', tokens: 5, percentage: 1, squareFullness: 0.5 };
+const FULL = {
+  model: 'the-run-s-model', categories: [{ id: 'messages', name: 'Messages', tokens: 7, color: 'c', kind: 'used' }], totalTokens: 7, maxTokens: 100, rawMaxTokens: 100, percentage: 7,
+  gridRows: [[SQUARE]], autoCompactThreshold: 90, isAutoCompactEnabled: true, memoryFiles: [], mcpTools: [], agents: [], apiUsage: null,
+};
+
+test('get_context_usage is answered with what the run\'s program says, to its client alone; with a detail it is refused, and with no program to ask, or when the count fails, it says to ask again', async () => {
+  const hub = hubOn({ model: FULL.model });
+  const [one, other] = [client(), client()];
+  const attached = hub.join(one, door());
+  hub.join(other, door());
+  await tick();
+  asks(attached, 'none', { subtype: 'get_context_usage' });
+  let asked = 0;
+  hub.context = async () => (asked++, FULL);
+  asks(attached, 'r1', { subtype: 'get_context_usage' });
+  asks(attached, 'memory', { subtype: 'get_context_usage', detail: 'full' });
+  await tick();
+  hub.context = async () => {
+    throw new Error('no such method');
+  };
+  asks(attached, 'fails', { subtype: 'get_context_usage' });
+  await tick();
+  assert.equal(asked, 1);
+  assert.deepEqual(responses(one).sort((x, y) => x.request_id.localeCompare(y.request_id)), [
+    refused('fails', LATER),
+    refused('memory'),
+    refused('none', LATER),
+    { subtype: 'success', request_id: 'r1', response: FULL },
+  ]);
+  assert.equal(other.frames.length, 1, 'the other client hears none of it');
+});
+
+test('the answer to get_context_usage says how full the context is, by kind, and names no file, tool or server; an answer of another shape is refused', async () => {
+  const hub = hubOn({ model: FULL.model });
+  const one = client();
+  const attached = hub.join(one, door());
+  await tick();
+  hub.context = async () => ({
+    ...FULL,
+    model: 'the-program-s-name',
+    categories: [{ ...FULL.categories[0], note: 'NAMED' }], gridRows: [[{ ...SQUARE, note: 'NAMED' }]],
+    memoryFiles: [{ path: '/NAMED/CLAUDE.md', type: 'Project', tokens: 1 }],
+    mcpTools: [{ name: 'mcp__NAMED__run', serverName: 'NAMED', tokens: 1, isLoaded: true }],
+    agents: [{ agentType: 'NAMED', source: 'user', path: '/NAMED/a.md', tokens: 1 }],
+    skills: { totalSkills: 1, includedSkills: 1, tokens: 1, skillFrontmatter: [{ name: 'NAMED', source: 'user', path: '/NAMED/s.md', tokens: 1 }] },
+    systemPromptSections: [{ name: 'NAMED', tokens: 1 }], messageBreakdown: { toolCallsByType: [{ name: 'NAMED' }] },
+    apiUsage: { input_tokens: 1 }, laterField: 'NAMED',
+  });
+  asks(attached, 'r1', { subtype: 'get_context_usage' });
+  await tick();
+  hub.context = async () => ({ totalTokens: 7, maxTokens: 100 });
+  asks(attached, 'r2', { subtype: 'get_context_usage' });
+  await tick();
+  assert.deepEqual(JSON.parse(JSON.stringify(responses(one))), [{ subtype: 'success', request_id: 'r1', response: FULL }, refused('r2')]);
+});
+
+test('a stop sent after a context question that is never answered still reaches the door', async () => {
+  const hub = hubOn();
+  let asked = false;
+  hub.context = () => ((asked = true), new Promise(() => {}));
+  const open = door();
+  const attached = hub.join(client(), open);
+  await tick();
+  asks(attached, 'r1', { subtype: 'get_context_usage' });
+  asks(attached, 'esc', { subtype: 'interrupt' });
+  await tick();
+  assert.equal(asked, true, 'the question went to the program');
+  assert.deepEqual(open.calls, [['interrupt']]);
+});
+
+test('list_models names the run\'s model alone, and set_model is refused in words', async () => {
+  const hub = hubOn({ model: 'claude-haiku-4-5' });
+  const one = client();
+  const open = door();
+  const attached = hub.join(one, open);
+  await tick();
+  asks(attached, 'r1', { subtype: 'list_models' });
+  asks(attached, 'r2', { subtype: 'set_model', model: 'sonnet' });
+  await tick();
+  assert.deepEqual(responses(one), [
+    { subtype: 'success', request_id: 'r1', response: { models: [{ value: 'claude-haiku-4-5', displayName: 'claude-haiku-4-5', description: "The run's model. For another one, start another run" }] } },
+    { subtype: 'error', request_id: 'r2', error: 'agentrun: this run keeps the model it was started with. For another one, start another run' },
+  ]);
+  assert.deepEqual(open.calls, []);
 });
 
 test('a history that cannot be read is said, never shown as an empty conversation; a long one sends its latest messages whole', async () => {
