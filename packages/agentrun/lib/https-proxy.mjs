@@ -12,12 +12,19 @@ const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
 let inForce;
 
 /** The proxy `env` names for https servers: an address without a scheme is one over http. Undefined for none, and for one
- *  Node has no client for (SOCKS). */
+ *  Node can't use: no client for it (SOCKS), or a login it can't decode, which it would throw on. */
 function proxyOf(env) {
   const named = env.https_proxy || env.HTTPS_PROXY;
   if (!named) return undefined;
   const url = /^[a-z][a-z\d+.-]*:\/\//i.test(named) ? named : `http://${named}`;
-  return /^https?:/i.test(url) && URL.canParse(url) ? url : undefined;
+  if (!/^https?:/i.test(url) || !URL.canParse(url)) return undefined;
+  const { username, password } = new URL(url);
+  try {
+    decodeURIComponent(`${username}:${password}`);
+  } catch {
+    return undefined;
+  }
+  return url;
 }
 
 /** Sends this process's requests and connections to https servers (fetch, WebSocket and tlsTo) through the proxy `env`
