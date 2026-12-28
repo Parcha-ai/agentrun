@@ -1051,7 +1051,8 @@ async function otherTool({ cli, target, io, runId, name, flags, signal }) {
 
 /** Waits until the run's session answers a handshake at `path` (the server's route wakes a parked pane and waits for
  *  it), saying the run's phase as it changes (`say`, else on stderr as `agentrun <name>`). Fails when the run ended
- *  first, the token is refused, or READY_MS passes (not counted while the run waits for a person); a server still starting (503) is waited for, said as "starting".
+ *  first, the token is refused, or READY_MS passes (not counted while the run waits for a person); a server still starting
+ *  (503) is waited for, said as "starting".
  *  `label` names the session in what it says ("Codex session"). `patient`: a server it cannot reach (one restarting), or
  *  whose gateway answers 502 or 504 for it (one being redeployed), is waited for too, until READY_MS. `signal`: the wait called off (it returns). `ended`: the run's end handed to it (it
  *  returns), as an attached TUI ends with the run, instead of a failure. The record is read beside the probe, never in its
