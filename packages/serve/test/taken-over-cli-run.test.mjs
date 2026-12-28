@@ -325,15 +325,18 @@ function folders(t) {
 const priced = (model) => (_id, used) => (used.input * model.price.input + used.output * model.price.output) / 1e6;
 /** The reply to the next request: one for all, or each in turn, the last for the rest. */
 const replyTo = (reply, sent) => [reply].flat()[Math.min(sent.length, [reply].flat().length - 1)];
-/** Claude Code on a key, or on a login's token (`login`, made for each run). Each model request is counted in `sent`. */
-const claude = (reply, login) => async (t, sent) => {
+/** Claude Code on a key, or on a login's token (`login`, made for each run). Each model request is counted in `sent`, and
+ *  its body given to `asked`. */
+const claude = (reply, login, asked) => async (t, sent) => {
   const server = createServer((req, res) => {
-    req.resume();
+    const body = [];
+    req.on("data", (part) => body.push(part));
     req.on("end", () => {
       if (req.method !== "POST" || !req.url.startsWith("/v1/messages")) return void res.writeHead(404).end();
       if (req.url.includes("count_tokens")) return void res.writeHead(200, { "content-type": "application/json" }).end('{"input_tokens":10}');
       const one = replyTo(reply, sent);
       sent.push("request");
+      asked?.push(Buffer.concat(body).toString());
       res.writeHead(one.status, { "content-type": one.type }).end(one.body);
     });
   });
@@ -347,11 +350,12 @@ const claude = (reply, login) => async (t, sent) => {
     runCap: { capUsd: () => undefined, modelOf: () => CLAUDE },
   });
 };
-const codex = (reply) => async (t, sent) => {
+const codex = (reply, asked) => async (t, sent) => {
   const folder = folders(t);
-  const fetch = async () => {
+  const fetch = async (url, init) => {
     const one = replyTo(reply, sent);
     sent.push("request");
+    asked?.push(await new Request(url, init).text());
     return new Response(one.body, { status: one.status, headers: { "content-type": one.type } });
   };
   return () => ({
@@ -396,10 +400,13 @@ for (const [program, name, spec, expected] of [
 
 // Their adapters take a message into a turn under way. One no turn took is the next turn, never put into the ended one.
 for (const [program, name, spec, answered] of [
-  ["claude", "a content-filter stop", claude([messages("Half", "refusal"), messages("Five.", "end_turn")]), "Five."],
-  ["codex", "a content-filter stop", codex([filtered, responses]), "Four."],
-  ["codex", "a 400", codex([refusal(400, "invalid_request_error"), responses]), "Four."],
+  ["claude", "a content-filter stop", (asked) => claude([messages("Half", "refusal"), messages("Five.", "end_turn")], undefined, asked), "Five."],
+  ["codex", "a content-filter stop", (asked) => codex([filtered, responses], asked), "Four."],
+  ["codex", "a 400", (asked) => codex([refusal(400, "invalid_request_error"), responses], asked), "Four."],
 ]) test(`taken over, ${program}: a message waits behind ${name}`, { skip: SKIP[program], timeout: 200_000 }, async (t) => {
-  const over = await play(t, [], { spec, lost: 1, between: steer });
+  const asked = [];
+  const over = await play(t, [], { spec: spec(asked), lost: 1, between: steer });
   assert.deepEqual([over.state, over.status, over.answer, over.sent.length], ["ended", "completed", answered, 2]);
+  // The ended turn is told as ended: the message's request has the message, and no word of a turn that was cut off.
+  assert.deepEqual([asked[1].includes("and one more thing"), asked[1].includes("[Recovery]")], [true, false]);
 });

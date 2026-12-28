@@ -4336,6 +4336,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             turnFailedLine(spec.adapter.id, said, "its queued message runs next");
             const rootId = root.id;
             await harness.commit((tx) => tx.appendEntry(rootId, { kind: PI_ASSISTANT, model: [cliErrorAnswer(specNow?.adapter.id ?? "cli", said ? cutWhole(deps.redact(said), TURN_ERROR_MAX) : "the turn gave no answer (failed)", now())] as never }), context);
+            // Its end may be on the run's record with the session still reading it open (a turn its adapter halted, its runner
+            // lost then): settled, so the message starts a turn of its own with no word of a turn cut off.
+            if (session!.state === "open_turn") await session!.settleOpenTurn();
             turn = sendAfterTurn(gate, afterTurn.shift()!);
             continue;
           } else if (heldMarked && record && !loopStop.snapshot.reason && !deps.signal.aborted && (stoppedSteer = steerAfterStop()) !== undefined) {
