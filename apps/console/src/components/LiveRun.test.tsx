@@ -855,10 +855,15 @@ describe("LiveRun, a read that failed while the run is shown", () => {
 
   it("a read begun before the refusal does not take its banner away", async () => {
     let answer: (() => void) | undefined;
-    let hold = false;
+    let hold = false, down = false;
     const v = await shown({
-      getRun: () => (hold ? new Promise<Run>((give) => { hold = false; v.s.run = away(); answer = () => give(working); }) : v.s.run ? Promise.reject(v.s.run) : Promise.resolve(working)),
-      stop: async () => { throw restarting(); },
+      getRun: () => {
+        if (down) return Promise.reject(away());
+        if (!hold) return Promise.resolve(working);
+        hold = false;
+        return new Promise<Run>((give) => { answer = () => give(working); });
+      },
+      stop: async () => { down = true; throw restarting(); },
     });
     hold = true;
     await v.turn((t) => t.give(page([row(1, "First step"), row(2, "Second step")])));
@@ -866,7 +871,7 @@ describe("LiveRun, a read that failed while the run is shown", () => {
     await act(async () => { answer!(); });
     await v.pass(300);
     expect(v.alert()).toContain("AgentRun is starting.");
-    v.s.run = null;
+    down = false;
     await v.pass(10_000);
     expect(v.alert()).toBeNull();
   });

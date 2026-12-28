@@ -130,13 +130,17 @@ export function standBy(server: Server): void {
   if (holding) holding.standby = true;
 }
 
+/** What a client knows a restart by (packages/client, restart-policy.ts): it sends a read, or a write with an
+ *  Idempotency-Key, again until the server answers. */
+const RESTARTING = { reason: "server_unavailable" };
+
 /** The answer to a request held past its bound, or one over the hold's room: 503 `unavailable`, retryable, with a
  *  Retry-After. Its body is never read: it is let go. */
 function handingOver(req: IncomingMessage, res: ServerResponse): void {
   req.resume();
   if (res.headersSent || res.destroyed) return;
   res.writeHead(503, { "content-type": "application/json", "retry-after": String(HANDOFF_RETRY_S), "cache-control": "no-store", "x-request-id": requestIdOf(req) });
-  res.end(JSON.stringify({ error: { code: "unavailable", message: `AgentRun is handing over to a new server. Send the request again in ${HANDOFF_RETRY_S} s.`, retryable: true, request_id: res.getHeader("x-request-id") } }));
+  res.end(JSON.stringify({ error: { code: "unavailable", message: `AgentRun is handing over to a new server. Send the request again in ${HANDOFF_RETRY_S} s.`, retryable: true, details: RESTARTING, request_id: res.getHeader("x-request-id") } }));
 }
 
 /** Holds `entry` on `holding`: answered at the hold's bound unless the server takes it over first; let go if its caller
@@ -198,7 +202,7 @@ function warming(data: string, minFreeBytes: number | undefined, holding: () => 
       res.end(PAGE);
       return;
     }
-    json({ error: { code: "unavailable", message: `AgentRun is starting: its store is opening. Send the request again in ${WARMING_RETRY_S} s.`, retryable: true, request_id: res.getHeader("x-request-id") } });
+    json({ error: { code: "unavailable", message: `AgentRun is starting: its store is opening. Send the request again in ${WARMING_RETRY_S} s.`, retryable: true, details: RESTARTING, request_id: res.getHeader("x-request-id") } });
   };
 }
 
