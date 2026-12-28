@@ -26,7 +26,7 @@ const asksSummary = (request) => /Respond with TEXT ONLY/.test(JSON.stringify(re
 
 /** A session whose model reads long files, `atOnce` in an answer, for `answers` answers a turn. `summary`: what the
  *  provider answers the n-th ask for a summary with (from 1). `admit`: the host's word on each request before it is sent. */
-async function reader(t, { model = 'claude-opus-5-6', window, atOnce, answers, summary = () => ({ text: '<summary>THE-SUMMARY</summary>' }), admit = () => {} }) {
+async function reader(t, { model = 'claude-opus-5-6', window, atOnce, answers, subagents, summary = () => ({ text: '<summary>THE-SUMMARY</summary>' }), admit = () => {} }) {
   const root = mkdtempSync(join(tmpdir(), 'agentrun-claude-window-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const seen = { summaries: 0, withheld: 0, answered: 0, requests: [], asked: [] };
@@ -35,13 +35,15 @@ async function reader(t, { model = 'claude-opus-5-6', window, atOnce, answers, s
     seen.withheld = Math.max(seen.withheld, JSON.stringify(request.messages).split('[not shown').length - 1);
     if (tokensOf(request) > window) return { error: { status: 400, type: 'invalid_request_error', message: `prompt is too long: ${tokensOf(request)} tokens > ${window} maximum` } };
     if (asksSummary(request)) return seen.asked.push(seen.requests.at(-1)), summary(++seen.summaries);
+    // With sub-agents, the main conversation has one do the reading.
+    if (subagents && !JSON.stringify(request.messages[0]).includes('READ-THEM')) return seen.delegated ? { text: 'done' } : (seen.delegated = true, { tools: [{ name: 'Agent', input: { description: 'read', prompt: 'READ-THEM', subagent_type: 'general-purpose', run_in_background: false } }] });
     if (++seen.answered > answers) return { text: 'all read' };
     return { tools: Array.from({ length: atOnce }, () => ({ name: 'mcp__hands__read', input: {} })) };
   } });
   t.after(() => provider.close());
   const tool = { name: 'read', description: 'Reads the next file.', inputSchema: { type: 'object', properties: {} }, replay: 'never', call: async () => ({ text: 'word '.repeat(9_600) }) };
   const store = memorySessionStore(), events = [], frames = [];
-  const adapter = claudeAgentAdapter({ model, provider: { origin: provider.url, credential: () => 'provider-secret' }, sessionsDir: root, attach: true });
+  const adapter = claudeAgentAdapter({ model, provider: { origin: provider.url, credential: () => 'provider-secret' }, sessionsDir: root, attach: true, ...(subagents ? { subagents } : {}) });
   const session = await adapter.open({ key: 'step:window', label: 'window', system: ['Answer briefly.'], tools: [tool], context: 'fresh', contextWindow: window }, { store, writer: await store.open('step:window'), models: { beforeRequest: async () => admit(seen), afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: (event) => events.push(event) });
   t.after(() => session.close());
   session.attach({ send: (frame) => void frames.push(frame) }, { submit: async () => {}, interrupt: async () => {} });
@@ -61,7 +63,7 @@ async function reader(t, { model = 'claude-opus-5-6', window, atOnce, answers, s
   };
   /** The calls and the summary steps in the order the host heard them, each stretch of calls once. */
   const order = () => events.flatMap((event) => (event.type === 'tool_end' ? ['calls'] : event.type === 'notice' && event.text === STEP ? ['summary'] : [])).filter((one, i, all) => one !== all[i - 1]);
-  return { seen, turn, session, again, order, steps: () => said().filter((text) => text === STEP).length, notices: () => said().filter((text) => text !== STEP), screen: () => frames.map((frame) => frame.message).filter((message) => message?.subtype === 'informational').map((message) => message.content) };
+  return { events, seen, turn, session, again, order, steps: () => said().filter((text) => text === STEP).length, notices: () => said().filter((text) => text !== STEP), screen: () => frames.map((frame) => frame.message).filter((message) => message?.subtype === 'informational').map((message) => message.content) };
 }
 
 describe('real CLI', { concurrency: 3 }, () => {
@@ -107,6 +109,14 @@ describe('real CLI', { concurrency: 3 }, () => {
     assert.deepEqual(await next.session.turnEnd(), { status: 'completed' });
     assert.equal(s.seen.summaries, 2, 'nothing more was summarised');
     assert.deepEqual(next.events.filter((event) => event.type === 'notice'), []);
+  });
+
+  test("a sub-agent's summary is a step of its own conversation", options, async (t) => {
+    const s = await reader(t, { model: 'another-vendors-model', window: 128_000, atOnce: 5, answers: 25, subagents: { maxThreads: 2 } });
+    assert.deepEqual(await s.turn('Delegate.'), { status: 'completed' });
+    const child = s.events.find((event) => event.type === 'child')?.id;
+    assert.ok(child && s.seen.summaries >= 1, `${s.seen.summaries} summaries`);
+    assert.deepEqual(s.events.filter((event) => event.type === 'notice').map((event) => [event.text, event.conversation]), Array(s.seen.summaries).fill([STEP, child]));
   });
 
   test('a turn with no summary has no such step', options, async (t) => {
