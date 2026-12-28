@@ -21,7 +21,7 @@ export type Tried = { readonly is: "back" } | { readonly is: "again" | "paused" 
 
 /** What `error`, a failed connect's or attach's, says of the computer. */
 export function triedOf(error: ComputerError): Tried {
-  if (error.goneReason === "provider_deleted") return { is: "lost", error };
+  if (error.goneReason === "provider_deleted" || error.unasked) return { is: "lost", error };
   if (error.goneReason === "not_connected") return { is: "again", error };
   switch (error.standing) {
     case "failed":
@@ -149,7 +149,7 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
       // The provider's word comes first: a machine it no longer has answers nothing inside.
       if (!attached.ok) return leave(triedOf(attached.error));
       if (mount !== undefined && JSON.stringify(attached.value.spec.mount) !== mount) return leave({ is: "lost", error: { code: "stale", message: "the computer no longer holds the run's folder as it did" } });
-      if (!restarted.ok) return leave({ is: "again", error: restarted.error });
+      if (!restarted.ok) return leave({ is: restarted.error.unasked ? "lost" : "again", error: restarted.error });
       // One that does not say is asked again, to the end of the wait: a check that could not run is no sign of a restart.
       if (restarted.value === undefined) return leave({ is: "again", error: { code: "timeout", message: "the computer does not say whether it started again" } });
       if (restarted.value) return leave({ is: "lost", error: { code: "stale", message: "the computer started again since it last answered" } });

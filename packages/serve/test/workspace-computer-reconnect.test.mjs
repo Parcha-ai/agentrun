@@ -113,8 +113,9 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
       const live = machine.socket;
       let using = live;
       const pending = new Set();
-      const end = () => { dead ||= !machine.dials; for (const one of pending) one(err("gone")); pending.clear(); };
-      const refuse = async () => (await machine.reading, err("gone", { goneReason: "not_connected" }));
+      let why = {};
+      const end = () => { dead ||= !machine.dials; why = machine.unasked ? { unasked: true } : {}; for (const one of pending) one(err("gone", why)); pending.clear(); };
+      const refuse = async () => (await machine.reading, err("gone", { goneReason: "not_connected", ...why }));
       machine.live.add(end);
       const client = {
         async call(method, params, options) {
@@ -623,6 +624,38 @@ test("a stop ends a waiting call at once, and time not yet charged counts agains
   await pause(50);
   assert.ok(seen.connects <= connects + 1, "nothing connects to it again");
   assert.deepEqual(seen.released, ["c1"]);
+});
+
+/** The connection of `machine` ended over lines nobody asked for, as a computer package client says it. */
+const flood = (machine) => { machine.unasked = true; machine.cut(true); };
+const KEPT_SENDING = /^The computer was lost: it kept sending lines nobody asked for, so its connection was ended for good\. No new one starts in this run\.$/;
+
+test("a connection ended over lines nobody asked for is made again once; the second time every call fails in words, the computer is deleted, no new one is made, and the run goes on", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  const connects = seen.connects;
+  flood(machine);
+  assert.equal((await call(...STAT)).ok, true, "the call was never sent, so it waits for the one new connection");
+  assert.equal(seen.connects, connects + 1);
+  flood(machine);
+  for (let n = 0; n < 4; n++) assert.match((await call(...STAT)).error.message, KEPT_SENDING);
+  await until(() => seen.released.length === 1);
+  assert.deepEqual([seen.connects, seen.created], [connects + 1, ["c1"]]);
+  assert.ok(seen.notes.some((words) => words.startsWith("Its computer was given up: it kept sending lines nobody asked for")), JSON.stringify(seen.notes));
+  assert.deepEqual(seen.paused, [], "the run is not stopped");
+  await answer.settle();
+  await answer.release();
+  assert.deepEqual([seen.created, [...new Set(seen.released)]], [["c1"], ["c1"]]);
+});
+
+test("the one new connection that ends the same way before it is up is the second time: no third, and no new computer", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  const connects = seen.connects;
+  machine.connect = err("gone", { unasked: true });
+  flood(machine);
+  assert.match((await call(...STAT)).error.message, /kept sending lines nobody asked for/);
+  assert.match((await call(...STAT)).error.message, KEPT_SENDING);
+  assert.deepEqual([seen.connects, seen.created], [connects + 1, ["c1"]]);
+  await answer.release();
 });
 
 test("a loss past the most new ones ends the run, in words that say what happened", async (t) => {

@@ -1451,7 +1451,7 @@ test("the conformance module hands onNote, dial and the kind to the drifted twin
 						throw new Error("the token store is down");
 					},
 				},
-				hub: { revoke() {}, connection: () => undefined, online: () => false },
+				hub: { revoke() {}, connection: () => undefined, online: () => false, refused: () => false },
 			},
 		});
 		assert.equal(provider.capabilities().kind, "desktop", make.name);

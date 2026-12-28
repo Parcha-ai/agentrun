@@ -5,7 +5,7 @@
 // computer; attachedProvider hands that computer to a run as a provider, one run at a time.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { PassThrough, type Readable, Writable } from "node:stream";
-import { DaemonClient } from "./client.js";
+import { DaemonClient, UNASKED_WORDS } from "./client.js";
 import { kindServed } from "./kinds.js";
 import { EPOCH_LABEL, epochOf } from "./labels.js";
 import { checkMount, type MountReadBack, WORKSPACE } from "./mount.js";
@@ -68,9 +68,12 @@ export const ATTACH_CLOSE = {
 	going: 1001,
 	/** A binary frame: the binding is text frames only. */
 	binary: 1003,
+	/** More frames that answer no request than a connection may bring (client.ts UNASKED_LINES, UNASKED_BYTES). */
+	unasked: 1008,
 	/** A frame over maxLineBytes. */
 	tooBig: 1009,
-	/** The computer's hello is not what it paired as (another kind, os or arch): pair again. */
+	/** The computer's hello is not what it paired as (another kind, os or arch), or two of its connections were closed
+	 *  with `unasked`: pair again. */
 	mismatch: 4400,
 	/** The token is unknown or was revoked: pair again. */
 	unauthorized: 4401,
@@ -88,6 +91,12 @@ const STOPS: ReadonlySet<number> = new Set([ATTACH_CLOSE.mismatch, ATTACH_CLOSE.
 
 /** What a computer whose person pressed Stop at it is, to a run and to whoever starts one: no try again brings it back. */
 export const stoppedAtWords = (name: string): string => `the person at ${name} pressed Stop there: no run can use it until they allow it again on it`;
+
+/** How many of a computer's connections may end over frames nobody asked for before no more are taken: one, and the one
+ *  made again after it. */
+const UNASKED_CONNECTIONS = 2;
+/** What such a computer is, to a run and to its driver. */
+export const refusedWords = (name: string): string => `${name} sent lines nobody asked for on two connections, so no more are taken from it: update its driver, then pair it again`;
 
 /** How long a call to a computer its person stopped waits for its run's own stop, so the agent takes no step after it. */
 export const STOPPED_CALL_MS = 15_000;
@@ -382,6 +391,9 @@ export class AttachHub {
 	readonly #pending = new Map<string, Set<AttachSocket>>();
 	/** The computers whose person pressed Stop at them (ATTACH_CLOSE.stopped), until each attaches again. */
 	readonly #stopped = new Set<string>();
+	/** How many of each computer's connections were closed over frames nobody asked for: after UNASKED_CONNECTIONS none
+	 *  is taken. */
+	readonly #unasked = new Map<string, number>();
 	/** Each computer's connections given out, by the function that closes one. */
 	readonly #given = new Map<string, Set<() => void>>();
 	/** The dials taken so far, in order, across every computer: a dial's number is taken before its hello is awaited. */
@@ -402,11 +414,22 @@ export class AttachHub {
 	 * never put in its place.
 	 */
 	async accept(paired: PairedComputer, socket: AttachSocket, acceptsHello?: (hello: HelloResult) => boolean): Promise<Result<HelloResult>> {
+		if (this.refused(paired.id)) {
+			const why = refusedWords(paired.name);
+			socket.close(ATTACH_CLOSE.mismatch, why);
+			return { ok: false, error: { code: "gone", message: why, unasked: true } };
+		}
 		const dial = ++this.#dials;
 		const pending = this.#pending.get(paired.id) ?? new Set<AttachSocket>();
 		this.#pending.set(paired.id, pending);
 		pending.add(socket);
-		const client = new DaemonClient(socketStreams(socket));
+		const streams = socketStreams(socket);
+		const client = new DaemonClient(streams);
+		streams.readable.once("close", () => {
+			if (!client.unasked) return;
+			this.#unasked.set(paired.id, (this.#unasked.get(paired.id) ?? 0) + 1);
+			socket.close(ATTACH_CLOSE.unasked, UNASKED_WORDS);
+		});
 		// Listened for before the hello is awaited, so a close in that wait is never missed: it keeps the socket out of
 		// #live, or takes it out once in.
 		let closed = false;
@@ -494,6 +517,11 @@ export class AttachHub {
 		return answer;
 	}
 
+	/** Whether no connection of the computer is taken any more, two of them having been closed over frames nobody asked for. */
+	refused(id: string): boolean {
+		return (this.#unasked.get(id) ?? 0) >= UNASKED_CONNECTIONS;
+	}
+
 	/** When the computer's live connection said hello and went live; undefined while it is not attached. */
 	since(id: string): Date | undefined {
 		return this.#live.get(id)?.since;
@@ -532,6 +560,7 @@ export class AttachHub {
 				const signal = options?.signal === undefined ? stop.signal : AbortSignal.any([options.signal, stop.signal]);
 				const now = this.#live.get(id);
 				if (now === undefined && this.#stopped.has(id)) return this.#stoppedAnswer(fail("gone", `${stoppedAtWords(name)} (this call did not run)`), signal);
+				if (now === undefined && this.refused(id)) return { ok: false, error: { code: "gone", goneReason: "not_connected", message: refusedWords(name), unasked: true } };
 				if (now === undefined) return Promise.resolve(notSent("the computer is not attached now: it dials back on its own, so try again shortly"));
 				if (now !== (stays ? live : using)) {
 					using = now;
@@ -783,7 +812,7 @@ export function attachedProvider(paired: PairedComputer, hub: AttachHub): Comput
 	const startingBy = new Map<string, { readonly hold: string; readonly answer: Promise<Result<ComputerRef & { notes: string[] }>> }>();
 	const ended = () => fail("gone", `this run's hold on ${paired.name} has ended (released, or at its deadline): another run may hold it now`);
 	const unknown = (id: string) => fail("not_found", `no attached computer ${id}: this provider is ${paired.name}'s (${paired.id})`);
-	const offline = () => fail("gone", hub.stopped(paired.id) ? stoppedAtWords(paired.name) : `${paired.name} is not attached now: open its driver, which dials this server`);
+	const offline = () => fail("gone", hub.stopped(paired.id) ? stoppedAtWords(paired.name) : hub.refused(paired.id) ? refusedWords(paired.name) : `${paired.name} is not attached now: open its driver, which dials this server`);
 	const holds = (labels: Record<string, string>, wanted: Record<string, string>) => Object.entries(wanted).every(([key, value]) => labels[key] === value);
 	/** Why a network other than open is refused: a run never narrows a person's own machine's network. */
 	const networkRefusal = (asked: unknown) =>

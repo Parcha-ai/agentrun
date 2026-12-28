@@ -27,6 +27,8 @@ such as a refusal, a computer that is gone or a vendor that said no, is a result
   vendor never edits the error type. An error passed up in new words keeps its code, and with code `vendor`, its vendor.
 - A hosted connection reports confirmed machine deletion as `gone` with `goneReason: "provider_deleted"`. An unqualified
   `gone` can indicate connection loss. Rewording a `gone` error preserves its reason while its code stays `gone`.
+- `unasked: true` on a `gone` error says that the connection was ended because the computer sent lines nobody asked for
+  ([`wire.md`](wire.md#requests-replies-and-order)). A caller connects to it again once at most.
 
 ## Members
 

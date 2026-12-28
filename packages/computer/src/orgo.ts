@@ -917,7 +917,7 @@ export class OrgoProvider implements ComputerProvider {
 			await close();
 			if (signal?.aborted) return fail("aborted", `hello to the daemon in ${ref.name} was aborted`);
 			if (hello.error.code === "aborted") return fail("timeout", `the daemon in ${ref.name} did not answer hello within ${seconds(helloMs)}`);
-			if (hello.error.code !== "gone") return hello;
+			if (hello.error.code !== "gone" || hello.error.unasked) return hello;
 			return { ...vendorFail("orgo",`cannot reach the daemon in ${ref.name}: ${stream.said() || hello.error.message}`), notListening: true };
 		}
 		return ok({ client, hello: hello.value, close });
