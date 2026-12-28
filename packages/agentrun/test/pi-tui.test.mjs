@@ -753,3 +753,39 @@ test("SIGTERM and SIGHUP end the TUI and name the signal that left it", async (t
     assert.deepEqual(await result, { left: "signal", signal });
   }
 });
+
+test("after a 1006 cut, a line typed before reconnect waits with a notice and goes in once after history; a second line stays in the editor; leaving before reports unsent", async (t) => {
+  const hub = await hubOf(t);
+  let open;
+  let dials = 0;
+  const attach = async () => (++dials === 1 ? hub.attach() : (await new Promise((resolve) => (open = resolve)), hub.attach()));
+  const { term } = await tuiOf(t, hub, { attach });
+  await until(async () => (await term.screen()).includes("Fixed add"), "the first history");
+  hub.drop(1006);
+  await until(() => open !== undefined, "the redial waiting");
+  await term.type("after the cut");
+  await term.type("\r");
+  await until(async () => (await term.screen()).includes("Reconnecting: your message is sent once the run is back."), "the reconnecting notice");
+  assert.deepEqual(hub.got, [], "nothing sent while cut");
+  await term.type("second while cut");
+  await term.type("\r");
+  await until(async () => (await term.screen()).includes("Not attached: the text stays in the editor"), "the second kept");
+  open();
+  await until(() => hub.got.length === 1, "the queued message sent after history");
+  await settle();
+  assert.deepEqual(hub.got.map((frame) => frame.event), [{ type: "prompt", message: "after the cut" }], "sent once");
+  assert.match(await term.screen(), /second while cut/);
+
+  // Leaving while a line waits during reconnect reports unsent.
+  let hold;
+  let tries = 0;
+  const leaving = await tuiOf(t, hub, { attach: async () => (++tries === 1 ? hub.attach() : new Promise((resolve) => (hold = resolve))) });
+  await until(async () => (await leaving.term.screen()).includes("Fixed add"), "the history");
+  hub.drop(1006);
+  await until(() => hold !== undefined, "the second redial waiting");
+  await leaving.term.type("left waiting");
+  await leaving.term.type("\r");
+  await until(async () => (await leaving.term.screen()).includes("Reconnecting: your message is sent once the run is back."), "the waiting notice");
+  await leaving.term.type("\x04");
+  assert.deepEqual(await leaving.result, { left: "quit", unsent: true });
+});
