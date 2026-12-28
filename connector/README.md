@@ -107,6 +107,50 @@ no writes and no user or project MCP servers:
 
 Read-only turns fail closed if an installed CLI lacks a required isolation flag or environment control, if MCP listing fails, or if configured Copilot hooks cannot be disabled. Read-only mode prevents unattended writes and MCP tool calls (and disables hooks and profile extensions on Claude Code, Copilot, and Goose), but it does **not** prevent the model from reading files accessible to the harness (including user-readable files outside the session's project directory on Codex, pi, and Copilot) or returning text derived from readable files in its reply. Output redaction catches recognized secret patterns and environment values, not encoded, split, or paraphrased content. Reconnect with `--remote-tools own-config` only if you want remote turns to run under your full local CLI permission settings.
 
+### Remote turn environment
+
+Remote turns start with a small, documented environment. After upgrading, reconnect with the updated
+connector to restart the daemon. If you use a saved CLI login, keep using it. If a CLI needs a provider
+key or another variable, export it in the environment that starts the daemon and add `--pass-env NAME`
+to your usual connection command. For example, choose one of these equivalent commands:
+
+```sh
+agentrun connect --allow-remote-commands --pass-env OPENAI_API_KEY
+npx @parcha/agentrun connect --allow-remote-commands --pass-env OPENAI_API_KEY
+agentrun-connector connect --allow-remote-commands --pass-env OPENAI_API_KEY
+```
+
+Keep your usual destination, selections and tool mode. Repeat the flag for each additional variable.
+For example, with Claude Code on Bedrock add `--pass-env CLAUDE_CODE_USE_BEDROCK --pass-env AWS_PROFILE --pass-env AWS_REGION`.
+For Vertex AI add `--pass-env CLAUDE_CODE_USE_VERTEX --pass-env ANTHROPIC_VERTEX_PROJECT_ID --pass-env CLOUD_ML_REGION`
+and, if needed, `--pass-env GOOGLE_APPLICATION_CREDENTIALS`.
+
+Only the machine owner chooses the names. Use letters, digits and underscores (ASCII, leading digit
+excluded). The connector saves only names in private local state. Reconnecting replaces the list,
+so omit the flags to clear it. Each variable is available to **all selected CLIs**, including their
+preflight checks and child tools. Only share variables those tools should have. A service must supply
+the variables in its own environment. The connector cannot determine saved login status from session
+discovery. If a turn reports a sign-in failure and a known key is set locally but omitted, the error
+names the variable and shows the reconnect command.
+
+Both tool modes use these defaults for CLI checks and turns:
+
+- Runtime and OS: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `USERPROFILE`, `SYSTEMROOT`, `SystemRoot`,
+  `WINDIR`, `COMSPEC`, `PATHEXT`, `APPDATA`, `LOCALAPPDATA`, `HOMEDRIVE`, `HOMEPATH`.
+- Locale and terminal: `LANG`, `LANGUAGE`, the standard `LC_` categories (including `LC_ALL`), `TZ`,
+  `TERM`, `COLORTERM`, `NO_COLOR`, `TMPDIR`, `TMP`, `TEMP`.
+- XDG: `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR`,
+  `XDG_CONFIG_DIRS`, `XDG_DATA_DIRS`.
+- Certificates and proxies: `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`,
+  `CURL_CA_BUNDLE`, plus `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase forms.
+- Only the selected CLI's locations: Claude Code (`CLAUDE_CONFIG_DIR`), Codex (`CODEX_HOME`),
+  pi (`PI_CODING_AGENT_DIR`), OpenCode (`OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR`, `OPENCODE_DATA_DIR`),
+  Goose (`GOOSE_PATH_ROOT`), Cursor (`CURSOR_CONFIG_DIR`), Antigravity (`AGY_DATA_DIR`),
+  Copilot (`COPILOT_HOME`, `GH_CONFIG_DIR`).
+
+Provider keys require explicit opt-in. Only `--remote-tools own-config` includes `SSH_AUTH_SOCK`.
+Read-only mode always excludes it and applies the tool restrictions above last.
+
 Receivers advertising `cli_learning.session_association: true` can also show learning status beside an
 observed session. The source checks the exact project (or an enclosing project) and runtime against existing
 AgentRun hook receipts, configuration and a private connection for the same server. It signs the association

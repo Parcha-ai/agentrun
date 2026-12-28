@@ -13,6 +13,7 @@ import threading
 import time
 
 from .harnesses import ALL_HARNESSES, normalize_harness
+from .reply_environment import private_values, reply_environment, sign_in_hint
 from .session_details import clean, clipped
 
 DEFAULT_REPLY_TIMEOUT = 180
@@ -803,6 +804,16 @@ def _terminate_process(process):
         pass
 
 
+def _clean_metadata(value, secrets):
+    if isinstance(value, str):
+        return clean(value, secrets)
+    if isinstance(value, list):
+        return [_clean_metadata(item, secrets) for item in value]
+    if isinstance(value, dict):
+        return {clean(key, secrets): _clean_metadata(item, secrets) for key, item in value.items()}
+    return value
+
+
 def execute_reply(
     harness,
     prompt,
@@ -815,6 +826,7 @@ def execute_reply(
     stopping=None,
     on_tick=None,
     own_permissions=False,
+    pass_env=(),
 ):
     """Run one reply or new prompt on the local CLI harness and return a redacted result dict. Its tools run unattended,
     in the harness's safest mode unless ``own_permissions``."""
@@ -829,7 +841,9 @@ def execute_reply(
     if not project_path or not isinstance(project_path, str) or not Path(project_path).is_dir():
         return {"status": "failed", "error": "Working directory is not available on this machine."}
     cwd = project_path
-    env = {**os.environ, **unattended_env(canonical, own_permissions=own_permissions)}
+    env = reply_environment(canonical, pass_env, own_permissions=own_permissions)
+    env.update(unattended_env(canonical, own_permissions=own_permissions))
+    secrets = sorted(set(secrets) | private_values(pass_env), key=len, reverse=True)
     run_timeout = float(timeout or os.environ.get("AGENTRUN_REPLY_TIMEOUT_SECONDS", DEFAULT_REPLY_TIMEOUT))
     started = time.monotonic()
     deadline = started + run_timeout
@@ -998,22 +1012,25 @@ def execute_reply(
     stderr = "".join(err_chunks)
     parsed = _parse_stream_output(canonical, stdout)
     reply_text, _ = clipped(clean(parsed["reply_text"] or "", secrets))
+    session_id = _clean_metadata(parsed["native_session_id"] or native_id, secrets)
+    model = _clean_metadata(parsed["model"], secrets)
     if process.returncode != 0:
         err_raw = (stderr or stdout or f"{canonical} exited with status {process.returncode}").strip()
-        err_clean, _ = clipped(clean(err_raw, secrets)[:2000])
+        hint = sign_in_hint(canonical, stderr + "\n" + stdout, env, own_permissions=own_permissions)
+        err_clean, _ = clipped(clean(err_raw, secrets)[:2000 - len(hint)])
         return {
             "status": "failed",
-            "error": err_clean,
+            "error": err_clean + hint,
             "reply_text": reply_text,
-            "native_session_id": parsed["native_session_id"] or native_id,
-            "model": parsed["model"],
+            "native_session_id": session_id,
+            "model": model,
             "elapsed_ms": elapsed_ms,
         }
     return {
         "status": "completed",
         "reply_text": reply_text,
-        "native_session_id": parsed["native_session_id"] or native_id,
-        "model": parsed["model"],
-        "usage": parsed["usage"],
+        "native_session_id": session_id,
+        "model": model,
+        "usage": _clean_metadata(parsed["usage"], secrets),
         "elapsed_ms": elapsed_ms,
     }

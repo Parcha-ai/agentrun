@@ -11,6 +11,7 @@ import re
 from .native_usage import native_file, native_root
 from .codex_usage import MAX_READ_BYTES
 from .secret_redact import redact_shapes
+from .reply_environment import private_values
 from .harnesses import (
     EXTRA_HARNESSES,
     _opencode_legacy_entries_from_messages,
@@ -34,8 +35,11 @@ SECRET_ASSIGNMENT = re.compile(r"""(?ix)(?<![\w.-])(["']?[\w.-]*(?:token|passwor
 PRIVATE_KEY = re.compile(r'-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z ]+ )?PRIVATE KEY-----|$)')
 
 
-def secret_values(credential):
-    return tuple(sorted({v for k, v in os.environ.items() if SECRET_NAME.search(k) and len(v) >= 6} | ({credential} if credential else set()), key=len, reverse=True))
+def secret_values(credential, pass_env=()):
+    values = {v for k, v in os.environ.items() if SECRET_NAME.search(k) and len(v) >= 6}
+    if credential:
+        values.add(credential)
+    return tuple(sorted(values | private_values(pass_env), key=len, reverse=True))
 
 
 def clean(text, secrets):
