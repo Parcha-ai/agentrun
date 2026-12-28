@@ -80,6 +80,13 @@ function pathOf({ name, pattern }) {
   return path;
 }
 
+/** A request to the route, with an empty JSON body where its method carries one. */
+function request(port, route, headers = {}) {
+  const { method } = route;
+  const bodied = method !== "GET" && method !== "DELETE";
+  return call(port, { method, path: "/v2" + pathOf(route), headers: { ...headers, ...(bodied ? { "content-type": "application/json" } : {}) }, ...(bodied ? { body: "{}" } : {}) });
+}
+
 /** Whether the answer is the refusal every signed-in route gives, or an API-only server's for a route it does not serve. */
 const refused = ({ status, json }) =>
   (status === 401 && json?.error?.message?.startsWith("this route needs Authorization: Bearer")) ||
@@ -88,12 +95,7 @@ const refused = ({ status, json }) =>
 for (const [mode, options] of [["a server", {}], ["a server with accounts", { accounts: true }], ["an API-only server", { apiOnly: true }]]) {
   test(`every route of ${mode} asks for a sign-in or is listed`, async (t) => {
     const { port } = await serve(t, { runner: false, ...options });
-    const open = await Promise.all(ROUTES.map(async (route) => {
-      const { method, name } = route;
-      const bodied = method !== "GET" && method !== "DELETE";
-      const answer = await call(port, { method, path: "/v2" + pathOf(route), ...(bodied ? { headers: { "content-type": "application/json" }, body: "{}" } : {}) });
-      return refused(answer) ? [] : [name];
-    }));
+    const open = await Promise.all(ROUTES.map(async (route) => (refused(await request(port, route)) ? [] : [route.name])));
     const listed = options.apiOnly ? { ...LISTED, ...API_ONLY } : LISTED;
     const unlisted = open.flat().filter((name) => !Object.hasOwn(listed, name));
     assert.deepEqual(unlisted, [], "a route answers without a sign-in: ask for one before it, or list it above with the reason");
@@ -101,6 +103,20 @@ for (const [mode, options] of [["a server", {}], ["a server with accounts", { ac
     if (!options.apiOnly) assert.deepEqual(open.flat().sort(), Object.keys(listed).sort(), "a listed route now asks for a sign-in: take its line out");
   });
 }
+
+/** No credential, one of no known shape, and one of each shape the routes above take, given to nobody. */
+const MADE_UP = [undefined, "made-up", "art_made-up", "ar_connector_made-up", "ar_cli_made-up"];
+
+test("every route with a credential of its own refuses a missing and a made-up one", async (t) => {
+  const { port } = await serve(t, { runner: false });
+  const routes = ROUTES.filter(({ name }) => Object.hasOwn(OWN_CREDENTIAL, name));
+  assert.deepEqual([...new Set(routes.map(({ name }) => name))].sort(), Object.keys(OWN_CREDENTIAL).sort());
+  const answers = await Promise.all(routes.flatMap((route) => MADE_UP.map(async (credential) => {
+    const { status } = await request(port, route, credential === undefined ? {} : { authorization: `Bearer ${credential}` });
+    return status === 401 ? [] : [`${route.name} with ${credential ?? "no credential"}: ${status}`];
+  })));
+  assert.deepEqual(answers.flat(), []);
+});
 
 test("every address answered before the route table is listed", () => {
   assert.deepEqual(PRE_ROUTES.map(({ name }) => name).sort(), Object.keys(EARLY).sort());
