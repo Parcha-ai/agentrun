@@ -745,7 +745,9 @@ for (const heard of [true, false]) {
     const child = `rollout:${w.children().get('child_a').id}`;
     const has = (lines, type) => lines.some((line) => line.includes(`"${type}"`));
     const { records } = await cutWhere(w, (lines) => has(lines, 'task_complete') && has(lines, 'turn_aborted'));
-    const left = structuredClone(records);
+    // The sub-agent's end can come into the log after the turn's: the crash is then before both, so the turn's goes.
+    const ends = new Set(records.flatMap(({ data }) => (data?.input?.streams?.transcript?.entries.some((one) => one.data.type === 'turn') ? [data.stepId] : [])));
+    const left = structuredClone(records.filter(({ data }) => !ends.has(data?.stepId)));
     if (!heard) {
       const call = logOf(left).lines.map((line) => JSON.parse(line).payload).find((p) => p?.name === 'interrupt_agent').call_id;
       for (const { data } of left) for (const [stream, rollout] of Object.entries(data?.input?.streams ?? {})) {
