@@ -1,0 +1,78 @@
+// What a sync of a run's folder tells its own step line (synced-folder.ts syncOf) of the calls and checks made for it:
+// numbers, codes and kinds from the fixed list below, never an error's words, a path, an address or a key.
+import { AsyncLocalStorage } from "node:async_hooks";
+import { type StepFields, stepNow } from "../step-marks.js";
+
+/** How a try broke off, by the first of these its error's words match, at most five causes deep; else `other`. */
+const KINDS: readonly (readonly [string, RegExp])[] = [
+  ["goaway", /GOAWAY/],
+  ["ping", /"PING" errored|connection unresponsive/],
+  ["frame", /"frameError" received/],
+  ["idle", /idle timeout/],
+  ["closed", /stream (?:half-)?closed|other side closed/],
+];
+/** The most broken tries told one by one; those past it are only counted. */
+const BREAKS_MAX = 20;
+const seconds = (ms: number): number => Math.round(ms / 1000);
+
+function causes(error: unknown): { readonly code?: unknown; readonly message?: unknown }[] {
+  const all: { code?: unknown; message?: unknown; cause?: unknown }[] = [];
+  for (let at = error; all.length < 5 && at !== null && typeof at === "object"; at = (at as { cause?: unknown }).cause) all.push(at);
+  return all;
+}
+/** The network code at the end of `error`'s causes. */
+const codeOf = (error: unknown): string => (causes(error).findLast(({ code }) => typeof code === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(code))?.code as string | undefined) ?? "no_code";
+function kindOf(error: unknown): string {
+  const words = causes(error).map(({ message }) => (typeof message === "string" ? message : ""));
+  return KINDS.find(([, like]) => words.some((said) => like.test(said)))?.[0] ?? "other";
+}
+
+export class SyncTally {
+  readonly #begunAt = stepNow();
+  /** When a store call was last answered; the sync's start before any was. */
+  #answeredAt = this.#begunAt;
+  /** The tries made of each call not answered yet. */
+  readonly #tries = new Map<string, number>();
+  readonly #why = new Map<string, number>();
+  readonly #breaks: string[] = [];
+  readonly #checks = { files: 0, bytes: 0, waitMs: 0, ms: 0 };
+
+  /** A try of the store call `call` begins. */
+  asked(call: string): void {
+    this.#tries.set(call, (this.#tries.get(call) ?? 0) + 1);
+  }
+  answered(call: string): void {
+    this.#answeredAt = stepNow();
+    this.#tries.delete(call);
+  }
+  /** A try of `call` broke off on `failed`: an error, or a status the store asks to be tried again on. */
+  broke(call: string, failed: { readonly error: unknown } | { readonly status: number }): void {
+    const why = "status" in failed ? `http_${failed.status}` : codeOf(failed.error);
+    this.#why.set(why, (this.#why.get(why) ?? 0) + 1);
+    if (this.#breaks.length >= BREAKS_MAX) return;
+    const now = stepNow();
+    const kind = "status" in failed ? "other" : kindOf(failed.error);
+    this.#breaks.push(`${seconds(now - this.#begunAt)}s/${seconds(now - this.#answeredAt)}s/${this.#tries.get(call) ?? 1}/${kind}`);
+  }
+  /** A check of a large file, of `bytes`, waited `waitMs` for its turn and for room, and ran `ms`. */
+  checked(bytes: number, waitMs: number, ms: number): void {
+    this.#checks.files += 1;
+    this.#checks.bytes += bytes;
+    this.#checks.waitMs += waitMs;
+    this.#checks.ms += ms;
+  }
+
+  /** `broke`, `broke_why` (their codes) and `broke_at` (each as seconds into the sync / seconds since a store call was
+   *  last answered / which try / its kind) where a try broke off. Where large files were checked (checks-apart.ts): `checks`, how many files or
+   *  pieces of one, `check_bytes`, `check_ms`, and `check_wait_ms`, the sum of what each waited, several at once. */
+  fields(): StepFields {
+    const { files, bytes, waitMs, ms } = this.#checks;
+    return {
+      ...(this.#why.size === 0 ? {} : { broke: [...this.#why.values()].reduce((sum, tries) => sum + tries, 0), broke_why: [...this.#why.keys()].join(","), broke_at: this.#breaks.join(",") }),
+      ...(files === 0 ? {} : { checks: files, check_bytes: bytes, check_ms: Math.round(ms), check_wait_ms: Math.round(waitMs) }),
+    };
+  }
+}
+
+/** The tally of the sync a call or a check is made for, where one is. */
+export const syncTally = new AsyncLocalStorage<SyncTally>();

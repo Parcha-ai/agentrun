@@ -43,7 +43,8 @@ async function certificate(t) {
 }
 
 /** A loopback control plane (HTTP/1, disk DISK) and S3 gateway (HTTP/2 over TLS), in memory. `calm(call, n)`: whether
- *  the n-th call (from 1) of its method and key is reset with ENHANCE_YOUR_CALM before any answer. Each call is kept
+ *  the n-th call (from 1) of its method and key is reset with ENHANCE_YOUR_CALM (true, or the code to reset it with)
+ *  before any answer. Each call is kept
  *  with the session it came on (1 for the first the gateway saw), and how many part uploads were in flight at most. */
 async function gateway(t, calm = () => false) {
   const pem = await certificate(t);
@@ -82,7 +83,8 @@ async function gateway(t, calm = () => false) {
     counts.set(`${method} ${key}`, n);
     const call = { method, key, query: url.search, session: sessions.get(stream.session), auth: headers.authorization, disk: url.pathname.split("/")[1] };
     calls.push(call);
-    if (calm(call, n)) return stream.close(http2.constants.NGHTTP2_ENHANCE_YOUR_CALM);
+    const reset = calm(call, n);
+    if (reset !== false) return stream.close(reset === true ? http2.constants.NGHTTP2_ENHANCE_YOUR_CALM : reset);
     const isPart = method === "PUT" && url.searchParams.has("partNumber");
     if (isPart) mostParts = Math.max(mostParts, ++parts);
     const chunks = [];
@@ -220,8 +222,8 @@ test("a multipart write whose part is reset on every try fails and aborts its up
   assert.equal(gw.objects.has(at), false);
 });
 
-test("a sync whose puts were reset and landed on a later try says how many tries broke off and why, its own alone; one with none says nothing of it", async (t) => {
-  const gw = await gateway(t, (call, n) => call.method === "PUT" && ((call.key.endsWith("one-secret.txt") && n <= 2) || (call.key.endsWith("two.txt") && n <= 1)));
+test("a sync whose puts were reset and landed on a later try says how many tries broke off, why, when and which try of what kind, its own alone; one with none says nothing of it", async (t) => {
+  const gw = await gateway(t, (call, n) => call.method === "PUT" && ((call.key.endsWith("one-secret.txt") && n <= 2) || (call.key.endsWith("two.txt") && n <= 1 && http2.constants.NGHTTP2_NO_ERROR)));
   if (gw === undefined) return t.skip("no openssl");
   const store = archilWorkspace(gw.disk, "runs/r1/work").syncStore();
   const lines = [];
@@ -233,7 +235,12 @@ test("a sync whose puts were reset and landed on a later try says how many tries
   const got = await Promise.all([syncing("run_a", ["one-secret.txt", "two.txt", "three.txt"]), syncing("run_b", ["four.txt"])]);
   assert.deepEqual(got.map((one) => one.ok), [true, true]);
   const said = Object.fromEntries(stepMarksOf(lines.join("\n")).map((mark) => [mark.run, mark.fields]));
-  assert.deepEqual([said.run_a.broke, said.run_a.broke_why], ["3", "ERR_HTTP2_STREAM_ERROR"], JSON.stringify(said));
-  assert.ok(!("broke" in said.run_b) && !("broke_why" in said.run_b), JSON.stringify(said.run_b));
+  assert.equal(said.run_a.broke, "3", JSON.stringify(said));
+  assert.deepEqual(said.run_a.broke_why.split(",").sort(), ["ERR_HTTP2_STREAM_ERROR", "UND_ERR_INFO"]);
+  const breaks = said.run_a.broke_at.split(",").map((one) => one.split("/"));
+  assert.deepEqual(breaks.map(([, , tried, kind]) => `${tried} ${kind}`).sort(), ["1 closed", "1 other", "2 other"]);
+  for (const [at, still] of breaks) assert.match(`${at} ${still}`, /^\d+s \d+s$/);
+  assert.ok(!lines.join("\n").includes("secret"), "no call's key is in the line");
+  for (const field of ["broke", "broke_why", "broke_at", "checks"]) assert.ok(!(field in said.run_b), JSON.stringify(said.run_b));
   for (const line of lines) assert.ok(!/secret|runs\/|dsk-|loopback/.test(line), `a sync line carries a path, a disk or a key: ${line}`);
 });

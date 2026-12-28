@@ -279,3 +279,25 @@ test("a sync's big file whose check started at once and ran out of its time or o
   refused(await put({ do: "die" }), false);
   assert.equal((await put({})).ok, true);
 });
+
+test("a sync says how many large files were checked, their bytes, how long the checks ran and how long they waited for their turn; small ones are not counted", async () => {
+  const { syncOf } = await import("../dist/workspace/synced-folder.js");
+  const { stepMarks } = await import("../dist/step-marks.js");
+  const { stepMarksOf } = await import("../scripts/run-steps.mjs");
+  const { heldFolderStore } = await import("../dist/workspace/held-files.js");
+  const { heldRedactorOf } = await import("../dist/runner/redact.js");
+  const ok = { ok: true, value: undefined };
+  const store = heldFolderStore({ put: async () => ok }, heldRedactorOf(["not-a-secret-canary-tally"], []));
+  const sizes = [APART_BYTES + 1, APART_BYTES + 2, 1000];
+  const lines = [];
+  const sync = syncOf({ folder: { async sync() {
+    const put = await Promise.all(sizes.map((size, i) => store.put(`f${i}`, Buffer.alloc(size, 0x61))));
+    assert.ok(put.every((one) => one.ok), JSON.stringify(put));
+    return { ok: true, value: { put: put.length, mkdir: 0, removed: 0, meta: false } };
+  } } }, stepMarks("run_a", (line) => void lines.push(line)));
+  assert.equal((await sync()).ok, true);
+  const { fields } = stepMarksOf(lines.join("\n"))[0];
+  assert.deepEqual([fields.checks, fields.check_bytes], ["2", String(2 * APART_BYTES + 3)], JSON.stringify(fields));
+  assert.ok(Number(fields.check_ms) > 0);
+  assert.ok(Number(fields.check_wait_ms) > 0, "one at a time: the second waited for the first");
+});
