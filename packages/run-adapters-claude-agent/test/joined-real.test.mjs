@@ -39,6 +39,13 @@ test('three messages sent while the model answers: the CLI joins them into one, 
   await session.send('Say ok.');
   await asked.promise;
   await Promise.all(texts.map((text) => session.steer(text, text)));
+  // Handed to the CLI is not yet waiting in it: its transcript says when each is (`enqueue`). One it reads after the
+  // answer would start a turn of its own.
+  const waiting = async () => {
+    const log = JSON.stringify(await store.read(spec.key));
+    return texts.every((text) => log.includes(`"content":${JSON.stringify(text)}`));
+  };
+  for (const end = Date.now() + 20_000; !(await waiting()); await new Promise((resolve) => setTimeout(resolve, 10))) assert.ok(Date.now() < end, 'the three wait in the CLI');
   letGo.resolve();
   assert.equal((await session.turnEnd()).status, 'completed');
   await session.close();
