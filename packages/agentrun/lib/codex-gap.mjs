@@ -219,6 +219,9 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ra
         await sleep(redialMs(n, random), undefined, { signal: stop.signal });
         const found = await dialSession(stop.signal);
         if (stop.signal.aborted || found === "over") return;
+        // A message on its way is settled first: one Codex never saw answered is one it queues to send again, to the session.
+        if (found === "up") await posting;
+        if (stop.signal.aborted) return;
         // Codex's own reconnect takes it from here, at once.
         if (found === "up") return void ((waits = undefined), local.destroy());
         if (found === "away") sayAway();
@@ -230,19 +233,20 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ra
       }
     };
     // One at a time: a second message typed meanwhile goes back into its box.
-    let posting = false;
+    let posting;
     const give = async ({ id, method, params }) => {
       const text = wordsOf(params?.input);
       if (!waits?.takes || posting) return refuse(id, -32600, waits && !posting ? `Not sent: ${waits.words}` : NOT_SENT);
       if (text === undefined || !text.trim()) return refuse(id, -32600, WORDS_ONLY);
       const { takes } = waits;
-      posting = true;
-      const why = await post(text, takes).catch(() => NOT_SENT);
-      posting = false;
-      if (why !== undefined) return refuse(id, -32600, why);
-      waits = undefined;
-      n = 0;
-      for (const message of taken({ id, method, params })) tell(message);
+      posting = post(text, takes).catch(() => NOT_SENT).then((why) => {
+        posting = undefined;
+        if (why !== undefined) return refuse(id, -32600, why);
+        waits = undefined;
+        n = 0;
+        for (const message of taken({ id, method, params })) tell(message);
+      });
+      await posting;
     };
     const hold = (end) => {
       if (held || final || local.destroyed) return;

@@ -25,6 +25,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { createServer } from "node:net";
 import { constants as osConstants, homedir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { codexGaps } from "./codex-gap.mjs";
 import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
@@ -215,6 +216,9 @@ export function keptTerminal(out, stdin = process.stdin, run = spawnSync) {
 const KILL_MS = 5_000;
 /** How long a message typed while the run has no session waits for the server's answer. */
 const POST_MS = 15_000;
+/** How often it is sent, under one key, while no answer comes, and the wait between. */
+const POSTS = 3;
+const POST_AGAIN_MS = 1_000;
 
 /** `child` asked to end (`signal`), then made to after `killMs`: a TUI that hangs, or takes no SIGTERM, never holds this
  *  command and its folder. */
@@ -421,16 +425,23 @@ export function waitsFor(answer) {
   return words && { words: `The run ${words}.` };
 }
 
+const UNSURE = "Not confirmed: no answer came, and the run may have it. Look before you send it again.";
+
 /** Hands a message typed in the TUI to a run with no session (`takes`, waitsFor's): why it was not taken, or undefined.
- *  One whose answer was lost goes under the same key when it is typed again, so the run has it once. */
+ *  One whose answer is lost is sent again under the same key, here and when it is typed again, so the run has it once. */
 export function messagePost({ cli, target, io, runId }) {
   let last;
   return async (content, { at }) => {
     if (last?.content !== content || last.at !== at) last = { content, at, key: randomUUID() };
     const send = () => call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(at ? { question_asked_at: at } : {}) }, { headers: { "idempotency-key": last.key }, signal: AbortSignal.timeout(POST_MS) }).catch(() => ({}));
-    const { answer, refused } = await send();
-    if (answer) return void (last = undefined);
-    return refused ? `Not sent: ${printable(refused.message).slice(0, 300)}` : "Not confirmed: no answer came. Press Enter again: the run takes it once.";
+    for (let n = 1; ; n++) {
+      const { answer, refused } = await send();
+      if (answer) return void (last = undefined);
+      // A fault of the server's says as little of whether the message is written as no answer does.
+      if (refused && refused.status < 500) return `Not sent: ${printable(refused.message).slice(0, 300)}`;
+      if (n === POSTS) return UNSURE;
+      await sleep(POST_AGAIN_MS);
+    }
   };
 }
 

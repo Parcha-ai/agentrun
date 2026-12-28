@@ -128,8 +128,8 @@ const closeFrame = (code, reason) => serverFrame(8, Buffer.concat([Buffer.from([
  *  `readAway`: the run's read while it is away, or that of the nth such read. `silent`: methods it never answers. `ask`: a question it asks the TUI.
  *  `paused`: from the drop the run is paused idle, its read saying so and its attach not up, until an attach that asks to
  *  wake it. `take(n)`: the answer to the nth message posted ({ status, body }; undefined: the connection drops), a 202
- *  bringing the session back. `refused(n, over)`: the `refused_messages` of its nth read, `over` once the session went. */
-async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", then, readAway, silent = [], ask = false, dropBeforeResume = false, paused = false, pings, flood, refused, take } = {}) {
+ *  bringing the session back (`tookAtFirst`: the first does, answered or not). `refused(n, over)`: the `refused_messages` of its nth read, `over` once the session went. */
+async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", then, readAway, silent = [], ask = false, dropBeforeResume = false, paused = false, pings, flood, refused, take, tookAtFirst = false } = {}) {
   const seen = { upgrades: [], requests: [], answers: [], whilePaused: [], posts: [], reads: 0, readsAway: 0 };
   let woken = false;
   const parked = () => paused && droppedAt !== undefined && !woken;
@@ -148,8 +148,8 @@ async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", t
       return void req.on("end", () => {
         seen.posts.push({ key: req.headers["idempotency-key"], ...JSON.parse(body) });
         const answer = take(seen.posts.length);
+        took = tookAtFirst || answer?.status === 202;
         if (!answer) return req.socket.destroy();
-        took = answer.status === 202;
         res.writeHead(answer.status, { "content-type": "application/json" }).end(JSON.stringify(answer.body ?? { run_id: "run-7", message_id: "m-1" }));
       });
     }
@@ -362,17 +362,28 @@ test("a message the run did not take goes back into its box with the run's words
   assert.equal(no.seen.posts.length, 1, "a picture is not sent");
   assert.deepEqual(no.answer("words0").error, { code: -32600, message: "Not sent: The run asks something else now." });
   assert.equal(no.answer("words1").error.code, -32600);
-  let post;
   const calls = [];
   const target = { base: "http://127.0.0.1:1/v2", token: TOKEN };
-  const request = async (_, asked) => (calls.push(asked), calls.length === 1 ? Promise.reject(new Error("lost")) : { bytes: Buffer.from("{}") });
-  post = messagePost({ cli: { clientOf: () => ({}), request }, target, io: {}, runId: "run-7" });
-  assert.match(await post("red", { at: ASKED_AT }), /^Not confirmed: /);
+  const request = async (_, asked) => (calls.push(asked), lost-- > 0 ? Promise.reject(new Error("lost")) : { bytes: Buffer.from("{}") });
+  const post = messagePost({ cli: { clientOf: () => ({}), request }, target, io: {}, runId: "run-7" });
+  let lost = 4;
+  assert.match(await post("red", { at: ASKED_AT }), /^Not confirmed: .* may have it/);
   assert.equal(await post("red", { at: ASKED_AT }), undefined);
   assert.equal(await post("red", { at: ASKED_AT }), undefined);
   const keys = calls.map((one) => one.headers["idempotency-key"]);
-  assert.equal(keys[0], keys[1]);
-  assert.notEqual(keys[1], keys[2], "a message the run took is done with");
+  assert.equal(keys.length, 6);
+  assert.equal(new Set(keys.slice(0, 5)).size, 1, "three tries, then typed again: one lost, one answered");
+  assert.notEqual(keys[4], keys[5], "a message the run took is done with");
+});
+
+test("a message whose reply is lost, the session back meanwhile: sent again under its key and said back before Codex reconnects, so it is not sent to the session too", { timeout: 60_000 }, async (t) => {
+  const { out, seen, got, events } = await attach(t, "waits-lost", { awayMs: 60_000, readAway: ASKS, take: (n) => (n === 1 ? undefined : TOOK), tookAtFirst: true }, { AT: SAY_ASKS, INPUTS: JSON.stringify([words("red it is")]) });
+  assert.equal(out.code, 0, out.err);
+  assert.equal(seen.posts.length, 2);
+  assert.equal(seen.posts[0].key, seen.posts[1].key);
+  assert.equal(got.find((message) => message.method === "item/completed")?.params.item.clientId, "mine-0");
+  assert.ok(events.findIndex((event) => event.got?.method === "item/completed") < events.findIndex((event) => event.closed), "said back on the connection it was typed on");
+  assert.equal(seen.requests.filter((method) => method === "turn/start").length, 0);
 });
 
 test("a run that waits for a yes: the TUI is told where, and a message typed is not sent; left while the run is finished, it is told as ended", { timeout: 60_000 }, async (t) => {
