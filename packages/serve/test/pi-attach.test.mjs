@@ -629,6 +629,23 @@ test("a spend-cap refusal as a stream error, where the JSON is the whole text, r
   assert.deepEqual(one.events().filter((event) => event.type === "message_end").map((event) => event.message.errorMessage), [CAP_PAUSED, CAP_STOPPED]);
 });
 
+test("a cap refusal an older run keeps as plain words reaches a client in the words of today, in the history and live; the code inside another error does not", async (t) => {
+  const failed = (id, errorMessage, more) => ({ id, kind: "pi.assistant", model: [{ role: "assistant", content: [], stopReason: "error", errorMessage, ...more }] });
+  const bare = "spend_cap_reached: the next model request was not sent. It could cost more than is left.";
+  const room = "spend_cap_reached (out of budget): Not sent: the next model request needs more than is left.";
+  const quoted = "400 The upstream said: spend_cap_reached: the next model request was not sent.";
+  const answer = { agentrunRequestOutcome: { kind: "answer" } };
+  const root = fakeRoot({ store: [failed(1, bare), failed(2, room), failed(3, quoted), failed(4, bare, answer)], first: { entries: [], before: 4, docs: {} } });
+  const hub = await piAttachHub(root, ctx);
+  t.after(() => hub.close());
+  const one = client();
+  hub.attach(one, door());
+  await until(() => one.frames.length === 1, "the history");
+  assert.deepEqual(one.frames[0].history.map((message) => message.errorMessage), [CAP_STOPPED, CAP_PAUSED, quoted, bare]);
+  await root.emit({ entries: [failed(5, bare), failed(6, room), failed(7, quoted), failed(8, bare, answer)], docs: {} });
+  assert.deepEqual(one.events().filter((event) => event.type === "message_end").map((event) => event.message.errorMessage), [CAP_STOPPED, CAP_PAUSED, quoted, bare]);
+});
+
 test("another proxy refusal code and a provider error mentioning a cap reach a client unchanged", async (t) => {
   const failed = (id, errorMessage) => ({ id, kind: "pi.assistant", model: [{ role: "assistant", content: [], stopReason: "error", errorMessage }] });
   const otherProxy = '400 {"error":{"type":"agentrun_proxy","code":"model_stalled","message":"The provider stopped answering."}}';
