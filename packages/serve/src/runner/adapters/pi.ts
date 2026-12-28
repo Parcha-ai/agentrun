@@ -522,9 +522,8 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   // session's, from its catalog), or a tier's (its route's). None: the host's bound alone holds each result.
   const tierWindows = new Map(tiers.each.map(([tier, route]) => [tierProvider(tier), route.contextWindow] as const));
   const windowOf = (ref: { readonly provider: string } | undefined): number | undefined => (ref === undefined || ref.provider === PROVIDER ? spec.contextWindow : tierWindows.get(ref.provider));
-  // Each conversation's turn budget (the kernel's): what its model's window has left for the results of the calls its
-  // last answer made, which those calls share. pi reports each answer's facts (afterResponse); with none yet, the
-  // session's system text, counted, is what the context holds.
+  // Pi reports each answer's usage and calls to the conversation's turn budget (afterResponse).
+  // With input usage, calls share a fixed part of a large window or the room left in a smaller window.
   const turns = new Map<string, TurnBudget>();
   const turnOf = (conversationId: unknown): TurnBudget => {
     const key = String(conversationId);
@@ -534,8 +533,8 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   };
   // A session opened again in a turn (a park, a lost claim) has a budget that has read no answer: before its first call
   // runs (beforeTool; piTool's execute for a call pi reruns without it) it takes the turn back from the conversation's
-  // own entries (turnRecordsOf), once per conversation, so the calls this process answers split what their answer left
-  // beside the results handed before it. A conversation whose answer this process read (afterResponse) has its turn
+  // own entries (turnRecordsOf), once per conversation, so the calls still waiting share the room left
+  // after earlier results. A conversation whose answer this process read (afterResponse) has its turn
   // already and reads nothing. A read that fails is not the turn: it rejects in plain words (the store's own error is its
   // cause, never the model's to read) and is not kept, so the next call reads again; the call that met it never runs.
   const restoring = new Map<string, Promise<void>>();
@@ -547,7 +546,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     if (known) return known;
     const restored = (async () => {
       const conversation = await run.harness.conversation(conversationId as never, context);
-      if (conversation) turnOf(key).restore(await turnRecordsOf((cursor) => conversation.entries({}, TURN_PAGE, cursor as Cursor | undefined, context)));
+      if (conversation) turnOf(key).restore(await turnRecordsOf((cursor) => conversation.entries({}, TURN_PAGE, cursor as Cursor | undefined, context), windowOf));
     })().catch((error: unknown) => {
       if (restoring.get(key) === restored) restoring.delete(key);
       throw new Error(TURN_UNREAD, { cause: error });
@@ -959,14 +958,20 @@ const TURN_UNREAD = "This call did not run: its turn could not be read back from
  *  earlier attempt may have taken effect before the crash, so it is never told it is free to call again. */
 const TURN_UNREAD_RESUMED = "This call stopped before running again: it was resuming after a restart, and its turn could not be read back from its conversation. An earlier attempt of it may already have taken effect; check what it did before calling it again.";
 
+// A cut can reserve more than the kept text uses. Save the charge so a reopened turn keeps the same shares.
+const TURN_CHARGE = "agentrunTurnCharge";
+
 /**
  * A conversation's turn as its entries keep it (newest first, a page at a time from `page`): its last answer's facts and
- * the length of each result handed since, in the order they were, as TurnBudget.restore takes them. pi writes an
+ * the charge of each result handed since, in the order they were, as TurnBudget.restore takes them. pi writes an
  * answer's entry before any of its calls runs and a result's entry as afterTool held it, so a stop anywhere in the turn
  * leaves both. No answer: nothing.
  */
-export async function turnRecordsOf(page: (cursor: unknown) => Promise<{ readonly items: readonly EntryRecord[]; readonly next?: unknown }>): Promise<TurnRecord[]> {
-  const settled: TurnRecord[] = [];
+export async function turnRecordsOf(
+  page: (cursor: unknown) => Promise<{ readonly items: readonly EntryRecord[]; readonly next?: unknown }>,
+  windowOf?: (ref: { readonly provider: string } | undefined) => number | undefined,
+): Promise<TurnRecord[]> {
+  const results: { callId: string; text: string; charge?: number }[] = [];
   let cursor: unknown;
   do {
     const { items, next } = await page(cursor);
@@ -974,11 +979,21 @@ export async function turnRecordsOf(page: (cursor: unknown) => Promise<{ readonl
       const [message] = entry.model ?? [];
       if (AssistantEntry.is(entry) && message) {
         const { inputTokens, outputTokens, calls } = turnFactsOf(message as never);
-        return [{ open: inputTokens === undefined ? null : { inputTokens, outputTokens: outputTokens ?? 0, ...(calls === undefined ? {} : { calls }) } }, ...settled.reverse()];
+        const contextWindow = windowOf?.("provider" in message ? message : undefined);
+        const records: TurnRecord[] = [{ open: inputTokens === undefined ? null : { inputTokens, outputTokens: outputTokens ?? 0, ...(calls === undefined ? {} : { calls }) } }];
+        for (const { callId, text, charge } of results.reverse()) {
+          // An older entry or a result written without the hook has only its text.
+          const chars = contextWindow !== undefined && contextWindow >= HALF_WINDOW_MIN_TOKENS
+            ? charge ?? await TurnBudget.resultCharge(text.slice(0, resultMaxChars({ contextWindow })))
+            : text.length;
+          records.push({ settled: { callId, chars } });
+        }
+        return records;
       }
       if (ToolResultEntry.is(entry) && message && "toolCallId" in message) {
         const text = (message.content as readonly { type: string; text?: string }[]).map((part) => (part.type === "text" ? (part.text ?? "") : "")).join("");
-        settled.push({ settled: { callId: message.toolCallId, chars: text.length } });
+        const charge = (message.details as { [TURN_CHARGE]?: unknown } | undefined)?.[TURN_CHARGE];
+        results.push({ callId: message.toolCallId, text, ...(typeof charge === "number" && Number.isSafeInteger(charge) && charge >= text.length ? { charge } : {}) });
       }
     }
     cursor = next;
@@ -987,29 +1002,41 @@ export async function turnRecordsOf(page: (cursor: unknown) => Promise<{ readonl
 }
 
 /**
- * `result` with its text held to the kernel's bound for a model of `contextWindow` (boundResult: the window's share, under
- * HOST_RESULT_MAX_CHARS; none known, that bound alone), as every bridged harness's tool bridge holds a result, and, for a
- * call the model made (`claim`), to the call's share of what its turn has left (the kernel's TurnBudget): within it,
- * undefined (the result stands as it is); past it, its text parts as one text cut at the bound with its note, or refused
- * in words for a window too small for any cut, its images kept after it. Never the oversized text.
+ * Hold the result's text to its own limit and, for model calls, the call's share of the turn.
+ * Return undefined when neither text nor details change. Join cut text parts and include the cut note or, where
+ * too little fits, a refusal. Keep the images after the text.
  */
-export async function boundPiResult<R extends { readonly output?: readonly { readonly type: string; readonly text?: string }[]; readonly isError?: boolean }>(result: R, contextWindow: number | undefined, claim?: { readonly turn: TurnBudget; readonly callId: string }): Promise<R | undefined> {
+export async function boundPiResult<R extends { readonly output?: readonly { readonly type: string; readonly text?: string }[]; readonly isError?: boolean; readonly details?: unknown }>(result: R, contextWindow: number | undefined, claim?: { readonly turn: TurnBudget; readonly callId: string }): Promise<R | undefined> {
   const parts = result.output;
   if (!parts) return undefined;
   const whole = parts.map((part) => (part.type === "text" ? (part.text ?? "") : "")).join("");
-  const { text, truncated } = boundTo(whole, await maxOf(contextWindow, claim), { error: Boolean(result.isError) });
-  claim?.turn.settle(claim.callId, text.length);
-  if (!truncated) return undefined;
-  return withoutEndsRead({ ...result, output: [{ type: "text", text }, ...parts.filter((part) => part.type !== "text")] }) as unknown as R;
+  const max = await maxOf(contextWindow, claim);
+  const { text, truncated, charge } = await boundText(whole, max, Boolean(result.isError), claim);
+  claim?.turn.settle(claim.callId, charge);
+  const changed = truncated ? withoutEndsRead({ ...result, output: [{ type: "text", text }, ...parts.filter((part) => part.type !== "text")] }) : undefined;
+  const details = (changed ?? result).details;
+  if (charge !== text.length && (details === undefined || (details && typeof details === "object" && !Array.isArray(details)))) {
+    return { ...(changed ?? result), details: { ...details, [TURN_CHARGE]: charge } } as R;
+  }
+  return changed as R | undefined;
 }
 
-/** The most characters a result reaches a model of `contextWindow` with: the window's share (resultMaxChars), and, for a
- *  call the model made (`claim`), its claim on its turn, the same figure each time it is asked in one turn. */
+async function boundText(text: string, max: number, error: boolean, claim?: { readonly turn: TurnBudget; readonly callId: string }) {
+  if (claim) return claim.turn.bound(claim.callId, text, max, error);
+  const result = boundTo(text, max, { error });
+  return { ...result, charge: result.text.length };
+}
+
+// Pi summarises earlier messages, so on large windows the latest results can share a fixed part of the window.
+const HALF_WINDOW_MIN_TOKENS = 100_000;
+
+/** On smaller windows both the result limit and the turn's room depend on what the conversation already holds. */
 async function maxOf(contextWindow: number | undefined, claim?: { readonly turn: TurnBudget; readonly callId: string }): Promise<number> {
   const max = resultMaxChars(contextWindow === undefined ? undefined : { contextWindow });
   if (!claim || contextWindow === undefined) return max;
   await claim.turn.ready();
-  return Math.min(max, claim.turn.claim(claim.callId, contextWindow));
+  const options = contextWindow >= HALF_WINDOW_MIN_TOKENS ? { windowShare: 0.5 } : undefined;
+  return Math.min(max, claim.turn.claim(claim.callId, contextWindow, options));
 }
 
 /** The line a tool's live output ends with where boundedProgress stopped passing it on. */
@@ -1067,7 +1094,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
       const ref = (await api.agent(toolContext)).model;
       const model = ref === undefined ? undefined : api.models.getModel(ref.provider, ref.modelId);
       const window = windowOf(ref);
-      // A call the model made claims its share of its turn (a nested call's result goes to the tool that made it).
+      // Only model calls share the turn. A nested result goes to the tool that called it.
       const claim = turnOf && !api.callId.includes("/") ? { turn: turnOf(api.conversationId), callId: api.callId } : undefined;
       // A first run read its turn in beforeTool (or was blocked there), so a read that fails here is a call pi runs again
       // after a crash, with no beforeTool: an earlier attempt of it may have acted, and its words say so (TURN_UNREAD_RESUMED).
@@ -1090,7 +1117,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
       }), letGo);
       // The answer's text within the bound for the calling agent's model (its window, when the host knows it), as the
       // tool bridge holds a bridged harness's; the host's record of the call (its tool_end) carries the same text.
-      const { text, truncated } = boundTo(answer.text, max, { error: Boolean(answer.isError) });
+      const { text, truncated } = await boundText(answer.text, max, Boolean(answer.isError), claim);
       // A call let go while the session stops its turn has no outcome: it gets no tool_end, so the stopped turn's end closes
       // it as interrupted, never as failed. One let go while the turn goes on (a script's deadline cut a nested call) ends
       // here, an error in the let-go words, so its record closes.
