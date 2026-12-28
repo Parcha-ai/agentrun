@@ -2302,7 +2302,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           return `${OVER_CAP_END}${centsMoney(spentUsd)}, past learning's safety bound of ${centsMoney(ceiling)}: its cap of ${centsMoney(runCapUsd)} and ${centsMoney(learningOverCapOf(runCapUsd))} past it.`;
         };
         /** A paid call's pending pause as it lands, at the model's next request: said again with the run's spend as it is
-         *  now (every session's booked spend; the turn's calls have all ended, so nothing else is held), so the budget card
+         *  now (every session's booked spend and, for allowances, any open reservations), so the budget card
          *  counts what parallel calls settled since the refusal. An allowance refusal waits for a raise before we
          *  reconsider it. If the call now fits, drop the pause and judge the next request as usual. */
         const landing = async (pending: Refusal): Promise<Refusal | undefined> => {
@@ -2317,6 +2317,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (beside === null) return pending;
           let spent = beside;
           const spentBy: Record<string, number> = Object.create(null);
+          let held = 0;
+          const reservations: { chargedBy?: string; figure: number }[] = [];
           for (const key of await capSessions.keys()) {
             const records = await capSessions.read(key);
             const spend = sessionSpendOf(records);
@@ -2324,6 +2326,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             spent += spend.spentUsd;
             if (allowance) {
               const chargers = chargersOf(records, spec.runCap.servedBy);
+              // Open hold-only steps reserve room without appearing in spend.figures.
+              for (const turn of spend.openHolds) {
+                const chargedBy = chargers.get(turn);
+                if (absorbedBy(chargedBy)) continue;
+                const figure = spend.held.get(turn);
+                if (figure === undefined) return pending;
+                held += figure;
+                reservations.push({ figure, ...(chargedBy !== undefined && { chargedBy }) });
+              }
               for (const { turn, usd } of spend.figures) {
                 const by = chargers.get(turn);
                 if (by === undefined || usd === null) continue;
@@ -2333,9 +2344,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             }
           }
           if (allowance && allowances) {
-            const room = allowanceRoomOf(allowances, cap, allowance.provider ?? undefined, spent, 0, spentBy, []);
+            const room = allowanceRoomOf(allowances, cap, allowance.provider ?? undefined, spent, held, spentBy, reservations);
             if (step.holdUsd <= roomLeftUsd(room) + FIT_TOLERANCE) return undefined;
-            const { text, figures } = allowanceRefusal(cap, spent, 0, room, step.holdUsd, step);
+            const { text, figures } = allowanceRefusal(cap, spent, held, room, step.holdUsd, step);
             return { ...pending, refuse: text, figures };
           }
           if (spent + step.holdUsd <= cap + FIT_TOLERANCE) return undefined;
