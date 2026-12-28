@@ -38,4 +38,4 @@ CREATE TABLE IF NOT EXISTS owned_pairing_codes (
   PRIMARY KEY (workspace, person)
 );
 
-UPDATE store_meta SET schema_version = 53 WHERE singleton = 1;
+UPDATE store_meta SET schema_version = 54 WHERE singleton = 1;
