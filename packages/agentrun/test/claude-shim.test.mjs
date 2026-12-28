@@ -709,6 +709,15 @@ test("the launch: a throwaway config with onboarding done and its folder trusted
   assert.equal(JSON.parse(readFileSync(join(env.CLAUDE_CONFIG_DIR, "settings.json"), "utf8")).disableDeepLinkRegistration, "disable");
   launch.cleanup();
   assert.ok(!existsSync(launch.dir));
+  // The run's effort, which the footer names: one the program knows alone, and never the person's own.
+  const effortOf = (effort) => {
+    const made = claudeLaunch(shim, { env: { ...given, CLAUDE_CODE_EFFORT_LEVEL: "max" }, effort });
+    made.cleanup();
+    return made.env.CLAUDE_CODE_EFFORT_LEVEL;
+  };
+  const known = ["low", "medium", "high", "xhigh", "max"];
+  assert.deepEqual(known.map(effortOf), known);
+  assert.deepEqual([undefined, null, "", "minimal", "Low", 2].map(effortOf), Array(6).fill(undefined));
 });
 
 // The pinned TUI, unmodified, through the shim: history drawn, a typed turn sent as a `user` event, the run's live messages
@@ -732,8 +741,14 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
     ["wait", "Bash\\(npm test\\)"],
     // The header drawn again, with the run's folder: a moment after the history, never missing.
     ["wait", " /workspace *\\n"],
+    ["wait", "low · /effort"],
     ["sleep", 1500],
     ["cap", "history"],
+    // An effort picked in the TUI changes nothing of the run's, and the shim says so.
+    ["type", "/effort high"],
+    ["sleep", 800],
+    ["key", "Enter"],
+    ["wait", "not changed: this run keeps the effort it was started with"],
     ["type", "hello from the tui"],
     ["key", "Enter"],
     ["wait", "All 12 tests pass[\\s\\S]*All 12 tests pass"],
@@ -793,7 +808,7 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   // And a TMPDIR, where nothing of the TUI's may land outside its launch folder.
   const home = scratch();
   const tmp = scratch();
-  const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ holdMs: 1_000 })], { encoding: "utf8", timeout: 110_000, env: { ...process.env, HOME: home, TMPDIR: tmp } });
+  const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ holdMs: 1_000, effort: "low" })], { encoding: "utf8", timeout: 110_000, env: { ...process.env, HOME: home, TMPDIR: tmp } });
   const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
   assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
   assert.match(out.caps.history, /❯ please run the tests/);

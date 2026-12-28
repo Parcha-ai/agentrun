@@ -142,10 +142,12 @@ const attach = async () => {
 };
 
 const log = [];
-const shim = await startClaudeShim({ runId: "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d", attach, log: (line) => log.push(line), ...JSON.parse(optionsJson ?? "{}") });
+// `effort`, the run's, is the launch's; the rest the shim's.
+const { effort, ...options } = JSON.parse(optionsJson ?? "{}");
+const shim = await startClaudeShim({ runId: "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d", attach, log: (line) => log.push(line), ...options });
 let closed;
 shim.closed.then((how) => (closed = how));
-const launch = claudeLaunch(shim);
+const launch = claudeLaunch(shim, { effort });
 // The TUI under tmux, its env in a script: tmux would hand it the server's env, not this one.
 const script = join(dir, "tui.sh");
 const quote = (text) => `'${String(text).replace(/'/g, "'\\''")}'`;

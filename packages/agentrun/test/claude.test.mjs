@@ -210,6 +210,25 @@ test("agentrun claude --agent: a regular run, its socket opened on the CLI's tok
   assert.equal(seen.creates.length, 1, "--run starts nothing");
 });
 
+test("the TUI is launched on the run's effort, for a new run and for --run, by one read of the run; the person's own never, and a read refused or unanswered still opens it", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env, saw } = setUp("claude-effort");
+  // `answers: [404]`: no session at the first dial, so the wait reads the run, and that read is the one used.
+  const start = async (options, ...flags) => {
+    const { seen, base } = await standIn(t, options);
+    const out = await cli({ ...env, CLAUDE_CODE_EFFORT_LEVEL: "max" }, ["claude", ...flags, "--base-url", base, "--claude", claude], { cwd: dir });
+    assert.equal(out.code, 0, out.err);
+    return [saw().env.CLAUDE_CODE_EFFORT_LEVEL, seen.reads.length];
+  };
+  const low = { status: "queued", effort: "low" };
+  for (const flags of [["--agent", "coder"], ["--run", "run-7"]]) {
+    assert.deepEqual(await start({ first: low }, ...flags), ["low", 1], flags[0]);
+    assert.deepEqual(await start({ first: low, answers: [404] }, ...flags), ["low", 1], `${flags[0]}, after a wait`);
+    assert.deepEqual(await start({}, ...flags), [undefined, 1], `${flags[0]}, a run with no effort`);
+    assert.deepEqual(await start({ first: low, runAnswers: [403] }, ...flags), [undefined, 1], `${flags[0]}, the read refused`);
+  }
+  assert.equal((await start({ first: low, stall: true }, "--run", "run-7"))[0], undefined, "a read never answered");
+});
+
 test("a plain start on AgentRun cloud is on the model a plain claude would start on: ANTHROPIC_MODEL, else the user settings' model, its [1m] mark off", { timeout: 60_000 }, async (t) => {
   const { ownModel } = await import("../lib/claude.mjs");
   const { ownAgentId, ownInstructions } = await import("../lib/pane.mjs");
