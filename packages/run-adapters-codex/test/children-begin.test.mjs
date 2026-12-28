@@ -64,6 +64,12 @@ const release = () => {
   for (const one of late.held.splice(0)) one();
 };
 const children = (w) => w.bodies.filter((one) => one.who !== ROOT);
+/** The sub-agent child_a as the session's events tell it: said once its thread and its file have been read, which can be after the
+ *  main thread's turn is over and after its own first request. */
+const childA = async (w) => {
+  await until(() => w.children().has('child_a'));
+  return w.children().get('child_a');
+};
 /** The mark that the call `name` gave the sub-agent `id` (child_a) work, in a log that is then cut by hand to before that work's
  *  turn. The adapter leaves it out, or names a later turn, when it read the call's own line or the new turn's start first; that
  *  is a matter of the moment. */
@@ -320,7 +326,7 @@ for (const swapped of [false, true]) for (const model of [CODE, CLASSIC]) for (c
   const a = await w.open_(stop.signal);
   await a.send('go');
   await mainRests();
-  const { id } = w.children().get('child_a');
+  const { id } = await childA(w);
   await bothInLog(w, 'spawn_agent', id, fork === 'all' ? 2 : 1);
   stop.abort();
   await a.turnEnd().catch(() => undefined);
@@ -425,7 +431,7 @@ for (const model of [CODE, CLASSIC]) test(`${model}: a sub-agent whose turn is i
   await a.send('go');
   await mainRests();
   await until(() => children(w).length === 1);
-  const { id } = w.children().get('child_a');
+  const { id } = await childA(w);
   await until(async () => (await w.store.read('s1')).some(({ data }) => data?.input?.streams?.[`rollout:${id}`]?.entries.some((one) => one.data.includes('"task_started"'))));
   stop.abort();
   await a.turnEnd().catch(() => undefined);
@@ -493,7 +499,7 @@ for (const model of [CODE, CLASSIC]) for (const swapped of [false, true]) test(`
   await mainRests();
   await until(() => children(w).length === 2);
   assert.equal(late.first, undefined);
-  const { id } = w.children().get('child_a');
+  const { id } = await childA(w);
   await bothInLog(w, 'followup_task', id, 2);
   await lose(a, first);
   // The log as a crash leaves it before the second turn's start is in it.
@@ -551,7 +557,7 @@ for (const model of [CODE, CLASSIC]) test(`${model}: work given again whose turn
   const a = await w.open_(first.signal);
   await a.send('go');
   await until(() => late.go && children(w).length === 2).catch((error) => assert.fail(`${error.message}; the call ${late.go ? 'came' : 'did not come'} after its turn, sub-agent requests: ${children(w).length}, heard: ${late.order.join(', ')}`));
-  const { id } = w.children().get('child_a');
+  const { id } = await childA(w);
   /** The turns begun in the log: the sub-agent's (`its`), or the main thread's. */
   const starts = async (its) => (await w.store.read('s1')).flatMap(({ data }) => Object.entries(data?.input?.streams ?? {})).filter(([name]) => name.startsWith('rollout:') && name.endsWith(id) === its).flatMap(([, { entries }]) => entries).filter((one) => one.data.includes('"task_started"')).length;
   await until(async () => (await starts(true)) === 2);
