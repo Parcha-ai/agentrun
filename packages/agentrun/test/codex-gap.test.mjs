@@ -539,7 +539,7 @@ test("a run that waits for a yes: the TUI is told where, and a message typed is 
   assert.deepEqual([waits.seen.posts, waits.answer("words0").error.message], [[], `Not sent: ${say}`]);
   const left = await attach(t, "waits-left", { drop: ENDED, awayMs: 60_000, readAway: DONE }, { QUIT: "1" });
   assert.equal(left.out.code, 0);
-  assert.match(left.out.err, /run run-7 ended \(completed\).*\n {2}To continue it: agentrun runs message run-7/);
+  assert.match(left.out.err, /run run-7 ended \(completed\).*\n {2}To go on with it: agentrun codex --run run-7/);
 });
 
 const AT_CAP = /agentrun codex: run run-7 is paused at its cap\. To go on: agentrun runs raise-cap run-7 --max-cost-usd 5 --base-url \S+, then attach again\n {2}To attach again: agentrun codex --run run-7/;

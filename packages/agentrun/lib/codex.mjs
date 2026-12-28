@@ -30,24 +30,11 @@ import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
 import { PinError, cacheOf, socketIn } from "./pin.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, dial, endOf, END_READ_MS, endRead, goOn, ID, notYet, paneUp, PAUSED_WORDS, pausedWait, probe, QUIET, recordPace, REFUSED, refusedMessages, RUN_PAUSED, sayCapKept, signalled, silentMsOf, startingSignals, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, dial, endOf, END_READ_MS, endRead, goOn, ID, joinRun, notYet, paneUp, PAUSED_WORDS, pausedWait, probe, QUIET, recordPace, REFUSED, refusedMessages, RUN_PAUSED, signalled, silentMsOf, startingSignals, startPaneRun, targetFlags, terminalSafe, waitingOn, WATCH_MS } from "./pane.mjs";
 export { QUIET, signalled, startingSignals };
 
-/** `text` with no terminal control in it: escape sequences (CSI, OSC, DCS and the rest) and every C0 and C1 control but a
- *  line break and a tab, so a run's answer printed to a terminal can't move its cursor, retitle it, or write its clipboard;
- *  nor the invisible marks that reorder or hide what a line says (bidi marks, embeddings, overrides and isolates, zero-width
- *  spaces, the byte-order mark). The joiners stay: they are part of the text (Persian, joined emoji). */
-const terminalSafe = (text) =>
-  text
-    .replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\|$)/g, "")
-    .replace(/\x1b[PX^_][\s\S]*?(?:\x1b\\|$)/g, "")
-    .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, "")
-    .replace(/\x1b[\s\S]?/g, "")
-    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "");
-
 /** Run `runId`, started with a task, ended (`status`) before its session came up (a fast first turn): its answer on
- *  stdout, its status and console link, and how to go on with it: a message opens it again (an ended run has no session
- *  for `--run` to attach to). 0: the command did what it was asked, whatever the run's own end. */
+ *  stdout, its status and console link, and how to go on with it. 0: the command did what it was asked, whatever the run's own end. */
 export async function endedFirst({ cli, target, io, runId, status, flags, say = "agentrun codex" }) {
   const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`);
   const run = read.answer ?? {};
@@ -56,7 +43,7 @@ export async function endedFirst({ cli, target, io, runId, status, flags, say = 
   if (shown) io.stdout.write(shown.endsWith("\n") ? shown : `${shown}\n`);
   const why = typeof run.error?.message === "string" && run.error.message ? `: ${printable(run.error.message)}` : "";
   const link = typeof run.console_url === "string" ? ` ${printable(run.console_url)}` : "";
-  io.stderr.write(`${say}: run ${runId} ${printable(run.status ?? status)} before the TUI attached${why}.${link}\n  To continue it: agentrun runs message ${runId} --content TEXT${flags}, or the console\n`);
+  io.stderr.write(`${say}: run ${runId} ${printable(run.status ?? status)} before the TUI attached${why}.${link}${goOn(status, `${say} --run ${runId}${flags}`)}\n`);
   return 0;
 }
 
@@ -521,21 +508,22 @@ export const CODEX = {
   route: "POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/codex",
   help: [
     ["--agent AGENT_ID", "the agent to start a run of, on Codex's harness (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex; on AgentRun cloud, AGENTRUN_CODEX_AGENT, else the codex agent made for you in the workspace (one each member, keyed by your key), on the model your Codex config names when the server offers it, made when there is none; teammates in the workspace can run it like any agent)"],
-    ["--run RUN_ID", "attach to a run on Codex's harness that is still going, at its conversation"],
-    ["--task TEXT", "the run's first message, its first turn (default: none: the run waits for the TUI's first message)"],
+    ["--run RUN_ID", "attach to a run on Codex's harness at its conversation; one that ended goes on with your next message, asked for here"],
+    ["--continue", "attach to the run last open in this folder, as --run does"],
+    ["--task TEXT", "the run's first message, its first turn (default: none: the run waits for the TUI's first message); with --run or --continue, its next one"],
     ["--max-cost-usd USD", "the run's cap"],
     ["--effort LEVEL", "low, medium or high (default: model_reasoning_effort in your Codex config, else the agent's)"],
     ["--codex PATH", `the Codex CLI to run (default: CODEX_BIN, else codex on PATH when it is the session's version, ${CODEX_VERSION}, else that version's npm package, fetched once into ~/.cache/agentrun/codex/ and checked against its pinned integrity)`],
     ["-- ARGS", "passed to codex after --remote (default -C /workspace unless given). None: the run's conversation (`resume --last`)"],
   ],
-  options: { agent: { type: "string" }, run: { type: "string" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" }, codex: { type: "string" } },
+  options: { agent: { type: "string" }, run: { type: "string" }, continue: { type: "boolean" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" }, codex: { type: "string" } },
   restArgs: true,
   async run({ values, args, env, io, cli }) {
     if (values.agent !== undefined && values.run !== undefined) throw cli.fail(REFUSED, "agentrun codex takes --agent AGENT_ID (a new run) or --run RUN_ID (one already started), not both.");
     for (const [flag, value, form] of [["--agent", values.agent, AGENT_ID], ["--run", values.run, ID]]) if (value !== undefined && !form.test(value)) throw cli.fail(REFUSED, `${flag} ${value}: not an id.`);
     const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
     if (cap !== undefined && !(Number.isFinite(cap) && cap > 0)) throw cli.fail(REFUSED, `--max-cost-usd ${values["max-cost-usd"]}: dollars above 0.`);
-    const effort = values.run === undefined ? values.effort ?? ownEffort(ownConfig(env)) : undefined;
+    const effort = values.run === undefined && !values.continue ? values.effort ?? ownEffort(ownConfig(env)) : undefined;
     if (effort !== undefined && !["low", "medium", "high"].includes(effort)) throw cli.fail(REFUSED, `--effort ${effort}: low, medium or high.`);
     const target = cli.targetOf(values, env);
     // The TUI's Codex, before anything is asked of the server: one that cannot run starts no run.
@@ -546,16 +534,13 @@ export const CODEX = {
       if (error instanceof PinError) throw cli.fail(1, `agentrun codex: ${error.message}`);
       throw error;
     }
+    const { capLine, sent } = await joinRun({ cli, target, io, env, name: "codex", values, cap });
     let runId = values.run;
-    // --task is a new run's first message: a run already started is sent none.
-    if (values.run !== undefined && values.task !== undefined) io.stderr.write("agentrun codex: --task is not sent with --run: send it with agentrun runs message RUN_ID --content TEXT\n");
     // The agent the start resolved, and the cancel/signal handle for a run this command made (undefined for --run or existing).
     let agent;
     let ownRun;
     let starting;
     if (runId === undefined) ({ runId, agent, ownRun, starting } = await startPaneRun({ cli, target, io, values, env, name: "codex", harness: "codex", label: "Codex", variable: "AGENTRUN_CODEX_AGENT", model: ownModel(ownConfig(env)), extra: effort ? { effort } : {} }));
-    // A run this command did not start keeps the cap it has: a --max-cost-usd given is said not applied.
-    const capLine = values.run !== undefined ? await sayCapKept({ cli, target, io, say: "agentrun codex", runId, cap }) : undefined;
     const base = new URL(target.base);
     const path = attachPath(target, runId, "codex");
 
@@ -565,7 +550,7 @@ export const CODEX = {
     // status) and its link, and how to go on with it. Any other end before the session is the command's failure.
     let over;
     const pace = recordPace();
-    await paneUp({ cli, target, io, runId, path, pace, name: "codex", label: "Codex session", flags: targetFlags(values), ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
+    await paneUp({ cli, target, io, env, joined: values.run !== undefined, sent, runId, path, pace, name: "codex", label: "Codex session", flags: targetFlags(values), ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined ? { ended: (status) => void (over = status) } : {}) });
     if (over !== undefined) return await endedFirst({ cli, target, io, runId, status: over, flags: targetFlags(values) });
 
     // Not under a temp folder: Codex refuses to set its helper commands up in a CODEX_HOME there, and says so on screen.
@@ -751,7 +736,7 @@ export const CODEX = {
         io.stderr.write(`agentrun codex: run ${runId} ${waits}\n  To attach again: ${againCommand("agentrun codex", values, runId, agent)}\n`);
         return 1;
       }
-      io.stderr.write(`agentrun codex: run ${runId} ended${status ? ` (${status})` : ""}: its Codex session with it${goOn(status, runId, targetFlags(values))}\n`);
+      io.stderr.write(`agentrun codex: run ${runId} ended${status ? ` (${status})` : ""}: its Codex session with it${goOn(status, againCommand("agentrun codex", values, runId, agent))}\n`);
       return 0;
     }
     // A plain exit: the summary Codex printed under the cursor names this machine's socket and a command that dies with
@@ -761,7 +746,7 @@ export const CODEX = {
     // Said before Codex drew its screen, which hid it: said again, now the TUI is gone.
     if (capLine) io.stderr.write(`${capLine}\n`);
     const back = againCommand("agentrun codex", values, runId, agent);
-    io.stderr.write(`agentrun codex: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId}${targetFlags(values)} --content TEXT, or the console\n  ${backgroundLine(runId, values)}\n`);
+    io.stderr.write(`agentrun codex: run ${runId} holds a short while for a client, then ends; its conversation is kept. To go on with it, now or later: ${back}\n  ${backgroundLine(runId, values)}\n`);
     return code === 0 ? 0 : 1;
   },
 };
