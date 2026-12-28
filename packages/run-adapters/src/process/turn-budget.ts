@@ -278,7 +278,7 @@ export class TurnBudget {
 
   /** Count only the text within the result limit. The host tool and the final result hook see the same text, so keep
    *  its charge on the claim until settlement. A cut uses the measured density and keeps the original length in its note. */
-  async bound(callId: string, text: string, max: number, error: boolean, firstLine?: number): Promise<{ text: string; truncated?: true; charge: number }> {
+  async bound(callId: string, text: string, max: number, error: boolean, firstLine?: number): Promise<ReturnType<typeof boundTo> & { charge: number }> {
     const fixed = this.#claims.get(callId)?.fixed;
     if (!fixed) {
       const result = boundTo(text, max, { error, firstLine });

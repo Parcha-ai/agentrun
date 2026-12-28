@@ -114,7 +114,7 @@ export const toolKey = (callId: string) => `tool:${callId}`;
 /** The key of the record of a call's cut (`ResultBound`): written when the bridge hands a call's result cut or refused. */
 export const boundKey = (callId: string) => `bound:${callId}`;
 
-/** How a call's result was cut, as recorded (`boundKey`): the characters of it kept (0 for a refusal), its whole length,
+/** How a call's result was cut, as recorded (`boundKey`): the characters of it kept (0 when only the notice was given), its whole length,
  *  and the bound it was held to, from which the same cut is made again. */
 export interface ResultBound {
   kept: number;
@@ -444,15 +444,15 @@ export function boundResult(text: string, budget?: ResultBudget): { text: string
 /** What a failed call's error too large for a window too small to cut it in reads as: its first line (what went wrong),
  *  as much of it as fits beside the note in RESULT_ALWAYS_WHOLE_CHARS, then that the rest is not shown. Within that
  *  length, so bounding it again (pi bounds a result twice) leaves it as it is. */
-function errorRefusedNote(text: string, max: number): string {
+function errorRefusedNote(text: string, max: number): { text: string; kept: number } {
   const rest = `\n[the rest of this error (${text.length} characters in all) is not shown: this model's context window leaves room for at most ${max} characters of a tool result.]`;
   const line = text.split('\n', 1)[0] ?? '';
   const room = RESULT_ALWAYS_WHOLE_CHARS - rest.length;
-  if (line.length <= room) return `${line}${rest}`;
+  if (line.length <= room) return { text: `${line}${rest}`, kept: line.length };
   // Cut before a character written as a surrogate pair rather than between its halves, and mark the cut.
   let kept = room - 1;
   if ((line.charCodeAt(kept - 1) & 0xfc00) === 0xd800 && (line.charCodeAt(kept) & 0xfc00) === 0xdc00) kept -= 1;
-  return `${line.slice(0, kept)}…${rest}`;
+  return { text: `${line.slice(0, kept)}…${rest}`, kept };
 }
 
 /** What a script's JSON read too large for its bound reads as: none of it, since part of a JSON document does not parse,
@@ -497,7 +497,10 @@ export function boundTo(text: string, max: number, how: { script?: boolean; erro
   }
   // The note's own length counted at the bound: what is kept is never longer than that, so neither is its note.
   let kept = max - cutNote(max, text.length, windowed).length;
-  if (kept < RESULT_LEAST_KEPT_CHARS) return { text: how.error ? errorRefusedNote(text, max) : refusedNote(text.length, max), truncated: true, bound: { kept: 0, whole: text.length, max } };
+  if (kept < RESULT_LEAST_KEPT_CHARS) {
+    const result = how.error ? errorRefusedNote(text, max) : { text: refusedNote(text.length, max), kept: 0 };
+    return { text: result.text, truncated: true, bound: { kept: result.kept, whole: text.length, max } };
+  }
   if ((text.charCodeAt(kept - 1) & 0xfc00) === 0xd800 && (text.charCodeAt(kept) & 0xfc00) === 0xdc00) kept -= 1;
   return { text: `${text.slice(0, kept)}${cutNote(kept, text.length, windowed)}`, truncated: true, bound: { kept, whole: text.length, max } };
 }
