@@ -134,10 +134,10 @@ async function opened(t, computer = { kind: "sandbox", provider: "docker" }, ext
     stores.push(store);
     const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
     const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: (claim, store, deps) => {
-      const { onLost } = deps;
-      return claimComputer(claim, store, { ...deps, onLost: (words) => {
-        docker.forwarded = typeof onLost === "function";
-        onLost?.(words);
+      const { onSandboxLost } = deps;
+      return claimComputer(claim, store, { ...deps, onSandboxLost: () => {
+        docker.forwarded = typeof onSandboxLost === "function";
+        onSandboxLost?.();
       } });
     }, computerDeps };
     const onEvent = (event) => event.type === "released" && ends.push(event.end);

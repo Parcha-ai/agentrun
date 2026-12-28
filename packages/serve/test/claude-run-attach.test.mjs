@@ -776,7 +776,7 @@ async function idleClaude(t, launch = {}, more = {}) {
       assert.ok(calls["process.list"]().processes.some((one) => one.running && one.argv[4] === "1"));
       calls["process.list"] = () => { throw new Error("sandbox lost"); };
       await box.release();
-      await deps.onLost?.("The sandbox was lost.");
+      await deps.onSandboxLost?.();
     };
     return box;
   } });
