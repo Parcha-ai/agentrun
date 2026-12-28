@@ -6,7 +6,6 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { FLOOR_HINT_GAP_MS, startRunnerProcess, watchFloor } from "../dist/runner/main.js";
 import { openSqliteStore } from "../dist/store/index.js";
@@ -41,18 +40,18 @@ test("a SQLite store hints at a write to its file by another connection, and its
     hints += 1;
     hinted("hinted");
   });
-  const db = new DatabaseSync(join(dir, STORE_FILE), { timeout: 10_000 });
+  const db = await raw(join(dir, STORE_FILE), { timeout: 10_000 });
   try {
-    db.exec("CREATE TABLE hint_probe (n INTEGER)");
-    db.prepare("INSERT INTO hint_probe (n) VALUES (1)").run();
+    await db.exec("CREATE TABLE hint_probe (n INTEGER)");
+    await db.run("INSERT INTO hint_probe (n) VALUES (1)");
     assert.equal(await within(first, 5_000), "hinted", "the write was said");
     unwatch();
     const seen = hints;
-    db.prepare("INSERT INTO hint_probe (n) VALUES (2)").run();
+    await db.run("INSERT INTO hint_probe (n) VALUES (2)");
     await new Promise((resolve) => setTimeout(resolve, 300));
     assert.equal(hints, seen, "none once unsubscribed");
   } finally {
-    db.close();
+    await db.close();
   }
 });
 

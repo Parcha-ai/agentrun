@@ -1,5 +1,5 @@
-// An ended run's answers kept in memory: GET /runs/{id}, its timeline's final pages and its usage, so a client that polls a
-// run long over never has its journal read, its rows rendered or its view built again.
+// An ended run's answers kept in memory: GET /runs/{id}, its timeline's final pages, its usage and its trace, so a client
+// that polls a run long over never has its journal read, its rows rendered or its view built again.
 //
 // No one number of the store says that such an answer still stands. It is built from the run's journal and row, and also
 // from what moves after the run's end with no write to the run: the server's secrets, its agent's archive, learning and
@@ -16,6 +16,11 @@
 // One build may make more answers than the one asked for (Built.ahead: the timeline pages after it). They stand on the same
 // reads, so each is kept with them and checked by itself at its own request, as if that request had built it.
 //
+// The server's secrets are compared last, and one kind of change to them leaves an answer standing (sameCut): a short-lived
+// token (token-made.ts) made since the answer's reads were last done can't be in anything it was built from, and one gone
+// since changes nothing of an answer that nothing was cut of. A server with many runs makes and drops one every minute or
+// two, and an ended run's whole journal was read again for each. Any other change of them builds again.
+//
 // It fails closed. A store method that is not in ASKED_AGAIN (a write, a read nobody listed) makes the answer one that is
 // never kept, and so does a read that answered two things during one build. Only digests are kept of what was read.
 import { createHash } from "node:crypto";
@@ -25,6 +30,8 @@ import { purgingKey } from "./agent-delete.js";
 import { logLine } from "./log-line.js";
 import { cutBudget, servedSince } from "./store-reads/journal.js";
 import type { Store } from "./store/store.js";
+import { redactionWindow } from "./key-refusal.js";
+import { type HeldApart, heldApart, type MadeAt } from "./token-made.js";
 
 /** The bound of all kept answers: half the cut memo's (AGENTRUN_CUT_CACHE_MB), 64 MiB by default. One run's answers take
  *  at most a quarter of it, so a run read at every cursor drops its own answers and never every other run's. */
@@ -41,6 +48,8 @@ const AT_ONCE = 4;
 /** What a kept answer costs beyond its bytes, and each read beside it, as counted. */
 const ANSWER_COST = 512;
 const READ_COST = 256;
+/** And the digest of each short-lived secret it was built under. */
+const TOKEN_COST = 128;
 
 /** The store's reads a kept answer may be built from, each asked again as it was asked. Reads alone: a method here is
  *  called again at each request. */
@@ -57,6 +66,10 @@ const ASKED_AGAIN: ReadonlySet<string> = new Set([
  *  forgotten since the build began (`purged`); an answer that still moves with the clock (`not_final`); or one kept whose
  *  reads answer otherwise now (`changed`). */
 type Unkept = "reads" | "read_bytes" | "unlisted" | "moved" | "unnoted" | "too_large" | "purged" | "not_final" | "changed";
+
+/** The server's secrets an answer was built under: their digest, how long the longest makes a preview's read
+ *  (key-refusal.ts redactionWindow), and the lasting and the short-lived ones apart. */
+type Held = HeldApart & { readonly digest: string; readonly window: number };
 
 type Ask = { readonly again: () => unknown; readonly was: string };
 
@@ -103,6 +116,11 @@ class Recorder {
   async asks(): Promise<readonly Ask[] | undefined> {
     while (this.#pending.size) await Promise.all(this.#pending);
     return this.#spoiled ? undefined : [...this.#asks.values()];
+  }
+
+  /** What the build's reads answered, as one digest: two builds with the same one were made from the same. */
+  reads(): string {
+    return digestOf(serialize([...this.#asks].map(([key, { was }]) => [key, was]).sort(([a], [b]) => (a! < b! ? -1 : 1))));
   }
 
   /** `other`'s reads are this build's too: it took what they made. */
@@ -206,14 +224,17 @@ export async function tookBuild(taker: Store, builder: Store): Promise<void> {
   else recorder.spoil("unnoted");
 }
 
-/** What an ended run's answer is built with: the store, and each value taken from outside it. */
-export type Sources = { readonly store: Store; readonly serverSecrets: () => string[] };
+/** What an ended run's answer is built with: the store, and each value taken from outside it. `madeAt`: when a short-lived
+ *  one of the secrets was made (token-made.ts); without it every change of them builds again. */
+export type Sources = { readonly store: Store; readonly serverSecrets: () => string[]; readonly madeAt?: MadeAt };
 
 /** What one build made: the answer asked for, whether it is `final` (nothing of it moves with the clock), and `ahead`, the
  *  further answers of the same run made from the very same reads, each under the key its own request asks by. */
 export type Built = { readonly body: unknown; readonly final: boolean; readonly ahead?: readonly { readonly key: string; readonly body: unknown }[] };
 
-type Kept = { readonly body: Buffer; readonly asks: readonly Ask[]; readonly secrets: string; readonly cost: number };
+/** `reads`: what its reads answered (Recorder.reads), and `readAt`: when a build that heard just that was first done.
+ *  `cut`: something in it may have been cut of a secret. */
+type Kept = { readonly body: Buffer; readonly asks: readonly Ask[]; readonly held: Held; readonly reads: string; readonly readAt: number; readonly cut: boolean; readonly cost: number };
 
 /** The kept answers of one server, over its store and its secrets. */
 export class KeptAnswers<S extends Sources> {
@@ -241,7 +262,7 @@ export class KeptAnswers<S extends Sources> {
       this.#say(runId, key, "changed", { reads: kept.asks.length, bytes: undefined }, kept.body.length);
     }
     const since = servedSince(store);
-    const secrets = this.#secrets();
+    const held = this.#held();
     const agentId = (await store.runs.get(runId))?.agentId;
     const recorder = new Recorder(runId, agentId, store);
     const recorded = recorder.store(store);
@@ -250,10 +271,19 @@ export class KeptAnswers<S extends Sources> {
     // it. And the agent's purge, from its start on.
     await recorded.runs.timelineActivity(runId);
     if (agentId !== undefined) await recorded.settings.get(purgingKey(agentId));
-    const { body, final, ahead = [] } = await build(this.record({ ...this.sources, store: recorded, serverSecrets: recorder.outside("serverSecrets", this.sources.serverSecrets) }, recorder));
+    const { body, final, ahead = [] } = await build(this.record({ ...this.sources, store: recorded }, recorder));
+    // Built while the secrets moved: which of them cut what is not known.
+    if (this.#held().digest !== held.digest) recorder.spoil("moved");
     const bytes = Buffer.from(JSON.stringify(body));
     const asks = final ? await recorder.asks() : undefined;
-    const answer = (of: string, made: Buffer): Kept => ({ body: made, asks: asks!, secrets, cost: ANSWER_COST + 2 * of.length + made.length + READ_COST * asks!.length });
+    // Built again from what the one before heard, it was read when that one was: tokens made one after another would else
+    // each find every answer just read.
+    const reads = asks ? recorder.reads() : "";
+    const readAt = kept?.reads === reads ? kept.readAt : Date.now();
+    const answer = (of: string, made: Buffer): Kept => ({
+      body: made, asks: asks!, held, reads, readAt, cut: made.includes("[redacted]"),
+      cost: ANSWER_COST + 2 * of.length + made.length + READ_COST * asks!.length + TOKEN_COST * held.tokens.size,
+    });
     // A run forgotten since the build began (a purge) is never put back.
     const forgotten = () => servedSince(store) !== since;
     const why = !final ? "not_final" : !asks ? recorder.spoiled! : forgotten() ? "purged" : this.#keep(runId, key, answer(key, bytes)) ? undefined : "too_large";
@@ -288,8 +318,20 @@ export class KeptAnswers<S extends Sources> {
     return !this.#said.has(what) && Boolean(this.#said.add(what));
   }
 
-  #secrets(): string {
-    return digestOf(serialize(this.sources.serverSecrets()));
+  #held(): Held {
+    const values = this.sources.serverSecrets();
+    return { digest: digestOf(serialize(values)), window: redactionWindow(values), ...heldApart(values, this.sources.madeAt) };
+  }
+
+  /** Whether `kept` is what a build under the secrets held now would cut it to (the header). Where the longest secret is
+   *  of another length, a long text's preview may read further than it did. */
+  #sameCut(kept: Kept): boolean {
+    const now = this.#held();
+    const was = kept.held;
+    if (now.digest === was.digest) return true;
+    if (now.lasting !== was.lasting || now.window !== was.window) return false;
+    for (const [token, madeAt] of now.tokens) if (!was.tokens.has(token) && madeAt <= kept.readAt) return false;
+    return !kept.cut || [...was.tokens.keys()].every((token) => now.tokens.has(token));
   }
 
   /** Whether `kept` is what a build would make now. The secrets last, with nothing awaited between them and the answer. */
@@ -299,7 +341,7 @@ export class KeptAnswers<S extends Sources> {
     }
     const run = this.#runs.get(runId);
     // Dropped while it was checked (a purge), or replaced by a later build.
-    if (run?.answers.get(key) !== kept || this.#secrets() !== kept.secrets) return false;
+    if (run?.answers.get(key) !== kept || !this.#sameCut(kept)) return false;
     run.answers.delete(key);
     run.answers.set(key, kept);
     this.#runs.delete(runId);

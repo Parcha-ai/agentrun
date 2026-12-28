@@ -2827,7 +2827,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // read-only Workspace of it, as its files route reads it; a run with no folder has none there.
   const runWorkspaceOf = (runId: string) => serverRunWorkspace(store, runId, { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl?.makeDisk ? { makeDisk: options.archilControl.makeDisk } : {}) });
   const artifactFile = async (runId: string, path: string) => (await runWorkspaceOf(runId))?.stat(path);
-  const readSources: ReadSources = { store, serverSecrets, signIns, keyEnv, statuses, recordings, artifactFile };
+  const readSources: ReadSources = { store, serverSecrets, madeAt, signIns, keyEnv, statuses, recordings, artifactFile };
   const { learningValues, learningShown, getLearningLoop, readRunLearning, readRunDiff } = learningViews({
     store, data, sealKey, readSources, needAgent,
   });
@@ -4237,7 +4237,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     },
     scopedRollouts: (url) => listRollouts(store, url, scopeOf()),
     rolloutsOf: (id, url) => runRollouts(servedTimelineDeps, store, id, url, ctx),
-    traceOf: (id) => servedRunTrace(servedTimelineDeps, store, id, ctx),
+    traceOf: (id, from = readSources, unread) => servedRunTrace(timelineDepsFor(from), from.store, id, ctx, unread),
     log,
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
     wakes: runWakes(env),
@@ -5091,7 +5091,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "listRunRollouts":
         return await listRunRollouts(res, id, url);
       case "getRunTrace":
-        return await getRunTrace(res, id);
+        return await getRunTrace(res, id, ended);
       case "pauseRun":
       case "resumeRun":
         return await runCommands.pauseOrResume(req, res, id, found.name);

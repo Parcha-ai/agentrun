@@ -649,7 +649,7 @@ describe("the outbound webhook: the outbox, its tries and its durability", { con
     await setup.save({ url: hook.url });
     await setup.close();
     await on.setAt(new Date(Date.now() - 2 * day).toISOString());
-    leftAs(dir, { told: { inside: { ended: inside }, past: { ended: past } } });
+    await leftAs(dir, { told: { inside: { ended: inside }, past: { ended: past } } });
     const webhooks = await on.open();
     // A new notice prunes the ledger, as the catch-up would read it.
     await webhooks.emit("run.ended", { run_id: "now", agent_id: "a", agent_name: "a", status: "completed", title: "t" }, new Date().toISOString());
@@ -682,7 +682,7 @@ describe("the outbound webhook: the outbox, its tries and its durability", { con
     await settled(dir);
     await first.close();
     // Its message leaves the store as later attempts push it out of the log (ATTEMPTS_KEPT): the ledger alone keeps it.
-    leftAs(dir, { cleared: true });
+    await leftAs(dir, { cleared: true });
     const next = await on.open();
     await next.emit("run.ended", run("pruning"), new Date().toISOString());
     await next.catchUp(...stored([{ id: "sent", endedAt: sent }, { id: "lost", endedAt: lost }]));
@@ -703,7 +703,7 @@ describe("the outbound webhook: the outbox, its tries and its durability", { con
     await setup.save({ url: hook.url });
     await setup.close();
     // Queued two days ago, delivered, and pushed out of the log since: the ledger alone has the wait.
-    leftAs(dir, { told: { waiting: { waits: ["row_9"] } }, cleared: true });
+    await leftAs(dir, { told: { waiting: { waits: ["row_9"] } }, cleared: true });
     const webhooks = await on.open();
     const waiting = { run_id: "waiting", agent_id: "a", agent_name: "a", status: "input_required", title: "t", pending: { kind: "question" } };
     // Each notice told as the server's follower tells it: again while the store has not taken it (a loaded machine's
@@ -767,7 +767,7 @@ describe("the outbound webhook: the outbox, its tries and its durability", { con
     await on.setAt(new Date(Date.now() - 3 * day).toISOString());
     const old = new Date(Date.now() - 2 * day).toISOString();
     const recent = new Date(Date.now() - 60_000).toISOString();
-    leftAs(dir, { told: { deleted: { waits: ["row_1"] }, ended: { waits: ["row_2"] }, kept: { waits: ["row_3"], ended: recent }, open: { waits: ["row_4"] } } });
+    await leftAs(dir, { told: { deleted: { waits: ["row_1"] }, ended: { waits: ["row_2"] }, kept: { waits: ["row_3"], ended: recent }, open: { waits: ["row_4"] } } });
     const webhooks = await on.open();
     // The store's rows: "deleted" is gone, "ended" and "kept" have ended, "open" still waits (two days on).
     await webhooks.catchUp(...stored([{ id: "ended", state: "completed", endedAt: old }, { id: "kept", state: "completed", endedAt: recent }, { id: "open", state: "running" }]));

@@ -6,6 +6,7 @@
 //   (workspace/archil-disk.ts s3Session, renewS3Session);
 // - a write over 16 MiB is a multipart upload, its parts sent one at a time (PART_CONCURRENCY), never one PUT; a part
 //   reset is sent again under its own number, and a part reset on every try aborts its upload;
+// - a sync of a run's folder says on its own step line how many tries of its puts broke off, and their network codes;
 // - a session let go is closed, writes reset together share one new session, and every call keeps its disk and key.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -17,6 +18,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { archilDisk, archilWorkspace } from "../dist/workspace/index.js";
+import { syncOf } from "../dist/workspace/synced-folder.js";
+import { stepMarks } from "../dist/step-marks.js";
+import { stepMarksOf } from "../scripts/run-steps.mjs";
 
 // The gateway's certificate is a throwaway self-signed one, made for this process alone, which trusts it as no
 // production server is told to.
@@ -214,4 +218,22 @@ test("a multipart write whose part is reset on every try fails and aborts its up
   assert.deepEqual(gw.aborts, [{ key: at, uploadId: "up-1" }], "the upload it began is aborted");
   assert.equal(gw.completes.length, 0, "never completed");
   assert.equal(gw.objects.has(at), false);
+});
+
+test("a sync whose puts were reset and landed on a later try says how many tries broke off and why, its own alone; one with none says nothing of it", async (t) => {
+  const gw = await gateway(t, (call, n) => call.method === "PUT" && ((call.key.endsWith("one-secret.txt") && n <= 2) || (call.key.endsWith("two.txt") && n <= 1)));
+  if (gw === undefined) return t.skip("no openssl");
+  const store = archilWorkspace(gw.disk, "runs/r1/work").syncStore();
+  const lines = [];
+  /** A run's sync that puts `paths`, all at once. */
+  const syncing = (run, paths) => syncOf({ folder: { async sync() {
+    const put = await Promise.all(paths.map((path) => store.put(path, Buffer.from(path))));
+    return put.find((one) => !one.ok) ?? { ok: true, value: { put: put.length, mkdir: 0, removed: 0, meta: false } };
+  } } }, stepMarks(run, (line) => void lines.push(line)))();
+  const got = await Promise.all([syncing("run_a", ["one-secret.txt", "two.txt", "three.txt"]), syncing("run_b", ["four.txt"])]);
+  assert.deepEqual(got.map((one) => one.ok), [true, true]);
+  const said = Object.fromEntries(stepMarksOf(lines.join("\n")).map((mark) => [mark.run, mark.fields]));
+  assert.deepEqual([said.run_a.broke, said.run_a.broke_why], ["3", "ERR_HTTP2_STREAM_ERROR"], JSON.stringify(said));
+  assert.ok(!("broke" in said.run_b) && !("broke_why" in said.run_b), JSON.stringify(said.run_b));
+  for (const line of lines) assert.ok(!/secret|runs\/|dsk-|loopback/.test(line), `a sync line carries a path, a disk or a key: ${line}`);
 });

@@ -399,8 +399,9 @@ export function traceSpans(given: readonly TimelineEvent[], entries: readonly En
 
 /** Run `runId`'s trace as served: its spans over its served Timeline rows and its journal, the model's name through the
  *  run's cut. A run withheld (its sign-in can't be read back here) is refused (403), as its graph and its files are:
- *  none of its words is served, and an empty trace would read as a run that did nothing. */
-export async function servedRunTrace(deps: ServedTimelineDeps, store: Store, runId: string, context: Context): Promise<RunTrace> {
+ *  none of its words is served, and an empty trace would read as a run that did nothing. `unread` is called when its
+ *  decision receipts could not be read, so a trace that lacks them is never kept (kept-answers.ts). */
+export async function servedRunTrace(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, unread: () => void = () => {}): Promise<RunTrace> {
   if ((await runCutValues(deps, store, runId)) === "unreadable") throw new ApiError("forbidden", WITHHELD_SIGN_IN);
   const rows = await servedTimelineRows(deps, store, runId, context);
   // The cut after the rows: it only grows, so it holds every value the rows were cut of.
@@ -411,7 +412,7 @@ export async function servedRunTrace(deps: ServedTimelineDeps, store: Store, run
   const approvals = traceApprovals(entries as never, run?.state === "stopped" || run?.state === "failed" ? run.state : undefined);
   // A workflow's decision receipts; a run that made none has none. Receipts that can't be read leave their spans out
   // (the run's usage row says its cost is unknown then: decision-rows.ts withDecisions).
-  const decisions = await decisionsOverStore(store, runId, context).catch(() => []);
+  const decisions = await decisionsOverStore(store, runId, context).catch(() => (unread(), []));
   return { run_id: runId, ...traceSpans(rows, entries, { redact: (text) => redacted(text, cut.values), approvals, decisions }) };
 }
 
