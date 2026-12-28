@@ -1282,3 +1282,13 @@ test('no stopped answers send no frames', async () => {
   hub.callsStopped([]);
   assert.deepEqual(one.frames, []);
 });
+
+for (const open of [false, true]) test(`stopped answers keep a fresh hub ${open ? 'running' : 'idle'}`, async () => {
+  const hub = hubOn({ open: () => open });
+  const one = client();
+  hub.join(one, door());
+  await tick();
+  assert.equal(one.frames[0].open, open);
+  hub.callsStopped(stoppedLines);
+  assert.deepEqual(one.frames.slice(1).map(({ message }) => message.type), open ? ['user', 'user'] : ['user', 'user', 'result']);
+});

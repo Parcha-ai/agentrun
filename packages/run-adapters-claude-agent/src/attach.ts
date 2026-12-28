@@ -369,7 +369,7 @@ export class ClaudeAttachHub implements AttachTap {
 
   /** A late tool result looks like a new turn to the terminal. Restore rest only if no new turn has started. */
   callsStopped(lines: readonly TranscriptLine[]): void {
-    const rested = this.last === 'result';
+    const rested = this.last === 'result' || (this.last === 'none' && !this.source.open());
     for (const line of lines) {
       const message = lineMessage(line, () => undefined);
       if (message) this.message(message);
