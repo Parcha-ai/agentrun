@@ -116,8 +116,7 @@ test("with a keeper, a hold longer than the lease keeps the run: no other runner
   assert.equal(run.runner, "runner-a");
 });
 
-for (let n = 1; n <= 20; n++) // temporary
-test(`a hold longer than the keeper covers lets the run go: the keeper stops, the lease runs out, and another runner claims it (${n})`, PG, async (t) => { // temporary
+test("a hold longer than the keeper covers lets the run go: the keeper stops, the lease runs out, and another runner claims it", PG, async (t) => {
   const { opened, events, lines } = await held(t, { maxHoldMs: 3_000 });
   const other = otherRunner(opened.schema, "run-1", CLAIM_BOUND_MS + 2_000);
   await other.started;
@@ -126,19 +125,4 @@ test(`a hold longer than the keeper covers lets the run go: the keeper stops, th
   assert.equal(await other.answer, 2, "runner B claimed the run at the next epoch");
   await until(() => lost(events).length > 0, "runner A loses its claim", WAIT_MS);
   assert.ok(lines.filter((line) => line.kind === "kept").every((line) => line.heldMs <= 3_000), "the keeper renewed only within its bound");
-});
-
-// temporary
-test("temporary: a hold that ends before the lease does leaves the run with the held runner", PG, async (t) => {
-  const { opened, record, events } = await held(t, { maxHoldMs: 3_000 });
-  const other = otherRunner(opened.schema, "run-1", 12_000);
-  await other.started;
-  // The hold starts just after a renew of runner A's, so its lease ends about 8.5 s into the hold whatever the machine.
-  const renews = () => record.calls.filter((call) => call.op === "renew").length;
-  const before = renews();
-  await until(() => renews() > before, "runner A renews", WAIT_MS);
-  holdLoop(7_000);
-  assert.equal(await other.answer, null, "runner B never claimed the run");
-  assert.ok(events.some((event) => event.type === "claim-revived"), "runner A's late deadline renewed its claim");
-  assert.deepEqual(lost(events), [], "runner A lost nothing");
 });
