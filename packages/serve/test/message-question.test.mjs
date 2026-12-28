@@ -3,7 +3,11 @@
 // route's, or one with no precondition, as the console sends) makes a later one 412 precondition_failed, never a steer
 // or a follow-up; two sent at once write one. On the faux model, whose asker asks "Which region should I use?".
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { openStore } from "../dist/store/index.js";
@@ -111,7 +115,7 @@ test("two answers at once with if_answered: one is the answer, the other is pass
   const [sent, late] = await Promise.all([first, second]);
   assert.deepEqual([sent.status, sent.body.mode, sent.body.passed_on], [202, "answer", undefined], JSON.stringify(sent.body));
   assert.deepEqual([late.status, late.body.passed_on], [202, true], JSON.stringify(late.body));
-  assert.ok(["steer", "follow_up"].includes(late.body.mode), late.body.mode);
+  assert.equal(late.body.mode, "follow_up");
   assert.deepEqual(await textsOf(store, runId), ["eu", `${LATE}\n\nus`]);
 
   await until(api, runId, (read) => read.status === "completed", "completed");
@@ -171,7 +175,7 @@ for (const harness of ["pi", "claude-agent", "codex"]) {
     assert.deepEqual(replies.map((reply) => reply.status), [202, 202], JSON.stringify(replies.map((reply) => reply.body)));
     const lost = replies.findIndex((reply) => reply.body.passed_on === true);
     const words = ["eu", "us"];
-    assert.deepEqual([replies[lost].body.mode, replies[1 - lost].body.mode, replies[1 - lost].body.passed_on], ["steer", "answer", undefined]);
+    assert.deepEqual([replies[lost].body.mode, replies[1 - lost].body.mode, replies[1 - lost].body.passed_on], ["follow_up", "answer", undefined]);
     assert.deepEqual(await textsOf(run.store, run.id), [words[1 - lost], `${LATE}\n\n${words[lost]}`]);
     // The reply to the passed-on one never arrived: the same request again, and then only asked about.
     for (const more of [{}, { resolve_only: true }]) {
@@ -222,7 +226,7 @@ test("an answer another server wrote between the check and the write passes thes
     return command(runId, input, options);
   });
   const reply = await passing(run.api, run.id, "eu", asked, {}, { "Idempotency-Key": "second" });
-  assert.deepEqual([reply.status, reply.body.passed_on, reply.body.mode], [202, true, "steer"], JSON.stringify(reply.body));
+  assert.deepEqual([reply.status, reply.body.passed_on, reply.body.mode], [202, true, "follow_up"], JSON.stringify(reply.body));
   assert.deepEqual(await textsOf(run.store, run.id), ["us", `${LATE}\n\neu`]);
 });
 
@@ -250,7 +254,7 @@ test("if_answered takes pass_on alone, on a message that names its question, wit
   assert.deepEqual([reply.status, reply.body.mode, reply.body.passed_on], [202, "answer", undefined]);
   // And once it is answered, expect_mode answer holds no late words back.
   const late = await passing(run.api, run.id, "us", asked, { expect_mode: "answer" }, { "Idempotency-Key": "late" });
-  assert.deepEqual([late.status, late.body.passed_on, late.body.mode], [202, true, "steer"]);
+  assert.deepEqual([late.status, late.body.passed_on, late.body.mode], [202, true, "follow_up"]);
   const without = await answer(run.api, run.id, "asia", asked);
   assert.deepEqual([without.status, without.body.error.details.reason], [412, "question_not_pending"]);
 });
@@ -320,4 +324,34 @@ test("a completed run takes late words as its next turn; a person's stop is not 
   const refused = await passing(api, other, "us", second);
   assert.deepEqual([refused.status, refused.body.error.details.reason], [412, "question_not_pending"], JSON.stringify(refused.body));
   assert.deepEqual((await store.commands(other, 0)).filter((command) => command.kind === "steer"), []);
+});
+
+test("late words written while the agent works never answer the question it asks next", { timeout: 120_000 }, async (t) => {
+  const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agentrun-late-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const release = join(dir, "release");
+  const server = await serve(t, { faux: fileURLToPath(new URL("./fixtures/faux-ask-after-hold.mjs", import.meta.url)) });
+  const { api, store } = server;
+  assert.equal((await api("POST", "/agents", { definition: { id: "asker", name: "asker", instructions: "Answer.", tools: ["ask_person"] } })).status, 201);
+  const runId = (await api("POST", "/agents/asker/runs", { input: { content: "Choose." } })).body.run_id;
+  const first = (await until(api, runId, (read) => read.pending?.kind === "question", "asked")).pending.asked_at;
+  assert.equal((await answer(api, runId, `Ask again once ${release} exists.`, first)).status, 202);
+  await until(api, runId, (read) => read.status === "working" && !read.pending, "worked on the answer");
+  const late = await passing(api, runId, "us", first);
+  assert.deepEqual([late.status, late.body.passed_on, late.body.mode], [202, true, "follow_up"], JSON.stringify(late.body));
+  // Long enough for the runner to hand the words to the turn in flight.
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  await writeFile(release, "");
+  const read = await until(api, runId, (now) => now.pending?.kind === "question" && now.pending.asked_at !== first, "asked again");
+  const second = read.pending.asked_at;
+  // The new question stays the person's: the late words neither answer it nor wake the run to answer it.
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  const still = (await api("GET", `/runs/${runId}`)).body;
+  assert.deepEqual([still.status, still.pending?.asked_at], ["input_required", second], JSON.stringify(still.pending));
+  assert.equal((await answer(api, runId, "Because.", second)).status, 202);
+  await until(api, runId, (now) => now.status === "completed", "completed");
+  const said = (await api("GET", `/runs/${runId}/timeline`)).body.rows.filter((row) => row.kind === "user_message").map((row) => row.text);
+  assert.equal(said.filter((text) => text.startsWith(LATE)).length, 1, JSON.stringify(said));
+  assert.ok(said.indexOf("Because.") < said.indexOf(`${LATE}\n\nus`), JSON.stringify(said));
+  assert.deepEqual((await store.commands(runId, 0)).filter((command) => command.kind === "steer" && command.takenAt === null), []);
 });

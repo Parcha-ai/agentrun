@@ -1498,8 +1498,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // A trigger's message into a session on its owner's sign-in (personOnly): refused for good, before it is queued or
     // placed, so no turn of it reaches the vendor on that sign-in. Known by its origin's kind as written (an origin whose
     // source originOf does not know is still a trigger's), or by answering nothing (answers: false, a trigger's message).
-    const sent = command.body as { origin?: { kind?: unknown } | null; answers?: unknown } | null;
-    if (specNow?.personOnly && (sent?.origin?.kind === "trigger" || sent?.answers === false)) return { refused: specNow.personOnly };
+    // A person's late answer passed on (passed_on) answers nothing either, and is theirs: it is let in.
+    const sent = command.body as { origin?: { kind?: unknown } | null; answers?: unknown; passed_on?: unknown } | null;
+    if (specNow?.personOnly && (sent?.origin?.kind === "trigger" || (sent?.answers === false && sent.passed_on !== true))) return { refused: specNow.personOnly };
     // Its files first, before it is queued or placed: the agent never reads of a file that is not there.
     if (messageFileIds(command).length) {
       const filed = await withFiles(command);
@@ -1758,9 +1759,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (claimPhase.reflecting) return { later: "the run has answered and is ending: the message opens it again as a new turn once its end is in" };
     if (handingBack) return { later: "the run has answered and waits for its computer to be handed back before it ends: the message opens it again as a new turn once its end is in" };
     const text = typeof (command.body as { text?: unknown } | null)?.text === "string" ? (command.body as { text: string }).text : "";
-    // A message that answers nothing (a trigger's, answers: false) waits for the turn's end and runs as a turn of its
+    // A message that answers nothing (a trigger's, or a late answer passed on: answers: false) waits for the turn's end and runs as a turn of its
     // own, never steering the turn in flight, and never as a waiting call's answer.
     const followUp = (command.body as { answers?: unknown } | null)?.answers === false;
+    // A person's late answer passed on is held for the turn's end even while its session reads idle: a turn started by
+    // the answer to a parked question reads so, and pi would run its own follow-up before that turn's end is read here.
+    const passedOn = (command.body as { passed_on?: unknown } | null)?.passed_on === true;
     // The session idle with no wait taking messages yet: whether the last turn ended on a question to the person, read
     // first. It is an await, so a wait may start meanwhile: every path below is chosen after it, with nothing awaited
     // between that choice and the message's placing.
@@ -1876,7 +1880,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // and the row, untaken, runs as a turn of its own after the answer. So is any message while the run holds for its
     // clients (holding): no turn is in flight to steer. And so is one sent while messages a client's stop held back wait
     // their turn (takeWithdrawn): it runs after them, in the order they were sent.
-    if (!session.steer || holding || afterTurn.some((one) => one.heldBack) || (followUp && session.state === "open_turn") || (cliRecord && (followUp || askedLast))) {
+    if (!session.steer || holding || afterTurn.some((one) => one.heldBack) || passedOn || (followUp && session.state === "open_turn") || (cliRecord && (followUp || askedLast))) {
       if (turnsOver) return deferUntilRunEnd();
       afterTurn.push({ commandId: command.id, text, requestId, ...(clientId ? { sendId: clientId } : {}), ...(origin ? { origin } : {}), ...(followUp ? { answersNothing: true } : {}) });
       return { taken: true };

@@ -404,9 +404,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           lower = await lowerCapOf(store, row, await readView(req, run.id) as Record<string, any>, lowerTo as number);
         }
         // The words are never an answer: the reply says they were passed on, and what they became.
-        const view = late ? await runStatusState(run.id) : undefined;
         const passedOn = (mode: MessageMode, messageId: string) => {
-          const reply = acknowledge(mode, messageId, mode === "follow_up" ? { status: "queued", state: "working" } : view!);
+          const reply = acknowledge(mode, messageId, { status: "queued", state: "working" });
           return { ...reply, body: { ...reply.body, passed_on: true } };
         };
         const ended = late && now.terminal ? await store.runs.get(run.id) : undefined;

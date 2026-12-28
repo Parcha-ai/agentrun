@@ -422,7 +422,8 @@ export async function message(
   if (moment.pausedWords !== undefined) {
     throw new ApiError("budget_reached", `The run is paused at its ${money(moment.maxCostUsd ?? 0)} cap: raise the cap first. ${moment.pausedWords}`, { details: { cap_usd: moment.maxCostUsd ?? null } });
   }
-  const mode = modeOf(moment);
+  // A late answer passed on runs as a turn of its own after the one at work, whatever that turn ends on.
+  const mode = passOn ? "follow_up" : modeOf(moment);
   // A message that may not answer (a trigger's): one that would is refused here, past every wait, before it is sent.
   if (mode === "answer" && answers === false) throw waitingRefusal();
   const messageId = requestId ?? newMessageId();
@@ -430,7 +431,7 @@ export async function message(
   // with it untaken: the end refuses it (`reopens: false`, refuseLeftovers) where it would open a completed run again.
   // Its id kept on its row (`message_id`), the one its 202 answers: a steer the run refuses after that 202 (its end, a cancel
   // that wins it) is read back by it (store-view.ts refusedMessagesOf), so its host can say it was never taken.
-  const body: Record<string, unknown> = { text: content, message_id: messageId, ...fileIds, ...(questionAnswers ? { answers: questionAnswers } : {}), ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false } : {}), ...(origin !== undefined ? { origin } : {}), ...(steerOnly || questionMark !== undefined ? { reopens: false } : {}) };
+  const body: Record<string, unknown> = { text: content, message_id: messageId, ...fileIds, ...(questionAnswers ? { answers: questionAnswers } : {}), ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false } : {}), ...(passOn ? { answers: false, passed_on: true } : {}), ...(origin !== undefined ? { origin } : {}), ...(steerOnly || questionMark !== undefined ? { reopens: false } : {}) };
   // A test's seam (ServeOptions.beforeSubmit): every check above read `moment`; the write below is the run's door.
   await beforeSubmit?.(moment.id, content);
   // Refused before its files are kept: a refused message leaves them to retention. Each write below asks again.
@@ -515,8 +516,8 @@ export async function message(
   return { mode: reopened ? "follow_up" : mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
 }
 
-/** A plain message written only while the run is as it was read to wait on nothing (`mark`, its list_mark; CommandRaced
- *  otherwise), so it never answers a question asked since. `endedAt`: the completed end read, the only one it opens again. */
+/** A late answer's words (`if_answered`): a person's plain message that answers nothing (`answers: false`), so no question
+ *  or approval asked after it is written ever takes it, and never steers the turn in flight. It is written only while *  the run is as it was read to wait on nothing (`mark`, its list_mark; CommandRaced otherwise). `endedAt`: the completed end read, the only one it opens again. */
 export type PassOn = { readonly mark: number; readonly endedAt?: number };
 
 /** A message's uploads, checked ready, and what keeps them for its run from retention. */
