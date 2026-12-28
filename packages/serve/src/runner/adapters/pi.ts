@@ -453,52 +453,25 @@ export async function piReasoningOf(route: { readonly provider: { readonly api: 
 /** Appended to every compaction summary request Pi sends through `models.completeSimple`. Pi 1.12.0's compaction
  *  shortens long tool results in the summary copy to 2,000 characters with `[... N more characters truncated]`, without
  *  saying that only the summary copy was shortened, so summaries can wrongly describe tool results as truncated or
- *  values the assistant read in full as unverified. Drop this once Pi's own note says the result was read whole. */
+ *  values the assistant reported as unverified or not seen. Drop this once Pi's own note says the assistant read past
+ *  the summary cut. */
 const SUMMARY_COPY_NOTE =
-  'Additional focus: Long tool results are shortened in this copy only, at each note "[... N more characters truncated]". The assistant read every one of them in full. Record what it reported from them as it reported it, and never describe those results as truncated or those values as unverified because of such a note.';
+  'Additional focus: Long tool results are shortened in this copy only, at each note "[... N more characters truncated]". The assistant read on past every such note. Record what it said about a result as it said it: the values it reported, and also where it said that a result was cut or incomplete. Never describe a result as truncated, or a value as unverified or not seen, because of such a note.';
 
 type SimpleContext = Parameters<Models["completeSimple"]>[1];
 
-/** Return a shallow copy of `context` whose last user message ends with `SUMMARY_COPY_NOTE`, without mutating `context`. */
+/** Return a shallow copy of `context` with `SUMMARY_COPY_NOTE` appended to its trailing single-text user message,
+ *  without mutating `context`. Returns `context` unchanged for any other shape. */
 function withSummaryCopyNote(context: SimpleContext): SimpleContext {
   const { messages } = context;
-  let lastUser = -1;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]?.role === "user") {
-      lastUser = i;
-      break;
-    }
-  }
-  if (lastUser === -1) return context;
-  const message = messages[lastUser]!;
-  const { content } = message;
-  if (typeof content === "string") {
-    if (content.endsWith(SUMMARY_COPY_NOTE)) return context;
-    const next = messages.slice();
-    next[lastUser] = { ...message, content: `${content}\n\n${SUMMARY_COPY_NOTE}` } as typeof message;
-    return { ...context, messages: next };
-  }
-  if (Array.isArray(content)) {
-    let lastText = -1;
-    for (let i = content.length - 1; i >= 0; i -= 1) {
-      if (content[i]?.type === "text") {
-        lastText = i;
-        break;
-      }
-    }
-    const nextContent = content.slice();
-    if (lastText !== -1) {
-      const part = nextContent[lastText] as { type: "text"; text: string };
-      if (part.text.endsWith(SUMMARY_COPY_NOTE)) return context;
-      nextContent[lastText] = { ...part, text: `${part.text}\n\n${SUMMARY_COPY_NOTE}` };
-    } else {
-      nextContent.push({ type: "text", text: SUMMARY_COPY_NOTE });
-    }
-    const next = messages.slice();
-    next[lastUser] = { ...message, content: nextContent } as typeof message;
-    return { ...context, messages: next };
-  }
-  return context;
+  const last = messages.at(-1);
+  if (last?.role !== "user" || !Array.isArray(last.content) || last.content.length !== 1) return context;
+  const [part] = last.content;
+  if (part?.type !== "text") return context;
+  return {
+    ...context,
+    messages: [...messages.slice(0, -1), { ...last, content: [{ ...part, text: `${part.text}\n\n${SUMMARY_COPY_NOTE}` }] }],
+  };
 }
 
 /** The session on its proxy: pi's models through it, the host's tools and the gate as pi's extension, the root's state. */
