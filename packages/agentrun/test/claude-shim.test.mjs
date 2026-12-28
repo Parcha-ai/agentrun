@@ -875,6 +875,8 @@ test("the launch keeps how the person's own Claude Code looks and types, and not
   assert.deepEqual(launched({ ".claude/settings.json": '{"theme":', ".claude.json": "null", ".claude/keybindings.json": "{" }), none);
   assert.deepEqual(launched({ ".claude/settings.json": { theme: 5, editorMode: true, verbose: "yes", vimInsertModeRemaps: { jj: 5 } }, ".claude.json": { copyOnSelect: "no" } }), none);
   for (const vimInsertModeRemaps of [5, true, "<Esc>", ["<Esc>"], null]) assert.deepEqual(launched({ ".claude/settings.json": { vimInsertModeRemaps } }), none, JSON.stringify(vimInsertModeRemaps));
+  // One remap the program doesn't support takes none of the others with it.
+  assert.deepEqual(launched({ ".claude/settings.json": { vimInsertModeRemaps: { jj: "<Esc>", jk: "<Tab>", kk: 5 } } }), { ...none, settings: { theme: "auto", vimInsertModeRemaps: { jj: "<Esc>" } } });
   // A theme's name is a file's in their themes folder, never a path out of it.
   assert.deepEqual(launched({ ".claude/settings.json": { theme: "custom:../sea" }, ".claude/sea.json": "{}" }), { ...none, settings: { theme: "custom:../sea" } });
 });

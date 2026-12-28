@@ -931,8 +931,10 @@ function ownLook(env) {
   const user = read(join(own, "settings.json")).value;
   // An older version kept some of OWN_LOOK in .claude.json: the settings file's goes first, as in Claude Code.
   const settings = { theme: "auto", ...pick(state, OWN_LOOK), ...pick(user, OWN_LOOK) };
+  // One at a time, as in Claude Code: a remap to anything but <Esc> takes none of the others with it.
   const remaps = user.vimInsertModeRemaps;
-  if (typeof remaps === "object" && remaps && !Array.isArray(remaps) && Object.values(remaps).every((to) => to === "<Esc>")) settings.vimInsertModeRemaps = remaps;
+  const supported = Object.entries(typeof remaps === "object" && remaps && !Array.isArray(remaps) ? remaps : {}).filter(([, to]) => to === "<Esc>");
+  if (supported.length) settings.vimInsertModeRemaps = Object.fromEntries(supported);
   const theme = /^custom:([\w-][\w.-]*)$/.exec(settings.theme)?.[1];
   const paths = ["keybindings.json", ...(theme ? [join("themes", `${theme}.json`)] : [])];
   const files = Object.fromEntries(paths.map((path) => [path, read(join(own, path)).text]));
