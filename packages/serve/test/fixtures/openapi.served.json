@@ -7296,7 +7296,7 @@
                                     "null"
                                   ],
                                   "minimum": 0,
-                                  "description": "The lines added; for a file written whole, its lines. Null when the text is not whole here (cut, withheld) or took too long to compare."
+                                  "description": "The lines added, counted for each place the call changed; two places on one line count that line twice, since the record does not say where they stand. For a file written whole, its lines. Null when the text is not whole here (cut, withheld) or took too long to compare."
                                 },
                                 "removed": {
                                   "type": [
@@ -7304,7 +7304,7 @@
                                     "null"
                                   ],
                                   "minimum": 0,
-                                  "description": "The lines removed. Null where `whole` is true: what stood there before is not known."
+                                  "description": "The lines removed, counted as `added` is. Null where `whole` is true: what stood there before is not known."
                                 },
                                 "whole": {
                                   "type": "boolean",
@@ -7331,7 +7331,7 @@
                     },
                     "final": {
                       "type": "boolean",
-                      "description": "The run is over. Else read it again to see new changes."
+                      "description": "Nothing works on the run now: it completed, failed, or was stopped or cancelled. False: read again to see new changes. A message can open a completed or a stopped run again, and it is then false: read again once the run's own `state` is `working`."
                     }
                   }
                 }

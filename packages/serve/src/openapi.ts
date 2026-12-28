@@ -713,8 +713,8 @@ const RUN_CHANGES = closed({
           type: "object", additionalProperties: false, required: ["tool_use_id", "added", "removed", "whole"],
           properties: {
             tool_use_id: { type: "string", description: "The call, as its Timeline rows name it." },
-            added: { ...CHANGED_LINES, description: "The lines added; for a file written whole, its lines. Null when the text is not whole here (cut, withheld) or took too long to compare." },
-            removed: { ...CHANGED_LINES, description: "The lines removed. Null where `whole` is true: what stood there before is not known." },
+            added: { ...CHANGED_LINES, description: "The lines added, counted for each place the call changed; two places on one line count that line twice, since the record does not say where they stand. For a file written whole, its lines. Null when the text is not whole here (cut, withheld) or took too long to compare." },
+            removed: { ...CHANGED_LINES, description: "The lines removed, counted as `added` is. Null where `whole` is true: what stood there before is not known." },
             whole: { type: "boolean", description: "The file was written whole, or its texts could not be compared: there is no patch." },
             patch: { type: "string", description: "The change as unified hunks, one for each place the call changed. A hunk's line numbers count from the start of the text the agent gave, since the record does not say where in the file that stands. Absent where `whole` is true, and past the bounds (100,000 characters for a step, 1,000,000 for the answer), where the numbers stay." },
           },
@@ -724,7 +724,7 @@ const RUN_CHANGES = closed({
   },
   partial: { type: "boolean", description: "The run also made calls whose changes to files are not known (a command, another tool, one cut off), so more may have changed than is listed." },
   more: { type: "integer", minimum: 0, description: "The changed files left out past the most this lists." },
-  final: { type: "boolean", description: "The run is over. Else read it again to see new changes." },
+  final: { type: "boolean", description: "Nothing works on the run now: it completed, failed, or was stopped or cancelled. False: read again to see new changes. A message can open a completed or a stopped run again, and it is then false: read again once the run's own `state` is `working`." },
 });
 /** GET /runs/{run_id}/trace's answer (run-trace.ts). */
 const RUN_TRACE = {
