@@ -13,7 +13,7 @@ import { EventEmitter, once } from "node:events";
 import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { test as nodeTest } from "node:test";
+import { after, test as nodeTest } from "node:test";
 import { parse as parseToml } from "smol-toml";
 import { fileURLToPath } from "node:url";
 import { registerHooks } from "node:module";
@@ -84,9 +84,13 @@ const SEAL_KEY = Buffer.alloc(32, 7);
 const DEFAULT_ARCHIL_KEY = "fake-default-key";
 const RUN = "run-pane";
 
-const scratch = (t, name) => {
+// The folders go once every row has ended. A row's hooks run in the order they were made, so a folder removed by the row that
+// made it went while the row's runner still wrote there, and the hook that failed kept the ones after it from stopping the runner.
+const folders = [];
+after(() => { for (const dir of folders) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
+const scratch = (_t, name) => {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `${name}-`));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  folders.push(dir);
   return dir;
 };
 const until = async (done, what, ms = 20_000) => {
